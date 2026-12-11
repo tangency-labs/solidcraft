@@ -6,6 +6,7 @@
 
 use solidcore::Vec3;
 use crate::vec::VecExt as _;
+use solidcore::math::det;
 
 /// Smallest turn (radians) of the boundary at a corner, in the tolerance metric.
 const CORNER_TURN: f64 = 0.6;
@@ -38,13 +39,13 @@ fn candidates(uv: &[[f64; 2]], scale: [f64; 2]) -> Option<Vec<usize>> {
     for i in 0..n {
         let (a, b, c) = (p(i + n - 1)?, p(i)?, p(i + 1)?);
         let (d0, d1) = ([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
-        let (l0, l1) = (d0[0].hypot(d0[1]), d1[0].hypot(d1[1]));
+        let (l0, l1) = (det::hypot(d0[0], d0[1]), det::hypot(d1[0], d1[1]));
         // Two copies of a pole meet with no length between them: that is a corner.
         if l0 == 0.0 || l1 == 0.0 {
             found.push(i);
             continue;
         }
-        let turn = (d0[0] * d1[1] - d0[1] * d1[0]).atan2(d0[0] * d1[0] + d0[1] * d1[1]).abs();
+        let turn = det::atan2(d0[0] * d1[1] - d0[1] * d1[0], d0[0] * d1[0] + d0[1] * d1[1]).abs();
         if turn > CORNER_TURN {
             found.push(i);
         }
@@ -98,7 +99,7 @@ fn min_angle(uv: &[[f64; 2]], r: &(Vec<[f64; 2]>, Vec<[u32; 3]>), scale: [f64; 2
         let (Some(a), Some(b), Some(c)) = (at(t[0]), at(t[1]), at(t[2])) else { continue };
         for (p, q, s) in [(a, b, c), (b, c, a), (c, a, b)] {
             let (u, v) = ([q[0] - p[0], q[1] - p[1]], [s[0] - p[0], s[1] - p[1]]);
-            let ang = (u[0] * v[1] - u[1] * v[0]).abs().atan2(u[0] * v[0] + u[1] * v[1]);
+            let ang = det::atan2((u[0] * v[1] - u[1] * v[0]).abs(), u[0] * v[0] + u[1] * v[1]);
             worst = worst.min(ang);
         }
     }
@@ -114,7 +115,8 @@ fn side(fixed: &[Vec3], n: usize, from: usize, to: usize) -> Option<Side> {
     let mut at = vec![0.0];
     let mut total = 0.0;
     for w in nodes.windows(2) {
-        total += fixed.get(w[0] as usize)?.dist(*fixed.get(w[1] as usize)?);
+        let [w0, w1] = *w else { continue };
+        total += fixed.get(w0 as usize)?.dist(*fixed.get(w1 as usize)?);
         at.push(total);
     }
     if !(total > 0.0) {
@@ -195,11 +197,14 @@ pub(crate) fn coons_at(
     // The blend at (s, t): the sides' points, less the corners counted twice.
     let at = |s: f64, t: f64| -> Option<[f64; 2]> {
         let (b, tp, l, r) = (along(&bottom, uv, s)?, along(&top, uv, s)?, along(&left, uv, t)?, along(&right, uv, t)?);
-        let blend = |d: usize| {
-            (1.0 - t) * b[d] + t * tp[d] + (1.0 - s) * l[d] + s * r[d]
-                - ((1.0 - s) * (1.0 - t) * p00[d] + s * (1.0 - t) * p10[d] + (1.0 - s) * t * p01[d] + s * t * p11[d])
+        let blend = |(b, tp, l, r): (f64, f64, f64, f64), (p00, p10, p01, p11): (f64, f64, f64, f64)| {
+            (1.0 - t) * b + t * tp + (1.0 - s) * l + s * r
+                - ((1.0 - s) * (1.0 - t) * p00 + s * (1.0 - t) * p10 + (1.0 - s) * t * p01 + s * t * p11)
         };
-        Some([blend(0), blend(1)])
+        Some([
+            blend((b[0], tp[0], l[0], r[0]), (p00[0], p10[0], p01[0], p11[0])),
+            blend((b[1], tp[1], l[1], r[1]), (p00[1], p10[1], p01[1], p11[1])),
+        ])
     };
     // The lines come from the sides' seeds (see [`lines`]): every side is seeded at the face's
     // global seed, which the size rules set for the whole surface, so the interior needs no finer
@@ -302,7 +307,7 @@ fn refine(lines: Vec<f64>, max: usize, fine: &dyn Fn(f64, f64, f64) -> Option<bo
     const ACROSS: [f64; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
     let all: Vec<f64> = std::iter::once(0.0).chain(lines).chain(std::iter::once(1.0)).collect();
     let mut out = vec![0.0];
-    let mut stack: Vec<(f64, f64, u32)> = all.windows(2).rev().map(|w| (w[0], w[1], 0)).collect();
+    let mut stack: Vec<(f64, f64, u32)> = all.windows(2).rev().filter_map(|w| if let [a, b] = *w { Some((a, b, 0)) } else { None }).collect();
     while let Some((a, b, depth)) = stack.pop() {
         let ok = depth >= 16 || out.len() + stack.len() >= max || ACROSS.iter().all(|x| fine(a, b, *x).unwrap_or(true));
         if ok {

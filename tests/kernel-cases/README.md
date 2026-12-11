@@ -115,7 +115,7 @@ the frozen truck-geometry PRs, a `kernel-paused` PR), for the report's coverage 
 | `volume_mm3`, `area_mm2` as `[min, max]` | An inclusive range, where analysis only bounds the measure: a cut removes at most its tool's volume, a join adds at most the tool's. `method` derives both ends. |
 | `continuity` | `{order, edges}`: every seam `edges` names reaches `order` (`g0` … `g4`), as Continuity Analysis (`inspect.continuity`) measures it: from the faces' exact surfaces, at its default 33 stations a seam and its default tolerances (1 µm, 1°, 0.01 / mm, 0.001 / mm², 0.0001 / mm³), never loosened per case. A failure names the worst seam (lowest order; of those, the one furthest past the next order's tolerance), its faces, the order it reaches and that next order's worst value. `edges`: `blend` (default), every seam of a face a fillet or chamfer made (a round, a chamfer face or a corner patch) with the faces either side of the edge it replaced, and every seam of a corner patch with the rounds it joins: what the blend is built to meet (not where a round runs into an end face, nor where two rounds meet without a patch: that seam is the input's, tangent only where the rounded edges were); `corner`, those of them on a corner patch (a blend made from several replaced edges); or a list of points `[[x,y,z], …]`, the edges nearest them, as Continuity Analysis picks them. `exact: true`: every seam reaches `order` and not the next (a case built to an order proves the measurement reads that order, no more and no less). A constant round meets its faces G1 (curvature jumps by 1 / r), a `curvature` round G2, a chamfer G0; a `corner: g2` patch is built G2 to the rounds and faces round it. |
 | `continuity` (older form) | `{near, within_mm, clear_mm, curvature_jump_per_mm}`: over every tangent seam lying wholly within `within_mm` of `near` (a corner's patch and its neighbours), the curvature jump across it (the faces' normal curvatures square to the seam, from their exact surfaces, at 65 stations a seam) is at most `curvature_jump_per_mm` at every station at least `clear_mm` along the seam from a vertex where two of those seams turn (where a neighbour's own G1 seam ends, which no surface is G2 to both sides of). A rolling ball's corner jumps 1 / r everywhere. |
-| `surface_types` | The set of kinds the faces' surfaces are, over every body, as the records hold them: `plane`, `cylinder`, `cone`, `sphere`, `torus`, `ball_patch` (a corner's patch on a sphere, its NURBS net), `bspline` (a B-spline or NURBS surface) or `revolution` (a revolved curve). Exact: none missing, none extra. |
+| `surface_types` | The set of kinds the faces' surfaces are, over every body, as the records hold them: `plane`, `cylinder`, `cone`, `sphere`, `torus`, `ball_patch` (a corner's patch on a sphere, its NURBS net), `bspline` (a B-spline or NURBS surface), `revolution` (a revolved curve) or `blend` (a round by its definition, its NURBS net its geometry). Exact: none missing, none extra. |
 | `splines` | `[{degree: [p, q], spans?: [m, n]}, …]`: one entry per B-spline face, each matching one face (directions in either order); `spans`, the distinct knot intervals each way, only where the construction fixes them. |
 | `boundary_edges` | The edges only one face uses (a sheet's free boundary), over every body, as the records hold them; exact or `[min, max]`. |
 | `flat_pattern` | A sheet metal case's flat pattern, from the script's last `sheet.flat_pattern` result: `size_mm` ([w, h] of the outline), `area_mm2` (the outline's area less the cut-outs', relative tolerance as volume) and `bend_lines` (each `[[x, y], [x, y]]`, a bend's centre line in flat coordinates, matched one for one, either way round, and as many as the result has), positions within the box-diagonal tolerance. |
@@ -131,11 +131,14 @@ the frozen truck-geometry PRs, a `kernel-paused` PR), for the report's coverage 
 
 Every area is a regression suite: each case is one small case of one issue, with its exact
 answer. `.github/workflows/kernel-rig.yml` runs them, and the ladder, on pull requests (not
-drafts). A plan job (`scripts/ci/kernel_rig_plan.py`) picks the areas from the changed files, one
-job builds `solidcraft-cli` (release) and the rig's runner, and a matrix of shards, one per
-selected area plus the ladder, runs them in parallel; the `kernel-rig` check passes when every
-selected shard does (and when none was selected). Pushes to main and develop, merge groups, the
-release gate (`release-gate.yml`) and a run by hand run every area. Each area's shard runs:
+drafts; once approved for CI) and merge groups: CI (`ci.yml`) calls it, and the required `ci`
+check fails when it does. A plan job (`scripts/ci/kernel_rig_plan.py`) picks the areas from the
+changed files, one job builds `solidcraft-cli` (the profiling profile: release without LTO) and the rig's runner, and a matrix of
+shards runs them in parallel: the ladder in one, the selected areas in up to three (each runs its
+areas one after another, every one even after a failure); the rig's summary job
+(`Kernel rig / kernel-rig`) passes when every selected shard does (and when none was selected).
+Pushes to main and develop, the release gate (`release-gate.yml`) and a run by hand run every
+area. Each area runs:
 
 ```sh
 cargo xtask kernel-cases --area <area> --cli target/release/solidcraft-cli \
@@ -156,7 +159,7 @@ request, so the list only shrinks and never goes stale:
   `FIXED`;
 - a case here that starts failing for a reason the kernel owns (a SolidCore update): add its
   line, sorted, with the cause from its result (`results.json` in the shard's
-  `kernel-rig-results-<area>` artifact, or a local run);
+  `kernel-rig-results-<n>` artifact, one folder per area, or a local run);
 - a regression: fix it in the same pull request.
 
 To check a list locally before pushing: `cargo xtask kernel-cases --area <area> --cli
@@ -176,9 +179,9 @@ target/release/solidcraft-cli --known-failing tests/kernel-cases/<area>/KNOWN_FA
 - The ladder spans every operation: it runs whenever any area does, and on a change under
   `ladder/`.
 
-The workflow's trigger paths are whole folders that hold every `PATHS` glob (a self-test,
-`scripts/ci/test_kernel_rig_plan.py`, checks it), so a pull request that touches none of them
-starts no job at all. To see what a change would run:
+The workflow's push trigger paths are whole folders that hold every `PATHS` glob (a self-test,
+`scripts/ci/test_kernel_rig_plan.py`, checks it), so a push to main that touches none of them
+starts no rig run; a pull request that reaches no area runs only the plan job and the summary. To see what a change would run:
 `git diff --name-only -z origin/develop... | python3 scripts/ci/kernel_rig_plan.py --paths -`.
 
 The plan finds the areas from the folders, so the workflow needs no edit when an area's `PATHS`
@@ -197,6 +200,116 @@ command that a case now uses (remove its line in the same pull request) or that 
 longer has. A new command gets an `EXEMPT` line before `[to cover]` whose reason names where it
 is tested: its kernel case in solidcore's corpus, or its test in its area's test file. The build
 job runs for this check on any change to `crates/engine/src/cmd/`, a recipe or `EXEMPT`, even when no area does.
+
+## The speed and quality gate
+
+A case can keep its right answer and still get much worse: 10 times slower, or with a mesh 15
+times as dense and no longer closed (#25995). The rig grades answers, so such a change merged
+green; 15 were reported in one month (#26304). The speed gate runs every case of an area, and the
+ladder, on two builds side by side on one machine (`xtask/src/kernel_perf.rs`), and grades the
+differences below. It runs in two places, **never on pull requests** (timing a pull request took a
+second build of main and repeated runs on every kernel change):
+
+- **Locally, before you push a kernel speed change:** `cargo xtask perf --area <area>` (or
+  `--ladder`) builds your branch and main on your machine and compares them (commands below).
+- **Nightly on main** (`.github/workflows/kernel-speed-nightly.yml`): tonight's main against last
+  night's build of main, on the same runner type. A case that got dramatically slower or worse, and
+  that `SLOWDOWNS_ACCEPTED` does not accept, opens one issue ("Nightly speed gate: main got
+  dramatically slower or worse"), or adds a comment to it while it is open, with the cases and the
+  pull requests merged since last night. A night with no change to what the rig grades runs nothing.
+
+Pull requests, merge groups and batches keep the rig's correctness checks (the case status against
+`KNOWN_FAILING`, the ladder's golden) and the **result-number check** below, which reads what main
+recorded for the same cases on its own rig run of the main commit the change is merged onto (every
+run on main keeps its `results.json`, 90 days): no build and no repeated run. When main has no
+finished run of that commit (a newer push cancelled it), a main run of a commit with the same kernel
+code and cases counts; failing that, main's last run before it is compared, and fails the same way
+(main's changes since passed this check in the merge queue, so a difference is the change's), and
+with none the check is left out with a warning. The base is fetched after the build, so a main run
+still going when the change's run starts has that long to finish.
+
+| A case fails when the change makes it | Measured |
+|---|---|
+| more than 2× **and** 0.25 s slower | the commands' time (`seconds`); a case over the line on its first run gets 3 more runs on each build, alternating, and fails only when the fastest of them is still that much slower |
+| open its mesh (closed on the base), its holes 2× as many edges and 10 more, or more bodies unmeshed | `mesh`: each body's mesh (at the case's `tolerance.mesh_mm`, else 0.01 mm when it asks for `watertight`, else 0.1 mm), its open and over-shared edges |
+| 2× as dense (and 1,000 triangles more), or 2× the faces (and 10 more) | `mesh.triangles` (when the same bodies meshed on both), `measured.faces` |
+| call into the kernel 2× as often (and 100 calls more) **and** be 1.3× slower | `work`: how many times each profiler span ran; `calls.solidcore` is the calls into the kernel. The counts are the same in every run, so they prove a slowdown real; more calls alone (a cheaper algorithm may make more) is a warning |
+
+From 1.3× slower (and 0.25 s more) it is a warning; a case 2× faster or with a mesh half as dense,
+or one that now passes checks it failed, is reported as better. A case whose status changed is not
+compared: one that now fails is the rig's own gate's, and one that now passes does more by design.
+Every failure says where the time or the calls went, what it means and what to do; every case's
+numbers go to `perf.json` beside `results.json`. Nightly, the verdict goes to the shard's job summary
+and the issue.
+
+**Red means failed, yellow means shown** (#28168). When a check does not block, because the run
+only reports (`warn`, as the nightly does), the report opens with why, a case is marked "shown (not
+blocking)" instead of FAIL, and its annotation is a yellow warning titled "(not blocking)" that says
+why first. A red error annotation always means the check failed. A pull request compared with an
+older main run (`KERNEL_PERF_GATE=older`) is blocked like any other: main's changes since passed
+this check in the merge queue, which would fail the same finding, and the report's note says which
+run it compared with. Every finding ends with the
+command that checks its case on your machine, in its annotation and in the job summary:
+
+- **A pull request's finding:** `cargo xtask perf --area <area>` (or `--ladder`) before you push
+  again. It compares your branch with its merge-base, while CI compares with main as it is now:
+  merge the current upstream/main into your branch first, so both use the same main.
+- **A nightly finding:** check out that run's main commit and run the command its annotation
+  names, `cargo xtask perf --base-commit <last night's main> --area <area>` (or `--ladder`). The nightly
+  compared tonight's main with last night's; the pull-request command would compare tonight's
+  main with itself and show nothing.
+
+The thresholds are far outside the noise. The gate on one build against itself, on a quiet
+machine, saw the ladder's cases of 0.25 s or more differ by at most 1.07× (median 1.006×), and
+by at most 1.45× on a machine busy with other work (170 cases, #26304). A slow machine only adds
+time, and the fastest of 4 runs of each build is what is compared, so a failure is the change's,
+not the machine's. The exact signals (faces, the mesh, the kernel calls) are the same on every
+machine. **What the gate does not catch:** smaller slowdowns, which add up over many changes; a
+comparison with the best version is a planned follow-up of #26304.
+
+**A slowdown worth its price** (an exact result where an approximate one was, a case that used to
+be refused) is accepted in [`SLOWDOWNS_ACCEPTED`](SLOWDOWNS_ACCEPTED): `<case> <limit> <why>`, one
+line a case, where the limit is how many times as slow the case may get (`3x`): past it, it fails
+again. The line is the author's request; **a maintainer decides**, as they decide what goes into
+main: the PR checks fail a pull request that adds a line until a maintainer adds the
+`slowdown-accepted` label (the check re-runs when the label is added, and fails again if it is
+taken off). Once the pull request adds no line, the PR checks take the label off again (best
+effort: a fork's token can't), so an old approval never stands for a line a later push adds. A
+line counts only for the change that adds it, or raises its limit (the gate compares the list with
+the base's: locally, main's; nightly, last night's), so the nightly run does not report a slowdown
+accepted that day; once on main for a night, the line stays as the slowdown's record. Locally, a
+line for a case the change does not make slower or worse fails, as does one naming no case.
+
+**Result numbers.** A saved design keeps each feature's result, tagged with the number of every
+kernel family the feature called (make, boolean, blend, offset, split, exchange:
+`RESULT_VERSIONS` in `crates/kernel/src/result_versions.rs`). Another build opens it with those
+results up to the first feature whose fingerprint (its inputs) or tag numbers differ, and evaluates
+the rest. So the rig also compares each case's features, on pull requests and merge groups too, (`features` in `results.json`: name,
+fingerprint, tag and a digest of the bodies after the feature, read from what the commands already
+computed) with main's: up to the first feature whose fingerprint or numbers differ, a feature whose
+bodies changed fails, and no acceptance covers it. The message names the families the feature
+called: raise the one whose operations now give another result, by adding one file,
+`crates/kernel/src/result_versions/pending/<family>-<what-changed>.txt`, holding `<family>: <why>`
+(its `README.md`; never edit the table). If the feature's own code changed
+and not the kernel's, change its fingerprint in `fingerprint()` (`crates/doc/src/eval.rs`) instead.
+A main run from before the check recorded no features, so it checks nothing then.
+
+**Run it before you push a kernel speed change.** CI compares speed only nightly, after the change
+is on main, so this is where you see it first:
+
+```sh
+cargo xtask perf --area fillets       # one area against main (upstream/main, else origin/main)
+cargo xtask perf --ladder             # the ladder
+cargo xtask perf                      # the areas this change reaches (CI's plan) and the ladder
+cargo xtask perf --all                # every area; --base REF for another base (its merge-base),
+                                      # --base-commit REF for that commit itself
+cargo xtask perf --cli A --base-cli B # two builds you already have
+```
+
+It builds both CLIs with the `profiling` profile (release without LTO, as CI's rig does), the
+base's in `target/perf-base` (a worktree at the merge-base, kept so the next build is incremental),
+and writes each area's results and `perf.json` to `target/perf/<area>/`. By hand: `cargo xtask
+kernel-cases [--ladder] [--area A] --cli BIN --base-cli BASE --accepted-base FILE`.
 
 ## The complexity ladder
 

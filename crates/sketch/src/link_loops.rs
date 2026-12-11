@@ -2,10 +2,17 @@
 //! Endpoint walks exclude support centres. Crossings/touches refuse before nesting.
 use super::{LCurve, curve_points};
 use crate::{Shape, intersections};
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
+
+#[cfg(test)]
+thread_local! {
+    /// Sorts of an incoming loop's curves done by `roles` on this thread (tests count them).
+    pub(super) static SORTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 struct Boundary {
     curves: Vec<usize>,
@@ -128,8 +135,10 @@ fn clear(a: &Shape, b: &Shape, shared: &[Vec2], tol: f64) -> bool {
 fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
     let mut crossings = 0;
     for shape in &boundary.shapes {
-        // Avoid ray/vertex coincidences rather than guessing a half-open arc rule.
-        if endpoints(shape).iter().any(|q| (q.y - p.y).abs() <= tol) {
+        // Avoid ray/vertex coincidences rather than guessing a half-open arc rule. A full
+        // circle's seam is no vertex: the ray meets it like any other point (#21213).
+        let seam_only = matches!(*shape, Shape::Round { sweep, .. } if sweep >= TAU - 1e-12);
+        if !seam_only && endpoints(shape).iter().any(|q| (q.y - p.y).abs() <= tol) {
             return None;
         }
         match *shape {
@@ -148,11 +157,11 @@ fn contains(boundary: &Boundary, p: Vec2, tol: f64) -> Option<bool> {
                     return None;
                 }
                 if y.abs() < 1.0 {
-                    let angle = y.asin();
+                    let angle = y.det_asin();
                     for theta in [angle, std::f64::consts::PI - angle] {
                         let off = (theta - start).rem_euclid(TAU);
-                        if off < sweep {
-                            let x = c.x + r * theta.cos();
+                        if seam_only || off < sweep {
+                            let x = c.x + r * theta.det_cos();
                             if (x - p.x).abs() <= tol {
                                 return None;
                             }
@@ -189,7 +198,10 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
         shapes.push(shape);
         ends.push(ep);
     }
-    if incidence.iter().any(|v| !v.is_empty() && v.len() != 2) {
+    // Two loops that meet at one vertex share that point: four curves end there. That is a
+    // valid solid's face (two joined features touching at a corner), so an even count is read
+    // as loops touching, not as an ambiguous boundary. Crossings still refuse in `clear`.
+    if incidence.iter().any(|v| !v.is_empty() && (v.len() != 2 && v.len() != 4)) {
         return None;
     }
     let mut visited = vec![false; curves.len()];
@@ -274,9 +286,18 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
             if i == j {
                 continue;
             }
-            let shape = out.get(i)?.shapes.first()?;
-            let (_, end) = shape.range();
-            let inside = [0.317, 0.613, 0.823].into_iter().find_map(|t| contains(out.get(j)?, shape.point(end * t), tol))?;
+            // The first point of loop `i` the ray test decides: a point level with a vertex of
+            // loop `j` is ambiguous, so the other curves of loop `i` are tried too (#21213).
+            let other = out.get(j)?;
+            let inside = out
+                .get(i)?
+                .shapes
+                .iter()
+                .flat_map(|shape| {
+                    let (_, end) = shape.range();
+                    [0.317, 0.613, 0.823].map(|t| shape.point(end * t))
+                })
+                .find_map(|p| contains(other, p, tol))?;
             depth += usize::from(inside);
         }
         out.get_mut(i)?.depth = depth;
@@ -284,10 +305,71 @@ fn boundaries(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<Boundary>> {
     Some(out)
 }
 
+/// Whether more than two curves end at one point of the layout: loops of the boundary touch
+/// there (two inner outlines of a face that meet at a corner, #20619).
+pub(super) fn meets_at_corner(curves: &[LCurve], points: usize) -> bool {
+    let mut ends = vec![0usize; points];
+    for curve in curves {
+        if let LCurve::Line(a, b) | LCurve::Arc(_, a, b) = *curve {
+            for p in [a, b] {
+                if let Some(n) = ends.get_mut(p) {
+                    *n += 1;
+                }
+            }
+        }
+    }
+    ends.iter().any(|n| *n > 2)
+}
+
+/// How deep the loop each curve of a face's boundary is on lies: 0 for the outer loop, 1 for a
+/// hole. `None` when the loops can't be told apart. One loop alone is the outer one whatever its
+/// curves are, also the free-form ones [`boundaries`] does not read.
+pub(super) fn depths(curves: &[LCurve], pts: &[Vec2]) -> Option<Vec<usize>> {
+    let mut depths = vec![0; curves.len()];
+    if let Some(loops) = boundaries(curves, pts) {
+        for loop_ in &loops {
+            for i in &loop_.curves {
+                *depths.get_mut(*i)? = loop_.depth;
+            }
+        }
+        return Some(depths);
+    }
+    one_chain(curves, pts.len()).then_some(depths)
+}
+
+/// Whether the curves hang together end to end. A circle or an ellipse has no ends, so it is a
+/// loop of its own.
+fn one_chain(curves: &[LCurve], points: usize) -> bool {
+    let ends = |curve: &LCurve| match *curve {
+        LCurve::Line(a, b) | LCurve::Arc(_, a, b) | LCurve::Conic(a, b, ..) | LCurve::Spline(a, b, ..) => Some([a, b]),
+        LCurve::Circle(..) | LCurve::Ellipse(..) => None,
+    };
+    let mut at = vec![Vec::new(); points];
+    for (i, curve) in curves.iter().enumerate() {
+        for p in ends(curve).into_iter().flatten() {
+            if let Some(here) = at.get_mut(p) {
+                here.push(i);
+            }
+        }
+    }
+    let mut reached = vec![false; curves.len()];
+    let mut pending = vec![0];
+    while let Some(i) = pending.pop() {
+        let (Some(seen), Some(curve)) = (reached.get_mut(i), curves.get(i)) else { continue };
+        if !std::mem::replace(seen, true) {
+            // Each point hands on its curves once.
+            for p in ends(curve).into_iter().flatten() {
+                pending.extend(at.get_mut(p).map(std::mem::take).unwrap_or_default());
+            }
+        }
+    }
+    reached.iter().all(|seen| *seen)
+}
+
 pub(super) fn valid(curves: &[LCurve], points: &[Vec2]) -> bool {
     boundaries(curves, points).is_some()
 }
-pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2]) -> Option<Roles> {
+pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], b: &[Vec2], named_order: bool) -> Option<Roles> {
     let (previous, incoming) = (boundaries(old_curves, a)?, boundaries(fresh_curves, b)?);
     if previous.len() != incoming.len() {
         return None;
@@ -295,26 +377,61 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
     let bounds = |loops: &[Boundary]| loops.iter().fold(Aabb2::EMPTY, |a, x| a.union(&x.bounds));
     let (outer_a, outer_b) = (bounds(&previous), bounds(&incoming));
     let mut mapping = Vec::new();
+    let mut used = vec![false; incoming.len()];
+    let mut sorted: Vec<Option<Vec<usize>>> = vec![None; incoming.len()];
     for x in &previous {
-        let mut candidates: Vec<_> = incoming
-            .iter()
-            .enumerate()
-            .filter(|(_, y)| x.depth == y.depth && x.signature == y.signature)
-            .map(|(i, y)| (i, outer_a.relative(x.bounds.center()).dist(outer_b.relative(y.bounds.center()))))
-            .collect();
-        candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
-        let (i, d) = *candidates.first()?;
-        if mapping.contains(&i) || (candidates.len() > 1 && (d >= 0.1 || candidates.get(1).is_some_and(|(_, second)| d >= second * 0.5))) {
-            return None;
-        }
-        let y = incoming.get(i)?;
-        // Preserve the conservative bound on relative boundary changes. This does
-        // not mistake a stationary hole's coordinates for the outer loop's scaling.
-        let old_size = outer_a.relative(x.bounds.max) - outer_a.relative(x.bounds.min);
-        let new_size = outer_b.relative(y.bounds.max) - outer_b.relative(y.bounds.min);
-        if old_size.dist(new_size) >= 0.1 {
-            return None;
-        }
+        let i = if named_order {
+            // Curves are already in 1-to-1 persistent edge-name order (#18711, #25219):
+            // each loop keeps its identity across arbitrary parameter resizes or hole moves
+            // as long as the same named edges still form a loop at the same nesting depth.
+            let mut x_curves = x.curves.clone();
+            x_curves.sort_unstable();
+            let mut found = None;
+            for (i, y) in incoming.iter().enumerate() {
+                if x.depth != y.depth || x.signature != y.signature || x.curves.len() != y.curves.len() {
+                    continue;
+                }
+                // Each incoming loop's sorted curves are computed once, on first need.
+                let y_curves = sorted.get_mut(i)?.get_or_insert_with(|| {
+                    #[cfg(test)]
+                    SORTS.with(|n| n.set(n.get() + 1));
+                    let mut y_curves = y.curves.clone();
+                    y_curves.sort_unstable();
+                    y_curves
+                });
+                if x_curves == *y_curves {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let i = found?;
+            if *used.get(i)? {
+                return None;
+            }
+            i
+        } else {
+            let mut candidates: Vec<_> = incoming
+                .iter()
+                .enumerate()
+                .filter(|(_, y)| x.depth == y.depth && x.signature == y.signature)
+                .map(|(i, y)| (i, outer_a.relative(x.bounds.center()).dist(outer_b.relative(y.bounds.center()))))
+                .collect();
+            candidates.sort_by(|x, y| x.1.total_cmp(&y.1));
+            let (i, d) = *candidates.first()?;
+            if *used.get(i)? || (candidates.len() > 1 && (d >= 0.1 || candidates.get(1).is_some_and(|(_, second)| d >= second * 0.5))) {
+                return None;
+            }
+            let y = incoming.get(i)?;
+            // Preserve the conservative bound on relative boundary changes. This does
+            // not mistake a stationary hole's coordinates for the outer loop's scaling.
+            let old_size = outer_a.relative(x.bounds.max) - outer_a.relative(x.bounds.min);
+            let new_size = outer_b.relative(y.bounds.max) - outer_b.relative(y.bounds.min);
+            if old_size.dist(new_size) >= 0.1 {
+                return None;
+            }
+            i
+        };
+        *used.get_mut(i)? = true;
         mapping.push(i);
     }
     let membership = |loops: &[Boundary], curves: &[LCurve], pts: &[Vec2], remap: Option<&[usize]>| -> Option<(Vec<Vec<usize>>, Vec<Vec2>)> {
@@ -365,3 +482,7 @@ pub(super) fn roles(old_curves: &[LCurve], a: &[Vec2], fresh_curves: &[LCurve], 
     let (fresh_lines, fresh_leaving) = line_roles(&incoming, fresh_curves, b)?;
     Some(Roles { old, fresh, old_normal, fresh_normal, old_lines, fresh_lines, old_leaving, fresh_leaving })
 }
+
+#[cfg(test)]
+#[path = "link_loops_tests.rs"]
+mod tests;

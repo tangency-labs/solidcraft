@@ -9,11 +9,17 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+solidcraft-math = { workspace = true }
+solidcraft-kernel-services = { workspace = true }
+solidcraft-kernel-api = { workspace = true }
+cad-values = { workspace = true }
+cad-mesh = { workspace = true }
+cad-geom = { workspace = true }
+solidcore-nurbs = { workspace = true }
 serde = { workspace = true }
-solidcore = { workspace = true }
 solidcore-record = { workspace = true }
-solidcore-tess = { workspace = true }
 thiserror = { workspace = true }
+unicode-general-category = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

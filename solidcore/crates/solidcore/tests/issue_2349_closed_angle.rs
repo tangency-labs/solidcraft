@@ -19,6 +19,7 @@ use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletEdgeType, FilletVertexType};
 use solidcore::curve::curve::Curve;
 use solidcore::kernel::UpstreamFixes;
+use solidcore::math::det;
 use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
@@ -31,9 +32,7 @@ use solidcore::{Brep, Kernel};
 fn new_blend_kernel() -> Kernel {
     let mut k = Kernel::default();
     for &name in UpstreamFixes::NAMES {
-        if name != "geometric_g2_continuity" {
-            *k.fixes.flag_mut(name).unwrap() = true;
-        }
+        *k.fixes.flag_mut(name).unwrap() = true;
     }
     k
 }
@@ -244,7 +243,6 @@ fn closed_angle_is_the_blend_corners_mitred_turn() {
 #[ignore = "#2404: the fold refusal names its closed bound 1.875 (less rounding), where the round does not build"]
 fn closed_angle_round_builds_validly_or_refuses_with_a_fit_size() {
     let mut k = Kernel::default();
-    k.fixes.fillet_gn_section_generator = true;
     let mut b = teardrop(&mut k);
     let rim = top_rim(&k, &b);
     let mut s = FilletSession::new(&mut k, &mut b).unwrap();
@@ -305,7 +303,7 @@ fn gamma(t: f64) -> (f64, f64) {
 fn distance_to_profile(x: f64, y: f64, lo: f64, hi: f64) -> f64 {
     let d = |t: f64| {
         let (gx, gy) = gamma(t);
-        (gx - x).hypot(gy - y)
+        det::hypot(gx - x, gy - y)
     };
     let n = 20000;
     let h = (hi - lo) / f64::from(n);
@@ -327,16 +325,15 @@ fn distance_to_profile(x: f64, y: f64, lo: f64, hi: f64) -> f64 {
 }
 
 /// How far `p` is from each end of the true round of radius r: the part over the
-/// profile's first half (t in [0, 1/2]) and over its second. The round between the top
-/// plane z = 10 and the wall is the ball's circle in each plane square to the profile:
-/// a point at height z is on it where its distance to the profile is the circle's inset
-/// r (1 - cos a), sin a = (z - 10 + r) / r. On the mitre both are 0.
+/// profile's first half (t in [0, 1/2]) and over its second. In each plane square to the
+/// profile the round is the ball's circle, centred r inside the wall at z = 10 - r, so a
+/// point at in-plane distance d from that half of the profile is |hypot(r - d, z - 10 + r) - r|
+/// from it. On the mitre both are 0.
 fn off_the_ends(p: Point3, r: f64) -> (f64, f64) {
-    let sin_a = ((p.z - 10.0 + r) / r).clamp(-1.0, 1.0);
-    let inset = r * (1.0 - (1.0 - sin_a * sin_a).sqrt());
+    let off = |d: f64| (det::hypot(r - d, p.z - 10.0 + r) - r).abs();
     (
-        (distance_to_profile(p.x, p.y, 0.0, 0.5) - inset).abs(),
-        (distance_to_profile(p.x, p.y, 0.5, 1.0) - inset).abs(),
+        off(distance_to_profile(p.x, p.y, 0.0, 0.5)),
+        off(distance_to_profile(p.x, p.y, 0.5, 1.0)),
     )
 }
 
@@ -389,14 +386,8 @@ fn closed_mitres_side_vertex_is_where_the_rail_crosses_the_seam() {
 
 /// The mitre is where the round meets itself: every point of it is on both ends of the
 /// true round (`off_the_ends`), to the mitre edge's own tolerance. The teardrop is
-/// symmetric about the plane y = 0, so the mitre also lies on that plane.
-///
-/// Known failing (plan/findings/blend.fillet_corner_p3--issue-2349-closed-round-start-span.md):
-/// the round's first span from the tip is off the true round by up to 7.9e-4 at r 0.5
-/// (its start derivative is tilted away from the profile's tangent between the rails),
-/// so the mitre, on the other end, is that far off this one.
+/// symmetric about the plane y = 0, so the mitre also lies on that plane (#13748).
 #[test]
-#[ignore = "#2349: the closed round's first span from the tip is off the true round (finding issue-2349-closed-round-start-span)"]
 fn closed_mitre_is_on_both_ends_of_the_round() {
     for r in [0.5, 1.0, 1.5] {
         let mut k = new_blend_kernel();
@@ -415,4 +406,53 @@ fn closed_mitre_is_on_both_ends_of_the_round() {
             );
         }
     }
+}
+
+/// The closed Turn under every turn choice: the swept turn is built between
+/// two rounds at a side edge, so a round meeting itself is not swept. Auto leaves it the
+/// Mitred Turn, the same body as Mitre's (5 faces, the side vertex at (0, 0, 10 - r)); Swept
+/// refuses it as not built yet, with the reason, rather than failing the fillet.
+#[test]
+fn closed_turn_is_mitred_under_auto_and_refused_as_not_swept_yet() {
+    use solidcore::blend::blend_corner::TurnChoice;
+    use solidcore::blend::fillet_geom::p1::FilletErrorType;
+    let r = 0.5;
+    let mut k = new_blend_kernel();
+    let (mitred, at, _) = closed_mitre(&mut k, r);
+    let mut b = teardrop(&mut k);
+    let rim = top_rim(&k, &b);
+    {
+        let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.prepare_constant_radius_edges(&mut k, &[rim], r, 1, 1, 1.0)
+            .unwrap();
+        s.set_turns(TurnChoice::Auto);
+        s.do_fillet(&mut k).unwrap();
+    }
+    assert!(check_brep(&mut k, &mut b, CheckLevel::Level2)
+        .unwrap()
+        .lines()
+        .is_empty());
+    assert_eq!(b.face_list().len(), 5);
+    assert_eq!(b.face_list().len(), mitred.face_list().len());
+    assert_eq!(b.edge_list().len(), mitred.edge_list().len());
+    assert_eq!(b.vertex_list().len(), mitred.vertex_list().len());
+    assert!(b
+        .vertex_list()
+        .iter()
+        .any(|&v| vertex::point(&b, v).unwrap().distance(at) <= 1e-12));
+    let mut b = teardrop(&mut k);
+    let rim = top_rim(&k, &b);
+    let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+    s.prepare_constant_radius_edges(&mut k, &[rim], r, 1, 1, 1.0)
+        .unwrap();
+    s.set_turns(TurnChoice::Swept);
+    assert!(s.do_fillet(&mut k).is_err());
+    let info = s.error_info();
+    assert_eq!(
+        info.code,
+        FilletErrorType::CornerUnsupported as i32,
+        "{}",
+        info.comment
+    );
+    assert!(info.comment.contains("two rounds"), "{}", info.comment);
 }

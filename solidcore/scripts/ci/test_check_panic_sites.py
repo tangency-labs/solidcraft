@@ -1,13 +1,14 @@
 """check_panic_sites.py: site keys, proofs, the list ratchet (clippy messages are synthetic)."""
 import json
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+import subprocess
 import tempfile
 import unittest
 
 import check_panic_sites as c
 
-LIB = "crates/solidcore/src/a.rs"
-PREFIXES = ("crates/solidcore/src/",)
+LIB = "crates/solidcore-kernel/src/a.rs"
+PREFIXES = ("crates/solidcore-kernel/src/",)
 
 
 def message(lint, text, src, needle, file=LIB, nth=0):
@@ -216,11 +217,11 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(c.check([row(), row(n="2")], listed, base=[row()]), [])
 
     def test_moved_open_row_matches_base_by_code(self):
-        moved = [row(file="crates/solidcore/src/b.rs", fn="g")]
+        moved = [row(file="crates/solidcore-kernel/src/b.rs", fn="g")]
         self.assertEqual(c.check(moved, moved, base=[row()]), [])
-        self.assertEqual(len(c.check(moved + [row(file="crates/solidcore/src/b.rs", fn="g",
+        self.assertEqual(len(c.check(moved + [row(file="crates/solidcore-kernel/src/b.rs", fn="g",
                                                   n="2")],
-                                     moved + [row(file="crates/solidcore/src/b.rs", fn="g",
+                                     moved + [row(file="crates/solidcore-kernel/src/b.rs", fn="g",
                                                   n="2")], base=[row()])), 1)
 
 
@@ -251,8 +252,8 @@ class Main(unittest.TestCase):
     def test_clippy_json_run_and_mutation(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "crates/solidcore/src").mkdir(parents=True)
-            (root / "plan").mkdir()
+            (root / "crates/solidcore-kernel/src").mkdir(parents=True)
+            (root / "scripts/ci").mkdir(parents=True)
             src = "fn f(v: &mut Vec<u8>, i: usize) {\n    v.remove(i);\n}\n"
             (root / LIB).write_text(src)
             js = root / "clippy.json"
@@ -266,6 +267,54 @@ class Main(unittest.TestCase):
             self.assertEqual(c.main(argv), 1)
 
 
+
+
+def commit(repo, files):
+    """A git repository at `repo` with one commit holding `files` ({path: text})."""
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@invalid"]
+    subprocess.run(git + ["init", "-q"], check=True)
+    subprocess.run(git + ["add", "."], check=True)
+    subprocess.run(git + ["commit", "-q", "-m", "base"], check=True)
+
+
+class Paths(unittest.TestCase):
+    """#13623: Windows paths, and the list inside a repository it is a folder of."""
+
+    def test_a_windows_span_is_a_library_site(self):
+        src = "fn f(v: &mut Vec<u8>, i: usize) {\n    v.remove(i);\n}\n"
+        msg = remove(src)
+        msg["message"]["spans"][0]["file_name"] = "crates\\solidcore-kernel\\src\\a.rs"
+        self.assertEqual([r["file"] for r in rows(src, [msg])], [LIB])
+
+    def test_the_base_list_is_read_with_a_windows_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            commit(Path(tmp), {"scripts/ci/panic-sites.tsv": c.write_list([row()])})
+            list_path = c.LIST
+            c.LIST = PureWindowsPath("scripts/ci/panic-sites.tsv")
+            try:
+                self.assertEqual(c.base_list(Path(tmp), "HEAD"), [row()])
+            finally:
+                c.LIST = list_path
+
+    def test_the_base_list_is_read_in_a_folder_of_the_repository(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            commit(Path(tmp), {"solidcore/scripts/ci/panic-sites.tsv": c.write_list([row()])})
+            self.assertEqual(c.base_list(Path(tmp) / "solidcore", "HEAD"), [row()])
+
+    def test_the_base_list_is_read_from_a_commit_of_the_folder_alone(self):
+        # CI's base inside SolidCraft: a commit whose tree is `solidcore/` alone.
+        with tempfile.TemporaryDirectory() as tmp:
+            outer, alone = Path(tmp, "outer"), Path(tmp, "alone")
+            alone.mkdir()
+            commit(alone, {"scripts/ci/panic-sites.tsv": c.write_list([row()])})
+            outer.mkdir()
+            commit(outer, {"solidcore/scripts/ci/panic-sites.tsv": c.write_list([row(n="2")])})
+            git = ["git", "-C", str(outer)]
+            subprocess.run(git + ["fetch", "-q", str(alone), "HEAD:refs/alone"], check=True)
+            self.assertEqual(c.base_list(outer / "solidcore", "refs/alone"), [row()])
 
 
 class Messages(unittest.TestCase):

@@ -1,4 +1,6 @@
 [package]
+# Include the ignored inputs staged by scripts/package-inputs.py before cargo package/publish.
+include = ["**"]
 name = "solidcraft-mcp"
 description = "SolidCraft MCP server: JSON-RPC 2.0 over stdio, driving a headless session or the running app"
 version.workspace = true
@@ -9,6 +11,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# det: the transcendental functions, the same bits on every platform (#13866).
+cad-geom = { workspace = true }
 solidcraft-viewport-gpu = { workspace = true }
 solidcraft-viewport = { workspace = true }
 solidcraft-engine = { workspace = true }
@@ -17,7 +21,21 @@ solidcraft-mcp-server = { workspace = true }
 serde_json = { workspace = true }
 
 [dev-dependencies]
+# Every command family installed when a test binary loads (engine-app's `test-support`), so no
+# test has to call solidcraft_engine_app::install() itself.
+solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 # The renderer `solidcraft-cli mcp` installs, so the tests' screenshots are drawn as the server's.
 solidcraft-gpu = { workspace = true }
 # Synthetic reference pictures for the compare_picture test.
 image = { workspace = true }
+# A temporary folder per test, removed when the test ends, a failure included.
+tempfile = "3.27"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+wat = "1"
+
+[features]
+default = ["solidcore"]
+# solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
+# (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
+solidcore = ["solidcraft-engine/solidcore"]

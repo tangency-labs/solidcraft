@@ -1,6 +1,8 @@
-//! The SolidCraft fork's tangency-labs/smlib@2e1bb8c under
-//! `Kernel::fixes.offset_four_face_vertex_split` with `offset_closes_loop_gaps` (WR-666,
-//! #2052), on the commit message's two cases, rebuilt:
+//! The SolidCraft fork's tangency-labs/smlib@2e1bb8c (WR-666, its #2052, the default
+//! path since #2981): a vertex where four plane faces meet splits into the edge their
+//! two pairs' planes give, once; the loop gaps the split leaves close, and the
+//! shell/inset then reaches its closed form. On the commit message's two cases,
+//! rebuilt:
 //!
 //! - a trough 60 x 40 x 20 whose floor is four facets falling to a drain at its middle (the
 //!   long sides' facets fall 1 degree, the short sides' 2/3 degree, adjacent facets meet at
@@ -23,6 +25,7 @@
     clippy::panic,
     clippy::indexing_slicing
 )] // test helpers
+use solidcore::math::det;
 
 #[path = "support/offset_fixture.rs"]
 mod offset_fixture;
@@ -47,7 +50,7 @@ const T: f64 = 2.0;
 
 /// The drain's depth below the bottom edges: the long sides' facets fall 1 degree.
 fn drain_depth() -> f64 {
-    (LY / 2.0) * 1.0_f64.to_radians().tan()
+    (LY / 2.0) * det::tan(1.0_f64.to_radians())
 }
 
 /// A solid from planar polygons (each a closed loop of corner points), stitched and
@@ -258,6 +261,92 @@ fn pocket_shell_volume() -> f64 {
     pocket_solid_volume() - (boxed - grown)
 }
 
+/// The duct of #10333, stood on its end: a loft over `z` in `[0, DUCT_LOFT]` from the
+/// rectangle `[0, 120] x [0, 40]` to `[0, DUCT_END[0]] x [0, DUCT_END[1]]` (its `x` side
+/// narrows, its `y` side widens), and that end's rectangle extruded flush to `DUCT_TOP`.
+/// Four faces meet at `(DUCT_END[0], DUCT_END[1], DUCT_LOFT)`: the loft's two slanted
+/// sides and the extrusion's two sides; the edge between the two `x` sides is concave
+/// (the side narrows, then runs straight), the other three are convex.
+const DUCT_LOFT: f64 = 120.0;
+const DUCT_TOP: f64 = 135.0;
+const DUCT_START: [f64; 2] = [120.0, 40.0];
+const DUCT_END: [f64; 2] = [83.2551, 90.0];
+const DUCT_T: f64 = 2.0;
+
+fn duct(k: &mut Kernel) -> Brep {
+    let [a0, b0] = DUCT_START;
+    let [a1, b1] = DUCT_END;
+    let (l, h) = (DUCT_LOFT, DUCT_TOP);
+    let p = Point3::new;
+    let faces = vec![
+        rect(0.0, a0, 0.0, b0, 0.0),
+        rect(0.0, a1, 0.0, b1, h),
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(0.0, b0, 0.0),
+            p(0.0, b1, l),
+            p(0.0, b1, h),
+            p(0.0, 0.0, h),
+        ],
+        vec![
+            p(0.0, 0.0, 0.0),
+            p(a0, 0.0, 0.0),
+            p(a1, 0.0, l),
+            p(a1, 0.0, h),
+            p(0.0, 0.0, h),
+        ],
+        vec![p(a0, 0.0, 0.0), p(a0, b0, 0.0), p(a1, b1, l), p(a1, 0.0, l)],
+        vec![p(0.0, b0, 0.0), p(a0, b0, 0.0), p(a1, b1, l), p(0.0, b1, l)],
+        vec![p(a1, 0.0, l), p(a1, b1, l), p(a1, b1, h), p(a1, 0.0, h)],
+        vec![p(0.0, b1, l), p(a1, b1, l), p(a1, b1, h), p(0.0, b1, h)],
+    ];
+    polyhedron(k, &faces, &[])
+}
+
+/// `f`'s integral over `[a, b]` by Simpson's rule, exact for a quadratic.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
+    (b - a) / 6.0 * (f(a) + 4.0 * f((a + b) / 2.0) + f(b))
+}
+
+/// The duct's cross-section `[0, x(z)] x [0, y(z)]` moved in by `t` on its sides (`t = 0`:
+/// the duct's own), each side the loft's while it lies outside (`x`) or inside (`y`) the
+/// extrusion's, `max` and `min` of the two sides' lines: on the loft the moved side is the
+/// slanted plane moved along its normal.
+fn duct_section(z: f64, t: f64) -> (f64, f64) {
+    let [a0, b0] = DUCT_START;
+    let [a1, b1] = DUCT_END;
+    let (sx, sy) = ((a0 - a1) / DUCT_LOFT, (b1 - b0) / DUCT_LOFT);
+    let x = (a0 - sx * z - t * (1.0 + sx * sx).sqrt()).max(a1 - t);
+    let y = (b0 + sy * z - t * (1.0 + sy * sy).sqrt()).min(b1 - t);
+    (x - t, y - t)
+}
+
+/// The area under `duct_section(.., t)` from `z0` to `DUCT_TOP`, split where each side
+/// turns from the loft's to the extrusion's (each piece a product of two lines).
+fn duct_volume(z0: f64, t: f64) -> f64 {
+    let [a0, b0] = DUCT_START;
+    let [a1, b1] = DUCT_END;
+    let (sx, sy) = ((a0 - a1) / DUCT_LOFT, (b1 - b0) / DUCT_LOFT);
+    let zx = (a0 - t * (1.0 + sx * sx).sqrt() - (a1 - t)) / sx;
+    let zy = (b1 - t - b0 + t * (1.0 + sy * sy).sqrt()) / sy;
+    let mut cuts = [z0, zx.clamp(z0, DUCT_TOP), zy.clamp(z0, DUCT_TOP), DUCT_TOP];
+    cuts.sort_by(f64::total_cmp);
+    let area = |z: f64| {
+        let (x, y) = duct_section(z, t);
+        x * y
+    };
+    cuts.windows(2).map(|w| simpson(area, w[0], w[1])).sum()
+}
+
+/// The shelled duct: the duct less the cavity, its sides and bottom moved in by `DUCT_T`
+/// up to the open top. Near the four-face corner the cavity's `x` side is the
+/// extrusion's (moved) from where it passes the loft's, its `y` side the loft's until
+/// that reaches the extrusion's: the offset corner is two vertices joined by a new edge
+/// between the loft's `y` side and the extrusion's `x` side.
+fn duct_shell_volume() -> f64 {
+    duct_volume(0.0, 0.0) - duct_volume(DUCT_T, DUCT_T)
+}
+
 #[derive(Debug, PartialEq)]
 struct Shelled {
     volume: f64,
@@ -268,13 +357,13 @@ struct Shelled {
 /// `part` shelled `t` inward open at its top (the plane face at `top`) under `fixes`, as
 /// SolidCraft's `smlib_shell` calls `SmApiShellBrepFull`.
 fn shell(
-    fixes: &UpstreamFixes,
+    fixes: UpstreamFixes,
     make: fn(&mut Kernel) -> Brep,
     top: f64,
     t: f64,
 ) -> Result<Shelled, String> {
     let mut k = Kernel::default();
-    k.fixes.clone_from(fixes);
+    k.fixes.clone_from(&fixes);
     let mut part = make(&mut k);
     assert!(brep_is_manifold_solid(&part).unwrap());
     let open = planar_faces_at(&k, &part, 2, top);
@@ -299,25 +388,21 @@ fn shell(
     })
 }
 
-fn shell_trough(fixes: &UpstreamFixes) -> Result<Shelled, String> {
+fn shell_trough(fixes: UpstreamFixes) -> Result<Shelled, String> {
     shell(fixes, trough, H, T)
 }
 
-fn shell_pocket(fixes: &UpstreamFixes) -> Result<Shelled, String> {
+fn shell_pocket(fixes: UpstreamFixes) -> Result<Shelled, String> {
     shell(fixes, pocket, SLAB[2], POCKET_T)
 }
 
-/// The opt-in with the loop-gap closing it builds on (`offset_closes_loop_gaps`, WR-578).
-fn split() -> UpstreamFixes {
-    let mut f = gaps_only();
-    f.offset_four_face_vertex_split = true;
-    f
+fn shell_duct(fixes: UpstreamFixes) -> Result<Shelled, String> {
+    shell(fixes, duct, DUCT_TOP, DUCT_T)
 }
 
-fn gaps_only() -> UpstreamFixes {
-    let mut f = UpstreamFixes::default();
-    f.offset_closes_loop_gaps = true;
-    f
+/// The split pieces shell to their closed forms on the default path.
+fn split() -> UpstreamFixes {
+    UpstreamFixes::default()
 }
 
 fn assert_closed_form(got: &Shelled, expected: f64, faces: usize, label: &str) {
@@ -343,58 +428,34 @@ fn the_parts_have_their_closed_form_volumes() {
     assert!((v - pocket_solid_volume()).abs() <= 1e-9 * v, "{v}");
 }
 
-/// Upstream (the default fixes) refuses the trough's shell: the merge fails (1001).
-#[test]
-fn default_fixes_refuse_the_trough_shell() {
-    let got = shell_trough(&UpstreamFixes::default());
-    assert_eq!(
-        got,
-        Err("boolean::merge::p2::make_faceuse: upstream status 1001".to_owned())
-    );
-}
-
-/// The loop-gap closing alone does not build it either: the corners and the drain are
-/// still one vertex each.
-#[test]
-fn loop_gap_closing_alone_refuses_the_trough_shell() {
-    let got = shell_trough(&gaps_only());
-    assert!(got.is_err(), "{got:?}");
-}
-
-/// The flag without `offset_closes_loop_gaps` has no effect.
-#[test]
-fn the_flag_alone_is_the_default() {
-    let mut f = UpstreamFixes::default();
-    f.offset_four_face_vertex_split = true;
-    assert_eq!(shell_trough(&f), shell_trough(&UpstreamFixes::default()));
-    assert_eq!(shell_pocket(&f), shell_pocket(&UpstreamFixes::default()));
-}
-
-/// With the opt-in the trough (every edge at its corners and drain convex) shells to the
-/// closed form: the 8 outer faces, their 8 offsets and the rim.
+/// The trough (every edge at its corners and drain convex) shells to the
+/// closed form on the default path: the 8 outer faces, their 8 offsets and the rim.
 #[test]
 fn trough_shells_to_its_closed_form() {
-    let got = shell_trough(&split()).unwrap();
+    let got = shell_trough(split()).unwrap();
     assert_closed_form(&got, trough_shell_volume(), 17, "trough");
 }
 
-/// With the opt-in the pocket (every edge at its corners and drain concave) shells to the
-/// closed form: the slab's 13 faces below the top, their 13 offsets and the two rims (round the outside and round the pocket).
+/// The pocket (every edge at its corners and drain concave) shells to the
+/// closed form on the default path: the slab's 13 faces below the top, their 13 offsets
+/// and the two rims (round the outside and round the pocket).
 #[test]
 fn pocket_shells_to_its_closed_form() {
-    let got = shell_pocket(&split()).unwrap();
+    let got = shell_pocket(split()).unwrap();
     assert_closed_form(&got, pocket_shell_volume(), 28, "pocket");
 }
 
-/// Upstream (the default fixes) returns the pocket's shell, a manifold solid, at the wrong
-/// volume (43302.668, the closed form 43522.321); the loop-gap closing alone refuses it.
+/// The duct of #10333 (three convex edges and one concave at its four-face corner, mixed)
+/// shells to the closed form open at its top: its 7 other faces, their 7 offsets and the
+/// rim. It was refused as "not a manifold solid": the four-face split took only corners
+/// whose edges are all convex or all concave, and kept here the nearest cuts.
 #[test]
-fn without_the_flag_the_pocket_shell_is_wrong_or_refused() {
-    let got = shell_pocket(&UpstreamFixes::default()).unwrap();
-    assert!(
-        (got.volume - pocket_shell_volume()).abs() > 100.0,
-        "{got:?} vs {}",
-        pocket_shell_volume()
-    );
-    assert!(shell_pocket(&gaps_only()).is_err());
+fn a_duct_whose_loft_meets_its_extrusion_flush_shells_to_its_closed_form() {
+    let mut k = Kernel::default();
+    let mut b = duct(&mut k);
+    assert_eq!(b.face_list().len(), 8);
+    let v = volume(&k, &mut b).unwrap();
+    assert!((v - duct_volume(0.0, 0.0)).abs() <= 1e-9 * v, "{v}");
+    let got = shell_duct(split()).unwrap();
+    assert_closed_form(&got, duct_shell_volume(), 15, "duct");
 }

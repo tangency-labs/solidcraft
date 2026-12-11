@@ -1,7 +1,7 @@
 use super::*;
-use serde_json::json;
-use solidcore_record::Vec2;
-use solidcraft_sketch::{LinkGeom, LinkKind, LinkSource};
+use cad_values::Vec2;
+use solidcraft_derive::json;
+use solidcraft_sketch::{CurveKind, LinkGeom, LinkKind, LinkSource};
 
 fn line(sk: &mut Sketch, y: f64) -> usize {
     sk.add_line(Vec2::new(0., y), Vec2::new(2., y), None, None, None).unwrap()
@@ -79,6 +79,32 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
     assert!(sk.link(&projected).is_some() && sk.link(&text).is_some());
 }
 
+/// In an active sketch, a fully constrained construction curve takes the constrained colour
+/// (`SKETCH_FIXED`) while staying dashed (`construction = true`), so constrained and
+/// unconstrained construction lines can be told apart. In a finished sketch it returns to
+/// `SKETCH_CONSTRUCTION`.
+#[test]
+fn constrained_construction_curves_use_fixed_colour_and_stay_dashed() {
+    let mut sk = Sketch::new();
+    let free = line(&mut sk, 0.);
+    sk.curves[free].construction = true;
+    let constrained = line(&mut sk, 1.);
+    sk.curves[constrained].construction = true;
+    let determined = [false, true];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+
+    let active = sketch_lines_with_sampler(&sk, &Plane::XY, true, &determined, sample);
+    assert_eq!(active[free].1, colors::SKETCH_CONSTRUCTION);
+    assert!(active[free].2, "unconstrained construction stays dashed");
+    assert_eq!(active[constrained].1, colors::SKETCH_FIXED);
+    assert!(active[constrained].2, "constrained construction stays dashed");
+
+    let finished = sketch_lines_with_sampler(&sk, &Plane::XY, false, &determined, sample);
+    assert_eq!(finished[free].1, colors::SKETCH_CONSTRUCTION);
+    assert_eq!(finished[constrained].1, colors::SKETCH_CONSTRUCTION);
+    assert!(finished[constrained].2);
+}
+
 /// Construction Geometries hides the `construction` line type and nothing else. Centerlines
 /// are their own line type. A projected curve that carries the construction flag (the trace of
 /// a plane or an axis) is drawn in the projected colour, so Projected Geometries owns it and
@@ -121,6 +147,68 @@ fn hiding_construction_geometry_keeps_ordinary_curves_centerlines_and_projected_
 }
 
 #[test]
+fn spline_tangent_guides_are_hidden_from_normal_sketch_drawing_and_extend_both_sides() {
+    let mut sk = Sketch::new();
+    let positions = [Vec2::new(0., 0.), Vec2::new(8., 6.), Vec2::new(17., 2.), Vec2::new(25., 10.)];
+    let points = positions.iter().map(|point| sk.add_point(*point, None).unwrap()).collect();
+    let spline = sk
+        .add_curve(CurveKind::Spline { pts: points, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
+        .unwrap();
+    sk.add_spline_handles(spline).unwrap();
+
+    let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("expected a fit spline") };
+    let natural = solidcraft_sketch::fit_beziers(&positions);
+    for (index, handle) in handles.iter().enumerate() {
+        let position = sk.point(*handle).unwrap();
+        let fit_point = sk.point(pts[index]).unwrap();
+        let control_offset = if index == 0 { natural[0][1] - positions[index] } else { natural[index - 1][2] - positions[index] };
+        let chord = if index == 0 { positions[1].dist(positions[0]) } else { positions[index - 1].dist(positions[index]) };
+        // Measured against a third of the mean of the chords beside the point: as long as the
+        // control offset where they are equal, and scaling the spline scales its handles alike.
+        let unit = match index {
+            0 => chord,
+            i if i + 1 == positions.len() => chord,
+            i => (positions[i - 1].dist(positions[i]) + positions[i].dist(positions[i + 1])) / 2.0,
+        };
+        let expected = control_offset.len() * (unit / chord);
+        assert!((position.dist(fit_point) - expected).abs() < 1e-9, "handle {index}: arm {}, expected {expected}", position.dist(fit_point));
+    }
+
+    let helper = sk.curves.iter().position(|curve| curve.spline_handle_of.as_deref() == Some("s1")).unwrap();
+    assert!(!sketch_curve_visible(&sk, helper));
+    assert_eq!(spline_handle_display_line(&sk, helper), Some((positions[0] * 2.0 - sk.point(handles[0]).unwrap(), sk.point(handles[0]).unwrap())));
+
+    let mut sampled = Vec::new();
+    sketch_lines_with_sampler(&sk, &Plane::XY, true, &[], |_, index, _| {
+        sampled.push(index);
+        vec![vec![Vec3::ZERO, Vec3::X]]
+    });
+    assert!(!sampled.contains(&helper), "tangent guides are drawn only by the selected-spline viewport path");
+}
+
+#[test]
+fn an_arcs_virtual_corner_extension_is_one_dashed_polyline() {
+    // A quarter arc from (6, 0) to (0, 6) and a corner 30 degrees past its end, also on a line:
+    // the arc's extension comes as 5 degree pieces, drawn as one polyline so its dashes run on.
+    let mut sk = Sketch::new();
+    let corner = Vec2::new(-3., 27f64.sqrt());
+    let p = sk.add_point(corner, None).unwrap();
+    let arc = sk.add_arc(Vec2::ZERO, Vec2::new(6., 0.), Vec2::new(0., 6.), [None; 3], None).unwrap();
+    let line = sk.add_line(Vec2::new(-3., 10.), Vec2::new(-3., 8.), None, None, None).unwrap();
+    for c in [arc, line] {
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::PointOnCurve { p, c }, None).unwrap();
+    }
+    let lines = sketch_lines_with_sampler(&sk, &Plane::XY, true, &[], |_, _, _| Vec::new());
+    let ext: Vec<&Vec<Vec3>> =
+        lines.iter().filter(|(_, col, construction)| *col == colors::SKETCH_CONSTRUCTION && *construction).map(|(pts, _, _)| pts).collect();
+    assert_eq!(ext.len(), 2, "one polyline round the arc, one along the line: {ext:?}");
+    assert_eq!(ext[0].len(), 7);
+    assert_eq!(ext[0][0], Vec3::new(corner.x, corner.y, 0.));
+    assert!(ext[0].last().unwrap().dist(Vec3::new(0., 6., 0.)) < 1e-9);
+    assert_eq!(*ext[1], vec![Vec3::new(corner.x, corner.y, 0.), Vec3::new(-3., 8., 0.)]);
+}
+
+#[test]
 fn legacy_paths_match_sampler_wrapper_and_placed_wires_are_unchanged() {
     let mut sk = Sketch::new();
     sk.add_circle(Vec2::new(2., 3.), 1., None, None).unwrap();
@@ -152,7 +240,7 @@ fn scene_sampler_uses_exact_active_occurrence_plane_and_preserves_other_scene_co
     s.execute("component.activate", &json!({"component":component,"occurrence":occurrence,"path":[occurrence]})).unwrap();
     s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
     s.execute("sketch.circle.center", &json!({"center":[2,3],"radius":1})).unwrap();
-    s.section = Some((Vec3::new(0., 0., 3.), Vec3::Z));
+    s.section = vec![crate::SectionPlane { id: 1, origin: Vec3::new(0., 0., 3.), normal: Vec3::Z }];
     let cam = Camera::default();
     let old = scene(&s, &cam).unwrap();
     let default = scene_with_sketch_sampler(&s, &cam, world_curve_parts).unwrap();
@@ -241,6 +329,41 @@ fn colored_components_override_appearances_and_restore_them() {
     }
 }
 
+/// Surface Types colours a cylinder's wall in the cylinder colour over the body's own look, keeps
+/// its planar caps in the stock grey, changes nothing in the design, and gives the look back off.
+#[test]
+fn surface_types_colours_faces_by_kind_over_appearances_and_restores_them() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 5, "height": 12, "body_name": "Rod"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Rod"], "color": [220, 60, 40]})).unwrap();
+    let before = serde_json::to_value(&s.doc).unwrap();
+    let cam = Camera::default();
+    let original = scene(&s, &cam).unwrap();
+    assert_eq!(original.meshes[0].color, Rgb(220, 60, 40));
+    assert!(!s.surface_types, "off unless asked for");
+    assert_eq!(s.execute("inspect.surface_types", &json!({})).unwrap()["enabled"], true);
+    assert!(s.surface_types);
+    assert!(s.execute("inspect.surface_types", &json!({"enabled": "yes"})).is_err());
+    let debug = scene(&s, &cam).unwrap();
+    let mesh = &debug.meshes[0];
+    assert_eq!(mesh.color, Palette::DEFAULT.body, "a plane keeps the stock grey, not the body's look");
+    let cylinder = KernelKindColors::DEFAULT.of(2).map(|[r, g, b]| Rgb(r, g, b)).unwrap();
+    let faces = s.execute("model.faces", &json!({"body": "Rod"})).unwrap();
+    let wall = faces["faces"].as_array().unwrap().iter().position(|f| f["surface_type"] == "cylinder").unwrap();
+    assert_eq!(mesh.face_colors, vec![(wall as u32, cylinder, None)], "only the wall has a colour of its own");
+    assert_eq!(serde_json::to_value(&s.doc).unwrap(), before);
+    // A view keeps its own setting, as with the component colours.
+    let shown = s.inspect();
+    assert!(shown.surface_types);
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    s.set_inspect(shown);
+    assert!(s.surface_types, "the view's own setting comes back with it");
+    assert_eq!(s.execute("inspect.surface_types", &json!({"enabled": false})).unwrap()["enabled"], false);
+    let restored = scene(&s, &cam).unwrap();
+    assert_eq!(restored.meshes[0].color, original.meshes[0].color);
+    assert_eq!(restored.meshes[0].face_colors, original.meshes[0].face_colors);
+}
+
 #[test]
 fn cycling_component_color_is_saved_undoable_and_shared_by_instances() {
     let mut s = Session::default();
@@ -270,4 +393,83 @@ fn cycling_component_color_is_saved_undoable_and_shared_by_instances() {
     assert!(s.doc.components.iter().filter(|c| c.identification_color == Some(custom)).count() >= 2);
     assert!(s.execute("component.cycle_color", &json!({"component":"missing"})).is_err());
     assert!(s.execute("component.cycle_color", &json!({"component":0})).is_err());
+}
+
+/// #16677: a component takes a colour of its own, or goes back to the automatic one, without the
+/// Component Colors switch moving either way.
+#[test]
+fn a_components_own_color_is_set_and_cleared_and_leaves_the_colored_components_switch_alone() {
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    s.execute("solid.box", &json!({"length":10,"width":10,"height":10})).unwrap();
+    let own = |s: &Session| s.doc.components.iter().find(|c| c.id == component).and_then(|c| c.identification_color);
+    let result = s.execute("component.set_color", &json!({"component":component,"color":[12,34,56]})).unwrap();
+    assert_eq!((&result["color"], &result["own"]), (&json!([12, 34, 56]), &json!(true)));
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    assert!(s.colored_components.is_none(), "a colour of its own leaves the 3D view as it was");
+    assert_eq!(component_color(&s, component), None, "so the view tints nothing");
+    // The colour is the component's, so every instance shares it and the design keeps it.
+    s.execute("occurrence.copy", &json!({"component":component,"translate":[20,0,0]})).unwrap();
+    let loaded = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(loaded.doc.component_identification_color(component), [12, 34, 56]);
+    // "#rrggbb" says the same as [r, g, b].
+    s.execute("component.set_color", &json!({"component":component,"color":"#0c2238"})).unwrap();
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    // No colour: the automatic one, which only Component Colors shows. Undo brings its own back.
+    let result = s.execute("component.set_color", &json!({"component":component})).unwrap();
+    assert_eq!(own(&s), None);
+    assert_eq!((&result["color"], &result["own"]), (&json!(s.doc.component_identification_color(component)), &json!(false)));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(own(&s), Some([12, 34, 56]));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(own(&s), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    for refused in [
+        json!({"component":component,"color":[300,0,0]}),
+        json!({"component":component,"color":[0,0]}),
+        json!({"component":component,"color":"not a colour"}),
+        json!({"component":component,"color":{"r":1}}),
+        json!({"component":"missing","color":[1,2,3]}),
+        json!({"component":0,"color":[1,2,3]}),
+    ] {
+        assert!(s.execute("component.set_color", &refused).is_err(), "{refused} is refused");
+    }
+    assert_eq!(own(&s), Some([12, 34, 56]), "a refused call changes nothing");
+}
+
+/// #18115: a finished sketch with its own colour draws its curves in it; without one, in the
+/// finished-sketch colour.
+#[test]
+fn a_sketch_colour_draws_the_finished_sketch_in_it() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 1.);
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+    let own = [92, 161, 230];
+    let drawn = |color| sketch_lines_in_own_color(&sk, &Plane::XY, false, &determined, color, sample);
+    assert!(drawn(Some(own)).iter().all(|l| l.1 == Rgb(own[0], own[1], own[2])));
+    assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
+}
+
+/// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step
+/// through both.
+#[test]
+fn a_sketch_colour_is_set_cleared_undone_and_redone() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"name":"Layout"})).unwrap();
+    s.execute("sketch.line", &json!({"points":[[0,0],[10,0]]})).unwrap();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let own = [230, 92, 161];
+
+    s.execute("sketch.set_color", &json!({"sketch":"Layout","color":"#e65ca1"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("sketch.set_color", &json!({"sketch":"Layout"})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), None);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.sketch_color(sketch), Some(own));
 }

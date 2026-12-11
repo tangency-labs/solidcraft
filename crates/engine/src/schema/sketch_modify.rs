@@ -1,7 +1,7 @@
 //! Contracts and result types for the commands in `cmd/sketch_modify.rs`: `sketch.trim`,
 //! `sketch.trim.path`, `sketch.break`, `sketch.extend`, `sketch.fillet`, the three
 //! `sketch.chamfer.*`, `sketch.offset`, `sketch.offset.break`, `sketch.mirror`, `sketch.move`,
-//! `sketch.scale` and the two `sketch.pattern.*` (#12551).
+//! `sketch.scale`, `sketch.transform` and the two `sketch.pattern.*` (#12551).
 //!
 //! The handlers read their parameters from the raw JSON, so each type here reads its keys by
 //! calling the helpers the handlers call (`params::req_vec2`, `params::vec2_list`,
@@ -30,19 +30,21 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 use solidcraft_doc::Expr;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_sketch::PatternAlignment;
 
 use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
-use super::types::{LengthExpr, Point2, StringList};
+use super::sketch_shapes::Created;
+use super::types::{Direction2, LengthExpr, Move2, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -292,10 +294,51 @@ fn corner_forms(schema: &mut Schema) {
 // ---------------------------------------------------------------------------------------------
 // Trim, break, extend
 
-/// Remove the piece of a curve between the nearest crossings around a point (a curve nothing
-/// crosses goes whole). The cut ends are joined to the curve that cut them. Trimming a line that
-/// has single-line offsets, or one that is such an offset, releases their linked extents into
-/// the dimensions that held them. One undo step.
+/// A point in mm: `[x, y]` on the sketch plane, or `[x, y, z]` in world space (for 3D sketch
+/// curves).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PickPoint {
+    /// On the sketch plane, `[x, y]` in mm.
+    Plane(Vec2),
+    /// In world space, `[x, y, z]` in mm.
+    World(Vec3),
+}
+
+impl PickPoint {
+    fn read_value(v: &Value) -> Option<Self> {
+        if v.as_object().is_some_and(|o| o.contains_key("z")) {
+            params::vec3(v).map(Self::World)
+        } else {
+            params::vec3(v).map(Self::World).or_else(|| params::vec2(v).map(Self::Plane))
+        }
+    }
+
+    fn read(p: &Value, key: &str, msg: &str) -> Read<Option<Self>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(v) => Self::read_value(v).map(Some).ok_or_else(|| msg.to_string()),
+        }
+    }
+}
+
+impl JsonSchema for PickPoint {
+    fn schema_name() -> Cow<'static, str> {
+        "SketchPickPoint".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let p2 = generator.subschema_for::<Point2>();
+        let p3 = generator.subschema_for::<Point3>();
+        json_schema!({
+            "description": "A point in mm: [x, y] on the sketch plane, or [x, y, z] in world space for a 3D sketch curve.",
+            "anyOf": [p2, p3]
+        })
+    }
+}
+
+/// Remove the piece between the nearest boundaries around the pick. Crossings with other curves
+/// and points constrained onto the curve are boundaries. With no boundaries the whole curve goes.
+/// Trimming a curve that has offsets, or a piece of an offset's copy, releases the offset into
+/// the dimensions that held it (#8074). One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = trim_required)]
 pub struct TrimParams {
@@ -303,10 +346,11 @@ pub struct TrimParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub curve: Option<String>,
-    /// A point on the piece to remove, in mm.
+    /// A point on the piece to remove, in mm (`[x, y]` on the sketch plane, or `[x, y, z]` in
+    /// world space for a 3D sketch curve).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
-    pub at: Option<Vec2>,
+    #[schemars(with = "PickPoint")]
+    pub at: Option<PickPoint>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -318,7 +362,7 @@ fn trim_required(schema: &mut Schema) {
 
 impl TrimParams {
     fn read(p: &Value) -> Read<Self> {
-        let at = point(p, "at", "`at` must be a point [x, y]")?;
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?;
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(TrimParams { curve, at, sketch })
@@ -367,7 +411,7 @@ impl TrimPathParams {
     }
 }
 
-/// Split a curve in two or more, at the places other curves cross it (`at`) or at given
+/// Split a curve in two or more, at the boundaries around the pick (`at`) or at given
 /// positions (`points`). At a point where the curve ends and another curve meets, the curve
 /// gets its own end there and the two are no longer joined. One undo step.
 #[derive(Debug, JsonSchema)]
@@ -377,8 +421,9 @@ pub struct BreakParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub curve: Option<String>,
-    /// A point near the place to break, in mm: the curve is split at the crossings either side
-    /// of it. Used when `points` is not given.
+    /// A point on the piece to split out, in mm. Each side ends at the nearest crossing
+    /// or point constrained onto the curve. A drawn 3D line or arc splits at its point over
+    /// this place instead. Used when `points` is not given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
@@ -414,9 +459,9 @@ impl BreakParams {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtendAt {
     /// One curve: a point near the end to extend.
-    End(Vec2),
+    End(PickPoint),
     /// Two curves: one point per curve, naming the end of it to grow.
-    Ends([Vec2; 2]),
+    Ends([PickPoint; 2]),
 }
 
 impl JsonSchema for ExtendAt {
@@ -424,9 +469,9 @@ impl JsonSchema for ExtendAt {
         "ExtendAt".into()
     }
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let at = generator.subschema_for::<Point2>();
+        let at = generator.subschema_for::<PickPoint>();
         json_schema!({
-            "description": "With `curve`: a point near the end to extend, [x, y] in mm. With `curves`: one point per curve, [[x, y], [x, y]].",
+            "description": "With `curve`: a point near the end to extend, [x, y] or [x, y, z] in mm. With `curves`: one point per curve.",
             "anyOf": [at, {"type": "array", "items": at, "minItems": 2, "maxItems": 2}]
         })
     }
@@ -459,7 +504,15 @@ pub struct ExtendParams {
 }
 
 fn extend_required(schema: &mut Schema) {
-    one_of_these(schema, &[&["curve", "at"], &["curves"]]);
+    let single = json!({"$ref": "#/$defs/SketchPickPoint"});
+    let pair = json!({"type": "array", "items": single, "minItems": 2, "maxItems": 2});
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["curve", "at"], "properties": {"at": single}},
+            {"required": ["curves"], "properties": {"at": pair}}
+        ]),
+    );
     schema.insert("not".into(), json!({"required": ["curve", "curves"]}));
 }
 
@@ -477,8 +530,9 @@ impl ExtendParams {
             let at = match p.get("at") {
                 None => None,
                 Some(v) => {
-                    let ends = v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(params::vec2).collect::<Option<Vec<Vec2>>>());
-                    match ends.map(<[Vec2; 2]>::try_from) {
+                    let ends =
+                        v.as_array().filter(|a| a.len() == 2).and_then(|a| a.iter().map(PickPoint::read_value).collect::<Option<Vec<PickPoint>>>());
+                    match ends.map(<[PickPoint; 2]>::try_from) {
                         Some(Ok(two)) => Some(ExtendAt::Ends(two)),
                         _ => return Err("with `curves`, `at` is one point per curve: [[x,y],[x,y]]".to_string()),
                     }
@@ -487,7 +541,7 @@ impl ExtendParams {
             let sketch = sketch_of(p)?;
             return Ok(ExtendParams { curve: None, curves: Some(ids), at, sketch });
         }
-        let at = point(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(ExtendParams { curve, curves: None, at, sketch })
@@ -500,10 +554,12 @@ impl ExtendParams {
 /// Round one or several corners of a sketch with an arc of one radius, tangent to both curves.
 /// The corner is two lines, or a line and an arc, or two arcs, that meet at a point. Two lines
 /// that share no end are first brought to where they meet (the nearer end of a line that stops
-/// short moves there, and a line that runs past is cut there, losing its shorter piece). With
-/// several corners the first arc carries the radius dimension and the rest are equal to it. A
-/// corner that dimensions or constraints measure to stays as a virtual sharp corner on both
-/// curves' extensions. An ellipse's axis line is never a side of a corner. One undo step.
+/// short moves there, and a line that runs past is cut there, losing its shorter piece). Two
+/// circles given as `a` and `b` that cross are cut there alike, each losing its shorter piece,
+/// and both crossings are rounded. With several corners the first arc carries the radius
+/// dimension and the rest are equal to it. A corner that dimensions or constraints measure to
+/// stays as a virtual sharp corner on both curves' extensions. An ellipse's axis line is never a
+/// side of a corner. One undo step.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_required)]
 pub struct FilletParams {
@@ -513,6 +569,10 @@ pub struct FilletParams {
     pub radius: Option<Expr>,
     #[serde(flatten)]
     pub corners: CornerSelection,
+    /// For two parallel lines `a` and `b` that share no end: which end the half circle that joins
+    /// them closes, `start` (default) or `end`, along line `a`'s direction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -530,8 +590,13 @@ impl FilletParams {
             Some(_) => Some(expr(p, "radius").ok_or_else(|| format!("`radius` {}", params::expr_problem(p.get("radius"))))?),
         };
         let corners = CornerSelection::read(p)?;
+        let end = match str_(p, "end") {
+            None => None,
+            Some(e @ ("start" | "end")) => Some(e.to_string()),
+            Some(_) => return Err("`end` must be \"start\" or \"end\"".into()),
+        };
         let sketch = sketch_of(p)?;
-        Ok(FilletParams { radius, corners, sketch })
+        Ok(FilletParams { radius, corners, end, sketch })
     }
 }
 
@@ -704,6 +769,18 @@ pub struct OffsetParams {
     #[serde(default)]
     #[schemars(schema_with = "instances_schema")]
     pub instances: Option<Value>,
+    /// Make the offset curves construction geometry, which is not part of a profile. Default:
+    /// false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// The name of the parameter that holds `distance` and drives the offset. Default: a
+    /// generated name.
+    #[serde(default)]
+    pub param: Option<String>,
+    /// The name of the parameter that holds `distance2`, which it needs. Default: a generated
+    /// name.
+    #[serde(default)]
+    pub param2: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -736,6 +813,15 @@ fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     }
 }
 
+/// `key` as the offset reads a parameter's name: text, and `null` is left out.
+fn name_or_null(p: &Value, key: &str) -> Read<Option<String>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a parameter name (a string)")),
+    }
+}
+
 impl OffsetParams {
     fn read(p: &Value) -> Read<Self> {
         let curves = names(p, "curves")?;
@@ -758,8 +844,11 @@ impl OffsetParams {
         };
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
+        let construction = flag(p, "construction")?;
+        let param = name_or_null(p, "param")?;
+        let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a
@@ -885,7 +974,7 @@ pub struct MoveParams {
     pub entities: Option<Vec<String>>,
     /// The move, `[dx, dy]` in mm. Default: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
+    #[schemars(with = "Move2")]
     pub translate: Option<Vec2>,
     /// The turn, in degrees (a number). Default: 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -902,6 +991,11 @@ pub struct MoveParams {
     /// unchanged. Default: true. Not used with `copy`.
     #[serde(default)]
     pub rotate_constraints: Option<bool>,
+    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines
+    /// and fit-point splines (or their copies) become drawn 3D curves that far off the plane.
+    /// Default: 0.
+    #[serde(default)]
+    pub z: Option<f64>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -913,14 +1007,15 @@ fn move_required(schema: &mut Schema) {
 
 impl MoveParams {
     fn read(p: &Value) -> Read<Self> {
-        let translate = point(p, "translate", "`translate` must be a point [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let angle = number(p, "angle", "`angle` must be finite")?;
         let copy = flag(p, "copy")?;
         let rotate_constraints = flag(p, "rotate_constraints")?;
         let entities = names(p, "entities")?;
         let sketch = sketch_of(p)?;
         let center = point_or_id(p, "center")?;
-        Ok(MoveParams { entities, translate, angle, center, copy, rotate_constraints, sketch })
+        let z = number(p, "z", "`z` must be a distance in mm")?;
+        Ok(MoveParams { entities, translate, angle, center, copy, rotate_constraints, z, sketch })
     }
 }
 
@@ -964,6 +1059,76 @@ impl ScaleParams {
         let entities = names(p, "entities")?;
         let base = point_or_id(p, "base")?;
         Ok(ScaleParams { entities, base, factor, sketch })
+    }
+}
+
+/// Scale, turn and move sketch curves and points in one step: the selection is scaled about
+/// `center`, then turned about it, then moved by `translate`. Circles and arcs scale their radii,
+/// an ellipse takes its axis lines along, and a fixed or projected point cannot move. The
+/// constraints tied to the sketch axes turn with the geometry, and the driving lengths wholly
+/// inside the selection scale with it. One undo step.
+#[derive(Debug, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = transform_required)]
+pub struct TransformParams {
+    /// The curves and points to transform, by id (one id is taken as a list of one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "StringList")]
+    pub entities: Option<Vec<String>>,
+    /// The factor, a number above 1e-9 and below 1e6. Default: 1, which leaves every size as it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub factor: Option<f64>,
+    /// The width factor, along the sketch's X axis, a number above 1e-9 and below 1e6. Default:
+    /// `factor`. With `scale_x` and `scale_y` apart, a circle becomes an ellipse, an ellipse stays
+    /// one and an arc becomes the exact rational spline the stretch makes of it (the relations
+    /// naming them as curves, and any other the stretch breaks, are let go); texts, groups and
+    /// driving dimensions inside the selection are refused and nothing changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub scale_x: Option<f64>,
+    /// The height factor, along the sketch's Y axis, as `scale_x`. Default: `factor`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "factor_schema")]
+    pub scale_y: Option<f64>,
+    /// The turn, in degrees (a number). Default: 0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "angle_schema")]
+    pub angle: Option<f64>,
+    /// What the scale and the turn keep in place: a point [x, y] in mm or a point's id.
+    /// Default: the sketch origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "PointOrId")]
+    pub center: Option<PointOrId>,
+    /// The move, `[dx, dy]` in mm, applied after the scale and the turn. Default: none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Move2")]
+    pub translate: Option<Vec2>,
+    /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+fn transform_required(schema: &mut Schema) {
+    require(schema, "entities");
+}
+
+impl TransformParams {
+    fn read(p: &Value) -> Read<Self> {
+        let factor = match p.get("factor") {
+            None => None,
+            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+        };
+        let axis = |key: &str| match p.get(key) {
+            None => Ok(None),
+            Some(_) => num(p, key).filter(|k| *k > 1e-9 && *k < 1e6).map(Some).ok_or_else(|| format!("`{key}` must be a positive number")),
+        };
+        let (scale_x, scale_y) = (axis("scale_x")?, axis("scale_y")?);
+        let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
+        let entities = names(p, "entities")?;
+        let center = point_or_id(p, "center")?;
+        let sketch = sketch_of(p)?;
+        Ok(TransformParams { entities, factor, scale_x, scale_y, angle, center, translate, sketch })
     }
 }
 
@@ -1012,7 +1177,7 @@ fn direction_vector(p: &Value, key: &str) -> Read<Option<Vec2>> {
         None => Ok(None),
         // `dir2: null` is left out; `dir: null` is refused, as the handler does.
         Some(Value::Null) if key == "dir2" => Ok(None),
-        Some(v) => params::vec2(v).and_then(Vec2::normalized).map(Some).ok_or_else(|| format!("`{key}` must be a finite nonzero vector")),
+        Some(v) => params::direction2(v).and_then(Vec2::normalized).map(Some).ok_or_else(|| format!("`{key}` must be a finite nonzero vector")),
     }
 }
 
@@ -1030,12 +1195,22 @@ fn pattern_id(p: &Value) -> Option<String> {
     str_(p, "pattern").map(str::to_string)
 }
 
-fn alignment_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn alignment_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": "string", "enum": ["left", "center", "right"]})
 }
 
 fn pattern_forms(circular: bool) -> &'static [&'static [&'static str]] {
-    if circular { &[&["pattern"], &["entities", "center", "count"]] } else { &[&["pattern"], &["entities", "count", "spacing"]] }
+    if circular {
+        &[&["pattern"], &["entities", "center", "count"]]
+    } else {
+        &[
+            &["pattern"],
+            &["entities", "count", "spacing"],
+            &["entities", "count", "distance1", "extent1"],
+            &["entities", "spacing", "distance1", "extent1"],
+            &["entities", "count", "distance1", "spacing_list1"],
+        ]
+    }
 }
 
 /// Make copies of sketch curves and points evenly round a centre, as an associative pattern: the
@@ -1135,12 +1310,12 @@ pub struct RectangularPatternParams {
     #[schemars(with = "StringList")]
     pub entities: Option<Vec<String>>,
     /// How many along the first direction, the original included: a whole number from 1 to 500
-    /// or a unitless expression. Left out only with `pattern`.
+    /// or a unitless expression. Left out only with `pattern`, or when `distance1` works it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,
     /// The distance between copies along the first direction, in mm: a number or a length
-    /// expression. Left out only with `pattern`.
+    /// expression. Left out only with `pattern`, or when `distance1` works it out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "spacing_schema")]
     pub spacing: Option<Value>,
@@ -1156,11 +1331,11 @@ pub struct RectangularPatternParams {
     /// The first direction as a vector [x, y] (finite, not zero; it is normalised). Default:
     /// sketch x.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "Point2")]
+    #[schemars(with = "Direction2")]
     pub dir: Option<Vec2>,
     /// The second direction as a vector [x, y]. Default: perpendicular to the first.
     #[serde(default)]
-    pub dir2: Option<Point2>,
+    pub dir2: Option<Direction2>,
     /// A sketch line the first direction follows (a live reference), by id.
     #[serde(default)]
     pub direction: Option<String>,
@@ -1185,12 +1360,91 @@ pub struct RectangularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub reversed2: Option<bool>,
+    /// What sets the copies along the first direction, as a solid Rectangular Pattern's
+    /// distance type does: `count_spacing` (`count` and `spacing`), `count_extent` (`count` copies
+    /// spread evenly over `extent1`), `spacing_extent` (as many copies `spacing` apart as fit in
+    /// `extent1`) or `count_list` (`count` copies with the gaps of `spacing_list1`). The count
+    /// or spacing a type works out is not read. Default: count_spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pattern_distance_schema")]
+    pub distance1: Option<String>,
+    /// The distance from the original to the last copy along the first direction, in mm: a number
+    /// or a length expression, greater than zero. Needed by `count_extent` and `spacing_extent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "extent_schema")]
+    pub extent1: Option<String>,
+    /// The gaps between neighbours along the first direction for `count_list`, each in mm (a
+    /// number or a length expression, greater than zero), used in turn and from the start again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "spacing_list_schema")]
+    pub spacing_list1: Option<Vec<String>>,
+    /// With `spacing_extent`: one more copy exactly at the extent's end when the spacing doesn't
+    /// divide it, so only the last gap is shorter. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub copy_at_end1: Option<bool>,
+    /// What sets the copies along the second direction, as a solid Rectangular Pattern's
+    /// distance type does: `count_spacing` (`count2` and `spacing2`), `count_extent` (`count2` copies
+    /// spread evenly over `extent2`), `spacing_extent` (as many copies `spacing2` apart as fit in
+    /// `extent2`) or `count_list` (`count2` copies with the gaps of `spacing_list2`). The count
+    /// or spacing a type works out is not read. Default: count_spacing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "pattern_distance_schema")]
+    pub distance2: Option<String>,
+    /// The distance from the original to the last copy along the second direction, in mm: a number
+    /// or a length expression, greater than zero. Needed by `count_extent` and `spacing_extent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "extent_schema")]
+    pub extent2: Option<String>,
+    /// The gaps between neighbours along the second direction for `count_list`, each in mm (a
+    /// number or a length expression, greater than zero), used in turn and from the start again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "spacing_list_schema")]
+    pub spacing_list2: Option<Vec<String>>,
+    /// With `spacing_extent`: one more copy exactly at the extent's end when the spacing doesn't
+    /// divide it, so only the last gap is shorter. Default: false.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub copy_at_end2: Option<bool>,
     /// The id of an existing rectangular pattern to edit instead of making a new one.
     #[serde(default)]
     pub pattern: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
+}
+
+fn pattern_distance_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "string", "enum": ["count_spacing", "count_extent", "spacing_extent", "count_list"]})
+}
+
+fn extent_schema(_: &mut SchemaGenerator) -> Schema {
+    number_or_expression("A distance in mm greater than zero: a number or a length expression.")
+}
+
+fn spacing_list_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": "array",
+        "minItems": 1,
+        "maxItems": 500,
+        "items": {"anyOf": [{"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 1e9}, {"type": "string"}]}
+    })
+}
+
+/// Direction `k`'s distance type, extent, spacing list and copy at the end, as the handler reads
+/// them.
+fn pattern_row(p: &Value, k: &str) -> Read<(Option<String>, Option<String>, Option<Vec<String>>, Option<bool>)> {
+    let key = |what: &str| format!("{what}{k}");
+    let distance = crate::cmd::pattern_distance_param(p, &key("distance"), "").map_err(message)?;
+    let extent = crate::cmd::pattern_length_param(p, &key("extent"), "").map_err(message)?;
+    let list = crate::cmd::pattern_spacing_list_param(p, &key("spacing_list"), "").map_err(message)?;
+    let copy_at_end = reversal(p, &key("copy_at_end"))?;
+    Ok((
+        p.get(key("distance").as_str()).filter(|v| !v.is_null()).map(|_| distance.as_str().to_string()),
+        extent,
+        p.get(key("spacing_list").as_str()).filter(|v| !v.is_null()).map(|_| list),
+        copy_at_end,
+    ))
 }
 
 fn spacing_schema(_: &mut SchemaGenerator) -> Schema {
@@ -1209,13 +1463,15 @@ impl RectangularPatternParams {
         let count2 = pattern_count(p, "count2")?;
         let spacing2 = quantity(p, "spacing2", "`spacing2` must be finite")?;
         let dir = direction_vector(p, "dir")?;
-        let dir2 = direction_vector(p, "dir2")?.map(Point2);
+        let dir2 = direction_vector(p, "dir2")?.map(Direction2);
         let direction = direction_line(p, "direction")?;
         let direction2 = direction_line(p, "direction2")?;
         let alignment_first = alignment(p, "alignment")?;
         let alignment_second = alignment(p, "alignment2")?;
         let reversed = reversal(p, "reversed")?;
         let reversed2 = reversal(p, "reversed2")?;
+        let (distance1, extent1, spacing_list1, copy_at_end1) = pattern_row(p, "1")?;
+        let (distance2, extent2, spacing_list2, copy_at_end2) = pattern_row(p, "2")?;
         let pattern = pattern_id(p);
         let sketch = sketch_of(p)?;
         Ok(RectangularPatternParams {
@@ -1232,6 +1488,14 @@ impl RectangularPatternParams {
             alignment2: alignment_second,
             reversed,
             reversed2,
+            distance1,
+            extent1,
+            spacing_list1,
+            copy_at_end1,
+            distance2,
+            extent2,
+            spacing_list2,
+            copy_at_end2,
             pattern,
             sketch,
         })
@@ -1252,6 +1516,7 @@ read_params!(
     MirrorParams,
     MoveParams,
     ScaleParams,
+    TransformParams,
     CircularPatternParams,
     RectangularPatternParams,
 );
@@ -1288,6 +1553,10 @@ pub enum TrimOutcome {
         /// Single-line offsets whose linked extents the trim released.
         #[serde(skip_serializing_if = "Vec::is_empty")]
         offset_released: Vec<String>,
+        /// The projected curve the kept piece follows when the model changes: the trim cut a live
+        /// copy of it and the curve itself stays, hidden, in its link.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        follows: Option<String>,
     },
 }
 
@@ -1303,6 +1572,14 @@ impl TrimOutcome {
         }
         self
     }
+
+    /// The outcome with the projected curve the kept piece follows.
+    pub fn following(mut self, source: Option<String>) -> Self {
+        if let TrimOutcome::Trimmed { follows, .. } = &mut self {
+            *follows = source;
+        }
+        self
+    }
 }
 
 /// What `sketch.trim` returns.
@@ -1312,6 +1589,9 @@ pub struct TrimResult {
     pub result: TrimOutcome,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1331,6 +1611,9 @@ pub struct TrimPathResult {
     /// `true` for a `dry_run`, which changed nothing; left out otherwise.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dry_run: Option<bool>,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1343,6 +1626,12 @@ pub struct BreakResult {
     pub curves: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
+    /// The projected curve the pieces follow when the model changes (it stays, hidden, in its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1356,6 +1645,10 @@ pub struct ExtendResult {
     pub moved: String,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// The projected curve the extended copy follows when the model changes (it stays, hidden, in
+    /// its link).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follows: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1370,13 +1663,22 @@ pub struct FilletResult {
     /// others equal to it.
     pub constraints: Vec<String>,
     /// The parameter that holds the radius.
-    pub param: String,
+    pub param: Option<String>,
+    /// A sheet sketch keeps its radius expression without making a model parameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
     /// The points of corners kept as virtual sharp corners.
     pub virtual_corners: Vec<String>,
     /// The constraints and dimensions that moved to a virtual corner.
     pub moved_to_virtual_corner: Vec<String>,
+    /// The offsets whose corners were cut, released into ordinary curves: their curve ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offset_released: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1391,8 +1693,14 @@ pub struct ChamferResult {
     pub virtual_corners: Vec<String>,
     /// The constraints and dimensions that moved to a virtual corner.
     pub moved_to_virtual_corner: Vec<String>,
+    /// The offsets whose corners were cut, released into ordinary curves: their curve ids.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offset_released: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1405,8 +1713,7 @@ pub struct OffsetSide {
     pub distance: f64,
     /// The curves it made.
     pub curves: Vec<String>,
-    /// The parameter that drives it; `null` for a trimmed offset, which is not linked to its
-    /// source and has no distance to drive.
+    /// The parameter that drives it; `null` when this side has no distance of its own.
     pub param: Option<String>,
     /// Which instance it belongs to, counting from 1.
     pub instance: usize,
@@ -1426,8 +1733,8 @@ pub struct OffsetResult {
     pub sketch: Value,
     /// Each side of each instance.
     pub sides: Vec<OffsetSide>,
-    /// The parameter that drives the primary distance; `null` when only trimmed offsets were
-    /// made.
+    /// The parameter that drives the primary distance; `null` when the offset made no
+    /// distance of its own.
     pub param: Option<String>,
     /// How many instances were made.
     pub instances: usize,
@@ -1438,10 +1745,9 @@ pub struct OffsetResult {
     /// or several instances each side of `sides` has its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub association: Option<String>,
-    /// Set when a distance that names a parameter drives nothing, because the offset was trimmed
-    /// and so is not linked to its source (#12294).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub warning: Option<String>,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1472,6 +1778,9 @@ pub struct MirrorResult {
     pub constraints: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1482,8 +1791,18 @@ pub struct MirrorResult {
 pub struct MoveResult {
     /// The curves moved, or with `copy` the copies made, by id.
     pub curves: Vec<String>,
+    /// The constraints tying the moved geometry to what stays that the move let go, as
+    /// `{id, kind}`.
+    pub released: Vec<Value>,
+    /// The parallel and perpendicular relations a rotation put in place of the horizontal and
+    /// vertical ones it could not keep, as `{id, kind}`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<Value>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1494,6 +1813,21 @@ pub struct MoveResult {
 pub struct ScaleResult {
     /// The curves scaled, by id (an ellipse's axes come with it).
     pub curves: Vec<String>,
+    /// The sketch's solve: `{solved, dof}`.
+    pub sketch: Value,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `sketch.transform` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TransformResult {
+    /// The curves that moved, by id (an ellipse's axes come with it).
+    pub curves: Vec<String>,
+    /// The constraints tying the transformed geometry to what stays that the transform let go,
+    /// as `{id, kind}`.
+    pub released: Vec<Value>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -1512,13 +1846,15 @@ pub struct PatternResult {
     pub curves: Vec<String>,
     /// The constraints of every instance.
     pub constraints: Vec<String>,
+    /// A rectangular pattern's spacing dimensions, one for each direction set by count and
+    /// spacing with a copy along it: `sketch.toggle_driven` lets other constraints set it.
+    pub dimensions: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
+    /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created: Option<Created>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_modify_tests.rs"]
-mod tests;

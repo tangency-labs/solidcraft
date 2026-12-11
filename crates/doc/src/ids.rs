@@ -9,24 +9,89 @@
 //!   use and drawn again when it is one. [`IdSource::seeded`] gives the same ids for the same
 //!   seed, for tests and replays, and still a new one in a file that seed made;
 //!   [`IdSource::from_entropy`] is what a session uses.
-//! - In a file an id is 13 characters of Crockford's base32, lowercase: digits and letters without
-//!   i, l, o and u, the first `0` to `f` (`0000000000001`, `fzzzzzzzzzzzz`). [`encode`] writes it
-//!   and [`decode`] reads only that spelling, so an id has one form in a file's text. A field
-//!   holding an id says `#[serde(with = "crate::ids")]`.
+//! - In a file an id is 13 characters of Crockford's base32, lowercase: [`encode`] writes it and
+//!   [`decode`] reads only that spelling ([`solidcraft_geom::ids`], where data the geometry crate
+//!   defines can use it too). A field holding a 64-bit id says `#[serde(with = "crate::ids")]`.
+//! - A design object's id is moving to 128 bits, unique across all designs: [`ObjectId`]. A
+//!   session takes a new one from [`new_object_id`], tests and replays from
+//!   [`IdSource::next_object`].
 
 use std::collections::BTreeSet;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Deserializer, Serializer};
+pub use solidcraft_geom::ids::{ID_CHARS, decode, deserialize, encode, serialize};
 
 use crate::{DocError, Result};
 
-/// The characters of an id in a file: 64 bits in 5-bit digits, the first holding the top four.
-pub const ID_CHARS: usize = 13;
-/// Crockford's base32 digits, lowercase.
-const DIGITS: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
+mod object;
+pub use object::{NotAnId, ObjectId};
+
+/// `#[serde(with = "crate::ids::option")]`: a field holding an id, or nothing.
+pub mod option {
+    use serde::de::Error;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(id: &Option<u64>, s: S) -> std::result::Result<S::Ok, S::Error> {
+        id.map(super::encode).serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+        let read = |text: String| super::decode(&text).ok_or_else(|| D::Error::custom(format!("`{text}` is not an id")));
+        Option::<String>::deserialize(d)?.map(read).transpose()
+    }
+}
+
+/// One 128-bit process epoch, shared by document identities and history tokens.
+fn process_epoch() -> &'static str {
+    static RUN: OnceLock<String> = OnceLock::new();
+    RUN.get_or_init(|| {
+        let started = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+        let first = RandomState::new().hash_one(started);
+        let second = RandomState::new().hash_one((started, first));
+        format!("{first:016x}{second:016x}")
+    })
+}
+
+/// A design identity: one random run identity followed by a process-wide serial.
+/// Kept by the open session; opening a design again creates a fresh identity.
+pub fn new_document_id() -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    format!("{}-{}", process_epoch(), NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+/// The shared revision allocator used by committed states and design observations.
+/// The counter is outside undo snapshots and document files. Its numeric values
+/// alone are process-local observations; opaque plugin tokens include the epoch.
+pub fn next_design_revision() -> u64 {
+    static NEXT: OnceLock<AtomicU64> = OnceLock::new();
+    NEXT.get_or_init(|| {
+        let seed = IdSource::from_entropy().seed();
+        // Keep revisions exactly representable by JSON clients, with another
+        // 2^52 increments available before reaching JavaScript's integer limit.
+        AtomicU64::new((seed & ((1_u64 << 52) - 1)).max(1))
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
+
+/// A committed state names both the process epoch and one generation from the
+/// existing shared allocator. The session keeps it outside authored documents
+/// and undo snapshots, including when generations overlap across runs.
+pub fn new_design_revision() -> String {
+    format!("{}:{}", process_epoch(), next_design_revision())
+}
+
+/// A new object id from the operating system's random source, as a version 4 UUID is made. It is
+/// not checked against the ids in use: 122 random bits make a clash between any two of the ids
+/// all designs will ever hold far less likely than a failing disk.
+pub fn new_object_id() -> Result<ObjectId> {
+    let mut bytes = [0u8; 16];
+    getrandom::getrandom(&mut bytes).map_err(|e| DocError::Invalid(format!("no random source for a new id: {e}")))?;
+    Ok(ObjectId::from_random_bits(u128::from_be_bytes(bytes)))
+}
+
 /// splitmix64's step: odd, so the state passes every `u64` before it comes round again.
 const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 
@@ -51,12 +116,33 @@ impl IdSource {
         IdSource::seeded(RandomState::new().hash_one((nanos, MADE.fetch_add(1, Ordering::Relaxed))))
     }
 
+    /// Where the source stands: [`IdSource::seeded`] with it gives the ids this one gives next
+    /// (a replay's start).
+    pub fn seed(&self) -> u64 {
+        self.state
+    }
+
     /// The next id that isn't 0 and isn't `in_use`. A run never draws a number twice, so at most
     /// one draw per id in use, and one 0, come before a free one.
     pub fn next(&mut self, in_use: &BTreeSet<u64>) -> Result<u64> {
         for _ in 0..in_use.len().saturating_add(2) {
             let id = self.draw();
             if id != 0 && !in_use.contains(&id) {
+                return Ok(id);
+            }
+        }
+        Err(DocError::Invalid("no free id".into()))
+    }
+
+    /// The next new [`ObjectId`] that isn't `in_use`, for tests and replays: two draws give its
+    /// 128 bits, and [`ObjectId::from_random_bits`] sets its UUID version 4 bits. Unlike
+    /// [`new_object_id`] it checks the ids in use, because a seed gives the same ids every time:
+    /// a file that seed made already holds them.
+    pub fn next_object(&mut self, in_use: &BTreeSet<ObjectId>) -> Result<ObjectId> {
+        for _ in 0..in_use.len().saturating_add(2) {
+            let high = u128::from(self.draw());
+            let id = ObjectId::from_random_bits((high << 64) | u128::from(self.draw()));
+            if !in_use.contains(&id) {
                 return Ok(id);
             }
         }
@@ -73,32 +159,6 @@ impl IdSource {
     }
 }
 
-/// `id` as a file writes it: [`ID_CHARS`] base32 digits, the most significant first.
-pub fn encode(id: u64) -> String {
-    (0..ID_CHARS).rev().map(|k| DIGITS.get(((id >> (5 * k)) & 31) as usize).map_or('0', |&d| char::from(d))).collect()
-}
-
-/// The id `text` writes, if it is one in [`encode`]'s spelling: anything else, 0 included, is not.
-pub fn decode(text: &str) -> Option<u64> {
-    if text.len() != ID_CHARS {
-        return None;
-    }
-    // A first digit above `f` overflows the 64 bits.
-    let id = text.bytes().try_fold(0u64, |id, b| id.checked_mul(32)?.checked_add(DIGITS.iter().position(|&d| d == b)? as u64))?;
-    (id != 0).then_some(id)
-}
-
-/// serde's `with` for an id field: written as [`encode`] writes it, read as [`decode`] reads it.
-pub fn serialize<S: Serializer>(id: &u64, s: S) -> std::result::Result<S::Ok, S::Error> {
-    s.serialize_str(&encode(*id))
-}
-
-/// See [`serialize`].
-pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
-    let text = String::deserialize(d)?;
-    decode(&text).ok_or_else(|| serde::de::Error::custom(format!("an id is {ID_CHARS} characters of lowercase Crockford base32, not all 0")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,53 +167,29 @@ mod tests {
         BTreeSet::new()
     }
 
-    /// Every boundary of the spelling: 1, the last value of one digit and the first of two, the
-    /// top digit alone and the largest id, and splitmix64's first output for seed 0.
+    /// Tracking uses one shared revision source without becoming authored data.
     #[test]
-    fn an_id_is_written_as_13_digits_and_read_back() {
-        let pinned = [
-            (1, "0000000000001"),
-            (31, "000000000000z"),
-            (32, "0000000000010"),
-            (1 << 60, "1000000000000"),
-            (u64::MAX, "fzzzzzzzzzzzz"),
-            (0xe220_a839_7b1d_cdaf, "e485875xhvkdf"),
-        ];
-        for (id, text) in pinned {
-            assert_eq!((encode(id), decode(text)), (text.to_string(), Some(id)), "{id:#x}");
-        }
+    fn design_tracking_tokens_are_unique_and_absent_from_documents() {
+        assert_ne!(new_document_id(), new_document_id());
+        let first = new_design_revision();
+        assert_ne!(first, new_design_revision());
+        let (epoch, generation) = first.split_once(':').unwrap();
+        assert_eq!(epoch.len(), 32);
+        assert!(epoch.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(generation.parse::<u64>().is_ok());
+        let document = crate::Document::new("Tracking");
+        let value: serde_json::Value = serde_json::from_str(&document.to_json()).unwrap();
+        assert!(value.get("document_id").is_none() && value.get("revision").is_none());
+        assert_eq!(crate::Document::from_json(&document.to_json()).unwrap(), document);
+    }
+
+    /// Every id a source gives is written and read back as itself.
+    #[test]
+    fn a_sources_ids_are_written_and_read_back() {
         let mut source = IdSource::seeded(1);
         for _ in 0..10_000 {
             let id = source.next(&none()).unwrap();
             assert_eq!(decode(&encode(id)), Some(id), "{id:#x}");
-        }
-    }
-
-    /// Only [`encode`]'s spelling is an id: the wrong length, 0, a first digit past `f`, capitals
-    /// (case-sensitive, so an id has one spelling to search for), the letters Crockford leaves
-    /// out, and anything not ASCII.
-    #[test]
-    fn only_the_written_spelling_is_an_id() {
-        let not_ids = [
-            "",
-            "000000000001",
-            "00000000000001",
-            "0000000000000",
-            "g000000000000",
-            "zzzzzzzzzzzzz",
-            "Fzzzzzzzzzzzz",
-            "000000000000A",
-            "000000000000i",
-            "000000000000l",
-            "000000000000o",
-            "000000000000u",
-            "00000000000é",
-            "000000000000-",
-            " 000000000001",
-            "000000000001\n",
-        ];
-        for text in not_ids {
-            assert_eq!(decode(text), None, "{text:?}");
         }
     }
 
@@ -184,6 +220,32 @@ mod tests {
         let before_zero = 0u64.wrapping_sub(GAMMA);
         assert_eq!(IdSource::seeded(before_zero).draw(), 0);
         assert_eq!(IdSource::seeded(before_zero).next(&none()).unwrap(), IdSource::seeded(0).draw());
+    }
+
+    /// A seed gives the same 128-bit ids every time, made of its splitmix64 draws in pairs (seed
+    /// 0's published first two outputs, with the version and variant bits set); a run gives no id
+    /// twice, and a taken id is drawn again.
+    #[test]
+    fn a_seeded_source_gives_object_ids_in_pairs_of_draws() {
+        let first = IdSource::seeded(0).next_object(&BTreeSet::new()).unwrap();
+        assert_eq!(format!("{:032x}", first.bits()), "e220a8397b1d4daf ae789e6aa1b965f4".replace(' ', ""));
+        let run = |seed| {
+            let mut source = IdSource::seeded(seed);
+            (0..10_000).map(|_| source.next_object(&BTreeSet::new()).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(7), run(7));
+        assert_ne!(run(7), run(8));
+        assert_eq!(run(7).into_iter().collect::<BTreeSet<_>>().len(), 10_000);
+        let taken: BTreeSet<ObjectId> = run(7).into_iter().take(1).collect();
+        assert_eq!(IdSource::seeded(7).next_object(&taken).unwrap(), run(7)[1]);
+    }
+
+    /// Ids from the random source are new each time and carry the version 4 bits.
+    #[test]
+    fn new_object_ids_are_random_version_4_uuids() {
+        let ids: BTreeSet<ObjectId> = (0..1_000).map(|_| new_object_id().unwrap()).collect();
+        assert_eq!(ids.len(), 1_000);
+        assert!(ids.iter().all(|id| (id.bits() >> 76) & 0xf == 4 && (id.bits() >> 62) & 0x3 == 2 && id.number().is_none()));
     }
 
     /// Two sources made together still give different ids.

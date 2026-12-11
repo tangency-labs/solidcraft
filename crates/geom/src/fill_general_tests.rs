@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 const TOL: f64 = 1e-5;
@@ -16,10 +17,10 @@ fn spec(points: &[Vec3]) -> FillSpec<'_> {
 
 /// The radial and tangential unit vectors of a cylinder about z at angle `a`.
 fn radial(a: f64) -> Vec3 {
-    Vec3::new(a.cos(), a.sin(), 0.0)
+    Vec3::new(a.det_cos(), a.det_sin(), 0.0)
 }
 fn around(a: f64) -> Vec3 {
-    Vec3::new(-a.sin(), a.cos(), 0.0)
+    Vec3::new(-a.det_sin(), a.det_cos(), 0.0)
 }
 
 /// The open end of a tube about z (radius `r`, its wall below z = 0), one side: G1 (or G2) to
@@ -74,7 +75,7 @@ fn a_tube_end_capped_g1_meets_the_wall_and_rises_over_it() {
         // The middle rises over the rim (the cap leaves the wall upwards).
         let mid = at(&f.surface, 0.5, 0.5);
         eprintln!("the cap's middle: {mid:?}");
-        assert!(mid.z > 2.0 && mid.x.hypot(mid.y) < 1.0, "{mid:?}");
+        assert!(mid.z > 2.0 && mid.x.det_hypot(mid.y) < 1.0, "{mid:?}");
     }
 }
 
@@ -148,10 +149,17 @@ fn a_planar_polygon_is_its_plane_and_a_point_lifts_it() {
 #[test]
 fn hostile_loops_and_specs_are_refused() {
     let ok = |s: &FillSpec| fill_general(1, &mut tube_end(10.0, false), s);
-    for (tol, angle, crown) in
-        [(0.0, ANGLE, 0.0), (f64::NAN, ANGLE, 0.0), (TOL, -1.0, 0.0), (TOL, ANGLE, f64::NAN), (TOL, ANGLE, -0.95), (TOL, ANGLE, 1e300)]
-    {
-        assert!(ok(&FillSpec { tol, angle_tol: angle, crown, points: &[] }).is_err(), "{tol} {angle} {crown}");
+    for bad in [0.0, -0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for (tol, angle_tol) in [(bad, ANGLE), (TOL, bad)] {
+            let result = ok(&FillSpec { tol, angle_tol, crown: 0.0, points: &[] });
+            assert!(
+                matches!(result, Err(SplineError::Invalid(ref message)) if message == "the fill tolerances must be positive"),
+                "tol={tol:?}, angle_tol={angle_tol:?}: {result:?}"
+            );
+        }
+    }
+    for crown in [f64::NAN, -0.95, 1e300] {
+        assert!(ok(&FillSpec { crown, ..spec(&[]) }).is_err(), "{crown}");
     }
     assert!(ok(&spec(&[Vec3::new(f64::NAN, 0.0, 0.0)])).is_err());
     assert!(ok(&spec(&vec![Vec3::ZERO; MAX_FILL_POINTS + 1])).is_err());
@@ -182,7 +190,7 @@ fn hostile_loops_and_specs_are_refused() {
             .iter()
             .map(|t| {
                 let a = t * TAU;
-                Station { p: Vec3::new(10.0 * a.sin(), 5.0 * (2.0 * a).sin(), 0.0), up: Vec3::Z, across: None, corner: false, clash: false }
+                Station { p: Vec3::new(10.0 * a.det_sin(), 5.0 * (2.0 * a).det_sin(), 0.0), up: Vec3::Z, across: None, corner: false, clash: false }
             })
             .collect())
     };

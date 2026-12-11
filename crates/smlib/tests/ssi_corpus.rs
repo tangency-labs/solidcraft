@@ -538,8 +538,8 @@ fn runner_output(
     b: &solidcraft_smlib::ssi::Surface,
     ms: f64,
 ) -> Outcome {
+    use solidcore_ops::eval_curve::ExactCurve;
     use solidcore_record::brep::Curve2;
-    use solidcraft_geom::brep::eval::CurveEval;
     use solidcraft_smlib::ssi::{CurveType, Surface};
     let r = match r {
         Ok(r) => r,
@@ -552,7 +552,7 @@ fn runner_output(
     let on = |c: &Option<Curve2>, s: &Surface| -> (Vec<[f64; 2]>, Vec<V3>) {
         let Some(c) = c else { return (Vec::new(), Vec::new()) };
         let Some(ivl) = c.interval() else { return (Vec::new(), Vec::new()) };
-        params(ivl).filter_map(|t| solidcraft_geom::brep::pcurve::eval(c, t)).filter_map(|q| s.evaluate(q[0], q[1]).ok().map(|p| (q, p))).unzip()
+        params(ivl).filter_map(|t| solidcore_ops::pcurve::eval(c, t)).filter_map(|q| s.evaluate(q[0], q[1]).ok().map(|p| (q, p))).unzip()
     };
     let mut curves = Vec::new();
     for c in r.curves {
@@ -566,7 +566,7 @@ fn runner_output(
             CurveType::NearTangent => "NEAR_TANGENT",
             CurveType::RegionBoundary => "REGION_BOUNDARY",
         };
-        let xyz = match CurveEval::new(&c.curve) {
+        let xyz = match ExactCurve::read(&c.curve) {
             Ok(e) => params(c.interval).filter_map(|t| e.point(t)).map(|p| [p.x, p.y, p.z]).collect(),
             Err(e) => return Outcome::Crashed(format!("an intersection curve: {e}")),
         };
@@ -620,7 +620,8 @@ fn global_intersect_scores() -> Vec<Score> {
 /// solidcore passes exactly the cases [`GSI_1E6_PASS`] lists: a case that starts passing is
 /// added there, one that stops is a regression. The self-crossing curves (Viviani's figure eight,
 /// the crossing loops) are split at their crossings since solidcore's
-/// `ssi_split_curves_at_singular_points` (tangency-labs/solidcore#2110).
+/// singular-point split (WR-77; once the opt-in `ssi_split_curves_at_singular_points`,
+/// tangency-labs/solidcore#2110).
 #[test]
 fn solidcore_global_intersect_at_1e_6() {
     let scores = global_intersect_scores();

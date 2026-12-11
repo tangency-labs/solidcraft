@@ -45,9 +45,10 @@ pub struct ParamAddParams {
     #[serde(default, deserialize_with = "expression")]
     #[schemars(schema_with = "expression_schema")]
     pub value: Option<Value>,
-    /// The unit: `mm`, `cm`, `m`, `in`, `ft`, `deg`, `rad`, `""` (no unit) or `text` (a text
-    /// parameter, whose expression is its text). Default: the expression's own unit, a length
-    /// in the design's units.
+    /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
+    /// docs/book/src/guide/parameters.md), `""` (no unit) or `text` (a text parameter, whose
+    /// expression is its text, or a words expression it is built from, such as
+    /// `'STRIP-' + number(k, 0)`). Default: the expression's own unit, a length in the design's units.
     #[serde(default)]
     pub unit: Option<String>,
     /// A note to show with it.
@@ -108,6 +109,22 @@ fn new_name<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
         Value::String(name) => Ok(name),
         _ => Err(D::Error::custom(whole("`new_name` is required"))),
     }
+}
+
+/// Give a driven dimension that has no name one, so it is listed as a parameter (#25214). Works
+/// outside sketch editing. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamNameDrivenParams {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The driven dimension's constraint id.
+    #[schemars(length(min = 1))]
+    pub constraint: String,
+    /// The name to give it, as for a new parameter. Spaces at either end are dropped.
+    #[serde(deserialize_with = "param_name")]
+    #[schemars(length(min = 1))]
+    pub name: String,
 }
 
 /// Delete a user parameter. It's refused while an expression, a feature input or a dimension
@@ -237,8 +254,8 @@ pub enum AddedValue {
     Number {
         /// Its unit; `""` for none.
         unit: Option<String>,
-        /// Its value in mm for a length and degrees for an angle, as in every reply; `null` if
-        /// it can't be worked out.
+        /// Its value in mm for a length, degrees for an angle, g for a mass, mm³ for a volume and
+        /// mm² for an area, as in every reply; `null` if it can't be worked out.
         value: Option<f64>,
         /// Its value in its own unit; `null` if it can't be worked out.
         display_value: Option<f64>,
@@ -264,6 +281,20 @@ pub struct ParamRenamed {
 pub struct ParamDeleted {
     /// The deleted parameter's name.
     pub deleted: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `parameters.name_driven` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamDrivenNamed {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The driven dimension's constraint id.
+    pub constraint: String,
+    /// The name it now has.
+    pub name: String,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -352,7 +383,8 @@ pub struct ParamChangeKeys {
     #[schemars(with = "String", length(min = 1))]
     pub name: Option<String>,
     /// The new value: a number, or an expression as text (`25 mm`, `W / 2`). A text
-    /// parameter's expression is its text, quotes round it optional. `name = value` renames
+    /// parameter's expression is its text, quotes round it optional, or a words expression it is
+    /// built from (`'STRIP-' + number(k, 0)`). `name = value` renames
     /// the parameter to `name` and sets the value (or sets `name` when the value is just
     /// `name`). Needed unless `new_name`, `favorite` or `comment` is given.
     #[serde(default, deserialize_with = "expression")]
@@ -362,8 +394,9 @@ pub struct ParamChangeKeys {
     #[serde(default, deserialize_with = "expression")]
     #[schemars(schema_with = "expression_schema")]
     pub value: Option<Value>,
-    /// The unit: `mm`, `cm`, `m`, `in`, `ft`, `deg`, `rad`, `""` (no unit) or `text`. Default:
-    /// the parameter's own, or for a new one its value's unit, a length in the design's units.
+    /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
+    /// docs/book/src/guide/parameters.md), `""` (no unit) or `text`. Default: the parameter's own,
+    /// or for a new one its value's kind's unit, a length in the design's units.
     #[serde(default, deserialize_with = "unit_text")]
     pub unit: Option<String>,
     /// A note to show with the parameter.
@@ -511,9 +544,25 @@ pub struct FailedFeature {
 }
 
 impl FailedFeature {
+    /// A failed sketch solve can retain its previous geometry and have a warning
+    /// instead of a feature error. Include it in rebuild diagnostics as well.
+    pub(crate) fn message(r: &solidcraft_doc::FeatureResult) -> Option<String> {
+        if let Some(error) = &r.error {
+            return Some(error.clone());
+        }
+        if r.skipped || r.stale {
+            return None;
+        }
+        let sketch = r.state.sketch(r.id)?;
+        if sketch.report.ok() {
+            return None;
+        }
+        Some(r.warning.clone().unwrap_or_else(|| sketch.report.failure(|f| format!("sketch constraints could not be satisfied ({f})"))))
+    }
+
     /// The features of `results` that failed.
     pub fn of(results: &[solidcraft_doc::FeatureResult]) -> Vec<FailedFeature> {
-        results.iter().filter_map(|r| r.error.as_ref().map(|e| FailedFeature { feature: r.name.clone(), error: e.clone() })).collect()
+        results.iter().filter_map(|r| Self::message(r).map(|error| FailedFeature { feature: r.name.clone(), error })).collect()
     }
 }
 
@@ -560,8 +609,8 @@ pub enum ParamChangedBody {
     },
     /// Several parameters were set (`changes`).
     Many {
-        /// Each changed parameter's value, in mm for a length and degrees for an angle; `null`
-        /// where it can't be worked out.
+        /// Each changed parameter's value, in mm for a length, degrees for an angle, g for a mass,
+        /// mm³ for a volume and mm² for an area; `null` where it can't be worked out.
         changed: BTreeMap<String, Option<f64>>,
         /// How many features were rebuilt.
         recomputed: usize,
@@ -597,8 +646,8 @@ pub struct ParamChangedOne {
     /// A text parameter's text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// Its value in mm for a length and degrees for an angle, as in every reply; `null` if it
-    /// can't be worked out.
+    /// Its value in mm for a length, degrees for an angle, g for a mass, mm³ for a volume and mm²
+    /// for an area, as in every reply; `null` if it can't be worked out.
     pub value: Option<f64>,
     /// Its value in its own unit; `null` if it can't be worked out.
     pub display_value: Option<f64>,
@@ -618,8 +667,9 @@ pub struct ParamListKeys {
     /// Only the favourites. When true, `filter` isn't read. Default: false.
     #[serde(default, deserialize_with = "list_favorites")]
     pub favorites: Option<bool>,
-    /// Which parameters, ignoring case: `all`, `user`, `sketch` (dimensions), `feature` (inputs),
-    /// `model` (every one but the user's) or `favorites`. Anything else lists all. Default: all.
+    /// Which parameters, ignoring case: `all`, `user`, `sketch` (dimensions), `driven` (read-only
+    /// driven sketch dimensions), `feature` (inputs), `model` (every one but the user's) or
+    /// `favorites`. Anything else lists all. Default: all.
     #[serde(default, deserialize_with = "list_filter")]
     pub filter: Option<String>,
 }
@@ -667,20 +717,21 @@ pub struct ParameterRow {
     pub expression: String,
     /// Its unit; `""` for none, `text` for a text parameter.
     pub unit: String,
-    /// Its value in mm for a length and degrees for an angle, whatever its own unit; `null` if
-    /// it can't be worked out (a text parameter has none).
+    /// Its value in mm for a length, degrees for an angle, g for a mass, mm³ for a volume and mm²
+    /// for an area, whatever its own unit; `null` if it can't be worked out (a text parameter has
+    /// none).
     pub value: Option<f64>,
     /// Its value in its own unit, as the Parameters window shows it.
     pub display_value: Option<f64>,
     /// Why it can't be worked out, when it can't.
     pub error: Option<String>,
     pub comment: String,
-    /// `user`, `sketch` (a dimension) or `feature` (a feature's named input).
+    /// `user`, `sketch` (a dimension), `driven` (a read-only driven sketch dimension) or `feature` (a feature's named input).
     pub source: String,
-    /// For a feature input: the feature.
+    /// For a feature input or driven dimension: the feature or sketch name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
-    /// For a feature input: the input's label.
+    /// For a feature input or driven dimension: the input's label.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
     pub favorite: bool,
@@ -691,6 +742,9 @@ pub struct ParameterRow {
     /// A text parameter's text.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// True for read-only evaluated parameters (such as driven sketch dimensions).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
 }
 
 impl From<ParamRow> for ParameterRow {
@@ -710,6 +764,7 @@ impl From<ParamRow> for ParameterRow {
             uses: r.uses,
             used_by: r.used_by,
             text: r.text,
+            read_only: r.read_only,
         }
     }
 }
@@ -754,10 +809,19 @@ pub enum ParameterUser {
     /// A joint's offset, angle or value, or a motion link's gear, rack or screw length (`input`
     /// says which).
     Joint { joint: u64, name: String, input: String },
+    /// A component's quantity in bills of materials (its `bom_quantity`).
+    Quantity { component: u64, name: String },
     /// A sheet metal or plastic rule's value (`kind` says which, `field` which value).
     Rule { kind: String, name: String, field: String },
     /// The plane a canvas lies on (`input` is its label, e.g. `Offset`).
     Canvas { canvas: u64, name: String, input: String },
+    /// The plane a mirrored occurrence is placed across (`input` is its label, e.g. `Offset`).
+    Mirror { occurrence: u64, name: String, input: String },
+    /// An occurrence moved by an expression (`input` names the axis, e.g. `translate y`).
+    Occurrence { occurrence: u64, name: String, input: String },
+    /// A part number built from an expression (its `part_number_expression`): a component's, or
+    /// the design's own (component 0).
+    PartNumber { component: u64, name: String },
 }
 
 impl From<ParamUser> for ParameterUser {
@@ -768,8 +832,12 @@ impl From<ParamUser> for ParameterUser {
             ParamUser::Dimension { feature, name, constraint } => ParameterUser::Dimension { feature, name, constraint },
             ParamUser::Configuration { row, column } => ParameterUser::Configuration { row, column },
             ParamUser::Joint { joint, name, input } => ParameterUser::Joint { joint, name, input },
+            ParamUser::Quantity { component, name } => ParameterUser::Quantity { component, name },
             ParamUser::Rule { kind, name, field } => ParameterUser::Rule { kind, name, field },
             ParamUser::Canvas { canvas, name, input } => ParameterUser::Canvas { canvas, name, input },
+            ParamUser::Mirror { occurrence, name, input } => ParameterUser::Mirror { occurrence, name, input },
+            ParamUser::Occurrence { occurrence, name, input } => ParameterUser::Occurrence { occurrence, name, input },
+            ParamUser::PartNumber { component, name } => ParameterUser::PartNumber { component, name },
         }
     }
 }
@@ -938,13 +1006,14 @@ pub struct ExprEvaluateKeys {
     #[serde(default, deserialize_with = "evaluate_expression", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ExpressionText")]
     pub expression: Option<ExpressionText>,
-    /// The unit the answer is shown in, and what bare numbers mean: `mm`, `cm`, `m`, `in`, `ft`,
-    /// `deg`, `rad`, `""` (none) or `text` (a text parameter's text). Default: none; bare numbers
-    /// follow the design's length unit.
+    /// The unit the answer is shown in, and what bare numbers mean: a unit expressions know
+    /// (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in docs/book/src/guide/parameters.md), `""`
+    /// (none) or `text` (a text parameter's text). Default: none; bare numbers follow the design's
+    /// length unit.
     #[serde(default, deserialize_with = "evaluate_unit")]
     pub unit: Option<String>,
-    /// What it must evaluate to: `length`, `angle` or `unitless` (`number` too). Default: the
-    /// unit's kind, or what the expression is. Not read when `unit` is `text`.
+    /// What it must evaluate to: `length`, `angle`, `mass`, `volume`, `area` or `unitless` (`number`
+    /// too). Default: the unit's kind, or what the expression is. Not read when `unit` is `text`.
     #[serde(default, deserialize_with = "evaluate_kind")]
     pub kind: Option<String>,
 }
@@ -987,8 +1056,8 @@ fn expression_required(schema: &mut Schema) {
 }
 
 /// Evaluate an expression against the design's parameters, without changing anything: its
-/// value (in mm for a length, radians for an angle), its value in the unit asked for, what it
-/// names, or why it fails. `name = expression` is worth its expression and says what it would
+/// value (in mm for a length, radians for an angle, grams for a mass, mm³ for a volume and mm² for
+/// an area), its value in the unit asked for, what it names, or why it fails. `name = expression` is worth its expression and says what it would
 /// define.
 ///
 /// `kind` is not read when `unit` is `text`, as the handler leaves it.
@@ -1023,6 +1092,9 @@ pub enum EvalKind {
     Length,
     Angle,
     Unitless,
+    Mass,
+    Volume,
+    Area,
 }
 
 impl From<Kind> for EvalKind {
@@ -1031,6 +1103,9 @@ impl From<Kind> for EvalKind {
             Kind::Length => EvalKind::Length,
             Kind::Angle => EvalKind::Angle,
             Kind::Unitless => EvalKind::Unitless,
+            Kind::Mass => EvalKind::Mass,
+            Kind::Volume => EvalKind::Volume,
+            Kind::Area => EvalKind::Area,
         }
     }
 }
@@ -1042,6 +1117,9 @@ impl EvalKind {
             EvalKind::Length => "length",
             EvalKind::Angle => "angle",
             EvalKind::Unitless => "unitless",
+            EvalKind::Mass => "mass",
+            EvalKind::Volume => "volume",
+            EvalKind::Area => "area",
         }
     }
 }
@@ -1066,21 +1144,22 @@ pub enum ExprEvaluatedBody {
         ok: bool,
         /// Always `text`.
         kind: String,
-        /// The text, without the quotes round it.
+        /// The text, without the quotes round it, or what a words expression comes to.
         text: String,
-        /// Always empty.
+        /// The parameters a words expression names; empty for a text as typed.
         references: Vec<String>,
     },
     /// The expression evaluated.
     Value {
         /// Always true.
         ok: bool,
-        /// Its value: mm for a length, radians for an angle.
+        /// Its value: mm for a length, radians for an angle, g for a mass, mm³ for a volume, mm² for
+        /// an area.
         value: f64,
         /// What it is.
         kind: EvalKind,
-        /// Its value in the unit asked for; with none, degrees for an angle and the value itself
-        /// otherwise.
+        /// Its value in the unit asked for; with none, in its kind's unit (degrees for an angle,
+        /// kilograms for a mass) and the value itself otherwise.
         display_value: f64,
         /// The parameters it names.
         references: Vec<String>,
@@ -1149,7 +1228,3 @@ pub struct ExprCompletions {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "parameters_tests.rs"]
-mod tests;

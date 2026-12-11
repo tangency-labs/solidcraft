@@ -28,9 +28,12 @@ use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::vector2d::Point2;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3, PI};
 use solidcore::nurbs::b_spline_surface::SurfParamType;
+use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
+use solidcore::primitive::api_surface_ops::create_offset_surface;
 use solidcore::surface::procedural_blend::convert::{exact_rebuild, exact_to_record};
 use solidcore::surface::procedural_blend::exact::ExactClass;
 use solidcore::surface::procedural_blend::record::SupportRecord;
@@ -83,7 +86,7 @@ fn tilt(k: &mut Kernel, b: &mut Brep, tau: f64) {
     let pl = Axis2Placement::new(
         Point3::new(0.0, 0.0, 0.0),
         Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(0.0, tau.cos(), tau.sin()),
+        Vec3::new(0.0, det::cos(tau), det::sin(tau)),
     );
     solidcore::topology::brep::p5::transform(k, b, &pl, None, false).unwrap();
 }
@@ -111,7 +114,10 @@ fn round_faces(b: &Brep) -> Vec<(Surface, bool)> {
         .ids()
         .filter_map(|f| {
             let s = face::surface(b, f).unwrap()?;
-            if let SurfaceKind::BSpline(bs) = s.kind() {
+            // a traced round is a procedural blend: its net is the traced fit
+            if let Some(BlendNet::Approx(bs)) = s.procedural_blend().map(|d| d.net()) {
+                Some((Surface::from(bs.clone()), bs.is_rational()))
+            } else if let SurfaceKind::BSpline(bs) = s.kind() {
                 Some((s.clone(), bs.is_rational()))
             } else {
                 None
@@ -130,7 +136,7 @@ struct Ball {
 
 /// The unit radial direction from the cylinder's axis at angle `theta`.
 fn radial(e1: Vec3, e2: Vec3, theta: f64) -> Vec3 {
-    e1 * theta.cos() + e2 * theta.sin()
+    e1 * det::cos(theta) + e2 * det::sin(theta)
 }
 
 /// The largest `| |X - spine| - r |` over a 21 x 21 grid of each round face's domain, the
@@ -177,9 +183,10 @@ fn round_flux(ball: &dyn Fn(f64) -> Ball, o: Point3) -> (f64, f64) {
     let (nt, np) = (720, 256);
     let point = |t: f64, p: f64| {
         let bl = ball(t);
-        let om = bl.a.dot(bl.b).acos();
-        let e = (bl.a * ((1.0 - p) * om).sin() + bl.b * (p * om).sin()) * (1.0 / om.sin());
-        let de = (bl.a * (-((1.0 - p) * om).cos()) + bl.b * (p * om).cos()) * (om / om.sin());
+        let om = det::acos(bl.a.dot(bl.b));
+        let e = (bl.a * det::sin((1.0 - p) * om) + bl.b * det::sin(p * om)) * (1.0 / det::sin(om));
+        let de =
+            (bl.a * (-det::cos((1.0 - p) * om)) + bl.b * det::cos(p * om)) * (om / det::sin(om));
         (bl.c + e * FILLET, e, de * FILLET)
     };
     let h = 1e-3;
@@ -217,6 +224,7 @@ fn round_flux(ball: &dyn Fn(f64) -> Ball, o: Point3) -> (f64, f64) {
 /// radial frame `e1`, `e2`) between the edge and the rail, `n` into the cylinder: the rail
 /// at the spine's height `ws` along the axis, the edge at `we`; trapezoid over the loop.
 fn cylinder_flux(
+    rr: f64,
     e1: Vec3,
     e2: Vec3,
     o: Point3,
@@ -228,7 +236,7 @@ fn cylinder_flux(
     for i in 0..nt {
         let t = 2.0 * PI * f64::from(i) / f64::from(nt);
         let u = radial(e1, e2, t);
-        total += -(R - o.dot(u)) * R * (ws(t) - we(t));
+        total += -(rr - o.dot(u)) * rr * (ws(t) - we(t));
     }
     total * (2.0 * PI / f64::from(nt)) / 3.0
 }
@@ -236,14 +244,8 @@ fn cylinder_flux(
 /// The plate (top face z = 0) and the r3 peg through the origin tilted 30 degrees from z,
 /// from 10 below the plate's face to 15 above it along its axis, the rim rounded r1.
 fn plate_and_peg(exact: bool) -> (Kernel, Brep, f64, Vec<(Surface, bool)>) {
-    plate_and_peg_kept(exact, false)
-}
-
-/// [`plate_and_peg`] with `definition` (`fillet_round_as_definition`, #2485) set.
-fn plate_and_peg_kept(exact: bool, definition: bool) -> (Kernel, Brep, f64, Vec<(Surface, bool)>) {
     let mut k = Kernel::default();
     k.fixes.fillet_exact_round_classes = exact;
-    k.fixes.fillet_round_as_definition = definition;
     let plate = create_box(&mut k, Point3::new(-20.0, -20.0, -20.0), 40.0, 40.0, 20.0).unwrap();
     let mut peg = create_cylinder(&mut k, Point3::new(0.0, 0.0, -10.0), R, 25.0).unwrap();
     tilt(&mut k, &mut peg, 30f64.to_radians());
@@ -263,23 +265,30 @@ fn plate_and_peg_kept(exact: bool, definition: bool) -> (Kernel, Brep, f64, Vec<
 /// origin: the plate's strip lies in z = 0 and contributes nothing, the cylinder's
 /// `-(R / 3) R 2 pi r / cos(tau)`.
 fn plate_and_peg_round(tau: f64) -> (impl Fn(f64) -> Point3, f64, f64) {
+    peg_round(R, tau)
+}
+
+/// [`plate_and_peg_round`] for a peg of radius `rr`.
+fn peg_round(rr: f64, tau: f64) -> (impl Fn(f64) -> Point3, f64, f64) {
     let (e1, e2, a) = (
         Vec3::new(1.0, 0.0, 0.0),
-        Vec3::new(0.0, tau.cos(), tau.sin()),
-        Vec3::new(0.0, -tau.sin(), tau.cos()),
+        Vec3::new(0.0, det::cos(tau), det::sin(tau)),
+        Vec3::new(0.0, -det::sin(tau), det::cos(tau)),
     );
     // on the cylinder of radius rho about the peg's axis at angle t, the height along the
     // axis where the plane z = h is
     let w = move |rho: f64, h: f64, t: f64| (h - rho * radial(e1, e2, t).z) / a.z;
-    let spine = move |t: f64| radial(e1, e2, t) * (R + FILLET) + a * w(R + FILLET, FILLET, t);
+    let spine = move |t: f64| radial(e1, e2, t) * (rr + FILLET) + a * w(rr + FILLET, FILLET, t);
     let ball = |t: f64| Ball {
         c: spine(t),
         a: Vec3::new(0.0, 0.0, -1.0),
         b: -radial(e1, e2, t),
     };
     let o = Point3::new(0.0, 0.0, 0.0);
-    let strip = cylinder_flux(e1, e2, o, &|t| w(R + FILLET, FILLET, t), &|t| w(R, 0.0, t));
-    assert!((strip + R * R * 2.0 * PI * FILLET / (3.0 * tau.cos())).abs() < 1e-12);
+    let strip = cylinder_flux(rr, e1, e2, o, &|t| w(rr + FILLET, FILLET, t), &|t| {
+        w(rr, 0.0, t)
+    });
+    assert!((strip + rr * rr * 2.0 * PI * FILLET / (3.0 * det::cos(tau))).abs() < 1e-12);
     let (flux, area) = round_flux(&ball, o);
     (spine, flux + strip, area)
 }
@@ -324,36 +333,33 @@ fn an_oblique_plane_and_cylinder_round_is_the_exact_rational_ball_sweep() {
     );
 }
 
+/// Without the fix the round is traced: a procedural blend whose net is a skin through its
+/// stations' sections (the ball's exact circles, so rational too), off the ball between them
+/// where the exact sweep is on it to 1e-12.
 #[test]
 fn upstream_traces_the_oblique_plane_and_cylinder_round() {
-    let (_, _, _, rounds) = plate_and_peg(false);
+    let (spine, _, _) = plate_and_peg_round(30f64.to_radians());
+    let (k, _, _, rounds) = plate_and_peg(false);
     assert_eq!(rounds.len(), 2);
-    assert!(
-        rounds.iter().all(|(_, rational)| !*rational),
-        "the traced fit"
-    );
+    let off = off_spine(&k, &rounds, &spine);
+    eprintln!("the traced fit is off the ball by {off:e}");
+    assert!(off > 1e-9, "the traced fit is off the ball by only {off:e}");
 }
 
 /// The r3 pole up z from -12 to 8 and the 45 degree cone tilted 15 degrees, its apex
 /// 3 / sin 45 from the origin, from 1 below the apex to 20 below it; the concave conic
 /// where the cone leaves the pole rounded r1.
 fn pole_and_cone(exact: bool) -> (Kernel, Brep, f64, Vec<(Surface, bool)>) {
-    pole_and_cone_kept(exact, false)
-}
-
-/// [`pole_and_cone`] with `definition` (`fillet_round_as_definition`, #2485) set.
-fn pole_and_cone_kept(exact: bool, definition: bool) -> (Kernel, Brep, f64, Vec<(Surface, bool)>) {
     let mut k = Kernel::default();
     k.fixes.fillet_exact_round_classes = exact;
-    k.fixes.fillet_round_as_definition = definition;
     let alpha = 45f64.to_radians();
-    let d = R / alpha.sin();
+    let d = R / det::sin(alpha);
     let pole = create_cylinder(&mut k, Point3::new(0.0, 0.0, -12.0), R, 20.0).unwrap();
     let mut skirt = create_cone(
         &mut k,
         Point3::new(0.0, 0.0, d - 20.0),
-        20.0 * alpha.tan(),
-        alpha.tan(),
+        20.0 * det::tan(alpha),
+        det::tan(alpha),
         19.0,
     )
     .unwrap();
@@ -370,8 +376,10 @@ fn pole_and_cone_kept(exact: bool, definition: bool) -> (Kernel, Brep, f64, Vec<
     (k, b, before, rounds)
 }
 
-#[test]
-fn two_quadrics_touching_one_ball_round_exactly_on_their_conic() {
+/// The pole and the tilted cone's round: its spine (the conic where the offsets of the
+/// cylinder of radius R about z and of the cone tangent to the same ball meet) and the volume
+/// it adds and its area by the divergence theorem about the cone's apex.
+fn pole_and_cone_round() -> (impl Fn(f64) -> Point3, f64, f64) {
     let (alpha, tau) = (45f64.to_radians(), 15f64.to_radians());
     let (e1, e2, a) = (
         Vec3::new(1.0, 0.0, 0.0),
@@ -379,30 +387,36 @@ fn two_quadrics_touching_one_ball_round_exactly_on_their_conic() {
         Vec3::new(0.0, 0.0, 1.0),
     );
     // toward the cone's apex from the ball's centre
-    let uc = Vec3::new(0.0, -tau.sin(), tau.cos());
-    let apex = uc * (R / alpha.sin());
+    let uc = Vec3::new(0.0, -det::sin(tau), det::cos(tau));
+    let apex = uc * (R / det::sin(alpha));
     // A cylinder of radius rho about z and the cone tangent to the same ball of radius rho
     // about the origin meet where (x.a) cos(alpha) = +-(x.uc - rho sin(alpha)); the cone
     // leaves the pole on x.(a cos(alpha) + uc) = rho sin(alpha): on the cylinder at angle
     // t, the height
-    let w = |rho: f64, t: f64| {
-        rho * (alpha.sin() - radial(e1, e2, t).dot(uc)) / (alpha.cos() + tau.cos())
+    let w = move |rho: f64, t: f64| {
+        rho * (det::sin(alpha) - radial(e1, e2, t).dot(uc)) / (det::cos(alpha) + det::cos(tau))
     };
     let rho = R + FILLET;
-    let spine = |t: f64| radial(e1, e2, t) * rho + a * w(rho, t);
+    let spine = move |t: f64| radial(e1, e2, t) * rho + a * w(rho, t);
     let ball = |t: f64| {
         let c = spine(t);
         let across = (c - uc * c.dot(uc)).unitize().unwrap();
         Ball {
             c,
-            a: -(across * alpha.cos() + uc * alpha.sin()),
+            a: -(across * det::cos(alpha) + uc * det::sin(alpha)),
             b: -radial(e1, e2, t),
         }
     };
     // about the apex the cone's strip contributes nothing
     let (flux, area) = round_flux(&ball, apex);
-    let added = flux + cylinder_flux(e1, e2, apex, &|t| w(rho, t), &|t| w(R, t));
+    let added = flux + cylinder_flux(R, e1, e2, apex, &|t| w(rho, t), &|t| w(R, t));
 
+    (spine, added, area)
+}
+
+#[test]
+fn two_quadrics_touching_one_ball_round_exactly_on_their_conic() {
+    let (spine, added, area) = pole_and_cone_round();
     let (k, mut b, before, rounds) = pole_and_cone(true);
     assert_eq!(rounds.len(), 2);
     assert!(
@@ -424,14 +438,16 @@ fn two_quadrics_touching_one_ball_round_exactly_on_their_conic() {
     );
 }
 
+/// Without the fix the round is traced, its net off the ball between its stations (as for
+/// the peg).
 #[test]
 fn upstream_traces_the_round_between_two_quadrics_touching_one_ball() {
-    let (_, _, _, rounds) = pole_and_cone(false);
+    let (spine, _, _) = pole_and_cone_round();
+    let (k, _, _, rounds) = pole_and_cone(false);
     assert_eq!(rounds.len(), 2);
-    assert!(
-        rounds.iter().all(|(_, rational)| !*rational),
-        "the traced fit"
-    );
+    let off = off_spine(&k, &rounds, &spine);
+    eprintln!("the traced fit is off the ball by {off:e}");
+    assert!(off > 1e-9, "the traced fit is off the ball by only {off:e}");
 }
 
 // ---- #2485: an exact round is a blend by its definition, its net the exact surface ----
@@ -484,19 +500,10 @@ fn surface_bits(k: &Kernel, s: &Surface) -> Vec<[u64; 3]> {
     pts
 }
 
-/// The points of every face of `b` as bits.
-fn body_bits(k: &Kernel, b: &Brep) -> Vec<Vec<[u64; 3]>> {
-    b.faces()
-        .ids()
-        .filter_map(|f| face::surface(b, f).unwrap())
-        .map(|s| surface_bits(k, s))
-        .collect()
-}
-
 #[test]
 fn the_conic_rounds_are_their_definitions() {
     let (spine, added, _) = plate_and_peg_round(30f64.to_radians());
-    let (k, mut b, before, rounds) = plate_and_peg_kept(true, true);
+    let (k, mut b, before, rounds) = plate_and_peg(true);
     let checked = exact_round_checks(&k, &b);
     assert_eq!(checked.len(), 2);
     assert!(
@@ -506,8 +513,6 @@ fn the_conic_rounds_are_their_definitions() {
     assert!(off_spine(&k, &rounds, &spine) < 1e-12);
     let after = volume(&k, &mut b);
     assert!((after - before - added).abs() < VOLUME_TOL);
-    let (k0, b0, _, _) = plate_and_peg_kept(true, false);
-    assert_eq!(body_bits(&k, &b), body_bits(&k0, &b0));
     // the round reversed, swapped and reparametrised is still its definition, through its
     // record too; a moved support is refused
     for f in b.faces().ids() {
@@ -538,13 +543,272 @@ fn the_conic_rounds_are_their_definitions() {
 
 #[test]
 fn the_conic_pair_rounds_are_their_definitions() {
-    let (k, b, _, _) = pole_and_cone_kept(true, true);
+    let (k, b, _, _) = pole_and_cone(true);
     let checked = exact_round_checks(&k, &b);
     assert_eq!(checked.len(), 2);
     assert!(
         checked.iter().all(|(c, _)| *c == ExactClass::ConicPair),
         "{checked:?}"
     );
-    let (k0, b0, _, _) = pole_and_cone_kept(true, false);
-    assert_eq!(body_bits(&k, &b), body_bits(&k0, &b0));
+}
+
+/// The breakpoints of a knot vector.
+fn breakpoints(knots: &[f64]) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    for &x in knots {
+        if out.last().is_none_or(|l| *l < x) {
+            out.push(x);
+        }
+    }
+    out
+}
+
+/// The breakpoints of a B-spline surface in u and in v.
+fn spans(s: &Surface) -> [Vec<f64>; 2] {
+    let SurfaceKind::BSpline(bs) = s.kind() else {
+        panic!("a {:?} is no B-spline", s.kind());
+    };
+    let nurb = bs.gw_nurb().unwrap();
+    [breakpoints(nurb.u_knots()), breakpoints(nurb.v_knots())]
+}
+
+/// `round`, an exact round of radius `FILLET`, offset by `d` is the round of the moved radius
+/// by its definition: a rational B-spline over the round's own spans, where an offset
+/// surface's net is fitted with as many spans as its tolerance asks for; of the round's
+/// class, its radius `FILLET + d` or `FILLET - d` (the round's normal points away from the
+/// ball's centre or at it; to 1e-12, the rounding the round's own radius is recorded with),
+/// re-certified at a bound of 0, and the same through its record;
+/// and at every parameter the round's point moved `d` along the round's unit normal
+/// `S_u x S_v`, to the rounding of evaluating both at the part's size (coordinates up to 25:
+/// 1e-12 is 180 ulps of them). Returns the moved radius.
+fn assert_offsets_as_its_round(k: &Kernel, round: &Surface, class: ExactClass, d: f64) -> f64 {
+    let off = create_offset_surface(k, round, d).unwrap();
+    assert!(
+        matches!(off.kind(), SurfaceKind::BSpline(bs) if bs.is_rational()),
+        "d {d}: the offset is a {:?}",
+        off.kind()
+    );
+    assert_eq!(spans(&off), spans(round), "d {d}: the round's own spans");
+    let blend = off.procedural_blend().unwrap();
+    assert!(matches!(blend.net(), BlendNet::Exact(_)));
+    assert_eq!(blend.bound(), 0.0);
+    assert_eq!(blend.recertify(k).unwrap(), 0.0, "d {d}");
+    let exact = blend.exact().unwrap();
+    assert_eq!(exact.class(), class, "d {d}");
+    let moved = exact.radius();
+    assert!(
+        ((moved - FILLET).abs() - d.abs()).abs() <= 1e-12,
+        "d {d}: the moved radius {moved}"
+    );
+    let rec = exact_to_record(k, &off).unwrap();
+    let json = serde_json::to_string(&rec).unwrap();
+    let back = exact_rebuild(k, &serde_json::from_str(&json).unwrap()).unwrap();
+    assert_eq!(exact_to_record(k, &back).unwrap(), rec, "d {d}");
+    assert_eq!(surface_bits(k, &off), surface_bits(k, &back), "d {d}");
+    let worst = off_the_moved_points(k, round, &off, d);
+    assert!(
+        worst < 1e-12,
+        "d {d}: the offset is {worst:e} off the round's points moved along its normal"
+    );
+    moved
+}
+
+/// The farthest `off` is, over a 21 x 21 grid of the parameters of `round`, from the round's
+/// point moved `d` along the round's unit normal `S_u x S_v`.
+fn off_the_moved_points(k: &Kernel, round: &Surface, off: &Surface, d: f64) -> f64 {
+    let dom = round.natural_uv_domain_with_nurb(k).unwrap();
+    let mut worst = 0.0_f64;
+    for i in 0..=20 {
+        for j in 0..=20 {
+            let uv = dom.evaluate(f64::from(i) / 20.0, f64::from(j) / 20.0);
+            let e = round
+                .evaluate(k, uv, 1, 1, EvaluateFlags::default())
+                .unwrap();
+            let n = e[1][0].cross(e[0][1]).unitize().unwrap();
+            let want = e[0][0] + n * d;
+            worst = worst.max(off.evaluate_point(k, uv).unwrap().distance(want));
+        }
+    }
+    worst
+}
+
+/// The least distance from `x` to the closed curve `spine` over `[0, 2 pi]` (a 2048 grid,
+/// then golden section), as [`off_spine`] measures it.
+fn spine_distance(spine: &dyn Fn(f64) -> Point3, x: Point3) -> f64 {
+    let n = 2048;
+    let dist = |t: f64| x.distance(spine(t));
+    let h = 2.0 * PI / f64::from(n);
+    let mut best = 0;
+    for m in 1..n {
+        if dist(f64::from(m) * h) < dist(f64::from(best) * h) {
+            best = m;
+        }
+    }
+    let (mut lo, mut hi) = (f64::from(best) * h - h, f64::from(best) * h + h);
+    let g = 0.5 * (5f64.sqrt() - 1.0);
+    for _ in 0..80 {
+        let (m1, m2) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if dist(m1) < dist(m2) {
+            hi = m2;
+        } else {
+            lo = m1;
+        }
+    }
+    dist(0.5 * (lo + hi))
+}
+
+/// tangency-labs/solidcraft#25065: the offset of a round on a conic spine is the round of the
+/// moved radius about the same centre line, a net of the round's own spans. It was the
+/// offset surface of the round's net, with no NURBS form, which a shell then fitted with a
+/// net of hundreds of spans. The peg's r1 rim rounds (a plane and a cylinder at a slant)
+/// offset by 0.25 either way, by half the radius inward and by twice the radius outward
+/// (the ball's centre is on the side the smaller radius names): each offset is its round
+/// ([`assert_offsets_as_its_round`]), and every point of it lies at the moved radius from
+/// the closed-form spine, the ellipse the round's own centre runs on. Offset outward by the
+/// peg's radius and half again, the peg's cylinder is gone: the offset stays the offset
+/// surface of the net, without a definition, and is not refused.
+#[test]
+fn the_offset_of_a_conic_round_is_the_round_of_the_moved_radius() {
+    let (spine, _, _) = plate_and_peg_round(30f64.to_radians());
+    let (k, b, _, _) = plate_and_peg(true);
+    let mut seen = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        if s.procedural_blend().and_then(|p| p.exact()).is_none() {
+            continue;
+        }
+        seen += 1;
+        // which way the round's normal runs: the offset by +0.25 has the radius 1.25 or 0.75
+        let tau = assert_offsets_as_its_round(&k, s, ExactClass::Conic, 0.25) - FILLET;
+        let tau = tau.signum();
+        for d in [-0.25, -0.5 * tau, 2.0 * tau] {
+            let moved = assert_offsets_as_its_round(&k, s, ExactClass::Conic, d);
+            assert!(
+                (moved - (FILLET + tau * d)).abs() <= 1e-12,
+                "d {d}: the moved radius {moved}"
+            );
+            let off = create_offset_surface(&k, s, d).unwrap();
+            let dom = off.natural_uv_domain_with_nurb(&k).unwrap();
+            for i in 0..=6 {
+                for j in 0..=6 {
+                    let uv = dom.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
+                    let x = off.evaluate_point(&k, uv).unwrap();
+                    let from_spine = spine_distance(&spine, x);
+                    assert!(
+                        (from_spine - moved).abs() < 1e-12,
+                        "d {d}: {from_spine} from the spine, not {moved}"
+                    );
+                }
+            }
+        }
+        // grown by more than the peg's radius, the round's ball touches the peg's cylinder
+        // shrunk by as much, onto its axis and past it: no round of the moved radius is
+        // defined there, and the offset is the offset surface of the round's net, with no
+        // definition, the round's points moved along its normal all the same
+        let d = (R + 0.5) * tau;
+        let off = create_offset_surface(&k, s, d).unwrap();
+        assert!(matches!(off.kind(), SurfaceKind::OffsetSurface(_)));
+        assert!(off.procedural_blend().and_then(|p| p.exact()).is_none());
+        let worst = off_the_moved_points(&k, s, &off, d);
+        assert!(worst < 1e-12, "past the peg: {worst:e}");
+    }
+    assert_eq!(seen, 2, "the rim's two rounds");
+}
+
+/// tangency-labs/solidcraft#19077: offset inward by its radius or more, a conic round
+/// collapses onto its spine (no surface), and `offset_collapses`, asked before the offset is
+/// made, says so. The round's kind is its B-spline net, whose offset alone never collapses: a
+/// shell as thick as the rounds' radius found the collapse only when it built the offset, and
+/// was refused as the kernel's fault. Offsets that keep a radius still do not collapse.
+#[test]
+fn offset_collapses_knows_a_conic_round_offset_past_its_radius() {
+    let (k, b, _, _) = plate_and_peg(true);
+    let tol = 1e-4;
+    let mut seen = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        if s.procedural_blend().and_then(|p| p.exact()).is_none() {
+            continue;
+        }
+        seen += 1;
+        // which way the round's normal runs: the offset by +0.25 has the radius 1.25 or 0.75
+        let tau = (assert_offsets_as_its_round(&k, s, ExactClass::Conic, 0.25) - FILLET).signum();
+        for (d, collapses) in [
+            (-tau * FILLET, true),
+            (-2.0 * tau * FILLET, true),
+            (-0.5 * tau, false),
+            (0.5 * tau, false),
+        ] {
+            let made = s.create_offset_surface(&k, d, tol).unwrap();
+            assert_eq!(made.is_none(), collapses, "d {d}: the offset made");
+            assert_eq!(
+                s.offset_collapses(&k, d, tol).unwrap(),
+                collapses,
+                "d {d}: offset_collapses"
+            );
+        }
+    }
+    assert_eq!(seen, 2, "the rim's two rounds");
+}
+
+/// tangency-labs/solidcraft#25065: the same for the conic-pair class, the round where the
+/// tilted cone leaves the pole: its offset by 0.25 either way is its round of the moved
+/// radius ([`assert_offsets_as_its_round`]).
+#[test]
+fn the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius() {
+    let (k, b, _, _) = pole_and_cone(true);
+    let mut seen = 0;
+    for f in b.faces().ids() {
+        let s = face::surface(&b, f).unwrap().unwrap();
+        if s.procedural_blend().and_then(|p| p.exact()).is_none() {
+            continue;
+        }
+        seen += 1;
+        let out = assert_offsets_as_its_round(&k, s, ExactClass::ConicPair, 0.25);
+        let back = assert_offsets_as_its_round(&k, s, ExactClass::ConicPair, -0.25);
+        assert!(
+            (out + back - 2.0 * FILLET).abs() <= 1e-12,
+            "one radius grows, the other shrinks: {out} and {back}"
+        );
+    }
+    assert_eq!(seen, 2, "the conic's two rounds");
+}
+
+/// tangency-labs/solidcraft#14000, #15037: a boss r5 standing 10 out of a 40 x 40 x 10 block
+/// (sunk 5 into it), its axis turned a few degrees off square, its root rounded r1. The
+/// supports are a plane and a cylinder not square to it: a conic round on an ellipse
+/// spine that is proved on both offsets once the plane's section is computed without
+/// cancellation. At every tilt the round keeps its exact definition (bound 0, re-certified,
+/// through its record) and adds the divergence theorem's volume.
+#[test]
+fn a_round_on_a_boss_tilted_a_few_degrees_is_its_definition() {
+    let boss = 5.0;
+    for deg in [0.25_f64, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0] {
+        let tau = deg.to_radians();
+        let mut k = Kernel::default();
+        k.fixes.fillet_exact_round_classes = true;
+        let block = create_box(&mut k, Point3::new(-20.0, -20.0, -10.0), 40.0, 40.0, 10.0).unwrap();
+        let mut peg = create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), boss, 15.0).unwrap();
+        tilt(&mut k, &mut peg, tau);
+        let mut b = boolean_union(&mut k, block, peg).unwrap();
+        let before = volume(&k, &mut b);
+        let root = edges_where(&k, &b, |m| {
+            m.z.abs() < 1e-6 && m.x.abs() < 10.0 && m.y.abs() < 10.0
+        });
+        assert!(!root.is_empty(), "{deg} degrees: the root");
+        fillet_edges(&mut k, &mut b, &root, FILLET, 1, 1, 1.0)
+            .unwrap_or_else(|e| panic!("{deg} degrees: {e:?}"));
+        let checked = exact_round_checks(&k, &b);
+        assert_eq!(checked.len(), root.len(), "{deg} degrees: {checked:?}");
+        assert!(
+            checked.iter().all(|(c, _)| *c == ExactClass::Conic),
+            "{deg} degrees: {checked:?}"
+        );
+        let (_, added, _) = peg_round(boss, tau);
+        let after = volume(&k, &mut b);
+        assert!(
+            (after - before - added).abs() < 1e-3,
+            "{deg} degrees: {before} + {added} != {after}"
+        );
+    }
 }

@@ -907,7 +907,9 @@ pub(crate) fn build_pool(objects: &[ObjIn]) -> Result<Pool, HarnessError> {
 /// The `SmStatus` of a Rust error; `-1` for one upstream cannot return.
 pub(crate) fn status(e: &SolidError) -> f64 {
     match e {
-        SolidError::Upstream { code, .. } => f64::from(*code),
+        e if solidcore::error::upstream_status(e).is_some() => {
+            f64::from(solidcore::error::upstream_status(e).unwrap_or(-1))
+        }
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => 1007.0,
         _ => -1.0,
     }
@@ -1074,7 +1076,7 @@ fn uvp(q: [f64; 2]) -> Point2 {
 
 #[allow(clippy::too_many_lines)]
 fn rust_run(s: &Script) -> Result<Vec<f64>, Fail> {
-    let k = Kernel::default();
+    let k = crate::runner_kernel();
     let mut pool = build_pool(&s.objects)?;
     if let Some(face) = &s.face {
         add_face(&k, &mut pool, face)?;
@@ -3206,5 +3208,37 @@ mod dump {
         let mut rng = Rng::new(CaseContext::seed_for("intersect.curve_class_p1", i));
         let v = Runner.generate(&mut rng).unwrap();
         println!("{}", serde_json::to_string(&v).unwrap());
+    }
+}
+
+
+#[cfg(test)]
+mod bounded_drop_tests {
+    use super::*;
+
+    /// These are the classification rows whose target omissions were certified
+    /// individually; their certified answers are kept in `certified/` (not results to
+    /// re-bless: answers proved right). They pass through the caller's production check
+    /// of the returned bound, without a test hook or captured solver inputs.
+    #[test]
+    fn target_bounded_classification_rows_keep_their_certified_answers() {
+        let golden = crate::golden::read(&crate::golden::certified_dir(), Runner.id()).unwrap();
+        let cases = Runner.cases(&CaseContext { root: crate::case::repo_root(), seeds: 16 }).unwrap();
+        let names = [
+            "gen0029", "gen0330", "gen0463", "gen0515", "gen0562",
+            "gen0619", "gen0924", "gen1147", "gen1312", "gen1510",
+            "gen1724", "gen1733", "gen1737", "gen1874", "gen1947",
+        ];
+        let mut checked = 0;
+        for name in names {
+            let matching: Vec<_> = cases.iter().filter(|case| case.name == name).collect();
+            assert_eq!(matching.len(), 1, "{name}: expected exactly one live case");
+            let output = Runner.run_rust(matching[0]).unwrap();
+            let now = crate::golden::encode(name, &output);
+            let expected = golden.get(name).unwrap();
+            assert!(crate::golden::diff(expected, &now, Runner.abs_floors()).is_none(), "{name}: {now}");
+            checked += 1;
+        }
+        assert_eq!(checked, names.len());
     }
 }

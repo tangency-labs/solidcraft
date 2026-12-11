@@ -2,7 +2,7 @@
 //! Evaluation remains the shared surface BRDF; no radiance clamp or changed material model.
 use super::{Ray, Result, TraceError};
 use crate::job::RectangleLightOptions;
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{OpaqueSurface, unit_direction};
 use std::f64::consts::{PI, TAU};
@@ -93,8 +93,9 @@ pub(super) struct Sample {
     pub weight: Vec3,
 }
 
-/// The base mixes cosine and visible GGX normals equally. The coat selects its
-/// own visible normals with probability weight/2. Null mass is never retried.
+/// One variate picks the coat, diffuse or base specular lobe with the probabilities of
+/// `lobe_probabilities`, the ones `surface_pdf` weights its lobes by: the coat takes weight/2,
+/// and the diffuse lobe takes 0.5 × (1 − metallic) of the rest. Null mass is never retried.
 pub(super) fn sample(surface: OpaqueSurface, n: Vec3, geometric: Vec3, v: Vec3, u: [f64; 3]) -> Result<Option<Sample>> {
     if u.into_iter().any(|x| !x.is_finite() || !(0.0..1.0).contains(&x)) {
         return Err(invalid("CPU path variates must be in [0,1)"));
@@ -105,18 +106,24 @@ pub(super) fn sample(surface: OpaqueSurface, n: Vec3, geometric: Vec3, v: Vec3, 
     if n.dot(v) <= 0.0 || geometric.dot(v) <= 0.0 {
         return Ok(None);
     }
-    let coat_probability = surface.clear_coat().map_or(0.0, |coat| coat.weight() * 0.5);
-    let base_component = (u[0] - coat_probability) / (1.0 - coat_probability);
-    let direction = if u[0] >= coat_probability && base_component < 0.5 {
-        cosine_direction(n, [u[1], u[2]])?
+    let [diffuse_probability, _, coat_probability] = solidcraft_viewport::clear_coat::lobe_probabilities(surface);
+    let coat = u[0] < coat_probability;
+    // On a flake the base lobes turn about the flake's normal; the coat keeps `n`.
+    // A flake seen from behind has no base lobes: that mass is null, as in `surface_pdf`.
+    let base = surface.base_normal(n);
+    if !coat && base != n && base.dot(v) <= 0.0 {
+        return Ok(None);
+    }
+    let direction = if !coat && u[0] - coat_probability < diffuse_probability {
+        cosine_direction(base, [u[1], u[2]])?
     } else {
-        let roughness = if u[0] < coat_probability {
-            surface.clear_coat().ok_or_else(|| invalid("CPU coat selection disappeared"))?.roughness()
+        let (roughness, about) = if coat {
+            (surface.clear_coat().ok_or_else(|| invalid("CPU coat selection disappeared"))?.roughness(), n)
         } else {
-            surface.roughness()
+            (surface.roughness(), base)
         };
-        let half =
-            solidcraft_viewport::surface::visible_normal(v, n, roughness * roughness, [u[1], u[2]]).map_err(|_| invalid("CPU visible GGX normal"))?;
+        let half = solidcraft_viewport::surface::visible_normal(v, about, roughness * roughness, [u[1], u[2]])
+            .map_err(|_| invalid("CPU visible GGX normal"))?;
         if v.dot(half) <= 0.0 {
             return Ok(None);
         }

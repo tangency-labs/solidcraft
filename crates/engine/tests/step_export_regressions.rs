@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 use solidcraft_engine::Session;
 use solidcraft_kernel::{measure, step_export, step_import};
 
+// Sessions with every command family installed: `crate::session()` and the like.
+include!("support/session.rs");
+
 fn run(s: &mut Session, script: Value) {
     for c in script.as_array().into_iter().flatten() {
         let (id, p) = (c["command"].as_str().unwrap_or_default(), &c["params"]);
@@ -28,12 +31,50 @@ fn round_trips(s: &Session) {
     assert!((a.area - b.area).abs() < 1e-3 * a.area, "area {} -> {}", a.area, b.area);
 }
 
+/// A cylinder of radius 10 and height 100 at x = 50, mirrored in the YZ plane, the source
+/// removed: the mirrored body's two end edges are written as STEP `CIRCLE`s, as the source's are,
+/// not as rational B-splines (WR-21139), and they read back as circles of radius 10 on a solid
+/// of volume pi * 10^2 * 100. A reader could not get the hole's diameter from the B-spline.
+#[test]
+fn a_mirrored_cylinder_exports_its_circles_as_circles() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        json!([
+            {"command":"solid.cylinder","params":{"radius":10,"height":100,"base":[50,0,0],"operation":"new","name":"Cyl","body_name":"Cyl"}},
+            {"command":"solid.mirror","params":{"bodies":["Cyl"],"plane":"YZ","name":"Mirror"}},
+            {"command":"solid.remove","params":{"bodies":["Cyl"],"name":"RemoveOriginal"}}
+        ]),
+    );
+    round_trips(&s);
+    let st = s.model.state();
+    let body = &st.bodies[0].body;
+    let text = step_export(&[body], "test").unwrap_or_else(|e| panic!("export: {e}"));
+    assert_eq!(text.matches("=CIRCLE(").count(), 2, "{text}");
+    let imp = step_import(&text).unwrap_or_else(|e| panic!("import: {e}"));
+    let circles: Vec<f64> = imp.bodies[0]
+        .body
+        .record()
+        .edges
+        .iter()
+        .filter_map(|e| match e.curve {
+            solidcraft_kernel::api::record::brep::Curve::Circle { radius, .. } => Some(radius),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(circles.len(), 2, "{circles:?}");
+    assert!(circles.iter().all(|r| (r - 10.0).abs() < 1e-9), "{circles:?}");
+    let want = std::f64::consts::PI * 100.0 * 100.0;
+    let got = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!((got - want).abs() < 1e-6 * want, "volume {got}, expected {want}");
+}
+
 /// Robustness seed 19, shrunk: a three-quarter turn of a rectangle, a sphere cut, a 1 mm shell.
 /// The shell moves revolved faces by a scale across their axis; export refused them and the
 /// refusal surfaced as a panic ("a Display implementation returned an error").
 #[test]
 fn shelled_revolve_with_a_sphere_cut_exports() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([
@@ -52,7 +93,7 @@ fn shelled_revolve_with_a_sphere_cut_exports() {
 /// 1.5 mm shell. The same refusal as seed 19's, reached through a chamfer.
 #[test]
 fn shelled_chamfered_revolve_exports() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(
         &mut s,
         json!([

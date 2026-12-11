@@ -2,7 +2,8 @@
 //! field name with its value, in declaration order, and [`UpstreamFixes::NAMES`] the names
 //! alone, so a consumer that pins solidcore notices a new flag without parsing the derived
 //! `Debug` (SolidCraft's `every_upstream_fix_is_on` did). Both are generated from the
-//! struct definition, so a new field cannot be left out.
+//! struct definition, so a new field cannot be left out. The fields are declared sorted by
+//! name (one file each in `src/kernel/fixes/`, read in sorted order by `build.rs`).
 //!
 //! The issue's input and expected values: `UpstreamFixes::default().flags()` yields one
 //! entry per field, all `false` (207 at 9dde25e97), and setting one flag makes exactly
@@ -16,7 +17,7 @@ use solidcore::Kernel;
 
 /// The `(field, value)` pairs the derived `Debug` prints, in its order: the struct's own
 /// field list.
-fn debug_fields(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
+fn debug_fields(fixes: UpstreamFixes) -> Vec<(String, bool)> {
     let text = format!("{fixes:?}");
     let body = text
         .strip_prefix("UpstreamFixes { ")
@@ -31,7 +32,7 @@ fn debug_fields(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
 }
 
 /// `fixes.flags()` as owned pairs, to compare with [`debug_fields`].
-fn listed(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
+fn listed(fixes: UpstreamFixes) -> Vec<(String, bool)> {
     fixes
         .flags()
         .map(|(name, on)| (name.to_owned(), on))
@@ -39,7 +40,7 @@ fn listed(fixes: &UpstreamFixes) -> Vec<(String, bool)> {
 }
 
 /// The names of the flags that are on, in declaration order.
-fn turned_on(fixes: &UpstreamFixes) -> Vec<&'static str> {
+fn turned_on(fixes: UpstreamFixes) -> Vec<&'static str> {
     fixes
         .flags()
         .filter(|&(_, on)| on)
@@ -57,9 +58,9 @@ fn default_lists_every_field_off_in_declaration_order() {
     assert!(count > 0);
     assert_eq!(UpstreamFixes::NAMES.len(), count);
     assert_eq!(fixes.flags().count(), count);
-    assert!(turned_on(&fixes).is_empty());
+    assert!(turned_on(fixes).is_empty());
     // The same names in the same order as the struct's fields, each with its value.
-    assert_eq!(listed(&fixes), debug_fields(&fixes));
+    assert_eq!(listed(fixes), debug_fields(fixes));
     assert!(fixes
         .flags()
         .map(|(name, _)| name)
@@ -69,14 +70,16 @@ fn default_lists_every_field_off_in_declaration_order() {
 #[test]
 fn one_flag_on_is_exactly_that_entry() {
     let mut newest = UpstreamFixes::default();
-    newest.face_points_span_domain = true;
-    assert_eq!(turned_on(&newest), ["face_points_span_domain"]);
-    assert_eq!(listed(&newest), debug_fields(&newest));
+    newest.linear_sweep_arc_is_cylinder = true;
+    assert_eq!(turned_on(newest), ["linear_sweep_arc_is_cylinder"]);
+    assert_eq!(listed(newest), debug_fields(newest));
 
+    // the first field by name, so retiring whichever flag is first needs no edit here
     let mut first = UpstreamFixes::default();
-    first.plane_recognition_origin_after_axes = true;
-    assert_eq!(turned_on(&first), ["plane_recognition_origin_after_axes"]);
-    assert_eq!(listed(&first), debug_fields(&first));
+    let name = UpstreamFixes::NAMES[0];
+    *first.flag_mut(name).expect("a field name") = true;
+    assert_eq!(turned_on(first), [name]);
+    assert_eq!(listed(first), debug_fields(first));
 }
 
 /// `flag_mut` finds every field by its name, and only by it.
@@ -85,11 +88,18 @@ fn flag_mut_sets_exactly_the_named_field() {
     for &name in UpstreamFixes::NAMES {
         let mut fixes = UpstreamFixes::default();
         *fixes.flag_mut(name).expect("a field name") = true;
-        assert_eq!(turned_on(&fixes), [name]);
+        assert_eq!(turned_on(fixes), [name]);
         assert_eq!(fixes.flag_mut(name).copied(), Some(true));
     }
     let mut fixes = UpstreamFixes::default();
     assert!(fixes.flag_mut("no_such_fix").is_none());
     assert!(fixes.flag_mut("").is_none());
     assert_eq!(fixes, UpstreamFixes::default());
+}
+
+/// The fields are declared sorted by name, each once: `build.rs` reads their files in sorted
+/// order, so `NAMES` and `flags()` come out sorted.
+#[test]
+fn names_are_sorted_and_unique() {
+    assert!(UpstreamFixes::NAMES.windows(2).all(|w| w[0] < w[1]));
 }

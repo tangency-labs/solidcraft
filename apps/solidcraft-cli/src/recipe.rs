@@ -3,6 +3,7 @@
 //! A recipe lists features with sketch entities in sketch-local coordinates; point references
 //! (`l1.end`) share points. Each feature becomes one or more commands.
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 fn plane_param(pl: &Value) -> Value {
@@ -215,17 +216,17 @@ fn helix_path(features: &[Value], f: &Value) -> Option<([f64; 3], f64, f64, f64,
     }
     let n = pts.len() as f64;
     let (cx, cy) = circle_fit(&pts)?;
-    let r: Vec<f64> = pts.iter().map(|p| (p[0] - cx).hypot(p[1] - cy)).collect();
+    let r: Vec<f64> = pts.iter().map(|p| (p[0] - cx).det_hypot(p[1] - cy)).collect();
     let rm = r.iter().sum::<f64>() / n;
     if rm <= 0.0 || r.iter().any(|x| (x - rm).abs() > 1e-3 * rm) {
         return None;
     }
     // Unwrapped angle and height: both linear along a helix.
     let mut total = 0.0;
-    let mut prev = (pts[0][1] - cy).atan2(pts[0][0] - cx);
+    let mut prev = (pts[0][1] - cy).det_atan2(pts[0][0] - cx);
     let start = prev;
     for p in pts.iter().skip(1) {
-        let a = (p[1] - cy).atan2(p[0] - cx);
+        let a = (p[1] - cy).det_atan2(p[0] - cx);
         let mut d = a - prev;
         while d > std::f64::consts::PI {
             d -= std::f64::consts::TAU;
@@ -294,6 +295,15 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
         let bodies = f.get("result_bodies").cloned().unwrap_or(json!([]));
         match f.get("op").and_then(Value::as_str) {
             Some("sketch") => sketch_cmds(f, &mut out)?,
+            Some("frame_member") => {
+                let mut p = json!({"name": name});
+                for key in ["sketch", "lines", "continuous", "profile", "profile_sketch", "profiles", "anchor", "angle", "mirror", "body_name"] {
+                    if let Some(v) = f.get(key) {
+                        p[key] = v.clone();
+                    }
+                }
+                out.push(json!({"command": "frame.member", "params": p}));
+            }
             Some("extrude") => {
                 let mut p = json!({"sketch": profile_sketch(f), "profiles": profiles_of(f), "operation": op(f), "name": name, "body_names": bodies});
                 // Thin: {sketch, curves, thickness, side?, thickness2?} instead of profiles.
@@ -563,6 +573,16 @@ pub fn to_script(recipe: &Value) -> Result<Value, String> {
             }
             Some("chamfer") => {
                 out.push(json!({"command": "solid.chamfer", "params": {"edges": edge_points(f), "distance": f.get("distance"), "name": name}}))
+            }
+            // Trim members against other members or planes (#4003).
+            Some("frame_trim") => {
+                let mut p = json!({"members": f.get("members"), "to": f.get("to"), "name": name});
+                for key in ["end", "gap"] {
+                    if let Some(v) = f.get(key) {
+                        p[key] = v.clone();
+                    }
+                }
+                out.push(json!({"command": "frame.trim", "params": p}));
             }
             Some(other) => return Err(format!("recipe: feature op `{other}` is not supported yet")),
             None => return Err("recipe: feature without `op`".into()),

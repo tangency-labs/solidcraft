@@ -1,13 +1,27 @@
 //! Helpers to read hostile JSON parameters.
 
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
-use solidcore_record::{Vec2, Vec3};
-use solidcraft_doc::Expr;
+use solidcraft_doc::{Expr, FeatureId, PatternAddress, PatternMemberIdentity, PatternMemberKey, PatternStep};
 
 use crate::{EngineError, Result, kernel};
 
 pub fn bad(cmd: &str, msg: impl Into<String>) -> EngineError {
     EngineError::BadParams { cmd: cmd.to_string(), msg: msg.into() }
+}
+
+/// Resolve a reference only when one item matches. Callers retain their own name/id precedence;
+/// a repeated name reports every matching id instead of choosing an arbitrary item.
+pub(crate) fn unique_reference<T>(cmd: &str, kind: &str, key: &str, mut matches: impl Iterator<Item = (u64, T)>) -> Result<Option<T>> {
+    let Some((first_id, first)) = matches.next() else { return Ok(None) };
+    if let Some((second_id, _)) = matches.next() {
+        let mut ids = vec![first_id, second_id];
+        ids.extend(matches.map(|(id, _)| id));
+        ids.sort_unstable();
+        let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+        return Err(bad(cmd, format!("ambiguous {kind} `{key}`; matching IDs: {ids}; use a numeric {kind} ID")));
+    }
+    Ok(Some(first))
 }
 
 pub fn finite(x: f64) -> Option<f64> {
@@ -26,6 +40,15 @@ pub fn bool_(p: &Value, k: &str) -> Option<bool> {
     p.get(k).and_then(Value::as_bool)
 }
 
+// Three kinds of value are written as two or three numbers in brackets, and each has its own
+// reader so that each can follow its own rules (#23215):
+// - a place: where something is, in mm ([`vec2`], [`vec3`], [`req_vec2`], [`req_vec3`]);
+// - a move: how far something goes along each axis, in mm ([`move2`], [`move3`], [`req_move2`]);
+// - a direction: which way something points, with no unit ([`direction2`], [`direction3`]).
+// All three read numbers the same way today. Whether a direction may be zero, and whether it is
+// normalized, is still the caller's check.
+
+/// A place in mm: `[x, y]` or `{x, y}` of finite numbers.
 pub fn vec2(v: &Value) -> Option<Vec2> {
     match v {
         Value::Array(a) if a.len() == 2 => Some(Vec2::new(finite(a.first()?.as_f64()?)?, finite(a.get(1)?.as_f64()?)?)),
@@ -34,11 +57,29 @@ pub fn vec2(v: &Value) -> Option<Vec2> {
     }
 }
 
+/// A place in mm: `[x, y, z]` or `{x, y, z}` of finite numbers.
 pub fn vec3(v: &Value) -> Option<Vec3> {
     match v {
         Value::Array(a) if a.len() == 3 => Some(Vec3::new(finite(a.first()?.as_f64()?)?, finite(a.get(1)?.as_f64()?)?, finite(a.get(2)?.as_f64()?)?)),
         Value::Object(o) => Some(Vec3::new(finite(o.get("x")?.as_f64()?)?, finite(o.get("y")?.as_f64()?)?, finite(o.get("z")?.as_f64()?)?)),
         _ => None,
+    }
+}
+
+/// A place that may be left out (or null), read as [`vec2`]. Anything else that is not two
+/// numbers is refused rather than read as zero.
+pub fn opt_vec2(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec2>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => vec2(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)"))),
+    }
+}
+
+/// [`opt_vec2`] in space.
+pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => vec3(v).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z] of numbers (each below 1e9 in size)"))),
     }
 }
 
@@ -48,6 +89,33 @@ pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
 
 pub fn req_vec3(cmd: &str, p: &Value, k: &str) -> Result<Vec3> {
     p.get(k).and_then(vec3).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y, z]")))
+}
+
+/// A move in mm: `[dx, dy]` or `{x, y}` of finite numbers, how far along each sketch axis.
+pub fn move2(v: &Value) -> Option<Vec2> {
+    vec2(v)
+}
+
+/// A move in mm: `[dx, dy, dz]` or `{x, y, z}` of finite numbers, how far along each axis.
+pub fn move3(v: &Value) -> Option<Vec3> {
+    vec3(v)
+}
+
+/// A required move in mm, as [`move2`] reads it.
+pub fn req_move2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
+    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a move [x, y]")))
+}
+
+/// A direction in a sketch: `[x, y]` or `{x, y}` of finite numbers. Only which way it points
+/// counts, so it has no unit. It may be zero: the caller decides whether that is allowed.
+pub fn direction2(v: &Value) -> Option<Vec2> {
+    vec2(v)
+}
+
+/// A direction: `[x, y, z]` or `{x, y, z}` of finite numbers. Only which way it points counts,
+/// so it has no unit. It may be zero: the caller decides whether that is allowed.
+pub fn direction3(v: &Value) -> Option<Vec3> {
+    vec3(v)
 }
 
 pub fn vec2_list(cmd: &str, p: &Value, k: &str, max: usize) -> Result<Vec<Vec2>> {
@@ -85,6 +153,95 @@ pub fn expr_problem(v: Option<&Value>) -> &'static str {
 
 pub fn req_expr(cmd: &str, p: &Value, k: &str) -> Result<Expr> {
     expr(p, k).ok_or_else(|| bad(cmd, format!("`{k}` {}", expr_problem(p.get(k)))))
+}
+
+/// A pattern can place at most this many instances.
+pub(crate) const MAX_PATTERN_SKIP: usize = solidcraft_doc::MAX_PATTERN_INSTANCES;
+pub(crate) const MAX_PATTERN_MEMBERS: usize = 100_000;
+pub(crate) const MAX_PATTERN_STEPS: usize = 9;
+
+/// A public placement number or a saved canonical placement address.
+fn pattern_address(v: &Value) -> Option<PatternAddress> {
+    if let Some(number) = v.as_u64() {
+        let number = usize::try_from(number).ok()?;
+        return (2..=MAX_PATTERN_SKIP).contains(&number).then_some(PatternAddress::Ordinal(number));
+    }
+    let entries = v.as_array()?;
+    if !(1..=MAX_PATTERN_STEPS).contains(&entries.len()) {
+        return None;
+    }
+    let coordinate = |v: &Value| usize::try_from(v.as_u64()?).ok().filter(|&n| n < MAX_PATTERN_SKIP);
+    let mut steps = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let [feature, row, column] = entry.as_array()?.as_slice() else { return None };
+        let feature = FeatureId(feature.as_u64()?);
+        let (row, column) = (coordinate(row)?, coordinate(column)?);
+        if (index == 0) != (feature == FeatureId::DANGLING) || (row == 0 && column == 0) {
+            return None;
+        }
+        steps.push(PatternStep(feature, row, column));
+    }
+    Some(PatternAddress::Steps(steps))
+}
+
+/// Whole placements to skip. The original is number 1 and cannot be omitted.
+pub(crate) fn pattern_skip(v: &Value) -> std::result::Result<Vec<PatternAddress>, &'static str> {
+    let items = v.as_array().ok_or("`skip` must list instance numbers, such as [2, 5], or saved placement addresses")?;
+    if items.len() > MAX_PATTERN_SKIP {
+        return Err("`skip` must contain at most 10000 entries");
+    }
+    let mut skip = items
+        .iter()
+        .map(|item| {
+            pattern_address(item).ok_or(
+                "`skip` must list whole instance numbers from 2 to 10000 or valid placement addresses. Instance 1 is the original and always stays",
+            )
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    skip.sort_unstable();
+    skip.dedup();
+    Ok(skip)
+}
+
+/// Sources are resolved against the document after structural contract validation.
+#[derive(Debug)]
+pub(crate) struct PatternMemberParam {
+    pub address: PatternAddress,
+    pub source: Value,
+    pub member: PatternMemberKey,
+}
+
+pub(crate) fn pattern_skip_members(v: &Value) -> std::result::Result<Vec<PatternMemberParam>, &'static str> {
+    const WRONG: &str = "`skip_members` must list [placement, source feature name or ID, member] triples. Placements start at 2; members are zero-based indices or saved stable identities";
+    let entries = v.as_array().ok_or(WRONG)?;
+    if entries.len() > MAX_PATTERN_MEMBERS {
+        return Err("`skip_members` lists too many copies");
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let [address, source, member] = entry.as_array().ok_or(WRONG)?.as_slice() else { return Err(WRONG) };
+            let address = pattern_address(address).ok_or(WRONG)?;
+            if !(source.as_u64().is_some() || source.as_str().is_some_and(|name| !name.trim().is_empty() && name.len() <= 4096)) {
+                return Err(WRONG);
+            }
+            let member: PatternMemberKey = serde_json::from_value(member.clone()).map_err(|_| WRONG)?;
+            let name = |text: &str| !text.is_empty() && text.len() <= 4096;
+            let valid = match &member {
+                PatternMemberKey::Index(index) => *index < MAX_PATTERN_MEMBERS,
+                PatternMemberKey::Stable(PatternMemberIdentity::Single) => true,
+                PatternMemberKey::Stable(PatternMemberIdentity::SketchPoint { point, .. }) => name(point),
+                PatternMemberKey::Stable(PatternMemberIdentity::Profile { curves, .. }) => {
+                    !curves.is_empty() && curves.len() <= MAX_STRING_LIST && curves.iter().all(|curve| name(curve))
+                }
+                PatternMemberKey::Stable(PatternMemberIdentity::Body { body, path }) => name(body) && path.len() <= 64,
+            };
+            if !valid {
+                return Err(WRONG);
+            }
+            Ok(PatternMemberParam { address, source: source.clone(), member })
+        })
+        .collect()
 }
 
 /// The most names a list parameter may carry.
@@ -142,16 +299,11 @@ pub fn string_list(cmd: &str, p: &Value, k: &str) -> Result<Vec<String>> {
 }
 
 /// A list of keys, where an entry is a name or an id: a feature can be named or numbered, and
-/// both kinds can sit in one list.
+/// both kinds can sit in one list (#6651). The entries keep their JSON types, so a name that
+/// looks like a number stays a name and resolves before an id (#9748).
 ///
 /// A value of the wrong kind is refused, and so is an entry that is neither a name nor an id,
-/// named by its position as in [`string_list`]. The commands that take feature keys read them
-/// here, because their list is not a list of names (#6651).
-pub fn name_or_id_list(cmd: &str, p: &Value, k: &str) -> Result<Vec<String>> {
-    Ok(name_or_id_values(cmd, p, k)?.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).collect())
-}
-
-/// Keep the JSON types when a command distinguishes a numeric name from a numeric id.
+/// named by its position as in [`string_list`].
 pub(crate) fn name_or_id_values<'a>(cmd: &str, p: &'a Value, k: &str) -> Result<&'a [Value]> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(&[]),
@@ -184,18 +336,16 @@ pub fn string_list_or_default(p: &Value, k: &str) -> Vec<String> {
 }
 
 /// A continuity word (`g0` … `g4`, [`kernel::Continuity::parse`]) for `what` (the key or entry
-/// it was given as), refused when it is not a word and when `by` does not build that order: the
-/// kernel's [`kernel::Construction`] table says which orders it does.
+/// it was given as), refused when it is not a word and when neither the active kernel nor
+/// solidcore, its fallback, builds that order ([`kernel::built_by`]).
 pub fn continuity(cmd: &str, v: Option<&Value>, what: &str, by: kernel::Construction) -> Result<kernel::Continuity> {
-    let (lowest, highest) = by.orders();
+    let levels = kernel::continuity_levels(by);
+    let (lowest, highest) = (levels.lowest, levels.highest);
     let g = v
         .and_then(Value::as_str)
         .and_then(kernel::Continuity::parse)
         .ok_or_else(|| bad(cmd, format!("{what} must be {}", kernel::Continuity::words(lowest, highest))))?;
-    g.built_by(by).map_err(|e| match e {
-        kernel::KernelError::Invalid(why) => bad(cmd, format!("{what}: {why}")),
-        other => other.into(),
-    })
+    kernel::built_by(g, by).map_err(|kernel::api::NotBuilt(why)| bad(cmd, format!("{what}: {why}")))
 }
 
 /// Whether any text in `p` is shaped like a definition, `name = expression` (#4071), so the
@@ -233,8 +383,35 @@ mod tests {
         list(p).expect_err("the parameter is refused")
     }
 
-    fn keys(p: &Value) -> Result<Vec<String>> {
-        name_or_id_list(CMD, p, "features")
+    fn keys(p: &Value) -> Result<Vec<Value>> {
+        name_or_id_values(CMD, p, "features").map(<[Value]>::to_vec)
+    }
+
+    /// The readers for places, moves and directions read numbers the same way (#23215). A
+    /// direction may be zero here: whether that is allowed is each caller's check.
+    #[test]
+    fn places_moves_and_directions_read_numbers_the_same_way() {
+        for v in [
+            json!([1, 2, 3]),
+            json!([0, 0, 0]),
+            json!({"x": 1, "y": 2, "z": 3}),
+            json!([1, 2]),
+            json!(["2 in", 0, 0]),
+            json!([f64::MAX, 0, 0]),
+            json!("X"),
+        ] {
+            assert_eq!(move3(&v), vec3(&v), "{v}");
+            assert_eq!(direction3(&v), vec3(&v), "{v}");
+        }
+        for v in [json!([1, 2]), json!([0, 0]), json!({"x": 1, "y": 2}), json!([1, 2, 3]), json!(["2 in", 0])] {
+            assert_eq!(move2(&v), vec2(&v), "{v}");
+            assert_eq!(direction2(&v), vec2(&v), "{v}");
+        }
+        assert_eq!(req_move2(CMD, &json!({"t": [1, 2]}), "t").ok(), Some(Vec2::new(1.0, 2.0)));
+        // Both refuse unit text; the move's message calls it a move.
+        let err = req_move2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused");
+        assert!(req_vec2(CMD, &json!({"t": "1 mm"}), "t").is_err(), "unit text is refused as a point too");
+        assert!(err.to_string().contains("`t` must be a move [x, y]"), "{err}");
     }
 
     #[test]
@@ -303,10 +480,12 @@ mod tests {
 
     #[test]
     fn a_list_of_names_or_ids_is_read_in_the_order_given() {
-        assert_eq!(keys(&json!({"features": ["Base", 3]})).unwrap(), ["Base", "3"]);
-        assert_eq!(keys(&json!({"features": [3, "Base"]})).unwrap(), ["3", "Base"]);
-        assert_eq!(keys(&json!({"features": "Base"})).unwrap(), ["Base"]);
-        assert_eq!(keys(&json!({})).unwrap(), Vec::<String>::new());
+        assert_eq!(keys(&json!({"features": ["Base", 3]})).unwrap(), [json!("Base"), json!(3)]);
+        assert_eq!(keys(&json!({"features": [3, "Base"]})).unwrap(), [json!(3), json!("Base")]);
+        // A name that looks like a number stays a name.
+        assert_eq!(keys(&json!({"features": ["3"]})).unwrap(), [json!("3")]);
+        assert_eq!(keys(&json!({"features": "Base"})).unwrap(), [json!("Base")]);
+        assert_eq!(keys(&json!({})).unwrap(), Vec::<Value>::new());
     }
 
     #[test]

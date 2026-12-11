@@ -9,7 +9,9 @@
 //! The record and the kernel's data differ in four places, each taken care of here:
 //! - A closed shell is one record listed by the two regions it separates; the kernel keeps one
 //!   shell per region, the face used on opposite sides. A sheet's shell holds both sides of its
-//!   faces.
+//!   faces, and the kernel uses each forward: a face the record's open shell uses backward has
+//!   its surface turned over instead ([`backward_sheet_faces`]), so its side crosses in the
+//!   surface and comes back from [`to_record`] as a forward use of the turned surface.
 //! - The infinite region is never a void in the record; the kernel marks it as one.
 //! - A pcurve runs along its edge over the edge's interval in the record; the kernel's UV trim
 //!   runs along its edge over the edge's kernel interval. Trims are carried where the face's
@@ -31,6 +33,10 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::kernel::Kernel;
 use solidcore::surface::face_surface::face_surface;
+use solidcore::surface::procedural_blend::convert::{
+    adopt_definitions, adopt_unchecked_definitions,
+};
+use solidcore::surface::procedural_sweep::record::adopt_sweeps;
 use solidcore::topology::brep::enclosing::put_enclosing_shells_first;
 use solidcore::topology::brep::p10::{
     heal_made, make_topology_from_data, MakeTopologyOptions, TopologyEnv, HEALER_VERSION,
@@ -39,8 +45,10 @@ use solidcore::topology::brep_data::{
     BrepData, DataSourceType, EdgeData, EuData, FaceData, FaceuseData, Keyed, LoopData, RegionData,
     ShellData, TopologyData, VertexData, NO_OBJECT, UNSURE,
 };
+use solidcore::topology::face::p1::turn_over;
 use solidcore::topology::loopuse::notify_ref;
 use solidcore::topology::topology::NotifyRecords;
+use solidcore::topology::LoopuseStart;
 use solidcore::{Brep, EdgeId, FaceId, SolidError, Vec3, VertexId};
 use solidcore_record::brep as r;
 
@@ -93,6 +101,9 @@ pub struct Order {
     pub edges: Vec<EdgeId>,
     /// Record vertex `i`'s kernel vertex.
     pub vertices: Vec<VertexId>,
+    /// Kernel edges [`to_record`] split because only sheet faces use them more than twice, each
+    /// counted once however many copies its further uses were given (0 for [`to_kernel`]).
+    pub split_edges: usize,
 }
 
 /// A kernel edge solids touch along, as [`to_record`] writes it: one record edge per pair of
@@ -206,6 +217,39 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
     to_kernel_with_bare_uses(k, record, trusted, &[])
 }
 
+/// Like [`to_kernel`], keeping each region's shell order as `record` lists it without running
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] ray-cast containment
+/// tests.
+///
+/// The record's regions are taken to list their enclosing shell first, as the record defines it
+/// (`Region::shells[0]`) and as [`to_record`] writes it. A record whose first shell does not
+/// geometrically enclose the others gives a body that fails `AssertValid` test 12, so a caller
+/// that checks validity, casts rays, or passes the body on without knowing the shell order should
+/// use [`to_kernel`]. For an untrusted record (`trusted == false`), the healer may still change
+/// the body.
+///
+/// # Errors
+///
+/// As [`to_kernel`], except containment-test errors from
+/// [`solidcore::topology::brep::enclosing::put_enclosing_shells_first`] (such as
+/// `MAX_CONTAINMENT_TESTS` or ray-classification failures) are not produced.
+pub fn to_kernel_enclosing_first(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, &[], &[], false)?)
+}
+
+fn ordered((b, order): (Brep, Option<Order>)) -> R<(Brep, Order)> {
+    match order {
+        Some(order) => Ok((b, order)),
+        None => Err(Unsupported::NotYet(
+            "the healer changed the record's topology, so its record order is not known",
+        )),
+    }
+}
+
 /// The record built as the kernel's body, as [`to_kernel`], without its record order: an
 /// untrusted record whose topology the healer changed is its healed body.
 ///
@@ -213,7 +257,24 @@ pub fn to_kernel(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<(Brep, Or
 ///
 /// As [`to_kernel`], except for the healer's changes.
 pub fn to_kernel_body(k: &mut Kernel, record: &r::Brep, trusted: bool) -> R<Brep> {
-    build(k, record, trusted, &[]).map(|(b, _)| b)
+    build(k, record, trusted, &[], &[], true).map(|(b, _)| b)
+}
+
+/// [`to_kernel`] of a record whose blend faces `unchecked` (record face indices, sorted) were
+/// built with "Certify geometry" off: their definitions are adopted with their stated bounds,
+/// marked, never refused (`adopt_unchecked_definitions`); every other face as [`to_kernel`]
+/// adopts it.
+///
+/// # Errors
+///
+/// As [`to_kernel`]; [`Unsupported::Invalid`] for `unchecked` not sorted.
+pub fn to_kernel_unchecked(
+    k: &mut Kernel,
+    record: &r::Brep,
+    trusted: bool,
+    unchecked: &[usize],
+) -> R<(Brep, Order)> {
+    ordered(build(k, record, trusted, &[], unchecked, true)?)
 }
 
 /// [`to_kernel`], the uses `bare` names (each `(face, loop, position)`, sorted) going without
@@ -231,12 +292,7 @@ pub fn to_kernel_with_bare_uses(
     trusted: bool,
     bare: &[(u32, u32, u32)],
 ) -> R<(Brep, Order)> {
-    match build(k, record, trusted, bare)? {
-        (b, Some(order)) => Ok((b, order)),
-        (_, None) => Err(Unsupported::NotYet(
-            "the healer changed the record's topology, so its record order is not known",
-        )),
-    }
+    ordered(build(k, record, trusted, bare, &[], true)?)
 }
 
 /// The body, and its record order unless the healer changed its topology. The kernel makes
@@ -250,12 +306,17 @@ fn build(
     record: &r::Brep,
     trusted: bool,
     bare: &[(u32, u32, u32)],
+    unchecked: &[usize],
+    order_shells: bool,
 ) -> R<(Brep, Option<Order>)> {
     record
         .validate_built()
         .map_err(|e| Unsupported::Invalid(e.0))?;
     if !bare.is_sorted() {
         return Err(Unsupported::Invalid("bare uses not sorted"));
+    }
+    if !unchecked.is_sorted() {
+        return Err(Unsupported::Invalid("unchecked faces not sorted"));
     }
     let mut data = data(k, record, bare)?;
     data.set_healer_version(if trusted {
@@ -288,7 +349,10 @@ fn build(
         faces: b.face_list().to_vec(),
         edges: b.edge_list().to_vec(),
         vertices: b.vertex_list().to_vec(),
+        split_edges: 0,
     };
+    adopt(k, &mut b, record, &order.faces, unchecked)?;
+    turn_backward_faces(k, &mut b, record, &order.faces)?;
     if (order.faces.len(), order.edges.len(), order.vertices.len())
         != (
             record.faces.len(),
@@ -308,8 +372,91 @@ fn build(
             && b.edge_list() == order.edges.as_slice()
             && b.vertex_list() == order.vertices.as_slice()
     };
-    put_enclosing_shells_first(k, &mut b)?;
+    if order_shells {
+        put_enclosing_shells_first(k, &mut b)?;
+    }
+    // the body is assembled field by field, so its cached topology (each face's shell, each
+    // loop's edges) was never derived; rebuilt last, as `Body::from_smb` does before handing out
+    b.refresh_cached_topology();
     Ok((b, kept.then_some(order)))
+}
+
+/// The faces of `record`'s open shells (shells one region lists: a sheet's) that the shell uses
+/// backward (`forward: false`), ascending, each once. The kernel uses every face of an open
+/// shell forward and keeps a sheet face's side in its surface, so these are the faces to turn
+/// over ([`turn_backward_faces`]). A face of a closed shell has the side its material gives it
+/// and is never listed.
+#[must_use]
+pub fn backward_sheet_faces(record: &r::Brep) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    for (s, shell) in record.shells.iter().enumerate() {
+        let r::Shell::Faces { faces, .. } = shell else {
+            continue;
+        };
+        let listed = record
+            .regions
+            .iter()
+            .filter(|g| g.shells.iter().any(|&x| x as usize == s))
+            .count();
+        if listed != 1 {
+            continue;
+        }
+        out.extend(faces.iter().filter(|f| !f.forward).map(|f| f.face));
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Turns over ([`turn_over`], `SmFace::SwapUV`) each face of `b` that `record` uses backward in
+/// an open shell ([`backward_sheet_faces`]): the data gives an open shell both uses of each face,
+/// the `same` one upward, so the face takes the record's side by its surface turning over (its u
+/// and v swapped, its trims mirrored, the other use upward). `faces` are the body's faces in the
+/// record's order. The kernel keeps every face, edge and vertex, so the record order stands.
+fn turn_backward_faces(k: &Kernel, b: &mut Brep, record: &r::Brep, faces: &[FaceId]) -> R<()> {
+    let backward = backward_sheet_faces(record);
+    if backward.is_empty() {
+        return Ok(());
+    }
+    for i in backward {
+        let f = *faces
+            .get(i as usize)
+            .ok_or(Unsupported::Invalid("a face the body does not have"))?;
+        turn_to_record_side(k, b, f)?;
+    }
+    b.refresh_cached_topology();
+    Ok(())
+}
+
+/// Face `f` of a body built from a record's data, which the record's open shell uses backward,
+/// turned to that side: turned over ([`turn_over`]), and each of its loops started where the
+/// record's walk of a backward face starts. The data starts each loop's other use at the mate
+/// of its first edge use, so the turned face's loops would run from the record's first edge
+/// use against the walk; the record walks a backward face's loops from their last edge use
+/// ([`to_record`]'s canonical order). Started one edge use on, the face's edges and vertices
+/// come back from [`to_record`] numbered as the record numbers them. The caller refreshes the
+/// body's cached topology.
+///
+/// # Errors
+///
+/// Those of [`turn_over`]; a face with no upward face use.
+pub fn turn_to_record_side(k: &Kernel, b: &mut Brep, f: FaceId) -> Result<(), SolidError> {
+    turn_over(k, b, f)?;
+    let Some(up) = b.face(f)?.faceuse else {
+        return Err(SolidError::invalid_input(
+            "solidcore_convert::brep::turn_to_record_side",
+            "a face with no upward face use",
+        ));
+    };
+    let loopuses = b.faceuse(up)?.loopuses.clone();
+    for lu in loopuses {
+        if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
+            if let Some(next) = b.edgeuse(start)?.ccw {
+                b.loopuse_mut(lu)?.start = LoopuseStart::Edgeuse(Some(next));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The record as the kernel's B-rep data: edgeuses face by face, loop by loop, in loop order;
@@ -375,7 +522,8 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
                     .map(|f| (f.face, f.forward == normals_into_this))
                     .collect()
             } else {
-                // An open shell lies in one region and holds both sides of each face.
+                // An open shell lies in one region and holds both sides of each face; a face it
+                // uses backward is turned over once the body is built (`turn_backward_faces`).
                 faces
                     .iter()
                     .flat_map(|f| [(f.face, true), (f.face, false)])
@@ -410,12 +558,19 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
             return Err(Unsupported::NotYet("traced intersection curves"));
         }
         let (curve, interval): (KernelCurve, Extent1d) = match (&e.curve, &e.nurbs) {
+            // a conic label its form is not proved on is dropped, and the edge is its exact
+            // NURBS, as a face's is (#23062: a circle labelled on a torus found from its form,
+            // 2e-11 off the form's exact circle): a valid body is never refused
             (r::Curve::Circle { .. } | r::Curve::Ellipse { .. }, Some(n)) => {
-                let [lo, hi] = e.interval;
-                (
-                    curves::conic_on_form(k, &crate::curve(&e.curve)?, &crate::curve(n)?)?,
-                    Extent1d::from_raw(lo, hi),
-                )
+                let form = crate::curve(n)?;
+                let label = crate::curve(&e.curve)?;
+                if let Some(c) = curves::conic_on_form_if_proved(k, &label, &form)? {
+                    let [lo, hi] = e.interval;
+                    (c, Extent1d::from_raw(lo, hi))
+                } else {
+                    let c = curves::from_parameters(k, &form, e.interval)?;
+                    (c.curve, c.interval)
+                }
             }
             (_, Some(n)) => {
                 let c = curves::from_parameters(k, &crate::curve(n)?, e.interval)?;
@@ -483,13 +638,20 @@ fn data(k: &Kernel, rec: &r::Brep, bare: &[(u32, u32, u32)]) -> R<BrepData> {
     // Faces, their loops and edgeuses.
     let mut eu = 0u64;
     for (fi, f) in rec.faces.iter().enumerate() {
-        let made = face_surface(
-            k,
-            &crate::surface(&f.surface)?,
-            f.nurbs.as_ref().map(crate::surface).transpose()?.as_ref(),
-            f.domain,
-            &boundary(rec, f)?,
-        )?;
+        // A blend or sweep face is built on its net, its NURBS form; a blend's definition is
+        // given back once the body is built ([`adopt`]).
+        let made = match (&f.surface, &f.nurbs) {
+            (r::Surface::Blend { .. } | r::Surface::Sweep { .. }, Some(net)) => {
+                face_surface(k, &crate::surface(net)?, None, f.domain, &[])?
+            }
+            _ => face_surface(
+                k,
+                &crate::surface(&f.surface)?,
+                f.nurbs.as_ref().map(crate::surface).transpose()?.as_ref(),
+                f.domain,
+                &boundary(rec, f)?,
+            )?,
+        };
         let mut fd = FaceData::default();
         fd.zone_tol_3d = zone;
         fd.surface = int(d.surfaces.len())?;
@@ -657,6 +819,62 @@ fn own_tolerances(d: &mut BrepData, rec: &r::Brep, zone: f64) -> R<()> {
     d.zone_tol_3d = least;
     for (fd, t) in d.faces.iter_mut().zip(faces) {
         fd.zone_tol_3d = t;
+    }
+    Ok(())
+}
+
+/// Give the record's blend faces their definitions back on the body built from it: each face's
+/// surface, its net, becomes the blend its definition makes, the net certified against it again
+/// ([`adopt_definitions`]); a net its definition does not certify refuses the record. `faces` are
+/// the body's faces in the record's order; the blend faces `unchecked` names (record indices,
+/// sorted) were built with "Certify geometry" off, and are adopted unproved and marked
+/// (`adopt_unchecked_definitions`).
+fn adopt(
+    k: &Kernel,
+    b: &mut Brep,
+    record: &r::Brep,
+    faces: &[FaceId],
+    unchecked: &[usize],
+) -> R<()> {
+    let mut definitions = Vec::new();
+    let mut marked = Vec::new();
+    for (i, f) in record.faces.iter().enumerate() {
+        if let r::Surface::Blend { definition } = &f.surface {
+            let face = *faces
+                .get(i)
+                .ok_or(Unsupported::Invalid("a face the body does not have"))?;
+            let made = (face, crate::blend::blend(definition));
+            if unchecked.binary_search(&i).is_ok() {
+                marked.push(made);
+            } else {
+                definitions.push(made);
+            }
+        }
+    }
+    if !definitions.is_empty() {
+        adopt_definitions(k, b, &notify_ref, &definitions)?;
+    }
+    if !marked.is_empty() {
+        adopt_unchecked_definitions(k, b, &notify_ref, &marked)?;
+    }
+    // A screw-swept wall's net carries its definition again as its label, which no evaluation
+    // reads: the kernel works on the net as before. A face whose net it does not describe keeps
+    // its net alone ([`adopt_sweeps`]).
+    let mut sweeps = Vec::new();
+    for (i, f) in record.faces.iter().enumerate() {
+        let r::Surface::Sweep { definition } = &f.surface else {
+            continue;
+        };
+        let Some(sweep) = crate::sweep::sweep(definition) else {
+            continue;
+        };
+        let face = *faces
+            .get(i)
+            .ok_or(Unsupported::Invalid("a face the body does not have"))?;
+        sweeps.push((face, sweep));
+    }
+    if !sweeps.is_empty() {
+        adopt_sweeps(k, b, &sweeps)?;
     }
     Ok(())
 }

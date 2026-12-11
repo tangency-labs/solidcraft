@@ -20,19 +20,24 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{Cursor, Read, Write};
 
+use cad_values::Vec3;
 use quick_xml::Reader;
+use quick_xml::events::attributes::Attribute;
 use quick_xml::events::{BytesStart, Event};
-use solidcore_record::Vec3;
 
 use crate::{IoError, Result};
 
-/// Largest 3MF file we read.
+/// Largest 3MF file we read by default. The limit in force is the one for STEP and import files,
+/// which Preferences raise (#14548).
 pub const MAX_3MF_BYTES: usize = 512 << 20;
 /// Largest uncompressed part we read (zip bombs stop here).
 const MAX_PART: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 10_000;
 /// Most vertices or triangles in one file.
 const MAX_ELEMENTS: usize = 20_000_000;
+/// A placement can require an object definition, a component reference and a
+/// build item. Bound the model records across all parts before flattening.
+const MAX_MODEL_RECORDS: usize = 3 * solidcraft_doc::MAX_PLACEMENTS;
 const MAX_COMPONENT_DEPTH: usize = 16;
 const MAX_XML_DEPTH: usize = 256;
 
@@ -63,11 +68,21 @@ pub struct MeshObject {
     pub tri_faces: Vec<u32>,
     /// Number of B-rep faces (written as `ft:faces` when the object is tagged).
     pub faces: u32,
+    /// Vertex index pairs the reader marked as fan diagonals: sides its polygon fan split
+    /// added inside a face (an OBJ's `f` with more than three corners). The viewport keeps
+    /// them out of the drawn edges; the 3MF writer leaves them out (a triangle file has
+    /// nothing to mark).
+    pub fan_diagonals: Vec<[u32; 2]>,
 }
 
 impl MeshObject {
     fn tagged(&self) -> bool {
         !self.tri_faces.is_empty()
+    }
+
+    /// No colour, see-through or face look of its own.
+    fn plain(&self) -> bool {
+        self.color.is_none() && self.transparency <= 0.0 && self.looks.is_empty()
     }
 }
 
@@ -138,6 +153,20 @@ pub fn weld(positions: &[Vec3], triangles: &[[u32; 3]], eps: f64) -> (Vec<Vec3>,
 /// [`weld`] keeping a tag per triangle (pieces of a split triangle keep its tag; missing tags
 /// are 0).
 pub fn weld_tagged(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>) {
+    let (verts, tris, tags, _) = weld_tagged_lines(positions, triangles, tags, eps, &[]);
+    (verts, tris, tags)
+}
+
+/// [`weld_tagged`], and each of `lines` (polylines on the mesh, such as its B-rep edges) as the
+/// welded vertices along it, in order, the vertices T-junction splits put on its sides included.
+/// A line with a point no vertex is welded to is empty.
+pub fn weld_tagged_lines(
+    positions: &[Vec3],
+    triangles: &[[u32; 3]],
+    tags: &[u32],
+    eps: f64,
+    lines: &[Vec<Vec3>],
+) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>) {
     // Merge on a grid of cell `eps` (a vertex joins one already in its own or a neighbour cell).
     let cell = |p: Vec3| [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64];
     let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
@@ -169,7 +198,29 @@ pub fn weld_tagged(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps
         };
         remap.push(i);
     }
-    let (mut tris, mut tags): (Vec<[u32; 3]>, Vec<u32>) = triangles
+    // The lines' points: the vertex each was welded to.
+    let find = |p: &Vec3| -> Option<u32> {
+        let c = cell(*p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                for dz in -1..=1 {
+                    for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
+                        if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+    let mut paths: Vec<Vec<u32>> = lines.iter().map(|l| l.iter().map(find).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+    for path in &mut paths {
+        path.dedup();
+    }
+    // Every split side, with the vertices put on it (from its start).
+    let mut split_sides: HashMap<(u32, u32), Vec<u32>> = HashMap::new();
+    let (tris, tags): (Vec<[u32; 3]>, Vec<u32>) = triangles
         .iter()
         .enumerate()
         .filter_map(|(k, t)| {
@@ -177,8 +228,16 @@ pub fn weld_tagged(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps
             (a != b && b != c && c != a).then_some(([a, b, c], tags.get(k).copied().unwrap_or(0)))
         })
         .unzip();
+    // Folds first: while one is there its sides look matched, so a surface side running along
+    // it would not be split at the vertices on it and would stay open once the fold goes.
+    let (mut tris, mut tags) = cancel_folds(tris, tags);
     // T-junctions: split open sides at open-side vertices lying on them.
-    for _ in 0..8 {
+    for pass in 0..8 {
+        // A split can make a fold too (a piece of a split triangle on the same vertices as another,
+        // the other way round): drop it before the next search, for the same reason as above.
+        if pass > 0 {
+            (tris, tags) = cancel_folds(tris, tags);
+        }
         let mut half: HashMap<(u32, u32), usize> = HashMap::new();
         for t in &tris {
             for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
@@ -223,6 +282,9 @@ pub fn weld_tagged(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps
         if splits.is_empty() {
             break;
         }
+        for (side, on) in &splits {
+            split_sides.insert(*side, on.iter().map(|(_, v)| *v).collect());
+        }
         let mut next = Vec::with_capacity(tris.len() + splits.len() * 2);
         let mut next_tags = Vec::with_capacity(next.capacity());
         for (t, tag) in tris.iter().zip(&tags) {
@@ -248,7 +310,88 @@ pub fn weld_tagged(positions: &[Vec3], triangles: &[[u32; 3]], tags: &[u32], eps
         tris = next;
         tags = next_tags;
     }
-    (verts, tris, tags)
+    let (tris, tags) = cancel_folds(tris, tags);
+    if !split_sides.is_empty() {
+        for path in &mut paths {
+            *path = expand_splits(path, &split_sides);
+        }
+    }
+    (verts, tris, tags, paths)
+}
+
+/// `path` with the vertices splits put on its sides (either way round) inserted, splits of
+/// splits too (each pass of [`weld_tagged_lines`] splits a side at most once more).
+fn expand_splits(path: &[u32], splits: &HashMap<(u32, u32), Vec<u32>>) -> Vec<u32> {
+    let mut out: Vec<u32> = path.to_vec();
+    for _ in 0..8 {
+        let mut next = Vec::with_capacity(out.len());
+        let mut changed = false;
+        for (k, v) in out.iter().enumerate() {
+            if let Some(prev) = k.checked_sub(1).and_then(|k| out.get(k)) {
+                if let Some(on) = splits.get(&(*prev, *v)) {
+                    next.extend(on.iter().copied());
+                    changed = true;
+                } else if let Some(on) = splits.get(&(*v, *prev)) {
+                    next.extend(on.iter().rev().copied());
+                    changed = true;
+                }
+            }
+            next.push(*v);
+        }
+        out = next;
+        if !changed {
+            break;
+        }
+    }
+    out
+}
+
+/// Drops each pair of triangles on the same three vertices that run opposite ways: a fold of no
+/// area, left where welding collapsed a face's sliver triangles (thinner than the weld distance)
+/// onto their neighbours. Each side of the pair is then used once more each way than the surface
+/// needs, so the mesh is not manifold there; without the pair every side keeps one use each way.
+/// Copies running the same way are kept: dropping one of them could open the mesh.
+fn cancel_folds(tris: Vec<[u32; 3]>, tags: Vec<u32>) -> (Vec<[u32; 3]>, Vec<u32>) {
+    let key = |t: &[u32; 3]| {
+        let mut k = *t;
+        k.sort_unstable();
+        k
+    };
+    // The same cycle (one way round) whatever corner it starts at.
+    let turn = |t: &[u32; 3]| {
+        let mut r = *t;
+        let first = r.iter().enumerate().min_by_key(|(_, v)| **v).map_or(0, |(i, _)| i);
+        r.rotate_left(first);
+        r
+    };
+    let mut by: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
+    for (i, t) in tris.iter().enumerate() {
+        by.entry(key(t)).or_default().push(i);
+    }
+    let mut dropped = vec![false; tris.len()];
+    let mut any = false;
+    for group in by.values().filter(|g| g.len() > 1) {
+        let Some(&first) = group.first() else { continue };
+        let Some(one_way) = tris.get(first).map(turn) else { continue };
+        let (fwd, back): (Vec<usize>, Vec<usize>) = group.iter().partition(|&&i| tris.get(i).map(turn) == Some(one_way));
+        // Paired from the last ones, so where a surface triangle and a fold share vertices the
+        // first one (the surface's, meshed before) is kept in its place.
+        for (a, b) in fwd.iter().rev().zip(back.iter().rev()) {
+            for i in [*a, *b] {
+                if let Some(d) = dropped.get_mut(i) {
+                    *d = true;
+                    any = true;
+                }
+            }
+        }
+    }
+    if !any {
+        return (tris, tags);
+    }
+    let keep = |i: usize| !dropped.get(i).copied().unwrap_or(false);
+    let tags = if tags.len() == tris.len() { tags.into_iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, t)| t).collect() } else { tags };
+    let tris = tris.into_iter().enumerate().filter(|(i, _)| keep(*i)).map(|(_, t)| t).collect();
+    (tris, tags)
 }
 
 /// The vertices of open sides binned on a grid, so the search for the vertices lying on a side
@@ -336,12 +479,33 @@ pub fn model_xml_with(objects: &[MeshObject], metadata: &[(&str, &str)]) -> Stri
     model_xml_parts(objects, &[], metadata)
 }
 
-/// [`model_xml_with`], with `parts`: each a name and the indices of two or more `objects` written
-/// as one object whose `<components>` are their meshes, built once, so a slicer loads them as
-/// one object with parts (#8139). An index out of range or already in an earlier part is left
-/// out of it, and a part left with fewer than two objects is not made: those objects are built
-/// on their own, as every object not in a part is.
+/// How [`model_xml_parts_as`] writes a part (two or more objects that go together).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PartsAs {
+    /// One object whose `<components>` are the meshes of its objects (#8139): a reader that
+    /// keeps an object's components together keeps them as parts of one object.
+    #[default]
+    Components,
+    /// One object with one mesh that holds the triangles of each of its objects, each object
+    /// indexed on its own so it stays a closed shell of its own, and its triangles keep its
+    /// colour (#28199). Every slicer places such an object as one, where SuperSlicer
+    /// 2.7.62 splits an object with components into its parts and drops each onto the bed,
+    /// so a body that stood above or beside another ends up inside it. A part with a face
+    /// tagged object is written as components: one mesh has one face numbering.
+    OneMesh,
+}
+
+/// [`model_xml_parts_as`] with its parts written as [`PartsAs::Components`].
 pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)]) -> String {
+    model_xml_parts_as(objects, parts, metadata, PartsAs::Components)
+}
+
+/// [`model_xml_with`], with `parts`: each a name and the indices of two or more `objects` written
+/// as one object, as `parts_as` says, built once, so a slicer loads them as one object (#8139).
+/// An index out of range or already in an earlier part is left out of it, and a part left with
+/// fewer than two objects is not made: those objects are built on their own, as every object not
+/// in a part is.
+pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], parts_as: PartsAs) -> String {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
@@ -375,10 +539,43 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
         }
         x.push_str("  </basematerials>\n");
     }
+    // Each part's kept members, in the order given (a member already in an earlier part, out of
+    // range or named twice is left out), and the parts written as one mesh.
+    let mut in_part = vec![false; objects.len()];
+    let mut kept_parts: Vec<(&String, Vec<usize>)> = Vec::new();
+    for (name, members) in parts {
+        let mut kept: Vec<usize> = Vec::new();
+        for &k in members {
+            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
+                kept.push(k);
+            }
+        }
+        if kept.len() < 2 {
+            continue;
+        }
+        for &k in &kept {
+            in_part[k] = true;
+        }
+        kept_parts.push((name, kept));
+    }
+    let one_mesh = |members: &[usize]| parts_as == PartsAs::OneMesh && members.iter().all(|&k| objects.get(k).is_some_and(|o| !o.tagged()));
+    let mut merged = vec![false; objects.len()];
+    for (_, kept) in kept_parts.iter().filter(|(_, kept)| one_mesh(kept)) {
+        for &k in kept {
+            if let Some(slot) = merged.get_mut(k) {
+                *slot = true;
+            }
+        }
+    }
     for (k, o) in objects.iter().enumerate() {
+        // a member of a part written as one mesh is written in that part's object only
+        if merged.get(k).copied().unwrap_or(false) {
+            continue;
+        }
         let id = k + 2;
         let own = first.get(k).copied().unwrap_or(0);
-        let mat = if colored { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
+        // An object with no colour of its own takes none, so it reads back as it was.
+        let mat = if colored && !o.plain() { format!(" pid=\"1\" pindex=\"{own}\"") } else { String::new() };
         let faces = if o.tagged() { format!(" ft:faces=\"{}\"", o.faces.max(1)) } else { String::new() };
         let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}{faces}>", esc(&o.name));
         x.push_str("   <mesh>\n    <vertices>\n");
@@ -407,26 +604,20 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
     }
     // Each part an object after the meshes it names (a component refers back), built in their
     // place; the meshes in it are not built on their own.
-    let mut in_part = vec![false; objects.len()];
     let mut built: Vec<usize> = Vec::new();
-    for (name, members) in parts {
-        let mut kept: Vec<usize> = Vec::new();
-        for &k in members {
-            if k < objects.len() && !in_part[k] && !kept.contains(&k) {
-                kept.push(k);
-            }
-        }
-        if kept.len() < 2 {
-            continue;
-        }
+    for (name, kept) in &kept_parts {
         let id = objects.len() + 2 + built.len();
-        let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
-        x.push_str("   <components>\n");
-        for &k in &kept {
-            in_part[k] = true;
-            let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+        if one_mesh(kept) {
+            let painted = colored && kept.iter().any(|&k| objects.get(k).is_some_and(|o| !o.plain()));
+            one_mesh_object(&mut x, id, name, objects, kept, painted.then_some(first.as_slice()));
+        } else {
+            let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\">", esc(name));
+            x.push_str("   <components>\n");
+            for &k in kept {
+                let _ = writeln!(x, "    <component objectid=\"{}\"/>", k + 2);
+            }
+            x.push_str("   </components>\n  </object>\n");
         }
-        x.push_str("   </components>\n  </object>\n");
         built.push(id);
     }
     x.push_str(" </resources>\n <build>\n");
@@ -440,6 +631,42 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
     x
 }
 
+/// One object `id` named `name` whose mesh holds the triangles of `members` of `objects`
+/// ([`PartsAs::OneMesh`]): each member indexed on its own (its vertices welded among its own
+/// only, so two bodies that touch stay two closed shells), after the vertices of the members
+/// before it. With `first` (the base material index of each object's own colour, when the file
+/// is coloured) the object takes its first member's colour and each triangle its own member's
+/// colour or face look.
+fn one_mesh_object(x: &mut String, id: usize, name: &str, objects: &[MeshObject], members: &[usize], first: Option<&[usize]>) {
+    let lead = members.first().and_then(|&k| first.and_then(|f| f.get(k))).copied();
+    let mat = lead.map_or(String::new(), |own| format!(" pid=\"1\" pindex=\"{own}\""));
+    let _ = writeln!(x, "  <object id=\"{id}\" type=\"model\" name=\"{}\"{mat}>", esc(name));
+    x.push_str("   <mesh>\n    <vertices>\n");
+    let meshes: Vec<(usize, (Vec<[f64; 3]>, Vec<Tri>))> = members.iter().filter_map(|&k| objects.get(k).map(|o| (k, indexed(o)))).collect();
+    for (_, (verts, _)) in &meshes {
+        for v in verts {
+            let _ = writeln!(x, "     <vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", v[0] as f32, v[1] as f32, v[2] as f32);
+        }
+    }
+    x.push_str("    </vertices>\n    <triangles>\n");
+    let mut base = 0u32;
+    for (k, (verts, tris)) in &meshes {
+        let own = first.and_then(|f| f.get(*k)).copied();
+        let looks = objects.get(*k).map_or(0, |o| o.looks.len());
+        for t in tris {
+            let [a, b, c] = t.v.map(|i| i.saturating_add(base));
+            let _ = write!(x, "     <triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"");
+            if let Some(own) = own {
+                let look = if t.look > 0 && (t.look as usize) <= looks { t.look as usize } else { 0 };
+                let _ = write!(x, " pid=\"1\" p1=\"{}\"", own + look);
+            }
+            x.push_str("/>\n");
+        }
+        base = base.saturating_add(u32::try_from(verts.len()).unwrap_or(u32::MAX));
+    }
+    x.push_str("    </triangles>\n   </mesh>\n  </object>\n");
+}
+
 /// A 3MF package of meshes.
 pub fn write_3mf(objects: &[MeshObject]) -> Result<Vec<u8>> {
     write_3mf_with(objects, &[])
@@ -447,22 +674,48 @@ pub fn write_3mf(objects: &[MeshObject]) -> Result<Vec<u8>> {
 
 /// A 3MF package of meshes with model metadata (see [`model_xml_with`]).
 pub fn write_3mf_with(objects: &[MeshObject], metadata: &[(&str, &str)]) -> Result<Vec<u8>> {
-    write_3mf_parts(objects, &[], metadata)
+    write_3mf_parts(objects, &[], metadata, None)
 }
 
-/// A 3MF package of meshes, some of them written as objects with parts (see [`model_xml_parts`]).
-pub fn write_3mf_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)]) -> Result<Vec<u8>> {
+/// A 3MF package of meshes, some of them written as objects with parts (see [`model_xml_parts`]),
+/// with `thumbnail` (a PNG) as the package thumbnail that file managers and slicers show.
+pub fn write_3mf_parts(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    write_3mf_parts_as(objects, parts, metadata, thumbnail, PartsAs::Components)
+}
+
+/// [`write_3mf_parts`] with its parts written as `parts_as` says ([`model_xml_parts_as`]).
+pub fn write_3mf_parts_as(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    parts_as: PartsAs,
+) -> Result<Vec<u8>> {
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
-    let content_types = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n</Types>\n";
-    let rels = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n</Relationships>\n"
+    let (png_type, thumbnail_rel) = match thumbnail {
+        Some(_) => (
+            " <Default Extension=\"png\" ContentType=\"image/png\"/>\n",
+            " <Relationship Target=\"/Metadata/thumbnail.png\" Id=\"rel1\" Type=\"http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail\"/>\n",
+        ),
+        None => ("", ""),
+    };
+    let content_types = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n{png_type}</Types>\n"
     );
-    let model = model_xml_parts(objects, parts, metadata);
+    let rels = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
+    );
+    let model = model_xml_parts_as(objects, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, data) in [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())]
-    {
+    let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
+    for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default())
@@ -539,6 +792,107 @@ fn attrs(e: &BytesStart) -> HashMap<String, String> {
         m.insert(k, v);
     }
     m
+}
+
+/// Finite `f64` from an XML attribute, matching [`attrs`] normalization without heap allocation
+/// on plain numeric values.
+fn parse_attr_f64(a: &Attribute<'_>) -> Option<f64> {
+    if a.value.iter().any(|&b| matches!(b, b'&' | b'\r' | b'\n' | b'\t')) {
+        a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+    } else {
+        std::str::from_utf8(&a.value).ok()?.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+    }
+}
+
+/// `u32` from an XML attribute, matching [`attrs`] normalization without heap allocation on plain
+/// integer values.
+fn parse_attr_u32(a: &Attribute<'_>) -> Option<u32> {
+    if a.value.iter().any(|&b| matches!(b, b'&' | b'\r' | b'\n' | b'\t')) {
+        a.normalized_value(quick_xml::XmlVersion::Implicit1_0).ok()?.trim().parse::<u32>().ok()
+    } else {
+        std::str::from_utf8(&a.value).ok()?.trim().parse::<u32>().ok()
+    }
+}
+
+/// Stream `<vertex x="…" y="…" z="…"/>` attributes into stack locals with zero heap allocations
+/// on well-formed tags (falling back to `quick_xml`'s checked iterator on malformed, duplicate, or
+/// unusually wide tags so semantics match [`attrs`] bit for bit).
+fn parse_vertex_attrs(e: &BytesStart<'_>) -> Option<(f64, f64, f64)> {
+    let (mut x, mut y, mut z) = (None, None, None);
+    let mut seen: [&[u8]; 8] = [&[]; 8];
+    let mut it = e.attributes();
+    it.with_checks(false);
+    for (seen_len, attr) in it.enumerate() {
+        let Ok(a) = attr else {
+            return parse_vertex_attrs_checked(e);
+        };
+        let raw_key = a.key.into_inner();
+        if seen_len == seen.len() || seen[..seen_len].contains(&raw_key) {
+            return parse_vertex_attrs_checked(e);
+        }
+        seen[seen_len] = raw_key;
+        match a.key.local_name().as_ref() {
+            b"x" => x = parse_attr_f64(&a),
+            b"y" => y = parse_attr_f64(&a),
+            b"z" => z = parse_attr_f64(&a),
+            _ => {}
+        }
+    }
+    Some((x?, y?, z?))
+}
+
+#[cold]
+fn parse_vertex_attrs_checked(e: &BytesStart<'_>) -> Option<(f64, f64, f64)> {
+    let (mut x, mut y, mut z) = (None, None, None);
+    for a in e.attributes().flatten() {
+        match a.key.local_name().as_ref() {
+            b"x" => x = parse_attr_f64(&a),
+            b"y" => y = parse_attr_f64(&a),
+            b"z" => z = parse_attr_f64(&a),
+            _ => {}
+        }
+    }
+    Some((x?, y?, z?))
+}
+
+/// Stream `<triangle v1="…" v2="…" v3="…"/>` attributes into stack locals with zero heap
+/// allocations on well-formed tags, matching [`attrs`] semantics on all edge cases.
+fn parse_triangle_attrs(e: &BytesStart<'_>) -> Option<[u32; 3]> {
+    let (mut v1, mut v2, mut v3) = (None, None, None);
+    let mut seen: [&[u8]; 8] = [&[]; 8];
+    let mut it = e.attributes();
+    it.with_checks(false);
+    for (seen_len, attr) in it.enumerate() {
+        let Ok(a) = attr else {
+            return parse_triangle_attrs_checked(e);
+        };
+        let raw_key = a.key.into_inner();
+        if seen_len == seen.len() || seen[..seen_len].contains(&raw_key) {
+            return parse_triangle_attrs_checked(e);
+        }
+        seen[seen_len] = raw_key;
+        match a.key.local_name().as_ref() {
+            b"v1" => v1 = parse_attr_u32(&a),
+            b"v2" => v2 = parse_attr_u32(&a),
+            b"v3" => v3 = parse_attr_u32(&a),
+            _ => {}
+        }
+    }
+    Some([v1?, v2?, v3?])
+}
+
+#[cold]
+fn parse_triangle_attrs_checked(e: &BytesStart<'_>) -> Option<[u32; 3]> {
+    let (mut v1, mut v2, mut v3) = (None, None, None);
+    for a in e.attributes().flatten() {
+        match a.key.local_name().as_ref() {
+            b"v1" => v1 = parse_attr_u32(&a),
+            b"v2" => v2 = parse_attr_u32(&a),
+            b"v3" => v3 = parse_attr_u32(&a),
+            _ => {}
+        }
+    }
+    Some([v1?, v2?, v3?])
 }
 
 /// Row-vector affine transform `[m00 m01 m02 m10 … m32]` (3MF order).
@@ -633,13 +987,10 @@ impl Package {
     }
 }
 
+/// A `displaycolor` (`#RRGGBB` or `#RRGGBBAA`, sRGB) as 0–1 fractions; its alpha isn't read.
 fn color(s: &str) -> Option<[f32; 3]> {
-    let h = s.trim().strip_prefix('#')?;
-    if h.len() != 6 && h.len() != 8 {
-        return None;
-    }
-    let c = |i: usize| h.get(i..i + 2).and_then(|x| u8::from_str_radix(x, 16).ok()).map(|v| v as f32 / 255.0);
-    Some([c(0)?, c(2)?, c(4)?])
+    let (rgb, _) = solidcraft_color::hex::parse(s.trim())?;
+    Some(rgb.map(|v| f32::from(v) / 255.0))
 }
 
 fn unit_mm(u: &str) -> Option<f64> {
@@ -661,10 +1012,9 @@ fn part_name(a: &HashMap<String, String>) -> Option<PartName> {
 
 /// Model part `xml`. Only the `root` model's build items are read: the spec has readers ignore
 /// the build sections of the other parts (slicers leave them empty or point them anywhere).
-fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
+fn parse_model(xml: &[u8], root: bool, records: &mut usize) -> Result<Model> {
     let mut rd = Reader::from_reader(xml);
     rd.config_mut().trim_text(true);
-    let mut buf = Vec::new();
     let mut m = Model::default();
     let mut unit = 1.0;
     let mut depth = 0usize;
@@ -673,10 +1023,10 @@ fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
     let mut elements = 0usize;
     let mut seen_model = false;
     loop {
-        let ev = rd.read_event_into(&mut buf).map_err(|e| IoError::Invalid(format!("3MF model XML: {e}")))?;
+        let ev = rd.read_event().map_err(|e| IoError::Invalid(format!("3MF model XML: {e}")))?;
         let (e, empty) = match &ev {
-            Event::Start(e) => (Some(e.clone()), false),
-            Event::Empty(e) => (Some(e.clone()), true),
+            Event::Start(e) => (e, false),
+            Event::Empty(e) => (e, true),
             Event::End(end) => {
                 depth = depth.saturating_sub(1);
                 match end.local_name().as_ref() {
@@ -688,14 +1038,10 @@ fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
                     b"basematerials" => cur_mat = None,
                     _ => {}
                 }
-                (None, false)
+                continue;
             }
             Event::Eof => break,
-            _ => (None, false),
-        };
-        let Some(e) = e else {
-            buf.clear();
-            continue;
+            _ => continue,
         };
         if !empty {
             depth += 1;
@@ -707,27 +1053,55 @@ fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
         if elements > MAX_ELEMENTS * 2 {
             return bad("model too large");
         }
-        let a = attrs(&e);
-        let num = |k: &str| a.get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
-        let id = |k: &str| a.get(k).and_then(|v| v.trim().parse::<u32>().ok());
-        match e.local_name().as_ref() {
+        let tag = e.local_name();
+        match tag.as_ref() {
+            b"vertex" => {
+                let Some((_, o)) = cur.as_mut() else { return bad("vertex outside an object") };
+                if o.positions.len() >= MAX_ELEMENTS {
+                    return bad("too many vertices");
+                }
+                let Some((x, y, z)) = parse_vertex_attrs(e) else { return bad("vertex without x, y, z") };
+                o.positions.push(Vec3::new(x, y, z) * unit);
+            }
+            b"triangle" => {
+                let Some((_, o)) = cur.as_mut() else { return bad("triangle outside an object") };
+                if o.triangles.len() >= MAX_ELEMENTS {
+                    return bad("too many triangles");
+                }
+                let Some(tri) = parse_triangle_attrs(e) else { return bad("triangle without v1, v2, v3") };
+                o.triangles.push(tri);
+            }
             b"model" => {
+                let a = attrs(e);
                 seen_model = true;
                 if let Some(u) = a.get("unit") {
                     unit = unit_mm(u).ok_or_else(|| IoError::Invalid(format!("3MF: unknown unit `{u}`")))?;
                 }
             }
             b"basematerials" => {
-                let gid = id("id").ok_or_else(|| IoError::Invalid("3MF: base materials without id".into()))?;
+                let a = attrs(e);
+                let gid = a
+                    .get("id")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .ok_or_else(|| IoError::Invalid("3MF: base materials without id".into()))?;
                 m.materials.insert(gid, Vec::new());
                 cur_mat = if empty { None } else { Some(gid) };
             }
             b"base" => {
                 if let Some(g) = cur_mat.and_then(|g| m.materials.get_mut(&g)) {
+                    let a = attrs(e);
                     g.push(a.get("displaycolor").and_then(|c| color(c)));
                 }
             }
             b"object" => {
+                // These records allocate even when they carry no triangles. Count
+                // repeated IDs too, and ignore build items of non-root parts as before.
+                *records = records.saturating_add(1);
+                if *records > MAX_MODEL_RECORDS {
+                    return bad("too many object definitions, components or build items in model parts");
+                }
+                let a = attrs(e);
+                let id = |k: &str| a.get(k).and_then(|v| v.trim().parse::<u32>().ok());
                 let oid = id("id").ok_or_else(|| IoError::Invalid("3MF: object without id".into()))?;
                 let o = Object {
                     name: a.get("name").cloned().unwrap_or_default(),
@@ -740,36 +1114,35 @@ fn parse_model(xml: &[u8], root: bool) -> Result<Model> {
                     cur = Some((oid, o));
                 }
             }
-            b"vertex" => {
-                let Some((_, o)) = cur.as_mut() else { return bad("vertex outside an object") };
-                if o.positions.len() >= MAX_ELEMENTS {
-                    return bad("too many vertices");
-                }
-                let (Some(x), Some(y), Some(z)) = (num("x"), num("y"), num("z")) else { return bad("vertex without x, y, z") };
-                o.positions.push(Vec3::new(x, y, z) * unit);
-            }
-            b"triangle" => {
-                let Some((_, o)) = cur.as_mut() else { return bad("triangle outside an object") };
-                if o.triangles.len() >= MAX_ELEMENTS {
-                    return bad("too many triangles");
-                }
-                let (Some(a1), Some(a2), Some(a3)) = (id("v1"), id("v2"), id("v3")) else { return bad("triangle without v1, v2, v3") };
-                o.triangles.push([a1, a2, a3]);
-            }
             b"component" => {
+                *records = records.saturating_add(1);
+                if *records > MAX_MODEL_RECORDS {
+                    return bad("too many object definitions, components or build items in model parts");
+                }
                 let Some((_, o)) = cur.as_mut() else { return bad("component outside an object") };
-                let target = id("objectid").ok_or_else(|| IoError::Invalid("3MF: component without objectid".into()))?;
+                let a = attrs(e);
+                let target = a
+                    .get("objectid")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .ok_or_else(|| IoError::Invalid("3MF: component without objectid".into()))?;
                 // The spec allows `p:path` only in the root model's components; a reader can still
                 // follow it from any part (loops and depth are checked when placing).
                 o.components.push(Ref { part: part_name(&a), id: target, xf: in_mm(parse_xf(a.get("transform"))?, unit) });
             }
             b"item" if root => {
-                let target = id("objectid").ok_or_else(|| IoError::Invalid("3MF: build item without objectid".into()))?;
+                *records = records.saturating_add(1);
+                if *records > MAX_MODEL_RECORDS {
+                    return bad("too many object definitions, components or build items in model parts");
+                }
+                let a = attrs(e);
+                let target = a
+                    .get("objectid")
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .ok_or_else(|| IoError::Invalid("3MF: build item without objectid".into()))?;
                 m.build.push(Ref { part: part_name(&a), id: target, xf: in_mm(parse_xf(a.get("transform"))?, unit) });
             }
             _ => {}
         }
-        buf.clear();
     }
     if !seen_model {
         return bad("no <model> element");
@@ -950,8 +1323,11 @@ fn flatten<'a>(
 
 /// Meshes of a 3MF package (one per build item, in millimetres) and warnings.
 pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
-    if bytes.len() > MAX_3MF_BYTES {
-        return bad(format!("file too large ({} MB)", bytes.len() >> 20));
+    // A 3MF package is read up to the limit for STEP and import files, which Preferences raise
+    // (#14548). Its parts are capped apart: a part at most 1 GB, the model parts together at most
+    // 1 GB, so a package that expands far does not.
+    if let Err(e) = crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64) {
+        return bad(e);
     }
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| IoError::Invalid(format!("3MF is not a zip package: {e}")))?;
     if zip.len() > MAX_ENTRIES {
@@ -982,7 +1358,8 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
     let xml = read_part(&mut zip, &root)?.ok_or_else(|| IoError::Invalid(format!("3MF: no model part `{root}`")))?;
     let root_name = root;
     let root = part_key(&root_name);
-    let model = parse_model(&xml, true)?;
+    let mut model_records = 0;
+    let model = parse_model(&xml, true, &mut model_records)?;
     // All model parts together may expand to 1 GB; only one is held as XML at a time.
     let mut model_bytes = xml.len() as u64;
     drop(xml);
@@ -1007,12 +1384,15 @@ pub fn read_3mf(bytes: &[u8]) -> Result<(Vec<MeshObject>, Vec<String>)> {
         let read = match read_entry(&mut zip, idx, &name, MAX_PART.saturating_sub(model_bytes)) {
             Ok(Some(xml)) => {
                 model_bytes = model_bytes.saturating_add(xml.len() as u64);
-                parse_model(&xml, false)
+                parse_model(&xml, false, &mut model_records)
             }
             // The package-wide caps refuse the whole package, not just this part.
             Ok(None) => return bad("model parts expand to more than 1 GB"),
             Err(e) => Err(e),
         };
+        if model_records > MAX_MODEL_RECORDS {
+            return bad("too many object definitions, components or build items in model parts");
+        }
         match read {
             Ok(m) => {
                 queue_parts(&m, &mut names, &mut pending)?;
@@ -1088,6 +1468,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// #9449: a thumbnail is the package's standard thumbnail part, so file managers show it;
+    /// without one the package has only the model.
+    #[test]
+    fn a_thumbnail_is_the_package_thumbnail() {
+        let png: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        let bytes = write_3mf_parts(&[tetra("Cube")], &[], &[], Some(png)).unwrap();
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        assert_eq!(read_part(&mut zip, "Metadata/thumbnail.png").unwrap().as_deref(), Some(png));
+        let rels = String::from_utf8(read_part(&mut zip, "_rels/.rels").unwrap().unwrap()).unwrap();
+        assert!(
+            rels.contains(
+                r#"Target="/Metadata/thumbnail.png" Id="rel1" Type="http://schemas.openxmlformats.org/package/2006/relationships/metadata/thumbnail""#
+            ),
+            "{rels}"
+        );
+        let types = String::from_utf8(read_part(&mut zip, "[Content_Types].xml").unwrap().unwrap()).unwrap();
+        assert!(types.contains(r#"<Default Extension="png" ContentType="image/png"/>"#), "{types}");
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty() && read.len() == 1, "{warnings:?}");
+
+        let plain = write_3mf_parts(&[tetra("Cube")], &[], &[], None).unwrap();
+        assert_eq!(zip::ZipArchive::new(Cursor::new(plain.as_slice())).unwrap().len(), 3);
+    }
+
     /// #8139: objects in a part are written once as meshes and built once, as one object whose
     /// components are those meshes; the others are built on their own, as before. Read back, the
     /// part is one object named after it, with every triangle of its meshes.
@@ -1101,7 +1505,7 @@ pub(crate) mod tests {
         let build = x.split("<build>").nth(1).unwrap_or_default();
         assert_eq!(build.matches("<item ").count(), 2, "{x}");
         assert!(build.contains("objectid=\"4\"") && build.contains("objectid=\"5\""), "{x}");
-        let (read, warnings) = read_3mf(&write_3mf_parts(&objects, &[("Bracket:1".into(), vec![0, 1])], &[]).unwrap()).unwrap();
+        let (read, warnings) = read_3mf(&write_3mf_parts(&objects, &[("Bracket:1".into(), vec![0, 1])], &[], None).unwrap()).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
         let names: Vec<&str> = read.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["Loose", "Bracket:1"]);
@@ -1117,6 +1521,56 @@ pub(crate) mod tests {
         assert!(x.contains("name=\"A\"") && !x.contains("name=\"B\""), "{x}");
     }
 
+    /// #28199: a part written as one mesh is one object with no components, whose mesh holds the
+    /// triangles of every member, each member indexed on its own: two members on the same points
+    /// (bodies that touch) keep their own vertices, so each stays a closed shell. Each triangle
+    /// keeps its member's colour, the object takes the first member's. An object not in the part
+    /// is built on its own as before, and a part with a face tagged member stays components.
+    #[test]
+    fn a_part_written_as_one_mesh_keeps_each_member_a_shell_of_its_own() {
+        let mut cube = tetra("Cube");
+        cube.color = Some([1.0, 0.0, 0.0]);
+        let mut dome = tetra("Dome");
+        dome.color = Some([0.0, 0.0, 1.0]);
+        let objects = [cube, dome, tetra("Loose")];
+        let parts = [("Bracket:1".to_string(), vec![0, 1])];
+        let x = model_xml_parts_as(&objects, &parts, &[], PartsAs::OneMesh);
+        assert!(!x.contains("<components>"), "{x}");
+        assert_eq!(x.matches("<mesh>").count(), 2, "the part's mesh and Loose's: {x}");
+        // base materials: Cube 0, Dome 1, Loose 2; Loose is id 4, the part id 5
+        assert!(x.contains("<object id=\"5\" type=\"model\" name=\"Bracket:1\" pid=\"1\" pindex=\"0\">"), "{x}");
+        let part = x.split("name=\"Bracket:1\"").nth(1).and_then(|r| r.split("</object>").next()).unwrap_or_default();
+        assert_eq!(part.matches("<vertex ").count(), 8, "both members' vertices, not welded together: {part}");
+        assert_eq!(part.matches("<triangle ").count(), 8, "{part}");
+        assert_eq!(part.matches("p1=\"0\"").count(), 4, "Cube's triangles in its colour: {part}");
+        assert_eq!(part.matches("p1=\"1\"").count(), 4, "Dome's triangles in its colour: {part}");
+        assert!(part.contains("<triangle v1=\"4\" v2=\"6\" v3=\"5\""), "Dome's first triangle after Cube's vertices: {part}");
+        let build = x.split("<build>").nth(1).unwrap_or_default();
+        assert_eq!(build.matches("<item ").count(), 2, "{x}");
+        assert!(build.contains("objectid=\"4\"") && build.contains("objectid=\"5\""), "{x}");
+        // Read back: Loose, then the part with every triangle of its members.
+        let bytes = write_3mf_parts_as(&objects, &parts, &[], None, PartsAs::OneMesh).unwrap();
+        let (read, warnings) = read_3mf(&bytes).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(read.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Loose", "Bracket:1"]);
+        assert_eq!(read[1].triangles.len(), 8);
+        // Loose has no colour of its own and takes none from the file's base materials.
+        assert_eq!((read[0].color, read[1].color), (None, Some([1.0, 0.0, 0.0])));
+        // A part of plain members in a coloured file points at no material, nor do its triangles.
+        let mut red = tetra("Red");
+        red.color = Some([1.0, 0.0, 0.0]);
+        let plain = [tetra("Cube"), tetra("Dome"), red];
+        let x = model_xml_parts_as(&plain, &parts, &[], PartsAs::OneMesh);
+        let part = x.split("name=\"Bracket:1\"").nth(1).and_then(|r| r.split("</object>").next()).unwrap_or_default();
+        assert!(part.starts_with('>') && !part.contains("pid="), "{x}");
+        // Components stay the default, and a part with a tagged member stays components.
+        assert_eq!(model_xml_parts_as(&objects, &parts, &[], PartsAs::Components), model_xml_parts(&objects, &parts, &[]));
+        let mut tagged = objects.clone();
+        tagged[0].tri_faces = vec![1, 1, 1, 1];
+        tagged[0].faces = 1;
+        assert_eq!(model_xml_parts_as(&tagged, &parts, &[], PartsAs::OneMesh), model_xml_parts(&tagged, &parts, &[]));
+    }
+
     /// A see-through object writes its alpha; triangles of faces with colours of their own
     /// point at their entries.
     #[test]
@@ -1130,6 +1584,17 @@ pub(crate) mod tests {
         assert!(model.contains("displaycolor=\"#2040BF80\""), "{model}");
         assert!(model.contains("displaycolor=\"#FF0000\""), "{model}");
         assert_eq!(model.matches("p1=\"1\"").count(), 1, "{model}");
+    }
+
+    /// A display colour reads as `#RRGGBB` or `#RRGGBBAA` with spaces around it, and nothing
+    /// else does: `from_str_radix` alone would read `+F` as 15.
+    #[test]
+    fn display_colours_read_only_hex_digits() {
+        assert_eq!(color(" #FF000080 "), Some([1.0, 0.0, 0.0]));
+        assert_eq!(color("#00ff00"), Some([0.0, 1.0, 0.0]));
+        for bad in ["#+F0000", "#0000+F", "FF0000", "#FF00", "#FF0000F"] {
+            assert_eq!(color(bad), None, "{bad}");
+        }
     }
 
     /// A package of these parts (name, contents).
@@ -1229,6 +1694,62 @@ pub(crate) mod tests {
         let xs = |o: &MeshObject| o.positions.iter().map(|p| p.x).fold((f64::MAX, f64::MIN), |(a, b), x| (a.min(x), b.max(x)));
         assert_eq!(xs(&objs[0]), (5.0, 15.0));
         assert_eq!(xs(&objs[1]), (0.0, 20.0));
+    }
+
+    #[test]
+    fn xml_attributes_skip_repeated_qualified_names() {
+        let mut tag = String::from(r#"<object id="1" xmlns:a="urn:a" xmlns:b="urn:b""#);
+        for i in 0..256 {
+            tag.push_str(&format!(r#" extra{i}="{i}""#));
+        }
+        tag.push_str(r#" id="ignored" a:label="first" b:label="second" a:label="ignored" />"#);
+        let mut rd = Reader::from_str(&tag);
+        let Event::Empty(e) = rd.read_event().unwrap() else { panic!("expected empty object") };
+        let a = attrs(&e);
+        assert_eq!(a.get("id").map(String::as_str), Some("1"));
+        // Distinct qualified names still use the existing last-local-name rule.
+        assert_eq!(a.get("label").map(String::as_str), Some("second"));
+        for i in 0..256 {
+            assert_eq!(a.get(&format!("extra{i}")), Some(&i.to_string()));
+        }
+    }
+
+    #[test]
+    fn malformed_attribute_does_not_make_later_duplicate_valid() {
+        let mut reader = Reader::from_str(r#"<vertex x=12 x="5" y="0" z="0"/>"#);
+        let Event::Empty(e) = reader.read_event().unwrap() else { panic!("expected empty vertex") };
+        let a = attrs(&e);
+        assert_eq!(a.get("x"), None);
+        assert_eq!(a.get("y").map(String::as_str), Some("0"));
+        assert_eq!(a.get("z").map(String::as_str), Some("0"));
+    }
+
+    #[test]
+    fn model_records_share_one_budget_across_parts() {
+        let root = br#"<model><resources><object id="1"><components><component objectid="2"/></components></object></resources><build><item objectid="1"/></build></model>"#;
+        let part = br#"<model><resources><object id="2"/></resources><build><item objectid="2"/></build></model>"#;
+        let mut records = MAX_MODEL_RECORDS - 4;
+        let model = parse_model(root, true, &mut records).unwrap();
+        assert_eq!(model.objects.len(), 1);
+        assert_eq!(model.build.len(), 1);
+        assert_eq!(records, MAX_MODEL_RECORDS - 1);
+        let model = parse_model(part, false, &mut records).unwrap();
+        assert_eq!(model.objects.len(), 1);
+        assert!(model.build.is_empty());
+        assert_eq!(records, MAX_MODEL_RECORDS);
+        let error = parse_model(part, false, &mut records).err().unwrap();
+        assert!(error.to_string().contains("too many object definitions"));
+        assert_eq!(records, MAX_MODEL_RECORDS + 1);
+    }
+
+    #[test]
+    fn model_record_budget_counts_repeated_object_ids_and_empty_build_items() {
+        let mut records = MAX_MODEL_RECORDS - 1;
+        let repeated = br#"<model><resources><object id="1"/><object id="1"/></resources></model>"#;
+        assert!(parse_model(repeated, true, &mut records).is_err());
+        let mut records = MAX_MODEL_RECORDS - 1;
+        let items = br#"<model><build><item objectid="1"/><item objectid="1"/></build></model>"#;
+        assert!(parse_model(items, true, &mut records).is_err());
     }
 
     #[test]
@@ -1742,7 +2263,7 @@ pub(crate) mod tests {
             };
             remap.push(i);
         }
-        let (mut tris, mut tags): (Vec<[u32; 3]>, Vec<u32>) = triangles
+        let (tris, tags): (Vec<[u32; 3]>, Vec<u32>) = triangles
             .iter()
             .enumerate()
             .filter_map(|(k, t)| {
@@ -1750,6 +2271,7 @@ pub(crate) mod tests {
                 (a != b && b != c && c != a).then_some(([a, b, c], tags.get(k).copied().unwrap_or(0)))
             })
             .unzip();
+        let (mut tris, mut tags) = super::cancel_folds(tris, tags);
         // T-junctions: split open sides at open-side vertices lying on them.
         for _ in 0..8 {
             let mut half: HashMap<(u32, u32), usize> = HashMap::new();
@@ -1816,6 +2338,8 @@ pub(crate) mod tests {
             tris = next;
             tags = next_tags;
         }
+        // The folds are dropped after the search, the same way in both.
+        let (tris, tags) = super::cancel_folds(tris, tags);
         (verts, tris, tags)
     }
 
@@ -1883,6 +2407,97 @@ pub(crate) mod tests {
         assert_welds_as_all_pairs(&m.positions, &m.triangles, (body.size() * 1e-6).max(1e-7));
     }
 
+    /// A face's sliver triangles thinner than the weld distance collapse onto their neighbours
+    /// when welded, leaving a fold: two triangles on the same three vertices, running opposite
+    /// ways (a phone case's corner faces imported from STEP did, at fine quality: 92 folds, 170
+    /// sides used four times). The weld drops each fold, so a closed body stays closed and
+    /// manifold; a copy running the same way is kept.
+    #[test]
+    fn weld_drops_folds_left_by_collapsed_slivers() {
+        let manifold = |t: &[[u32; 3]]| {
+            let mut uses: HashMap<(u32, u32), u32> = HashMap::new();
+            for t in t {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    *uses.entry((a, b)).or_default() += 1;
+                }
+            }
+            uses.iter().all(|(&(a, b), &n)| n == 1 && uses.get(&(b, a)) == Some(&1))
+        };
+        // A tetrahedron, closed and manifold.
+        let mut positions = vec![Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let tetra = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
+        // On its face (1, 2, 3), a sliver strip: two triangles on points a hair off the face's
+        // corners, which weld onto them as the same triangle, one each way.
+        let hair = Vec3::new(1e-9, -1e-9, 1e-9);
+        positions.extend([Vec3::new(1.0, 0.0, 0.0) + hair, Vec3::new(0.0, 1.0, 0.0) + hair, Vec3::new(0.0, 0.0, 1.0) + hair]);
+        let mut triangles = tetra.to_vec();
+        triangles.extend([[4, 5, 6], [4, 6, 5]]);
+        let (v, t) = weld(&positions, &triangles, 1e-7);
+        assert_eq!(v.len(), 4);
+        assert_eq!(t, tetra.to_vec(), "the fold is gone, the tetrahedron kept as it was");
+        assert!(manifold(&t));
+
+        // A copy running the same way is not a fold: it stays.
+        let mut same = tetra.to_vec();
+        same.push([1, 2, 3]);
+        let (_, t) = weld(&positions[..4], &same, 1e-7);
+        assert_eq!(t.len(), 5);
+
+        // The tags follow the triangles that stay.
+        let tags: Vec<u32> = (10..16).collect();
+        let (_, t, g) = weld_tagged(&positions, &triangles, &tags, 1e-7);
+        assert_eq!((t.len(), g), (4, vec![10, 11, 12, 13]));
+
+        // A fold along a side with a T-junction: the face (1, 2, 3) is meshed as two triangles
+        // through v, the middle of side 1-2, so the face (0, 2, 1) must be split at v. A fold on
+        // (1, 2, 0) makes side 2-1 look matched; dropped only at the end, it would leave that side
+        // unsplit and the mesh open. Dropped first, the side is split and the mesh closes.
+        let mut positions = vec![Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0), Vec3::new(0.5, 0.5, 0.0)];
+        positions.extend([Vec3::new(1.0, 0.0, 0.0) + hair, Vec3::new(0.0, 1.0, 0.0) + hair, hair]);
+        let triangles = [[0, 2, 1], [0, 1, 3], [1, 4, 3], [4, 2, 3], [2, 0, 3], [5, 6, 7], [5, 7, 6]];
+        let (v, t) = weld(&positions, &triangles, 1e-7);
+        assert_eq!(v.len(), 5);
+        assert!(manifold(&t), "{t:?}");
+    }
+
+    /// A fold that a split makes is dropped before the next T-junction search: the piece (0, 3, 2)
+    /// of triangle (0, 1, 2), split at 3 on its side 0-1, runs the other way round from a sliver
+    /// (0, 2, 3). While both stand, side 0-2 looks matched, so surface triangle (2, 0, 7) is not
+    /// split at 4, which lies on that side and ends two triangles of the face beyond. Dropped only
+    /// at the end, the fold would leave that T-junction open.
+    #[test]
+    fn weld_drops_a_fold_made_by_a_split_before_the_next_search() {
+        let positions = [
+            Vec3::ZERO,
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::new(0.5, 1.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.25, 0.5, 0.0),
+            Vec3::new(-1.0, 1.0, 0.0),
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(-1.0, 0.5, 0.0),
+        ];
+        let triangles = [[0, 1, 2], [0, 2, 3], [0, 4, 5], [4, 2, 5], [1, 3, 6], [3, 0, 6], [2, 0, 7]];
+        let (v, t) = weld(&positions, &triangles, 1e-7);
+        // No side used one way only has an end of such a side lying inside it.
+        let mut half: HashMap<(u32, u32), u32> = HashMap::new();
+        for t in &t {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                *half.entry((a, b)).or_default() += 1;
+            }
+        }
+        let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
+        for &(a, b) in &open {
+            let (pa, pb) = (v[a as usize], v[b as usize]);
+            for &(c, _) in &open {
+                let p = v[c as usize];
+                let d = pb - pa;
+                let s = (p - pa).dot(d) / d.dot(d);
+                assert!(!(s > 1e-9 && s < 1.0 - 1e-9 && (pa + d * s).dist(p) < 1e-9), "vertex {c} lies inside open side {a}-{b}: {t:?}");
+            }
+        }
+    }
+
     /// A body far from the origin (a pattern spacing of "1e12 mm" gets there) welds without
     /// overflowing the grid's cell indices.
     #[test]
@@ -1892,5 +2507,191 @@ pub(crate) mod tests {
         let triangles = [[0, 2, 1], [0, 1, 3], [1, 2, 3], [2, 0, 3]];
         let (v, t) = weld(&positions, &triangles, 1e-7);
         assert_eq!((v.len(), t.len()), (4, 4));
+    }
+
+    /// Fast-path `<vertex>` and `<triangle>` parsing matches `attrs`-based parsing bit for bit:
+    /// plain numbers, XML character references, whitespace/tabs/newlines, duplicate attributes
+    /// (first-wins for identical qualified names, last-wins for distinct qualified names with the
+    /// same local name), wide tags (>8 attributes), invalid entities (`&amp;` fallback), invalid
+    /// UTF-8, and missing/malformed attribute errors.
+    #[test]
+    fn parse_model_fast_path_matches_attrs_semantics() {
+        let model = concat!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>"#,
+            r#"<model unit="centimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:a="urn:a" xmlns:b="urn:b">"#,
+            r#"<resources><object id="1" type="model" name="EdgeCases"><mesh><vertices>"#,
+            // v0: plain negative and scientific notation
+            r#"<vertex x="-1.25e-1" y="0.5" z="2.0"/>"#,
+            // v1: XML numeric character references (&#49; = '1', &#46; = '.', &#53; = '5', &#x32; = '2')
+            r#"<vertex x="&#49;&#46;&#53;" y="&#x32;" z="&#x20;0&#x09;"/>"#,
+            // v2: tabs, CR, LF, and spaces around attribute values
+            "<vertex x=\" \t\r\n 3.25 \n\t \" y=\"\r\n-4.5\t\" z=\" 0.75 \"/>",
+            // v3: duplicate attributes — identical QName keeps first; distinct QNames keep last
+            r#"<vertex x="6.5" x="999" a:y="10" b:y="7.25" a0="0" a1="1" a2="2" a3="3" a4="4" a5="5" a6="6" z="8.0"/>"#,
+            r#"</vertices><triangles>"#,
+            // t0: plain with extra attributes
+            r#"<triangle v1="0" v2="1" v3="2" pid="1" p1="0"/>"#,
+            // t1: entity + whitespace + duplicate QNames (identical first-wins, distinct last-wins)
+            "<triangle v1=\"&#48;\" v1=\"9\" a:v2=\"9\" b:v2=\"\t1\r\n\" v3=\" \n3\t \"/>",
+            r#"</triangles></mesh></object></resources>"#,
+            r#"<build><item objectid="1"/></build></model>"#,
+        );
+        let (objs, warnings) = read_3mf(&package(model, None)).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.len(), 1);
+        let o = &objs[0];
+        assert_eq!(o.name, "EdgeCases");
+        // Centimetre model -> every coordinate multiplied by 10.0, checked bit-for-bit.
+        let expected_positions = [
+            Vec3::new(-1.25e-1, 0.5, 2.0) * 10.0,
+            Vec3::new(1.5, 2.0, 0.0) * 10.0,
+            Vec3::new(3.25, -4.5, 0.75) * 10.0,
+            Vec3::new(6.5, 7.25, 8.0) * 10.0,
+        ];
+        let to_bits = |ps: &[Vec3]| ps.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<Vec<_>>();
+        assert_eq!(to_bits(&o.positions), to_bits(&expected_positions));
+        assert_eq!(o.triangles, vec![[0, 1, 2], [0, 1, 3]]);
+
+        // Cross-check the fast-path helpers directly against the original `attrs(&e)` logic.
+        let sample_tags = [
+            r#"<vertex x="1.5" y="-2.25" z="0"/>"#,
+            r#"<vertex x="&#49;" y="1&amp;2" z="0"/>"#,
+            r#"<vertex x=12 x="5" y="0" z="0"/>"#,
+            r#"<vertex a:x="1" b:x="bad" y="0" z="0"/>"#,
+            r#"<vertex a:x="1" b:x="2" y="0" z="0"/>"#,
+            r#"<vertex a0="0" a1="1" a2="2" a3="3" a4="4" a5="5" a6="6" a7="7" x="3" y="4" z="5"/>"#,
+        ];
+        for tag in sample_tags {
+            let mut rd = Reader::from_str(tag);
+            let Event::Empty(e) = rd.read_event().unwrap() else { panic!("expected empty vertex") };
+            let a = attrs(&e);
+            let num = |k: &str| a.get(k).and_then(|v| v.trim().parse::<f64>().ok()).filter(|v| v.is_finite());
+            let ref_res = match (num("x"), num("y"), num("z")) {
+                (Some(x), Some(y), Some(z)) => Some((x.to_bits(), y.to_bits(), z.to_bits())),
+                _ => None,
+            };
+            let fast_res = parse_vertex_attrs(&e).map(|(x, y, z)| (x.to_bits(), y.to_bits(), z.to_bits()));
+            assert_eq!(fast_res, ref_res, "vertex tag mismatch: {tag}");
+        }
+
+        // Missing, malformed, entity-fallback, duplicate-invalid, and invalid UTF-8 errors.
+        let wrap = |inner: &str| format!(r#"<model unit="millimeter"><resources><object id="1"><mesh>{inner}</mesh></object></resources></model>"#);
+        let error_cases = [
+            (wrap(r#"<vertices><vertex x="1" y="2"/></vertices>"#), "vertex without x, y, z"),
+            (wrap(r#"<vertices><vertex x="1&amp;2" y="0" z="0"/></vertices>"#), "vertex without x, y, z"),
+            (wrap(r#"<vertices><vertex x="1&unknown;" y="0" z="0"/></vertices>"#), "vertex without x, y, z"),
+            (wrap("<vertices><vertex x=\"1\t2\" y=\"0\" z=\"0\"/></vertices>"), "vertex without x, y, z"),
+            (wrap(r#"<vertices><vertex x="NaN" y="0" z="0"/></vertices>"#), "vertex without x, y, z"),
+            (wrap(r#"<vertices><vertex x="inf" y="0" z="0"/></vertices>"#), "vertex without x, y, z"),
+            (wrap(r#"<vertices><vertex x=12 x="5" y="0" z="0"/></vertices>"#), "vertex without x, y, z"),
+            (wrap(r#"<vertices><vertex a:x="1" b:x="bad" y="0" z="0"/></vertices>"#), "vertex without x, y, z"),
+            (wrap(r#"<triangles><triangle v1="0" v2="1"/></triangles>"#), "triangle without v1, v2, v3"),
+            (wrap(r#"<triangles><triangle v1="0&amp;1" v2="1" v3="2"/></triangles>"#), "triangle without v1, v2, v3"),
+            (wrap(r#"<triangles><triangle v1="-1" v2="1" v3="2"/></triangles>"#), "triangle without v1, v2, v3"),
+            (wrap(r#"<triangles><triangle v1=0 v1="0" v2="1" v3="2"/></triangles>"#), "triangle without v1, v2, v3"),
+            (wrap(r#"<triangles><triangle a:v1="0" b:v1="bad" v2="1" v3="2"/></triangles>"#), "triangle without v1, v2, v3"),
+            (r#"<model><resources><vertex x="0" y="0" z="0"/></resources></model>"#.to_string(), "vertex outside an object"),
+            (r#"<model><resources><triangle v1="0" v2="1" v3="2"/></resources></model>"#.to_string(), "triangle outside an object"),
+        ];
+        for (xml, expected) in &error_cases {
+            let err = read_3mf(&package(xml, None)).unwrap_err().to_string();
+            assert!(err.contains(expected), "expected `{expected}`, got `{err}` for `{xml}`");
+        }
+
+        // Invalid UTF-8 byte inside attribute value must fail identically to `attrs`.
+        let bad_utf8: &[u8] =
+            b"<model unit=\"millimeter\"><resources><object id=\"1\"><mesh><vertices><vertex x=\"1\xff\" y=\"0\" z=\"0\"/></vertices></mesh></object></resources></model>";
+        let mut records = 0;
+        let err = parse_model(bad_utf8, true, &mut records).err().unwrap().to_string();
+        assert!(err.contains("vertex without x, y, z"), "{err}");
+    }
+
+    #[test]
+    #[ignore = "benchmark: run explicitly with -- --ignored --nocapture"]
+    fn bench_threemf_parse_large_mesh() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        const NX: usize = 250;
+        const NY: usize = 400;
+        const VERTEX_COUNT: usize = NX * NY; // 100_000 vertices
+        const TRIANGLE_COUNT: usize = NX * NY * 2; // 200_000 triangles
+        const ITERS: usize = 5;
+
+        let mut xml = String::with_capacity(VERTEX_COUNT * 48 + TRIANGLE_COUNT * 44 + 512);
+        xml.push_str(
+            r#"<?xml version="1.0" encoding="UTF-8"?><model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02"><resources><object id="1" type="model" name="BenchMesh"><mesh><vertices>"#,
+        );
+        for i in 0..NX {
+            let x = i as f64 * 0.375 - 12.125;
+            for j in 0..NY {
+                let y = j as f64 * 0.25 + 1.5;
+                let z = ((i * 7 + j * 13) % 97) as f64 * 0.125 - 6.0;
+                let _ = write!(&mut xml, r#"<vertex x="{x:.6}" y="{y:.6}" z="{z:.6}"/>"#);
+            }
+        }
+        xml.push_str("</vertices><triangles>");
+        for i in 0..NX {
+            let ni = (i + 1) % NX;
+            for j in 0..NY {
+                let nj = (j + 1) % NY;
+                let v00 = i * NY + j;
+                let v10 = ni * NY + j;
+                let v11 = ni * NY + nj;
+                let v01 = i * NY + nj;
+                let _ = write!(&mut xml, r#"<triangle v1="{v00}" v2="{v10}" v3="{v11}"/><triangle v1="{v00}" v2="{v11}" v3="{v01}"/>"#);
+            }
+        }
+        xml.push_str(r#"</triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#);
+
+        let zip_bytes = package(&xml, None);
+
+        let mut parse_checksum = 0u64;
+        let t_parse = Instant::now();
+        for _ in 0..ITERS {
+            let mut records = 0;
+            let model = parse_model(black_box(xml.as_bytes()), true, &mut records).unwrap();
+            let obj = model.objects.get(&1).unwrap();
+            assert_eq!(obj.positions.len(), VERTEX_COUNT);
+            assert_eq!(obj.triangles.len(), TRIANGLE_COUNT);
+            let mut c = (obj.positions.len() as u64) ^ ((obj.triangles.len() as u64) << 32);
+            for p in &obj.positions {
+                c = c.wrapping_add(p.x.to_bits() ^ p.y.to_bits().rotate_left(17) ^ p.z.to_bits().rotate_left(37));
+            }
+            for t in &obj.triangles {
+                c = c.wrapping_add((t[0] as u64) ^ ((t[1] as u64) << 21) ^ ((t[2] as u64) << 42));
+            }
+            parse_checksum = black_box(c);
+        }
+        let parse_ms = t_parse.elapsed().as_secs_f64() * 1000.0;
+
+        let mut read_checksum = 0u64;
+        let t_read = Instant::now();
+        for _ in 0..ITERS {
+            let (objs, warnings) = read_3mf(black_box(&zip_bytes)).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(objs.len(), 1);
+            let obj = &objs[0];
+            assert_eq!(obj.positions.len(), VERTEX_COUNT);
+            assert_eq!(obj.triangles.len(), TRIANGLE_COUNT);
+            let mut c = (obj.positions.len() as u64) ^ ((obj.triangles.len() as u64) << 32);
+            for p in &obj.positions {
+                c = c.wrapping_add(p.x.to_bits() ^ p.y.to_bits().rotate_left(17) ^ p.z.to_bits().rotate_left(37));
+            }
+            for t in &obj.triangles {
+                c = c.wrapping_add((t[0] as u64) ^ ((t[1] as u64) << 21) ^ ((t[2] as u64) << 42));
+            }
+            read_checksum = black_box(c);
+        }
+        let read_ms = t_read.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(parse_checksum, read_checksum);
+
+        println!(
+            "bench_threemf_parse_large_mesh: vertices={VERTEX_COUNT} triangles={TRIANGLE_COUNT} iters={ITERS} \
+             parse_model_total_ms={parse_ms:.3} parse_model_per_iter_ms={:.3} \
+             read_3mf_total_ms={read_ms:.3} read_3mf_per_iter_ms={:.3} checksum={read_checksum:#018x}",
+            parse_ms / ITERS as f64,
+            read_ms / ITERS as f64,
+        );
     }
 }

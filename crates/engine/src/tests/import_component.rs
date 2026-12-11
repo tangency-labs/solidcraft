@@ -4,9 +4,10 @@
 //! unlocked; a mesh file one component. Undo takes the whole import away, and designs whose
 //! imports sit loose in a component open and rebuild as they did.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::Aabb3;
+use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
 
 use super::run;
@@ -157,6 +158,57 @@ fn a_step_part_comes_in_as_one_component_named_after_the_file() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Body folders go out as STEP layers and come back as folders: a body in a nested folder is on
+/// the layer its path names (`Frame/Rails`), and inserting the file puts each body into that
+/// folder of the import's component, nested as it was; a body in no folder is on no layer and
+/// stays loose.
+#[test]
+fn body_folders_go_out_as_step_layers_and_come_back_as_folders() {
+    let dir = temp_dir("layers");
+    let mut s = Session::default();
+    for corner in [[0, 0, 0], [20, 0, 0], [40, 0, 0]] {
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": corner}));
+    }
+    let names = body_names(&s);
+    let [a, b, c] = [names[0].clone(), names[1].clone(), names[2].clone()];
+    let frame = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Frame", "items": [a]}))["group"].clone();
+    run(&mut s, "browser.group", json!({"folder": "bodies", "name": "Rails", "parent": frame, "items": [b]}));
+    let path = dir.join("layers.step").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path}));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Frame',").count(), 1, "{text}");
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT('Frame/Rails',").count(), 1, "{text}");
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT(").count(), 2, "{c} is on no layer: {text}");
+
+    let mut n = Session::default();
+    let r = run(&mut n, "file.insert_step", json!({"path": path}));
+    let component = r["component"].as_u64().unwrap();
+    let groups: Vec<_> = n.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == "bodies").collect();
+    assert_eq!(groups.len(), 2, "{groups:?}");
+    let top = groups.iter().find(|g| g.name == "Frame").unwrap();
+    let rails = groups.iter().find(|g| g.name == "Rails").unwrap();
+    assert_eq!((top.parent, rails.parent), (None, Some(top.id)), "{groups:?}");
+    // Imported bodies are named after the file: each group holds the body at the place of the one
+    // that was in its folder.
+    let state = n.model.state();
+    let left_x = |g: &solidcraft_doc::BrowserGroup| -> Vec<i64> {
+        g.item_keys()
+            .map(|k| state.bodies.iter().find(|b| b.name == k).unwrap())
+            .map(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min.x.round() as i64)
+            .collect()
+    };
+    assert_eq!((left_x(top), left_x(rails)), (vec![0], vec![20]), "{groups:?}");
+    let foldered: Vec<&str> = groups.iter().flat_map(|g| g.item_keys()).collect();
+    assert_eq!(state.bodies.iter().filter(|b| !foldered.contains(&b.name.as_str())).count(), 1, "the third body stays loose");
+    // Exported again, the folders are the same layers.
+    let again = dir.join("again.step").to_string_lossy().to_string();
+    run(&mut n, "file.export", json!({"path": again}));
+    let text = std::fs::read_to_string(&again).unwrap();
+    assert_eq!(text.matches("PRESENTATION_LAYER_ASSIGNMENT(").count(), 2, "{text}");
+    assert!(text.contains("PRESENTATION_LAYER_ASSIGNMENT('Frame/Rails',"), "{text}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let dir = temp_dir("assembly");
@@ -197,6 +249,201 @@ fn a_step_assembly_comes_in_as_nested_components_with_its_instances() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A board: a `resistor` component placed three times, its placements renamed `R1`, `R2` and
+/// `C7` as a board's reference designators, exported as `board.step` in `dir`.
+fn board_file(dir: &std::path::Path) -> String {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "resistor", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 1, "height": 1, "body_name": "Res"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    for x in [5, 10] {
+        run(&mut s, "occurrence.copy", json!({"component": "resistor", "translate": [x, 0, 0]}));
+    }
+    let placed: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.parent == 0).map(|o| o.id).collect();
+    assert_eq!(placed.len(), 3);
+    for (id, name) in placed.iter().zip(["R1", "R2", "C7"]) {
+        s.doc_mut().occurrences.iter_mut().find(|o| o.id == *id).unwrap().name = name.to_string();
+    }
+    let path = dir.join("board.step").to_string_lossy().to_string();
+    run(&mut s, "file.export", json!({"path": path}));
+    path
+}
+
+/// The names of the placements of the component named `name`, in the order they were made.
+fn placement_names(s: &mut Session, name: &str) -> Vec<String> {
+    let list = components(s);
+    let id = component(&list, name)["id"].as_u64().unwrap();
+    s.doc.occurrences.iter().filter(|o| o.component == id).map(|o| o.name.clone()).collect()
+}
+
+/// An assembly's placements keep the names the file gives them (#29257: a board tool writes its
+/// reference designators there): exported and inserted again, they are the names they had, and
+/// the bodies of the later placements are named after them. A name a writer makes from
+/// its own tree (`=>[0:1:1:9]`) with a bare number for an id says nothing, so that placement
+/// gets the component's name and its number.
+#[test]
+fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
+    let dir = temp_dir("occurrence-names");
+    let path = board_file(&dir);
+    let text = std::fs::read_to_string(&path).unwrap();
+    for name in ["R1", "R2", "C7"] {
+        assert!(text.contains(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}','{name}',")), "{name}: {text}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "C7"]);
+    let mut bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    bodies.sort();
+    assert_eq!(bodies, ["Res", "Res (board:1/C7)", "Res (board:1/R2)"]);
+
+    let labelled = dir.join("labelled.step");
+    std::fs::write(&labelled, text.replace("NEXT_ASSEMBLY_USAGE_OCCURRENCE('C7','C7',", "NEXT_ASSEMBLY_USAGE_OCCURRENCE('3','=>[0:1:1:9]',"))
+        .unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": labelled.to_string_lossy()}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2", "resistor:3"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #30206: Open CASCADE's name for a part it has no name for is not taken as the body's name:
+/// with no named product it is the file's name, flattened or not.
+#[test]
+fn a_translators_made_up_name_gives_way_to_the_files() {
+    let dir = temp_dir("translator-name");
+    let path = bracket_step(&dir, StepHeader::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let made_up = "'Open CASCADE STEP translator 7.8 1'";
+    let text = text.replace("'Bracket'", made_up).replace("'Wspornik'", "''");
+    std::fs::write(&path, text).unwrap();
+    for flatten in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+        assert_eq!(body_names(&s), ["bracket"], "flatten: {flatten}");
+        assert!(s.doc.components.iter().all(|c| !c.name.contains("translator")), "{:?}", s.doc.components);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The import's bodies by name, sorted.
+fn body_names(s: &Session) -> Vec<String> {
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    names
+}
+
+/// `flatten` brings an assembly in as bodies of the import's one component: no subcomponents,
+/// occurrences or joints, a part placed twice one body per placement where the file places it,
+/// and each body named after the part it belongs to, an exporter's placeholder name (Open
+/// CASCADE names its sub-shapes `Open CASCADE STEP translator …`) giving way to its part's. The
+/// design opens, undoes, redoes and rebuilds to the same bodies.
+#[test]
+fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_them() {
+    let dir = temp_dir("flatten");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true, "folder": true}));
+    assert!(r.get("subcomponents").is_none() && r.get("rigid_members").is_none() && r.get("group").is_none(), "{r}");
+    assert_eq!(s.doc.components.len(), 1, "only the import's own component");
+    assert_eq!(s.doc.occurrences.len(), 1, "and its one occurrence");
+    assert!(s.doc.assembly.joints.is_empty() && s.doc.assembly.rigid_groups.is_empty(), "no joints and no rigid group");
+    let list = components(&mut s);
+    assert_eq!(component(&list, "rig")["bodies"].as_array().unwrap().len(), 6, "{list:?}");
+    // Every placement is a body, where the file puts it.
+    assert_eq!(shown_boxes(&s), file_boxes(&path));
+    let names = ["Arm: Beam", "Arm: Beam (2)", "Arm: Pin", "Arm: Pin (2)", "Base", "Pin"];
+    assert_eq!(body_names(&s), names);
+
+    let again = |s: &Session| (body_names(s), shown_boxes(s));
+    let before = again(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(again(&s), before, "rebuilt");
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.state().bodies.is_empty() && s.doc.components.is_empty(), "undo takes it away");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(again(&s), before, "redone");
+    let design = dir.join("flat.sc").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": design}));
+    assert_eq!(again(&opened), before, "opened");
+    assert_eq!((opened.doc.components.len(), opened.doc.occurrences.len()), (1, 1));
+
+    // Saved by a reader that left out a body a nested import skips (a later placement of a
+    // part, #13382), the flat import still builds it: a nested one's skip is not carried over.
+    let nested = {
+        let mut n = Session::default();
+        run(&mut n, "file.insert_step", json!({"path": path}));
+        match &n.doc.features[0].kind {
+            solidcraft_doc::FeatureKind::Import { skip, .. } => skip.clone(),
+            _ => panic!("no Import"),
+        }
+    };
+    let gone = *nested.last().expect("the rig's later placements are skipped nested") as usize;
+    let mut older = (*s.doc).clone();
+    let f = older.features.iter_mut().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
+    f.body_names.remove(gone);
+    fn renumber(nodes: &mut [solidcraft_doc::kernel::StepNode], gone: usize) {
+        for n in nodes {
+            n.bodies = n.bodies.iter().filter(|b| **b != gone).map(|b| if *b > gone { b - 1 } else { *b }).collect();
+            renumber(&mut n.children, gone);
+        }
+    }
+    if let solidcraft_doc::FeatureKind::Import { components, skip, .. } = &mut f.kind {
+        renumber(components, gone);
+        assert!(skip.is_empty(), "a flat import skips nothing: {skip:?}");
+    }
+    let older = Session::opened(older, None);
+    assert_eq!(shown_boxes(&older), file_boxes(&path), "every placement is built");
+
+    // A sub-shape the exporter names for itself, in a part placed twice, is named after the part.
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
+    let products = vec![
+        ExportProduct {
+            name: "Board".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "U1".into()), (1, at(5.0, 0.0, 0.0), "U2".into())],
+        },
+        ExportProduct { name: "U1".into(), bodies: Vec::new(), children: vec![(2, at(0.0, 0.0, 0.0), "Shape".into())] },
+        ExportProduct {
+            name: "Open CASCADE STEP translator 7.5 1.1".into(),
+            bodies: vec![ExportBody { name: String::new(), body: &pin, color: None }],
+            children: Vec::new(),
+        },
+    ];
+    let board = dir.join("board.step");
+    std::fs::write(&board, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let mut s = Session::default();
+    let plain = run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy()}));
+    assert_eq!(plain["bodies"], json!(["U1"]), "nested, the part's name too (#30206): {plain}");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy(), "flatten": true}));
+    assert_eq!(body_names(&s), ["U1", "U1 (2)"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `flatten` with `reader: "cadmpeg"`: the records route's product tree is flattened the same
+/// way, every placement a body of the import's one component where the file places it, named
+/// after its part as with SolidCraft's reader, and it rebuilds to the same bodies.
+#[test]
+fn a_flattened_step_assembly_read_by_cadmpeg_is_the_same_bodies() {
+    let dir = temp_dir("flatten-cadmpeg");
+    let path = rig_file(&dir);
+    let mut ours = Session::default();
+    run(&mut ours, "file.insert_step", json!({"path": path, "flatten": true}));
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true, "reader": "cadmpeg"}));
+    assert!(r.get("subcomponents").is_none() && r.get("rigid_joints").is_none(), "{r}");
+    assert_eq!((s.doc.components.len(), s.doc.occurrences.len()), (1, 1), "only the import's own component");
+    assert!(s.doc.assembly.joints.is_empty());
+    assert!(matches!(&s.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { skip, .. } if skip.is_empty()), "a flat import skips nothing");
+    assert_eq!(shown_boxes(&s), file_boxes(&path));
+    assert_eq!(body_names(&s), body_names(&ours));
+    let before = (body_names(&s), shown_boxes(&s));
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!((body_names(&s), shown_boxes(&s)), before, "rebuilt");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Each occurrence's degrees of freedom, as `joint.list` gives them.
 fn dofs(s: &mut Session) -> (std::collections::BTreeMap<u64, u64>, Value) {
     let r = run(s, "joint.list", json!({}));
@@ -213,12 +460,19 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     let rig = occurrence_named(&s, "rig:1");
     let inside: Vec<u64> = s.doc.occurrences.iter().filter(|o| o.id != rig).map(|o| o.id).collect();
     assert_eq!(inside.len(), 6);
-    let pin = corner_of(&s, "Pin:2");
-    let arm = corner_of(&s, "Arm:1");
+    let pin = corner_of(&s, "Pin-3");
+    let arm = corner_of(&s, "Arm-1");
 
-    // The whole import is one rigid body: no part of it moves against the others.
+    // The whole import is one rigid body: no part of it moves against the others. One rigid
+    // group holds it, not a joint per placement.
     let (dof, r) = dofs(&mut s);
     assert!(r["conflicts"].as_array().unwrap().is_empty(), "{r}");
+    assert!(s.doc.assembly.joints.is_empty(), "{r}");
+    assert_eq!(
+        r["rigid_groups"],
+        json!([{"id": s.doc.assembly.rigid_groups[0].id, "name": "rig", "component": s.doc.components.iter().find(|c| c.name == "rig").unwrap().id, "members": 6}]),
+        "{r}"
+    );
     for o in &inside {
         assert_eq!(dof.get(o), dof.get(&rig), "occurrence {o} moves only with the import: {r}");
     }
@@ -227,14 +481,14 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
 
     // Moving the import's component moves everything in it.
     run(&mut s, "occurrence.move", json!({"occurrence": "rig:1", "translate": [0, 0, 50]}));
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(0.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin:2"));
-    assert!(close(corner_of(&s, "Arm:1"), arm + Vec3::new(0.0, 0.0, 50.0)));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(0.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin-3"));
+    assert!(close(corner_of(&s, "Arm-1"), arm + Vec3::new(0.0, 0.0, 50.0)));
     // A part inside doesn't move on its own; the refusal says what to move instead.
-    for part in ["Pin:2", "Pin:1"] {
+    for part in ["Pin-3", "Pin-1"] {
         let e = s.execute("occurrence.move", &json!({"occurrence": part, "translate": [30, 0, 0]})).unwrap_err().to_string();
         assert!(e.contains("move rig"), "{e}");
     }
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(0.0, 0.0, 50.0)));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(0.0, 0.0, 50.0)));
 
     // Next to a grounded part of mine the import is still one rigid body.
     run(&mut s, "component.create", json!({"name": "Mine"}));
@@ -247,18 +501,169 @@ fn an_imported_assembly_moves_as_one_until_it_is_unlocked() {
     }
     assert!(r["conflicts"].as_array().unwrap().is_empty(), "{r}");
 
+    // A joint from my part to a part inside the import moves the whole import there.
+    let arm_now = corner_of(&s, "Arm-1");
+    let pin_now = corner_of(&s, "Pin-3");
+    let mine = occurrence_named(&s, "Mine:1");
+    let pin1 = occurrence_named(&s, "Pin-1");
+    let slider = run(&mut s, "joint.as_built", json!({"type": "slider", "a": mine, "b": pin1, "name": "Slide"}));
+    run(&mut s, "joint.drive", json!({"joint": slider["joint"], "value": 7}));
+    let shift = corner_of(&s, "Pin-3") - pin_now;
+    assert!(shift.dist(Vec3::ZERO) > 1e-6, "the import moved");
+    assert!(close(corner_of(&s, "Arm-1"), arm_now + shift), "the arm moved with the pin: {:?} {:?}", corner_of(&s, "Arm-1"), arm_now + shift);
+    run(&mut s, "joint.delete", json!({"joint": slider["joint"]}));
+    let pin = corner_of(&s, "Pin-3") - Vec3::new(0.0, 0.0, 50.0);
+    let arm = corner_of(&s, "Arm-1") - Vec3::new(0.0, 0.0, 50.0);
+
+    // A component inside the import is held by the import's group: unlocking it says so.
+    let e = s.execute("component.unlock", &json!({"component": "Pin"})).unwrap_err().to_string();
+    assert!(e.contains("`rig`"), "{e}");
+
     // Unlocked (one undo step), the parts move one by one.
     let undo = s.undo.len();
     let r = run(&mut s, "component.unlock", json!({"component": "rig"}));
-    assert_eq!(r["joints"].as_array().unwrap().len(), 6, "{r}");
+    assert!(r["rigid_group"].is_u64() && s.doc.assembly.rigid_groups.is_empty(), "{r}");
     assert_eq!(s.undo.len(), undo + 1);
-    run(&mut s, "occurrence.move", json!({"occurrence": "Pin:2", "translate": [30, 0, 0]}));
-    assert!(close(corner_of(&s, "Pin:2"), pin + Vec3::new(30.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin:2"));
-    assert!(close(corner_of(&s, "Arm:1"), arm + Vec3::new(0.0, 0.0, 50.0)), "the others stay");
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin-3", "translate": [30, 0, 0]}));
+    assert!(close(corner_of(&s, "Pin-3"), pin + Vec3::new(30.0, 0.0, 50.0)), "{:?}", corner_of(&s, "Pin-3"));
+    assert!(close(corner_of(&s, "Arm-1"), arm + Vec3::new(0.0, 0.0, 50.0)), "the others stay");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
-    assert_eq!(s.doc.assembly.joints.len(), 6, "undo locks it again");
+    assert_eq!(s.doc.assembly.rigid_groups.len(), 1, "undo locks it again");
     assert!(s.execute("component.unlock", &json!({"component": "Mine"})).is_err(), "nothing holds my own component");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The box around boxes.
+fn union(boxes: &[[i64; 6]]) -> [i64; 6] {
+    let mut u = [i64::MAX, i64::MAX, i64::MAX, i64::MIN, i64::MIN, i64::MIN];
+    for b in boxes {
+        for i in 0..3 {
+            u[i] = u[i].min(b[i]);
+            u[i + 3] = u[i + 3].max(b[i + 3]);
+        }
+    }
+    u
+}
+
+/// The world box of the body `name`, and that of every other body.
+fn envelope_and_parts(s: &Session, name: &str) -> ([i64; 6], [i64; 6]) {
+    let world = s.world_state().unwrap();
+    let boxed = |b: &solidcraft_doc::ModelBody| key(solidcraft_kernel::measure(&b.body).unwrap().bbox);
+    let parts: Vec<[i64; 6]> = world.bodies.iter().filter(|b| b.name != name).map(boxed).collect();
+    (boxed(world.body(name).unwrap()), union(&parts))
+}
+
+/// `envelope: "box"` keeps a hidden box around every body the import placed, the turned arm and
+/// each repeated part included, in the import's component: it moves with the import, and is
+/// built again around a part moved once the import is unlocked.
+#[test]
+fn an_import_with_an_envelope_keeps_a_hidden_box_around_its_parts() {
+    let dir = temp_dir("envelope");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "envelope": "box"}));
+    assert_eq!(r["envelope"], "rig Envelope", "{r}");
+    assert!(s.visibility.hidden_bodies.iter().any(|b| b == "rig Envelope"), "{:?}", s.visibility.hidden_bodies);
+    let rig = s.doc.find_component("rig").unwrap();
+    assert_eq!(s.doc.features.last().map(|f| f.component), Some(rig));
+    let (envelope, parts) = envelope_and_parts(&s, "rig Envelope");
+    assert_eq!(envelope, union(&file_boxes(&path)));
+    assert_eq!(envelope, parts);
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": "rig:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "rig:1", "translate": [0, 0, 50]}));
+    let (moved, parts) = envelope_and_parts(&s, "rig Envelope");
+    assert_eq!(moved, parts);
+    assert_eq!(moved[2], envelope[2] + 50_000, "{moved:?}");
+
+    run(&mut s, "component.unlock", json!({"component": "rig"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Pin-3", "translate": [0, 0, 30]}));
+    let (grown, parts) = envelope_and_parts(&s, "rig Envelope");
+    assert_eq!(grown, parts);
+    assert_ne!(grown, moved, "the pin left the old box");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// With `flatten`, the envelope is a box around the bodies of the import's one component, every
+/// placement included, and it is that component's only addition: no subcomponent holds it.
+#[test]
+fn a_flattened_import_with_an_envelope_keeps_a_box_around_its_bodies() {
+    let dir = temp_dir("flat-envelope");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true, "envelope": "box"}));
+    assert_eq!(r["envelope"], "rig Envelope", "{r}");
+    assert!(r.get("subcomponents").is_none(), "{r}");
+    assert!(s.visibility.hidden_bodies.iter().any(|b| b == "rig Envelope"), "{:?}", s.visibility.hidden_bodies);
+    assert_eq!((s.doc.components.len(), s.doc.occurrences.len()), (1, 1), "still one component");
+    let rig = s.doc.find_component("rig").unwrap();
+    assert_eq!(s.doc.features.last().map(|f| f.component), Some(rig));
+    let (envelope, parts) = envelope_and_parts(&s, "rig Envelope");
+    assert_eq!(envelope, union(&file_boxes(&path)));
+    assert_eq!(envelope, parts);
+
+    run(&mut s, "occurrence.ground", json!({"occurrence": "rig:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "rig:1", "translate": [0, 0, 50]}));
+    let (moved, parts) = envelope_and_parts(&s, "rig Envelope");
+    assert_eq!(moved, parts);
+    assert_eq!(moved[2], envelope[2] + 50_000, "{moved:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An import's rigid group holds the parts the import placed, and only those: it survives save
+/// and reopen when it is the design's only assembly record, a part placed inside the import later
+/// moves on its own, and an assembly imported inside another is released by its own unlock.
+#[test]
+fn an_imports_rigid_group_holds_the_parts_it_placed() {
+    let dir = temp_dir("rigid-members");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let [group] = s.doc.assembly.rigid_groups.as_slice() else { panic!("{:?}", s.doc.assembly.rigid_groups) };
+    assert_eq!(group.members.len(), 6);
+    assert!(s.doc.assembly.joints.is_empty(), "the group is the only assembly record");
+
+    // Saved and opened again, the group is there.
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.assembly.rigid_groups, s.doc.assembly.rigid_groups);
+
+    // A part placed inside the import afterwards is not held.
+    run(&mut s, "component.activate", json!({"component": "rig"}));
+    run(&mut s, "component.create", json!({"name": "Mine"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [-50, 0, 0]}));
+    let mine = occurrence_named(&s, "Mine:1");
+    assert!(s.held_by_rigid_group(mine).is_none(), "my own part moves on its own");
+    assert!(s.held_by_rigid_group(occurrence_named(&s, "Pin-3")).is_some(), "the import's parts are still held");
+
+    // A second assembly imported inside the first: unlocking it releases its parts, not the first's.
+    run(&mut s, "component.activate", json!({"component": "rig"}));
+    let inner = run(&mut s, "file.insert_step", json!({"path": path, "name": "Inner"}))["component"].as_u64().unwrap();
+    assert_eq!(s.doc.assembly.rigid_groups.len(), 2);
+    run(&mut s, "component.unlock", json!({"component": inner}));
+    let [left] = s.doc.assembly.rigid_groups.as_slice() else { panic!("{:?}", s.doc.assembly.rigid_groups) };
+    assert_eq!(left.name, "rig");
+    let inner_part = s.doc.occurrences.iter().find(|o| o.parent != 0 && s.doc.component_within(o.parent, inner)).unwrap().id;
+    assert!(s.held_by_rigid_group(inner_part).is_none(), "the inner import's parts are free");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Paste New of a later placement of an imported assembly copies its rigid group too: the
+/// copy's parts are held, as a copy of the first placement's would be.
+#[test]
+fn paste_new_of_a_later_placement_of_an_import_copies_its_rigid_group() {
+    let dir = temp_dir("rigid-paste");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let rig = run(&mut s, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let second = run(&mut s, "occurrence.copy", json!({"component": rig, "translate": [200, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let copied = run(&mut s, "component.paste_new", json!({"component": rig, "occurrence": second, "translate": [0, 200, 0]}));
+    let copy = copied["component"].as_u64().unwrap();
+    assert_ne!(copy, rig);
+    let group = s.doc.rigid_group_of(copy).unwrap_or_else(|| panic!("no group for the copy: {:?}", s.doc.assembly.rigid_groups));
+    assert_eq!(s.doc.rigid_group_members(group).len(), 6, "{group:?}");
+    let original = s.doc.rigid_group_of(rig).unwrap();
+    assert!(group.members.iter().all(|m| !original.members.contains(m)), "the copy holds its own parts");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -467,9 +872,8 @@ fn corpus(name: &str) -> String {
     format!("{}/../../tests/step-conformance/{name}.step", env!("CARGO_MANIFEST_DIR"))
 }
 
-/// With `folder: true`, a file that brings more than one item into the history (its Import
-/// feature and the rigid joints holding its parts: one cylinder placed twice, an assembly) gets a
-/// history folder of its own, `Group #N` with the first free number, holding its Import feature and those joints,
+/// With `folder: true`, an assembly's file (one cylinder placed twice, an assembly) gets a
+/// history folder of its own, `Group #N` with the first free number, holding its Import feature,
 /// made by the same command and undone with it; a file with one object gets none. Inserted
 /// between the features of a folder, the import's folder nests in it.
 #[test]
@@ -489,11 +893,7 @@ fn a_multi_object_step_insert_is_one_history_folder() {
         (r["group"].clone(), "Group #1", &[feature][..], None),
         "{r}"
     );
-    let mut rigid: Vec<u64> = s.doc.assembly.joints.iter().map(|j| j.id).collect();
-    rigid.sort_unstable();
-    let mut held = folder.joints.clone();
-    held.sort_unstable();
-    assert!(!rigid.is_empty() && held == rigid, "the folder holds the import's joints: {held:?} of {rigid:?}");
+    assert!(folder.joints.is_empty() && s.doc.assembly.rigid_groups.len() == 1, "a rigid group holds the parts: {folder:?}");
     run(&mut s, "edit.undo", json!({}));
     assert!(s.doc.timeline_groups.is_empty() && s.doc.feature(feature).is_none(), "undo takes the folder with the import");
 
@@ -527,7 +927,7 @@ fn a_step_import_told_no_folder_makes_none() {
     let mut s = Session::default();
     let r = run(&mut s, "file.insert_step", json!({"path": corpus("cylinder_twice"), "folder": false}));
     assert!(r.get("group").is_none() && s.doc.timeline_groups.is_empty(), "no folder: {r}");
-    assert_eq!(s.doc.assembly.joints.len(), 2, "its rigid joints are there all the same");
+    assert_eq!(s.doc.assembly.rigid_groups.len(), 1, "its rigid group is there all the same");
     let r = run(&mut s, "doc.open", json!({"path": corpus("cylinder_twice"), "folder": false}));
     assert!(s.doc.timeline_groups.is_empty(), "opened as a design, no folder either: {r}");
     let e = s.execute("file.insert_step", &json!({"path": corpus("cylinder_twice"), "folder": "no"})).unwrap_err();
@@ -601,7 +1001,7 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     let _ = std::fs::remove_dir_all(&dir);
 
     // A pin jointed into B's hole, picked on its wall.
-    let on_b = occurrence_named(&s, "B:1");
+    let on_b = occurrence_named(&s, "B-1");
     let pin = run(&mut s, "component.create", json!({"name": "Pin"}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [0, -40, 0]}));
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -611,7 +1011,7 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     let st = s.model.state();
     // A's hole has the very name B's has (the case this is about).
     let solidcraft_doc::joints::Snap::CircleCenter { face: Some(name), .. } = &o.snap else { panic!("{:?}", o.snap) };
-    let a_comp = s.doc.occurrences.iter().find(|x| x.id == occurrence_named(&s, "A:1")).unwrap().component;
+    let a_comp = s.doc.occurrences.iter().find(|x| x.id == occurrence_named(&s, "A-1")).unwrap().component;
     let a_body = st.bodies.iter().find(|x| s.doc.model_body_component(x) == a_comp).unwrap();
     assert!(solidcraft_doc::naming::face_names(a_body).iter().any(|n| n == name), "{name}");
     let f = solidcraft_doc::joints::resolve_origin(&s.doc, &st, &o).unwrap();
@@ -682,5 +1082,1053 @@ fn renaming_an_imported_body_after_a_repeated_part_keeps_every_body_in_its_compo
     rename(&mut s, "Pin", "Peg");
     rename(&mut s, "Knob", "Handle");
     assert_eq!(names(&s), ["Bracket", "Peg", "Base plate", "Handle"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step_source_link_is_recorded_saved_relative_updated_and_broken() {
+    let dir = temp_dir("source-link");
+    let path = part_file(&dir, "bracket");
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Default::default() };
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path, "up": "y"}));
+    let comp = inserted["component"].as_u64().unwrap();
+    let feature = inserted["feature"].as_u64().unwrap();
+    let occurrence = inserted["occurrence"].as_u64().unwrap();
+    let placement = s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().transform;
+    assert_eq!(s.doc.links[&comp].step_names.as_deref(), Some("auto"));
+    assert!(std::path::Path::new(&s.doc.links[&comp].path).is_absolute());
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], false);
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["importer"], json!({"format": "step"}));
+    let saved = dir.join("assembly.sc");
+    run(&mut s, "file.save", json!({"path": saved}));
+    let (doc, _) = solidcraft_io::read_design_file(&saved.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>).unwrap();
+    assert_eq!(doc.links[&comp].path, "bracket.step");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": saved}));
+    assert_eq!(opened.doc.links[&comp].step_names.as_deref(), Some("auto"));
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut source, "file.export", json!({"path": path}));
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], true);
+    let old = shown_boxes(&s);
+    let undo = s.undo.len();
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(reply["updated"], json!(["bracket"]));
+    assert_eq!(s.undo.len(), undo + 1);
+    assert_eq!(s.doc.links[&comp].feature, feature);
+    assert_eq!(s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().transform, placement);
+    let volume: f64 = s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((volume - 8000.0).abs() < 1e-6, "{volume}");
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][0]["changed"], false);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(shown_boxes(&s), old);
+    run(&mut s, "component.update_links", json!({}));
+    let before = shown_boxes(&s);
+    run(&mut s, "component.break_link", json!({"component": comp}));
+    assert!(s.doc.links.is_empty());
+    assert_eq!(shown_boxes(&s), before);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.links.contains_key(&comp));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn step_source_link_failures_keep_bodies_and_do_not_hold_up_other_links() {
+    let dir = temp_dir("link-failures");
+    let missing = part_file(&dir, "missing");
+    let corrupt = part_file(&dir, "corrupt");
+    let good = part_file(&dir, "good");
+    let mut s = Session::default();
+    let a = run(&mut s, "file.insert_step", json!({"path": missing}))["component"].as_u64().unwrap();
+    let b = run(&mut s, "file.insert_step", json!({"path": corrupt}))["component"].as_u64().unwrap();
+    let c = run(&mut s, "file.insert_step", json!({"path": good}))["component"].as_u64().unwrap();
+    let original = s.doc.links.clone();
+    std::fs::remove_file(&missing).unwrap();
+    std::fs::write(&corrupt, b"ISO-10303-21; hostile incomplete file").unwrap();
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut source, "file.export", json!({"path": good}));
+    let before = s.undo.len();
+    let r = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(r["updated"], json!(["good"]));
+    assert_eq!(r["failed"].as_array().unwrap().len(), 2);
+    assert_eq!(s.doc.links[&a], original[&a]);
+    assert_eq!(s.doc.links[&b], original[&b]);
+    assert_eq!(s.undo.len(), before + 1);
+    let volume: f64 = s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((volume - 13000.0).abs() < 1e-6, "{volume}");
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][1]["changed"], true);
+    // A repaired source is retried, even after the other source already updated.
+    part_file(&dir, "corrupt");
+    run(&mut s, "component.update_links", json!({"components": [b, c]}));
+    assert_eq!(run(&mut s, "component.links", json!({}))["links"][1]["changed"], false);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn step_source_link_opt_out_and_old_designs_stay_independent() {
+    let dir = temp_dir("link-old");
+    let path = part_file(&dir, "part");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
+    assert!(s.doc.links.is_empty());
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old.as_object_mut().unwrap().remove("links");
+    let doc = solidcraft_doc::Document::from_json(&old.to_string()).unwrap();
+    let mut opened = Session::opened(doc, None);
+    assert!(opened.doc.links.is_empty());
+    let before = shown_boxes(&opened);
+    std::fs::remove_file(&path).unwrap();
+    let r = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(r["updated"], json!([]));
+    assert_eq!(shown_boxes(&opened), before);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn step_source_link_assembly_update_keeps_repeated_bodies_and_components() {
+    let dir = temp_dir("link-assembly");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let before = shown_boxes(&s);
+    let comps = s.doc.components.clone();
+    // A harmless header change still exercises reading and replacing an assembly source.
+    let text = std::fs::read_to_string(&path).unwrap().replace("ISO-10303-21;", "ISO-10303-21;\n/* changed source */");
+    std::fs::write(&path, text).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(shown_boxes(&s), before);
+    assert_eq!(s.doc.components, comps);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn step_source_link_update_rebuilds_downstream_features() {
+    let dir = temp_dir("link-downstream");
+    let path = part_file(&dir, "bracket");
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": {"face": [5, 5, 10]}}))["sketch"].clone();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [3, 3], "p1": [7, 7]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = run(&mut s, "solid.extrude", json!({"sketch": sketch, "distance": -20, "operation": "cut"}))["feature"].as_u64().unwrap();
+    let volume = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+    assert!((volume(&s) - (6000.0 - 160.0)).abs() < 1e-5);
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut source, "file.export", json!({"path": path}));
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert!(s.model.result(cut).unwrap().error.is_none(), "{updated}: {:?}", s.model.result(cut).unwrap().error);
+    assert!((volume(&s) - (8000.0 - 160.0)).abs() < 1e-5, "volume after the update: {} {updated} {}", volume(&s), s.doc.to_json());
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&s) - (6000.0 - 160.0)).abs() < 1e-5);
+    run(&mut s, "edit.redo", json!({}));
+    assert!((volume(&s) - (8000.0 - 160.0)).abs() < 1e-5);
+    let mut sphere = Session::default();
+    run(&mut sphere, "solid.sphere", json!({"radius": 5}));
+    run(&mut sphere, "file.export", json!({"path": path}));
+    let lost = run(&mut s, "component.update_links", json!({}));
+    assert!(lost["warnings"].to_string().contains("no longer exists"), "{lost}");
+    assert!(s.model.result(cut).unwrap().error.is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert!((volume(&s) - (8000.0 - 160.0)).abs() < 1e-5);
+    let component = *s.doc.links.keys().next().unwrap();
+    run(&mut s, "component.break_link", json!({"component": component}));
+    assert!(s.model.result(cut).unwrap().error.is_none());
+    let saved = dir.join("attached.sc");
+    run(&mut s, "file.save", json!({"path": saved}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": saved}));
+    assert!(opened.doc.links.is_empty());
+    assert!(opened.model.result(cut).unwrap().error.is_none());
+    assert!((volume(&opened) - (8000.0 - 160.0)).abs() < 1e-5);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Deleting a component of an imported assembly deletes its bodies too (#17578). The Import
+/// feature that builds them sits in the assembly's own component, so deleting the part's
+/// component only dropped the bodies' component assignment, and they stayed in the design.
+/// The bodies left keep their names and places, also when the deleted body had their name first.
+#[test]
+fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
+    let dir = temp_dir("delete-subcomponent");
+    // `Plate` (a 20 × 20 × 10 box) and `Pin` (a 10 × 10 × 20 box at x = 40), each with a body
+    // named "Part": the import names them "Part" and "Part (2)".
+    let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        name: name.into(),
+        bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            name: "TwoParts".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "Plate-1".into()), (2, at(40.0, 0.0, 0.0), "Pin-1".into())],
+        },
+        part("Plate", &plate),
+        part("Pin", &pin),
+    ];
+    let path = dir.join("two_parts.step").to_string_lossy().to_string();
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let volumes = |s: &mut Session| -> Vec<(String, i64)> {
+        let m = run(s, "inspect.measure", json!({}));
+        let mut out: Vec<(String, i64)> = m["bodies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|b| (b["name"].as_str().unwrap().to_string(), b["volume_mm3"].as_f64().unwrap().round() as i64))
+            .collect();
+        out.sort();
+        out
+    };
+    let holding = |s: &mut Session| -> Vec<(String, Vec<String>)> { bodies_by_component(s).into_iter().filter(|(_, b)| !b.is_empty()).collect() };
+
+    // The issue's steps: the pin goes with its component, the plate stays.
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(volumes(&mut s), [("Part".to_string(), 4000), ("Part (2)".to_string(), 2000)]);
+    run(&mut s, "component.delete", json!({"component": "Pin"}));
+    assert_eq!(volumes(&mut s), [("Part".to_string(), 4000)]);
+    assert_eq!(holding(&mut s), [("Plate".to_string(), vec!["Part".to_string()])]);
+    // Undo brings the pin back.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(volumes(&mut s).len(), 2);
+
+    // The plate goes: the pin keeps its name, though the plate's "Part" is free now, and its place.
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let pin_box = shown_boxes(&s).into_iter().find(|b| b[0] == 40_000).unwrap();
+    run(&mut s, "component.delete", json!({"component": "Plate"}));
+    let expected = [("Pin".to_string(), vec!["Part (2)".to_string()])];
+    assert_eq!(holding(&mut s), expected);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(holding(&mut s), expected, "rebuilt");
+    assert_eq!(shown_boxes(&s), [pin_box]);
+    // Saved and opened again, it is the same.
+    let design = dir.join("pin.solidcraft").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path": design}));
+    assert_eq!(holding(&mut again), expected, "reopened");
+    assert_eq!(shown_boxes(&again), [pin_box]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inspection must inventory the STEP's six placements, not its three definitions (#21797).
+/// The expected boxes/volumes come from rig_file's dimensions and the second arm's Z quarter-turn.
+#[test]
+fn document_inspection_lists_every_nested_step_placement_after_reopening() {
+    fn check(s: &mut Session) {
+        let doc = s.doc.clone();
+        let before = (s.revision, s.undo.len(), s.redo.len(), s.is_dirty(), s.doc.marker);
+        let r = run(s, "document.inspect", json!({"measure":true}));
+        let bodies = r["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 6, "three part definitions have six placements: {r}");
+        let names: std::collections::BTreeSet<_> = bodies.iter().map(|b| b["name"].as_str().unwrap()).collect();
+        assert_eq!(names.len(), 6, "each placement has a distinct usable world name");
+        for (min, max, volume) in [
+            ([0.0, 0.0, 0.0], [100.0, 60.0, 5.0], 30000.0),
+            ([10.0, 10.0, 5.0], [30.0, 14.0, 9.0], 320.0),
+            ([28.0, 11.0, 9.0], [30.0, 13.0, 19.0], 40.0),
+            ([56.0, 10.0, 5.0], [60.0, 30.0, 9.0], 320.0),
+            ([57.0, 28.0, 9.0], [59.0, 30.0, 19.0], 40.0),
+            ([90.0, 50.0, 5.0], [92.0, 52.0, 15.0], 40.0),
+        ] {
+            let body = bodies.iter().find(|b| (0..3).all(|k| (b["bbox"]["min"][k].as_f64().unwrap() - min[k]).abs() < 1e-6)).unwrap();
+            assert_eq!(body["closed"], true, "{body}");
+            assert!((body["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-6, "{body}");
+            for (k, expected) in max.into_iter().enumerate() {
+                assert!((body["bbox"]["max"][k].as_f64().unwrap() - expected).abs() < 1e-6, "{body}");
+            }
+        }
+        assert!((bodies.iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum::<f64>() - 30760.0).abs() < 1e-6);
+        let listed = run(s, "document.inspect", json!({"bodies":"names", "measure":true}));
+        assert_eq!(listed["bodies"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect::<std::collections::BTreeSet<_>>(), names);
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+        assert_eq!((s.revision, s.undo.len(), s.redo.len(), s.is_dirty(), s.doc.marker), before);
+    }
+    let dir = temp_dir("inspect-placements");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path":path}));
+    assert_eq!(s.model.state().bodies.len(), 3, "the importer still shares the part definitions");
+    check(&mut s);
+    let design = dir.join("inspection.solidcraft");
+    run(&mut s, "file.save_as", json!({"path":design.to_string_lossy()}));
+    std::fs::remove_file(path).unwrap();
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":design.to_string_lossy()}));
+    check(&mut reopened);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_link_names_its_importer_and_older_designs_load_without_one() {
+    use solidcraft_doc::{DesignLink, LinkImporter};
+    let importer =
+        LinkImporter { format: "kic.convert".into(), plugin: Some("kic".into()), version: Some("1.2".into()), options: json!({"layers": ["top"]}) };
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    s.doc_mut().links.insert(1, DesignLink { path: "board.kic".into(), feature: 1, importer: Some(importer.clone()), ..Default::default() });
+    s.doc_mut().links.insert(2, DesignLink { path: "part.sc".into(), feature: 2, ..Default::default() });
+    let text = solidcraft_io::write_design(&s.doc).unwrap();
+    let read = solidcraft_io::read_design(&text).unwrap();
+    assert_eq!(read.links[&1].importer, Some(importer));
+    assert!(read.links[&1].path == "board.kic" && !read.links[&1].is_design());
+    assert!(read.links[&2].importer.is_none() && read.links[&2].is_design());
+    // A link saved before the field has no importer, is a design link, and saves without one.
+    let old: DesignLink = serde_json::from_value(json!({"path": "part.sc", "feature": 3})).unwrap();
+    assert!(old.importer.is_none() && old.is_design());
+    assert!(serde_json::to_value(&old).unwrap().get("importer").is_none());
+    // A build that does not know the field ignores it: the design opens with its linked bodies.
+    let mut written: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for link in written["links"].as_object_mut().unwrap().values_mut() {
+        link.as_object_mut().unwrap().remove("importer");
+    }
+    let unaware = solidcraft_io::read_design(written.to_string().as_bytes()).unwrap();
+    assert!(unaware.links.values().all(|l| l.importer.is_none()) && unaware.links.len() == 2);
+    assert_eq!(unaware.features.len(), s.doc.features.len(), "the bodies' features are kept");
+}
+
+/// `split_to_files` writes each leaf once and each assembly as a linked `.sc`, then inserts the top.
+#[test]
+fn split_to_files_writes_leaves_once_and_nested_assemblies() {
+    let dir = temp_dir("split-assembly");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    assert_eq!(r["path"], json!(path), "{r}");
+    assert!(r["system"].is_string(), "system: {r}");
+    assert_eq!(r["content_sha256"].as_str().map(str::len), Some(64), "content_sha256: {r}");
+    assert!(r.get("param_warnings").is_none(), "{r}");
+    let files = r["split_files"].as_array().expect("split_files");
+    let names: Vec<String> =
+        files.iter().filter_map(|f| f.as_str()).map(|p| std::path::Path::new(p).file_stem().unwrap().to_string_lossy().into_owned()).collect();
+    for n in ["Base", "Beam", "Pin", "Arm", "rig"] {
+        assert!(names.iter().any(|x| x == n), "{n} in {names:?}; {r}");
+    }
+    assert_eq!(names.iter().filter(|n| *n == "Pin").count(), 1, "Pin once: {names:?}");
+    // The design holds a link to the top assembly, not a live STEP Import of the whole tree.
+    assert!(s.doc.links.values().any(|l| l.path.contains("rig")), "{:?}", s.doc.links);
+    let arm = out.join("Arm.sc");
+    let mut arm_s = Session::default();
+    run(&mut arm_s, "doc.open", json!({"path": arm.to_string_lossy()}));
+    assert_eq!(arm_s.doc.links.len(), 2, "Arm links Beam and Pin: {:?}", arm_s.doc.links);
+    let pin_links: Vec<_> = arm_s.doc.links.values().filter(|l| l.path.contains("Pin")).collect();
+    assert_eq!(pin_links.len(), 1);
+    for id in arm_s.doc.links.keys() {
+        let parent = arm_s.doc.components.iter().find(|c| c.id == *id).map(|c| c.parent);
+        assert_eq!(parent, Some(0), "linked component {id} sits on the design, not in an envelope");
+    }
+    assert!(
+        !arm_s.doc.components.iter().any(|c| c.parent == 0 && !arm_s.doc.links.contains_key(&c.id)),
+        "Arm.sc has no extra envelope component: {:?}",
+        arm_s.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect::<Vec<_>>()
+    );
+
+    let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
+    let mut rig = Session::default();
+    run(&mut rig, "doc.open", json!({"path": root.to_string_lossy()}));
+    let (arm_id, arm_link) = rig.doc.links.iter().find(|(_, l)| l.path.contains("Arm")).expect("Arm link");
+    assert!(arm_link.tree.is_some(), "default split keeps Arm's components");
+    let nested: Vec<&str> = rig.doc.components.iter().filter(|c| c.parent == *arm_id).map(|c| c.name.as_str()).collect();
+    assert!(nested.iter().any(|n| n.starts_with("Beam")), "Beam inside Arm in {nested:?}");
+    assert!(nested.iter().any(|n| n.contains("Pin")), "Pin inside Arm in {nested:?}");
+    assert!(!nested.iter().any(|n| n.starts_with("Arm")), "no double envelope named Arm: {nested:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_structure_false_flattens_a_linked_subassembly() {
+    let dir = temp_dir("split-flat-structure");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true, "structure": false}),
+    );
+    let arm = out.join("Arm.sc");
+    let mut arm_s = Session::default();
+    run(&mut arm_s, "doc.open", json!({"path": arm.to_string_lossy()}));
+    for id in arm_s.doc.links.keys() {
+        let parent = arm_s.doc.components.iter().find(|c| c.id == *id).map(|c| c.parent);
+        assert_eq!(parent, Some(0), "envelope is stripped even with structure: false");
+    }
+    let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
+    let mut rig = Session::default();
+    run(&mut rig, "doc.open", json!({"path": root.to_string_lossy()}));
+    let arm_link = rig.doc.links.values().find(|l| l.path.contains("Arm")).expect("Arm link");
+    assert!(arm_link.tree.is_none(), "structure: false leaves Arm as one component");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A one-part STEP file named `bracket.step`, with the header `header`.
+fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let products = vec![ExportProduct {
+        name: "Bracket".into(),
+        bodies: vec![ExportBody { name: "Bracket".into(), body: &body, color: None }],
+        children: Vec::new(),
+    }];
+    let text = step_export_products(&products, 0, &header).unwrap();
+    let path = dir.join("bracket.step");
+    std::fs::write(&path, text).unwrap();
+    path.to_string_lossy().to_string()
+}
+
+/// Rewrite the exported product's definition fields and append `properties` (with `{pds}` and
+/// `{ctx}` standing for the product definition shape and the representation context).
+fn patch_product(path: &str, product: &str, definition: &str, formation: &str, properties: &str) {
+    let text = std::fs::read_to_string(path).unwrap();
+    let text = text
+        .replace("PRODUCT('Bracket','Bracket','',", &format!("PRODUCT('{product}','{product}','',"))
+        .replace("PRODUCT_DEFINITION_FORMATION('','',", &format!("PRODUCT_DEFINITION_FORMATION('{formation}','',"))
+        .replace("PRODUCT_DEFINITION('design','',", &format!("PRODUCT_DEFINITION('{definition}','Wspornik',"));
+    let pds = text
+        .lines()
+        .find_map(|l| {
+            let (id, rest) = l.strip_prefix('#')?.split_once('=')?;
+            rest.starts_with("PRODUCT_DEFINITION_SHAPE(").then(|| id.to_string())
+        })
+        .expect("a product definition shape");
+    let ctx = text
+        .lines()
+        .find_map(|l| {
+            let (_, rest) = l.strip_prefix('#')?.split_once('=')?;
+            if !rest.starts_with("SHAPE_REPRESENTATION(") {
+                return None;
+            }
+            let (_, c) = rest.rsplit_once('#')?;
+            Some(c.trim_end_matches([';', ')']).trim().to_string())
+        })
+        .expect("a representation context");
+    let properties = properties.replace("{pds}", &pds).replace("{ctx}", &ctx);
+    let text = text.replace("ENDSEC;\nEND-ISO-10303-21;", &format!("{properties}ENDSEC;\nEND-ISO-10303-21;"));
+    std::fs::write(path, text).unwrap();
+}
+
+#[test]
+fn split_to_files_writes_metadata_from_step() {
+    let dir = temp_dir("split-metadata");
+    let path = bracket_step(
+        &dir,
+        StepHeader {
+            file_name: "bracket.step".into(),
+            time_stamp: "2026-12-03T10:00:00".into(),
+            author: "Jane Doe".into(),
+            organization: "ACME".into(),
+            description: "A bracket".into(),
+        },
+    );
+    patch_product(
+        &path,
+        "Bracket",
+        "BR-1042",
+        "B",
+        "#9001=PROPERTY_DEFINITION('drawing_number','numer rysunku',#{pds});\n\
+         #9002=REPRESENTATION('',(#9003),#{ctx});\n\
+         #9003=DESCRIPTIVE_REPRESENTATION_ITEM('drawing_number','R-77');\n\
+         #9004=PROPERTY_DEFINITION_REPRESENTATION(#9001,#9002);\n\
+         #9005=PROPERTY_DEFINITION('material','material',#{pds});\n\
+         #9006=REPRESENTATION('',(#9007),#{ctx});\n\
+         #9007=DESCRIPTIVE_REPRESENTATION_ITEM('material','1.4301');\n\
+         #9008=PROPERTY_DEFINITION_REPRESENTATION(#9005,#9006);\n",
+    );
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    assert!(r["split_files"].is_array(), "{r}");
+    let file = out.join("bracket.sc");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file.to_string_lossy()}));
+    assert_eq!(part.doc.metadata.text("part_number"), Some("BR-1042"));
+    assert_eq!(part.doc.metadata.text("description"), Some("Wspornik"));
+    assert_eq!(part.doc.metadata.text("revision"), Some("B"));
+    assert_eq!(part.doc.metadata.text("material"), Some("1.4301"));
+    assert_eq!(part.doc.metadata.text("author"), Some("Jane Doe"));
+    assert_eq!(part.doc.metadata.text("organization"), Some("ACME"));
+    let import = part.doc.metadata.get("step.import").expect("step.import");
+    assert_eq!(import["file_name"], "bracket.step");
+    assert_eq!(import["content_sha256"].as_str().map(str::len), Some(64));
+    let root = part.doc.components.iter().find(|c| c.parent == 0).expect("the root component");
+    assert_eq!(root.metadata.text("part_number"), Some("BR-1042"));
+    assert_eq!(root.properties.get("drawing_number").map(String::as_str), Some("R-77"));
+    let bom = run(&mut part, "assembly.bom", json!({}));
+    assert_eq!(bom["rows"][0]["properties"]["drawing_number"], "R-77", "{bom}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_metadata_placeholders_are_ignored() {
+    let dir = temp_dir("split-metadata-placeholders");
+    let path = bracket_step(&dir, StepHeader { description: "A bracket".into(), ..Default::default() });
+    patch_product(&path, "NONE", "NONE", "Open CASCADE STEP translator 7.5", "");
+    let text = std::fs::read_to_string(&path).unwrap().replace("'Wspornik'", "'Body1'");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    assert!(r["split_files"].is_array(), "{r}");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": out.join("bracket.sc").to_string_lossy()}));
+    for key in ["part_number", "revision", "material", "finish"] {
+        assert_eq!(part.doc.metadata.text(key), None, "{key}: {:?}", part.doc.metadata);
+    }
+    assert_eq!(part.doc.metadata.text("description"), Some("A bracket"), "the header's description, not the placeholder");
+    assert!(part.doc.metadata.get("step.properties").is_none(), "{:?}", part.doc.metadata);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_metadata_limits_and_bad_properties_warn() {
+    let dir = temp_dir("split-metadata-limits");
+    let path = bracket_step(&dir, StepHeader::default());
+    let long = "x".repeat(5000);
+    let bad_name = "n".repeat(200);
+    patch_product(
+        &path,
+        "Bracket",
+        "BR-1042",
+        "B",
+        &format!(
+            "#9001=PROPERTY_DEFINITION('too_long','',#{{pds}});\n\
+             #9002=REPRESENTATION('',(#9003),#{{ctx}});\n\
+             #9003=DESCRIPTIVE_REPRESENTATION_ITEM('too_long','{long}');\n\
+             #9004=PROPERTY_DEFINITION_REPRESENTATION(#9001,#9002);\n\
+             #9005=PROPERTY_DEFINITION('{bad_name}','',#{{pds}});\n\
+             #9006=REPRESENTATION('',(#9007),#{{ctx}});\n\
+             #9007=DESCRIPTIVE_REPRESENTATION_ITEM('{bad_name}','value');\n\
+             #9008=PROPERTY_DEFINITION_REPRESENTATION(#9005,#9006);\n\
+             #9009=PROPERTY_DEFINITION('numeric','',#{{pds}});\n\
+             #9010=REPRESENTATION('',(#9011),#{{ctx}});\n\
+             #9011=MEASURE_REPRESENTATION_ITEM('numeric',LENGTH_MEASURE(1.),#{{ctx}});\n\
+             #9012=PROPERTY_DEFINITION_REPRESENTATION(#9009,#9010);\n"
+        ),
+    );
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    let warnings = r["warnings"].as_array().cloned().unwrap_or_default();
+    let text = warnings.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("too_long"), "{text}");
+    assert!(text.contains("not usable"), "{text}");
+    assert!(text.contains("no text value"), "{text}");
+    assert!(out.join("bracket.sc").exists(), "the file is written anyway");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_refuses_flatten_and_existing_files_without_overwrite() {
+    let dir = temp_dir("split-refuse");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    let err = s
+        .execute("file.insert_step", &json!({"path": path, "split_to_files": true, "flatten": true, "split_folder": dir.to_string_lossy()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("flatten") && err.contains("split_to_files"), "{err}");
+
+    let err = s.execute("file.insert_step", &json!({"path": path, "structure": true})).unwrap_err().to_string();
+    assert!(err.contains("structure") && err.contains("split_to_files"), "{err}");
+
+    let out = dir.join("once");
+    std::fs::create_dir_all(&out).unwrap();
+    run(&mut s, "file.insert_step", json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}));
+    let err =
+        s.execute("file.insert_step", &json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy()})).unwrap_err().to_string();
+    assert!(err.contains("already exists") || err.contains("overwrite"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn split_to_files_keeps_a_multi_body_part_as_one_file() {
+    let dir = temp_dir("split-multibody");
+    let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let products = vec![ExportProduct {
+        name: "Block".into(),
+        bodies: vec![ExportBody { name: "A".into(), body: &a, color: None }, ExportBody { name: "B".into(), body: &b, color: None }],
+        children: Vec::new(),
+    }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("block.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    let files = r["split_files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{r}");
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": files[0]}));
+    assert_eq!(part.model.state().bodies.len(), 2, "both solids in one part file");
+    let roots: Vec<_> = part.doc.components.iter().filter(|c| c.parent == 0).map(|c| c.name.as_str()).collect();
+    assert_eq!(roots.len(), 1, "a leaf keeps one Import component: {roots:?}");
+    assert!(part.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })), "the leaf's bodies sit in an Import");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An assembly product that also owns solids: the split keeps those bodies in the assembly `.sc`
+/// and still links its child parts (no geometry dropped).
+#[test]
+fn split_to_files_keeps_bodies_owned_by_an_assembly_with_children() {
+    let dir = temp_dir("split-asm-bodies");
+    let deck = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 3.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+    let bracket = box_solid(Vec3::ZERO, Vec3::new(10.0, 6.0, 4.0)).unwrap();
+    let products = vec![
+        ExportProduct {
+            name: "Frame".into(),
+            bodies: vec![ExportBody { name: "Deck".into(), body: &deck, color: None }],
+            // Indices into `products`: 1 = Arm, 2 = Pin.
+            children: vec![(1, at(5.0, 5.0, 3.0), "Arm-1".into()), (2, at(30.0, 5.0, 3.0), "Pin-2".into())],
+        },
+        ExportProduct {
+            name: "Arm".into(),
+            bodies: vec![ExportBody { name: "Bracket".into(), body: &bracket, color: None }],
+            children: vec![(2, at(0.0, 0.0, 0.0), "Pin-1".into())],
+        },
+        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("frame.step");
+    std::fs::write(&path, &text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    let files = r["split_files"].as_array().expect("split_files");
+    let names: Vec<String> =
+        files.iter().filter_map(|f| f.as_str()).map(|p| std::path::Path::new(p).file_stem().unwrap().to_string_lossy().into_owned()).collect();
+    // Top assembly file is named after the STEP stem (`frame`), not the product label `Frame`.
+    for n in ["Arm", "Pin"] {
+        assert!(names.iter().any(|x| x == n), "{n} in {names:?}; {r}");
+    }
+    assert!(names.iter().any(|x| x.eq_ignore_ascii_case("frame")), "top assembly in {names:?}; {r}");
+    assert_eq!(names.iter().filter(|n| *n == "Pin").count(), 1, "Pin once: {names:?}");
+
+    let mut arm = Session::default();
+    run(&mut arm, "doc.open", json!({"path": out.join("Arm.sc").to_string_lossy()}));
+    assert_eq!(arm.doc.links.len(), 1, "Arm links Pin: {:?}", arm.doc.links);
+    assert!(arm.doc.links.values().any(|l| l.path.contains("Pin")), "{:?}", arm.doc.links);
+    assert!(!arm.model.state().bodies.is_empty(), "Arm keeps its own Bracket body: {:?}", body_names(&arm));
+    let pin_id = *arm.doc.links.keys().next().expect("Pin link");
+    assert_eq!(arm.doc.components.iter().find(|c| c.id == pin_id).map(|c| c.parent), Some(0), "Pin sits on the design");
+    assert!(
+        !arm.doc.components.iter().any(|c| c.parent == 0 && !arm.doc.links.contains_key(&c.id)),
+        "Arm's own body is not in an envelope component: {:?}",
+        arm.doc.components.iter().map(|c| (c.id, c.parent, c.name.as_str())).collect::<Vec<_>>()
+    );
+
+    let root = std::path::Path::new(r["split_root"].as_str().expect("split_root"));
+    let mut frame = Session::default();
+    run(&mut frame, "doc.open", json!({"path": root.to_string_lossy()}));
+    assert!(frame.doc.links.len() >= 2, "Frame links Arm and Pin: {:?}", frame.doc.links);
+    assert!(!frame.model.state().bodies.is_empty(), "Frame keeps its own Deck body: {:?}", body_names(&frame));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Mid-write failure removes only files this run created; a pre-existing neighbour is untouched.
+#[test]
+fn split_to_files_rolls_back_created_files_on_mid_write_failure() {
+    let dir = temp_dir("split-rollback");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let other = out.join("Other.sc");
+    std::fs::write(&other, b"keep-me").unwrap();
+    let before = std::fs::read(&other).unwrap();
+
+    crate::cmd::test_fail_after_saves(2);
+    let mut s = Session::default();
+    let err = s
+        .execute("file.insert_step", &json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}))
+        .unwrap_err()
+        .to_string();
+    crate::cmd::test_fail_clear();
+
+    assert!(err.contains("save refused") || err.contains("Removed"), "{err}");
+    assert!(err.contains("Removed") && err.contains("created by this run"), "{err}");
+    assert_eq!(std::fs::read(&other).unwrap(), before, "pre-existing file must stay");
+    let leftover: Vec<_> = std::fs::read_dir(&out)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "Other.sc")
+        .collect();
+    assert!(leftover.is_empty(), "created files must be removed, leftover {leftover:?}; {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Preflight refuses when only a later target already exists — nothing new is written.
+#[test]
+fn split_to_files_refuses_when_one_planned_file_already_exists() {
+    let dir = temp_dir("split-one-exists");
+    let path = rig_file(&dir);
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("Arm.sc"), b"stale").unwrap();
+    let mut s = Session::default();
+    let err =
+        s.execute("file.insert_step", &json!({"path": path, "split_to_files": true, "split_folder": out.to_string_lossy()})).unwrap_err().to_string();
+    assert!(err.contains("already exists") || err.contains("overwrite"), "{err}");
+    let names: Vec<_> = std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, vec!["Arm.sc".to_string()], "only the pre-existing file: {names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `Pin` and `PIN` stay two distinct files (case-folded unique), each with its own body size.
+#[test]
+fn split_to_files_keeps_pin_and_pin_distinct() {
+    let dir = temp_dir("split-case-batch");
+    let a = box_solid(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap();
+    let b = box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+    let products = vec![
+        ExportProduct {
+            name: "Asm".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into())],
+        },
+        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &a, color: None }], children: Vec::new() },
+        ExportProduct { name: "PIN".into(), bodies: vec![ExportBody { name: "PIN".into(), body: &b, color: None }], children: Vec::new() },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("case.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    let leaf_paths: Vec<std::path::PathBuf> = r["split_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.as_str())
+        .map(std::path::PathBuf::from)
+        .filter(|p| {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            stem.eq_ignore_ascii_case("pin") || stem.to_ascii_lowercase().starts_with("pin_")
+        })
+        .collect();
+    assert_eq!(leaf_paths.len(), 2, "two Pin/PIN files: {leaf_paths:?}; {r}");
+    let keys: std::collections::HashSet<_> = leaf_paths.iter().map(|p| p.file_name().unwrap().to_string_lossy().to_ascii_lowercase()).collect();
+    assert_eq!(keys.len(), 2, "case-folded names must differ: {keys:?}");
+    let on_disk: std::collections::HashSet<_> =
+        std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_ascii_lowercase()).collect();
+    for k in &keys {
+        assert!(on_disk.contains(k), "{k} missing from {on_disk:?}");
+    }
+    let mut sizes = Vec::new();
+    for p in &leaf_paths {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": p.to_string_lossy()}));
+        let boxes = shown_boxes(&part);
+        assert_eq!(boxes.len(), 1, "{}: {:?}", p.display(), boxes);
+        sizes.push(boxes[0]);
+    }
+    assert_ne!(sizes[0], sizes[1], "each Pin/PIN file keeps its own body size: {sizes:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A pre-existing other-case file is not overwritten: with `overwrite` the new part takes `_1`.
+#[test]
+fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
+    let dir = temp_dir("split-case-disk");
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+    let products =
+        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("pin.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let stale = out.join("PIN.sc");
+    std::fs::write(&stale, b"do-not-touch").unwrap();
+    let before = std::fs::read(&stale).unwrap();
+    let mut s = Session::default();
+    let r = run(
+        &mut s,
+        "file.insert_step",
+        json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy(), "overwrite": true}),
+    );
+    assert_eq!(std::fs::read(&stale).unwrap(), before, "other-case file must stay");
+    let files = r["split_files"].as_array().unwrap();
+    assert_eq!(files.len(), 1, "{r}");
+    let written = std::path::Path::new(files[0].as_str().unwrap());
+    // Single-part stem comes from the STEP file name (`pin.step` → `pin`), not the product label.
+    assert_eq!(written.file_name().and_then(|s| s.to_str()), Some("pin_1.sc"), "{r}");
+    assert!(written.is_file(), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without overwrite, a case-only clash with a file already in the folder is refused.
+#[test]
+fn split_to_files_refuses_case_clash_on_disk_without_overwrite() {
+    let dir = temp_dir("split-case-refuse");
+    let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
+    let products =
+        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("pin.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("PIN.sc"), b"stale").unwrap();
+    let mut s = Session::default();
+    let err = s
+        .execute("file.insert_step", &json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("letter case") || err.contains("collides") || err.contains("already exists"), "{err}");
+    assert_eq!(std::fs::read(out.join("PIN.sc")).unwrap(), b"stale");
+    // By listed name: on a case-insensitive disk (Windows, macOS) `Pin.sc` also opens `PIN.sc`.
+    let names: Vec<_> = std::fs::read_dir(&out).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+    assert_eq!(names, [std::ffi::OsString::from("PIN.sc")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Hostile product names stay inside `split_folder`: no path escape, no device stem, unique case-folded.
+#[test]
+fn split_to_files_hostile_names_stay_in_the_folder() {
+    let dir = temp_dir("split-hostile");
+    let out = dir.join("out");
+    let canary = dir.join("canary");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&canary).unwrap();
+
+    let long = "n".repeat(300);
+    // Control chars and trailing spaces are stripped by STEP before split sees them
+    // (covered by `sanitize_tests`); use forms that survive the round-trip.
+    let hostile = ["../../x", "a/b", "a\\b", "C:\\x", "\\\\host\\share\\x", "CON", "nul", "bellx", long.as_str(), "name.", "...", "Pin", "PIN"];
+    let bodies: Vec<_> = hostile.iter().enumerate().map(|(i, _)| box_solid(Vec3::ZERO, Vec3::new(1.0 + i as f64, 1.0, 1.0)).unwrap()).collect();
+    let mut products = vec![ExportProduct {
+        name: "Hostile".into(),
+        bodies: Vec::new(),
+        children: hostile.iter().enumerate().map(|(i, _)| (i + 1, at(i as f64 * 2.0, 0.0, 0.0), format!("c{i}"))).collect(),
+    }];
+    for (i, name) in hostile.iter().enumerate() {
+        products.push(ExportProduct {
+            name: (*name).into(),
+            bodies: vec![ExportBody { name: (*name).into(), body: &bodies[i], color: None }],
+            children: Vec::new(),
+        });
+    }
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // Names must survive STEP round-trip or the splitter never sees them.
+    let imported = solidcraft_kernel::step_import(&text).unwrap();
+    fn collect_names(nodes: &[solidcraft_kernel::StepNode], out: &mut std::collections::HashSet<String>) {
+        for n in nodes {
+            out.insert(n.name.clone());
+            collect_names(&n.children, out);
+        }
+    }
+    let mut tree_names = std::collections::HashSet::new();
+    collect_names(&imported.tree, &mut tree_names);
+    for name in &hostile {
+        assert!(tree_names.contains(*name), "STEP dropped hostile name {name:?}; tree={tree_names:?}");
+    }
+    let path = dir.join("hostile.step");
+    std::fs::write(&path, &text).unwrap();
+
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let files: Vec<&str> = r["split_files"].as_array().unwrap().iter().filter_map(|f| f.as_str()).collect();
+    assert!(!files.is_empty(), "{r}");
+
+    let out_canon = out.canonicalize().unwrap();
+    let mut names = Vec::new();
+    for f in &files {
+        let p = std::path::Path::new(f);
+        assert!(p.is_file(), "missing {f}");
+        assert_eq!(p.parent().unwrap().canonicalize().unwrap(), out_canon, "escaped folder: {f}");
+        let name = p.file_name().and_then(|s| s.to_str()).expect("utf-8 name");
+        assert!(name.len() <= 255, "{name}");
+        assert!(!name.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control()), "{name}");
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        assert!(!stem.ends_with(['.', ' ']), "trailing junk: {stem}");
+        assert!(!solidcraft_io::vfs::is_windows_device_name(stem), "device stem: {stem}");
+        names.push(name.to_string());
+    }
+    // Loose: a device-like product left a clue in some stem (not collapsed to a bare `Part`).
+    assert!(names.iter().any(|n| n.to_ascii_uppercase().contains("CON")), "expected a CON-derived name in {names:?}");
+    assert!(names.iter().any(|n| n.to_ascii_lowercase().contains("nul")), "expected a nul-derived name in {names:?}");
+
+    let keys: std::collections::HashSet<_> = names.iter().map(|n| n.to_ascii_lowercase()).collect();
+    assert_eq!(keys.len(), names.len(), "case-folded collision in {names:?}");
+
+    let on_disk: std::collections::HashSet<_> =
+        std::fs::read_dir(&out).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let reported: std::collections::HashSet<_> = names.iter().cloned().collect();
+    assert_eq!(on_disk, reported, "disk vs split_files");
+
+    let top: std::collections::HashSet<_> =
+        std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(top, std::collections::HashSet::from(["hostile.step".into(), "out".into(), "canary".into()]), "leak outside out/: {top:?}");
+    assert!(std::fs::read_dir(&canary).unwrap().next().is_none(), "canary must stay empty");
+
+    // Written files open; the assembly links resolve to the sanitized names.
+    let root = std::path::Path::new(r["split_root"].as_str().unwrap());
+    let mut root_s = Session::default();
+    run(&mut root_s, "doc.open", json!({"path": root.to_string_lossy()}));
+    assert!(!root_s.doc.links.is_empty(), "root assembly links children: {:?}", root_s.doc.links);
+    let leaf = files.iter().copied().find(|f| std::path::Path::new(f) != root).expect("a leaf file");
+    let mut leaf_s = Session::default();
+    run(&mut leaf_s, "doc.open", json!({"path": leaf}));
+    assert!(!leaf_s.model.state().bodies.is_empty(), "leaf has a body: {leaf}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A dangling symlink at the planned target is refused (with and without overwrite); nothing leaks.
+#[cfg(unix)]
+#[test]
+fn split_to_files_refuses_a_dangling_symlink_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("split-symlink");
+    let out = dir.join("out");
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = out.join("Gear.sc");
+    symlink(outside.join("leak.sc"), &link).unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+
+    let gear = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let products =
+        vec![ExportProduct { name: "Gear".into(), bodies: vec![ExportBody { name: "Gear".into(), body: &gear, color: None }], children: Vec::new() }];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    // File stem `Gear` so the planned path is exactly the dangling link.
+    let path = dir.join("Gear.step");
+    std::fs::write(&path, text).unwrap();
+
+    let mut s = Session::default();
+    for overwrite in [false, true] {
+        let err = s
+            .execute(
+                "file.insert_step",
+                &json!({
+                    "path": path.to_string_lossy(),
+                    "split_to_files": true,
+                    "split_folder": out.to_string_lossy(),
+                    "overwrite": overwrite,
+                }),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("symlink") || err.contains("not a regular file") || err.contains("link") || err.contains("directory or device"),
+            "overwrite={overwrite}: {err}"
+        );
+        assert!(!outside.join("leak.sc").exists(), "overwrite={overwrite}: wrote through the link");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "overwrite={overwrite}: link replaced");
+        let extras: Vec<_> = std::fs::read_dir(&out)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "Gear.sc")
+            .collect();
+        assert!(extras.is_empty(), "overwrite={overwrite}: unexpected files {extras:?}");
+        assert!(std::fs::read_dir(&outside).unwrap().next().is_none(), "overwrite={overwrite}: outside not empty");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A STEP file of one part, `Block`: a 10 mm cube with the body `Block`.
+fn block_file(dir: &std::path::Path) -> String {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let products = vec![ExportProduct {
+        name: "Block".into(),
+        bodies: vec![ExportBody { name: "Block".into(), body: &block, color: None }],
+        children: Vec::new(),
+    }];
+    let path = dir.join("block.step").to_string_lossy().to_string();
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    path
+}
+
+/// Deleting an Import moved into another component deletes the Import and its bodies only
+/// (#29633). The Import records the component it made, so the component it was moved into stays
+/// with its own features and every placement, placed once or twice, also after a save.
+#[test]
+fn deleting_an_import_moved_into_another_component_keeps_that_component() {
+    let dir = temp_dir("moved-import");
+    let path = block_file(&dir);
+    for placements in [1, 2] {
+        // The issue's steps: a component A with a plane, a STEP file inserted and its Import
+        // moved into A, the file's emptied component deleted.
+        let mut s = Session::default();
+        let a = run(&mut s, "component.create", json!({"name": "A"}))["component"].as_u64().unwrap();
+        let plane = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"}))["feature"].as_u64().unwrap();
+        let inserted = run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
+        let (made, import) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+        run(&mut s, "component.move_features", json!({"features": [import], "component": a}));
+        run(&mut s, "component.delete", json!({"component": made}));
+        if placements == 2 {
+            run(&mut s, "occurrence.copy", json!({"component": a, "translate": [30, 0, 0]}));
+        }
+        assert_eq!(s.model.state().bodies.len(), 1, "{placements}: the Import builds its body in A");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for (mut s, when) in [(s, "as made"), (reopened, "reopened")] {
+            let placed = s.doc.occurrences.iter().filter(|o| o.component == a).cloned().collect::<Vec<_>>();
+            assert_eq!(placed.len(), placements, "{placements} {when}");
+            let reply = run(&mut s, "timeline.delete", json!({"feature": import}));
+            assert_eq!(reply["deleted"], json!([import]), "{placements} {when}: {reply}");
+            assert_eq!(s.doc.components.iter().map(|c| c.id).collect::<Vec<_>>(), [a], "{placements} {when}");
+            assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == a).cloned().collect::<Vec<_>>(), placed, "{placements} {when}");
+            assert!(s.doc.feature(plane).is_some_and(|f| f.component == a), "{placements} {when}: the plane stays in A");
+            assert!(s.doc.feature(import).is_none() && s.model.state().bodies.is_empty(), "{placements} {when}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design saved before an Import recorded the component it made marks the Import `inserted`.
+/// It opens with the Import recording the component it is in, and deleting the Import still
+/// takes that component, its placement and its body, as #4113 set.
+#[test]
+fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
+    let dir = temp_dir("older-insert-mark");
+    let path = block_file(&dir);
+    let mut s = Session::default();
+    let kept = run(&mut s, "component.create", json!({"name": "Kept", "activate": false}))["component"].as_u64().unwrap();
+    let kept_placement = s.doc.occurrence_of(kept).unwrap().clone();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path, "link": false}));
+    let (made, import) = (inserted["component"].as_u64().unwrap(), inserted["feature"].as_u64().unwrap());
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["format"] = json!("solidcraft/85");
+    saved.as_object_mut().unwrap().remove("format_pending");
+    let feature = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == json!(import)).unwrap().as_object_mut().unwrap();
+    assert_eq!(feature.remove("made_component"), Some(json!(made)));
+    feature.insert("inserted".into(), json!(true));
+
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert_eq!(old.doc.feature(import).unwrap().made_component, Some(made));
+    assert_eq!(old.model.state().bodies.len(), 1);
+    run(&mut old, "timeline.delete", json!({"feature": import}));
+    assert_eq!(old.doc.components.iter().map(|c| c.id).collect::<Vec<_>>(), [kept]);
+    assert_eq!(old.doc.occurrences, [kept_placement]);
+    assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

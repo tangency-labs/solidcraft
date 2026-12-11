@@ -1,5 +1,6 @@
 use crate::Session;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::ConstraintKind;
 
@@ -86,6 +87,41 @@ fn signed_arc_sweep_retains_radius_and_logical_endpoint_identity() {
         close(measure(&s, |k| matches!(k, ConstraintKind::ArcSweep { .. })), degrees.to_radians());
         close(measure(&s, |k| matches!(k, ConstraintKind::Radius { .. })), 10.0);
     }
+}
+
+/// #20719: a 3-Point Arc takes a typed Radius and Sweep as dimensions on the arc it draws; its three
+/// points stay as clicked, and it is never dimensioned unless a value is typed.
+#[test]
+fn a_three_point_arc_takes_a_typed_radius_and_sweep() {
+    let mut s = session();
+    let params = json!({"start":[0,50],"end":[50,0],"through":[50.0 - 50.0 * 0.5f64.sqrt(), 50.0 - 50.0 * 0.5f64.sqrt()]});
+    draw(&mut s, "sketch.arc.three_point", params.clone(), json!({"radius":50,"sweep":"90 deg"}));
+    close(measure(&s, |k| matches!(k, ConstraintKind::Radius { .. })), 50.0);
+    close(measure(&s, |k| matches!(k, ConstraintKind::ArcSweep { .. })), std::f64::consts::FRAC_PI_2);
+    let mut plain = session();
+    run(&mut plain, "sketch.arc.three_point", params.clone());
+    assert!(sketch(&plain).constraints.is_empty());
+    // Asking for the sizes as drawn leaves a typed-only creator as it is drawn.
+    let mut asked = session();
+    run(&mut asked, "sketch.draw.dimensioned", json!({"command":"sketch.arc.three_point","params":params,"as_drawn":true,"locate":true}));
+    assert!(sketch(&asked).constraints.is_empty());
+}
+
+/// #20719: the quarter circle round the corner of an L, drawn through its outer point, is R 50 over
+/// 90 deg with its centre on the corner, and a Coincident constraint keeps the centre there.
+#[test]
+fn a_three_point_arc_round_the_corner_of_an_l_keeps_its_centre_on_the_corner() {
+    let mut s = session();
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[0,50]]}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[50,0]]}));
+    let k = 50.0 * 0.5f64.sqrt();
+    let out = run(&mut s, "sketch.arc.three_point", json!({"start":[0,50],"end":[50,0],"through":[k,k]}));
+    let arc = out["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{arc}.center"), "b": "origin", "if_redundant": "refuse"}));
+    let sk = sketch(&s);
+    let i = sk.curves.iter().position(|c| c.id == arc).unwrap();
+    assert!(sk.center(i).unwrap().len() < 1e-6);
+    close(sk.radius(i).unwrap(), 50.0);
 }
 
 /// #6645: a clicked end with `clockwise` sweeps from the start the other way round, keeps the
@@ -212,6 +248,117 @@ fn arc_slot_dimensions_survive_parameter_edits_and_reopening() {
     close(measure(&reopened, |k| matches!(k, ConstraintKind::Radius { .. })), 25.0);
     close(measure(&reopened, |k| matches!(k, ConstraintKind::ArcSweep { .. })), 120f64.to_radians());
     close(measure(&reopened, |k| matches!(k, ConstraintKind::Diameter { .. })), 8.0);
+}
+
+/// Where point `id` of the active sketch is.
+fn point_at(s: &Session, id: &Value) -> solidcraft_kernel::api::record::Vec2 {
+    let sk = sketch(s);
+    sk.point(sk.resolve_point(id.as_str().unwrap()).unwrap()).unwrap()
+}
+
+/// The solve of the active sketch: no conflict, nothing redundant.
+fn clean_solve(s: &Session) -> solidcraft_sketch::SolveReport {
+    let mut sk = sketch(s);
+    let rep = solidcraft_sketch::solve(&mut sk);
+    assert!(rep.ok() && rep.redundant.is_empty(), "{rep:?} {:?}", sk.constraints);
+    rep
+}
+
+/// The arc slot `out`'s middle is on its centre arc (radius `r`, sweep `sweep`), halfway along it.
+fn halfway(s: &Session, out: &Value, r: f64, sweep: f64) {
+    let sk = sketch(s);
+    let centre = sk.curve_index(out["centre_arc"].as_str().unwrap()).unwrap();
+    let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[centre].kind else { panic!("an arc") };
+    let (o, a, b) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+    let m = point_at(s, &out["middle"]);
+    close(o.dist(a), r);
+    close(o.dist(m), r);
+    // Equal turns from each end, the two together the whole sweep.
+    let turn = |p: solidcraft_kernel::api::record::Vec2, q: solidcraft_kernel::api::record::Vec2| {
+        ((q - o).angle() - (p - o).angle()).rem_euclid(std::f64::consts::TAU)
+    };
+    close(turn(a, b), sweep);
+    close(turn(a, m), sweep / 2.0);
+    close(turn(m, b), sweep / 2.0);
+}
+
+/// Every slot makes its middle point, held in the middle when the slot changes, and the
+/// middle takes no freedom away nor adds any (#7908).
+#[test]
+fn every_slot_keeps_a_middle_point_in_the_middle() {
+    use solidcraft_kernel::api::record::Vec2;
+    for command in ["sketch.slot.center_to_center", "sketch.slot.overall", "sketch.slot.center_point"] {
+        let mut s = session();
+        let out = draw(
+            &mut s,
+            command,
+            json!({"p0":[2,3],"p1":[22,3],"center":[12,3],"end":[22,3],"width":4,"connect":false}),
+            json!({"length":20,"width":4}),
+        );
+        let middle = &out["middle"];
+        assert!(middle.is_string(), "{command}: {out}");
+        let sk = sketch(&s);
+        let axis = sk.curve_index(out["centre_line"].as_str().unwrap()).unwrap();
+        assert!(sk.curves[axis].construction, "{command}");
+        let solidcraft_sketch::CurveKind::Line { a, b } = sk.curves[axis].kind else { panic!("{command}: a line") };
+        assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == axis)), "{command}");
+        // Length and width set: only the slot's place and turn are free.
+        assert_eq!(clean_solve(&s).dof, 3, "{command}");
+        let length = out["dimensions"]["length"]["param"].as_str().unwrap();
+        assert_eq!(run(&mut s, "parameters.change", json!({"name":length,"expression":40}))["errors"], json!([]));
+        let sk = sketch(&s);
+        let (pa, pb) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+        let m = point_at(&s, middle);
+        assert!(m.dist((pa + pb) * 0.5) < 1e-6, "{command}: {m:?} between {pa:?} and {pb:?}");
+        assert!(pa.dist(pb) > 20.0, "{command}: the slot grew");
+        // Pinning the middle and the turn leaves the slot fully defined.
+        run(&mut s, "sketch.constraint.fix", json!({"entity":middle,"fixed":true}));
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line":out["centre_line"]}));
+        assert_eq!(clean_solve(&s).dof, 0, "{command}");
+    }
+
+    // Arc slots: the middle is halfway along the centre arc.
+    let mut s = session();
+    let out = draw(
+        &mut s,
+        "sketch.slot.arc_center",
+        json!({"center":[0,0],"start":[20,0],"end":[0,20],"width":6}),
+        json!({"radius":20,"sweep":90,"width":6}),
+    );
+    close(point_at(&s, &out["middle"]).dist(Vec2::from_angle(45f64.to_radians()) * 20.0), 0.0);
+    halfway(&s, &out, 20.0, 90f64.to_radians());
+    // The centre and the start angle are free.
+    assert_eq!(clean_solve(&s).dof, 3);
+    for (role, value) in [("radius", 25), ("sweep", 120)] {
+        let name = out["dimensions"][role]["param"].as_str().unwrap();
+        assert_eq!(run(&mut s, "parameters.change", json!({"name":name,"expression":value}))["errors"], json!([]));
+    }
+    halfway(&s, &out, 25.0, 120f64.to_radians());
+    assert_eq!(clean_solve(&s).dof, 3);
+
+    let mut s = session();
+    let out = run(&mut s, "sketch.slot.arc_three_point", json!({"start":[0,0],"through":[10,5],"end":[20,0],"width":3}));
+    let m = point_at(&s, &out["middle"]);
+    close(m.x, 10.0);
+    let sk = sketch(&s);
+    let centre = sk.curve_index(out["centre_arc"].as_str().unwrap()).unwrap();
+    assert!(m.y > sk.center(centre).unwrap().y, "on the drawn side of the arc: {m:?}");
+    let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[centre].kind else { panic!("an arc") };
+    let (o, a, b) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+    halfway(&s, &out, o.dist(a), ((b - o).angle() - (a - o).angle()).rem_euclid(std::f64::consts::TAU));
+    // The centre, radius, start and sweep of the centre arc, and the width.
+    assert_eq!(clean_solve(&s).dof, 6);
+    // A radius takes one of them away whatever it is: the middle never takes another.
+    let d = run(&mut s, "sketch.dimension", json!({"entities":[out["centre_arc"]],"type":"radius","value":22}));
+    for radius in [22, 8, 12, 40] {
+        assert_eq!(run(&mut s, "parameters.change", json!({"name":d["param"],"expression":radius}))["errors"], json!([]));
+        assert_eq!(clean_solve(&s).dof, 5, "radius {radius}");
+        let sk = sketch(&s);
+        let centre = sk.curve_index(out["centre_arc"].as_str().unwrap()).unwrap();
+        let solidcraft_sketch::CurveKind::Arc { c, a, b } = sk.curves[centre].kind else { panic!("an arc") };
+        let (o, a, b) = (sk.point(c).unwrap(), sk.point(a).unwrap(), sk.point(b).unwrap());
+        halfway(&s, &out, f64::from(radius), ((b - o).angle() - (a - o).angle()).rem_euclid(std::f64::consts::TAU));
+    }
 }
 
 #[test]
@@ -389,6 +536,7 @@ fn sample(creator: &str) -> Option<Value> {
         "sketch.rectangle.center" => json!({"center":[0,0],"corner":[15,10]}),
         "sketch.rectangle.three_point" => json!({"p0":[0,0],"p1":[30,10],"p2":[25,25]}),
         "sketch.rectangle.rounded" => json!({"p0":[0,0],"p1":[30,20],"radius":3}),
+        "sketch.rectangle.edge_center" => json!({"anchor":[0,0],"corner":[10,6],"direction":[1,0]}),
         "sketch.circle.center" => json!({"center":[0,0],"radius":5}),
         "sketch.circle.two_point" => json!({"p0":[0,0],"p1":[10,0]}),
         "sketch.circle.three_point" => json!({"p0":[0,0],"p1":[10,0],"p2":[5,5]}),
@@ -577,4 +725,193 @@ fn locate_adds_only_what_the_shape_lacks() {
     assert_eq!(dof(&mut s), 0);
     close(measure(&s, |k| matches!(k, ConstraintKind::DistanceX { .. })), 20.0);
     close(measure(&s, |k| matches!(k, ConstraintKind::DistanceY { .. })), 12.0);
+}
+
+/// The reply's own `sketch` is the sketch after everything the command did, not the creator's solve
+/// from before the dimensions: a rectangle centred on the origin with both sizes has no freedom
+/// left, as the dimensions' replies add up and `sketch.solve` finds.
+#[test]
+fn the_reply_sketch_is_the_solve_after_the_dimensions() {
+    let mut s = session();
+    let out = draw(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[10,5]}), json!({"width":20,"height":10}));
+    assert_eq!(out["sketch"], json!({"solved":true,"dof":0}), "{out}");
+    assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)));
+}
+
+/// `dimensions` is a map by role, so its order is not the order the sizes were placed in: a typed
+/// width then the height as drawn is placed width first, though `height` sorts before `width`. The
+/// reply's `sketch` is still the sketch's own solve, for every creator and with `locate` too.
+#[test]
+fn the_reply_sketch_matches_the_sketch_whatever_order_the_dimensions_went_in() {
+    let mut s = session();
+    let out = run(
+        &mut s,
+        "sketch.draw.dimensioned",
+        json!({"command":"sketch.rectangle.center","params":{"center":[3,4],"corner":[13,9]},"dimensions":{"width":20},"as_drawn":true}),
+    );
+    let last_placed = out["dimensions"]["height"]["sketch"]["dof"].as_u64().unwrap();
+    assert!(last_placed < out["dimensions"]["width"]["sketch"]["dof"].as_u64().unwrap(), "height is placed after width: {out}");
+    assert_eq!(out["sketch"]["dof"], json!(last_placed), "{out}");
+    assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)));
+
+    let creators: Vec<&str> = crate::command_specs().iter().map(|c| c.id).filter(|id| super::dimension_roles(id).is_some()).collect();
+    for creator in creators {
+        let params = sample(creator).unwrap_or_else(|| panic!("{creator}: add a sample drawing for it"));
+        for locate in [false, true] {
+            let mut s = session();
+            let out = run(&mut s, "sketch.draw.dimensioned", json!({"command":creator,"params":params,"as_drawn":true,"locate":locate}));
+            assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)), "{creator} locate {locate}: {}", out["sketch"]);
+            assert_eq!(out["sketch"]["solved"], json!(true), "{creator} locate {locate}");
+        }
+    }
+}
+
+/// With `locate` the reply's `sketch` counts the placement too: a rectangle that was free to move
+/// ends with nothing left free, and the reply says so.
+#[test]
+fn the_reply_sketch_counts_what_locate_placed() {
+    let mut s = session();
+    let out = run(
+        &mut s,
+        "sketch.draw.dimensioned",
+        json!({"command":"sketch.rectangle.center","params":{"center":[3,4],"corner":[13,9]},"dimensions":{"width":20,"height":10},"locate":true}),
+    );
+    assert_eq!(out["located"].as_array().unwrap().len(), 2, "{out}");
+    assert_eq!(out["sketch"], json!({"solved":true,"dof":0}), "{out}");
+    assert_eq!(dof(&mut s), 0);
+    // A placement that takes nothing away (a circle on the origin) leaves the sizes' freedom as is.
+    let mut s = session();
+    let out = run(
+        &mut s,
+        "sketch.draw.dimensioned",
+        json!({"command":"sketch.circle.center","params":{"center":[0,0],"radius":5},"dimensions":{"radius":5},"locate":true}),
+    );
+    assert_eq!(out["located"], json!([]), "{out}");
+    assert_eq!(out["sketch"]["dof"], json!(dof(&mut s)));
+}
+
+/// #26227: an arc by centre, or through three points, takes a typed diameter as its size.
+#[test]
+fn an_arc_takes_a_typed_diameter_as_its_size() {
+    let is_diameter = |k: &ConstraintKind| matches!(k, ConstraintKind::Diameter { .. });
+    let mut s = session();
+    let out = draw(&mut s, "sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[0,10]}), json!({"diameter":"24","sweep":"90 deg"}));
+    assert_eq!(out["dimensions"].as_object().unwrap().keys().collect::<Vec<_>>(), ["diameter", "sweep"]);
+    close(measure(&s, is_diameter), 24.0);
+    assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })));
+
+    let mut s = session();
+    let params = json!({"start":[0,50],"end":[50,0],"through":[50.0 - 50.0 * 0.5f64.sqrt(), 50.0 - 50.0 * 0.5f64.sqrt()]});
+    draw(&mut s, "sketch.arc.three_point", params, json!({"diameter":100}));
+    close(measure(&s, is_diameter), 100.0);
+
+    let mut s = session();
+    let both =
+        json!({"command":"sketch.arc.center_point","params":{"center":[0,0],"start":[10,0],"end":[0,10]},"dimensions":{"radius":5,"diameter":10}});
+    assert!(s.execute("sketch.draw.dimensioned", &both).is_err(), "radius and diameter are one size");
+
+    let mut s = session();
+    let asked = json!({"command":"sketch.arc.center_point","params":{"center":[0,0],"start":[10,0],"end":[0,10]},"dimensions":{"diameter":30},"as_drawn":true});
+    run(&mut s, "sketch.draw.dimensioned", asked);
+    close(measure(&s, is_diameter), 30.0);
+    assert!(!sketch(&s).constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Radius { .. })), "a diameter stands in for the radius");
+}
+
+/// A straight slot's ends, a polygon's centre and a two-point circle's ends take a coordinate typed
+/// as an expression, as a line's ends and a rectangle's corners do: the shape is drawn there and
+/// follows the parameter when it changes (#29886).
+#[test]
+fn slots_and_polygons_follow_points_typed_as_expressions() {
+    use solidcraft_kernel::api::record::Vec2;
+    let session_with_l = || {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"L","expression":"40 mm"}));
+        run(&mut s, "parameters.add", json!({"name":"r","expression":"5 mm"}));
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        s
+    };
+    // The centres of the slot's two caps, first the one at the `p0` end, and its overall ends.
+    let slot_at = |s: &Session, out: &Value| {
+        let sk = sketch(s);
+        let curves = out["curves"].as_array().unwrap();
+        let centre = |k: usize| {
+            let arc = sk.curve_index(curves[k].as_str().unwrap()).unwrap();
+            let solidcraft_sketch::CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("{out}: an arc") };
+            sk.point(c).unwrap()
+        };
+        (centre(3), centre(1))
+    };
+    let near = |a: Vec2, b: Vec2, what: &str| assert!(a.dist(b) < 1e-6, "{what}: {a:?} != {b:?}");
+    for (command, params, ends) in [
+        ("sketch.slot.center_to_center", json!({"p0":["-L/4",0],"p1":["L/4",0],"width":"2*r"}), false),
+        ("sketch.slot.overall", json!({"p0":["-L/2",0],"p1":["L/2",0],"width":"2*r"}), true),
+        ("sketch.slot.center_point", json!({"center":["L/8",0],"end":["L/8 + L/4","1 mm"],"width":"2*r"}), false),
+    ] {
+        let mut s = session_with_l();
+        let out = run(&mut s, command, params);
+        // Every point it was given is fixed, the width is driven: nothing is left free.
+        assert_eq!(clean_solve(&s).dof, 0, "{command}: {out}");
+        for l in [40.0, 60.0] {
+            assert_eq!(run(&mut s, "parameters.change", json!({"name":"L","expression":format!("{l} mm")}))["errors"], json!([]), "{command}");
+            let (c0, c1) = slot_at(&s, &out);
+            let (want0, want1) = match command {
+                "sketch.slot.center_to_center" => (Vec2::new(-l / 4.0, 0.0), Vec2::new(l / 4.0, 0.0)),
+                // The caps' centres are half the width (5) inside the overall ends.
+                "sketch.slot.overall" => (Vec2::new(-l / 2.0 + 5.0, 0.0), Vec2::new(l / 2.0 - 5.0, 0.0)),
+                // The end's cap at `end`, the other its mirror image through `center`.
+                _ => (Vec2::new(l / 8.0 - l / 4.0, -1.0), Vec2::new(l / 8.0 + l / 4.0, 1.0)),
+            };
+            near(c0, want0, &format!("{command} at L = {l}: the p0 cap"));
+            near(c1, want1, &format!("{command} at L = {l}: the p1 cap"));
+            near(point_at(&s, &out["middle"]), (want0 + want1) * 0.5, &format!("{command} at L = {l}: the middle"));
+            if ends {
+                // An overall end is a point of its own, on its cap and the slot's centre line.
+                let sk = sketch(&s);
+                for want in [Vec2::new(-l / 2.0, 0.0), Vec2::new(l / 2.0, 0.0)] {
+                    assert!(sk.points.iter().any(|q| q.fixed && q.pos.dist(want) < 1e-6), "{command} at L = {l}: no end at {want:?}");
+                }
+            }
+        }
+    }
+    for command in ["sketch.polygon.inscribed", "sketch.polygon.circumscribed"] {
+        let mut s = session_with_l();
+        let out = run(&mut s, command, json!({"center":["L/4","L/8"],"radius":10,"sides":6}));
+        let support = out["support_circle"].as_str().unwrap().to_string();
+        let centre = |s: &Session| {
+            let sk = sketch(s);
+            let solidcraft_sketch::CurveKind::Circle { c, .. } = sk.curves[sk.curve_index(&support).unwrap()].kind else { panic!("{out}: a circle") };
+            sk.point(c).unwrap()
+        };
+        for l in [40.0, 80.0] {
+            assert_eq!(run(&mut s, "parameters.change", json!({"name":"L","expression":format!("{l} mm")}))["errors"], json!([]), "{command}");
+            near(centre(&s), Vec2::new(l / 4.0, l / 8.0), &format!("{command} at L = {l}: the centre"));
+        }
+    }
+    // A two-point circle's diameter ends: the circle is fully placed, and its centre and radius
+    // follow the parameter.
+    let mut s = session_with_l();
+    let out = run(&mut s, "sketch.circle.two_point", json!({"p0":["-L/4",0],"p1":["L/4","L/8"]}));
+    assert_eq!(clean_solve(&s).dof, 0, "sketch.circle.two_point: {out}");
+    let circle = out["curves"][0].as_str().unwrap().to_string();
+    for l in [40.0, 80.0] {
+        assert_eq!(
+            run(&mut s, "parameters.change", json!({"name":"L","expression":format!("{l} mm")}))["errors"],
+            json!([]),
+            "sketch.circle.two_point"
+        );
+        let sk = sketch(&s);
+        let solidcraft_sketch::CurveKind::Circle { c, r } = sk.curves[sk.curve_index(&circle).unwrap()].kind else { panic!("{out}: a circle") };
+        let (a, b) = (Vec2::new(-l / 4.0, 0.0), Vec2::new(l / 4.0, l / 8.0));
+        near(sk.point(c).unwrap(), (a + b) * 0.5, &format!("sketch.circle.two_point at L = {l}: the centre"));
+        assert!((r - a.dist(b) / 2.0).abs() < 1e-6, "sketch.circle.two_point at L = {l}: radius {r}");
+    }
+    // A point typed with plain numbers ("10" names no parameter) is drawn as before: nothing is
+    // placed by expressions.
+    let mut s = session_with_l();
+    run(&mut s, "sketch.slot.center_to_center", json!({"p0":[-10,0],"p1":["10",0],"width":4}));
+    assert!(sketch(&s).points.iter().all(|q| q.exprs.is_none()));
+    // An expression that can't be read is refused in its own words, before anything is drawn.
+    let mut s = session_with_l();
+    let error = s.execute("sketch.slot.center_to_center", &json!({"p0":["-nope/4",0],"p1":[10,0],"width":4})).unwrap_err().to_string();
+    assert!(error.contains("nope"), "{error}");
 }

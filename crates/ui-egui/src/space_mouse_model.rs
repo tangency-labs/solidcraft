@@ -5,6 +5,7 @@
 //! it rests in (slide), and the gauge beside it rises and falls (pull up, press down).
 //! It's a generic cap on a round base, drawn in code, not any maker's device.
 
+use cad_geom::det::DetMath;
 use egui::{Pos2, Shape, Stroke};
 use solidcraft_space_mouse::{Calibration, Kind, Step};
 
@@ -64,12 +65,12 @@ impl Pose {
 
 /// Which way the user looks at the device.
 fn eye() -> P3 {
-    [0.0, -PITCH.cos(), PITCH.sin()]
+    [0.0, -PITCH.det_cos(), PITCH.det_sin()]
 }
 
 /// The device's space on screen, as a share of `scale`, y down.
 fn project(p: P3) -> [f32; 2] {
-    [p[0], -(p[1] * PITCH.sin() + p[2] * PITCH.cos())]
+    [p[0], -(p[1] * PITCH.det_sin() + p[2] * PITCH.det_cos())]
 }
 
 /// How big the device is in `rect`, in points per base radius, and where a point in its space
@@ -106,7 +107,7 @@ pub(crate) fn paint(ui: &egui::Ui, rect: egui::Rect, pose: &Pose, moving: [bool;
     painter.add(Shape::convex_polygon(hull(base), base_side, outline));
     painter.add(Shape::convex_polygon(ring(BASE_RADIUS, BASE_HEIGHT).into_iter().map(at).collect(), base_top, outline));
     for i in 0..24 {
-        let (sin, cos) = (i as f32 / 24.0 * std::f32::consts::TAU).sin_cos();
+        let (sin, cos) = (i as f32 / 24.0 * std::f32::consts::TAU).det_sin_cos();
         let (inner, outer) = if i % 6 == 0 { (0.58, 0.76) } else { (0.62, 0.71) };
         painter.line_segment([at([inner * cos, inner * sin, BASE_HEIGHT]), at([outer * cos, outer * sin, BASE_HEIGHT])], outline);
     }
@@ -204,10 +205,12 @@ const CORNER: egui::Vec2 = egui::vec2(160.0, 120.0);
 
 /// Where the corner picture sits in `view`: the two left positions at its lower left, the right one
 /// at its lower right, each a margin in from the edge (the caller passes the viewport area for the
-/// Viewport positions and the whole window for Left Window). Any of `obstacles` (the History bar,
-/// the navigation bar, the agent chip) that would cover it moves it up to just above them, and it
-/// stays inside `view`.
-pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGhost, obstacles: &[egui::Rect]) -> egui::Rect {
+/// Viewport positions and the whole window for Left Window, each above the History bar). Left
+/// Viewport moves right of any of `beside` (the panels along the left, such as a Browser grown
+/// down to the bottom) that would cover it, the same margin from its edge. Any of `obstacles` (the
+/// navigation bar, the agent chip) that would cover it moves it up to just above them, then it is
+/// checked against the panels again. It stays inside `view`.
+pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGhost, obstacles: &[egui::Rect], beside: &[egui::Rect]) -> egui::Rect {
     use crate::prefs::SpaceMouseGhost;
     const MARGIN: f32 = 12.0;
     let x = match position {
@@ -215,9 +218,27 @@ pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGh
         SpaceMouseGhost::RightViewport => (view.right() - MARGIN - CORNER.x).max(view.left() + MARGIN),
     };
     let mut rect = egui::Rect::from_min_size(egui::pos2(x, view.bottom() - MARGIN - CORNER.y), CORNER);
-    for _ in 0..obstacles.len() {
+    // A move up can bring it under a panel again, and a move right under a bar: each is checked
+    // after every move. Each kind of move is counted, so this ends.
+    let (mut ups, mut rights) = (0, 0);
+    loop {
+        if position == SpaceMouseGhost::LeftViewport
+            && rights < beside.len() * (obstacles.len() + 1)
+            && let Some(panel) = beside.iter().find(|panel| panel.is_positive() && panel.intersects(rect))
+        {
+            let right = (panel.right() + MARGIN).min(view.right() - MARGIN - CORNER.x).max(view.left() + MARGIN);
+            if right > rect.left() {
+                rect = rect.translate(egui::vec2(right - rect.left(), 0.0));
+                rights += 1;
+                continue;
+            }
+        }
+        if ups >= obstacles.len() {
+            break;
+        }
         let Some(blocking) = obstacles.iter().find(|bar| bar.is_positive() && bar.intersects(rect)) else { break };
         rect = rect.translate(egui::vec2(0.0, blocking.top() - MARGIN - rect.bottom()));
+        ups += 1;
     }
     // Stacked obstacles in a short view must not push it out of the top.
     rect.translate(egui::vec2(0.0, (view.top() - rect.top()).max(0.0)))
@@ -226,8 +247,37 @@ pub(crate) fn corner_rect(view: egui::Rect, position: crate::prefs::SpaceMouseGh
 /// The device in a corner of the 3D view (`rect`, from `corner_rect`), see-through so it doesn't hide the design:
 /// cap or trackball as `calibration` says, moving as the device does. A device without a
 /// calibration is read as it reports: each axis as a share of the full deflection a reading is
-/// scaled to (`FULL_SCALE`).
-pub(crate) fn corner(ui: &mut egui::Ui, rect: egui::Rect, calibration: Option<&Calibration>, raw: [i16; 6]) {
+/// scaled to (`FULL_SCALE`). The picture shows the device: each of the view's axes shows the
+/// motion that drives it (`source` and the driver's `mapping`), the way the device moves it. The
+/// user's own inversions are left to the view: they are a matter of taste, and a picture leaning
+/// against the user's hand would be worse than one that disagrees with the view.
+pub(crate) fn corner(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    calibration: Option<&Calibration>,
+    raw: [i16; 6],
+    source: [usize; 6],
+    mapping: Option<crate::space_mouse::DriverMapping>,
+) {
+    let (kind, travel, moving) = corner_reading(calibration, raw, source, mapping);
+    crate::scenario::publish_rect("space_mouse:corner", rect);
+    let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("sc_space_mouse_corner").max_rect(rect));
+    corner.set_opacity(0.6);
+    let (travel, moving) = as_gestures(travel, moving);
+    draw(&corner, "corner", rect, kind, travel, moving);
+}
+
+/// What the corner picture shows for a reading: the kind of device, how far each of the view's
+/// axes has moved, and which markers light. The axes are the view's own — pan sideways, zoom, pan
+/// up and down, orbit up and down, orbit sideways and roll — so the picture shows every motion
+/// where the view uses it. The picture shows the device, though: the inversions belong to the
+/// view, so the cap in the picture leans the way the user leans it.
+fn corner_reading(
+    calibration: Option<&Calibration>,
+    raw: [i16; 6],
+    source: [usize; 6],
+    mapping: Option<crate::space_mouse::DriverMapping>,
+) -> (Kind, [f32; 6], [bool; 6]) {
     let (kind, travel, moving) = match calibration {
         Some(calibration) => (calibration.kind, calibration.travel(raw), calibration.apply(raw).map(|value| value != 0)),
         None => {
@@ -235,11 +285,52 @@ pub(crate) fn corner(ui: &mut egui::Ui, rect: egui::Rect, calibration: Option<&C
             (Kind::ReturnToCenter, travel, travel.map(|value| value.abs() > 0.05))
         }
     };
-    let travel = still_unless_moving(kind, travel, moving);
-    crate::scenario::publish_rect("space_mouse:corner", rect);
-    let mut corner = ui.new_child(egui::UiBuilder::new().id_salt("sc_space_mouse_corner").max_rect(rect));
-    corner.set_opacity(0.6);
-    draw(&corner, "corner", rect, kind, travel, moving);
+    let (travel, moving) = by_view_axis(travel, moving, source, mapping);
+    (kind, still_unless_moving(kind, travel, moving), moving)
+}
+
+/// The reading as the picture shows it: the rows are the device's own, each taking the motion it
+/// reads (`source`), and the driver's mapping (`mapping`) sends each row to the axis it drives in
+/// the view, so the picture shows every motion where the view uses it. The picture shows the
+/// device, so no inversion is drawn: the user's own inversions never reach the picture, and the
+/// driver's reversals are not drawn either — they are what makes the view follow the cap, and the
+/// cap is what the picture shows. An assignment that doesn't drive each motion once reads as the
+/// default, as the view does. A device with no mapping yet is read as it reports.
+fn by_view_axis(
+    travel: [f32; 6],
+    moving: [bool; 6],
+    source: [usize; 6],
+    mapping: Option<crate::space_mouse::DriverMapping>,
+) -> ([f32; 6], [bool; 6]) {
+    let source = if crate::space_mouse::drives_each_once(source) { source } else { crate::space_mouse::SAME_AXES };
+    let mapping = mapping.unwrap_or_default();
+    let mut values = [0.0; 6];
+    let mut lights = [false; 6];
+    for (row, from) in source.iter().enumerate() {
+        let Some(rule) = mapping.axes.get(row).copied() else { continue };
+        if !rule.enabled {
+            continue;
+        }
+        let Some(value) = values.get_mut(rule.output) else { continue };
+        *value = travel.get(*from).copied().unwrap_or(0.0);
+        if let Some(light) = lights.get_mut(rule.output) {
+            *light = moving.get(*from).copied().unwrap_or(false);
+        }
+    }
+    (values, lights)
+}
+
+/// The view's axes as the cap's gestures: the view pans sideways, zooms and pans up and down
+/// with the cap's slide, pull and press, and orbits up and down with the cap's tilt. The view
+/// spins sideways with the cap's twist and rolls with the cap's tilt, so the last two swap.
+fn as_gestures(travel: [f32; 6], moving: [bool; 6]) -> ([f32; 6], [bool; 6]) {
+    let mut gestures = [0.0; 6];
+    let mut lit = [false; 6];
+    for (axis, gesture) in [0usize, 1, 2, 3, 5, 4].into_iter().enumerate() {
+        gestures[gesture] = travel[axis];
+        lit[gesture] = moving[axis];
+    }
+    (gestures, lit)
 }
 
 /// A trackball's reading is a speed: within the dead zone it is noise, and rolling the picture by
@@ -330,13 +421,14 @@ pub(crate) fn demo_repaint_after(seconds: f32, focused: bool) -> std::time::Dura
 fn ring(radius: f32, height: f32) -> Vec<P3> {
     (0..48)
         .map(|i| {
-            let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+            let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).det_sin_cos();
             [radius * cos, radius * sin, height]
         })
         .collect()
 }
 
 pub(crate) mod ball {
+    use cad_geom::det::DetMath;
     use egui::{Pos2, Shape, Stroke};
 
     use super::{BASE_HEIGHT, BASE_RADIUS, P3, add, apply, dot, eye, hull, ring, rotate_x, rotate_y, rotate_z, scaled, view};
@@ -385,7 +477,7 @@ pub(crate) mod ball {
             let k = i as f32 + 0.5;
             let up = 1.0 - 2.0 * k / DOTS as f32;
             let round = (1.0 - up * up).max(0.0).sqrt();
-            let (sin, cos) = (k * std::f32::consts::PI * (3.0 - 5.0_f32.sqrt())).sin_cos();
+            let (sin, cos) = (k * std::f32::consts::PI * (3.0 - 5.0_f32.sqrt())).det_sin_cos();
             apply(&self.turn, [round * cos, round * sin, up])
         }
     }
@@ -415,7 +507,7 @@ pub(crate) mod ball {
         let band = |from: usize, to: usize, [ra, ha]: [f32; 2], [rb, hb]: [f32; 2], colour| {
             let mut mesh = egui::Mesh::default();
             for i in from..=to {
-                let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).sin_cos();
+                let (sin, cos) = (i as f32 / 48.0 * std::f32::consts::TAU).det_sin_cos();
                 mesh.colored_vertex(at([ra * cos, ra * sin, ha]), colour);
                 mesh.colored_vertex(at([rb * cos, rb * sin, hb]), colour);
             }
@@ -429,7 +521,7 @@ pub(crate) mod ball {
         let half = |from: usize, to: usize, front: bool| {
             band(from, to, [inner, RING_HEIGHT], [outer, RING_HEIGHT], ring_top);
             for i in 0..NOTCHES {
-                let (sin, cos) = (i as f32 / NOTCHES as f32 * std::f32::consts::TAU - ball.wheel).sin_cos();
+                let (sin, cos) = (i as f32 / NOTCHES as f32 * std::f32::consts::TAU - ball.wheel).det_sin_cos();
                 if (sin < 0.0) == front {
                     let (a, b) = (inner + 0.03, outer - 0.03);
                     painter.line_segment([at([a * cos, a * sin, RING_HEIGHT]), at([b * cos, b * sin, RING_HEIGHT])], notch);
@@ -529,18 +621,18 @@ fn dot(a: P3, b: P3) -> f32 {
 
 /// Turns about right: positive takes up toward away.
 fn rotate_x(angle: f32) -> [P3; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     [[1.0, 0.0, 0.0], [0.0, cos, -sin], [0.0, sin, cos]]
 }
 
 /// Turns about away: positive takes up toward right.
 fn rotate_y(angle: f32) -> [P3; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     [[cos, 0.0, -sin], [0.0, 1.0, 0.0], [sin, 0.0, cos]]
 }
 
 /// Turns about up: positive is anticlockwise seen from above.
 fn rotate_z(angle: f32) -> [P3; 3] {
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     [[cos, sin, 0.0], [-sin, cos, 0.0], [0.0, 0.0, 1.0]]
 }

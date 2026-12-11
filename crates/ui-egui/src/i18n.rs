@@ -4,42 +4,77 @@
 
 use solidcraft_ui_text::{Catalog, Locale};
 
-static ENGLISH: Catalog = Catalog::new("en", "English", include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")));
-static ARABIC: Catalog = Catalog::new("ar", "العربية", include_str!(concat!(env!("OUT_DIR"), "/locales/ar.json")));
-static BULGARIAN: Catalog = Catalog::new("bg", "Български", include_str!(concat!(env!("OUT_DIR"), "/locales/bg.json")));
-static BOSNIAN: Catalog = Catalog::new("bs", "Bosanski", include_str!(concat!(env!("OUT_DIR"), "/locales/bs.json")));
-static CATALAN: Catalog = Catalog::new("ca", "Català", include_str!(concat!(env!("OUT_DIR"), "/locales/ca.json")));
-static CZECH: Catalog = Catalog::new("cs", "Čeština", include_str!(concat!(env!("OUT_DIR"), "/locales/cs.json")));
-static DANISH: Catalog = Catalog::new("da", "Dansk", include_str!(concat!(env!("OUT_DIR"), "/locales/da.json")));
-static GERMAN: Catalog = Catalog::new("de", "Deutsch", include_str!(concat!(env!("OUT_DIR"), "/locales/de.json")));
+/// A catalog's JSON, for the tests that read it (the catalogs' coverage and wording). The app
+/// reads every catalog but English from its table (`build.rs`, `numbered_tables`), embedded
+/// deflated and inflated when it is first read, so outside tests the JSON is left out of the
+/// program (but for the right-to-left catalogs, see `reading_json!`).
+macro_rules! json {
+    ($locale:literal) => {
+        if cfg!(test) { include_str!(concat!(env!("OUT_DIR"), "/locales/", $locale, ".json")) } else { "" }
+    };
+}
+
+/// A right-to-left catalog's JSON, embedded in every build: its table holds the lines in display
+/// order (as egui draws them), and what a design stores must be in reading order
+/// (`Locale::reading`, the finish field's picks).
+macro_rules! reading_json {
+    ($locale:literal) => {
+        include_str!(concat!(env!("OUT_DIR"), "/locales/", $locale, ".json"))
+    };
+}
+
+static ENGLISH: Catalog = Catalog::numbered(
+    "en",
+    "English",
+    include_str!(concat!(env!("OUT_DIR"), "/locales/en.json")),
+    include_bytes!(concat!(env!("OUT_DIR"), "/locales/en.tbl.z")),
+);
+static ARABIC: Catalog = Catalog::numbered("ar", "العربية", reading_json!("ar"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ar.tbl.z")));
+static BULGARIAN: Catalog = Catalog::numbered("bg", "Български", json!("bg"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/bg.tbl.z")));
+static BOSNIAN: Catalog = Catalog::numbered("bs", "Bosanski", json!("bs"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/bs.tbl.z")));
+static CATALAN: Catalog = Catalog::numbered("ca", "Català", json!("ca"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ca.tbl.z")));
+static CZECH: Catalog = Catalog::numbered("cs", "Čeština", json!("cs"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/cs.tbl.z")));
+static DANISH: Catalog = Catalog::numbered("da", "Dansk", json!("da"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/da.tbl.z")));
+static GERMAN: Catalog = Catalog::numbered("de", "Deutsch", json!("de"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
 /// English in UK spelling: only the messages whose spelling differs; the rest are English's.
-static ENGLISH_UK: Catalog = Catalog::new("en-GB", "English (UK)", include_str!(concat!(env!("OUT_DIR"), "/locales/en-GB.json")));
-static SPANISH: Catalog = Catalog::new("es", "Español (España)", include_str!(concat!(env!("OUT_DIR"), "/locales/es.json")));
-static FINNISH: Catalog = Catalog::new("fi", "Suomi", include_str!(concat!(env!("OUT_DIR"), "/locales/fi.json")));
-static FRENCH: Catalog = Catalog::new("fr", "Français", include_str!(concat!(env!("OUT_DIR"), "/locales/fr.json")));
-static GALICIAN: Catalog = Catalog::new("gl", "Galego", include_str!(concat!(env!("OUT_DIR"), "/locales/gl.json")));
-static HEBREW: Catalog = Catalog::new("he", "עברית", include_str!(concat!(env!("OUT_DIR"), "/locales/he.json")));
-static CROATIAN: Catalog = Catalog::new("hr", "Hrvatski", include_str!(concat!(env!("OUT_DIR"), "/locales/hr.json")));
-static HUNGARIAN: Catalog = Catalog::new("hu", "Magyar", include_str!(concat!(env!("OUT_DIR"), "/locales/hu.json")));
-static INDONESIAN: Catalog = Catalog::new("id", "Bahasa Indonesia", include_str!(concat!(env!("OUT_DIR"), "/locales/id.json")));
-static ITALIAN: Catalog = Catalog::new("it", "Italiano", include_str!(concat!(env!("OUT_DIR"), "/locales/it.json")));
-static JAPANESE: Catalog = Catalog::new("ja", "日本語", include_str!(concat!(env!("OUT_DIR"), "/locales/ja.json")));
-static GEORGIAN: Catalog = Catalog::new("ka", "ქართული", include_str!(concat!(env!("OUT_DIR"), "/locales/ka.json")));
-static KOREAN: Catalog = Catalog::new("ko", "한국어", include_str!(concat!(env!("OUT_DIR"), "/locales/ko.json")));
-static MALAY: Catalog = Catalog::new("ms", "Bahasa Melayu", include_str!(concat!(env!("OUT_DIR"), "/locales/ms.json")));
-static NORWEGIAN: Catalog = Catalog::new("nb", "Norsk bokmål", include_str!(concat!(env!("OUT_DIR"), "/locales/nb.json")));
-static DUTCH: Catalog = Catalog::new("nl", "Nederlands", include_str!(concat!(env!("OUT_DIR"), "/locales/nl.json")));
-static POLISH: Catalog = Catalog::new("pl", "Polski", include_str!(concat!(env!("OUT_DIR"), "/locales/pl.json")));
-static PORTUGUESE_BR: Catalog = Catalog::new("pt-BR", "Português (Brasil)", include_str!(concat!(env!("OUT_DIR"), "/locales/pt-BR.json")));
-static ROMANIAN: Catalog = Catalog::new("ro", "Română", include_str!(concat!(env!("OUT_DIR"), "/locales/ro.json")));
-static RUSSIAN: Catalog = Catalog::new("ru", "Русский", include_str!(concat!(env!("OUT_DIR"), "/locales/ru.json")));
-static SERBIAN: Catalog = Catalog::new("sr", "Српски", include_str!(concat!(env!("OUT_DIR"), "/locales/sr.json")));
-static SWEDISH: Catalog = Catalog::new("sv", "Svenska", include_str!(concat!(env!("OUT_DIR"), "/locales/sv.json")));
-static TURKISH: Catalog = Catalog::new("tr", "Türkçe", include_str!(concat!(env!("OUT_DIR"), "/locales/tr.json")));
-static UKRAINIAN: Catalog = Catalog::new("uk", "Українська", include_str!(concat!(env!("OUT_DIR"), "/locales/uk.json")));
-static VIETNAMESE: Catalog = Catalog::new("vi", "Tiếng Việt", include_str!(concat!(env!("OUT_DIR"), "/locales/vi.json")));
-static CHINESE: Catalog = Catalog::new("zh", "中文", include_str!(concat!(env!("OUT_DIR"), "/locales/zh.json")));
-static CHINESE_TRADITIONAL: Catalog = Catalog::new("zh-TW", "繁體中文", include_str!(concat!(env!("OUT_DIR"), "/locales/zh-TW.json")));
+static ENGLISH_UK: Catalog =
+    Catalog::numbered("en-GB", "English (UK)", json!("en-GB"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/en-GB.tbl.z")));
+static SPANISH: Catalog = Catalog::numbered("es", "Español (España)", json!("es"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/es.tbl.z")));
+static BASQUE: Catalog = Catalog::numbered("eu", "Euskara", json!("eu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/eu.tbl.z")));
+static FINNISH: Catalog = Catalog::numbered("fi", "Suomi", json!("fi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fi.tbl.z")));
+static FRENCH: Catalog = Catalog::numbered("fr", "Français", json!("fr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/fr.tbl.z")));
+static GALICIAN: Catalog = Catalog::numbered("gl", "Galego", json!("gl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/gl.tbl.z")));
+static HEBREW: Catalog = Catalog::numbered("he", "עברית", reading_json!("he"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/he.tbl.z")));
+static CROATIAN: Catalog = Catalog::numbered("hr", "Hrvatski", json!("hr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hr.tbl.z")));
+static HUNGARIAN: Catalog = Catalog::numbered("hu", "Magyar", json!("hu"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/hu.tbl.z")));
+static INDONESIAN: Catalog = Catalog::numbered("id", "Bahasa Indonesia", json!("id"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/id.tbl.z")));
+static ITALIAN: Catalog = Catalog::numbered("it", "Italiano", json!("it"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/it.tbl.z")));
+static JAPANESE: Catalog = Catalog::numbered("ja", "日本語", json!("ja"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ja.tbl.z")));
+static GEORGIAN: Catalog = Catalog::numbered("ka", "ქართული", json!("ka"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ka.tbl.z")));
+static KOREAN: Catalog = Catalog::numbered("ko", "한국어", json!("ko"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ko.tbl.z")));
+static LAO: Catalog = Catalog::numbered("lo", "ພາສາລາວ", json!("lo"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/lo.tbl.z")));
+static LATVIAN: Catalog = Catalog::numbered("lv", "Latviešu", json!("lv"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/lv.tbl.z")));
+static MALAY: Catalog = Catalog::numbered("ms", "Bahasa Melayu", json!("ms"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ms.tbl.z")));
+static NORWEGIAN: Catalog = Catalog::numbered("nb", "Norsk bokmål", json!("nb"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/nb.tbl.z")));
+static DUTCH: Catalog = Catalog::numbered("nl", "Nederlands", json!("nl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/nl.tbl.z")));
+static POLISH: Catalog = Catalog::numbered("pl", "Polski", json!("pl"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/pl.tbl.z")));
+static PORTUGUESE_BR: Catalog =
+    Catalog::numbered("pt-BR", "Português (Brasil)", json!("pt-BR"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/pt-BR.tbl.z")));
+static PORTUGUESE_PT: Catalog =
+    Catalog::numbered("pt-PT", "Português (Portugal)", json!("pt-PT"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/pt-PT.tbl.z")));
+static ROMANIAN: Catalog = Catalog::numbered("ro", "Română", json!("ro"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ro.tbl.z")));
+static RUSSIAN: Catalog = Catalog::numbered("ru", "Русский", json!("ru"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/ru.tbl.z")));
+static SERBIAN: Catalog = Catalog::numbered("sr", "Српски", json!("sr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sr.tbl.z")));
+/// Serbian in Latin script: the Cyrillic catalog transliterated at build time (`build.rs`).
+static SERBIAN_LATIN: Catalog =
+    Catalog::numbered("sr-Latn", "Srpski (latinica)", json!("sr-Latn"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sr-Latn.tbl.z")));
+static SWEDISH: Catalog = Catalog::numbered("sv", "Svenska", json!("sv"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/sv.tbl.z")));
+static TURKISH: Catalog = Catalog::numbered("tr", "Türkçe", json!("tr"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/tr.tbl.z")));
+static UKRAINIAN: Catalog = Catalog::numbered("uk", "Українська", json!("uk"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/uk.tbl.z")));
+static VIETNAMESE: Catalog = Catalog::numbered("vi", "Tiếng Việt", json!("vi"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/vi.tbl.z")));
+static CHINESE: Catalog = Catalog::numbered("zh", "中文", json!("zh"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/zh.tbl.z")));
+static CHINESE_TRADITIONAL: Catalog =
+    Catalog::numbered("zh-TW", "繁體中文", json!("zh-TW"), include_bytes!(concat!(env!("OUT_DIR"), "/locales/zh-TW.tbl.z")));
 /// English first (the fallback), then by language id, one per line so that adding a language
 /// doesn't edit a line another addition edits.
 #[rustfmt::skip]
@@ -54,6 +89,7 @@ pub const LOCALES: &[&Catalog] = &[
     &GERMAN,
     &ENGLISH_UK,
     &SPANISH,
+    &BASQUE,
     &FINNISH,
     &FRENCH,
     &GALICIAN,
@@ -65,14 +101,18 @@ pub const LOCALES: &[&Catalog] = &[
     &JAPANESE,
     &GEORGIAN,
     &KOREAN,
+    &LAO,
+    &LATVIAN,
     &MALAY,
     &NORWEGIAN,
     &DUTCH,
     &POLISH,
     &PORTUGUESE_BR,
+    &PORTUGUESE_PT,
     &ROMANIAN,
     &RUSSIAN,
     &SERBIAN,
+    &SERBIAN_LATIN,
     &SWEDISH,
     &TURKISH,
     &UKRAINIAN,
@@ -81,8 +121,8 @@ pub const LOCALES: &[&Catalog] = &[
     &CHINESE_TRADITIONAL,
 ];
 
-/// Install SolidCraft's catalogs for every lookup: once, at startup, before the first message is
-/// read. Calling it again does nothing.
+/// Install SolidCraft's catalogs for every lookup, and how the kit's tree rows show labels: once,
+/// at startup, before the first message is read. Calling it again does nothing.
 pub fn install() {
     // This crate's own tests read English whatever the PC's language (#10297): the shared crate
     // only sees `cfg!(test)` in its own tests. Pinned before installing, so no test thread reads
@@ -90,6 +130,12 @@ pub fn install() {
     #[cfg(test)]
     solidcraft_ui_text::pin_system_language();
     solidcraft_ui_text::install(LOCALES);
+    crate::ui_kit::install_row_names(row_name);
+}
+
+/// How the kit's tree rows show a label: a given name with [`tr_name`], any other with [`tr_dyn`].
+fn row_name(label: &str, name: bool) -> String {
+    if name { tr_name(label) } else { tr_dyn(label) }
 }
 
 /// The names SolidCraft gives and the engine messages it shows, translated with a [`Locale`].
@@ -100,25 +146,203 @@ pub trait LocaleNames {
     /// multi-word Hebrew or Arabic name reads from the right like the interface's own labels (#10471).
     fn given_name(self, text: &str) -> String;
     /// Evaluation errors stay English for scripts; the empty Cut/Intersect hint that names
-    /// another component, and a feature's request to reselect a reference it lost, are translated
-    /// where they are shown. Other text is returned unchanged.
+    /// another component, a feature's request to reselect a reference it lost, an open Stitch
+    /// result, a revolve axis hint, a profile pick with too many curves and a pattern's coordinate
+    /// range refusal are translated where they are shown. Other text is returned unchanged.
     fn diagnostic(self, text: &str) -> String;
     /// Translate generated browser names and labels, preserving custom names otherwise.
     fn dynamic(self, text: &str) -> String;
 }
 
+/// Split an auto-generated `<Prefix><digits>` name into its English prefix and trailing number.
+fn split_numbered_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let number = text.strip_prefix(prefix)?;
+    (!number.is_empty() && number.chars().all(|c| c.is_ascii_digit())).then_some(number)
+}
+
+/// Split a numbered name followed by a split piece, for example `Body1 (1)`.
+fn split_piece_suffix(text: &str) -> Option<(&str, &str)> {
+    let (base, suffix) = if let Some(base) = text.strip_suffix(')') {
+        let (base, number) = base.rsplit_once(" (")?;
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (base, number)
+    } else {
+        let base = text.strip_suffix('）')?;
+        let (base, number) = base.rsplit_once('（')?;
+        if number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        (base, number)
+    };
+    (!base.is_empty()).then_some((base, suffix))
+}
+
 /// The default names SolidCraft gives (`Untitled` for a new design, `Sketch1`, `Body2`,
-/// `Component3`), translated.
+/// `Component3`, `Extrude1`, `Chamfer1`, …), translated.
 fn default_name(locale: Locale, text: &str) -> Option<String> {
+    if let Some((base, number)) = split_piece_suffix(text)
+        && let Some(base) = default_name(locale, base)
+    {
+        return Some(locale.format("browser.split_piece", &[("name", &base), ("number", number)]));
+    }
     if text == "Untitled" {
-        return Some(locale.text("ui.untitled").to_string());
+        return Some(tr!(locale, "ui.untitled").to_string());
     }
     for (prefix, id) in [("Sketch", "browser.sketch_name"), ("Body", "browser.body_name"), ("Component", "browser.component_name")] {
-        if let Some(number) = text.strip_prefix(prefix)
-            && !number.is_empty()
-            && number.chars().all(|c| c.is_ascii_digit())
-        {
+        if let Some(number) = split_numbered_prefix(text, prefix) {
             return Some(locale.format(id, &[("number", number)]));
+        }
+    }
+    if matches!(locale.catalog().id, "en" | "en-GB") {
+        return None;
+    }
+    for &kind in solidcraft_engine::doc::DefaultFeatureKind::ALL {
+        if kind == solidcraft_engine::doc::DefaultFeatureKind::Sketch {
+            continue;
+        }
+        if let Some(number) = split_numbered_prefix(text, kind.prefix()) {
+            // Prefer the `#23850` `feature_name.<Prefix>` `{number}` message when present in the
+            // active catalog, falling back to the feature's existing UI label key otherwise.
+            if locale.reading(kind.message_id()).is_some() {
+                return Some(solidcraft_ui_text::bidi::visual(&locale.format(kind.message_id(), &[("number", number)])).into_owned());
+            }
+            if let Some(fallback_id) = kind.fallback_ui_id()
+                && let Some(translated) = locale.reading(fallback_id)
+            {
+                let sep = if locale.reading("browser.sketch_name").is_some_and(|template| template.contains(" {number}")) { " " } else { "" };
+                return Some(solidcraft_ui_text::bidi::visual(&format!("{translated}{sep}{number}")).into_owned());
+            }
+        }
+    }
+    None
+}
+
+/// A command or timeline error may name the feature before the hint or add guidance after it.
+fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
+    let (before, after) = text.split_once(Locale::new(&ENGLISH).text(id))?;
+    Some(format!("{before}{}{after}", locale.text(id)))
+}
+
+/// A revolve can report the same axis hint in a command error or a timeline diagnostic.
+fn revolve_axis_hint(locale: Locale, text: &str) -> Option<String> {
+    if !text.ends_with('?') {
+        return None;
+    }
+    let id = "diagnostic.revolve_sketch_axis";
+    for (world, sketch) in [("X", "x"), ("Y", "y")] {
+        let args = [("world", world), ("sketch", sketch)];
+        let english = Locale::new(&ENGLISH).format(id, &args);
+        if let Some(before) = text.strip_suffix(&english) {
+            return Some(format!("{before}{}", locale.format(id, &args)));
+        }
+    }
+    None
+}
+
+/// The `no longer on it` / `new` clauses of a profile fallback note, in the interface language.
+fn profile_fallback_changes(locale: Locale, changes: &str) -> String {
+    changes
+        .split(", ")
+        .map(|change| {
+            if let Some(curves) = change.strip_suffix(" no longer on it") {
+                tr!(locale, "diagnostic.profile_fallback_gone", curves = curves)
+            } else if let Some(curves) = change.strip_suffix(" new") {
+                tr!(locale, "diagnostic.profile_fallback_new", curves = curves)
+            } else {
+                change.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The saved side clauses (`inside `l1`, outside `l2``) of a profile fallback note.
+fn profile_fallback_sides(locale: Locale, sides: &str) -> String {
+    sides
+        .split(", ")
+        .map(|side| {
+            if let Some(curve) = side.strip_prefix("on both sides of ") {
+                tr!(locale, "diagnostic.profile_side_both", curve = curve)
+            } else if let Some(curve) = side.strip_prefix("inside ") {
+                tr!(locale, "diagnostic.profile_side_inside", curve = curve)
+            } else if let Some(curve) = side.strip_prefix("outside ") {
+                tr!(locale, "diagnostic.profile_side_outside", curve = curve)
+            } else if let Some(curve) = side.strip_prefix("left of ") {
+                tr!(locale, "diagnostic.profile_side_left", curve = curve)
+            } else if let Some(curve) = side.strip_prefix("right of ") {
+                tr!(locale, "diagnostic.profile_side_right", curve = curve)
+            } else {
+                side.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Each Delete Face note of the faces it deleted beyond its pick (`GrownFaces::notice`) in `text`,
+/// wherever it stands (the Delete key on two bodies joins two).
+fn delete_face_grew(locale: Locale, text: &str) -> Option<String> {
+    const START: &str = "Delete Face: also removed ";
+    let (mut out, mut rest, mut changed) = (String::new(), text, false);
+    while let Some(at) = rest.find(START) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let after_start = from.strip_prefix(START).unwrap_or_default();
+        let count = after_start.split(' ').next().filter(|n| n.parse::<usize>().is_ok()).unwrap_or_default();
+        let args = [("count", count)];
+        let note = ["diagnostic.delete_face_grew_enclosed_one", "diagnostic.delete_face_grew_enclosed"].into_iter().find_map(|id| {
+            let english = Locale::new(&ENGLISH).format(id, &args);
+            Some((from.strip_prefix(english.as_str())?, locale.format(id, &args)))
+        });
+        match note {
+            Some((after, translated)) if !count.is_empty() => {
+                out.push_str(&translated);
+                rest = after;
+                changed = true;
+            }
+            _ => {
+                out.push_str(START);
+                rest = after_start;
+            }
+        }
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// The curve-pick errors refuse a cut or extrude when its saved curves no longer name exactly
+/// one profile. The engine has no catalog; translate them where they are shown. Generated
+/// sketch names follow the interface language, curve ids stay as the engine wrote them.
+fn curve_pick_error(locale: Locale, text: &str) -> Option<String> {
+    const MISSING_MIDDLE: &str = " is bounded by exactly the curves ";
+    const MISSING_END: &str = " (a curve was deleted, or another curve now cuts the region)";
+    if let Some(middle) = text.find(MISSING_MIDDLE)
+        && let Some(end) = text.find(MISSING_END).filter(|at| *at >= middle + MISSING_MIDDLE.len())
+        && let Some(start) = text[..middle].rfind("no profile of ")
+    {
+        let sketch = &text[start + "no profile of ".len()..middle];
+        let curves = &text[middle + MISSING_MIDDLE.len()..end];
+        if !sketch.is_empty() && curves.starts_with('[') && curves.ends_with(']') {
+            let sketch = locale.given_name(sketch);
+            let message = tr!(locale, "diagnostic.curve_pick_missing", sketch = &sketch, curves = curves);
+            return Some(format!("{}{message}{}", &text[..start], &text[end + MISSING_END.len()..]));
+        }
+    }
+    const AMBIGUOUS_MIDDLE: &str = " are bounded by exactly the curves ";
+    const AMBIGUOUS_END: &str = "; add a curve that tells them apart, or pick by index or point";
+    if let Some(middle) = text.find(AMBIGUOUS_MIDDLE)
+        && let Some(end) = text.find(AMBIGUOUS_END).filter(|at| *at >= middle + AMBIGUOUS_MIDDLE.len())
+        && let Some((head, sketch)) = text[..middle].rsplit_once(" profiles of ")
+    {
+        let count = head.rsplit(' ').next().unwrap_or_default();
+        let curves = &text[middle + AMBIGUOUS_MIDDLE.len()..end];
+        if !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit()) && !sketch.is_empty() && curves.starts_with('[') && curves.ends_with(']') {
+            let sketch = locale.given_name(sketch);
+            let message = tr!(locale, "diagnostic.curve_pick_ambiguous", count = count, sketch = &sketch, curves = curves);
+            let before = head.strip_suffix(count).unwrap_or(head);
+            return Some(format!("{before}{message}{}", &text[end + AMBIGUOUS_END.len()..]));
         }
     }
     None
@@ -130,8 +354,94 @@ impl LocaleNames for Locale {
     }
 
     fn diagnostic(self, text: &str) -> String {
+        if let Some(message) = revolve_axis_hint(self, text) {
+            return message;
+        }
         if let Some((feature, reference)) = solidcraft_engine::doc::reselect_parts(text) {
-            return self.format("diagnostic.reselect_reference", &[("feature", &self.given_name(feature)), ("reference", reference)]);
+            return tr!(self, "diagnostic.reselect_reference", feature = &self.given_name(feature), reference = reference);
+        }
+        if let Some(lost) = solidcraft_engine::doc::lost_projection_parts(text) {
+            let feature = self.given_name(lost.feature);
+            let (count, more) = (lost.count.to_string(), lost.more.to_string());
+            let args = [("feature", feature.as_str()), ("count", &count), ("projections", lost.listed), ("projection", lost.listed), ("more", &more)];
+            return match (lost.count, lost.more) {
+                (1, _) => self.format("diagnostic.lost_projection", &args),
+                (_, 0) => self.format("diagnostic.lost_projections", &args),
+                _ => self.format("diagnostic.lost_projections_more", &args),
+            };
+        }
+        if let Some((before, detail)) = text.split_once("Stitch result `")
+            && let Some((body, detail)) = detail.rsplit_once("` remains open (boundary edges: ")
+            && let Some((count, after)) = detail.split_once(").")
+            && !body.is_empty()
+            && !count.is_empty()
+            && count.bytes().all(|c| c.is_ascii_digit())
+            && count.parse::<usize>().is_ok_and(|count| count > 0)
+        {
+            let body = self.given_name(body);
+            let message = tr!(self, "diagnostic.stitch_open_edges", body = &body, count = count);
+            return format!("{before}{message}{after}");
+        }
+        // The profile search reuses a close profile when an exact pick is gone. The engine keeps
+        // the English wording; this warning is shown in the timeline, so translate it here.
+        // A feature can warn about more than one profile selection; `append_warning` joins the
+        // notes with "; ". Translate each supported note in turn, leaving any other text alone.
+        if solidcraft_engine::doc::profile_fallback_parts(text).is_some() {
+            let mut out = String::new();
+            let mut rest = text;
+            while let Some(note) = solidcraft_engine::doc::profile_fallback_parts(rest) {
+                let sketch = self.given_name(note.sketch);
+                let sketch = if self.catalog().id.starts_with("en") { note.sketch } else { sketch.as_str() };
+                let (curves, sides) = (note.curves, profile_fallback_sides(self, note.sides));
+                let changes = profile_fallback_changes(self, note.changes);
+                let gone = profile_fallback_changes(self, note.gone);
+                let (count, shared, total) = (note.count.to_string(), note.shared.to_string(), note.total.to_string());
+                let message = match note.kind {
+                    solidcraft_engine::doc::ProfileFallbackKind::CutByCurve => {
+                        tr!(self, "diagnostic.profile_cut_by_curve", sketch = &sketch, curves = curves, count = &count)
+                    }
+                    solidcraft_engine::doc::ProfileFallbackKind::SharedCurves => tr!(
+                        self,
+                        "diagnostic.profile_shared_curves",
+                        sketch = &sketch,
+                        curves = curves,
+                        changes = &changes,
+                        shared = &shared,
+                        total = &total
+                    ),
+                    solidcraft_engine::doc::ProfileFallbackKind::Hairline => {
+                        tr!(self, "diagnostic.profile_hairline", sketch = &sketch, curves = curves, gone = &gone)
+                    }
+                    solidcraft_engine::doc::ProfileFallbackKind::SidedCut => {
+                        tr!(self, "diagnostic.profile_sided_cut", sketch = &sketch, sides = &sides, count = &count)
+                    }
+                    solidcraft_engine::doc::ProfileFallbackKind::SidedShared => {
+                        tr!(self, "diagnostic.profile_sided_shared", sketch = &sketch, sides = &sides, shared = &shared, total = &total)
+                    }
+                };
+                out.push_str(note.before);
+                out.push_str(&message);
+                rest = note.after;
+                if rest.is_empty() {
+                    return out;
+                }
+            }
+            return format!("{out}{rest}");
+        }
+
+        if let Some(before) = text.strip_suffix(solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES) {
+            return format!("{before}{}", tr!(self, "diagnostic.whole_profile_too_many_curves"));
+        }
+        if let Some(message) = delete_face_grew(self, text) {
+            return message;
+        }
+        if let Some(message) = curve_pick_error(self, text) {
+            return message;
+        }
+        for id in ["diagnostic.pattern_circular_coordinate_range", "diagnostic.pattern_spacing_coordinate_range", "diagnostic.blend_open_rim"] {
+            if let Some(message) = translated_detail(self, text, id) {
+                return message;
+            }
         }
         const PREFIX: &str = "there is no body to cut or intersect in component '";
         if let Some((before, detail)) = text.split_once(PREFIX)
@@ -140,7 +450,7 @@ impl LocaleNames for Locale {
             && let Some((other, after)) = detail.split_once("' — activate that component or pick the body as a target")
         {
             let (component, body, other) = (self.given_name(component), self.given_name(body), self.given_name(other));
-            let message = self.format("diagnostic.empty_boolean_component", &[("component", &component), ("body", &body), ("other", &other)]);
+            let message = tr!(self, "diagnostic.empty_boolean_component", component = &component, body = &body, other = &other);
             return format!("{before}{message}{after}");
         }
         text.to_string()
@@ -156,13 +466,16 @@ impl LocaleNames for Locale {
             }
         }
         if let Some(count) = text.strip_prefix("Parameters (").and_then(|s| s.strip_suffix(')')) {
-            return self.format("browser.parameters", &[("count", count)]);
+            return tr!(self, "browser.parameters", count = count);
+        }
+        if let Some(number) = text.strip_prefix("Section ").filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+            return tr!(self, "browser.section_plane", number = number);
         }
         if let Some(count) = text.strip_suffix(" degrees of freedom")
             && !count.is_empty()
             && count.chars().all(|c| c.is_ascii_digit())
         {
-            return self.format("sketch.degrees_of_freedom", &[("count", count)]);
+            return tr!(self, "sketch.degrees_of_freedom", count = count);
         }
         self.label(text).to_string()
     }
@@ -185,38 +498,87 @@ fn offset_error_id<'a>(text: &'a str, middle: &str, end: &str) -> Option<&'a str
     (rest.contains(middle) && rest.ends_with(end)).then_some(id)
 }
 
+/// The id of the sketch point an engine error names: ``point `{id}` `` at the start, then the
+/// reason it cannot move.
+fn point_error_id<'a>(text: &'a str, reason: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix("point `")?;
+    let (id, rest) = rest.split_once('`')?;
+    let rest = rest.strip_prefix(" is ")?;
+    let rest = rest.strip_suffix(" and cannot move")?;
+    (rest == reason).then_some(id)
+}
+
 /// Translate known engine error messages using i18n keys.
 /// If the error message is not recognized, returns it unchanged.
 pub fn tr_engine_error(error: &str) -> String {
-    use solidcraft_ui_text::{format, tr};
+    use solidcraft_ui_text::{format, tr_by_id};
     // `EngineError::BadParams` carries `invalid parameters for `<command>`: ` in front.
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
+    let locale = solidcraft_ui_text::locale();
+    if let Some(message) = revolve_axis_hint(locale, text).or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim")) {
+        return message;
+    }
+    for (english, id) in [
+        ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
+        ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
+        ("Boundary Fill did not produce a closed solid cell", "boundary_fill.error.open_cell"),
+    ] {
+        if text == english {
+            return tr_by_id(id).to_string();
+        }
+    }
     if let Some((name, ids)) = text
         .strip_prefix("ambiguous component `")
         .and_then(|rest| rest.strip_suffix("; use a numeric component ID"))
         .and_then(|rest| rest.rsplit_once("`; matching IDs: "))
     {
-        return format("component.error.ambiguous_name", &[("name", name), ("ids", ids)]);
+        return tr!("component.error.ambiguous_name", name = name, ids = ids);
+    }
+    for (prefix, suffix, id) in [
+        ("ambiguous contact set `", "; use a numeric contact set ID", "contact.error.ambiguous_name"),
+        ("ambiguous exploded view `", "; use a numeric exploded view ID", "explode.error.ambiguous_name"),
+        ("ambiguous joint `", "; use a numeric joint ID", "joint.error.ambiguous_name"),
+        ("ambiguous motion study `", "; use a numeric motion study ID", "motion.error.ambiguous_name"),
+    ] {
+        if let Some((name, ids)) =
+            text.strip_prefix(prefix).and_then(|rest| rest.strip_suffix(suffix)).and_then(|rest| rest.rsplit_once("`; matching IDs: "))
+        {
+            return format(id, &[("name", name), ("ids", ids)]);
+        }
+    }
+    if text == "joint limit minimum must not exceed maximum" {
+        return tr!("joint.error.limit_order").to_string();
     }
     if text == "nothing to break at there" {
-        return tr("sketch.error.nothing_to_break").to_string();
+        return tr!("sketch.error.nothing_to_break").to_string();
+    }
+    if let Some(name) = text.strip_prefix("sketch `").and_then(|rest| {
+        rest.strip_suffix("` comes after this sketch in the timeline, so its geometry cannot be used here. Move the source sketch earlier if its dependencies allow, or use a sketch after it.")
+    }) {
+        return tr!("sketch.error.source_later_in_timeline", name = name);
     }
     if let Some(id) = offset_error_id(
         text,
         " is an offset, and its ends follow its source curves: ",
         " the source curves instead, or break the offset association first",
     ) {
-        return format("sketch.error.offset_trim", &[("id", id)]);
+        return tr!("sketch.error.offset_trim", id = id);
     }
     if let Some(id) = offset_error_id(
         text,
         " is an offset, and its corners follow its source curves: ",
         " the source corners before offsetting, or break the offset association first",
     ) {
-        return format("sketch.error.offset_fillet_chamfer", &[("id", id)]);
+        return tr!("sketch.error.offset_fillet_chamfer", id = id);
     }
     if text == "a closed curve needs two crossings to trim" {
-        return tr("sketch.error.closed_curve_two_crossings").to_string();
+        return tr!("sketch.error.closed_curve_two_crossings").to_string();
+    }
+    if let Some(id) = point_error_id(text, "projected") {
+        return tr!("sketch.error.point_is_projected", id = id);
+    }
+    if let Some(id) = point_error_id(text, "fixed") {
+        return tr!("sketch.error.point_is_fixed", id = id);
     }
     error.to_string()
 }
@@ -237,6 +599,57 @@ mod tests {
     use solidcraft_ui_text::*;
     use std::collections::BTreeMap;
 
+    /// A release build embeds no JSON for most languages. A command still takes its own entry
+    /// there, not another message with the same English text: "Chain" the dimension command is
+    /// "Maßkette" in German, while the plain label "Chain" is "Kette".
+    #[test]
+    fn a_command_takes_its_own_entry_when_the_catalog_has_no_json() {
+        static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        install();
+        let released = Locale::new(&GERMAN_AS_RELEASED).command("drawing.dimension.chain", "Chain");
+        assert_eq!(released, Locale::for_language("de").command("drawing.dimension.chain", "Chain"));
+        assert_ne!(released, Locale::new(&GERMAN_AS_RELEASED).label("Chain"), "the label differs, or this test proves nothing");
+    }
+
+    /// A string id, as code written before `tr!` reads it (`tr("ui.x")`, `app.tr("ui.x")`), finds
+    /// the same text as the checked message, in the catalogs as a release embeds them: tables
+    /// only (German, Japanese), and the right-to-left ones with their JSON (Arabic, Hebrew).
+    #[test]
+    fn a_string_id_reads_as_its_checked_message_in_a_release_embedding() {
+        static GERMAN_AS_RELEASED: Catalog = Catalog::numbered("de", "Deutsch", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/de.tbl.z")));
+        static JAPANESE_AS_RELEASED: Catalog = Catalog::numbered("ja", "日本語", "", include_bytes!(concat!(env!("OUT_DIR"), "/locales/ja.tbl.z")));
+        install();
+        let released = [Locale::new(&GERMAN_AS_RELEASED), Locale::new(&JAPANESE_AS_RELEASED), Locale::for_language("ar"), Locale::for_language("he")];
+        for locale in released {
+            for (msg, id) in
+                [(msg!("ui.cancel"), "ui.cancel"), (msg!("ui.preferences"), "ui.preferences"), (msg!("recovery.just_now"), "recovery.just_now")]
+            {
+                assert_eq!(Key::read(id, locale), locale.tr(msg), "{}: {id}", locale.name());
+                assert_eq!(Key::read(&id.to_string(), locale), locale.tr(msg), "{}: {id}", locale.name());
+            }
+            assert_eq!(Key::read("ui.cancel", locale), tr!(locale, "ui.cancel"));
+            assert_ne!(Key::read("ui.cancel", locale), "Cancel", "{}: not translated, so this test proves nothing", locale.name());
+            assert_eq!(Key::read("ui.no_such_message", locale), "ui.no_such_message", "an unknown id still reads as itself");
+        }
+        // The id in a variable, so `cargo xtask ui-text-ids` does not count these as new calls.
+        let (id, owned) = ("ui.cancel", String::from("ui.cancel"));
+        let _scope = scope("ja");
+        assert_eq!(tr(id), tr!("ui.cancel"));
+        assert_eq!(tr(owned.as_str()), tr!("ui.cancel"));
+        assert_eq!(tr(msg!("ui.cancel")), tr!("ui.cancel"));
+    }
+
+    #[test]
+    fn keymap_caption_uses_the_current_packed_catalog_and_uk_fallback() {
+        install();
+        let source: BTreeMap<String, String> = serde_json::from_str(include_str!("../../../assets/locales/en.json")).unwrap();
+        let id = "prefs.shortcuts_not_assigned";
+        assert_eq!(source.get(id).map(String::as_str), Some("Add Shortcut"));
+        for language in ["en", "en-GB"] {
+            assert_eq!(Locale::for_language(language).text(id), source[id], "{language}: the packed runtime catalog must match this worktree");
+        }
+    }
+
     /// The system's locale tags pick a catalog: exact tag, then base language, then English (#10138).
     #[test]
     fn panel_direction_follows_effective_catalog_including_missing_message_fallback() {
@@ -253,6 +666,25 @@ mod tests {
     }
 
     #[test]
+    fn a_plugin_failure_is_worded_from_the_catalog_and_the_cli_english_matches_it() {
+        use solidcraft_engine::plugin::{PluginFailure, messages::MESSAGES};
+        install();
+        for (id, english) in MESSAGES {
+            assert_eq!(Locale::for_language("en").text(id), *english, "{id}: the engine's English is the catalog's");
+        }
+        let failure = PluginFailure {
+            requested_limits: None,
+            fixed_budget: false,
+            plugin: "Dutchman".into(),
+            file: Some("cube.f3d".into()),
+            exporting: false,
+            error: solidcraft_engine::plugin::HostError::OverCeiling { limit: "memory_mib".into(), requested: 2048, allowed: 128 },
+        };
+        let _scope = scope("de");
+        assert!(failure.text().starts_with("Dutchman konnte cube.f3d nicht öffnen: Es verlangt 2048 MiB Arbeitsspeicher, Plugins dürfen 128 MiB"));
+    }
+
+    #[test]
     fn component_ambiguity_is_translated_without_truncating_names() {
         install();
         let _scope = scope("de");
@@ -262,6 +694,114 @@ mod tests {
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn open_rim_blend_hint_is_translated_in_command_and_timeline_errors() {
+        install();
+        let _scope = scope("de");
+        let id = "diagnostic.blend_open_rim";
+        let (english, german) = (Locale::for_language("en").text(id), Locale::for_language("de").text(id));
+        assert_ne!(english, german);
+        for after in ["", " (a picked edge continues tangentially into the edge at (0.000, 1.000, 0.000))"] {
+            let message = format!("invalid input: {english}{after}");
+            let translated = format!("invalid input: {german}{after}");
+            assert_eq!(super::tr_engine_error(&message), translated);
+            assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    #[test]
+    fn revolve_axis_hint_in_bad_params_is_translated_without_the_command_prefix() {
+        install();
+        let _scope = scope("de");
+        let english = r#"the Y axis does not lie in the sketch plane. Did you mean "y", the sketch's own axis?"#;
+        let german = "Die Achse Y liegt nicht in der Skizzenebene. Meinten Sie „y“, die skizzeneigene Achse?";
+        assert_eq!(super::tr_engine_error(english), german);
+        assert_eq!(super::tr_engine_error(&format!("invalid parameters for `solid.revolve`: {english}")), german);
+    }
+
+    #[test]
+    fn revolve_axis_hint_in_a_timeline_diagnostic_retains_its_context() {
+        use super::LocaleNames;
+
+        install();
+        let english = r#"the X axis does not lie in the sketch plane. Did you mean "x", the sketch's own axis?"#;
+        let german = "Die Achse X liegt nicht in der Skizzenebene. Meinten Sie „x“, die skizzeneigene Achse?";
+        assert_eq!(Locale::for_language("de").diagnostic(english), german);
+        let prefix = "Turn: ";
+        assert_eq!(Locale::for_language("de").diagnostic(&format!("{prefix}{english}")), format!("{prefix}{german}"));
+    }
+
+    #[test]
+    fn boundary_fill_refusals_are_translated() {
+        install();
+        let _scope = scope("de");
+        for (english, id) in [
+            ("Boundary Fill cell points must be away from tool boundaries", "boundary_fill.error.boundary_point"),
+            ("Boundary Fill needs closed solid tools; open surface and mesh tools are not supported", "boundary_fill.error.closed_tools"),
+            ("Boundary Fill did not produce a closed solid cell", "boundary_fill.error.open_cell"),
+        ] {
+            assert_eq!(Locale::for_language("en").text(id), english);
+            let expected = Locale::for_language("de").text(id);
+            assert_ne!(expected, english);
+            assert_eq!(super::tr_engine_error(english), expected);
+            assert_eq!(super::tr_engine_error(&format!("invalid parameters for `solid.boundary_fill`: {english}")), expected);
+        }
+    }
+
+    #[test]
+    fn assembly_ambiguity_is_translated_without_truncating_names() {
+        install();
+        let _scope = scope("de");
+        let name = "A`; matching IDs: 99; use a numeric joint ID {ids}";
+        for (kind, command, plural, id_name) in [
+            ("contact set", "contact.edit", "Kontaktsätze", "Kontaktsatz-ID"),
+            ("exploded view", "explode.delete", "Explosionsdarstellungen", "ID der Explosionsdarstellung"),
+            ("joint", "joint.delete", "Gelenke", "Gelenk-ID"),
+            ("motion study", "motion.delete", "Bewegungsuntersuchungen", "ID der Bewegungsuntersuchung"),
+        ] {
+            let message = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; use a numeric {kind} ID");
+            let expected = format!("Mehrere {plural} heißen `{name}`. Verwende eine numerische {id_name}: 1, 3.");
+            assert_eq!(super::tr_engine_error(&message), expected, "{kind}");
+            assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {message}")), expected, "{kind}");
+            let unknown = format!("ambiguous {kind} `{name}`; matching IDs: 1, 3; another reason");
+            assert_eq!(super::tr_engine_error(&unknown), unknown);
+        }
+    }
+
+    /// #16164: the refusal to move a point the sketch holds fixed, or projects from a body, says
+    /// which of the two it is; the translation names the point as well.
+    #[test]
+    fn the_refusal_to_move_a_fixed_or_projected_point_is_translated() {
+        install();
+        let _scope = scope("de");
+        assert_eq!(
+            super::tr_engine_error("invalid parameters for `sketch.move`: point `p8` is projected and cannot move"),
+            "Der Punkt `p8` ist projiziert und kann nicht verschoben werden"
+        );
+        assert_eq!(super::tr_engine_error("point `origin` is fixed and cannot move"), "Der Punkt `origin` ist fest und kann nicht verschoben werden");
+        assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn a_later_sketch_source_is_translated_without_truncating_its_name() {
+        install();
+        let _scope = scope("de");
+        for name in ["Sketch3", "Source` comes after this sketch {name}"] {
+            let message = format!(
+                "sketch `{name}` comes after this sketch in the timeline, so its geometry cannot be used here. Move the source sketch earlier if its dependencies allow, or use a sketch after it."
+            );
+            let expected = format!(
+                "Die Skizze `{name}` liegt in der Zeitleiste nach dieser Skizze. Ihre Geometrie kann hier daher nicht verwendet werden. Verschiebe die Quellskizze nach vorne, wenn ihre Abhängigkeiten dies erlauben, oder verwende eine Skizze, die nach ihr liegt."
+            );
+            assert_eq!(super::tr_engine_error(&message), expected);
+            for command in ["sketch.project", "sketch.intersect", "sketch.include_3d"] {
+                assert_eq!(super::tr_engine_error(&format!("invalid parameters for `{command}`: {message}")), expected, "{command}");
+            }
+            let unknown = format!("sketch `{name}` is unavailable for another reason");
+            assert_eq!(super::tr_engine_error(&unknown), unknown);
+        }
     }
 
     #[test]
@@ -276,7 +816,7 @@ mod tests {
         assert_eq!(match_system_tags(&tags(&["zh_CN"])), "zh", "underscores normalize");
         assert_eq!(match_system_tags(&tags(&["FR"])), "fr", "case-insensitive");
         assert_eq!(match_system_tags(&tags(&["nl"])), "nl", "bare base tag");
-        assert_eq!(match_system_tags(&tags(&["pt-PT"])), "en", "pt has no catalog: English");
+        assert_eq!(match_system_tags(&tags(&["pt-PT"])), "pt-PT", "exact tag");
         assert_eq!(match_system_tags(&tags(&["xx-YY"])), "en", "unknown: English");
         assert_eq!(match_system_tags(&tags(&[])), "en", "nothing: English");
         assert_eq!(match_system_tags(&tags(&["xx-YY", "de-DE"])), "de", "the first tag that matches wins");
@@ -299,7 +839,11 @@ mod tests {
             assert_eq!(match_system_tags(&tags(&[tag])), want, "{tag}");
         }
         // Other languages keep the exact tag, then the base language.
-        assert_eq!(match_system_tags(&tags(&["sr-Latn-RS"])), "sr");
+        // Serbian in Latin script is only used when chosen by hand: every Serbian system tag,
+        // with or without a script, keeps Cyrillic, as before sr-Latn existed.
+        for tag in ["sr-Latn-RS", "sr_Latn", "sr-Latn", "sr-Cyrl-RS", "sr-RS"] {
+            assert_eq!(match_system_tags(&tags(&[tag])), "sr", "{tag}");
+        }
         assert_eq!(match_system_tags(&tags(&["zhx-TW", "de"])), "de", "only zh itself is Chinese");
     }
 
@@ -337,7 +881,7 @@ mod tests {
             let _labels = resolved_labels();
             assert_eq!(tr_label("Profile"), "Profile");
             assert_eq!(tr_label("ui.cancel"), "ui.cancel");
-            assert_ne!(tr("ui.cancel"), "ui.cancel", "stable catalog messages remain translated");
+            assert_ne!(tr_by_id("ui.cancel"), "ui.cancel", "stable catalog messages remain translated");
             {
                 let _nested = resolved_labels();
                 assert_eq!(tr_label("Profile"), "Profile");
@@ -348,6 +892,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn navigation_held_key_ships_in_the_packed_runtime_catalogs() {
+        // Read the app's packed catalogs directly: the kit's test catalog must not
+        // make a missing production message pass this regression.
+        let id = "prefs.navigation.held_key";
+        assert_eq!(ENGLISH.messages().get(id).map(String::as_str), Some("Held key"), "shipped English: {id}");
+        for catalog in [&ARABIC, &GERMAN, &HEBREW, &JAPANESE, &KOREAN, &VIETNAMESE, &CHINESE] {
+            assert!(catalog.messages().get(id).is_some_and(|text| !text.trim().is_empty()), "{}: {id}", catalog.id);
+        }
+    }
 
     /// Strings a pull request adds under `assets/locales/pending/` work before they are folded
     /// into the catalogs (the build merges them in).
@@ -367,6 +922,64 @@ mod tests {
         }
     }
 
+    /// The byte Windows-1252 gives `c`, with U+0080 to U+00FF standing for themselves (the
+    /// bytes 1252 leaves undefined decode to those code points in the usual mis-reading).
+    fn cp1252_byte(c: char) -> Option<u8> {
+        const HIGH: [char; 32] = [
+            '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–',
+            '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
+        ];
+        match c as u32 {
+            0..=0x7f | 0xa0..=0xff => Some(c as u8),
+            _ => HIGH.iter().position(|&h| h == c).map(|i| 0x80 + i as u8),
+        }
+    }
+
+    /// `text` read back as the UTF-8 it was before someone decoded it as Windows-1252, when it
+    /// is that (`wÃ¤hlen` gives `wählen`); `None` for ordinary text.
+    fn undo_cp1252_misread(text: &str) -> Option<String> {
+        let bytes: Vec<u8> = text.chars().map(cp1252_byte).collect::<Option<_>>()?;
+        String::from_utf8(bytes).ok().filter(|fixed| fixed != text)
+    }
+
+    /// No message is mojibake: UTF-8 read as Windows-1252 and saved again, which showed the
+    /// Finger Joint dialog as Latin symbols in Arabic (#28925). Checks the catalog files and
+    /// pending files as written, so a bad batch fails here before it ships.
+    #[test]
+    fn no_message_is_utf8_misread_as_windows_1252() {
+        // Real text whose characters also happen to spell valid UTF-8 bytes.
+        const GENUINE: &[(&str, &str)] = &[("fi", "Sort Z to A")];
+        assert_eq!(undo_cp1252_misread("gewÃ¼nschten Reihenfolge wÃ¤hlen"), Some("gewünschten Reihenfolge wählen".into()));
+        assert_eq!(undo_cp1252_misread("Ø§Ù„ØµÙ\u{81}Ø§Ø¦Ø\u{ad}"), Some("الصفائح".into()));
+        assert_eq!(undo_cp1252_misread("æ\u{9d}¿"), Some("板".into()), "undefined 1252 bytes pass through");
+        assert_eq!(undo_cp1252_misread("Gebürstet, längs"), None);
+        assert_eq!(undo_cp1252_misread("Rør Ølæg"), None);
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/locales");
+        let mut found = Vec::new();
+        let mut check = |locale: &str, messages: BTreeMap<String, serde_json::Value>| {
+            for (id, text) in messages {
+                if let Some(fixed) = text.as_str().and_then(undo_cp1252_misread)
+                    && !GENUINE.contains(&(locale, id.as_str()))
+                {
+                    found.push(format!("{locale}: {id}: {text:?} should read {fixed:?}"));
+                }
+            }
+        };
+        let json = |path: &std::path::Path| path.extension().is_some_and(|x| x == "json");
+        for path in std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.path()).filter(|p| json(p)) {
+            let locale = path.file_stem().unwrap().to_string_lossy().into_owned();
+            check(&locale, serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap());
+        }
+        for path in std::fs::read_dir(dir.join("pending")).unwrap().filter_map(Result::ok).map(|e| e.path()).filter(|p| json(p)) {
+            let pending: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for (locale, messages) in pending {
+                check(&locale, messages);
+            }
+        }
+        assert!(found.is_empty(), "mojibake in assets/locales:\n{}", found.join("\n"));
+    }
+
     /// A name someone gave is shown in display order, like a catalog message: a multi-word
     /// Hebrew name must read from the right, not with its words backwards (#10471).
     #[test]
@@ -376,7 +989,10 @@ mod tests {
         assert_eq!(tr_name("לוח עליון קטן"), "קטן עליון לוח");
         assert_eq!(tr_name("לוח"), "לוח", "one word is shown as it is");
         assert_eq!(tr_name("Top plate"), "Top plate", "Latin is shown as it is");
-        assert_eq!(tr_name("Body2"), tr("browser.body_name").replace("{number}", "2"), "default names stay translated");
+        assert_eq!(tr_name("Body2"), tr_by_id("browser.body_name").replace("{number}", "2"), "default names stay translated");
+        let body = tr_by_id("browser.body_name").replace("{number}", "1");
+        let expected = tr_by_id("browser.split_piece").replace("{name}", &body).replace("{number}", "1");
+        assert_eq!(tr_name("Body1 (1)"), expected, "split pieces of default names stay translated");
         let _arabic = scope("ar");
         assert_eq!(tr_name("لوحة علوية صغيرة"), "صغيرة علوية لوحة");
     }
@@ -418,7 +1034,7 @@ mod tests {
         assert_eq!(ENGLISH.messages().get(id).map(String::as_str), Some(english));
         for language in ["en", "ja", "zh", "de", "ko", "es"] {
             let _scope = scope(language);
-            let hint = tr(id);
+            let hint = tr_by_id(id);
             assert_eq!(hint, Locale::for_language(language).text(id));
             assert_ne!(hint, id);
             if ["ja", "zh", "de", "ko"].contains(&language) {
@@ -456,6 +1072,271 @@ mod tests {
         }
     }
 
+    #[test]
+    fn stitch_open_edges_diagnostic_preserves_names_counts_and_other_warnings() {
+        install();
+        for body in ["A", "Plate ` {body} {count}", "Plate` remains open (boundary edges: 2). {body}"] {
+            for (before, after) in [("", ""), ("surface.stitch: ", "; another warning")] {
+                let message = format!("{before}Stitch result `{body}` remains open (boundary edges: 14).{after}");
+                assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+                for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                    let translated = Locale::for_language(language).diagnostic(&message);
+                    assert_ne!(translated, message, "{language}");
+                    assert!(translated.contains(body) && translated.contains("14"), "{language}: {translated}");
+                    assert!(translated.starts_with(before) && translated.ends_with(after), "{language}: {translated}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn delete_face_grown_note_is_translated_with_its_count() {
+        install();
+        let note = |faces: Vec<usize>| {
+            solidcraft_engine::doc::GrownFaces { body: "Plate".into(), faces, growth: solidcraft_engine::kernel::Growth::Enclosed }.notice()
+        };
+        let (one, three) = (note(vec![6]), note(vec![6, 7, 8]));
+        let message = format!("deleted; a plane; {one} {three}");
+        assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            let locale = Locale::for_language(language);
+            let expected = format!(
+                "deleted; a plane; {} {}",
+                locale.format("diagnostic.delete_face_grew_enclosed_one", &[("count", "1")]),
+                locale.format("diagnostic.delete_face_grew_enclosed", &[("count", "3")])
+            );
+            assert_eq!(translated, expected, "{language}");
+            assert!(!translated.contains("also removed") && translated.contains('3'), "{language}: {translated}");
+        }
+    }
+
+    #[test]
+    fn stitch_open_edges_diagnostic_leaves_malformed_lookalikes_unchanged() {
+        install();
+        for count in ["", "0", "-1", "+14", "1.5", " 14", "14 ", "١٤", "184467440737095516160"] {
+            let message = format!("Stitch result `A` remains open (boundary edges: {count}).");
+            assert_eq!(Locale::for_language("ja").diagnostic(&message), message);
+        }
+        for message in [
+            "Stitch result `` remains open (boundary edges: 14).",
+            "Stitch result `A` remains open (boundary edges: 14)",
+            "Stitch result `A` remains open (boundary edges: 14.5).",
+        ] {
+            assert_eq!(Locale::for_language("ja").diagnostic(message), message);
+        }
+    }
+
+    #[test]
+    fn profile_fallback_notes_translate_the_whole_family_keeping_curve_ids() {
+        install();
+        let family = [
+            concat!(
+                "the profile of Sketch1 bounded by `l1`, `a2` is cut by another curve now; ",
+                "using the 3 pieces inside it (islands inside it stay holes)",
+            ),
+            concat!(
+                "no profile of Sketch6 is bounded by exactly `l3`, `l9`, `a1`, `l6`, `a2`, `l7` any more ",
+                "(`a1`, `a2` no longer on it, `l4` new); using the profile that shares 4 of its 6 curves",
+            ),
+            concat!(
+                "no profile of Quarter is bounded by exactly `s1`, `s2` any more ",
+                "(`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+                "using the profile with the rest of its curves",
+            ),
+            concat!(
+                "the profile of Bowl that lies inside `l1`, outside `a2` is cut by another curve now; ",
+                "using the 7 pieces inside it (islands inside it stay holes)",
+            ),
+            concat!("no profile of Bowl lies right of `l1` any more; ", "using the profile that lies the same way on 2 of those 3 curves",),
+        ];
+        for message in family {
+            assert_eq!(Locale::for_language("en").diagnostic(message), message);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(message);
+                assert_ne!(translated, message, "{language}");
+                for id in ["l1", "l2", "l3", "l9", "a1", "a2", "l4", "l6", "l7", "s1", "s2"] {
+                    if message.contains(&format!("`{id}`")) {
+                        assert!(translated.contains(&format!("`{id}`")), "{language}: {translated}");
+                    }
+                }
+                assert!(
+                    translated.contains(if message.contains("no profile of Quarter") {
+                        '2'
+                    } else if message.contains("of its 6 curves") {
+                        '6'
+                    } else if message.contains("of those 3 curves") {
+                        '3'
+                    } else if message.contains(" that lies ") {
+                        '7'
+                    } else {
+                        '3'
+                    }),
+                    "{language}: {translated}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn profile_fallback_notes_translate_changes_sides_and_neighbouring_warnings() {
+        install();
+        let joined = concat!(
+            "an earlier warning; no profile of Sketch: cut is bounded by exactly `l1`, `a2` any more ",
+            "(`a1` new, `l1`, `a2` no longer on it); using the profile that shares 1 of its 2 curves; ",
+            "a later warning",
+        );
+        let translated = Locale::for_language("zh").diagnostic(joined);
+        assert!(translated.starts_with("an earlier warning; "), "{translated}");
+        assert!(translated.ends_with("; a later warning"), "{translated}");
+        for part in ["`l1`", "`a2`", "`a1`", "1", "2", "已不在其上", "为新增"] {
+            assert!(translated.contains(part), "missing {part}: {translated}");
+        }
+
+        let sided = concat!(
+            "the profile of Bowl that lies inside `l1`, on both sides of `a2` is cut by another curve now; ",
+            "using the 7 pieces inside it (islands inside it stay holes)",
+        );
+        let translated = Locale::for_language("zh").diagnostic(sided);
+        for part in ["`l1`", "`a2`", "7", "内部", "两侧"] {
+            assert!(translated.contains(part), "missing {part}: {translated}");
+        }
+
+        for other in [
+            "no profile of Sketch1 is bounded by exactly curves any more",
+            "no profile of Sketch1 is bounded by exactly `l1` any more (); using the profile that shares x of its 2 curves",
+            "some other warning",
+        ] {
+            assert_eq!(Locale::for_language("zh").diagnostic(other), other);
+        }
+    }
+
+    #[test]
+    fn joined_profile_fallback_notes_are_all_localized() {
+        install();
+        let joined = concat!(
+            "an earlier warning; ",
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
+            "no profile of Second is bounded by exactly `s2` any more (`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+            "using the profile with the rest of its curves; a later warning",
+        );
+        let translated = Locale::for_language("zh").diagnostic(joined);
+        assert!(translated.starts_with("an earlier warning; "), "{translated}");
+        assert!(translated.ends_with("; a later warning"), "{translated}");
+        assert!(translated.contains("已不在其上"), "first note untranslated: {translated}");
+        assert!(translated.contains("极细部分"), "second note untranslated: {translated}");
+        assert!(translated.contains("`l1`"), "{translated}");
+        assert!(translated.contains("`s2`"), "{translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
+
+        // A shared note joined before a cut note must be translated too, not left in `before`.
+        let shared_before_cut = concat!(
+            "no profile of First is bounded by exactly `l1` any more (`l1` no longer on it); using the profile that shares 1 of its 2 curves; ",
+            "the profile of Second bounded by `l2` is cut by another curve now; using the 3 pieces inside it (islands inside it stay holes)",
+        );
+        let translated = Locale::for_language("zh").diagnostic(shared_before_cut);
+        assert!(translated.contains("已不在其上"), "shared note untranslated: {translated}");
+        assert!(translated.contains("曲线"), "cut note untranslated: {translated}");
+        assert!(!translated.contains("no profile of"), "an English note is left: {translated}");
+        assert!(!translated.contains("is cut by another curve"), "an English note is left: {translated}");
+
+        let single = concat!(
+            "no profile of Quarter is bounded by exactly `s1`, `s2` any more ",
+            "(`s2` no longer on it, a hairline piece the profile search now leaves out); ",
+            "using the profile with the rest of its curves",
+        );
+        assert_eq!(Locale::for_language("en").diagnostic(single), single);
+    }
+
+    #[test]
+    fn lost_projections_diagnostic_translates_with_the_sketch_and_projections_as_given() {
+        install();
+        let lost = |link: &str, body: &str, curve: &str| solidcraft_engine::doc::LostProjection {
+            link: link.into(),
+            what: format!("projected face of {body}"),
+            curves: vec![curve.into()],
+            points: Vec::new(),
+            name: "F2:side:l1".into(),
+            from: Vec::new(),
+        };
+        let lost_error = |n: usize| {
+            let links = [("j1", "Tray", "l1"), ("j2", "Cover", "l2"), ("j3", "Tray", "l3"), ("j4", "Tray", "l4")];
+            let links = links.into_iter().take(n).map(|(link, body, curve)| lost(link, body, curve)).collect();
+            solidcraft_engine::doc::DocError::LostProjections { feature: String::new(), links }
+        };
+        // One, three named, four with the last counted; under a plain name, one holding ": ", and in
+        // the error of a feature built from the sketch.
+        let wrapped = |n: usize| format!("sketch `A: b` failed: {}", lost_error(n).in_feature("A: b"));
+        let cases = [
+            (lost_error(1).in_feature("Outline {1}").to_string(), "Outline {1}", "projected face of Tray (curve l1)"),
+            (lost_error(3).in_feature("Outline {1}").to_string(), "Outline {1}", "projected face of Cover (curve l2)"),
+            (lost_error(4).in_feature("Outline {1}").to_string(), "Outline {1}", "projected face of Cover (curve l2)"),
+            (lost_error(4).in_feature("A: b").to_string(), "A: b", "projected face of Tray (curve l3)"),
+            (wrapped(1), "sketch `A: b` failed: A: b", "projected face of Tray (curve l1)"),
+            (wrapped(4), "sketch `A: b` failed: A: b", "projected face of Tray (curve l3)"),
+        ];
+        for (message, feature, shown) in cases {
+            assert!(!message.contains("F2:side:l1"), "{message}");
+            assert_eq!(Locale::for_language("en").diagnostic(&message), message);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let translated = Locale::for_language(language).diagnostic(&message);
+                assert_ne!(translated, message, "{language}");
+                assert!(translated.contains(feature) && translated.contains(shown), "{language}: {translated}");
+                assert!(!translated.contains(" more"), "the count of the rest is translated too: {language}: {translated}");
+            }
+        }
+    }
+
+    #[test]
+    fn curve_pick_errors_read_in_the_interface_language() {
+        install();
+        let curves = "[\"I43\", \"a39\", \"I44\"]";
+        let missing = format!(
+            "solid.extrude: no profile of Sketch4 is bounded by exactly the curves {curves} (a curve was deleted, or another curve now cuts the region)"
+        );
+        // "Bowl" is a custom name, not SketchN, so it stays exactly as the engine wrote it.
+        let ambiguous =
+            format!("2 profiles of Bowl are bounded by exactly the curves {curves}; add a curve that tells them apart, or pick by index or point");
+        for message in [&missing, &ambiguous] {
+            assert_eq!(Locale::for_language("en").diagnostic(message), *message);
+        }
+        for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let locale = Locale::for_language(language);
+            // Generated names follow the interface; custom names stay; curve ids are never rewritten.
+            let translated_missing = locale.diagnostic(&missing);
+            assert_ne!(translated_missing, missing, "{language}: the refusal must be translated");
+            assert!(!translated_missing.contains("Sketch4"), "{language}: {translated_missing}");
+            assert!(translated_missing.contains(curves) && translated_missing.contains("I43"), "{language}: {translated_missing}");
+
+            let translated_ambiguous = locale.diagnostic(&ambiguous);
+            assert_ne!(translated_ambiguous, ambiguous, "{language}: the refusal must be translated");
+            assert!(translated_ambiguous.contains("Bowl"), "{language}: a custom sketch name is kept");
+            assert!(translated_ambiguous.contains(curves) && translated_ambiguous.contains("I43"), "{language}: {translated_ambiguous}");
+        }
+        // Lookalikes that are not the engine's exact messages stay unchanged.
+        for lookalike in [
+            format!("no profile of Sketch4 is bounded by the curves {curves} (a curve was deleted, or another curve now cuts the region)"),
+            format!("no profile of Sketch4 is bounded by exactly the curves {curves}"),
+            format!("2 profiles of Bowl are bounded by exactly the curves {curves}"),
+        ] {
+            assert_eq!(Locale::for_language("zh").diagnostic(&lookalike), lookalike);
+        }
+    }
+
+    #[test]
+    fn a_profile_pick_with_too_many_curves_reads_in_the_interface_language() {
+        install();
+        let message = format!("solid.extrude: {}", solidcraft_engine::doc::WHOLE_PROFILE_TOO_MANY_CURVES);
+        let english = Locale::for_language("en").diagnostic(&message);
+        assert_eq!(english, format!("solid.extrude: {}", Locale::for_language("en").text("diagnostic.whole_profile_too_many_curves")));
+        assert!(english.contains("Pick fewer profiles"), "{english}");
+        for language in ["ar", "de", "he", "ja", "ko", "pt-BR", "vi", "zh"] {
+            let translated = Locale::for_language(language).diagnostic(&message);
+            assert!(translated.starts_with("solid.extrude: "), "{language}: {translated}");
+            assert_ne!(translated, english, "{language}: the refusal must be translated");
+        }
+    }
+
     /// English first, then by id, so adding a locale edits only its own line.
     #[test]
     fn locales_are_listed_english_first_then_by_id() {
@@ -476,6 +1357,62 @@ mod tests {
         assert_eq!(uk.text("ui.design_properties.organization"), "Organisation");
         assert_eq!(uk.text("ui.preferences"), english.text("ui.preferences"));
         assert_eq!(english.label("Center X"), "Center X");
+    }
+
+    /// English is in US spelling (#9194, #13470): no message spells a word the British way,
+    /// and English (UK) still reads the ones it changed in British spelling.
+    #[test]
+    fn english_messages_are_in_us_spelling() {
+        install();
+        // Names keep their own spelling: a font's licence and a filament's colour name.
+        let names = ["Ubuntu Font Licence", "ABS - Grey"];
+        let british = [
+            "centre",
+            "centres",
+            "centred",
+            "colour",
+            "colours",
+            "coloured",
+            "moulding",
+            "modelling",
+            "labelled",
+            "behaviour",
+            "cancelled",
+            "towards",
+            "favourite",
+            "licence",
+            "neighbouring",
+            "millimetres",
+            "modelled",
+            "moulded",
+            "cancelling",
+            "aluminium",
+            "summarises",
+            "recolour",
+            "cancellable",
+        ];
+        let mut found = Vec::new();
+        solidcraft_ui_text::each_english_message(|id, text| {
+            let mut rest = text.to_string();
+            for name in names {
+                rest = rest.replace(name, "");
+            }
+            let words = rest.split(|c: char| !c.is_ascii_alphabetic()).map(str::to_ascii_lowercase);
+            if let Some(word) = words.into_iter().find(|w| british.contains(&w.as_str())) {
+                found.push(format!("{id}: {word}"));
+            }
+        });
+        assert!(found.is_empty(), "British spelling in English: {found:#?}");
+        let uk = Locale::for_language("en-GB");
+        assert_eq!(
+            Locale::for_language("en").text("help.sketch.circle.center"),
+            "Draws a circle from its center and its diameter. Use it for holes, bosses and other round features whose center is known."
+        );
+        assert_eq!(
+            uk.text("help.sketch.circle.center"),
+            "Draws a circle from its centre and its diameter. Use it for holes, bosses and other round features whose centre is known."
+        );
+        assert!(uk.text("refused.face_flat").contains("modelling"), "{}", uk.text("refused.face_flat"));
     }
 
     /// A new design's name, `Untitled`, is a default name like `Sketch1`: it shows translated
@@ -546,7 +1483,7 @@ mod tests {
             wanted.push(section.tab);
             wanted.push(section.panel);
         }
-        for spec in solidcraft_engine::command_specs() {
+        for spec in solidcraft_engine_app::command_specs() {
             wanted.push(spec.tab);
             wanted.push(spec.panel);
         }
@@ -567,7 +1504,8 @@ mod tests {
     fn every_command_label_is_in_the_english_catalog() {
         install();
         let texts = english_texts();
-        let mut untranslated: Vec<&str> = solidcraft_engine::command_specs().iter().map(|c| c.label).filter(|label| !texts.contains(label)).collect();
+        let mut untranslated: Vec<&str> =
+            solidcraft_engine_app::command_specs().iter().map(|c| c.label).filter(|label| !texts.contains(label)).collect();
         untranslated.sort_unstable();
         untranslated.dedup();
         assert!(
@@ -633,30 +1571,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn direct_ui_message_ids_exist_in_english_catalog() {
-        install();
-        // Catch a misspelled key before it is shown verbatim in the UI. Engine-table labels
-        // deliberately use the separate label adapter and fall back to their source text.
-        for source in [
-            include_str!("toolbar.rs"),
-            include_str!("prefs.rs"),
-            include_str!("documents.rs"),
-            include_str!("dialogs.rs"),
-            include_str!("browser.rs"),
-            include_str!("sketch_palette.rs"),
-            include_str!("design_properties.rs"),
-            include_str!("home.rs"),
-        ] {
-            for call in [".tr(\"", "i18n::tr(\"", "i18n::format(\"", "ui_text::tr(\"", "ui_text::format(\""] {
-                for tail in source.split(call).skip(1) {
-                    let id = tail.split('"').next().unwrap();
-                    assert!(ENGLISH.messages().contains_key(id), "missing English message: {id}");
-                }
-            }
-        }
-    }
-
     /// `label()` resolves a literal by its English text (or, failing that, an id); `text()` only
     /// by id. A literal neither reaches is shown verbatim in every locale and nothing fails, so
     /// every label and id literal the UI passes is read from the source and checked against the
@@ -664,6 +1578,50 @@ mod tests {
     /// escapes and test modules are handled, and calls inside macros count too. UI-kit calls that
     /// translate their label themselves (`row`, imported as `form_row`, and the rest of
     /// `KIT_CALLS`) are read at the same argument positions the kit translates.
+    /// A command's label comes from its own entry, in every language (#20610). The English
+    /// text of a command's label can be the text of other entries too ("Export": the
+    /// command, the start page's button and two of Preferences'; "Ground": the command and
+    /// a render scene's floor), and the label adapter takes one of them by id order, so the
+    /// Spanish Export command read "Exportar perfil". For every command with an entry of
+    /// its own (`cmd.<id>`, or with its dots as underscores) whose English text is the
+    /// command's label, and every language that has that entry, `command` gives that
+    /// entry's text; a command without one, a label shown in a command's place and an id
+    /// that is no command's go by the label as before.
+    #[test]
+    fn a_command_is_labelled_from_its_own_entry_in_every_language() {
+        install();
+        let english = ENGLISH.messages();
+        let own_entry = |id: &str, label: &str| {
+            [format!("cmd.{id}"), format!("cmd.{}", id.replace('.', "_"))].into_iter().find(|key| english.get(key).is_some_and(|text| text == label))
+        };
+        let commands = solidcraft_engine_app::command_specs();
+        let mut told_apart = Vec::new();
+        for catalog in LOCALES {
+            let locale = Locale::new(catalog);
+            for command in &commands {
+                match own_entry(command.id, command.label).filter(|key| catalog.messages().contains_key(key)) {
+                    Some(key) => {
+                        assert_eq!(locale.command(command.id, command.label), locale.text(&key), "{}: {}", catalog.id, command.id);
+                        if locale.label(command.label) != locale.text(&key) {
+                            told_apart.push((catalog.id, command.id));
+                        }
+                    }
+                    None => assert_eq!(locale.command(command.id, command.label), locale.label(command.label), "{}: {}", catalog.id, command.id),
+                }
+            }
+        }
+        // the reported one, and that it is not the only one
+        assert!(told_apart.contains(&("es", "file.export")), "{told_apart:?}");
+        assert!(told_apart.len() > 100, "{}", told_apart.len());
+        let spanish = Locale::for_language("es");
+        assert_eq!(spanish.command("file.export", "Export"), "Exportar");
+        assert_eq!(spanish.command("occurrence.ground", "Ground"), "Fijar");
+        assert_eq!(spanish.command("file.export", "Preferences"), spanish.label("Preferences"));
+        assert_eq!(spanish.command("no.such_command", "Export"), spanish.label("Export"));
+        let _spanish = scope("es");
+        assert_eq!(solidcraft_ui_text::tr_command("file.export", "Export"), "Exportar");
+    }
+
     #[test]
     fn english_only_render_aliases_do_not_hide_existing_label_translations() {
         install();
@@ -686,6 +1644,71 @@ mod tests {
         }
     }
 
+    /// The weld panel reads its words by their ids. Many of their English texts are also the
+    /// labels of commands and dialogs ("Fillet", "Arc", "Hole"), and as the later ids they took
+    /// those labels' place: the Japanese Fillet command read 「すみ肉」, the fillet weld (#24054),
+    /// and the German Arc tool "Lichtbogen", a welding arc. In every language a label shared
+    /// with the weld panel reads as one of its other entries.
+    #[test]
+    fn weld_panel_words_do_not_replace_the_labels_they_share() {
+        install();
+        let english = ENGLISH.messages();
+        let is_weld = |id: &str| id.starts_with("ui.weld.");
+        let mut shared: std::collections::BTreeMap<&str, (&str, Vec<&str>)> = std::collections::BTreeMap::new();
+        for (id, text) in english.iter().filter(|(id, text)| is_weld(id) && !text.contains('{')) {
+            let others: Vec<&str> = english.iter().filter(|(other, t)| *t == text && !is_weld(other)).map(|(other, _)| other.as_str()).collect();
+            if !others.is_empty() {
+                shared.entry(text.as_str()).or_insert((id.as_str(), others));
+            }
+        }
+        assert!(shared.len() > 40, "{}", shared.len());
+        for catalog in LOCALES {
+            let locale = Locale::new(catalog);
+            for (text, (weld_id, others)) in &shared {
+                let label = locale.label(text);
+                assert!(
+                    others.iter().any(|other| locale.text(other) == label),
+                    "{}: {text:?} reads {label:?}, the weld panel's {weld_id}",
+                    catalog.id
+                );
+            }
+        }
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.label("Fillet"), "フィレット");
+        assert_eq!(japanese.command("solid.fillet", "Fillet"), "フィレット");
+        let german = Locale::for_language("de");
+        assert_eq!(german.label("Arc"), german.text("ui.arc"));
+        assert_ne!(german.label("Arc"), german.text("ui.weld.process.group.arc"));
+        // the weld panel itself still reads its own words
+        assert_eq!(japanese.text("ui.weld.type.fillet"), "すみ肉");
+    }
+
+    /// Narrow panel-specific keys read by id must not override generic English-text labels
+    /// (Close, Web, Frame, Layout, Update), and sheet-metal flange bend direction keeps its
+    /// own message separate from fillet turns.
+    #[test]
+    fn narrow_panel_words_do_not_replace_generic_labels() {
+        install();
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.label("Close"), japanese.text("ui.close"));
+        assert_ne!(japanese.label("Close"), japanese.text("ui.fit_close"));
+        assert_eq!(japanese.label("Web"), japanese.text("cmd.solid_web"));
+        assert_ne!(japanese.label("Web"), japanese.text("ui.cell_grid.web"));
+        assert_eq!(japanese.label("Frame"), japanese.text("render.ribbon_frame"));
+        assert_ne!(japanese.label("Frame"), japanese.text("ui.properties.frame"));
+        assert_ne!(japanese.label("Frame"), japanese.text("render.stage_frame"));
+        assert_eq!(japanese.label("Layout"), japanese.text("app_bar.layout"));
+        assert_ne!(japanese.label("Layout"), japanese.text("ui.tab_slot.layout"));
+        assert_eq!(japanese.label("Update"), japanese.text("plugin_update.update"));
+        assert_ne!(japanese.label("Update"), japanese.text("update.button"));
+        // Each narrow key still translates when read by its own id.
+        assert_eq!(japanese.text("ui.fit_close"), "1級（小）");
+        assert_eq!(japanese.text("ui.cell_grid.web"), "壁の厚さ");
+        assert_eq!(japanese.text("ui.properties.frame"), "基準座標系");
+        assert_eq!(japanese.text("sheet.flange.turn_direction"), "曲げ方向");
+        assert_eq!(Locale::for_language("en").text("sheet.flange.turn_direction"), "Turns");
+    }
+
     /// "Quantity" is the number of instances in the pattern dialogs and the plotted value in the
     /// motion study (#6538): each meaning has its own entry, and the label is the count.
     #[test]
@@ -702,6 +1725,38 @@ mod tests {
         assert_eq!(Locale::for_language("en").label("motion.plot_quantity"), "Quantity");
     }
 
+    /// A catalog's table reads as its JSON does, in every language, whether a message is named
+    /// by its id or by its place: the text as it is shown (a right-to-left catalog's in display
+    /// order), and English where the language lacks it.
+    #[test]
+    fn a_table_reads_as_the_json_it_was_made_from_in_every_language() {
+        install();
+        let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
+        let mut read = 0;
+        for catalog in solidcraft_ui_text::locales() {
+            let json: Messages = serde_json::from_str(catalog.source).unwrap();
+            assert!(!json.is_empty(), "{}", catalog.id);
+            let right_to_left = json.values().any(|text| solidcraft_ui_text::bidi::has_rtl(text));
+            let locale = Locale::for_language(catalog.id);
+            for (id, source) in &english {
+                let own =
+                    json.get(id).map(|text| if right_to_left { solidcraft_ui_text::bidi::visual_template(text).into_owned() } else { text.clone() });
+                let expected = own.as_deref().unwrap_or(source);
+                assert_eq!(locale.text(id), expected, "{}: {id}", catalog.id);
+                assert_eq!(locale.message(solidcraft_ui_text::Msg::of(id).unwrap()), expected, "{}: {id}", catalog.id);
+                read += 1;
+            }
+        }
+        assert!(read > 200_000, "{read} messages read");
+        assert!(solidcraft_ui_text::Msg::of("ui.no_such_message").is_none());
+        // `msg!` names the same message, and fills it by the names, in any order.
+        let japanese = Locale::for_language("ja");
+        assert_eq!(japanese.message(msg!("ui.cancel")), japanese.text("ui.cancel"));
+        let _scope = solidcraft_ui_text::scope("ja");
+        assert_eq!(tr!("recovery.days_ago", count = "3"), tr!("recovery.days_ago", count = "3"));
+        assert_eq!(tr!("recovery.restore_row", when = "today", name = "Plate"), tr!("recovery.restore_row", name = "Plate", when = "today"));
+    }
+
     #[test]
     fn every_ui_label_literal_reaches_an_english_catalog_entry() {
         install();
@@ -711,6 +1766,8 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         source_files(&root, &mut files);
+        // The UI kit and its components, which SolidCraft mounts as `crate::ui_kit`.
+        source_files(&crate::test_support::kit_src(), &mut files);
         files.sort();
         let sources: Vec<(std::path::PathBuf, String)> =
             files.into_iter().map(|path| (path.clone(), std::fs::read_to_string(&path).unwrap())).collect();
@@ -805,8 +1862,8 @@ mod tests {
             ] {
                 assert_ne!(locale.text(id), Locale::for_language("en").text(id), "{language}: {id}");
             }
-            let session = solidcraft_engine::Session::default();
-            for command in solidcraft_engine::command_specs().into_iter().filter(|c| c.planned.is_some() && crate::workspace::render_tab(c.tab)) {
+            let session = solidcraft_engine_app::session();
+            for command in solidcraft_engine_app::command_specs().into_iter().filter(|c| c.planned.is_some() && crate::workspace::render_tab(c.tab)) {
                 assert_ne!(locale.label(command.label), command.label, "{language}: {}", command.id);
                 let reason = command.info(&session).disabled_reason.unwrap();
                 assert_ne!(locale.label(&reason), reason, "{language}: {} reason", command.id);
@@ -876,15 +1933,19 @@ mod tests {
     }
 
     /// The mouse mapping picker shows its preset's help through `tr_label`, which the guard above
-    /// can't see: the text sits in a struct field, not in a call. Each one must be the English text
-    /// of its preset's catalog message, or it stays English in every locale.
+    /// can't see: the text sits in a struct field, not in a call. The picker also needs a
+    /// translated label for each preset.
     #[test]
     fn navigation_preset_help_reaches_the_catalog() {
         install();
         let english = Locale::for_language("en");
+        let mut labels = std::collections::BTreeSet::new();
         for preset in crate::prefs::NAV_PRESETS {
             let id = format!("nav.{}.help", preset.id);
             assert_eq!(english.text(&id), preset.help, "{id}");
+            let label = english.text(preset.label_id);
+            assert_ne!(label, preset.label_id, "missing label for {}", preset.id);
+            assert!(labels.insert(label), "duplicate preset label: {label}");
         }
     }
 
@@ -894,7 +1955,7 @@ mod tests {
         let _scope = scope("ja");
         let message = "there is no sheet metal body: start one with Flange > Base, or turn a plate into sheet metal with Convert to Sheet Metal (pick its large flat face)";
         let error = format!("invalid parameters for `sheet.flange`: {message}");
-        let translated = tr("sheet.no_body");
+        let translated = tr_by_id("sheet.no_body");
         assert_ne!(translated, "sheet.no_body");
         assert_ne!(translated, message);
         assert_eq!(crate::friendly_error("sheet.flange", &error), format!("{}: {translated}", tr_label("Flange")));
@@ -948,14 +2009,14 @@ mod tests {
         assert_eq!(it.dynamic("4 degrees of freedom"), "4 gradi di libertà");
         assert_eq!(it.given_name("Fillet"), "Fillet");
         assert_eq!(it.label("solid.extrude"), "solid.extrude");
-        assert_eq!(it.format("document.save_changes", &[("name", "Staffa {v2}")]), "Salvare le modifiche a Staffa {v2}?");
+        assert_eq!(tr!(it, "document.save_changes", name = "Staffa {v2}"), "Salvare le modifiche a Staffa {v2}?");
         // The bottom command-line hint retired with that surface. A live save prompt
         // still proves that a substituted value keeps literal JSON braces intact.
         assert_eq!(
-            it.format("document.save_changes", &[("name", "solid.extrude {\"distance\": 20}")]),
+            tr!(it, "document.save_changes", name = "solid.extrude {\"distance\": 20}"),
             "Salvare le modifiche a solid.extrude {\"distance\": 20}?"
         );
-        assert_eq!(it.format("ui.browser_bodies_other", &[("count", "2")]), "2 corpi");
+        assert_eq!(tr!(it, "ui.browser_bodies_other", count = "2"), "2 corpi");
     }
 
     /// Stable IDs and source labels share the same translations. A broken ID must not
@@ -1016,10 +2077,15 @@ mod tests {
         assert_eq!(ja.dynamic("Sketch1"), "スケッチ1");
         assert_eq!(ja.dynamic("Body2"), "ボディ2");
         assert_eq!(ja.dynamic("Component12"), "コンポーネント12");
+        assert_eq!(ja.dynamic("Body1 (1)"), "ボディ1（1）");
+        assert_eq!(ja.dynamic("Sketch2 (3)"), "スケッチ2（3）");
+        assert_eq!(ja.given_name("My part (1)"), "My part (1)", "a custom name stays as it is");
         assert_eq!(ja.dynamic("Units: mm"), "単位: mm");
         assert_eq!(ja.dynamic("Precision: 3"), "精度: 3");
         assert_eq!(ja.dynamic("Parameters (5)"), "パラメータ (5)");
         assert_eq!(ja.dynamic("4 degrees of freedom"), "自由度 4");
+        assert_eq!(ja.dynamic("Section 2"), "断面 2");
+        assert_eq!(ja.dynamic("Section View"), ja.label("Section View"), "a label, not a numbered section plane");
         assert_eq!(ja.dynamic("Sketch of bracket"), "Sketch of bracket");
         assert_eq!(Locale::for_language("en").dynamic("Sketch1"), "Sketch1");
     }
@@ -1047,7 +2113,7 @@ mod tests {
         assert_eq!(es.label("Extrude"), "Extruir");
         assert_eq!(es.label("Fillet"), "Redondeo");
         assert_eq!(es.dynamic("Sketch1"), "Boceto1");
-        assert_eq!(es.format("document.save_changes", &[("name", "Pieza")]), "¿Guardar los cambios de Pieza?");
+        assert_eq!(tr!(es, "document.save_changes", name = "Pieza"), "¿Guardar los cambios de Pieza?");
     }
 
     #[test]
@@ -1060,8 +2126,8 @@ mod tests {
         assert_eq!(ko.label("Extrude"), "돌출");
         assert_eq!(ko.label("CREATE SKETCH"), "스케치 만들기");
         assert_eq!(ko.label("NonExistentKey"), "NonExistentKey");
-        assert_eq!(ko.format("document.save_changes", &[("name", "My {design}")]), "My {design}의 변경 사항을 저장하시겠습니까?");
-        assert_eq!(ko.format("dialog.selected_count", &[("count", "2")]), "↖ 2개 선택됨");
+        assert_eq!(tr!(ko, "document.save_changes", name = "My {design}"), "My {design}의 변경 사항을 저장하시겠습니까?");
+        assert_eq!(tr!(ko, "dialog.selected_count", count = "2"), "↖ 2개 선택됨");
         assert_eq!(ko.dynamic("Sketch1"), "스케치1");
         assert_eq!(ko.dynamic("Body2"), "바디2");
         assert_eq!(ko.dynamic("Component12"), "컴포넌트12");
@@ -1081,8 +2147,8 @@ mod tests {
         assert_eq!(ms.text("ui.preferences"), "Tetapan");
         assert_eq!(ms.label("Extrude"), "Semperit");
         assert_eq!(ms.label("CREATE SKETCH"), "CIPTA LAKARAN");
-        assert_eq!(ms.format("document.save_changes", &[("name", "My {design}")]), "Simpan perubahan pada My {design}?");
-        assert_eq!(ms.format("dialog.selected_count", &[("count", "2")]), "↖ 2 dipilih");
+        assert_eq!(tr!(ms, "document.save_changes", name = "My {design}"), "Simpan perubahan pada My {design}?");
+        assert_eq!(tr!(ms, "dialog.selected_count", count = "2"), "↖ 2 dipilih");
         assert_eq!(ms.dynamic("Sketch1"), "Lakaran1");
         assert_eq!(ms.dynamic("Body2"), "Jasad2");
         assert_eq!(ms.dynamic("Component12"), "Komponen12");
@@ -1104,8 +2170,8 @@ mod tests {
         assert_eq!(ru.label("Extrude"), "Выдавливание");
         assert_eq!(ru.label("CREATE SKETCH"), "СОЗДАТЬ ЭСКИЗ");
         assert_eq!(ru.label("NonExistentKey"), "NonExistentKey");
-        assert_eq!(ru.format("document.save_changes", &[("name", "My {design}")]), "Сохранить изменения в My {design}?");
-        assert_eq!(ru.format("dialog.selected_count", &[("count", "2")]), "↖ Выбрано: 2");
+        assert_eq!(tr!(ru, "document.save_changes", name = "My {design}"), "Сохранить изменения в My {design}?");
+        assert_eq!(tr!(ru, "dialog.selected_count", count = "2"), "↖ Выбрано: 2");
         assert_eq!(ru.dynamic("Sketch1"), "Эскиз1");
         assert_eq!(ru.dynamic("Body2"), "Тело2");
         assert_eq!(ru.dynamic("Component12"), "Компонент12");
@@ -1128,8 +2194,8 @@ mod tests {
         assert_eq!(fr.label("CREATE SKETCH"), "CRÉER UNE ESQUISSE");
         assert_eq!(fr.label("NonExistentKey"), "NonExistentKey");
         // French puts a no-break space before the two-part punctuation marks.
-        assert_eq!(fr.format("document.save_changes", &[("name", "My {design}")]), "Enregistrer les modifications de My {design}\u{a0}?");
-        assert_eq!(fr.format("dialog.selected_count", &[("count", "2")]), "↖ 2 sélectionné(s)");
+        assert_eq!(tr!(fr, "document.save_changes", name = "My {design}"), "Enregistrer les modifications de My {design}\u{a0}?");
+        assert_eq!(tr!(fr, "dialog.selected_count", count = "2"), "↖ 2 sélectionné(s)");
         assert_eq!(fr.dynamic("Sketch1"), "Esquisse1");
         assert_eq!(fr.dynamic("Body2"), "Corps2");
         assert_eq!(fr.dynamic("Component12"), "Composant12");
@@ -1141,14 +2207,86 @@ mod tests {
     }
 
     #[test]
+    fn default_feature_names_localize_across_locales_while_custom_names_stay_verbatim() {
+        install();
+        let fr = Locale::for_language("fr");
+        for (raw, want) in [
+            ("Sketch1", "Esquisse1"),
+            ("Extrude1", "Extrusion1"),
+            ("Chamfer1", "Chanfrein1"),
+            ("Chamfer2", "Chanfrein2"),
+            ("Fillet1", "Congé1"),
+            ("Revolve1", "Révolution1"),
+            ("Hole1", "Perçage1"),
+            ("Box1", "Boîte1"),
+            ("Cylinder1", "Cylindre1"),
+            ("Sphere1", "Sphère1"),
+            ("RectangularPattern1", "Répétition rectangulaire1"),
+            ("Mirror1", "Symétrie1"),
+            ("Plane1", "Plan1"),
+        ] {
+            assert_eq!(fr.given_name(raw), want, "fr: {raw}");
+        }
+        // User-renamed features (without the auto-generated `<Prefix><digits>` pattern) stay verbatim.
+        for custom in ["CustomBox", "Boss", "Fillet", "Extrude 1", "Chamfer_top", "Sketch of bracket"] {
+            assert_eq!(fr.given_name(custom), custom, "fr custom: {custom}");
+        }
+        // German separates default numbers with a space, matching `browser.sketch_name`.
+        let de = Locale::for_language("de");
+        assert_eq!(de.given_name("Extrude1"), "Extrudieren 1");
+        assert_eq!(de.given_name("Chamfer2"), "Abschrägen 2");
+        // Japanese and RTL locales format default feature names cleanly.
+        assert_eq!(Locale::for_language("ja").given_name("Extrude1"), "押し出し1");
+        assert_eq!(Locale::for_language("ar").given_name("Extrude1"), "1 بثق");
+        assert_eq!(Locale::for_language("he").given_name("Extrude1"), "1שליפה");
+        // English preserves raw default names verbatim.
+        for en_id in ["en", "en-GB"] {
+            let en = Locale::for_language(en_id);
+            for raw in ["Sketch1", "Extrude1", "Chamfer1", "CapturePosition1"] {
+                assert_eq!(en.given_name(raw), raw, "{en_id}: {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn feature_name_keys_exist_in_english_and_french_without_placeholders() {
+        install();
+        let english = ENGLISH.messages();
+        let french = FRENCH.messages();
+        for &kind in solidcraft_engine::doc::DefaultFeatureKind::ALL {
+            let prefix = kind.prefix();
+            if kind == solidcraft_engine::doc::DefaultFeatureKind::Sketch {
+                assert_eq!(kind.message_id(), "browser.sketch_name");
+            } else {
+                assert_eq!(kind.message_id(), format!("feature_name.{prefix}"));
+            }
+            if let Some(id) = kind.fallback_ui_id() {
+                assert!(id.contains('.'), "expected message key for {prefix}, got literal {id:?}");
+                let text = english.get(id).unwrap_or_else(|| panic!("missing English key {id} for {prefix}"));
+                assert!(!text.contains('{'), "unexpected placeholder in {id}: {text}");
+                assert!(french.contains_key(id), "missing French key {id} for {prefix}");
+            }
+        }
+        // Catalogs shipping `#23850`'s `feature_name.<Prefix>` messages take priority over fallback keys.
+        static WITH_FEATURE_NAMES: Catalog = Catalog::new(
+            "test-fr",
+            "Test FR",
+            r#"{"browser.sketch_name":"Esquisse{number}","feature_name.Groove":"Rainure{number}","feature_name.Draft":"Dépouille {number}","ui.extrude":"Extrusion"}"#,
+        );
+        let locale = Locale::new(&WITH_FEATURE_NAMES);
+        assert_eq!(locale.given_name("Groove2"), "Rainure2");
+        assert_eq!(locale.given_name("Draft1"), "Dépouille 1");
+    }
+
+    #[test]
     fn turkish_catalog_is_registered_and_translates_keys() {
         install();
         let tr = Locale::for_language("tr");
         assert_eq!(tr.name(), "Türkçe");
         assert!(is_supported("tr"));
         assert_eq!(tr.text("ui.preferences"), "Ayarlar");
-        assert_eq!(tr.format("document.save_changes", &[("name", "My {design}")]), "My {design} içindeki değişiklikler kaydedilsin mi?");
-        assert_eq!(tr.format("dialog.selected_count", &[("count", "2")]), "↖ 2 seçildi");
+        assert_eq!(tr!(tr, "document.save_changes", name = "My {design}"), "My {design} içindeki değişiklikler kaydedilsin mi?");
+        assert_eq!(tr!(tr, "dialog.selected_count", count = "2"), "↖ 2 seçildi");
         assert_eq!(tr.label("NonExistentKey"), "NonExistentKey");
     }
 
@@ -1159,8 +2297,22 @@ mod tests {
         assert_eq!(pt.name(), "Português (Brasil)");
         assert!(is_supported("pt-BR"));
         assert_eq!(pt.text("ui.preferences"), "Preferências");
-        assert_eq!(pt.format("document.save_changes", &[("name", "My {design}")]), "Salvar as alterações em My {design}?");
-        assert_eq!(pt.format("dialog.selected_count", &[("count", "2")]), "↖ 2 selecionados");
+        assert_eq!(tr!(pt, "document.save_changes", name = "My {design}"), "Salvar as alterações em My {design}?");
+        assert_eq!(tr!(pt, "dialog.selected_count", count = "2"), "↖ 2 selecionados");
+        assert_eq!(pt.label("NonExistentKey"), "NonExistentKey");
+    }
+
+    #[test]
+    fn european_portuguese_catalog_is_registered_and_translates_keys() {
+        install();
+        let pt = Locale::for_language("pt-PT");
+        assert_eq!(pt.name(), "Português (Portugal)");
+        assert!(is_supported("pt-PT"));
+        assert_eq!(pt.text("ui.preferences"), "Preferências");
+        assert_eq!(pt.text("ui.save"), "Guardar");
+        assert_eq!(pt.text("ui.file"), "Ficheiro");
+        assert_eq!(tr!(pt, "document.save_changes", name = "My {design}"), "Guardar as alterações em My {design}?");
+        assert_eq!(tr!(pt, "dialog.selected_count", count = "2"), "↖ 2 selecionados");
         assert_eq!(pt.label("NonExistentKey"), "NonExistentKey");
     }
 
@@ -1183,7 +2335,7 @@ mod tests {
         assert_eq!(ar.text("ui.new_design"), "جديد تصميم");
         assert_eq!(ar.dynamic("Units: mm"), "mm :الوحدات");
         assert_eq!(ar.dynamic("Sketch1"), "1 رسم");
-        let saved = ar.format("document.save_changes", &[("name", "Bracket")]);
+        let saved = tr!(ar, "document.save_changes", name = "Bracket");
         assert!(saved.starts_with("؟Bracket "), "{saved}");
         let english: Messages = serde_json::from_str(ENGLISH.source).unwrap();
         for id in english.keys() {
@@ -1207,7 +2359,7 @@ mod tests {
         assert_eq!(he.dynamic("Sketch1"), "1סקיצה");
         assert_eq!(he.dynamic("Units: mm"), "mm :יחידות");
         assert_eq!(he.dynamic("Parameters (5)"), "(5) פרמטרים");
-        assert_eq!(he.format("document.save_changes", &[("name", "My {design}")]), "?My {design}ב־ השינויים את לשמור");
+        assert_eq!(tr!(he, "document.save_changes", name = "My {design}"), "?My {design}ב־ השינויים את לשמור");
         assert_eq!(he.given_name("Sketch of bracket"), "Sketch of bracket");
         assert_eq!(he.label("NonExistentKey"), "NonExistentKey");
         // No directional control characters reach egui, which would draw them as boxes.
@@ -1228,8 +2380,8 @@ mod tests {
         assert_eq!(gl.name(), "Galego");
         assert!(is_supported("gl"));
         assert_eq!(gl.text("ui.preferences"), "Preferencias");
-        assert_eq!(gl.format("document.save_changes", &[("name", "My {design}")]), "Gardar os cambios en My {design}?");
-        assert_eq!(gl.format("dialog.selected_count", &[("count", "2")]), "↖ 2 seleccionados");
+        assert_eq!(tr!(gl, "document.save_changes", name = "My {design}"), "Gardar os cambios en My {design}?");
+        assert_eq!(tr!(gl, "dialog.selected_count", count = "2"), "↖ 2 seleccionados");
         assert_eq!(gl.label("Fillet"), "Arredondamento");
         assert_eq!(gl.label("NonExistentKey"), "NonExistentKey");
     }
@@ -1241,8 +2393,8 @@ mod tests {
         assert_eq!(fi.name(), "Suomi");
         assert!(is_supported("fi"));
         assert_eq!(fi.text("ui.preferences"), "Asetukset");
-        assert_eq!(fi.format("document.save_changes", &[("name", "My {design}")]), "Tallennetaanko muutokset tiedostoon My {design}?");
-        assert_eq!(fi.format("dialog.selected_count", &[("count", "2")]), "↖ 2 valittu");
+        assert_eq!(tr!(fi, "document.save_changes", name = "My {design}"), "Tallennetaanko muutokset tiedostoon My {design}?");
+        assert_eq!(tr!(fi, "dialog.selected_count", count = "2"), "↖ 2 valittu");
         assert_eq!(fi.label("Fillet"), "Pyöristys");
         assert_eq!(fi.label("NonExistentKey"), "NonExistentKey");
     }
@@ -1257,8 +2409,8 @@ mod tests {
         assert_eq!(uk.label("Extrude"), "Видавлювання");
         assert_eq!(uk.label("CREATE SKETCH"), "СТВОРИТИ ЕСКІЗ");
         assert_eq!(uk.label("NonExistentKey"), "NonExistentKey");
-        assert_eq!(uk.format("document.save_changes", &[("name", "My {design}")]), "Зберегти зміни в My {design}?");
-        assert_eq!(uk.format("dialog.selected_count", &[("count", "2")]), "↖ Вибрано: 2");
+        assert_eq!(tr!(uk, "document.save_changes", name = "My {design}"), "Зберегти зміни в My {design}?");
+        assert_eq!(tr!(uk, "dialog.selected_count", count = "2"), "↖ Вибрано: 2");
         assert_eq!(uk.dynamic("Sketch1"), "Ескіз1");
         assert_eq!(uk.dynamic("Body2"), "Тіло2");
         assert_eq!(uk.dynamic("Component12"), "Компонент12");
@@ -1279,8 +2431,8 @@ mod tests {
         assert_eq!(vi.label("Extrude"), "Đùn khối");
         assert_eq!(vi.label("CREATE SKETCH"), "TẠO PHÁC THẢO");
         assert_eq!(vi.label("NonExistentKey"), "NonExistentKey");
-        assert_eq!(vi.format("document.save_changes", &[("name", "My {design}")]), "Lưu các thay đổi đối với My {design}?");
-        assert_eq!(vi.format("dialog.selected_count", &[("count", "2")]), "↖ 2 đã chọn");
+        assert_eq!(tr!(vi, "document.save_changes", name = "My {design}"), "Lưu các thay đổi đối với My {design}?");
+        assert_eq!(tr!(vi, "dialog.selected_count", count = "2"), "↖ 2 đã chọn");
         assert_eq!(vi.dynamic("Sketch1"), "Phác thảo1");
         assert_eq!(vi.dynamic("Body2"), "Thân khối2");
         assert_eq!(vi.dynamic("Component12"), "Cụm chi tiết12");
@@ -1291,6 +2443,22 @@ mod tests {
         assert_eq!(vi.dynamic("Sketch of bracket"), "Sketch of bracket");
     }
 
+    /// Serbian in Latin script is built from the Cyrillic catalog, so it has every message the
+    /// Cyrillic one has, in Latin letters only, with Lj, Nj and Dž in capitals inside capitals.
+    #[test]
+    fn serbian_latin_is_the_cyrillic_catalog_transliterated() {
+        install();
+        let cyrillic: Messages = serde_json::from_str(SERBIAN.source).unwrap();
+        let latin: Messages = serde_json::from_str(SERBIAN_LATIN.source).unwrap();
+        assert_eq!(cyrillic.keys().collect::<Vec<_>>(), latin.keys().collect::<Vec<_>>());
+        let cyrillic_left: Vec<&String> = latin.values().filter(|text| text.chars().any(|c| ('\u{400}'..='\u{4ff}').contains(&c))).collect();
+        assert!(cyrillic_left.is_empty(), "Cyrillic left in sr-Latn: {cyrillic_left:?}");
+        let sr = Locale::for_language("sr-Latn");
+        assert_eq!(sr.text("ui.shell"), "Ljuska");
+        assert_eq!(sr.text("ui.heading_shell"), "LJUSKA");
+        assert_eq!(sr.text("ui.tab_manage"), "Upravljanje");
+    }
+
     #[test]
     fn new_languages_translate_keys_labels_and_default_names() {
         install();
@@ -1298,13 +2466,15 @@ mod tests {
             ("bs", "Bosanski", "Postavke", "Ekstrudiraj", "Skica1", "Sačuvati promjene u My {design}?"),
             ("hr", "Hrvatski", "Postavke", "Ekstrudiraj", "Skica1", "Spremiti promjene u My {design}?"),
             ("sr", "Српски", "Подешавања", "Екструдирај", "Скица1", "Сачувати промене у My {design}?"),
+            ("sr-Latn", "Srpski (latinica)", "Podešavanja", "Ekstrudiraj", "Skica1", "Sačuvati promene u My {design}?"),
             ("ka", "ქართული", "პარამეტრები", "ამოწევა", "ესკიზი1", "შევინახოთ ცვლილებები My {design}-ში?"),
+            ("lv", "Latviešu", "Iestatījumi", "Izspiešana", "Skice1", "Saglabāt izmaiņas failā My {design}?"),
             ("hu", "Magyar", "Beállítások", "Kihúzás", "Vázlat1", "Menti a(z) My {design} módosításait?"),
             ("id", "Bahasa Indonesia", "Preferensi", "Ekstrusi", "Sketsa1", "Simpan perubahan ke My {design}?"),
             ("nl", "Nederlands", "Voorkeuren", "Extruderen", "Schets1", "Wijzigingen in My {design} opslaan?"),
             ("ro", "Română", "Preferințe", "Extrudare", "Schița1", "Salvați modificările în My {design}?"),
             ("sv", "Svenska", "Inställningar", "Extrudera", "Skiss1", "Spara ändringar i My {design}?"),
-            ("zh-TW", "繁體中文", "首選項", "拉伸", "草圖1", "儲存對 My {design} 的更改？"),
+            ("zh-TW", "繁體中文", "偏好設置", "拉伸", "草圖1", "儲存對 My {design} 的更改？"),
         ] {
             let locale = Locale::for_language(id);
             assert_eq!(locale.name(), name);
@@ -1312,7 +2482,7 @@ mod tests {
             assert_eq!(locale.text("ui.preferences"), preferences);
             assert_eq!(locale.label("Extrude"), extrude);
             assert_eq!(locale.label("NonExistentKey"), "NonExistentKey");
-            assert_eq!(locale.format("document.save_changes", &[("name", "My {design}")]), save);
+            assert_eq!(tr!(locale, "document.save_changes", name = "My {design}"), save);
             assert_eq!(locale.dynamic("Sketch1"), sketch1);
             assert_eq!(locale.dynamic("Sketch of bracket"), "Sketch of bracket");
         }
@@ -1324,14 +2494,14 @@ mod tests {
         let _english = scope("en");
         {
             let _japanese = scope("ja");
-            assert_eq!(tr("ui.preferences"), "環境設定");
+            assert_eq!(tr_by_id("ui.preferences"), "環境設定");
             {
                 let _nested = scope("en");
-                assert_eq!(tr("ui.preferences"), "Preferences");
+                assert_eq!(tr_by_id("ui.preferences"), "Preferences");
             }
-            assert_eq!(tr("ui.preferences"), "環境設定");
+            assert_eq!(tr_by_id("ui.preferences"), "環境設定");
         }
-        assert_eq!(tr("ui.preferences"), "Preferences");
+        assert_eq!(tr_by_id("ui.preferences"), "Preferences");
     }
 
     /// Every `.rs` file under `dir` except test modules (`*_tests.rs`, `tests.rs`).
@@ -1363,7 +2533,7 @@ mod tests {
 
     /// The kit functions that translate a label or text for display or announcement, read off
     /// `crates/ui-egui/src/ui_kit/`. Not here: the painters that expect an already translated
-    /// string (`caption`, `summary_row`, `list_row`, `panel::header`, `empty_box`, `checkbox`,
+    /// string (`caption`, `list_row`, `panel::header`, `empty_box`, `checkbox`,
     /// `tool_choices`), `segmented` (it measures its options with `tr_label` but paints the raw
     /// option, so a catalog entry could not translate it — a wiring gap of its own) and the
     /// measurement helpers (`metrics::label_width`, `ContentWidth::*`). The `hint` arguments of
@@ -1377,6 +2547,7 @@ mod tests {
         KitCall { name: "hint_row", args: &[1], id: false, trim: &[1] },
         KitCall { name: "text_row", args: &[1], id: false, trim: &[1] },
         KitCall { name: "choice_row", args: &[1, 4], id: false, trim: &[1] },
+        KitCall { name: "action_row", args: &[2], id: false, trim: &[] },
         KitCall { name: "section", args: &[2], id: false, trim: &[] },
         KitCall { name: "section_count", args: &[2], id: false, trim: &[] },
         // fields.rs
@@ -1387,6 +2558,7 @@ mod tests {
         KitCall { name: "search_field", args: &[3], id: false, trim: &[] },
         KitCall { name: "menu_filter", args: &[3], id: false, trim: &[] },
         KitCall { name: "placement_field", args: &[3], id: false, trim: &[] },
+        KitCall { name: "canvas_value_field", args: &[4], id: false, trim: &[] },
         KitCall { name: "library_cell", args: &[3], id: false, trim: &[] },
         // actions.rs
         KitCall { name: "icon_button_at", args: &[3], id: false, trim: &[] },
@@ -1397,6 +2569,7 @@ mod tests {
         KitCall { name: "wide_primary_button", args: &[1], id: false, trim: &[] },
         KitCall { name: "action_menu", args: &[1], id: false, trim: &[] },
         KitCall { name: "compact_button", args: &[2], id: false, trim: &[] },
+        KitCall { name: "compact_toggle", args: &[2], id: false, trim: &[] },
         KitCall { name: "icon_label_button", args: &[1], id: false, trim: &[] },
         KitCall { name: "command_menu_button", args: &[2], id: false, trim: &[] },
         // choice.rs
@@ -1406,6 +2579,7 @@ mod tests {
         KitCall { name: "toggle_icon", args: &[2], id: false, trim: &[] },
         // table.rs
         KitCall { name: "Column::new", args: &[0], id: false, trim: &[] },
+        KitCall { name: "plus_button", args: &[1], id: false, trim: &[] },
         KitCall { name: ".add_prompt", args: &[1, 2], id: false, trim: &[] },
         // every `Window`, `Confirm` and `Panel` action row ends in the kit footer
         KitCall { name: ".actions", args: &[0, 1, 2], id: false, trim: &[] },
@@ -1414,6 +2588,7 @@ mod tests {
         // menu.rs and search.rs; `CommandSearch::heading` passes its label to `tr`, an id.
         KitCall { name: "Menu::heading", args: &[1], id: false, trim: &[] },
         KitCall { name: "MenuItem::new", args: &[1], id: false, trim: &[] },
+        KitCall { name: "button_enabled", args: &[1], id: false, trim: &[] },
         KitCall { name: "CommandSearch::heading", args: &[1], id: true, trim: &[] },
     ];
 
@@ -1431,21 +2606,6 @@ mod tests {
         KitField { owner: "PairButton", field: "label", id: false },
         KitField { owner: "PopupOption", field: "kind", id: false },
         KitField { owner: "WindowPage", field: "label", id: true },
-    ];
-
-    /// A text carrier outside `ui_kit/` that hands its label to the kit: `context_menu::button`
-    /// and `button_enabled` build a `MenuItem`, which draws `tr_label(label)` (menu.rs:210).
-    /// Resolved by the same origin rules as the kit: a `context_menu::…`/`crate::context_menu::…`
-    /// path, a `use` import, or a call inside `context_menu.rs` itself.
-    struct ModuleCall {
-        module: &'static str,
-        name: &'static str,
-        args: &'static [usize],
-    }
-
-    const MODULE_CALLS: &[ModuleCall] = &[
-        ModuleCall { module: "context_menu", name: "button", args: &[1] },
-        ModuleCall { module: "context_menu", name: "button_enabled", args: &[1] },
     ];
 
     /// The kit's modules: only these may sit between `ui_kit` and a translated function in a path.
@@ -1468,11 +2628,10 @@ mod tests {
         globs: Vec<Vec<String>>,
     }
 
-    /// What a name or path resolves to: a kit function, or a text carrier in another module.
+    /// What a name or path resolves to: a kit function.
     #[derive(Clone, Copy)]
     enum Target {
         Kit(&'static str),
-        Module(&'static ModuleCall),
     }
 
     /// What the crate's files say about the kit: the names each file imports from it, and the
@@ -1519,7 +2678,12 @@ mod tests {
         }
 
         fn inside_kit(&self, path: &std::path::Path) -> bool {
-            module_path(path).get(1).is_some_and(|module| module == "ui_kit")
+            let module = module_path(path);
+            module.get(1).is_some_and(|module| module == "ui_kit")
+                && !module.get(2).is_some_and(|name| {
+                    crate::test_support::KIT_COMPONENTS.contains(&name.as_str())
+                        || crate::test_support::KIT_COMPONENTS.contains(&format!("{name}.rs").as_str())
+                })
         }
     }
 
@@ -1527,10 +2691,15 @@ mod tests {
     fn module_path(path: &std::path::Path) -> Vec<String> {
         let mut parts: Vec<String> = path.components().filter_map(|part| part.as_os_str().to_str().map(str::to_string)).collect();
         let start = parts.iter().rposition(|part| part == "src").map_or(0, |at| at + 1);
+        // The kit crate's files sit under `crate::ui_kit`, where SolidCraft mounts the crate.
+        let kit = start >= 2 && parts.get(start - 2).is_some_and(|dir| dir == "ui-kit");
         let mut relative: Vec<String> = parts.split_off(start);
         let file = relative.pop().unwrap_or_default();
         let stem = file.strip_suffix(".rs").unwrap_or(&file).to_string();
         let mut out = vec!["crate".to_string()];
+        if kit {
+            out.push("ui_kit".to_string());
+        }
         out.extend(relative);
         if !matches!(stem.as_str(), "lib" | "main" | "mod") {
             out.push(stem);
@@ -1552,17 +2721,9 @@ mod tests {
             {
                 return Some(Target::Kit(kit));
             }
-            if let Some(call) = module_call(name, module) {
-                return Some(Target::Module(call));
-            }
             path = reexports.get(module)?.get(name)?.clone();
         }
         None
-    }
-
-    /// The module text carrier `name` names, when the last segment of `module` is its module.
-    fn module_call(name: &str, module: &[String]) -> Option<&'static ModuleCall> {
-        MODULE_CALLS.iter().find(|call| call.name == name && module.last().is_some_and(|segment| segment == call.module))
     }
 
     /// Make a `use`/call path absolute against the module of the file it appears in:
@@ -1570,7 +2731,18 @@ mod tests {
     /// module, `crate::…` unchanged.
     fn normalize(module: &[String], path: &[String]) -> Vec<String> {
         match path.first().map(String::as_str) {
+            // In the kit crate (`crate::ui_kit` here), `crate::` is the kit.
+            Some("crate") if module.get(1).is_some_and(|m| m == "ui_kit") && path.get(1).is_none_or(|p| p != "ui_kit") => {
+                let mut out = vec!["crate".to_string(), "ui_kit".to_string()];
+                out.extend_from_slice(&path[1..]);
+                out
+            }
             Some("crate") => path.to_vec(),
+            Some("solidcraft_ui_kit") => {
+                let mut out = vec!["crate".to_string(), "ui_kit".to_string()];
+                out.extend_from_slice(&path[1..]);
+                out
+            }
             Some("self") => {
                 let mut out = module.to_vec();
                 out.extend_from_slice(&path[1..]);
@@ -1605,12 +2777,6 @@ mod tests {
         resolve_target(&path, &context.reexports)
     }
 
-    /// A module text carrier called inside its own module (`button` in `context_menu.rs`).
-    fn module_inside(path: &std::path::Path, name: &str) -> Option<&'static ModuleCall> {
-        let module = module_path(path);
-        MODULE_CALLS.iter().find(|call| call.name == name && module.last().is_some_and(|segment| segment == call.module))
-    }
-
     fn free_kit(name: &str) -> Option<&'static str> {
         KIT_CALLS.iter().find(|call| call.name == name).map(|call| call.name)
     }
@@ -1643,7 +2809,7 @@ mod tests {
         let label_file = code.contains("fntr(text:&str)->&str")
             || code.contains("lettr=crate::i18n::tr_label;")
             || code.contains("lettr=solidcraft_ui_text::tr_label;");
-        let id_file = ["usecrate::i18n::tr;", "lettr=crate::i18n::tr;", "usesolidcraft_ui_text::tr;", "lettr=solidcraft_ui_text::tr;"]
+        let id_file = ["usecrate::i18n::tr;", "lettr=crate::i18n::tr;", "usesolidcraft_ui_text::tr;", "lettr=solidcraft_ui_text::tr_by_id;"]
             .iter()
             .any(|pattern| code.contains(pattern))
             || imports_i18n_tr(&code);
@@ -1712,13 +2878,11 @@ mod tests {
                                             })
                                         })
                                         .or_else(|| inside_kit.then(|| free_kit(&written)).flatten().map(Target::Kit))
-                                        .or_else(|| module_inside(path, &written).map(Target::Module))
                                 } else {
                                     resolve_qualified(context, names, &module, &qualifier, &written)
                                 };
                                 match resolved {
                                     Some(Target::Kit(kit)) => kit_free(kit, &tokens, i, out),
-                                    Some(Target::Module(call)) => push(&tokens, i + 1, call.args, false, &[], out),
                                     None => {}
                                 }
                             }
@@ -2067,8 +3231,8 @@ mod tests {
         "use crate::ui_kit::{row, status_line, expr_row, hint_row, text_row, choice_row, section, section_count, ",
         "multiline_text_field, dropdown, cell_editor, bounded_cell_editor, search_field, menu_filter, placement_field, ",
         "library_cell, icon_button_at, icon_button_colored, footer, button, primary_button, ",
-        "wide_primary_button, action_menu, compact_button, icon_label_button, command_menu_button, ",
-        "checkbox_grid, options, checkbox_row, toggle_icon, removable_header, bin_button, ",
+        "wide_primary_button, action_menu, compact_button, compact_toggle, icon_label_button, command_menu_button, ",
+        "checkbox_grid, options, checkbox_row, action_row, toggle_icon, removable_header, bin_button, ",
         "Column, Menu, MenuItem, CommandSearch};"
     );
 
@@ -2115,11 +3279,13 @@ mod tests {
             ("wide_primary_button(ui, \"wide_primary_button\")", &["wide_primary_button"]),
             ("action_menu(ui, \"action_menu\", |ui| {})", &["action_menu"]),
             ("compact_button(ui, glyph, \"compact_button\", true, false)", &["compact_button"]),
+            ("compact_toggle(ui, glyph, \"compact_toggle\", true, false)", &["compact_toggle"]),
             ("icon_label_button(ui, \"icon_label_button\", icon, true, false)", &["icon_label_button"]),
             ("command_menu_button(ui, id, \"command_menu_button\", icon, shortcut, true)", &["command_menu_button"]),
             ("checkbox_grid(ui, &mut [(\"checkbox_grid\", value)], 1)", &["checkbox_grid"]),
             ("options(ui, id, &mut [(\"options\", value)])", &["options"]),
             ("checkbox_row(ui, key, \"checkbox_row\", true)", &["checkbox_row"]),
+            ("action_row(ui, key, \"action_row\")", &["action_row"]),
             ("toggle_icon(ui, row, \"toggle_icon\", selected, icon)", &["toggle_icon"]),
             ("Column::new(\"Column::new\", 1.0)", &["Column::new"]),
             ("table.add_prompt(ui, \"add_prompt\", \"add_prompt tooltip\")", &["add_prompt", "add_prompt tooltip"]),
@@ -2386,32 +3552,31 @@ mod tests {
         );
     }
 
-    /// `context_menu::button` hands its label to `MenuItem::new` → `tr_label` (menu.rs:210); all
-    /// three origins count: the `crate::context_menu::…` path, a `use` import and a call inside
-    /// `context_menu.rs` itself.
+    /// The kit's `menu::button` hands its label to `MenuItem::new` → `tr_label`; all three
+    /// origins count: the `crate::ui_kit::menu::…` path, a `use` import and a call inside the kit.
     #[test]
-    fn a_context_menu_button_label_is_found() {
+    fn a_menu_button_label_is_found() {
         install();
         assert_eq!(
-            literals("fn live() { crate::context_menu::button(ui, \"Add to New Folder\", \"folder\"); }"),
+            literals("fn live() { crate::ui_kit::menu::button(ui, \"Add to New Folder\", \"folder\"); }"),
             [("Add to New Folder".to_string(), false)]
         );
         assert_eq!(
-            literals("use crate::context_menu::button; fn live() { button(ui, \"Remove from Folder\", \"folder\"); }"),
+            literals("use crate::ui_kit::menu::button; fn live() { button(ui, \"Remove from Folder\", \"folder\"); }"),
             [("Remove from Folder".to_string(), false)]
         );
         assert_eq!(
-            literals_at("src/context_menu.rs", "fn f() { button(ui, \"Roll Back Here\", \"history\"); }"),
+            literals_at("src/ui_kit/menu.rs", "fn f() { button(ui, \"Roll Back Here\", \"history\"); }"),
             [("Roll Back Here".to_string(), false)]
         );
     }
 
-    /// `context_menu::button_enabled` takes the same label at the same position.
+    /// `menu::button_enabled` takes the same label at the same position.
     #[test]
-    fn a_context_menu_button_enabled_label_is_found() {
+    fn a_menu_button_enabled_label_is_found() {
         install();
         assert_eq!(
-            literals("fn live() { context_menu::button_enabled(ui, \"Rename Feature\", \"rename\", enabled); }"),
+            literals("fn live() { crate::ui_kit::menu::button_enabled(ui, \"Rename Feature\", \"rename\", enabled); }"),
             [("Rename Feature".to_string(), false)]
         );
     }
@@ -2440,5 +3605,20 @@ mod tests {
         assert_eq!(literals("use crate :: i18n :: tr;\nfn live() { tr(\"Preferences\"); }"), id);
         assert_eq!(literals("use crate::i18n::{format, tr};\nfn live() { tr(\"Preferences\"); }"), id);
         assert_eq!(literals("fn live() { let tr = crate::i18n::tr; tr(\"Preferences\"); }"), id);
+    }
+
+    #[test]
+    fn lao_catalog_is_registered_and_translates_keys() {
+        install();
+        let lo = Locale::for_language("lo");
+        assert_eq!(lo.name(), "ພາສາລາວ");
+        assert!(is_supported("lo"));
+    }
+
+    #[test]
+    fn inside_kit_excludes_directory_backed_kit_components() {
+        let context = Context::new(&[]);
+        assert!(!context.inside_kit(std::path::Path::new("crates/ui-kit/src/panel_runtime/workspace.rs")));
+        assert!(context.inside_kit(std::path::Path::new("crates/ui-kit/src/choice.rs")));
     }
 }

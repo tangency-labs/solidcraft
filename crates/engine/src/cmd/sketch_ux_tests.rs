@@ -1,7 +1,9 @@
 //! Sketch interaction tests: dimension placement, Fix/Unfix, the construction toggle, and
 //! which entity moves when a two-entity constraint is applied.
 
-use serde_json::{Value, json};
+use cad_geom::det::DetMath;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{DimFrame, Sketch, dim_frame, dim_layout};
 
@@ -54,7 +56,7 @@ fn every_dimension_kind_has_a_drawable_frame() {
     let mut kinds = Vec::new();
     for c in dims {
         let f = dim_frame(&sk, &c.kind).unwrap_or_else(|| panic!("no frame for {c:?}"));
-        let l = dim_layout(&f, None, 0.1, solidcore_record::Vec2::new(1.0, 0.5));
+        let l = dim_layout(&f, None, 0.1, cad_values::Vec2::new(1.0, 0.5));
         assert!(!l.lines.is_empty() && !l.arrows.is_empty(), "{c:?}");
         assert!(l.text.is_finite());
         kinds.push(std::mem::discriminant(&f));
@@ -81,10 +83,10 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
         let f = dim_frame(&sk, &c.kind).expect("frame");
         dim_layout(&f, c.text, 0.1, Default::default()).text
     };
-    assert!(text(&s).dist(solidcore_record::Vec2::new(20.0, -8.0)) < 1e-9);
+    assert!(text(&s).dist(cad_values::Vec2::new(20.0, -8.0)) < 1e-9);
     // Moved by the parameter name; then the line moves and the text goes with it.
     run(&mut s, "sketch.dimension_text", json!({"dimension": param, "at": [30, 12]}));
-    assert!(text(&s).dist(solidcore_record::Vec2::new(30.0, 12.0)) < 1e-9);
+    assert!(text(&s).dist(cad_values::Vec2::new(30.0, 12.0)) < 1e-9);
     run(&mut s, "sketch.move_point", json!({"point": "l1.start", "to": [0, 10]}));
     run(&mut s, "sketch.move_point", json!({"point": "l1.end", "to": [40, 10]}));
     // Still 10 along and 12 across from the middle of the (moved) line.
@@ -98,6 +100,55 @@ fn dimension_text_is_stored_relative_to_the_dimension_and_follows_it() {
     assert!(sketch(&s).constraints.iter().all(|c| c.text.is_none()));
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": "nope", "at": [0, 0]})).is_err());
     assert!(s.execute("sketch.dimension_text", &json!({"dimension": param, "at": [f64::NAN, 0]})).is_err());
+}
+
+/// Two lines that meet at a corner divide the plane around it into four sectors (the lines
+/// taken as extended past their ends): the text placed in one dimensions that sector's angle,
+/// and the arc is drawn there, in either of the two sectors past the corner that measure the
+/// supplement, not only the one beside the longer line (#11800).
+#[test]
+fn an_angle_dimension_measures_and_draws_the_sector_its_text_is_in() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::dim_frame_at;
+    // A 100 long base running left from the corner, a slanted line up and right from it: 135°
+    // inside, 45° to the base's extension past the corner.
+    let corner = |at: [f64; 2], value: Option<&str>| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-100, 0], [0, 0], [30, 30]]}));
+        let mut p = json!({"entities": ["l1", "l2"], "text_at": at});
+        if let Some(v) = value {
+            p["value"] = json!(v);
+        }
+        let measured = run(&mut s, "sketch.dimension", p)["measured"].as_f64().unwrap_or(f64::NAN);
+        (measured, sketch(&s))
+    };
+    let tau = std::f64::consts::TAU;
+    let in_sector = |d0: Vec2, sweep: f64, t: Vec2| (t.angle() - d0.angle()).rem_euclid(tau) <= sweep;
+    for (at, expected) in [([-5.0, 20.0], 135.0), ([20.0, 5.0], 45.0), ([-20.0, -5.0], 45.0), ([5.0, -20.0], 135.0)] {
+        let (measured, sk) = corner(at, None);
+        assert!((measured - expected).abs() < 1e-6, "text at {at:?}: measured {measured}");
+        let c = sk.constraints.iter().find(|c| c.kind.is_angle()).expect("an angle dimension");
+        let Some(DimFrame::Angular { vertex, d0, sweep }) = dim_frame_at(&sk, &c.kind, c.text) else { panic!("an angular frame") };
+        let t = Vec2::new(at[0], at[1]) - vertex;
+        assert!(vertex.len() < 1e-9 && (sweep.to_degrees() - expected).abs() < 1e-6, "text at {at:?}: {vertex:?} {sweep}");
+        assert!(in_sector(d0, sweep, t), "text at {at:?}: the arc from {d0:?} by {sweep} is drawn away from it");
+        // Both rays lie along the lines.
+        let along = |u: Vec2| u.y.abs() < 1e-9 || (u.x - u.y).abs() < 1e-9;
+        assert!(along(d0) && along(Vec2::from_angle(d0.angle() + sweep)), "{d0:?} {sweep}");
+        let lay = dim_layout(&DimFrame::Angular { vertex, d0, sweep }, c.text, 0.1, Default::default());
+        assert!(lay.text.dist(Vec2::new(at[0], at[1])) < 1e-9);
+    }
+    // A value typed for the sector past the corner drives that angle, and the arc stays there.
+    let (_, sk) = corner([20.0, 5.0], Some("30 deg"));
+    let pt = |id: &str| sk.point(sk.resolve_point(id).expect("a point")).expect("its position");
+    let (base, slant) = (pt("l1.end") - pt("l1.start"), pt("l2.end") - pt("l2.start"));
+    assert!((base.cross(slant).det_atan2(base.dot(slant)).to_degrees() - 30.0).abs() < 1e-6, "{base:?} {slant:?}");
+    let c = sk.constraints.iter().find(|c| c.kind.is_angle()).expect("an angle dimension");
+    let Some(DimFrame::Angular { vertex, d0, sweep }) = dim_frame_at(&sk, &c.kind, c.text) else { panic!("an angular frame") };
+    assert!(in_sector(d0, sweep, Vec2::new(20.0, 5.0) - vertex), "{d0:?} {sweep}");
+    // Without a text the arc keeps to the rays that point at the lines.
+    let Some(DimFrame::Angular { d0: plain, .. }) = dim_frame_at(&sk, &c.kind, None) else { panic!("an angular frame") };
+    assert!(Some(DimFrame::Angular { vertex, d0: plain, sweep }) == solidcraft_sketch::dim_frame(&sk, &c.kind));
 }
 
 #[test]
@@ -115,7 +166,7 @@ fn deleting_a_dimension_frees_its_parameter() {
 // ---------------------------------------------------------------------------------------------
 // Fix / Unfix
 
-fn pt(s: &Session, id: &str) -> solidcore_record::Vec2 {
+fn pt(s: &Session, id: &str) -> cad_values::Vec2 {
     let sk = sketch(s);
     sk.resolve_point(id).and_then(|i| sk.point(i)).unwrap_or_else(|| panic!("no point {id}"))
 }
@@ -165,7 +216,7 @@ fn fixing_curves_holds_their_points_and_radius() {
     assert!(si["curves"].as_array().is_some_and(|c| c.iter().filter(|c| c["construction"] != true).all(|c| c["fixed"] == true)), "{si}");
     // A fixed circle keeps centre and radius; a dimension on it conflicts.
     run(&mut s, "sketch.move_point", json!({"point": "c1.center", "to": [0, 0]}));
-    assert_eq!(pt(&s, "c1.center"), solidcore_record::Vec2::new(10.0, 10.0));
+    assert_eq!(pt(&s, "c1.center"), cad_values::Vec2::new(10.0, 10.0));
     assert!(s.execute("sketch.dimension", &json!({"entities": ["c1"], "value": 20})).is_err());
     let r0 = sketch(&s).radius(0);
     assert_eq!(r0, Some(5.0));
@@ -183,6 +234,21 @@ fn fixing_curves_holds_their_points_and_radius() {
 }
 
 #[test]
+fn fixing_counts_only_the_curves_it_changed() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [50, 0]]}));
+    let fix = |s: &mut Session, entities: Value, fixed: bool| run(s, "sketch.constraint.fix", json!({"entities": entities, "fixed": fixed}));
+    assert_eq!(fix(&mut s, json!(["l1"]), true)["result"]["changed"], 1);
+    // `l1` already is fixed: only the circle changes.
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 1);
+    assert_eq!(fix(&mut s, json!(["l1", "c1"]), true)["result"]["changed"], 0, "nothing to change");
+    // A curve listed twice is released once, and counted once.
+    assert_eq!(fix(&mut s, json!(["c1", "c1"]), false)["result"]["changed"], 1);
+    assert!(sketch(&s).curves.iter().all(|c| c.fixed == (c.id == "l1")));
+}
+
+#[test]
 fn projected_geometry_counts_as_fixed() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
@@ -196,8 +262,9 @@ fn projected_geometry_counts_as_fixed() {
     let id = sk.curves[ci].id.clone();
     assert!(sk.curve_locked(ci));
     let r = run(&mut s, "sketch.constraint.fix", json!({"entity": id}));
-    // Already fixed: the toggle unfixes, which projected geometry ignores.
+    // Already fixed: the toggle unfixes, which projected geometry ignores, and says why.
     assert_eq!(r["result"]["changed"], 0);
+    assert!(r["result"]["note"].as_str().is_some_and(|n| n.contains("Break Link")), "{r}");
     assert!(sketch(&s).curve_locked(ci));
 }
 
@@ -298,7 +365,7 @@ fn projected_geometry_can_become_construction() {
 // Two-entity constraints: the first pick stays, the second moves
 
 /// Positions of an entity's points (and its radius).
-fn snap(s: &Session, id: &str) -> (Vec<solidcore_record::Vec2>, Option<f64>) {
+fn snap(s: &Session, id: &str) -> (Vec<cad_values::Vec2>, Option<f64>) {
     let sk = sketch(s);
     if let Some(i) = sk.curve_index(id) {
         let pts = sk.curves[i].kind.point_ids().into_iter().filter_map(|p| sk.point(p)).collect();
@@ -307,7 +374,7 @@ fn snap(s: &Session, id: &str) -> (Vec<solidcore_record::Vec2>, Option<f64>) {
     (vec![pt(s, id)], None)
 }
 
-fn same(a: &(Vec<solidcore_record::Vec2>, Option<f64>), b: &(Vec<solidcore_record::Vec2>, Option<f64>)) -> bool {
+fn same(a: &(Vec<cad_values::Vec2>, Option<f64>), b: &(Vec<cad_values::Vec2>, Option<f64>)) -> bool {
     a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|(p, q)| p.dist(*q) < 1e-9) && a.1.zip(b.1).is_none_or(|(x, y)| (x - y).abs() < 1e-9)
 }
 
@@ -364,7 +431,7 @@ fn tangent_at_a_lines_end_puts_the_end_on_the_circle() {
         assert!((end - 5.0).abs() < 1e-6 && (line - 5.0).abs() < 1e-6, "{a}, {b}: end {end}, line {line} from the centre");
         assert!(same(&snap(&s, "c1"), &circle), "{a}, {b}: the circle moved");
         let start = pt(&s, "l1.start");
-        assert!(start.dist(solidcore_record::Vec2::new(5.0, 3.0)) < 1e-9, "{a}, {b}: the line's other end moved to {start:?}");
+        assert!(start.dist(cad_values::Vec2::new(5.0, 3.0)) < 1e-9, "{a}, {b}: the line's other end moved to {start:?}");
         assert_eq!(s.undo.len(), undo + 1, "{a}, {b}: one undo step");
     }
     // A point that ends no curve names no curve to be tangent: the refusal says what to pick.
@@ -558,7 +625,7 @@ fn point_constraints_keep_the_first_pick() {
     let (a0, l0) = (snap(&s, "p1"), snap(&s, "l1"));
     run(&mut s, "sketch.constraint.symmetry", json!({"a": "p1", "b": "p2", "line": "l1"}));
     assert!(same(&snap(&s, "p1"), &a0) && same(&snap(&s, "l1"), &l0));
-    assert!(pt(&s, "p2").dist(solidcore_record::Vec2::new(3.0, -7.0)) < 1e-6, "{:?}", pt(&s, "p2"));
+    assert!(pt(&s, "p2").dist(cad_values::Vec2::new(3.0, -7.0)) < 1e-6, "{:?}", pt(&s, "p2"));
 }
 
 #[test]
@@ -691,12 +758,12 @@ fn drag(s: &mut Session, e: &str, from: [f64; 2], to: [f64; 2]) {
     run(s, "sketch.drag", json!({"entity": e, "from": from, "to": to}));
 }
 
-fn v(x: f64, y: f64) -> solidcore_record::Vec2 {
-    solidcore_record::Vec2::new(x, y)
+fn v(x: f64, y: f64) -> cad_values::Vec2 {
+    cad_values::Vec2::new(x, y)
 }
 
 /// The corners of the polygon drawn by `out`, in order, and its support circle's centre and radius.
-fn polygon_shape(s: &Session, out: &Value) -> (Vec<solidcore_record::Vec2>, solidcore_record::Vec2, f64) {
+fn polygon_shape(s: &Session, out: &Value) -> (Vec<cad_values::Vec2>, cad_values::Vec2, f64) {
     use solidcraft_sketch::CurveKind;
     let sk = sketch(s);
     let corners = out["curves"]
@@ -714,7 +781,7 @@ fn polygon_shape(s: &Session, out: &Value) -> (Vec<solidcore_record::Vec2>, soli
 }
 
 /// A regular polygon: corners equally far from `c`, sides equally long.
-fn assert_regular(corners: &[solidcore_record::Vec2], c: solidcore_record::Vec2, what: &str) {
+fn assert_regular(corners: &[cad_values::Vec2], c: cad_values::Vec2, what: &str) {
     let n = corners.len();
     let reach: Vec<f64> = corners.iter().map(|q| q.dist(c)).collect();
     let sides: Vec<f64> = (0..n).map(|i| corners[i].dist(corners[(i + 1) % n])).collect();
@@ -748,7 +815,7 @@ fn dragging_a_circumscribed_polygon_keeps_it_regular() {
             let (corners, c, r) = polygon_shape(&s, &out);
             let what = format!("{sides} sides, dragged by its {}", if drag_corner { "corner" } else { "centre" });
             assert_regular(&corners, c, &what);
-            let apothem = corners[0].dist(corners[1]) / (2.0 * (std::f64::consts::PI / sides as f64).tan());
+            let apothem = corners[0].dist(corners[1]) / (2.0 * (std::f64::consts::PI / sides as f64).det_tan());
             assert!((apothem - r).abs() < 1e-6, "{what}: the sides touch the support circle (apothem {apothem}, radius {r})");
             // A drag may change a free size by a hair (an inscribed polygon's too); the polygon
             // went from radius 10 to 8.02.
@@ -757,6 +824,33 @@ fn dragging_a_circumscribed_polygon_keeps_it_regular() {
             }
         }
     }
+}
+
+/// A circumscribed polygon's radius, typed as an expression over a parameter, is a dimension
+/// driven by it: the polygon follows the parameter. Its sides count, typed as an expression, is
+/// read when the polygon is drawn (#20920).
+#[test]
+fn a_circumscribed_polygon_follows_a_radius_parameter() {
+    let mut s = new_sketch();
+    run(&mut s, "parameters.add", json!({"name": "r", "expression": "10 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "5", "unit": ""}));
+    let out = run(&mut s, "sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": "r", "sides": "n"}));
+    assert_eq!(out["curves"].as_array().unwrap().len(), 5, "sides read from the parameter n");
+    assert_eq!(out["sketch"]["dof"], 1, "only the turn is free (the centre sits on the origin, the size is driven): {}", out["sketch"]);
+    let (corners, _, r) = polygon_shape(&s, &out);
+    assert!((r - 10.0).abs() < 1e-9);
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "20 mm"}));
+    let (corners_after, c, r) = polygon_shape(&s, &out);
+    assert!((r - 20.0).abs() < 1e-6, "the polygon follows r: {r}");
+    assert_regular(&corners_after, c, "after r changed");
+    assert_eq!(corners.len(), corners_after.len());
+    // A diameter works the same way.
+    let out = run(&mut s, "sketch.polygon.circumscribed", json!({"center": [60, 0], "diameter": "2 * r", "sides": 4}));
+    run(&mut s, "parameters.change", json!({"name": "r", "expression": "12 mm"}));
+    let (_, _, r) = polygon_shape(&s, &out);
+    assert!((r - 12.0).abs() < 1e-6, "the diameter follows 2 * r: {r}");
+    let bad = s.execute("sketch.polygon.circumscribed", &json!({"center": [0, 0], "radius": 5, "sides": "n * 0.3"}));
+    assert!(bad.is_err(), "a count that is not a whole number is refused");
 }
 
 #[test]
@@ -898,11 +992,11 @@ fn arm_drags(links: Links) -> (usize, usize) {
     while kept < 1000 {
         let th1 = rnd() * TAU;
         let bend = (0.4 + rnd() * 2.2) * if rnd() < 0.5 { 1.0 } else { -1.0 };
-        let v2 = o + v(a * th1.cos(), a * th1.sin());
-        let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
+        let v2 = o + v(a * th1.det_cos(), a * th1.det_sin());
+        let v3 = v2 + v(b * (th1 + bend).det_cos(), b * (th1 + bend).det_sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
-        let to = o + v(tr * tt.cos(), tr * tt.sin());
-        let clear = |p: solidcore_record::Vec2| (lo..=hi).contains(&p.dist(o));
+        let to = o + v(tr * tt.det_cos(), tr * tt.det_sin());
+        let clear = |p: cad_values::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
         }
@@ -985,17 +1079,17 @@ fn hanging_triangle_flips(n: usize) -> usize {
     while kept < n {
         let th1 = rnd() * TAU;
         let bend = (0.4 + rnd() * 2.2) * if rnd() < 0.5 { 1.0 } else { -1.0 };
-        let v2 = o + v(a * th1.cos(), a * th1.sin());
-        let v3 = v2 + v(b * (th1 + bend).cos(), b * (th1 + bend).sin());
+        let v2 = o + v(a * th1.det_cos(), a * th1.det_sin());
+        let v3 = v2 + v(b * (th1 + bend).det_cos(), b * (th1 + bend).det_sin());
         let (tr, tt) = (lo + rnd() * (hi - lo), rnd() * TAU);
-        let to = o + v(tr * tt.cos(), tr * tt.sin());
-        let clear = |p: solidcore_record::Vec2| (lo..=hi).contains(&p.dist(o));
+        let to = o + v(tr * tt.det_cos(), tr * tt.det_sin());
+        let clear = |p: cad_values::Vec2| (lo..=hi).contains(&p.dist(o));
         if !(0..=100).all(|i| clear(v3 + (to - v3) * (i as f64 / 100.0))) {
             continue;
         }
         kept += 1;
         let turn = rnd() * TAU;
-        let u = solidcore_record::Vec2::from_angle(turn);
+        let u = cad_values::Vec2::from_angle(turn);
         let normal = u.perp() * if rnd() < 0.5 { 1.0 } else { -1.0 };
         let (tq, tr) = (v3 + u * 3.9, v3 + u * 1.95 + normal * (4.0f64 - 1.95 * 1.95).sqrt());
         {
@@ -1128,7 +1222,7 @@ fn free_arc(sweep: f64) -> Session {
 
 fn on_arc(deg: f64) -> [f64; 2] {
     let t = deg.to_radians();
-    [50.0 + 10.0 * t.cos(), 50.0 + 10.0 * t.sin()]
+    [50.0 + 10.0 * t.det_cos(), 50.0 + 10.0 * t.det_sin()]
 }
 
 /// An arc's end dragged through its start never wraps the sweep (15° → 0° → 345°, or
@@ -1189,7 +1283,7 @@ fn a_dragged_fillet_stays_in_its_corner() {
         let arc_id = sk0.curves[arc].id.clone();
         let inside = |s: &Session| {
             let sk = sketch(s);
-            let side = |p: solidcore_record::Vec2, a: solidcore_record::Vec2, b: solidcore_record::Vec2| (b - a).cross(p - a).signum();
+            let side = |p: cad_values::Vec2, a: cad_values::Vec2, b: cad_values::Vec2| (b - a).cross(p - a).signum();
             let c = sk.center(arc).expect("centre");
             let (p0, k1, k2, p3) = (pt(s, "l1.start"), pt(s, "l1.end"), pt(s, "l2.start"), pt(s, "l2.end"));
             let r = sk.radius(arc).unwrap_or(0.0);
@@ -1202,7 +1296,7 @@ fn a_dragged_fillet_stays_in_its_corner() {
         let corner = o;
         let at = |deg: f64| {
             let t = deg.to_radians();
-            [corner.x + leg * t.cos(), corner.y + leg * t.sin()]
+            [corner.x + leg * t.det_cos(), corner.y + leg * t.det_sin()]
         };
         let mut bad = Vec::new();
         let mut last = at(90.0);
@@ -1339,7 +1433,12 @@ fn a_circle_centred_on_a_dragged_end_does_not_set_the_step() {
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["la.start"]}));
     run(&mut s, "sketch.dimension", json!({"entities": ["la"], "value": 20}));
     run(&mut s, "sketch.circle.center", json!({"center": [120, 100], "radius": 0.01}));
-    assert!(sketch(&s).constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Coincident { .. })));
+    let sk = sketch(&s);
+    assert_eq!(sk.resolve_point("la.end"), sk.resolve_point("c1.center"), "circle centre merges into la.end");
+    assert!(
+        !sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Coincident { .. })),
+        "shared centre needs no Coincident constraint"
+    );
     let steps = drag_steps(&s, "la.end", [120.0, 100.0], [120.0, 101.0]);
     eprintln!("1 mm drag next to a 0.01 mm circle on the end: {steps} steps");
     assert_eq!(steps, 1);
@@ -1410,7 +1509,7 @@ fn arcs_near_a_full_turn_or_nothing_can_still_be_dragged() {
         let sw0 = sweep_deg(&s, "a1");
         // The arc's own end.
         let t = (end - v(50.0, 50.0)).angle() + nudge;
-        let to = [50.0 + 10.0 * t.cos(), 50.0 + 10.0 * t.sin()];
+        let to = [50.0 + 10.0 * t.det_cos(), 50.0 + 10.0 * t.det_sin()];
         drag(&mut s, "a1.end", [end.x, end.y], to);
         assert!(pt(&s, "a1.end").dist(v(to[0], to[1])) < 1e-9, "sweep {sweep}°: the arc's end did not move");
         // The joined line's far end, which pulls the arc's end along (inwards).
@@ -1500,8 +1599,8 @@ fn three_d_curves_need_the_option_and_move_joined() {
     let sk = sketch(&s);
     let w = &sk.wires[sk.wire_index(&sid).expect("spline")];
     assert!(w.pts.len() > 10);
-    assert!(w.pts.first().expect("p").dist(solidcore_record::Vec3::new(10.0, 0.0, 10.0)) < 1e-12);
-    assert!(w.pts.last().expect("p").dist(solidcore_record::Vec3::new(20.0, 0.0, 20.0)) < 1e-12);
+    assert!(w.pts.first().expect("p").dist(cad_values::Vec3::new(10.0, 0.0, 10.0)) < 1e-12);
+    assert!(w.pts.last().expect("p").dist(cad_values::Vec3::new(20.0, 0.0, 20.0)) < 1e-12);
     // The shared corner moves for both lines (and the spline that starts there).
     let r = run(&mut s, "sketch.move3d", json!({"wire": ids[1], "index": 1, "by": [0, 0, 5]}));
     assert_eq!(r["moved"], 2);
@@ -1783,7 +1882,7 @@ fn an_ellipse_half_axis_dimension_follows_where_its_text_is_pulled() {
             match (gone, expected) {
                 ("minor", "minor") => assert!(end.is_none(), "the minor radius: {r}"),
                 ("major", "major") => {
-                    let m = solidcore_record::Vec2::new(20.0, 20.0) * std::f64::consts::FRAC_1_SQRT_2;
+                    let m = cad_values::Vec2::new(20.0, 20.0) * std::f64::consts::FRAC_1_SQRT_2;
                     assert!(end.is_some_and(|q| q.dist(m) < 1e-6), "the major end: {r}")
                 }
                 _ => assert!(
@@ -1960,10 +2059,10 @@ fn hung_elbow_side(s: &Session) -> f64 {
 }
 
 /// The hand of `hung_arm` swung by `angle` about the shoulder.
-fn hung_hand_target(s: &Session, angle: f64, scale: f64) -> solidcore_record::Vec2 {
+fn hung_hand_target(s: &Session, angle: f64, scale: f64) -> cad_values::Vec2 {
     let (b, h) = (pt(s, "ab.end"), pt(s, "eh.end"));
     let r = h - b;
-    let (c, si) = (angle.cos(), angle.sin());
+    let (c, si) = (angle.det_cos(), angle.det_sin());
     b + v(r.x * c - r.y * si, r.x * si + r.y * c) * scale
 }
 
@@ -2189,6 +2288,28 @@ fn the_first_dimension_measuring_to_a_sketch_axis_endpoint_uses_its_fixed_positi
     assert_eq!(pt(&s, &end), end_pos);
 }
 
+/// #11043: a centre rectangle drawn away from the origin, with nothing tying it there, keeps
+/// its centre when its first dimension scales it; it does not run off along the line from the
+/// origin. `scale_about_origin` keeps the scaling about the origin, as before.
+#[test]
+fn the_first_dimension_scales_a_free_shape_about_its_own_centre() {
+    for about_origin in [false, true] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.rectangle.center", json!({"center": [100, 100], "corner": [105, 105]}));
+        let before = sketch(&s);
+        let out =
+            run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "value": "500 mm", "scale_sketch": true, "scale_about_origin": about_origin}));
+        assert_eq!(out["scaled"], 50.0, "{out}");
+        assert_eq!(out["measured"], 500.0, "{out}");
+        let after = sketch(&s);
+        let anchor = if about_origin { v(0.0, 0.0) } else { v(100.0, 100.0) };
+        for (p, q) in before.points.iter().zip(&after.points) {
+            let want = if p.fixed { p.pos } else { anchor + (p.pos - anchor) * 50.0 };
+            assert!(q.pos.dist(want) < 1e-6, "about origin {about_origin}, {}: {:?} -> {:?}, expected {want:?}", p.id, p.pos, q.pos);
+        }
+    }
+}
+
 #[test]
 fn the_first_dimension_does_not_scale_a_sketch_that_has_a_size() {
     // A sketch with projected or fixed geometry, or another length dimension, already has a
@@ -2220,6 +2341,61 @@ fn the_first_dimension_leaves_a_separate_shape_alone() {
     for (p, q) in other.points.iter().zip(&after.points).skip(5) {
         assert!(q.pos.dist(p.pos) < 1e-6, "{} {:?} -> {:?}", p.id, p.pos, q.pos);
     }
+}
+
+/// #11438: a lone circle has no proportions to keep, so its first dimension sizes it in place.
+/// Scaling the sketch about its origin would only move the circle's centre.
+#[test]
+fn the_first_dimension_of_a_lone_circle_keeps_its_centre() {
+    for ty in ["diameter", "radius"] {
+        let mut s = new_sketch();
+        let out = run(&mut s, "sketch.circle.center", json!({"center": [-9, 40.5], "radius": 5.852349955359813}));
+        let circle = out["curves"][0].as_str().unwrap().to_string();
+        let out = run(&mut s, "sketch.dimension", json!({"entities": [circle], "type": ty, "value": "6.5 mm", "scale_sketch": true}));
+        assert!(out.get("scaled").is_none(), "{ty}: {out}");
+        let sk = sketch(&s);
+        let c = sk.curves.iter().position(|c| c.id == circle).unwrap();
+        let centre = sk.center(c).unwrap();
+        assert!(centre.dist(cad_values::Vec2::new(-9.0, 40.5)) < 1e-6, "{ty}: the centre moved to {centre:?}");
+        let want = if ty == "diameter" { 3.25 } else { 6.5 };
+        assert!((sk.radius(c).unwrap() - want).abs() < 1e-6, "{ty}: radius {:?}", sk.radius(c));
+    }
+    // A size far below the drawn one is taken too, and the centre still stays where it is.
+    for (ty, value, want) in [("radius", "0.000003 mm", 0.000003), ("diameter", "0.000006 mm", 0.000003)] {
+        let mut s = new_sketch();
+        let out = run(&mut s, "sketch.circle.center", json!({"center": [12, -7], "radius": 2}));
+        let circle = out["curves"][0].as_str().unwrap().to_string();
+        let out = run(&mut s, "sketch.dimension", json!({"entities": [circle], "type": ty, "value": value, "scale_sketch": true}));
+        assert!(out.get("scaled").is_none(), "{ty}: {out}");
+        let sk = sketch(&s);
+        let c = sk.curves.iter().position(|c| c.id == circle).unwrap();
+        let centre = sk.center(c).unwrap();
+        assert!(centre.dist(cad_values::Vec2::new(12.0, -7.0)) < 1e-9, "{ty}: the centre moved to {centre:?}");
+        assert!((sk.radius(c).unwrap() - want).abs() < 1e-12, "{ty}: radius {:?}", sk.radius(c));
+    }
+    // A first distance from the origin to the centre still scales the lone circle (#1365).
+    let mut s = new_sketch();
+    let out = run(&mut s, "sketch.circle.center", json!({"center": [30, 40], "radius": 5}));
+    let circle = out["curves"][0].as_str().unwrap().to_string();
+    let out = run(&mut s, "sketch.dimension", json!({"entities": ["origin", format!("{circle}.center")], "value": "100 mm", "scale_sketch": true}));
+    assert!((out["scaled"].as_f64().unwrap() - 2.0).abs() < 1e-6, "{out}");
+    let sk = sketch(&s);
+    let c = sk.curves.iter().position(|c| c.id == circle).unwrap();
+    let centre = sk.center(c).unwrap();
+    assert!(centre.dist(cad_values::Vec2::new(60.0, 80.0)) < 1e-6, "the centre is at {centre:?}");
+    assert!((sk.radius(c).unwrap() - 10.0).abs() < 1e-6, "radius {:?}", sk.radius(c));
+    // A sketch axis the centre is held on is not a second curve: the diameter sizes the circle in place.
+    let mut s = new_sketch();
+    let out = run(&mut s, "sketch.circle.center", json!({"center": [0, 40], "radius": 5}));
+    let circle = out["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{circle}.center"), "b": "y"}));
+    let out = run(&mut s, "sketch.dimension", json!({"entities": [circle], "type": "diameter", "value": "20 mm", "scale_sketch": true}));
+    assert!(out.get("scaled").is_none(), "{out}");
+    let sk = sketch(&s);
+    let c = sk.curves.iter().position(|c| c.id == circle).unwrap();
+    let centre = sk.center(c).unwrap();
+    assert!(centre.dist(cad_values::Vec2::new(0.0, 40.0)) < 1e-6, "the centre moved to {centre:?}");
+    assert!((sk.radius(c).unwrap() - 10.0).abs() < 1e-6, "radius {:?}", sk.radius(c));
 }
 
 /// #1365 still holds for one drawing: shapes joined by a constraint scale together.
@@ -2331,6 +2507,76 @@ fn sketch_below_a_solid() -> (Session, u64) {
 }
 
 #[test]
+fn finishing_a_sketch_reports_only_features_that_worked_when_it_was_opened() {
+    for in_place in [false, true] {
+        let (mut s, id) = sketch_below_a_solid();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        run(&mut s, "sketch.edit", edit.clone());
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].as_u64().unwrap();
+        let finish = run(&mut s, "sketch.finish", json!({}));
+        let extrusion = s.model.results.iter().find(|result| result.name == "Extrude1").unwrap();
+        let error = extrusion.error.as_deref().expect("the open rectangle cannot be extruded");
+        assert_eq!(finish["failing"], json!([{"feature": "Extrude1", "error": error}]));
+        assert_eq!(finish["profiles"], 0);
+
+        run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+        let restored = run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(restored["failing"], finish["failing"]);
+        assert_eq!(s.doc.marker, None);
+
+        run(&mut s, "sketch.edit", edit);
+        let unchanged = run(&mut s, "sketch.finish", json!({}));
+        assert!(unchanged.get("failing").is_none(), "the extrusion had already failed: {unchanged}");
+    }
+}
+
+#[test]
+fn finishing_a_sketch_opened_on_a_worker_reports_failures_and_keeps_the_undo_boundary() {
+    let (mut s, id) = sketch_below_a_solid();
+    let before = s.doc.clone();
+    let steps = s.undo.len();
+    let mut worker = s.scratch();
+    run(&mut worker, "sketch.edit", json!({"sketch": id}));
+    run(&mut worker, "sketch.delete", json!({"entities": ["l1"]}));
+    s.accept_computed(worker).unwrap();
+
+    let mut worker = s.scratch();
+    run(&mut worker, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+    s.accept_computed(worker).unwrap();
+    let finish = run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(finish["failing"][0]["feature"], "Extrude1");
+    assert_eq!(s.doc.marker, None);
+    assert_eq!(s.undo.len(), steps + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn reentering_a_sketch_on_a_worker_keeps_the_original_failure_baseline_and_marker() {
+    for in_place in [false, true] {
+        let (mut s, id) = sketch_below_a_solid();
+        let edit = if in_place { json!({"sketch": id, "restore_marker": false}) } else { json!({"sketch": id}) };
+        run(&mut s, "sketch.edit", edit);
+        run(&mut s, "sketch.delete", json!({"entities": ["l1"]}));
+        let mut worker = s.scratch();
+        run(&mut worker, "sketch.edit", json!({"sketch": id}));
+        assert_eq!(worker.doc.marker, s.doc.marker);
+
+        let mut cancelled = worker.scratch();
+        run(&mut cancelled, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+        run(&mut cancelled, "sketch.cancel", json!({}));
+        assert_eq!(cancelled.doc.sketch(id).unwrap(), s.doc.sketch(id).unwrap(), "Cancel keeps the deletion made before the worker entered");
+        assert_eq!(cancelled.doc.marker, None);
+
+        s.accept_computed(worker).unwrap();
+        let finish = run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.doc.marker, None);
+        assert_eq!(finish["failing"][0]["feature"], "Extrude1");
+    }
+}
+
+#[test]
 fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design() {
     let (mut s, id) = sketch_below_a_solid();
     for i in 0..crate::MAX_UNDO {
@@ -2353,6 +2599,70 @@ fn finishing_a_temporary_sketch_edit_at_the_undo_limit_keeps_the_original_design
     assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
 }
 
+/// #28318: at the undo limit every new step drops the oldest one, so the step the sketch was
+/// opened after moves down in the history. Cancel still finds it, and still works when the limit
+/// has dropped it and only the sketch's own steps are left.
+#[test]
+fn cancelling_a_sketch_at_the_undo_limit_puts_the_design_back() {
+    for lines in [2, crate::MAX_UNDO + 3] {
+        let (mut s, id) = sketch_below_a_solid();
+        for i in 0..crate::MAX_UNDO {
+            run(&mut s, "browser.visibility", json!({"items": ["Body1"], "visible": i % 2 != 0}));
+        }
+        assert_eq!(s.undo.len(), crate::MAX_UNDO);
+        let before = s.doc.to_json();
+        run(&mut s, "sketch.edit", json!({"sketch": id}));
+        for i in 0..lines {
+            run(&mut s, "sketch.line", json!({"points": [[0, 20 + i], [10, 20 + i]]}));
+        }
+        assert_eq!(s.undo.len(), crate::MAX_UNDO);
+        assert_eq!(run(&mut s, "sketch.cancel", json!({}))["removed"], false, "{lines} lines");
+        assert_eq!(s.doc.to_json(), before, "{lines} lines");
+        assert_eq!(s.active_sketch, None);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.active_sketch, Some(id), "undo goes back into the sketch");
+        assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 4 + lines);
+    }
+
+    // A worker that enters the open sketch cancels back to where it entered, also when the limit
+    // has counted the entry's place in the history down to nothing.
+    let (mut s, id) = sketch_below_a_solid();
+    for i in 0..crate::MAX_UNDO {
+        run(&mut s, "browser.visibility", json!({"items": ["Body1"], "visible": i % 2 != 0}));
+    }
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    let mut worker = s.scratch();
+    for i in 0..crate::MAX_UNDO + 3 {
+        run(&mut worker, "sketch.line", json!({"points": [[0, 20 + i], [10, 20 + i]]}));
+    }
+    s.accept_computed(worker).unwrap();
+    let entry = s.sketch_entry.as_ref().unwrap();
+    assert!(entry.undo_len == 0 && entry.undo_top.is_some());
+    for reenter in [true, false] {
+        let mut worker = s.scratch();
+        if reenter {
+            run(&mut worker, "sketch.edit", json!({"sketch": id}));
+        }
+        run(&mut worker, "sketch.line", json!({"points": [[30, 0], [40, 0]]}));
+        match worker.execute("sketch.cancel", &json!({})) {
+            Ok(_) => assert!(reenter, "a worker that did not enter the sketch has no place to cancel to"),
+            Err(e) => assert!(!reenter && e.to_string().contains("no longer leads back"), "{e}"),
+        }
+        if reenter {
+            assert_eq!(worker.doc.sketch(id).unwrap(), s.doc.sketch(id).unwrap(), "Cancel keeps the lines drawn before the worker entered");
+        }
+    }
+
+    // A history that no longer holds the step the sketch was opened after, with other steps in
+    // it, is still refused.
+    let (mut s, id) = sketch_below_a_solid();
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}));
+    s.undo.remove(s.undo.len() - 2);
+    let err = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("no longer leads back"), "{err}");
+}
+
 #[test]
 fn undoing_cancel_then_finishing_restores_the_temporary_sketch_marker() {
     let (mut s, id) = sketch_below_a_solid();
@@ -2368,6 +2678,104 @@ fn undoing_cancel_then_finishing_restores_the_temporary_sketch_marker() {
     assert_eq!(s.active_sketch, None);
     assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 5);
     assert_eq!(s.model.state().bodies.len(), 1);
+}
+
+/// #15414: another edit that finishes the sketch (the Extrude key pressed by mistake) leaves the
+/// sketch's own steps in the history apart: one Undo takes back one change of the sketch, not
+/// the whole session the person had drawn.
+#[test]
+fn undo_after_another_edit_finished_the_sketch_takes_back_one_change() {
+    let (mut s, id) = sketch_below_a_solid();
+    // The person opens the sketch and draws a circle and a line in it.
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 30], "radius": 6}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 20], [-10, 25]]}));
+    assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+    // The Extrude key by mistake: it finishes the sketch and makes the solid.
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    assert_eq!(s.active_sketch, None, "the sketch is finished");
+    // One Undo takes the extrude back; the sketch keeps every curve the person drew.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6, "the sketch keeps every curve");
+    // The next Undo takes back ONE change of the sketch, not the whole session.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 5, "one change of the sketch is taken back");
+    // And the next one takes back the other, still one at a time.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 4, "the other change is taken back too");
+}
+
+/// #14010: a sketch with features after it, opened by `sketch.edit` without `restore_marker`
+/// (as MCP calls it), is edited with the timeline rolled to it: each sketch command evaluates up
+/// to the sketch only, and the later features are rebuilt once, at Finish. A save made during the
+/// edit (which names an unnamed design after its file) holds the whole timeline and leaves Finish
+/// and Cancel working, Cancel puts the design back, and `restore_marker: false` keeps the old
+/// in-place edit that rebuilds the later features after every command.
+#[test]
+fn editing_a_mid_timeline_sketch_rebuilds_later_features_once_at_finish() {
+    let (mut s, id) = sketch_below_a_solid();
+    for x in [40, 60, 80] {
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [x, 0, 0]}));
+    }
+    let bodies = s.model.state().bodies.len();
+    let before = (*s.doc).clone();
+    // The design as it was, under the name the last save gave it.
+    let unchanged = |s: &Session| {
+        let mut doc = (*s.doc).clone();
+        doc.name.clone_from(&before.name);
+        doc == before
+    };
+    let dir = std::env::temp_dir().join(format!("solidcraft-mid-edit-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    for y in [20, 30] {
+        run(&mut s, "sketch.line", json!({"points": [[0, y], [10, y]]}));
+        assert!(s.model.last_recomputed <= 1, "only the sketch is evaluated, not the 4 features after it: {}", s.model.last_recomputed);
+        let shown = s.model.result(id).and_then(|r| r.state.sketch(id)).map(|k| k.sketch.curves.len());
+        assert_eq!(shown, Some(s.doc.sketch(id).unwrap().curves.len()), "the sketch's own solve is shown");
+    }
+    // A save during the edit holds the whole timeline, not the temporary rollback.
+    let path = dir.join("Mid edit.solidcraft");
+    run(&mut s, "file.save_as", json!({"path": path.to_string_lossy()}));
+    let saved = solidcraft_io::read_design(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!((saved.name.as_str(), saved.marker), ("Mid edit", None));
+    assert_eq!(saved.sketch(id).unwrap().curves.len(), 6);
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.doc.marker, None);
+    assert_eq!(s.model.state().bodies.len(), bodies);
+    assert!(s.model.results.iter().all(|r| !r.stale && !r.skipped));
+    let undone = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone["undone"], "Edit Sketch");
+    assert_eq!(undone["undone_steps"], 2);
+    assert!(unchanged(&s), "the edit is one Undo step");
+    assert_eq!(s.active_sketch, None);
+    assert_eq!(s.model.state().bodies.len(), bodies);
+    let redone = run(&mut s, "edit.redo", json!({}));
+    assert_eq!(redone["redone"], "Edit Sketch");
+    assert_eq!(redone["redone_steps"], 2);
+    let undone_again = run(&mut s, "edit.undo", json!({}));
+    assert_eq!(undone_again["undone"], "Edit Sketch");
+    assert_eq!(undone_again["undone_steps"], 2);
+
+    // Cancel puts the timeline back as well, a save during the edit included.
+    run(&mut s, "sketch.edit", json!({"sketch": id}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}));
+    run(&mut s, "file.save_as", json!({"path": dir.join("Renamed.solidcraft").to_string_lossy()}));
+    run(&mut s, "sketch.cancel", json!({}));
+    assert!(unchanged(&s));
+    assert_eq!(s.model.state().bodies.len(), bodies);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The old in-place edit, kept behind `restore_marker: false`.
+    run(&mut s, "sketch.edit", json!({"sketch": id, "restore_marker": false}));
+    assert_eq!(s.doc.marker, None);
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}));
+    // Rebuilt, or made again from what they changed when what they read is as it was (#6183).
+    let evaluated = s.model.last_recomputed + s.model.last_restored;
+    assert!(evaluated > 1, "in place, the later features are evaluated: {evaluated}");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.doc.marker, None);
+    assert!(s.execute("sketch.edit", &json!({"sketch": id, "restore_marker": true})).is_err());
 }
 
 #[test]
@@ -2415,6 +2823,120 @@ fn cancel_puts_an_edited_sketch_back_as_it_was_opened() {
     assert!(s.execute("sketch.cancel", &json!({})).is_err(), "not in a sketch");
 }
 
+/// #23035: Finish closes the editor; Undo can reopen its earlier drawing steps.
+/// Cancel still returns to the entry of that sketch, as it did before Finish.
+#[test]
+fn cancel_works_after_undo_reopens_a_finished_new_sketch() {
+    for extra_curve in [false, true] {
+        let mut s = Session::default();
+        let before = s.doc.to_json();
+        let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+        if extra_curve {
+            run(&mut s, "sketch.circle.center", json!({"center": [120, 25], "radius": 5}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.active_sketch, None);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.active_sketch, Some(id));
+        assert_eq!(s.doc.sketch(id).unwrap().curves.len(), if extra_curve { 4 } else { 0 });
+        let reopened = s.doc.to_json();
+
+        let cancelled = run(&mut s, "sketch.cancel", json!({}));
+        assert_eq!(cancelled["removed"], true);
+        assert_eq!(s.active_sketch, None);
+        assert_eq!(s.doc.to_json(), before, "Cancel removes the complete newly created sketch");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.active_sketch, Some(id));
+        assert_eq!(s.doc.to_json(), reopened, "Undo of Cancel brings the reopened edit back");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.active_sketch, None);
+        assert_eq!(s.doc.to_json(), before, "Redo of Cancel removes the same sketch");
+
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "sketch.cancel", json!({}))["removed"], true);
+        assert_eq!(s.doc.to_json(), before, "the restored entry also supports Cancel again");
+    }
+}
+
+/// A single retained last entry is insufficient: Undo can cross a second finished
+/// sketch and then reopen a drawing step of the first one.
+#[test]
+fn undo_restores_the_cancel_entry_of_an_earlier_finished_sketch() {
+    let mut s = Session::default();
+    let before = s.doc.to_json();
+    let first = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "First"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let second = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.active_sketch, Some(second));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.feature(second).is_none());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.active_sketch, Some(first));
+
+    assert_eq!(run(&mut s, "sketch.cancel", json!({}))["removed"], true);
+    assert_eq!(s.active_sketch, None);
+    assert_eq!(s.doc.to_json(), before, "Cancel uses the first sketch's entry, not the second one's");
+}
+
+/// Saving renames history documents. A reopened sketch's saved entry must
+/// follow the same documents, including the Arc that anchors its undo boundary.
+#[test]
+fn cancel_after_undo_of_a_finished_sketch_keeps_its_saved_design_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    let mut before = (*s.doc).clone();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-reopened-cancel-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&mut s, "file.save_as", json!({"path": dir.join("Reopened.solidcraft").to_string_lossy()}));
+    assert_eq!(s.doc.name, "Reopened");
+    before.name.clone_from(&s.doc.name);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.active_sketch, Some(id));
+    assert_eq!(run(&mut s, "sketch.cancel", json!({}))["removed"], true);
+    assert_eq!(s.doc.to_json(), before.to_json(), "Cancel preserves the saved name and the original body");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Save As preserves aliases between display-only undo steps and the entry anchor.
+#[test]
+fn saving_shared_history_before_undo_keeps_the_reopened_sketch_cancellable() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    for visible in [false, true] {
+        run(&mut s, "browser.visibility", json!({"items": ["Body1"], "visible": visible}));
+    }
+    let entry_anchor = s.undo.len() - 1;
+    let mut before = (*s.doc).clone();
+    let id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let steps = &s.undo[entry_anchor - 1..=entry_anchor];
+    assert!(std::sync::Arc::ptr_eq(&steps[0].doc, &steps[1].doc), "display-only steps still share their document before Save As");
+
+    let dir = std::env::temp_dir().join(format!("solidcraft-shared-cancel-save-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    run(&mut s, "file.save_as", json!({"path": dir.join("Shared.solidcraft").to_string_lossy()}));
+    assert_eq!(s.doc.name, "Shared");
+    before.name.clone_from(&s.doc.name);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.active_sketch, Some(id));
+    assert_eq!(run(&mut s, "sketch.cancel", json!({}))["removed"], true);
+    assert_eq!(s.doc.to_json(), before.to_json(), "Cancel keeps the saved name and original body");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn cancel_refuses_once_undo_has_gone_back_past_where_the_sketch_was_opened() {
     let mut s = Session::default();
@@ -2453,7 +2975,7 @@ fn dragging_an_end_of_a_tangent_line_leaves_its_other_end_still() {
     drag(&mut s, &format!("{l}.end"), [20.0, 10.0], [5.0, 12.0]);
     assert!(at(&s, &format!("{l}.start")).dist(start) < 1e-7, "the far end moved: {:?}", at(&s, &format!("{l}.start")));
     assert!(
-        at(&s, &format!("{l}.end")).dist(solidcore_record::Vec2::new(5.0, 12.0)) < 1e-6,
+        at(&s, &format!("{l}.end")).dist(cad_values::Vec2::new(5.0, 12.0)) < 1e-6,
         "the end went where dragged: {:?}",
         at(&s, &format!("{l}.end"))
     );
@@ -2537,12 +3059,12 @@ fn a_changed_length_dimension_keeps_its_first_point() {
     let width = run(&mut s, "sketch.dimension", json!({"entities": [bottom]}))["param"].as_str().unwrap().to_string();
     let height = run(&mut s, "sketch.dimension", json!({"entities": [right]}))["param"].as_str().unwrap().to_string();
     run(&mut s, "parameters.change", json!({"name": width, "expression": "60 mm"}));
-    assert!(at(&s, "p1").dist(solidcore_record::Vec2::new(10.0, 10.0)) < 1e-6, "the first corner stays: {:?}", at(&s, "p1"));
-    assert!(at(&s, "p2").dist(solidcore_record::Vec2::new(70.0, 10.0)) < 1e-6, "the far corner moves: {:?}", at(&s, "p2"));
+    assert!(at(&s, "p1").dist(cad_values::Vec2::new(10.0, 10.0)) < 1e-6, "the first corner stays: {:?}", at(&s, "p1"));
+    assert!(at(&s, "p2").dist(cad_values::Vec2::new(70.0, 10.0)) < 1e-6, "the far corner moves: {:?}", at(&s, "p2"));
     // Several at once: the right side grows up from its start, the bottom-right corner.
     run(&mut s, "parameters.change", json!({"changes": {height: "25 mm"}}));
-    assert!(at(&s, "p2").dist(solidcore_record::Vec2::new(70.0, 10.0)) < 1e-6, "{:?}", at(&s, "p2"));
-    assert!(at(&s, "p3").dist(solidcore_record::Vec2::new(70.0, 35.0)) < 1e-6, "{:?}", at(&s, "p3"));
+    assert!(at(&s, "p2").dist(cad_values::Vec2::new(70.0, 10.0)) < 1e-6, "{:?}", at(&s, "p2"));
+    assert!(at(&s, "p3").dist(cad_values::Vec2::new(70.0, 35.0)) < 1e-6, "{:?}", at(&s, "p3"));
 
     // Centred on the Y axis: holding a corner can't keep it symmetric, so both ends move.
     let mut s = new_sketch();
@@ -2616,14 +3138,14 @@ fn move_points_moves_each_point_to_its_own_target() {
     assert_eq!(moved[1]["to"], json!([20.0, -5.0]));
     let sk = sketch(&s);
     let at = |id: &str| sk.point(sk.resolve_point(id).unwrap()).unwrap();
-    assert!(at("l1.end").dist(solidcore_record::Vec2::new(10.0, 5.0)) < 1e-9);
-    assert!(at("l2.end").dist(solidcore_record::Vec2::new(20.0, -5.0)) < 1e-9);
-    assert!(at("l3.end").dist(solidcore_record::Vec2::new(30.0, 0.0)) < 1e-9, "the other points stay");
+    assert!(at("l1.end").dist(cad_values::Vec2::new(10.0, 5.0)) < 1e-9);
+    assert!(at("l2.end").dist(cad_values::Vec2::new(20.0, -5.0)) < 1e-9);
+    assert!(at("l3.end").dist(cad_values::Vec2::new(30.0, 0.0)) < 1e-9, "the other points stay");
     // One undo step takes both back.
     let undo_after = run(&mut s, "document.inspect", json!({}))["undo"].as_u64().unwrap();
     assert_eq!(undo_after, undo_before.as_u64().unwrap() + 1);
     run(&mut s, "edit.undo", json!({}));
-    assert!(pt(&s, "l1.end").dist(solidcore_record::Vec2::new(10.0, 0.0)) < 1e-9);
+    assert!(pt(&s, "l1.end").dist(cad_values::Vec2::new(10.0, 0.0)) < 1e-9);
     // `near` that finds nothing, or a malformed move, is refused and moves nothing.
     for bad in [
         json!({"moves": [{"near": [100, 100], "to": [0, 0]}]}),
@@ -2648,7 +3170,189 @@ fn move_points_moves_each_point_to_its_own_target() {
 fn move_points_refuses_a_near_that_two_points_answer() {
     let mut s = new_sketch();
     run(&mut s, "sketch.point", json!({"point": [10, 0]}));
-    run(&mut s, "sketch.point", json!({"point": [10, 0]}));
+    run(&mut s, "sketch.point", json!({"point": [10, 0], "connect": false}));
     let e = s.execute("sketch.move_points", &json!({"moves": [{"near": [10, 0], "to": [12, 0]}]})).unwrap_err().to_string();
     assert!(e.contains("as close"), "{e}");
+}
+
+/// A failed Save As renames history twice. The failed command must restore the same
+/// Arc graph as the entry that Cancel and Finish use, not only equal document values.
+fn failed_save_keeps_temporary_sketch_history(finish: bool) {
+    for command in ["file.save", "file.save_as"] {
+        for writer_error in ["compression", "write"] {
+            let (mut s, id) = sketch_below_a_solid();
+            let dir = std::env::temp_dir().join(format!("solidcraft-failed-sketch-save-{}-{command}-{writer_error}-{finish}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            run(&mut s, "file.save_as", json!({"path":dir.join("Borrowed.solidcraft").to_string_lossy()}));
+            assert_eq!(s.doc.name, "Borrowed");
+            assert!(!s.user_named, "the fixture uses a borrowed file name");
+            let entry_document = s.doc.to_json();
+            run(&mut s, "sketch.edit", json!({"sketch":id,"restore_marker":null}));
+            assert_eq!(s.sketch_entry.as_ref().unwrap().restore_marker, Some(None));
+            for y in [20, 30] {
+                run(&mut s, "sketch.line", json!({"points":[[0,y],[10,y]]}));
+            }
+            // Retain an actual redo snapshot with its own historical SketchEntry as well.
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.redo.len(), 1);
+            let anchored = |s: &Session| {
+                let entry = s.sketch_entry.as_ref().unwrap();
+                let top = entry.undo_len.checked_sub(1).and_then(|i| s.undo.get(i)).unwrap();
+                std::sync::Arc::ptr_eq(&top.doc, entry.undo_top.as_ref().unwrap())
+            };
+            assert!(anchored(&s), "the entry is genuinely anchored before the failed save");
+            let before = s.doc.to_json();
+            let history = (s.undo.len(), s.redo.len());
+            let path = s.path.clone();
+            let dirty = s.is_dirty();
+            // An ordinary command failure still restores the pre-call entry and document.
+            assert!(s.execute("sketch.line", &json!({"points":[[0,0]]})).is_err());
+            assert_eq!(s.doc.to_json(), before);
+            assert!(anchored(&s));
+            let target = if writer_error == "write" {
+                let missing = dir.join("missing-dir");
+                assert!(!missing.exists());
+                missing.join("Changed.solidcraft")
+            } else {
+                dir.join("Changed.solidcraft")
+            };
+            let mut params = json!({"path":target.to_string_lossy()});
+            if writer_error == "compression" {
+                params["compression"] = json!("invalid");
+            }
+            let error = s.execute(command, &params).unwrap_err();
+            if writer_error == "compression" {
+                assert!(error.to_string().contains("compression"), "{error}");
+            }
+            assert!(!target.exists(), "a refused save writes no target file");
+            assert_eq!(s.doc.to_json(), before, "{command}/{writer_error}: failed save keeps the borrowed name and edit");
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+            assert_eq!(s.path, path);
+            assert_eq!(s.is_dirty(), dirty);
+            let same_anchor = anchored(&s);
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+            if finish {
+                run(&mut s, "sketch.finish", json!({}));
+                assert_eq!((s.active_sketch, s.doc.marker), (None, None));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(
+                    s.doc.to_json(),
+                    entry_document,
+                    "{command}/{writer_error}: one Undo takes back the complete edit (anchor survived: {same_anchor})"
+                );
+                assert_eq!(s.active_sketch, None);
+                run(&mut s, "edit.redo", json!({}));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+            } else {
+                let result = s.execute("sketch.cancel", &json!({}));
+                assert!(result.is_ok(), "{command}/{writer_error}: Cancel still reaches the edit entry (anchor survived: {same_anchor}): {result:?}");
+                assert_eq!(s.doc.to_json(), entry_document);
+                run(&mut s, "edit.undo", json!({}));
+                assert_eq!(s.active_sketch, Some(id));
+                assert_eq!(s.doc.sketch(id).unwrap().curves.len(), 6);
+                run(&mut s, "edit.redo", json!({}));
+                assert_eq!(s.doc.to_json(), entry_document);
+            }
+            assert!(same_anchor, "the failed save restores real alias identity, not only equal values");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[test]
+fn failed_save_keeps_temporary_sketch_cancel_and_undo_redo() {
+    failed_save_keeps_temporary_sketch_history(false);
+}
+
+#[test]
+fn failed_save_keeps_temporary_sketch_finish_as_one_undo() {
+    failed_save_keeps_temporary_sketch_history(true);
+}
+
+// ---------------------------------------------------------------------------------------------
+// A long line through a batch (#28864)
+
+/// Without `infer`, `sketch.line` adds its segments through a batch of the sketch's ids; with
+/// it, one by one as before. On a closed polyline where `infer` finds nothing to add, both make
+/// the same reply and the same sketch, with ids taken before the call and a reused point, and
+/// the same refusal for an id already taken.
+#[test]
+fn a_long_line_makes_the_same_sketch_through_a_batch_as_one_by_one() {
+    let mut points = vec![json!("l3.end")];
+    points.extend((0..400).map(|i| {
+        let t = f64::from(i) * 0.015 + 0.003;
+        let r = 50.0 + 9.0 * (7.0 * t).det_sin();
+        json!([r * t.det_cos(), r * t.det_sin()])
+    }));
+    let draw = |infer: bool, ids: &[&str]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[-100, -100], [-90, -100]], "ids": ["l3"]}));
+        let reply = s.execute("sketch.line", &json!({"points": points, "closed": true, "infer": infer, "ids": ids}));
+        (reply.map_err(|e| e.to_string()), sketch(&s))
+    };
+    for ids in [&["l5", "p9"][..], &["l2", "l3"]] {
+        let batched = draw(false, ids);
+        assert_eq!(batched, draw(true, ids), "{ids:?}");
+        assert_eq!(batched.0.is_ok(), ids[1] == "p9", "{:?}", batched.0);
+    }
+}
+
+/// A polygon's sides or angle, an arc's sweep, a conic's rho or a sketch plane's offset given as no number (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out. Before, `sides: 1e10` drew a
+/// hexagon, `angle: true` turned it to the default 90° and `rho: true` drew the default 0.5 conic.
+/// Left out, each still takes its default, and nothing is drawn on a refusal.
+#[test]
+fn a_sketch_number_given_as_no_number_is_refused_naming_it() {
+    let mut s = new_sketch();
+    let cases: [(&str, Value, &[&str]); 4] = [
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8}), &["sides", "angle"]),
+        ("sketch.polygon.circumscribed", json!({"center": [0, 0], "radius": 8}), &["angle"]),
+        ("sketch.arc.center_point", json!({"center": [0, 0], "start": [8, 0], "end": [0, 8]}), &["sweep"]),
+        ("sketch.conic", json!({"start": [0, 0], "end": [20, 0], "apex": [10, 10], "connect": false}), &["rho"]),
+    ];
+    let before = sketch(&s).curves.len();
+    let mut wrong = Vec::new();
+    for (command, p, keys) in &cases {
+        for key in *keys {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number")),
+                (json!([]), format!("`{key}` must be a number")),
+            ] {
+                let mut q = p.clone();
+                q[*key] = given.clone();
+                let want = if *key == "sides" { "sides must be an integer from 3 to 200".to_string() } else { want };
+                match s.execute(command, &q) {
+                    Ok(_) => wrong.push(format!("{command} {key}={given}: drawn")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+    assert_eq!(sketch(&s).curves.len(), before);
+    // Left out, or null: a hexagon at the default angle, and the default conic.
+    let hexagon = curve_ids(&run(&mut s, "sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 8, "sides": null, "angle": null})));
+    assert_eq!(hexagon.len(), 6, "{hexagon:?}");
+    run(&mut s, "sketch.conic", json!({"start": [0, 30], "end": [20, 30], "apex": [10, 40], "connect": false}));
+    // A sketch plane's offset as well: never the plane with no offset.
+    for (given, want) in
+        [(json!(1e10), "`offset` must be a number between -1e9 and 1e9"), (json!(true), "`offset` must be a number or an expression")]
+    {
+        let mut s = Session::default();
+        let e = s.execute("sketch.create", &json!({"plane": "XY", "offset": given})).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains(want), "{given}: {e}");
+        assert!(s.doc.features.is_empty(), "{given}");
+    }
+    run(&mut Session::default(), "sketch.create", json!({"plane": "XY", "offset": ""}));
 }

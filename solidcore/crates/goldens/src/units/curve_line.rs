@@ -412,7 +412,9 @@ fn b(x: bool) -> f64 {
 fn status(e: &SolidError) -> f64 {
     match e {
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => 1007.0,
-        SolidError::Upstream { code, .. } => f64::from(*code),
+        e if solidcore::error::upstream_status(e).is_some() => {
+            f64::from(solidcore::error::upstream_status(e).unwrap_or(-1))
+        }
         _ => -1.0,
     }
 }
@@ -807,7 +809,7 @@ fn rust_op(op: &OpIn, a: &mut Line, o: &mut Vec<f64>) -> Result<(), Fail> {
                 None => Fail::Harness(harness(err.to_string())),
             })?;
             let ei = e.base().natural_interval();
-            let r = a.intersect_with_ellipse::<i64>(&Kernel::default(), &i, &e, &ei, *tol, Some(0), Some(1));
+            let r = a.intersect_with_ellipse::<i64>(&Kernel::default(), &i, &e, &ei, *tol, 0.0, Some(0), Some(1));
             if let Some(r) = st(o, r)? {
                 o.push(b(r.needs_more_intersections));
                 put_sols(o, &r.solutions);
@@ -1466,7 +1468,7 @@ fn gen_case(rng: &mut Rng) -> Inputs {
     let n = 1 + rng.below(5) as usize;
     let mut ops: Vec<OpIn> = (0..n).map(|_| gen_op(rng)).collect();
     // `SmBSplineCurve::DeformToEndPointTargets` indexes past its arrays when the
-    // degree elevation of a degenerate NURB fails (see plan/findings.md): only the first
+    // degree elevation of a degenerate NURB fails: only the first
     // op on a regular line may deform into a new B-spline
     for (k, op) in ops.iter_mut().enumerate() {
         if let OpIn::Deform {

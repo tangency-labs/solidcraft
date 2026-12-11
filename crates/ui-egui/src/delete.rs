@@ -41,11 +41,30 @@ pub fn selection_params(app: &SolveApp) -> Value {
         }
     }
     let occurrences: Vec<u64> = app.tree.picked_components.iter().filter_map(|c| app.session.doc.occurrence_of(*c).map(|o| o.id)).collect();
-    json!({ "items": items, "occurrences": occurrences, "canvases": app.tree.picked_canvases, "joints": app.tree.picked_joints })
+    // Undo can remove a canvas while its Browser selection survives.
+    let canvases: Vec<u64> = app.tree.picked_canvases.iter().copied().filter(|id| app.session.doc.canvases.iter().any(|c| c.id == *id)).collect();
+    // A whole-body selection is a scope: name it, not the 56,100 bodies it covers.
+    let mut params = json!({
+        "items": items,
+        "all_bodies": app.session.all_bodies_selected(),
+        "occurrences": occurrences,
+        "canvases": canvases,
+        "joints": app.tree.picked_joints,
+    });
+    // A drawing's view goes with the views projected or cut from it, as a view takes its
+    // dimensions with it: one delete, one undo step, and Ctrl+Z brings them all back.
+    if items.iter().any(|item| matches!(item, Sel::Drawing { .. })) {
+        params["contents"] = json!("delete");
+    }
+    params
 }
 
 fn is_empty(p: &Value) -> bool {
-    ["items", "occurrences", "components", "canvases", "joints"].iter().all(|k| p.get(*k).and_then(Value::as_array).is_none_or(|a| a.is_empty()))
+    let scoped = p.get("all_bodies").and_then(Value::as_bool).unwrap_or(false);
+    !scoped
+        && ["items", "occurrences", "components", "canvases", "joints"]
+            .iter()
+            .all(|k| p.get(*k).and_then(Value::as_array).is_none_or(|a| a.is_empty()))
 }
 
 fn shared_occurrences(app: &SolveApp, params: &Value) -> bool {
@@ -63,10 +82,19 @@ fn shared_occurrences(app: &SolveApp, params: &Value) -> bool {
 /// Delete what is selected (the Delete key). A selected sketch dimension or constraint glyph
 /// goes first, as before.
 pub fn delete_selection(app: &mut SolveApp) {
-    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) {
+    // In Frame Member, the tubes picked in the view are taken out of its path (#15705).
+    if crate::dialogs_frame::remove_picked(app) {
+        return;
+    }
+    if crate::sketch3d::delete_selected(app) || crate::sketch_tools::delete_glyph(app) || crate::model_notes::delete_selected(app) {
         return;
     }
     let mut params = selection_params(app);
+    // The keys reach here only while no field has the keyboard: with nothing else picked, a frame
+    // or datum open in its tool goes as a selected item does.
+    if is_empty(&params) && crate::model_gdt::delete_editing(app, false) {
+        return;
+    }
     // In Edit Joint with nothing else selected, Delete means the joint being edited (#3749).
     if is_empty(&params)
         && let Some(id) = edited_joint(app)
@@ -78,7 +106,7 @@ pub fn delete_selection(app: &mut SolveApp) {
 
 /// Whether Delete has nothing to act on: nothing selected, and no joint open in Edit Joint.
 pub fn nothing_to_delete(app: &SolveApp) -> bool {
-    is_empty(&selection_params(app)) && edited_joint(app).is_none()
+    is_empty(&selection_params(app)) && edited_joint(app).is_none() && app.viewport.notes.selected.is_none()
 }
 
 /// The joint the open Edit Joint dialog edits.
@@ -97,7 +125,7 @@ fn joint_delete_blocked(app: &SolveApp) -> Option<&'static str> {
         Some("Finish the active tool before deleting a joint")
     } else if app.computing_since().is_some() {
         Some("Wait for the design to finish computing before deleting a joint")
-    } else if app.file_load.busy() {
+    } else if app.file_load_holds() {
         Some("Wait for the file to finish loading before deleting a joint")
     } else {
         None
@@ -107,7 +135,10 @@ fn joint_delete_blocked(app: &SolveApp) -> Option<&'static str> {
 /// Delete `params` (as `selection.delete` takes them): at once, or after a confirmation when
 /// other features go with it or would fail. The dry run that finds out evaluates the history
 /// after what is deleted, so it may compute off the window thread (#2678).
-pub fn request(app: &mut SolveApp, params: Value) {
+pub fn request(app: &mut SolveApp, mut params: Value) {
+    if let Some(params) = params.as_object_mut() {
+        params.entry("preserve_projection_link").or_insert(json!(true));
+    }
     let joints: Vec<u64> = params.get("joints").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
     if !joints.is_empty() {
         // Deleting just the joint Edit Joint edits closes the dialog first, as its Cancel does.
@@ -115,7 +146,7 @@ pub fn request(app: &mut SolveApp, params: Value) {
             && ["items", "occurrences", "components", "canvases"]
                 .iter()
                 .all(|k| params.get(*k).and_then(Value::as_array).is_none_or(|a| a.is_empty()));
-        if only_edited && app.applying.is_none() && app.tool.is_none() && app.computing_since().is_none() && !app.file_load.busy() {
+        if only_edited && app.applying.is_none() && app.tool.is_none() && app.computing_since().is_none() && !app.file_load_holds() {
             crate::dialogs::cancel(app);
         }
         if let Some(why) = joint_delete_blocked(app) {
@@ -140,9 +171,11 @@ pub(crate) fn checked(app: &mut SolveApp, params: Value, report: Result<Value, S
             return;
         }
     };
-    let asked =
-        params.get("items").and_then(Value::as_array).map_or(0, |a| a.iter().filter(|i| i["type"] == "feature" || i["type"] == "plane").count());
-    let extra = report["deleted"].as_array().map_or(0, Vec::len) > asked;
+    let items = params.get("items").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let asked = items.iter().filter(|i| i["type"] == "feature" || i["type"] == "plane").count();
+    // An ink delete can remove the sketch it emptied as part of the requested delete.
+    let emptied = report["emptied_ink_sketches"].as_array().map_or(0, Vec::len);
+    let extra = report["deleted"].as_array().is_some_and(|deleted| deleted.len() > asked + emptied);
     let fails = report["would_fail"].as_array().is_some_and(|a| !a.is_empty());
     let shared = shared_occurrences(app, &params);
     if extra || fails || shared {
@@ -160,12 +193,23 @@ fn run(app: &mut SolveApp, params: &Value, kept: Option<Arc<KeptResults>>) {
             app.tree.picked_components.clear();
             app.tree.picked_canvases.clear();
             app.tree.picked_joints.clear();
-            if let Some(s) = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str) {
-                app.set_status(format!("deleted; {s}"), false);
+            // What was skipped, and what a Delete Face took beyond the faces picked.
+            let skipped = r["skipped"].as_array().and_then(|a| a.first()).and_then(Value::as_str).map(|s| format!("deleted; {s}"));
+            let grown = r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string);
+            let lines: Vec<String> = skipped.into_iter().chain(grown).collect();
+            if !lines.is_empty() {
+                app.set_status(lines.join(" "), false);
             }
         }
         Err(e) => app.set_status(e.replace("selection.delete: ", ""), true),
     }
+}
+
+/// What the Delete Face a reply made or edited (`face.delete`, `timeline.redefine`) deleted beyond
+/// its pick, for the status line.
+pub(crate) fn grown_note(app: &SolveApp, reply: &Value) -> Option<String> {
+    let id = reply.get("feature").and_then(Value::as_u64)?;
+    app.session.model.result(id)?.state.grown_faces(id).map(solidcraft_engine::doc::GrownFaces::notice)
 }
 
 /// Answer the confirmation (also `ui.confirm`): delete, or keep everything.
@@ -183,8 +227,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let list = |k: &str| -> Vec<String> {
         p.report[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
     };
-    let (deleted, fails) = (list("deleted"), list("would_fail"));
+    let (mut deleted, fails) = (list("deleted"), list("would_fail"));
+    // A drawing's views are listed by the names the browser gives them: those that go beyond the
+    // ones selected, as the report's ids say.
+    let asked: Vec<&str> = p.params["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|item| item["type"] == "drawing")
+        .filter_map(|item| item["object"].as_str())
+        .collect();
+    if !asked.is_empty() {
+        let names: Vec<String> = list("views")
+            .iter()
+            .filter(|view| !asked.contains(&view.as_str()))
+            .filter_map(|view| solidcraft_engine::doc::ids::decode(view))
+            .filter_map(|view| crate::drawing_workspace::browser::name_of(app, view))
+            .collect();
+        if names.len() == deleted.len() {
+            deleted = names;
+        }
+    }
     let shared = shared_occurrences(app, &p.params);
+    // A drawing's delete takes views with it, not features: the list is headed so.
+    let of_drawing = p.params["items"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "drawing"));
+    let also = if of_drawing { tr!("delete.views_too") } else { solidcraft_ui_text::tr_label("These features will be deleted:") };
     let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_delete_confirm"), "delete", solidcraft_ui_text::tr_label("Delete"))
         .tone(ui_kit::Tone::Danger)
         .actions("Delete", "Cancel", None)
@@ -197,22 +264,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 );
             }
             for (key, heading, names, error) in
-                [("deleted", "These features will be deleted:", &deleted, false), ("fails", "These features will fail:", &fails, true)]
+                [("deleted", also, &deleted, false), ("fails", solidcraft_ui_text::tr_label("These features will fail:"), &fails, true)]
             {
                 if names.is_empty() {
                     continue;
                 }
-                ui_kit::text(ui, solidcraft_ui_text::tr_label(heading), ui_kit::Text::Report(key, error));
+                ui_kit::text(ui, heading, ui_kit::Text::Report(key, error));
                 for name in names.iter().take(MAX_LISTED) {
                     ui_kit::text(ui, &format!("  • {name}"), ui_kit::Text::Report(&format!("{key}:{name}"), error));
                 }
                 if names.len() > MAX_LISTED {
                     let more = (names.len() - MAX_LISTED).to_string();
-                    ui_kit::text(
-                        ui,
-                        &solidcraft_ui_text::format("delete.and_more", &[("count", &more)]),
-                        ui_kit::Text::Report(&format!("{key}:more"), error),
-                    );
+                    ui_kit::text(ui, &tr!("delete.and_more", count = &more), ui_kit::Text::Report(&format!("{key}:more"), error));
                 }
             }
         });

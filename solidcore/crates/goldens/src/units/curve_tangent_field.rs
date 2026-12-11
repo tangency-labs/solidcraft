@@ -8,7 +8,7 @@
 //! reached through unported `SmSurface` members on the Rust side (those cases are
 //! deferred), so the Rust side stands in a plain struct holding its corners. Binary
 //! streams are never truncated inside the tangent-field members (a short read is
-//! undefined upstream, see `plan/findings.md`).
+//! undefined upstream).
 //!
 //! `write_read` cases (their own seed stream, named `wrNNNN`) build a real field (data
 //! constructor or `Create`, B-spline UV curve, the bilinear surface) on each side, write
@@ -362,7 +362,9 @@ fn domain(d: Option<[f64; 4]>) -> Result<Option<Extent2d>, HarnessError> {
 fn status(e: &SolidError) -> i64 {
     match e {
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => 1007,
-        SolidError::Upstream { code, .. } => i64::from(*code),
+        e if solidcore::error::upstream_status(e).is_some() => {
+            i64::from(solidcore::error::upstream_status(e).unwrap_or(-1))
+        }
         _ => -1,
     }
 }

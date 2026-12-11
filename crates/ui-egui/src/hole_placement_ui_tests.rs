@@ -2,11 +2,14 @@
 //! circle's centre) goes to that point, as a Multiple pick of the same point does (#657), and
 //! follows it when the sketch changes (#2110); a pick
 //! away from sketch points, or near one off the face under the cursor, stays where it was clicked.
+//! A sketch point with no face under the cursor turns a new Single hole to Multiple and is taken
+//! there, and a Hole opened on selected sketch points (no face) starts in Multiple at them (#3634).
 //! Only points the sketch shows are snapped to (not lettering's outline points), and Select Other
 //! looks the face up once for every point near the cursor.
 
+use cad_geom::det::DetMath;
+use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::Aabb3;
@@ -28,6 +31,13 @@ fn personal_preset_harness() -> Harness {
     h.step(&json!({"click":{"handle":"dialog:section:hole_presets.title"}})).unwrap();
     h.frames(2);
     h
+}
+
+/// A preset rename or failed recall may update the preset picker and its message.
+fn hole_draft(h: &Harness) -> String {
+    let mut dialog = h.app.dialog.clone().unwrap();
+    dialog.personal_presets = None;
+    format!("{dialog:?}")
 }
 
 fn preset_name(h: &mut Harness, name: &str) {
@@ -194,13 +204,13 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     save_preset(&mut h, "Workshop");
     let bank = serde_json::to_value(&h.app.preferences.hole_presets).unwrap();
     let document = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     for action in ["Save new", "Rename"] {
         h.step(&json!({"widget":action})).unwrap();
         preset_name(&mut h, "Discard this");
         h.step(&json!({"click":{"handle":"dialog:cancel"}})).unwrap();
         assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap(), bank);
-        assert_eq!(format!("{:?}", h.app.dialog), form);
+        assert_eq!(hole_draft(&h), form);
     }
     h.step(&json!({"widget":"Save new"})).unwrap();
     h.step(&json!({"key":"Escape"})).unwrap();
@@ -224,7 +234,7 @@ fn hole_presets_name_prompt_cancel_duplicate_invalid_and_prefilled_rename_leave_
     assert!(h.app.dialog.is_some(), "Enter confirms the name, never applies the Hole");
     assert_eq!(serde_json::to_value(&h.app.preferences.hole_presets).unwrap()[0]["name"], "Renamed");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), document);
-    assert_eq!(format!("{:?}", h.app.dialog), form);
+    assert_eq!(hole_draft(&h), form);
 }
 
 #[test]
@@ -297,9 +307,9 @@ fn hole_presets_unknown_options_refuse_automatic_recall_without_changing_any_hol
         *diameter = "9 mm".into();
     }
     let before = serde_json::to_value(&*h.app.session.doc).unwrap();
-    let form = format!("{:?}", h.app.dialog);
+    let form = hole_draft(&h);
     choose_preset(&mut h, "Future");
-    assert_eq!(format!("{:?}", h.app.dialog), form, "unsupported options must not partially change the draft");
+    assert_eq!(hole_draft(&h), form, "unsupported options must not partially change the draft");
     assert_eq!(serde_json::to_value(&*h.app.session.doc).unwrap(), before);
     h.step(&json!({"expect":{"shown":"This preset uses thread options that this version cannot recall."}})).unwrap();
     h.step(&json!({"widget":"Rename"})).unwrap();
@@ -422,7 +432,7 @@ fn a_single_hole_picked_near_a_circle_centre_goes_to_the_centre() {
     let bore = |h: &Harness| {
         for k in 0..8 {
             let a = std::f64::consts::FRAC_PI_4 * f64::from(k);
-            let dir = Vec3::new(a.cos(), a.sin(), 0.0);
+            let dir = Vec3::new(a.det_cos(), a.det_sin(), 0.0);
             let at = |r: f64| centre + dir * r - Vec3::new(0.0, 0.0, 5.0);
             assert!(!solid_at(h, at(0.0)) && !solid_at(h, at(2.4)), "the bore is empty {a} rad from +x");
             assert!(solid_at(h, at(2.6)), "the wall is solid {a} rad from +x");
@@ -511,7 +521,7 @@ fn a_single_hole_picked_away_from_sketch_points_stays_where_it_was_clicked() {
     let away = centre + Vec3::new(3.0, 2.0, 0.0);
     let click = screen(&mut h, away);
     let c = screen(&mut h, centre);
-    assert!(c.iter().zip(click).map(|(a, b)| (a - b).powi(2)).sum::<f64>().sqrt() > 16.0, "twice a point pick's reach from the centre");
+    assert!(c.iter().zip(click).map(|(a, b)| (a - b).det_powi(2)).sum::<f64>().sqrt() > 16.0, "twice a point pick's reach from the centre");
     h.step(&json!({"start": "solid.hole"})).unwrap();
     let raw = hovered_face_point(&mut h, click);
     h.step(&json!({"click": click})).unwrap();
@@ -548,6 +558,95 @@ fn a_single_hole_picked_near_a_sketch_point_off_the_face_under_it_stays_where_it
 }
 
 #[test]
+fn a_single_hole_picked_on_a_sketch_point_with_no_face_under_it_goes_to_multiple_placement() {
+    // The circle 20 mm above the block's top face, seen from the iso view: no face is under its
+    // centre on screen, so Single has no face place to take there. The click used to be ignored
+    // without a word (#3634); now the hole switches to Multiple and takes the centre.
+    let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 40}), [20.0, 15.0]);
+    assert!(centre.dist(Vec3::new(20.0, 15.0, 40.0)) < 1e-9, "{centre:?}");
+    h.step(&json!({"call": "ui.view", "params": {"view": "iso"}})).unwrap();
+    h.settle();
+    let click = screen(&mut h, centre);
+    let hits = hits_at(&h, click);
+    assert!(matches!(hits.first(), Some(Hit::SketchPoint { .. })), "the click reaches the centre: {hits:?}");
+    assert!(!hits.iter().any(|x| matches!(x, Hit::Face { .. })), "no face is under the centre: {hits:?}");
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    h.step(&json!({"move": click})).unwrap();
+    assert!(
+        matches!(&h.app.viewport.hover, Some(Hit::SketchPoint { .. })),
+        "the centre lights up as what the pick takes: {:?}",
+        h.app.viewport.hover
+    );
+    h.step(&json!({"click": click})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple), "the hole switched to Multiple placement: {:?}", d.kind);
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::SketchPoint { .. }]), "the centre is picked: {:?}", d.inputs[0].items);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (id, _, at_points) = hole(&h);
+    assert!(at_points, "the hole is at the sketch point");
+    assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+    // The bore (5 mm across, 10 mm deep) goes down from the top face (z 20) under the centre.
+    assert!(!solid_at(&h, Vec3::new(20.0, 15.0, 17.0)) && !solid_at(&h, Vec3::new(22.4, 15.0, 17.0)), "the bore is empty");
+    assert!(solid_at(&h, Vec3::new(22.6, 15.0, 17.0)) && solid_at(&h, Vec3::new(20.0, 15.0, 5.0)), "the wall and floor are solid");
+
+    // A Single hole that has its face place already keeps it: the click on the centre changes nothing.
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let top = screen(&mut h, Vec3::new(30.0, 8.0, 20.0));
+    h.step(&json!({"click": top})).unwrap();
+    assert_eq!(face_places(&h).len(), 1, "the top face is picked");
+    h.step(&json!({"click": click})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple), "still Single: {:?}", d.kind);
+    assert_eq!(face_places(&h).len(), 1, "the face place stays the only pick");
+}
+
+/// The first sketch's feature id and the id of its circle's centre point.
+fn circle_centre_id(h: &Harness) -> (u64, String) {
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketches.first().unwrap();
+    let id = ss
+        .sketch
+        .curves
+        .iter()
+        .find_map(|c| match c.kind {
+            CurveKind::Circle { c, .. } => Some(ss.sketch.points[c].id.clone()),
+            _ => None,
+        })
+        .unwrap();
+    (ss.feature, id)
+}
+
+#[test]
+fn a_hole_opened_on_a_selected_sketch_point_starts_in_multiple_placement_at_it() {
+    let (mut h, centre) = block_with_circle();
+    let (sketch, id) = circle_centre_id(&h);
+    // The centre selected, as a click on it with no command open selects it.
+    h.app.session.selection = vec![Sel::ExternalSketchPoint { sketch, id: id.clone() }];
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple), "the hole opens in Multiple placement: {:?}", d.kind);
+    let point = Sel::SketchPoint { id: format!("{sketch}:{id}") };
+    assert_eq!(d.inputs[0].items, vec![point], "the selected centre is the hole's point");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (id, _, at_points) = hole(&h);
+    assert!(at_points, "the hole is at the sketch point");
+    assert!(h.app.session.model.result(id).is_some_and(|r| r.error.is_none() && r.warning.is_none()));
+    let down = Vec3::new(0.0, 0.0, 5.0);
+    assert!(!solid_at(&h, centre - down) && solid_at(&h, centre - down + Vec3::new(2.6, 0.0, 0.0)), "the bore is at the centre {centre:?}");
+
+    // With a face selected too, the hole keeps Single placement on the face, as before.
+    let (mut h, _) = block_with_circle();
+    let (sketch, id) = circle_centre_id(&h);
+    h.app.session.selection =
+        vec![Sel::Face { body: "Body1".into(), index: 0, point: Vec3::new(30.0, 8.0, 20.0) }, Sel::ExternalSketchPoint { sketch, id }];
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(&d.kind, Kind::Hole { opts, .. } if !opts.multiple), "a selected face keeps Single placement: {:?}", d.kind);
+}
+
+#[test]
 fn select_other_offers_the_centre_and_the_face_as_picked() {
     let (mut h, centre) = block_with_circle();
     let click = near(&mut h, centre);
@@ -581,7 +680,7 @@ fn select_other_keeps_the_face_as_picked_beside_many_snapped_points() {
     let many = crate::select_other::MAX_PER_KIND + 4;
     for i in 0..many {
         let a = i as f64 * 0.3;
-        h.app.run("sketch.point", json!({"point": [12.0 + 0.1 * a.cos(), 9.0 + 0.1 * a.sin()]})).unwrap();
+        h.app.run("sketch.point", json!({"point": [12.0 + 0.1 * a.det_cos(), 9.0 + 0.1 * a.det_sin()]})).unwrap();
     }
     h.app.run("sketch.finish", json!({})).unwrap();
     h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
@@ -661,7 +760,7 @@ fn a_single_hole_picked_beside_lettering_snaps_to_a_shown_point_in_reach() {
     let (mut h, corner, centre) = block_with_lettering(Some(1.2));
     let centre = centre.unwrap();
     let (c, p) = (screen(&mut h, corner), screen(&mut h, centre));
-    let d = ((p[0] - c[0]).powi(2) + (p[1] - c[1]).powi(2)).sqrt();
+    let d = ((p[0] - c[0]).det_powi(2) + (p[1] - c[1]).det_powi(2)).sqrt();
     assert!(d > 6.0 && d < 10.0, "the centre is {d} px from the corner");
     let click = [c[0] + (p[0] - c[0]) * 0.3, c[1] + (p[1] - c[1]) * 0.3];
     h.step(&json!({"start": "solid.hole"})).unwrap();
@@ -761,7 +860,7 @@ fn cylinder_with_cluster(sketch: Value, at: [f64; 2], view: &str) -> Cluster {
     h.app.run("solid.cylinder", json!({"radius": 15, "height": 20})).unwrap();
     h.app.run("sketch.create", sketch).unwrap();
     let many = 3 * crate::select_other::MAX_PER_KIND;
-    let local: Vec<Vec2> = (0..many).map(|i| i as f64 * 0.3).map(|a| Vec2::new(at[0] + 0.1 * a.cos(), at[1] + 0.1 * a.sin())).collect();
+    let local: Vec<Vec2> = (0..many).map(|i| i as f64 * 0.3).map(|a| Vec2::new(at[0] + 0.1 * a.det_cos(), at[1] + 0.1 * a.det_sin())).collect();
     for p in &local {
         h.app.run("sketch.point", json!({"point": [p.x, p.y]})).unwrap();
     }
@@ -794,8 +893,8 @@ fn cylinder_with_cluster(sketch: Value, at: [f64; 2], view: &str) -> Cluster {
 fn select_other_over_a_dense_cluster_looks_the_face_up_once() {
     // The points on the cylinder's top face, a disc of a small part of the body's triangles. Select
     // Other looks the face under the cursor up once for all of them, not once per point (#718
-    // review): one planarity lookup, which tessellates the body, and one pass over the body's
-    // triangles. Each point is then tested against the face's triangles near the points only,
+    // review): one planarity lookup, which meshes nothing (the cap is a plane by its surface), and
+    // one pass over the body's triangles. Each point is then tested against the face's triangles near the points only,
     // not the face's or the body's; every point on the face is still counted.
     let mut c = cylinder_with_cluster(json!({"plane": {"face": [0, 0, 20]}}), [5.0, 4.0], "top");
     let (many, body, face, near) = (c.many, c.body_tris, c.face_tris, c.near_tris);
@@ -805,7 +904,7 @@ fn select_other_over_a_dense_cluster_looks_the_face_up_once() {
     let (list, (lookups, tested)) = c.select_other();
     assert_eq!((rows_named(&list, "Point"), rows_named(&list, "Face")), (crate::select_other::MAX_PER_KIND, 1), "{list}");
     assert_eq!(list["total"], json!(many + 1), "every point on the face is counted: {list}");
-    assert_eq!(lookups, 1, "the face is looked up once for {many} points");
+    assert_eq!(lookups, 0, "the face is planar by its surface: nothing is meshed for {many} points");
     assert!(tested <= body + many * near, "{tested} triangles looked at for {many} points ({body} in the body, {near} near the points)");
 }
 
@@ -819,7 +918,7 @@ fn select_other_over_a_dense_cluster_off_the_face_tests_no_triangles() {
     let (list, (lookups, tested)) = c.select_other();
     assert_eq!((rows_named(&list, "Point"), rows_named(&list, "Face")), (0, 1), "{list}");
     assert_eq!(list["total"], json!(1), "{list}");
-    assert_eq!(lookups, 1, "the face is looked up once for {many} points");
+    assert_eq!(lookups, 0, "the face is planar by its surface: nothing is meshed for {many} points");
     assert_eq!(tested, body, "one pass over the body's {body} triangles, and no test for the {many} points off the face");
 }
 
@@ -832,7 +931,7 @@ fn select_other_over_a_dense_cluster_by_a_curved_face_looks_it_up_once() {
     let many = c.many;
     let (list, (lookups, tested)) = c.select_other();
     assert_eq!((rows_named(&list, "Point"), rows_named(&list, "Face")), (0, 1), "the curved face alone: {list}");
-    assert_eq!(lookups, 1, "the curved face is looked up once for {many} points");
+    assert_eq!(lookups, 0, "a cylinder is curved by its surface: nothing is meshed for {many} points");
     assert_eq!(tested, 0, "no triangle of a curved face is looked at");
 }
 
@@ -931,9 +1030,9 @@ fn combined_recessed_point_presets_keep_partial_depth_across_units_and_legacy_de
         let mut future = stored;
         future[0]["thread_options"]["starts"] = json!(2);
         h.app.preferences.hole_presets = serde_json::from_value(future).unwrap();
-        let draft = format!("{:?}", h.app.dialog);
+        let draft = hole_draft(&h);
         choose_preset(&mut h, "Combined point");
-        assert_eq!(format!("{:?}", h.app.dialog), draft, "unknown options must refuse before changing any bottom/thread field");
+        assert_eq!(hole_draft(&h), draft, "unknown options must refuse before changing any bottom/thread field");
     }
 }
 

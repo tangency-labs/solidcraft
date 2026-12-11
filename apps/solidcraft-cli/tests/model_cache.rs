@@ -2,6 +2,7 @@
 //! results, the same bodies (to the bit), the same face names and volumes after every feature,
 //! and the same after an edit made to both.
 
+use cad_geom::det::DetMath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -22,7 +23,7 @@ fn temp(name: &str) -> PathBuf {
 }
 
 fn open(path: &Path) -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     s
 }
@@ -51,7 +52,7 @@ fn state(name: &str, st: &Arc<ModelState>) -> Value {
     json!({
         "bodies": st.bodies.iter().map(|b| body(name, b)).collect::<Vec<_>>(),
         "sketches": st.sketches.iter().map(|s| json!([s.feature, s.name, s.plane, s.sketch, s.report, s.profiles.len()])).collect::<Vec<_>>(),
-        "counter": st.body_counter, "sheets": st.sheets, "threads": st.threads, "construct": format!("{:?}", st.construct),
+        "counter": st.body_counter, "sheets": st.surface_sheets, "threads": st.threads, "construct": format!("{:?}", st.construct),
     })
 }
 
@@ -79,17 +80,50 @@ fn edit(s: &mut Session) {
     }
 }
 
+/// When another kernel holds the bodies (`SOLIDCRAFT_KERNEL=loopback`, say), where saving,
+/// opening and then editing `name` still read a held body's record: the lines read since
+/// `before`, most first.
+/// Printed (run with `--nocapture --test-threads 1`, the counts are the process's), never failed.
+#[allow(clippy::print_stderr)] // the report is for the person running the test
+fn report_reads(name: &str, phase: &str, before: &solidcraft_kernel::RecordReads) -> solidcraft_kernel::RecordReads {
+    let now = solidcraft_kernel::record_reads();
+    if now.reads > before.reads {
+        let earlier =
+            |file: &str, line: u32| before.sites.iter().find(|s| s.file == file && s.line == line).map_or((0, 0), |s| (s.reads, s.conversions));
+        let mut sites: Vec<(u64, u64, String)> = now
+            .sites
+            .iter()
+            .map(|s| {
+                let (reads, made) = earlier(s.file, s.line);
+                (s.conversions - made, s.reads - reads, format!("{}:{}", s.file, s.line))
+            })
+            .filter(|s| s.1 > 0)
+            .collect();
+        sites.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        eprintln!("{name}: {phase} read held records {} times", now.reads - before.reads);
+        for (made, reads, at) in sites.iter().take(20) {
+            eprintln!("  {made:>6} made {reads:>8} reads  {at}");
+        }
+    }
+    now
+}
+
 fn check(name: &str, mut built: Session) {
     let path = temp(name);
+    let reads = solidcraft_kernel::record_reads();
     built.execute("file.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let reads = report_reads(name, "saving", &reads);
     let bytes = std::fs::read(&path).unwrap();
     assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_some(), "{name}: the save keeps the model");
     let mut cached = open(&path);
+    report_reads(name, "opening", &reads);
     assert_eq!(cached.model.last_recomputed, 0, "{name}: opened without evaluating");
-    let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
+    let mut rebuilt = solidcraft_engine_app::session_new(solidcraft_engine::io::read_design(&bytes).unwrap());
     assert!(rebuilt.model.last_recomputed > 0);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: opened from the file's model");
+    let reads = solidcraft_kernel::record_reads();
     edit(&mut cached);
+    report_reads(name, "editing after opening", &reads);
     edit(&mut rebuilt);
     assert_eq!(model(name, &cached), model(name, &rebuilt), "{name}: after the same edit");
     cached.execute("edit.undo", &json!({})).unwrap();
@@ -124,7 +158,7 @@ fn corpus_designs_open_from_their_model_as_evaluated() {
 #[test]
 fn sample_designs_open_from_their_model_as_evaluated() {
     for sample in solidcraft_engine::sample::samples() {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         for c in (sample.script)()["commands"].as_array().unwrap() {
             s.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap_or_else(|e| panic!("{}: {e}", sample.name));
         }
@@ -132,20 +166,96 @@ fn sample_designs_open_from_their_model_as_evaluated() {
     }
 }
 
+/// A cut up to its boss's top face splits that face. Copies need the face point found before
+/// the cut, including after opening from the saved model (#17426).
+#[test]
+fn reopened_patterns_and_mirrors_keep_the_faces_the_source_cut_split() {
+    let pattern = json!({"features":["Boss","Slot"],"dir1":[-1,0,0],"count1":2,"spacing1":40,"name":"Pat"});
+    let spacing = json!({"feature":"Pat","command":"solid.pattern.rectangular","params":{
+        "features":["Boss","Slot"],"dir1":[-1,0,0],"count1":2,"spacing1":45
+    }});
+    for thinned in [false, true] {
+        for (name, command, params) in [
+            ("spacing", "timeline.redefine", spacing.clone()),
+            ("pattern", "solid.pattern.rectangular", pattern.clone()),
+            ("mirror", "solid.mirror", json!({"features":["Boss","Slot"],"plane":"YZ"})),
+        ] {
+            let mut built = solidcraft_engine_app::session();
+            for (command, params) in [
+                ("solid.box", json!({"length":80,"width":10,"height":10,"corner":[-40,0,-10],"body_name":"Bar"})),
+                ("sketch.create", json!({"plane":"XY","name":"B"})),
+                ("sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[35,10]})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch":"B","profiles":[0],"name":"Boss","distance":5,"operation":"join"})),
+                ("sketch.create", json!({"plane":"XY","name":"C"})),
+                ("sketch.rectangle.two_point", json!({"p0":[15,0],"p1":[25,10]})),
+                ("sketch.finish", json!({})),
+                ("solid.extrude", json!({"sketch":"C","profiles":[0],"name":"Slot","to":[20,5,5],"operation":"cut"})),
+            ] {
+                built.execute(command, &params).unwrap();
+            }
+            if name == "spacing" {
+                built.execute("solid.pattern.rectangular", &pattern).unwrap();
+            }
+            let path = temp(&format!("split-face-{name}-{thinned}"));
+            if thinned {
+                let saved = built.model.saved(&built.doc).unwrap();
+                let pieces: Vec<Vec<(usize, usize)>> = (0..saved.bodies.len()).map(|i| vec![(i, 1 << 20)]).collect();
+                let (saved, _, _) = saved.thinned(&pieces, 0).unwrap();
+                assert_eq!(saved.records["states"].as_array().unwrap().len(), 1);
+                let bytes = solidcraft_engine::io::write_design_container_with_cache(
+                    &built.design(),
+                    solidcraft_engine::io::DesignCompression::Fast,
+                    None,
+                    Some(&saved),
+                )
+                .unwrap();
+                std::fs::write(&path, bytes).unwrap();
+            } else {
+                built.execute("file.save_as", &json!({"path":path})).unwrap();
+            }
+            let mut cached = open(&path);
+            if thinned {
+                assert!(cached.model.recomputed > 0, "{name}: states omitted from the cache were rebuilt");
+                assert!(cached.model.recomputed < built.doc.features.len(), "{name}: the saved final state was adopted");
+            } else {
+                assert_eq!(cached.model.last_recomputed, 0, "{name}: the saved model was adopted");
+            }
+            built.execute(command, &params).unwrap();
+            cached.execute(command, &params).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(model(name, &cached), model(name, &built), "{name}: the same edit before and after reopening");
+            let state = cached.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let volume = solidcraft_engine::kernel::measure(&state.bodies[0].body).unwrap().volume;
+            // Bar + two bosses, each minus its slot: 80*10*10 + 2*(30*10*5 - 10*10*5).
+            assert!((volume - 10_000.0).abs() < 1e-6, "{name}: volume {volume}");
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
 #[test]
 fn imported_assemblies_open_from_their_model_as_evaluated() {
     // A STEP assembly of the hinge sample: parts placed several times.
-    let mut source = Session::default();
+    let mut source = solidcraft_engine_app::session();
     let hinge = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Hinge Assembly").unwrap();
     for c in (hinge.script)()["commands"].as_array().unwrap() {
         source.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
     }
     let step = std::env::temp_dir().join(format!("solidcraft-model-cache-{}-hinge.step", std::process::id()));
     source.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     s.execute("file.insert_step", &json!({"path": step.to_string_lossy()})).unwrap();
     s.execute("file.insert_step", &json!({"path": step.to_string_lossy(), "matrix": [1, 0, 0, 200, 0, 1, 0, 0, 0, 0, 1, 0]})).unwrap();
     let _ = std::fs::remove_file(&step);
+    // A save while an import's parts are still checked keeps no model, without waiting (#20133):
+    // the model is kept, with what the checks found, by a save once they have ended.
+    for r in &s.model.results {
+        if let Some(report) = &r.import_report {
+            let _ = report.checks.wait();
+        }
+    }
+    assert!(!s.model.checking_imports());
     check("imported hinge", s);
 }
 
@@ -161,7 +271,7 @@ fn check_thinned(name: &str, built: &Session, saved: &SavedModel) {
     let path = temp(&name.replace(' ', "-"));
     std::fs::write(&path, &bytes).unwrap();
     let mut cached = open(&path);
-    let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
+    let mut rebuilt = solidcraft_engine_app::session_new(solidcraft_engine::io::read_design(&bytes).unwrap());
     let features = saved.records["features"].as_array().unwrap();
     let unkept = features.iter().filter(|f| f["skipped"] == false && f.get("state").is_none()).count();
     assert!(unkept > 0, "{name}: some states left out");
@@ -206,7 +316,7 @@ fn thinned_models_open_as_evaluated() {
     for sample in ["Sample Plate", "Plastic Enclosure", "components-arm"] {
         let built = match solidcraft_engine::sample::samples().into_iter().find(|s| s.name == sample) {
             Some(s) => {
-                let mut built = Session::default();
+                let mut built = solidcraft_engine_app::session();
                 for c in (s.script)()["commands"].as_array().unwrap() {
                     built.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
                 }
@@ -235,7 +345,7 @@ fn thinned_models_open_as_evaluated() {
 #[test]
 fn an_edit_after_opening_evaluates_from_the_feature_it_changes() {
     let plate = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Sample Plate").unwrap();
-    let mut built = Session::default();
+    let mut built = solidcraft_engine_app::session();
     for c in (plate.script)()["commands"].as_array().unwrap() {
         built.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
     }
@@ -272,7 +382,7 @@ fn an_edit_after_opening_evaluates_from_the_feature_it_changes() {
 #[test]
 fn undoing_an_edit_after_opening_reuses_the_saved_results() {
     let plate = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Sample Plate").unwrap();
-    let mut built = Session::default();
+    let mut built = solidcraft_engine_app::session();
     for c in (plate.script)()["commands"].as_array().unwrap() {
         built.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
     }
@@ -294,7 +404,7 @@ fn undoing_an_edit_after_opening_reuses_the_saved_results() {
 #[test]
 fn a_model_saved_under_another_check_mode_is_evaluated_again() {
     let plate = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Sample Plate").unwrap();
-    let mut built = Session::default();
+    let mut built = solidcraft_engine_app::session();
     for c in (plate.script)()["commands"].as_array().unwrap() {
         built.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
     }
@@ -303,7 +413,7 @@ fn a_model_saved_under_another_check_mode_is_evaluated_again() {
     let same = open(&path);
     assert_eq!(same.model.validation(), built.model.validation());
     assert_eq!(same.model.recomputed, 0, "taken from the file");
-    let mut other = Session::default();
+    let mut other = solidcraft_engine_app::session();
     other.set_validation(solidcraft_engine::kernel::Validation::EachStep);
     assert_ne!(other.validation(), built.model.validation());
     other.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
@@ -317,11 +427,11 @@ fn a_model_saved_under_another_check_mode_is_evaluated_again() {
 /// later round at the corner where they meet blends them again with it whether the design was
 /// opened from its model or evaluated anew. Two edges of a 20 mm box rounded r2 (a mitre at the
 /// corner (20, 0, 20)), saved; opened, the upright edge there rounded r3: the corner all three
-/// rounded at once make (SMLib's setback corner, kernel `three_rounds_at_a_corner`), 15 faces and
-/// 7927.72428251348 mm³, the same body as the design evaluated anew.
+/// rounded at once make (two-pass exact ring torus, kernel `three_rounds_at_a_corner`), 10 faces
+/// and exact Pappus volume 7928.743041406826 mm³, the same body as the design evaluated anew.
 #[test]
 fn a_later_round_after_opening_blends_the_saved_rounds_again() {
-    let mut built = Session::default();
+    let mut built = solidcraft_engine_app::session();
     built.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
     built.execute("solid.fillet", &json!({"edges": [[20, 10, 20], [10, 0, 20]], "radius": 2})).unwrap();
     let path = temp("later-round");
@@ -329,14 +439,21 @@ fn a_later_round_after_opening_blends_the_saved_rounds_again() {
     let bytes = std::fs::read(&path).unwrap();
     let mut cached = open(&path);
     assert_eq!(cached.model.last_recomputed, 0, "opened without evaluating");
-    let mut rebuilt = Session::new(solidcraft_engine::io::read_design(&bytes).unwrap());
+    let mut rebuilt = solidcraft_engine_app::session_new(solidcraft_engine::io::read_design(&bytes).unwrap());
+    let (small_r, big_r) = (2.0_f64, 3.0_f64);
+    let pi = std::f64::consts::PI;
+    let spandrel = 1.0 - 0.25 * pi;
+    let want = 8000.0
+        - 20.0 * big_r * big_r * spandrel
+        - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
+        - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * pi));
     for s in [&mut cached, &mut rebuilt] {
         s.execute("solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 3})).unwrap();
         let st = s.model.state();
         let b = &st.body("Box").unwrap().body;
         let v = solidcraft_engine::kernel::measure(b).unwrap().volume;
-        assert_eq!(b.face_count(), 15);
-        assert!((v - 7927.72428251348).abs() < 1e-6, "{v}"); // solidcore#2382's setback corner
+        assert_eq!(b.face_count(), 10);
+        assert!((v - want).abs() < 1e-6, "{v} vs {want}");
     }
     assert_eq!(model("later round", &cached), model("later round", &rebuilt));
     let _ = std::fs::remove_file(&path);
@@ -351,7 +468,7 @@ fn a_later_round_after_opening_blends_the_saved_rounds_again() {
 #[test]
 fn a_design_saved_before_names_were_pinned_opens_pinned_and_unchanged() {
     let plate = solidcraft_engine::sample::samples().into_iter().find(|s| s.name == "Sample Plate").unwrap();
-    let mut built = Session::default();
+    let mut built = solidcraft_engine_app::session();
     for c in (plate.script)()["commands"].as_array().unwrap() {
         built.execute(c["command"].as_str().unwrap(), &c["params"]).unwrap();
     }
@@ -360,7 +477,7 @@ fn a_design_saved_before_names_were_pinned_opens_pinned_and_unchanged() {
         f.body_names.clear();
     }
     doc.reserved_body_names.clear();
-    let unpinned = Session::new(doc);
+    let unpinned = solidcraft_engine_app::session_new(doc);
     let design = unpinned.design();
     let saved = unpinned.model.saved(&design).unwrap();
     let bytes = solidcraft_engine::io::write_design_container_with_cache(&design, solidcraft_engine::io::DesignCompression::Fast, None, Some(&saved))
@@ -370,7 +487,7 @@ fn a_design_saved_before_names_were_pinned_opens_pinned_and_unchanged() {
     let file = path.to_string_lossy().to_string();
     // As the command line opens a design (`load`), and as the app does (`doc.open`).
     let (doc, saved) = solidcraft_engine::io::read_design_file(&file, None::<fn(solidcraft_engine::io::DesignPreview)>).unwrap();
-    for (how, mut s) in [("opened_at", Session::opened_at(doc, saved.as_ref(), Some(&file))), ("doc.open", open(&path))] {
+    for (how, mut s) in [("opened_at", solidcraft_engine_app::session_opened_at(doc, saved.as_ref(), Some(&file))), ("doc.open", open(&path))] {
         assert_eq!(s.model.last_recomputed, 0, "{how}: taken from the file");
         assert!(s.doc.features.iter().any(|f| !f.body_names.is_empty()), "{how}: the names are pinned");
         assert!(!s.is_dirty(), "{how}: opening is no change");

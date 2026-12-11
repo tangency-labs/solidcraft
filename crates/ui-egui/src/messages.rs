@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::SolveApp;
 use solidcraft_theme::Tokens;
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::format;
 
 /// Messages kept (the oldest go first).
 pub const KEEP: usize = 200;
@@ -38,6 +38,12 @@ pub struct Messages {
 impl Messages {
     /// Keep a message: the same one again in a row counts up instead.
     pub fn push(&mut self, text: &str, error: bool, at: f64) {
+        // The log on disk keeps what the person was told (`log_file`).
+        if error {
+            log::warn!("{text}");
+        } else {
+            log::info!("{text}");
+        }
         if let Some(last) = self.list.back_mut()
             && last.text == text
             && last.error == error
@@ -77,7 +83,7 @@ fn line(m: &Message) -> String {
 }
 
 /// How long ago `at` was, at `now` (both ms): seconds, minutes or hours.
-fn ago(now: f64, at: f64) -> String {
+pub(crate) fn ago(now: f64, at: f64) -> String {
     let s = ((now - at) / 1000.0).max(0.0).floor();
     let (id, n) = if s < 60.0 {
         ("messages.ago_s", s)
@@ -109,17 +115,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let now = crate::now_ms();
-    let (closed, _) = crate::ui_kit::Window::new(egui::Id::unique("sc_messages"), "list", tr("messages.title")).fields().actions("", "", None).show(
+    let (closed, _) = crate::ui_kit::Window::new(egui::Id::unique("sc_messages"), "list", tr!("messages.title")).fields().actions("", "", None).show(
         ctx,
         true,
         |ui| {
             ui.horizontal(|ui| {
-                let copy = crate::ui_kit::button(ui, tr("messages.copy_all"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
+                let copy = crate::ui_kit::button(ui, tr!("messages.copy_all"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
                 crate::scenario::publish_handle("messages:copy", copy.rect.center());
                 if copy.clicked() {
                     ctx.copy_text(app.messages.as_text(now));
                 }
-                let clear = crate::ui_kit::button(ui, tr("messages.clear"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
+                let clear = crate::ui_kit::button(ui, tr!("messages.clear"), crate::ui_kit::Button::Enabled(app.messages.iter().len() > 0));
                 crate::scenario::publish_handle("messages:clear", clear.rect.center());
                 if clear.clicked() {
                     app.messages.clear();
@@ -127,7 +133,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             });
             ui.separator();
             if app.messages.iter().len() == 0 {
-                ui.label(RichText::new(tr("messages.none")).color(t.text_dim));
+                ui.label(RichText::new(tr!("messages.none")).color(t.text_dim));
                 return;
             }
             egui::ScrollArea::vertical().max_height(solidcraft_theme::Tokens::get().form_card_width).auto_shrink([false, true]).show(ui, |ui| {

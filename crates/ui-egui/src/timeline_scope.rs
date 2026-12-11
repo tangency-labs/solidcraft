@@ -1,6 +1,7 @@
 //! Which part of the design the History bar shows, as a path from the whole design down to one
 //! component. While a component is being edited, or one component is picked in the Browser, the
-//! bar shows only its features and those of the components inside it. A path ahead of the
+//! bar shows its features, those of the components inside it, and a feature owned elsewhere that
+//! changed one of its bodies (#25288). A path ahead of the
 //! features names the way there: "All components", the components around it, then itself. A
 //! click on a step shows that component's features (or the whole design's), with the way to the
 //! edited or picked component still open; a step after the one shown goes back in. A click on a
@@ -14,7 +15,8 @@
 //! toggle from #2880 instead: this component only, or the whole design, a choice that stays while
 //! another component is edited or picked.
 use crate::ui_kit::BackingTooltipExt as _;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use egui::{Painter, Rect, Sense, pos2, vec2};
 
@@ -62,6 +64,79 @@ pub(crate) fn shown(app: &SolveApp) -> Option<u64> {
         Scope::All => None,
         Scope::Component(c) => Some(c).filter(|c| exists(app, *c)).or_else(|| focus(app)),
     }
+}
+
+/// The body-feature walk behind [`shared_feature_ids`], kept while the same model is showing
+/// so the History bar does not walk it again on every frame.
+#[derive(Default)]
+pub(crate) struct TouchCache {
+    key: Option<TouchKey>,
+    by_body: BTreeMap<String, Vec<u64>>,
+    names: Vec<String>,
+    owners: Vec<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TouchKey {
+    /// The tab's session: a closed tab's addresses may be taken by the next one.
+    session: u64,
+    doc: usize,
+    state: usize,
+    /// Counts the changes to the document, also those made in place.
+    doc_revision: u64,
+    /// Counts the changes to the document and the model, not a selection or a visibility change
+    /// (`session.revision` counts those too).
+    model_revision: u64,
+    features: usize,
+    marker: Option<usize>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the body-feature walk ran.
+    pub(crate) static TOUCH_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Features owned outside `within` that changed a body one of those components owns (#25288).
+/// Empty when every component in `within` is marked out of the bar and those marks are hidden:
+/// that view shows nothing of them.
+pub(crate) fn shared_feature_ids(app: &SolveApp, within: &HashSet<u64>) -> HashSet<u64> {
+    let doc = &app.session.doc;
+    if !app.tree.history_show_hidden && within.iter().all(|c| doc.component_history_hidden(*c)) {
+        return HashSet::new();
+    }
+    let mut cache = app.tree.touch.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let state = app.session.model.state();
+    let key = TouchKey {
+        session: app.session.uid,
+        doc: Arc::as_ptr(doc) as usize,
+        state: Arc::as_ptr(&state) as usize,
+        doc_revision: app.session.doc_revision(),
+        model_revision: app.session.model_revision(),
+        features: doc.features.len(),
+        marker: doc.marker,
+    };
+    if cache.key != Some(key) {
+        #[cfg(test)]
+        TOUCH_WALKS.with(|walks| walks.set(walks.get() + 1));
+        cache.by_body = app.session.body_features();
+        cache.owners = doc.model_body_components(&state);
+        cache.names = state.bodies.iter().map(|body| body.name.clone()).collect();
+        cache.key = Some(key);
+    }
+    let mut out = HashSet::new();
+    for (name, owner) in cache.names.iter().zip(&cache.owners) {
+        if !within.contains(owner) {
+            continue;
+        }
+        let Some(list) = cache.by_body.get(name) else { continue };
+        for id in list {
+            if doc.feature(*id).is_some_and(|feature| !within.contains(&feature.component)) {
+                out.insert(*id);
+            }
+        }
+    }
+    out
 }
 
 /// The component `component` and every component inside it.
@@ -224,7 +299,8 @@ fn components_toggle(app: &mut SolveApp, ui: &mut egui::Ui, p: &Painter, x: f32,
     crate::scenario::publish_handle("timeline:components", br.center());
     let resp = ui.interact(br, ui.scope_id().with("tl_components"), Sense::click());
     p.rect(br, 3.0, if resp.hovered() { t.hover } else { t.timeline_item }, egui::Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
-    p.galley(br.left_center() + vec2(6.0, -galley.size().y * 0.5), galley, t.text);
+    let rise = egui::galley_cap_ink_rise(p, &galley);
+    p.galley(br.left_center() + vec2(6.0, -galley.size().y * 0.5 - rise), galley, t.text);
     let tip = if show_all {
         "Showing every component's features. Click to show only the active or picked component's"
     } else if only.is_some() {
@@ -256,7 +332,7 @@ fn step_button(app: &mut SolveApp, ui: &mut egui::Ui, p: &Painter, x: f32, r: Re
         Step::More(_) => false,
     };
     let name = step_name(app, step);
-    let accent = solidcraft_theme::TabAccent::for_tab(&t, &app.ui.tab);
+    let accent = crate::workspace::tab_accent(&t, &app.ui.tab);
     let galley = p.layout_no_wrap(name.clone(), egui::FontId::proportional(t.font_small), t.text_dim);
     let size = vec2(galley.size().x.min(STEP_MAX) + 2.0 * t.space_4, t.space_24);
     let rect = Rect::from_min_size(pos2(x, r.center().y - t.space_24 / 2.0), size);
@@ -271,7 +347,7 @@ fn step_button(app: &mut SolveApp, ui: &mut egui::Ui, p: &Painter, x: f32, r: Re
     } else {
         t.text_dim
     };
-    let text_at = pos2(rect.left() + t.space_4, rect.center().y - galley.size().y / 2.0);
+    let text_at = pos2(rect.left() + t.space_4, rect.center().y - galley.size().y / 2.0 - egui::galley_cap_ink_rise(p, &galley));
     p.with_clip_rect(rect.shrink2(vec2(t.space_4, 0.0)).intersect(p.clip_rect())).galley(text_at, galley, ink);
     let tip = step_tip(app, step, current);
     let response = if current { response } else { response.on_hover_cursor(egui::CursorIcon::PointingHand) };
@@ -310,11 +386,11 @@ fn step_key(step: Step) -> (u8, u64) {
 
 fn step_tip(app: &SolveApp, step: Step, current: bool) -> String {
     match step {
-        Step::All if current && focus(app).is_none() => solidcraft_ui_text::tr("ui.history_scope_pick").to_string(),
-        Step::All if current => solidcraft_ui_text::tr("ui.history_scope_all_shown").to_string(),
-        Step::All => solidcraft_ui_text::tr("ui.history_scope_all").to_string(),
+        Step::All if current && focus(app).is_none() => tr!("ui.history_scope_pick").to_string(),
+        Step::All if current => tr!("ui.history_scope_all_shown").to_string(),
+        Step::All => tr!("ui.history_scope_all").to_string(),
         Step::More(c) => path_to(app, c).iter().map(|c| crate::timeline_fold::name(app, *c)).collect::<Vec<_>>().join(" \u{203a} "),
-        Step::Component(c) if current => solidcraft_ui_text::format("ui.history_scope_shown", &[("name", &crate::timeline_fold::name(app, c))]),
-        Step::Component(c) => solidcraft_ui_text::format("ui.history_scope_show", &[("name", &crate::timeline_fold::name(app, c))]),
+        Step::Component(c) if current => tr!("ui.history_scope_shown", name = &crate::timeline_fold::name(app, c)),
+        Step::Component(c) => tr!("ui.history_scope_show", name = &crate::timeline_fold::name(app, c)),
     }
 }

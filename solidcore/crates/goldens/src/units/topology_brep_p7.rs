@@ -28,7 +28,7 @@
 //! A `read` stream outside the stream contract ([`crate::cases::brep_stream`]) records
 //! `err("guard")`. A
 //! `MakeFaceWithCurves` with a curve on surface, 3D curves and no UV curves that gets
-//! past its own input checks crashes upstream (`plan/upstream-issues.md` UB-165); the
+//! past its own input checks crashes upstream (UB-165); the
 //! port refuses it (`InvalidInput`). Two inputs upstream dereferences null on are
 //! deferred: `cpp-guard:null-curve` (`GlueEdgesGeneral` with `SM_OT_SAME`, equal
 //! intervals and one edge without curve) and `cpp-guard:null-surface`
@@ -867,7 +867,7 @@ fn encode(i: &Inputs) -> Result<(Op, String, Vec<f64>), HarnessError> {
     Ok((op, path, v))
 }
 
-/// A `MakeFaceWithCurves` that crashes upstream (`plan/upstream-issues.md` UB-165,
+/// A `MakeFaceWithCurves` that crashes upstream (UB-165,
 /// AGENTS.md section 4, step 5.6): `pbOptCrvOnSurf` TRUE with 3D curves and no UV
 /// curves, past its own input checks (no loops, a degenerate surface:
 /// `SmBrep.cpp:15722-15741`, which return first). The same predicate as the shim's `-2`
@@ -935,7 +935,7 @@ fn cpp_null_deref(label: &str, symbol: &str) -> Fail {
 fn status<T>(r: &Result<T, SolidError>) -> Result<f64, Fail> {
     match r {
         Ok(_) => Ok(0.0),
-        Err(SolidError::Upstream { code, .. }) => Ok(f64::from(*code)),
+        Err(e) if solidcore::error::upstream_status(e).is_some() => Ok(f64::from(solidcore::error::upstream_status(e).unwrap_or(-1))),
         Err(SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. }) => Ok(SM_ERR_INVALID_INPUT),
         Err(e) => Err(match Output::unported(e) {
             Some(o) => Fail::Deferred(Box::new(o)),
@@ -1578,6 +1578,7 @@ fn rust_record(k: &mut Kernel, i: &Inputs, built: Option<Brep>) -> Record {
                 o.push(s);
                 made += r.as_ref().map_or(0, |(f, _)| f.len());
             }
+            crate::trim_hook::observe(&mut dest);
             o.push(made as f64);
             o.extend(brep_counts(&dest));
             // The whole destination graph after every copy (CopyFaces resets the new-face

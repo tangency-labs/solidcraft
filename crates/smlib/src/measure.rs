@@ -53,6 +53,14 @@ impl Brep {
         core::classify_point(self.core(), p)
     }
 
+    /// [`Brep::classify_point`] for each of `points`, in order: each point's class, or its own
+    /// error. One classification of many points against the same body: the copy of the body and
+    /// the search structures a classification builds are made once for all of them, so it costs
+    /// far less than a call a point on a large body.
+    pub fn classify_points(&self, points: &[[f64; 3]]) -> Result<Vec<Result<PointClass>>> {
+        core::classify_points(self.core(), points)
+    }
+
     /// Mass properties at `relative_accuracy` (clamped to [1e-8, 1e-1]; [`MEASURE_ACCURACY`] is
     /// the finest): the sum over the body's material regions, so several lumps, or lumps
     /// touching along edges or at points, measure too. A body with no material (a sheet, an open
@@ -77,6 +85,15 @@ impl Brep {
         core::edge_face_distance(self.core(), edge, face)
     }
 
+    /// A proved upper bound on how far the record curve `curve` (a spline or rational spline)
+    /// over its parameters `interval` lies from the surface of face `face` (the body's face
+    /// order), in mm: no point of the curve there is farther. `floor` is the scale below which a
+    /// tighter bound changes nothing. `None` when SMLib does not enclose the gap (a surface
+    /// with no NURBS net, a piece it cannot bound) or there is no such face.
+    pub fn curve_face_gap_bound(&self, curve: &solidcore_record::brep::Curve, interval: [f64; 2], face: usize, floor: f64) -> Result<Option<f64>> {
+        core::curve_face_gap_bound(self.core(), curve, interval, face, floor)
+    }
+
     /// Total area of every face, each counted once, so sheets and open shells too.
     pub fn area(&self, relative_accuracy: f64) -> Result<f64> {
         core::area(self.core(), relative_accuracy)
@@ -86,6 +103,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.
@@ -151,7 +169,7 @@ pub(crate) mod closed {
         }
         let zc = mz / v;
         let ixx = izz / 2.0 + zz - v * zc * zc;
-        let s = ((rb - rt).powi(2) + h * h).sqrt();
+        let s = ((rb - rt).det_powi(2) + h * h).sqrt();
         let m = rb.max(rt);
         Closed {
             area: PI * (rb * rb + rt * rt + (rb + rt) * s),
@@ -330,6 +348,15 @@ mod tests {
         assert_eq!(c.classify_point(at(5.0 - 1e-8)).unwrap(), PointClass::OnBoundary);
         assert_eq!(c.classify_point(at(5.0 + 1e-4)).unwrap(), PointClass::Outside);
         assert_eq!(c.classify_point(at(5.0 - 1e-4)).unwrap(), PointClass::Inside);
+        // Many points through one classifier: each as it classifies alone, a bad one its own error.
+        let points = [[5.0, 10.0, 15.0], [5.0, 10.0, 30.0 + 1e-4], [5.0, 10.0, f64::NAN], [5.0, 10.0, 30.0], [10.0, 20.0, 30.0], [-1.0, 10.0, 15.0]];
+        let each: Vec<Result<PointClass>> = points.iter().map(|&p| b.classify_point(p)).collect();
+        assert_eq!(b.classify_points(&points).unwrap(), each);
+        assert_eq!(b.classify_points(&[]).unwrap(), vec![]);
+        assert_eq!(b.classify_points(&[[f64::INFINITY; 3]]).unwrap(), vec![Err(Error::Argument)]);
+        let ring: Vec<[f64; 3]> = [5.0 + 1e-8, 5.0 - 1e-8, 5.0 + 1e-4, 5.0 - 1e-4].map(at).to_vec();
+        let classes: Vec<PointClass> = c.classify_points(&ring).unwrap().into_iter().map(Result::unwrap).collect();
+        assert_eq!(classes, [PointClass::OnBoundary, PointClass::OnBoundary, PointClass::Outside, PointClass::Inside]);
     }
 
     #[test]

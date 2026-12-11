@@ -12,11 +12,11 @@
 //! outward normal and the edge, so a tool can keep the point by name and turn a frame to the face.
 
 use serde::Serialize;
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve, Loop};
 use solidcraft_geom::UnitVec3;
-use solidcraft_geom::brep::eval::CurveEval;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
+use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::record::brep::{Brep, Curve, Loop};
 use solidcraft_kernel::{Body, EdgeCircle};
 
 use crate::cmd::Shape;
@@ -160,7 +160,21 @@ fn edge_points(s: &Session, sel: &Sel) -> Vec<(Vec3, SnapKind)> {
             v.extend(along(&pts, 0.5).map(|p| (p, SnapKind::Middle)));
         }
     }
+    // Where one piece of an edge runs on into the next is no vertex, and no end (#18508).
+    let joins = running_on_points(s, sel);
+    v.retain(|(p, kind)| *kind != SnapKind::End || !joins.iter().any(|q| q.dist(*p) <= SAME_PLACE * (1.0 + p.len())));
     v
+}
+
+/// Where a picked edge's body runs one piece of an edge on into the next
+/// ([`solidcraft_kernel::running_on_vertices`]), as its display edges' ends there.
+fn running_on_points(s: &Session, sel: &Sel) -> Vec<Vec3> {
+    let Sel::Edge { body, .. } = sel else { return Vec::new() };
+    let Ok(st) = s.world_state() else { return Vec::new() };
+    let Some(b) = st.body(body) else { return Vec::new() };
+    let (m, ends) = (b.mesh(), b.running_on());
+    let both = |(i, e): (usize, &Vec<Vec3>)| [(ends.at(i, 0), e.first().copied()), (ends.at(i, 1), e.last().copied())];
+    m.edges.iter().enumerate().flat_map(both).filter_map(|(on, p)| p.filter(|_| on)).collect()
 }
 
 /// The polyline of a picked edge joined with the neighbouring edges that continue it on the
@@ -172,7 +186,7 @@ fn whole_arc(s: &Session, sel: &Sel, center: Vec3, axis: UnitVec3, radius: f64) 
     let tol = (radius * 1e-6).max(1e-9);
     let on = |e: &Vec<Vec3>| e.iter().all(|p| (p.dist(center) - radius).abs() <= tol * 10.0 && (*p - center).dot(axis).abs() <= tol * 10.0);
     let mut left: Vec<usize> =
-        m.tangent_chain(*index, 2f64.to_radians()).into_iter().filter(|&i| i != *index && m.edges.get(i).is_some_and(on)).collect();
+        m.tangent_chain(*index, solidcraft_geom::TANGENT_CHAIN).into_iter().filter(|&i| i != *index && m.edges.get(i).is_some_and(on)).collect();
     let mut arc = m.edges.get(*index).filter(|e| on(e))?.clone();
     // Add pieces at either end while one starts or ends there (capped by the pieces there are).
     while let Some((k, at_end, rev)) = left.iter().enumerate().find_map(|(k, &i)| {
@@ -271,7 +285,7 @@ fn outline_points(body: &Body, face: usize) -> Vec<(Vec3, SnapKind, Vec3)> {
         let circles: Vec<Option<EdgeCircle>> = edges.iter().map(|oe| solidcraft_kernel::edge_circle(body, oe.edge as usize)).collect();
         for (i, oe) in edges.iter().enumerate() {
             let Some(e) = record.edges.get(oe.edge as usize) else { continue };
-            let Some(c) = CurveEval::new(e.parameters()).ok() else { continue };
+            let Some(c) = solidcraft_kernel::record_eval().curve(e.parameters()).ok() else { continue };
             let [t0, t1] = e.interval;
             let Some(inside) = c.point((t0 + t1) * 0.5) else { continue };
             match (circles.get(i).and_then(Option::as_ref), &e.curve) {

@@ -37,7 +37,8 @@
 //! make upstream dereference null or free the harness's objects. To tell a default patch
 //! that reaches `MakeFaceBrep` from one that returns a status before it, the shim runs
 //! `MakeAnalyticCornerSurface`'s fits and the Coons patch's `CreateCornerBlend` on
-//! copies first. Its `SER` / `NER` exits (read as `TRUE`) add no surface, so the
+//! copies first. Its `SER` / `NER` exits (upstream reads them as `TRUE`; the port as
+//! `FALSE`, so it builds the Coons patch, WR-254) add no surface, so upstream's
 //! `MakeFaceBrep` after them copies the edges' curves only when the corner already had one
 //! surface (a planar corner's exit leaves the edge it was recomputing without a curve).
 //! Every refused case was checked by running the C++ natively with the pre-check bypassed,
@@ -83,6 +84,7 @@ use crate::cases::blend;
 use crate::runner::default_cases;
 use crate::util::flag;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// The corner operation run by [`corner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,7 +431,11 @@ fn fsg_of(kind: u8) -> FilletSurfaceGenerator {
     match kind {
         1 => FilletSurfaceGenerator::Linear,
         2 => FilletSurfaceGenerator::circular_default(),
-        3 => FilletSurfaceGenerator::blend_curve_default(),
+        // a blend curve is the G^n section (the old generator is retired, WR-685)
+        3 => FilletSurfaceGenerator::GnSection(solidcore::blend::fillet_section::section::GnSectionFsg::new(
+            2,
+            solidcore::blend::fillet_section::section::GN_DEFAULT_THUMBWEIGHT,
+        )),
         _ => FilletSurfaceGenerator::Base,
     }
 }
@@ -1289,7 +1295,7 @@ fn gen_solver(rng: &mut Rng, linear: bool) -> SolverIn {
         1 => 1e-5,
         2 => 1e-6,
         3 => 0.0,
-        _ => 10f64.powf(rng.uniform(-9.0, -1.0)),
+        _ => det::powf(10f64, rng.uniform(-9.0, -1.0)),
     };
     let tang = match rng.below(5) {
         0 => 0.01,
@@ -1679,7 +1685,7 @@ fn gen_corner_model(rng: &mut Rng) -> Inputs {
         1 => 1e-6 * scale,
         2 => 0.0,
         3 => 1e-12,
-        _ => scale * 10f64.powf(rng.uniform(-9.0, -2.0)),
+        _ => scale * det::powf(10f64, rng.uniform(-9.0, -2.0)),
     };
     let tan = rng.uniform(1e-4, 0.2);
     let op = *rng
@@ -1981,6 +1987,78 @@ mod tests {
             let c = gen_create(&mut rng);
             let v = serde_json::to_value(&c).unwrap();
             let _: Inputs = serde_json::from_value(v).unwrap();
+        }
+    }
+
+    /// gen0276 dispatches `CalcGeom` to `CreateCornerPatch`, whose old Nx1 branch
+    /// returned success without calling a patch builder. Its
+    /// six boundary references repeat three edges, ext=false, and the output
+    /// B-rep starts empty: there is no complete valid cap to preserve.
+    #[test]
+    fn gen0276_refuses_an_unbuilt_cap_instead_of_reporting_success() {
+        let seed = CaseContext::seed_for("blend.fillet_corner_p3", 276);
+        let value = Runner.generate(&mut Rng::new(seed)).unwrap();
+        let inputs: Inputs = serde_json::from_value(value).unwrap();
+        let Inputs::Corner {
+            op,
+            model,
+            corner,
+            geom_solvers,
+        } = &inputs
+        else {
+            panic!("gen0276 must be a corner case");
+        };
+        assert_eq!(*op, CornerOp::CalcGeom);
+        assert_eq!(kind_of(corner.kind).unwrap(), FilletCornerKind::NByOne);
+        assert_eq!(corner.edges, [0, 2, 2, 0, 3, 2]);
+        assert!(!corner.ext);
+        let k = Kernel::default();
+        // Preserve CalcGeom's real early-out predicate. It reaches the patch
+        // callback; only the old Nx1 patch dispatch silently skipped the cap.
+        let mut reached_patch = false;
+        let bodies = corner_bodies(&k, model, corner, |c, env, _| {
+            c.calc_corner_geom_with(env, |c, env| {
+                reached_patch = true;
+                assert_eq!(c.kind, FilletCornerKind::NByOne);
+                assert_eq!(c.edges.len(), 6);
+                assert!(!c.extended_surface_patch);
+                assert!(c.surfaces.is_empty());
+                assert!(env.fillet.as_ref().unwrap().brep.face_list().is_empty());
+                // The complete pre-guard Nx1 predicate: false means no end
+                // patch or default patch was built before returning Ok(()).
+                assert!(c.is_end_on_end_face());
+                let wide_cap = c.edges.len() > 3;
+                assert!(!(c.edges.len() == 3 || (wide_cap && c.extended_surface_patch)));
+                Ok(())
+            })
+            .map(|()| 0.0)
+        })
+        .unwrap()
+        .unwrap_or_else(|out| panic!("case construction failed: {out:?}"));
+        assert!(reached_patch, "CalcGeom must reach CreateCornerPatch");
+        assert!(bodies.fillet.face_list().is_empty());
+        assert!(bodies.surfaces.is_empty());
+        let out = corner_rust(&k, *op, model, corner, geom_solvers).unwrap();
+        assert_eq!(out.ints.get("status"), Some(&vec![1001]));
+        assert_eq!(out.ints.get("surfaces"), Some(&vec![0]));
+    }
+
+    /// The eight cases whose status went from 0 to 1006 when a failing analytic corner
+    /// exit started to read as `FALSE` (WR-254): each corner has an edge with no 3D curve
+    /// in its input model, so no Coons patch can be bounded there.
+    #[test]
+    fn analytic_exit_cases_have_a_curveless_corner_edge() {
+        for idx in [60usize, 89, 104, 145, 170, 189, 282, 326] {
+            let seed = CaseContext::seed_for("blend.fillet_corner_p3", idx);
+            let v = Runner.generate(&mut Rng::new(seed)).unwrap();
+            let i: Inputs = serde_json::from_value(v).unwrap();
+            let Inputs::Corner { model, corner, .. } = &i else {
+                panic!("gen{idx:04} is not a corner case");
+            };
+            assert!(
+                corner.edges.iter().any(|&e| model.edges[e].curve.is_none()),
+                "gen{idx:04}: every corner edge has a curve"
+            );
         }
     }
 }

@@ -1,26 +1,77 @@
 # cargo-nextest settings for CI (`cargo xtask test` does not use nextest).
 # CI builds the tests once and runs them in one job on a 32 vCPU runner (.github/workflows/ci.yml),
-# except the GPU path tracer's tests (the gpu-path group below), which run in four shards of their own.
+# except the GPU path tests (gpu-path below), which run in four shards of their own.
+# Those shards also cover the progressive UI render when they run; otherwise it stays in the native job.
 
 [profile.ci]
-# Heavy tests (one to twelve minutes each on a CI runner) that pull requests skip. They run on
-# every push to main and nightly (`--ignore-default-filter`), and in `cargo xtask test`. The
-# boolean_props property tests run only nightly (ci.yml excludes them from pushes to main).
-# Keep this list in sync with docs/book/src/dev/testing.md and CONTRIBUTING.md.
+# Two lists of tests that pull requests skip (the default filter below):
+# - Heavy tests (one to twelve minutes each on a CI runner, when listed). They run in the merge
+#   queue, on every push to main and nightly (`--ignore-default-filter`), and in `cargo xtask
+#   test`. The boolean_props property tests run only nightly (ci.yml excludes them from pushes to
+#   main). The entries after acceptance_sensor_enclosure took over a minute on a CI runner (the
+#   median of three runs' junit artifacts, #25666).
+# - Nightly tests: the slowest geometry tests (over about 45 s on a CI runner, from the junit of
+#   batch run 48403065287), the certified-geometry tests (Certify geometry is off by default) and
+#   the whole naming corpus (every merge checks a sample of it). The merge queue and pushes to
+#   main skip them too (the `ci-merge` profile below); the nightly run and Run workflow run them.
+#   That list is the `ci-merge` profile's default filter, copied here word for word
+#   (xtask's `nightly_tests_are_left_out_of_pull_requests_too` checks it).
+# Keep both lists in sync with docs/book/src/dev/testing.md.
 default-filter = """
 not (
     (package(solidcraft-engine) & (
-        test(=tests::hostile_params_never_panic)
-        | test(/^tests::robustness::/)
-        | test(=pattern_suppress_tests::enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen)
-        | test(=pattern_suppress_tests::enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs)
+        test(/^tests::robustness::/)
+        | test(=unit::pattern_suppress_tests::enclosure_arc_extinction_keeps_a_real_sharp_inner_lip_after_resize_and_reopen)
+        | test(=unit::pattern_suppress_tests::enclosure_datums_follow_wall_height_and_board_depth_with_material_proofs)
         | test(=cmd::plastic::tests::enclosure_snap_fit_follows_resized_front_wall)
     ))
-    | (package(solidcraft-kernel) & test(=tests::boolean_identity_on_tangent_primitives))
-    | (package(solidcraft-kernel) & test(=tspline::tests::hostile_tsplines_never_panic))
-    | (package(solidcraft-kernel) & binary(boolean_props))
+    | (package(solidcraft-kernel-solidcore) & test(=tests::boolean_identity_on_tangent_primitives))
+    | (package(solidcraft-kernel-solidcore) & test(=tspline::tests::hostile_tsplines_never_panic))
+    | (package(solidcraft-kernel-solidcore) & binary(boolean_props))
     | (package(solidcraft-engine) & binary(atomic_commands))
     | (package(solidcraft-ui-egui) & binary(scenarios) & test(=acceptance_sensor_enclosure))
+    | (package(solidcraft-engine) & (
+        test(=cmd::drawing_revision::tests::hostile_revision_calls_are_refused)
+        | test(=cmd::sketch_modify::tests::pattern_tests::a_pattern_too_large_to_solve_says_why)
+        | test(=cmd::sheet::convert_tests::recognize::a_perforated_channel_read_back_from_step_finds_its_bends_and_holes)
+    ))
+    | (package(solidcraft-ui-egui) & (
+        test(=file_load_ui_tests::insert_design_reads_the_saved_design_while_the_window_draws)
+        | test(=prefs::tests::smed_is_a_driver_choice_where_it_runs)
+    ))
+    | (package(solidcraft-kernel-solidcore) & test(=tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole))
+    | (package(solidcraft-smlib) & test(=core::blend_tests::a_curvature_round_takes_each_wedges_equal_area_in_one_call))
+    | (package(solidcraft-feature-shaft-spline) & test(=tests::hostile::hostile_numbers_through_every_public_function_never_panic_or_hang))
+) & not (
+    (package(solidcraft-cli) & binary(naming_corpus) & test(=corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone))
+    | (package(solidcraft-engine) & (
+        test(=tests::blend_fit::a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified)
+        | test(=tests::hostile_params_never_panic)
+        | test(=cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge)
+        | test(=thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build)
+        | test(=cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused)
+        | test(=cmd::surface::tests::a_face_picked_on_a_spline_wall_survives_a_change_of_the_spline)
+        | test(=cmd::surface::tests::a_face_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline)
+        | test(/^cmd::features::patterns_tests::(circular|rectangular)_patterns_repeat_modelled_tapered_holes/)
+        | test(=unit::cmd::thread_engagement::tests::modelled_threads_engage_as_cosmetic_ones_do)
+        | test(=unit::cmd::thread_engagement::tests::a_moved_modelled_screw_takes_its_thread_record_along)
+        | test(=unit::schema::surface_midsurface::tests::the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts)
+        | test(=unit::cmd::gears_tests::turning_a_double_helical_gear_into_a_ring_drops_the_flag_but_an_explicit_true_is_refused)
+    ))
+    | (package(solidcraft-doc) & test(=eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole))
+    | (package(solidcraft-kernel-solidcore) & (
+        test(=sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union)
+        | test(=step_in::tests::a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded_work)
+        | test(=step_in::tests::a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_imports_closed)
+        | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
+        | (binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
+    ))
+    | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
+    | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
+    | (package(solidcraft-sketch) & (
+        test(=construct_tests::fan_polygons_mirror_without_the_seed)
+        | test(=construct_tests::fan_polygons_keep_every_triangle_on_dimension_edits)
+    ))
 )
 """
 fail-fast = false
@@ -31,6 +82,47 @@ failure-output = "immediate-final"
 slow-timeout = { period = "60s" }
 
 [profile.ci.junit]
+path = "junit.xml"
+
+# The merge queue and pushes to main (ci.yml): every test but the nightly ones. Its default filter
+# is the nightly list, which the `ci` profile's filter also leaves out, word for word.
+[profile.ci-merge]
+inherits = "ci"
+default-filter = """
+not (
+    (package(solidcraft-cli) & binary(naming_corpus) & test(=corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone))
+    | (package(solidcraft-engine) & (
+        test(=tests::blend_fit::a_sliver_rim_along_a_round_on_an_extended_spline_wall_is_certified)
+        | test(=tests::hostile_params_never_panic)
+        | test(=cmd::features_more::tests::a_tapered_text_joins_a_block_on_its_face_or_hanging_over_its_edge)
+        | test(=thread_tests::flat_flank_threads_on_holes_beside_each_other_all_build)
+        | test(=cmd::shaft_spline::tests::hostile_parameters_never_panic_and_absurd_values_are_refused)
+        | test(=cmd::surface::tests::a_face_picked_on_a_spline_wall_survives_a_change_of_the_spline)
+        | test(=cmd::surface::tests::a_face_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline)
+        | test(/^cmd::features::patterns_tests::(circular|rectangular)_patterns_repeat_modelled_tapered_holes/)
+        | test(=unit::cmd::thread_engagement::tests::modelled_threads_engage_as_cosmetic_ones_do)
+        | test(=unit::cmd::thread_engagement::tests::a_moved_modelled_screw_takes_its_thread_record_along)
+        | test(=unit::schema::surface_midsurface::tests::the_acceptance_stiffened_panel_pairs_its_drafted_walls_and_reports_its_lofts)
+        | test(=unit::cmd::gears_tests::turning_a_double_helical_gear_into_a_ring_drops_the_flag_but_an_explicit_true_is_refused)
+    ))
+    | (package(solidcraft-doc) & test(=eval::cost_tests::a_modelled_thread_on_holes_apart_matches_one_thread_per_hole))
+    | (package(solidcraft-kernel-solidcore) & (
+        test(=sweep_rails_tests::a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union)
+        | test(=step_in::tests::a_coil_spring_wire_with_its_surface_a_little_off_its_edges_imports_in_bounded_work)
+        | test(=step_in::tests::a_coil_spring_wire_bounded_by_two_closed_edges_and_no_seam_imports_closed)
+        | test(=heal::tests::heal_and_offset_face_handle_more_than_max_points_split_edges)
+        | (binary(step_export_bytes) & test(=step_export_keeps_its_bytes_and_reads_back))
+    ))
+    | (package(solidcraft-smlib) & binary(ssi_corpus) & test(=solidcore_global_intersect_at_1e_6))
+    | (package(solidcraft-feature-forms) & test(=fitting::tests::a_form_fit_budget_error_names_a_tolerance_that_passes))
+    | (package(solidcraft-sketch) & (
+        test(=construct_tests::fan_polygons_mirror_without_the_seed)
+        | test(=construct_tests::fan_polygons_keep_every_triangle_on_dimension_edits)
+    ))
+)
+"""
+
+[profile.ci-merge.junit]
 path = "junit.xml"
 
 # Bound the whole test process, including Vulkan host initialization and teardown.
@@ -48,9 +140,14 @@ filter = "binary(action_matrix) & test(=action_matrix_sample)"
 threads-required = 12
 priority = 100
 
+# The UI icon audit runs its parts on up to 12 threads (THREADS in crates/ui-egui/tests/icon_audit.rs).
+[[profile.ci.overrides]]
+filter = "package(solidcraft-ui-egui) & binary(icon_audit) & test(=requested_menu_icons_have_artwork_and_match_manifest)"
+threads-required = 12
+
 # The slowest tests start first, so a shard does not end with one of them running alone on a
 # core while the others sit idle. Medians from the CI test timings (the junit artifacts), slowest
-# first; a test over ~100 s belongs here.
+# first; a test over ~100 s belongs here (the medians of 24 full runs added the last ones, #14362).
 [[profile.ci.overrides]]
 filter = """
 (package(solidcraft-engine) & (
@@ -61,28 +158,50 @@ filter = """
     | test(=tests::pleat_join::the_pleats_join_at_every_wall_from_2_4_to_2_6_mm)
     | test(=tests::flush_join_loft::a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins)
     | test(=cmd::sheet::tests::perforated_sheet_takes_a_thousand_round_holes)
-    | test(=boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
+    | test(=unit::boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
+    | test(=tests::join_onto_a_finely_faceted_import)
+    | test(=tests::chord_and_variable_fillets)
+    | test(=cmd::joints::tests::motion_sweep::find_limits_sees_arms_meet_behind_pins_already_in_each_other)
+    | test(=thread_tests::a_multi_start_thread_takes_the_volume_of_one_start)
+    | test(=thread_tests::a_thread_reaches_a_flat_shoulder_at_every_angle_and_leaves_it_whole)
 ))
 | (package(solidcraft-engine) & (binary(atomic_commands) | binary(step_export_regressions)))
-| (package(solidcraft-kernel) & (
+| (package(solidcraft-kernel-solidcore) & (
     test(=curveblend::tests::rolling_ball_turns_about_a_rounded_corner_of_its_radius)
     | test(=tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole)
     | test(=tspline::tests::hostile_tsplines_never_panic)
     | test(=fill::tests::regular_rims_of_three_to_eight_sides_fill_with_one_face_and_close_the_cup)
     | test(/^issue_788_tests::equal_bores_crossing_/)
+    | test(=blend_variable::tests::variable_radius_on_a_box_edge)
+    | test(=tests::measure_of_a_body_with_many_faces)
+    | test(=modify_history_tests::fillet_variable_and_chord)
+    | test(=sweep_rails_tests::a_parallel_rail_along_a_curved_path_keeps_the_section)
+    | test(=corner_g2::tests::a_box_with_every_edge_rounded_has_eight_g2_corners)
+    | test(=corner_g2::tests::a_long_setback_keeps_the_g2_patch_inside_the_box)
+    | test(=blend_corner::tests::issue1557_connected_rounds_keep_their_radii)
+))
+| (package(solidcraft-cli) & binary(naming_corpus) & test(=corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone))
+| (package(solidcraft-ui-egui) & (
+    test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host)
+    | test(=preselect_tests::variable_fillet_round_trip)
+    | test(=dialogs::dense::tests::a_saved_smooth_patch_reopens_with_its_setback)
+    | test(=dialogs::dense::tests::no_reachable_fillet_option_state_is_refused_for_its_options)
 ))
 """
-priority = 100
+priority = 99
 
 # Each nextest test has its own process/device. Concurrent cold lavapipe path
 # compiles contend for CPU and can exhaust the 600 s pipeline setup budget.
-# Serialize this module per CI shard; other tests retain their normal parallelism.
+# Serialize these tests per CI shard; other tests retain their normal parallelism.
 # CI runs these in their own job (GPU path tests in ci.yml), split into count partitions.
 [test-groups.gpu-path]
 max-threads = 1
 
 [[profile.ci.overrides]]
-filter = "package(=solidcraft-gpu) & test(/^path::/)"
+filter = """
+(package(=solidcraft-gpu) & test(/^path::/))
+| (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))
+"""
 test-group = "gpu-path"
 
 # Full local validation opts into its own scheduling policy. Keep GitHub CI's
@@ -96,7 +215,7 @@ threads-required = "num-cpus"
 priority = 100
 
 [[profile.local-ci.overrides]]
-filter = "package(solidcraft-kernel) & test(=tspline::tests::hostile_tsplines_never_panic)"
+filter = "package(solidcraft-kernel-solidcore) & test(=tspline::tests::hostile_tsplines_never_panic)"
 priority = 99
 
 [[profile.local-ci.overrides]]
@@ -109,10 +228,10 @@ filter = """
     | test(=tests::pleat_join::the_pleats_join_at_every_wall_from_2_4_to_2_6_mm)
     | test(=tests::flush_join_loft::a_flange_flush_with_the_end_of_a_bent_tapered_tube_joins)
     | test(=cmd::sheet::tests::perforated_sheet_takes_a_thousand_round_holes)
-    | test(=boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
+    | test(=unit::boolean_regression_tests::joined_loft_frames_plan_their_display_at_every_quality)
 ))
 | (package(solidcraft-engine) & (binary(atomic_commands) | binary(step_export_regressions)))
-| (package(solidcraft-kernel) & (
+| (package(solidcraft-kernel-solidcore) & (
     test(=curveblend::tests::rolling_ball_turns_about_a_rounded_corner_of_its_radius)
     | test(=tests::fillet_tabbed_plate_outer_loop_and_partial_selection_after_hole)
     | test(=tspline::tests::hostile_tsplines_never_panic)
@@ -128,5 +247,12 @@ max-threads = 1
 
 [[profile.local-ci.overrides]]
 platform = "cfg(windows)"
-filter = "package(solidcraft-gpu) | package(solidcraft) | (package(solidcraft-ui-egui) & test(/(offscreen|gpu)/))"
+# Viewport tests also open real devices when their names do not contain "gpu".
+filter = """
+package(solidcraft-gpu) | package(solidcraft) | (package(solidcraft-ui-egui) & (
+    test(/(offscreen|gpu)/)
+    | test(/^viewport::tests::/)
+    | test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host)
+))
+"""
 test-group = "windows-gpu"

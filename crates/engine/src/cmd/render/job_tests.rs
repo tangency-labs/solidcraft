@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 use solidcraft_render::job::{CpuHost, JobId};
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -133,7 +134,7 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
     let camera = solidcraft_viewport::Camera { fov: 0.8, ..Default::default() };
     s.execute("render.settings.set", &json!({"name":"GPU","set":{
         "width":4,"height":4,"camera":camera,"exposure_ev":1.75,"job":{"method":"gpu_path","transparent_background":true,"options":{
-            "samples":7,"max_depth":3,"seed":456,"denoise":true,"tone_map":"aces_fitted",
+            "samples":7,"max_depth":3,"seed":456,"denoise":true,"clamp_indirect":8,"tone_map":"aces_fitted",
             "lens":{"aperture_radius_mm":0.5,"focus_distance_mm":20},
             "lighting":{"environment":[0.1,0.3,0.6],"sun":{"direction":[1,-1,-1],"angular_radius_rad":0.05,"radiance":[2,3,4]},"area_lights":[],"directional_lights":[
                 {"direction":[0,0,2],"color":[0.25,0.5,1],"intensity":0},
@@ -145,7 +146,7 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
         }}
     }})).unwrap();
     let saved = s.doc.render.setups["GPU"].clone();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.set_render_job_host(Some(CpuHost::cooperative())).unwrap();
     s.register_render_job_host(ImageHost::with_executor(Arc::new(NumericalGpu("another-progressive"))).unwrap()).unwrap();
     let named = json!({"setup":"GPU"});
@@ -188,6 +189,9 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
     assert_eq!(checked["options"]["lighting"]["directional_lights"][0]["intensity"].as_f64(), Some(0.0));
 
     assert_eq!(checked["options"]["denoise"], true);
+    assert_eq!(checked["options"]["clamp_indirect"], 8.0);
+    assert_eq!(checked["indirect_clamp"]["limit"], 8.0);
+    assert_eq!(checked["indirect_clamp"]["biased"], true);
     assert_eq!(checked["environment"]["rotation_rad"], 0.75);
     assert_eq!(checked["transparency"], "coverage_alpha");
     assert_eq!(checked["request"]["transparent_background"], true);
@@ -265,6 +269,47 @@ fn saved_gpu_job_routes_before_dispatch_and_reaches_preflight_and_start_without_
 
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
+fn cpu_preflight_warns_about_fully_metallic_surfaces_without_added_lighting() {
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    s.execute(
+        "render.settings.set",
+        &json!({"name":"CPU","set":{"width":16,"height":16,"job":{"method":"cpu_raytrace","options":{"primary_samples":4}}}}),
+    )
+    .unwrap();
+    let named = json!({"setup":"CPU"});
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    s.execute("appearance.assign", &json!({"bodies":["Plate"],"color":"#b4b8bc","pbr":{"metallic":1,"roughness":0.3,"dielectric_ior":1.5}})).unwrap();
+    let checked = s.execute("render.preflight", &named).unwrap();
+    assert_eq!(
+        checked["warnings"],
+        json!(["Fully metallic surfaces can look dark without an environment or added lights. Add an environment or a light to show reflections."])
+    );
+    for options in
+        [json!({"environment":{"color":[0.1,0.2,0.3],"intensity":1}}), json!({"lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":2}]})]
+    {
+        let runtime = json!({"integrator":"raytrace","settings":{"width":16,"height":16},"raytrace":options});
+        assert!(s.execute("render.preflight", &runtime).unwrap().get("warnings").is_none(), "{runtime}");
+    }
+    let faces = [[0.0, 34.0, 0.75], [50.0, 34.0, 0.75], [25.0, 0.0, 0.75], [25.0, 68.0, 0.75], [25.0, 34.0, 0.0], [25.0, 34.0, 1.5]];
+    let paint = |s: &mut Session, picks: &[[f64; 3]], metallic| {
+        s.execute(
+            "appearance.assign",
+            &json!({"body":"Plate","faces":picks,"color":"#b4b8bc","pbr":{"metallic":metallic,"roughness":0.3,"dielectric_ior":1.5}}),
+        )
+        .unwrap();
+    };
+    paint(&mut s, &faces[..5], 0);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+    paint(&mut s, &faces[5..], 0);
+    assert!(s.execute("render.preflight", &named).unwrap().get("warnings").is_none());
+    paint(&mut s, &faces[5..], 1);
+    assert_eq!(s.execute("render.preflight", &named).unwrap()["warnings"], checked["warnings"]);
+}
+
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
 fn saved_cpu_job_reopens_and_supplies_exact_options_and_one_exposure_to_check_and_start() {
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":20,"width":15,"height":10})).unwrap();
@@ -280,7 +325,7 @@ fn saved_cpu_job_reopens_and_supplies_exact_options_and_one_exposure_to_check_an
     )
     .unwrap();
     let saved = s.doc.render.setups["CPU"].clone();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
     s.execute("render.scene", &json!({})).unwrap();
     let doc = s.doc.clone();
@@ -454,6 +499,26 @@ fn additional_executor_routes_by_capability_and_survives_document_adoption() {
     studio["progressive"] = json!(false);
     assert!(session.execute("render.preflight", &studio).unwrap_err().to_string().contains("require progressive"));
     studio["progressive"] = json!(true);
+    // The indirect clamp belongs to gpu-path: another progressive executor, an invalid limit
+    // and a request without progressive rendering are each refused before any work.
+    let mut clamped = request.clone();
+    clamped["clamp_indirect"] = json!(8);
+    let error = session.execute("render.preflight", &clamped).unwrap_err().to_string();
+    assert!(error.contains("clamp_indirect requires the native gpu-path executor"), "{error}");
+    clamped["clamp_indirect"] = json!(0);
+    let error = session.execute("render.preflight", &clamped).unwrap_err().to_string();
+    assert!(error.contains("clamp_indirect must be a finite radiance"), "{error}");
+    clamped["clamp_indirect"] = json!(8);
+    clamped["progressive"] = json!(false);
+    assert!(session.execute("render.preflight", &clamped).unwrap_err().to_string().contains("require progressive"));
+    clamped["progressive"] = json!(true);
+    clamped["clamp_indirect"] = Value::Null;
+    assert_eq!(
+        preflight_without_memory_observations(session.execute("render.preflight", &clamped).unwrap()),
+        preflight_without_memory_observations(preflight.clone()),
+        "an explicit null clamp is off"
+    );
+    assert_eq!(additional.admitted_bytes(), 0);
     studio["lighting"]["area_lights"][0]["u"] = json!([0, 0, 0]);
     assert!(session.execute("render.preflight", &studio).is_err());
     let started = session.execute("render.start", &request).unwrap();
@@ -563,7 +628,7 @@ fn compiled_out_raytrace_is_rejected_before_scene_capture() {
 #[test]
 fn preflight_and_start_reject_excessive_pixel_work_without_reserving_a_job() {
     let (mut s, host) = session();
-    for _ in 0..8 {
+    for _ in 0..24 {
         s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"corner":[-10,-10,-10]})).unwrap();
     }
     let mut camera = solidcraft_viewport::Camera { distance: 1.0, fov: 0.0, ..Default::default() };
@@ -666,7 +731,7 @@ fn saved_cpu_progressive_check_start_and_export_preserve_the_exact_final() {
         }}),
     )
     .unwrap();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.set_render_job_host(Some(host)).unwrap();
     s.execute("render.scene", &json!({})).unwrap();
     let doc = s.doc.clone();
@@ -707,7 +772,7 @@ fn saved_cpu_output_runs_exports_and_regrades_its_exact_retained_native_master()
                 "bloom":{"strength":0.2,"threshold":0.5,"radius":1}},"backdrop":{"mode":"radial"},"linear_exr":true}}}}}),
     )
     .unwrap();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
     s.execute("render.scene", &json!({})).unwrap();
     let document = s.doc.clone();
@@ -841,6 +906,119 @@ fn queue_cancellation_and_replacement_keep_the_last_successful_image() {
     finish(&host);
     assert!(s.render_jobs.frame(good).is_ok());
     assert_eq!(s.execute("render.status", &json!({"job":a})).unwrap()["progress"]["phase"], "cancelled");
+}
+
+#[test]
+fn replacement_reports_cancelled_jobs_and_export_explains_cancellation() {
+    let (mut s, host) = session();
+    let good = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job":good})).unwrap();
+    let a = start(&mut s);
+    let b = start(&mut s);
+    let replacement = s.execute("render.start", &json!({"settings":{"width":16,"height":16},"replace":true})).unwrap();
+    assert_eq!(replacement["replaced"], json!([a, b]));
+    let path = std::env::temp_dir().join(format!("solidcraft-replaced-job-{}-{}.png", std::process::id(), good.session));
+    s.execute("render.export", &json!({"job":good,"path":path})).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    for id in [a, b] {
+        let status = s.execute("render.status", &json!({"job":id})).unwrap();
+        assert_eq!(status["progress"]["phase"], "cancelled");
+        let error = s.execute("render.export", &json!({"job":id,"path":path,"overwrite":true})).unwrap_err().to_string();
+        assert!(error.contains("Cancelled"), "{error}");
+        assert!(error.contains("replaced by a new render"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    let unknown = JobId { serial: u64::MAX, ..a };
+    let error = s.execute("render.export", &json!({"job":unknown,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("UnknownJob"), "{error}");
+    let foreign = JobId { session: a.session + 1, ..a };
+    let error = s.execute("render.export", &json!({"job":foreign,"path":path,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("WrongOwner"), "{error}");
+    std::fs::remove_file(path).unwrap();
+}
+
+/// #23754: a `render.export` that names no job takes the selected result, which after a render
+/// that ended without an image is a picture from further back. The reported case wrote the image
+/// of the render two before it, with only the serial inside `frame` to say so, on a script that
+/// makes fabrication pictures. Refused naming the newest job; naming the job meant still exports.
+#[test]
+fn export_with_no_job_names_the_newest_render_that_ended_without_an_image_and_refuses() {
+    let (mut s, host) = session();
+    let older = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": older})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("unnamed-export-{}.png", older.session));
+    s.execute("render.export", &json!({"job": older, "path": &path})).unwrap();
+    let first = std::fs::read(&path).unwrap();
+    // The newest job completed: this is the case the command has always answered, untouched.
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+
+    let ended = start(&mut s);
+    s.execute("render.cancel", &json!({"job": ended})).unwrap();
+    s.execute("render.status", &json!({"job": ended})).unwrap();
+    let error = s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(error.contains("was cancelled") && error.contains(&format!("serial {}", ended.serial)), "{error}");
+    assert!(error.contains("Cancelled"), "{error} the job's own reason is carried, not a new one");
+    assert_eq!(std::fs::read(&path).unwrap(), first, "the older picture is left as it was");
+
+    // Naming the job the caller means is the way out, and writes the bytes it always wrote.
+    s.execute("render.export", &json!({"job": older, "path": &path, "overwrite": true})).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    // And a job that ended without an image answers with its own ending, not an unknown job:
+    // what #23754 saw as `UnknownJob: render job is no longer retained` while `render.status`
+    // returned the same job (fixed for both endings by e563e7f4be; pinned here as reported).
+    let ended_export = s.execute("render.export", &json!({"job": ended, "path": &path, "overwrite": true})).unwrap_err().to_string();
+    assert!(ended_export.contains("Cancelled") && !ended_export.contains("no longer retained"), "{ended_export}");
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+
+    // A render that completes ends the refusal: the newest job now has an image of its own.
+    let completed = start(&mut s);
+    finish(&host);
+    s.execute("render.status", &json!({"job": completed})).unwrap();
+    s.execute("render.export", &json!({"path": &path, "overwrite": true})).unwrap();
+}
+
+/// The history is filled in the order live jobs turn terminal, not the order they were submitted:
+/// a job cancelled while still queued enters it ahead of a job that was already running and
+/// completes after it. The newest render is still the cancelled one, so an unnamed export is
+/// refused naming it even though the older job has a fresh image by then (#23754).
+#[test]
+fn a_queued_job_cancelled_while_an_older_one_still_runs_refuses_an_unnamed_export_too() {
+    let (mut s, host) = session();
+    let running = start(&mut s);
+    let queued = start(&mut s);
+    assert!(queued.serial > running.serial, "queued behind it by submission");
+    s.execute("render.cancel", &json!({"job": queued})).unwrap();
+    // A queued job's cancellation reaches the host when it next runs: wait for it rather than
+    // assume it. Whether the cancelled job or the running one reaches the history first is the
+    // ordering this guard must not depend on, and both end in the same answer.
+    let mut ended = false;
+    for _ in 0..1000 {
+        host.pump(4096).unwrap();
+        if s.execute("render.status", &json!({"job": queued})).unwrap()["progress"]["phase"] == "cancelled" {
+            ended = true;
+            break;
+        }
+    }
+    assert!(ended, "a queued job's cancellation was never noticed");
+    // The older job completes afterwards.
+    finish(&host);
+    assert_eq!(s.execute("render.status", &json!({"job": running})).unwrap()["progress"]["phase"], "completed");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(format!("after-queued-cancel-{}.png", running.session));
+    let error = s.execute("render.export", &json!({"path": &path})).unwrap_err().to_string();
+    assert!(
+        error.contains("was cancelled") && error.contains(&format!("serial {}", queued.serial)),
+        "{error} names the newest render, not the one that ended last"
+    );
+    assert!(!path.exists(), "nothing is written while the newest render has no image");
+
+    // The image the older job did make is available to a caller that names it.
+    s.execute("render.export", &json!({"job": running, "path": &path})).unwrap();
+    assert!(path.exists());
 }
 
 #[test]
@@ -1084,7 +1262,7 @@ fn native_spatial_aa_preflight_and_host_forwarding_change_actual_edge_png() {
     let center = scene.bounds.center();
     let mut camera = solidcraft_viewport::Camera { distance: 2.0, fov: 0.0, ..Default::default() };
     camera.set_view(solidcraft_viewport::StandardView::Top);
-    camera.target = solidcore_record::Vec3::new(scene.bounds.min.x, center.y, center.z);
+    camera.target = cad_values::Vec3::new(scene.bounds.min.x, center.y, center.z);
     let doc = s.doc.clone();
     let before = (s.revision, s.evaluations, s.is_dirty(), s.undo.len(), s.redo.len());
     let mut legacy: Option<Vec<u8>> = None;
@@ -1473,7 +1651,7 @@ fn cpu_physical_lens_saved_and_runtime_requests_share_one_captured_camera() {
         "job":{"method":"cpu_raytrace","options":{"lens":lens,"progressive":{"samples_per_pixel":3,"seed":81},"lights":[]}}}}),
     )
     .unwrap();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
     let document = s.doc.clone();
     let before = (s.revision, s.evaluations, s.undo.len(), s.redo.len());
@@ -1560,7 +1738,7 @@ fn saved_cpu_denoise_reports_its_actual_native_request_and_keeps_regrade_raw() {
             "progressive":{"samples_per_pixel":3,"seed":81},"output":{"linear_exr":true}}}}}),
     )
     .unwrap();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
     s.execute("render.scene", &json!({})).unwrap();
     let document = s.doc.clone();
@@ -1643,7 +1821,7 @@ fn saved_cpu_optics_match_runtime_capture_pixels_prefixes_cancel_and_accounting(
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":3,"body_name":"Glass"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 1.5),
+        target: cad_values::Vec3::new(5.0, 5.0, 1.5),
         distance: 20.0,
         yaw: 0.3,
         pitch: 0.4,
@@ -1658,7 +1836,7 @@ fn saved_cpu_optics_match_runtime_capture_pixels_prefixes_cancel_and_accounting(
         "optics":{"ior":1.51,"absorption_per_mm":[0.1,0.02,0.0],"boundary":"closed_mesh"}}),
     )
     .unwrap();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     let host = CpuHost::for_platform().unwrap();
     s.set_render_job_host(Some(host.clone())).unwrap();
     let document = s.doc.clone();
@@ -1770,6 +1948,7 @@ fn cpu_saved_closed_optics_do_not_broaden_geometry_or_guess_stale_targets() {
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
 fn cpu_saved_thin_sheet_uses_its_authored_ior_beer_thickness_and_roundtrips_offline() {
+    use cad_geom::det::DetMath;
     let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!("solidcraft-cpu-saved-sheet-{}-{nonce}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
@@ -1793,7 +1972,7 @@ fn cpu_saved_thin_sheet_uses_its_authored_ior_beer_thickness_and_roundtrips_offl
         "optics":{"boundary":"thin_sheet","thickness_mm":2.0,"ior":1.51,"absorption_per_mm":[0.1,0.2,0.0],"shadow_transmission":false}}),
     )
     .unwrap();
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     s = Session::new(reopened);
     s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
@@ -1808,11 +1987,11 @@ fn cpu_saved_thin_sheet_uses_its_authored_ior_beer_thickness_and_roundtrips_offl
     assert_eq!(status.progress.phase, solidcraft_render::job::Phase::Completed, "{:?}", status.error);
     let frame = handle.frame().unwrap().unwrap();
     let decoded = image::load_from_memory(frame.png()).unwrap().to_rgba8();
-    let f = ((1.0f64 - 1.51) / (1.0 + 1.51)).powi(2);
+    let f = ((1.0f64 - 1.51) / (1.0 + 1.51)).det_powi(2);
     let rgb = [0.1f64, 0.2, 0.0].map(|sigma| {
-        let a = (-sigma * 2.0).exp();
+        let a = (-sigma * 2.0).det_exp();
         let denominator = 1.0 - f * f * a * a;
-        let scene = f + (1.0 - f).powi(2) * (f * a * a + a) / denominator;
+        let scene = f + (1.0 - f).det_powi(2) * (f * a * a + a) / denominator;
         solidcraft_color::srgb::encode8(scene / (1.0 + scene))
     });
     assert_eq!(decoded.get_pixel(0, 0).0, [rgb[0], rgb[1], rgb[2], 255]);
@@ -2003,8 +2182,7 @@ fn saved_cpu_aging_cold_reopen_resolves_exact_target_and_changes_real_png_withou
         .unwrap();
     layers.get_mut(0).unwrap().target = Some(target.clone());
     let physical = s.execute("component.properties", &json!({})).unwrap();
-    let mut camera =
-        solidcraft_viewport::Camera { distance: 15.0, target: solidcore_record::Vec3::new(5.0, 5.0, 1.0), fov: 0.0, ..Default::default() };
+    let mut camera = solidcraft_viewport::Camera { distance: 15.0, target: cad_values::Vec3::new(5.0, 5.0, 1.0), fov: 0.0, ..Default::default() };
     camera.set_view(solidcraft_viewport::StandardView::Top);
     s.execute("render.settings.set", &json!({"name":"CPU aging","set":{"width":8,"height":8,"camera":camera,
         "job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":3,"seed":81},"aging":layers,"denoise":true,"output":{"linear_exr":true},"lights":[{"direction":[0,0,1],"color":[1,1,1],"intensity":std::f64::consts::PI}]}}}})).unwrap();
@@ -2089,7 +2267,7 @@ fn cpu_saved_surface_preflight_and_real_factory_render_captured_builtins_after_r
     camera.fit(&solidcraft_render::view_bounds(&scene.bounds));
     s.execute("render.library.surface.bind",&json!({"name":"CPU maps","surface":{"id":"SURF-001","body_index":0,"body_name":"Coupon"},
         "set":{"camera":camera,"width":8,"height":8,"job":{"method":"cpu_raytrace","options":{"progressive":{"samples_per_pixel":3,"seed":9},"output":{"linear_exr":true}}}}})).unwrap();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.execute("render.scene", &json!({})).unwrap();
     let host = CpuHost::for_platform().unwrap();
     s.set_render_job_host(Some(host.clone())).unwrap();
@@ -2156,7 +2334,7 @@ fn cpu_adaptive_saved_and_runtime_admission_include_pilots_before_hdr_or_geometr
     )
     .unwrap();
     let saved = s.doc.render.setups["Adaptive CPU"].clone();
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened.render.setups["Adaptive CPU"], saved);
     s = Session::new(reopened);
     s.set_render_job_host(Some(host)).unwrap();
@@ -2187,7 +2365,7 @@ fn saved_cpu_general_closed_mesh_path_matches_runtime_and_actual_captured_cylind
     let mut s = Session::default();
     s.execute("solid.cylinder", &json!({"radius":5,"height":3,"body_name":"Curved"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(0.0, 0.0, 1.5),
+        target: cad_values::Vec3::new(0.0, 0.0, 1.5),
         distance: 20.0,
         yaw: 0.3,
         pitch: 0.4,
@@ -2218,7 +2396,7 @@ fn saved_cpu_general_closed_mesh_path_matches_runtime_and_actual_captured_cylind
     assert!(s.doc.render.setups["General Glass"].optics.is_empty());
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc.to_json(), saved);
-    s = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     let host = CpuHost::for_platform().unwrap();
     s.set_render_job_host(Some(host)).unwrap();
     let document = s.doc.clone();
@@ -2256,7 +2434,7 @@ fn runtime_checked_hdr_keeps_two_stable_glass_targets_and_exact_cpu_options_with
     for (name, corner) in [("Saved glass", [0, 0, 0]), ("Draft glass", [4, 0, 0])] {
         s.execute("solid.box", &json!({"body_name":name,"length":2,"width":2,"height":2,"corner":corner,"operation":"new"})).unwrap();
     }
-    let camera = solidcraft_viewport::Camera { target: solidcore_record::Vec3::new(3.0, 1.0, 1.0), distance: 20.0, fov: 0.6, ..Default::default() };
+    let camera = solidcraft_viewport::Camera { target: cad_values::Vec3::new(3.0, 1.0, 1.0), distance: 20.0, fov: 0.6, ..Default::default() };
     s.execute("render.settings.set", &json!({"name":"Glass HDR","set":{"width":4,"height":3,"camera":camera,"exposure_ev":0.75,
         "job":{"method":"cpu_raytrace","transparent_background":true,"options":{"path":{"max_depth":12},"progressive":{"samples_per_pixel":3,"seed":81},
         "lights":[],"lens":{"aperture_radius_mm":0.01,"focus_distance_mm":20},"output":{"linear_exr":true}}}}})).unwrap();
@@ -2389,7 +2567,7 @@ fn saved_cpu_path_maps_glass_and_targeted_aging_reach_real_preflight_and_render_
     s.execute("render.library.surface.bind", &json!({"name":"Mixed","surface":{"id":"SURF-001","body_index":panel["ordinal"],"body_name":"Panel"}}))
         .unwrap();
     let setup = s.doc.render.setups["Mixed"].clone();
-    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap());
     s.execute("render.scene", &json!({})).unwrap();
     let host = CpuHost::for_platform().unwrap();
     s.set_render_job_host(Some(host.clone())).unwrap();
@@ -2507,7 +2685,8 @@ fn saved_coat_cpu_direct_and_path_render_match_independent_normal_incidence_laye
         let channel = |i: usize| f32::from_bits(word(bytes, offset + 8 + i * 4));
         [channel(3), channel(2), channel(1), channel(0)]
     }
-    use solidcore_record::Vec3;
+    use cad_geom::det::DetMath;
+    use cad_values::Vec3;
     use solidcraft_doc::render_coat::SavedCoat;
     use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
     for indirect in [false, true] {
@@ -2554,13 +2733,13 @@ fn saved_coat_cpu_direct_and_path_render_match_independent_normal_incidence_laye
         assert_eq!(raw[3], 1.0);
         // Closed-form normal-incidence coat over an IOR1 Lambert substrate.
         // The model's conservative entry/exit factor uses its45-degree bound.
-        let f0 = ((1.7_f64 - 1.0) / (1.7 + 1.0)).powi(2);
-        let bound = f0 + (1.0 - f0) * (1.0 - 1.0 / SQRT_2).powi(5);
-        let attenuation = (1.0 - 0.63 * bound).powi(2);
-        let highlight = 0.63 * f0 / (4.0 * 0.61_f64.powi(4));
+        let f0 = ((1.7_f64 - 1.0) / (1.7 + 1.0)).det_powi(2);
+        let bound = f0 + (1.0 - f0) * (1.0 - 1.0 / SQRT_2).det_powi(5);
+        let attenuation = (1.0 - 0.63 * bound).det_powi(2);
+        let highlight = 0.63 * f0 / (4.0 * 0.61_f64.det_powi(4));
         let expected = [128_u8, 64, 32].map(|code| {
             let encoded = f64::from(code) / 255.0;
-            let linear = if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).powf(2.4) };
+            let linear = if encoded <= 0.04045 { encoded / 12.92 } else { ((encoded + 0.055) / 1.055).det_powf(2.4) };
             linear * attenuation + highlight
         });
         for (actual, expected) in raw[..3].iter().zip(expected) {
@@ -2657,7 +2836,7 @@ fn saved_cpu_subsurface_cold_capture_matches_runtime_real_png_raw_and_one_undo_w
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Scattering"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 0.5),
+        target: cad_values::Vec3::new(5.0, 5.0, 0.5),
         distance: 0.5,
         yaw: 0.0,
         pitch: std::f64::consts::FRAC_PI_2,
@@ -2726,7 +2905,7 @@ fn saved_cpu_atmosphere_cold_capture_start_matches_runtime_pixels_raw_and_one_un
     let mut s = Session::default();
     s.execute("solid.box", &json!({"length":10,"width":10,"height":2,"body_name":"Fog receiver"})).unwrap();
     let camera = solidcraft_viewport::Camera {
-        target: solidcore_record::Vec3::new(5.0, 5.0, 1.0),
+        target: cad_values::Vec3::new(5.0, 5.0, 1.0),
         distance: 5.0,
         yaw: 0.0,
         pitch: std::f64::consts::FRAC_PI_2,
@@ -2838,7 +3017,7 @@ fn cpu_sun_sky_named_runtime_reopen_and_actual_output_keep_the_same_capture() {
         "lens":{"aperture_radius_mm":0.01,"focus_distance_mm":30},"output":{"linear_exr":true}});
     s.execute("render.settings.set",&json!({"name":"CPU celestial","set":{"width":8,"height":6,"camera":camera,"job":{"method":"cpu_raytrace","transparent_background":true,"options":options}}})).unwrap();
     let saved = s.doc.render.setups["CPU celestial"].clone();
-    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
     assert_eq!(reopened.render.setups["CPU celestial"], saved);
     s = Session::new(reopened);
     s.set_render_job_host(Some(host.clone())).unwrap();
@@ -2896,13 +3075,11 @@ mod bounded_render_preparation {
     use crate::render_preparation::{Kind, finish, prepare};
     use solidcraft_render::job::{CancelToken, CpuHost, JobId};
 
-    fn camera_bits(camera: Option<solidcraft_viewport::Camera>) -> Option<(solidcraft_viewport::UpAxis, [u64; 8])> {
-        camera.map(|camera| {
-            (
-                camera.up,
-                [camera.target.x, camera.target.y, camera.target.z, camera.yaw, camera.pitch, camera.roll, camera.distance, camera.fov]
-                    .map(f64::to_bits),
-            )
+    fn camera_bits(
+        camera: Option<solidcraft_viewport::Camera>,
+    ) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
+        camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
+            (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
         })
     }
     fn fixture() -> (Session, CpuHost) {
@@ -2960,8 +3137,11 @@ mod bounded_render_preparation {
 
     #[test]
     fn cancelled_or_unverified_source_host_and_owner_changes_never_publish_a_prepared_job() {
-        for change in 0..5 {
+        for change in 0..6 {
             let (mut session, host) = fixture();
+            if change == 5 {
+                session.render_camera = Some(solidcraft_viewport::Camera::default());
+            }
             let cancel = CancelToken::default();
             let prepared = prepare(session.scratch(), Kind::Start, params(), cancel.clone()).unwrap();
             match change {
@@ -2974,6 +3154,11 @@ mod bounded_render_preparation {
                     assert!(finish(&mut unrelated, prepared).is_err());
                     assert_eq!(host.admitted_bytes(), 0);
                     continue;
+                }
+                5 => {
+                    let frame = solidcraft_viewport::ViewFrame::new(cad_values::Vec3::X, cad_values::Vec3::Z);
+                    assert!(frame.is_some());
+                    session.render_camera = Some(solidcraft_viewport::Camera { frame, ..Default::default() });
                 }
                 _ => panic!("unexpected prepared-source rejection fixture"),
             }
@@ -3280,7 +3465,8 @@ mod native_camera_queue_preparation {
     #[test]
     fn native_batch_retained_plan_and_completed_images_allow_a_new_ram_epoch_before_next_capture() {
         let (mut s, _) = fixture(2);
-        let host = CpuHost::for_platform().unwrap();
+        // The exact ledger totals below are this host's: its RAM ledger is its own.
+        let host = CpuHost::for_platform_with_own_memory_ledger().unwrap();
         s.set_render_job_host(Some(host.clone())).unwrap();
         let wait_released = |handle: &solidcraft_render::job::JobHandle| {
             assert_eq!(handle.wait_timeout(std::time::Duration::from_secs(10)).unwrap().progress.phase, Phase::Completed);
@@ -3290,6 +3476,18 @@ mod native_camera_queue_preparation {
             }
             assert!(handle.work_released(), "terminal publication must finish releasing task backing");
         };
+        // Other tests in this process render on native hosts too, and their
+        // leases sit in the process-wide RAM ledger. Hold one there throughout:
+        // the totals checked below must not depend on what runs beside this test.
+        let (mut neighbour, _) = fixture(1);
+        let neighbour_host = CpuHost::for_platform().unwrap();
+        neighbour.set_render_job_host(Some(neighbour_host.clone())).unwrap();
+        let reply = neighbour.execute("render.start", &json!({"settings":{"width":2,"height":2}})).unwrap();
+        let neighbour_handle = neighbour.render_job_handle(serde_json::from_value(reply["job"].clone()).unwrap()).unwrap();
+        wait_released(&neighbour_handle);
+        let neighbour_frame = neighbour_handle.frame().unwrap().unwrap();
+        assert!(neighbour_host.admitted_bytes() > 0, "the neighbour's completed image stays admitted");
+
         let (mut first, worker) = initial(&mut s, json!({}));
         batch::finish_retained(&mut s, &mut first).unwrap();
         let mut plan = batch::take_plan(&mut first).unwrap();
@@ -3325,6 +3523,7 @@ mod native_camera_queue_preparation {
         wait_released(&second_handle);
         assert!(second_handle.frame().unwrap().is_some());
         assert!(!frame.png().is_empty(), "the earlier image remains valid across the next epoch");
+        assert!(!neighbour_frame.png().is_empty());
     }
 
     #[test]
@@ -3650,14 +3849,17 @@ mod native_camera_queue_preparation {
         }
         let (mut s, host) = fixture(2);
         let seen = Arc::new(AtomicBool::new(false));
-        let probe =
-            DropInScope { path: std::env::temp_dir().join("solidcraft-batch-scope-drop.hdr").to_string_lossy().into_owned(), seen: seen.clone() };
+        let probe = DropInScope {
+            path: solidcraft_io::vfs::temp_dir().join("solidcraft-batch-scope-drop.hdr").to_string_lossy().into_owned(),
+            seen: seen.clone(),
+        };
         s.set_command_check(Some(Arc::new(move |_, _, _| {
             assert!(!probe.path.is_empty());
             Ok(())
         })));
         let mut params = Some(json!({}));
-        let mut scope = Some(solidcraft_io::vfs::PathScope::new([std::env::temp_dir()]));
+        // The long-name spelling: the path check refuses a short (8.3) %TEMP% such as ABCDEF~1.XYZ (#14320).
+        let mut scope = Some(solidcraft_io::vfs::PathScope::new([solidcraft_io::vfs::temp_dir()]));
         let claim = batch::claim(&mut s, &mut params, &mut scope, CancelToken::default()).unwrap();
         let (mut prepared, worker) = Worker::prepare(claim);
         batch::finish_retained(&mut s, &mut prepared).unwrap();
@@ -3721,7 +3923,7 @@ fn tessellated_cpu_sheet_saved_and_prospective_bindings_certify_and_render_witho
     let draft_name = scene.meshes[1].name.clone();
     let targets = s.execute("render.library.targets", &json!({})).unwrap();
     let draft_target = targets["items"].as_array().unwrap().iter().find(|row| row["name"] == draft_name).unwrap()["stable_target"].clone();
-    let mut camera = solidcraft_viewport::Camera { target: solidcore_record::Vec3::new(15.0, 0.0, 0.0), distance: 30.0, ..Default::default() };
+    let mut camera = solidcraft_viewport::Camera { target: cad_values::Vec3::new(15.0, 0.0, 0.0), distance: 30.0, ..Default::default() };
     camera.set_view(solidcraft_viewport::StandardView::Top);
     s.execute(
         "render.settings.set",
@@ -3864,4 +4066,149 @@ fn cpu_quality_limits_refuse_before_input_io_and_scene_capture() {
             assert_eq!(before, (s.revision, s.evaluations, s.undo.len(), s.redo.len()));
         }
     }
+}
+
+/// #23754: a fixed-sampling CPU request over its profile's camera-sample envelope is refused
+/// where the request is checked, naming the profile that admits it, instead of queueing a job
+/// that its cumulative work budget stops part way through the image.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn a_saved_cpu_job_over_its_camera_envelope_is_refused_where_the_request_is_checked() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Chapa","body_name":"Chapa"})).unwrap();
+    let setup = |name: &str, samples: u8, budget: &str| {
+        json!({"name":name,"set":{"width":2400,"height":1600,"job":{"method":"cpu_raytrace",
+            "options":{"budget":budget,"primary_samples":samples,"shadows":true,"lights":[]}}}})
+    };
+    s.execute("render.settings.set", &setup("over", 16, "compact")).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+    let error = s.execute("render.preflight", &json!({"setup":"over"})).unwrap_err().to_string();
+    assert!(error.contains("admits at most 16777216 camera samples"), "{error}");
+    assert!(error.contains("choose the Studio CPU resource profile, fewer samples or a smaller image"), "{error}");
+    assert!(s.execute("render.start", &json!({"setup":"over"})).unwrap_err().to_string().contains("camera samples"));
+    // The saved setup stays as authored: the refusal is at the job, not at the file.
+    assert_eq!(s.doc.render.setups["over"].width, 2400);
+    assert_eq!(serde_json::to_value(&s.doc.render.setups["over"]).unwrap()["job"]["options"]["primary_samples"], 16);
+    // The same image inside the envelope, and the same request under the profile that admits
+    // it, both still check with nothing to report.
+    s.execute("render.settings.set", &setup("inside", 4, "compact")).unwrap();
+    assert!(s.execute("render.preflight", &json!({"setup":"inside"})).unwrap()["resolved"]["warnings"].as_array().unwrap().is_empty());
+    s.execute("render.settings.set", &setup("admitted", 16, "studio")).unwrap();
+    let admitted = s.execute("render.preflight", &json!({"setup":"admitted"})).unwrap();
+    assert_eq!(admitted["cpu_budget"], "studio");
+    assert!(admitted["resolved"]["warnings"].as_array().unwrap().is_empty());
+}
+
+/// #26679: a CPU raytrace request inside the camera-sample envelope whose per-visit
+/// shading cost pushes estimated work past the profile's limit emits an advisory
+/// warning in `render.preflight` and reports `admission.estimated_work_units`, while
+/// raster requests omit `estimated_work_units`.
+#[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[test]
+fn cpu_preflight_warns_when_estimated_work_exceeds_profile_budget() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":50,"width":68,"height":1.5,"name":"Plate","body_name":"Plate"})).unwrap();
+    let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("solidcraft-preflight-work-{}-{nonce}.hdr", std::process::id()));
+    let mut bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nPRIMARIES=0.64 0.33 0.30 0.60 0.15 0.06 0.3127 0.3290\n\n-Y 2 +X 4\n".to_vec();
+    for _ in 0..8 {
+        bytes.extend_from_slice(&[128, 64, 32, 129]);
+    }
+    std::fs::write(&path, &bytes).unwrap();
+    let info = s.execute("render.hdr.inspect", &json!({"path":path})).unwrap();
+    s.execute(
+        "render.settings.capture_hdr",
+        &json!({
+            "name": "HeavyCompact",
+            "path": path,
+            "expected_sha256": info["sha256"],
+            "samples": 64,
+            "set": {
+                "width": 4096,
+                "height": 1024,
+                "job": {"method": "cpu_raytrace", "options": {"budget": "compact", "primary_samples": 4, "shadows": true}}
+            }
+        }),
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap();
+    s.execute("render.scene", &json!({})).unwrap();
+
+    let checked = s.execute("render.preflight", &json!({"setup": "HeavyCompact"})).unwrap();
+    let estimated = checked["admission"]["estimated_work_units"].as_u64().expect("CPU raytrace estimated_work_units");
+    let max_work = checked["cpu_limits"]["max_work_units"].as_u64().unwrap();
+    assert!(estimated > max_work, "estimated {estimated} should exceed Compact max_work_units {max_work}");
+    let warnings = checked["warnings"].as_array().expect("work warning array");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|text| text.contains("Compact") && text.contains("Studio"))), "{warnings:?}");
+
+    let studio = s
+        .execute(
+            "render.preflight",
+            &json!({
+                "integrator": "raytrace",
+                "settings": {"width": 4096, "height": 1024},
+                "raytrace": {"budget": "studio", "primary_samples": 4, "shadows": true},
+                "environment": {"resource": info["sha256"], "samples": 64}
+            }),
+        )
+        .unwrap();
+    assert_eq!(studio["admission"]["estimated_work_units"].as_u64(), Some(estimated));
+    assert!(estimated <= studio["cpu_limits"]["max_work_units"].as_u64().unwrap());
+    assert!(studio.get("warnings").is_none(), "{studio}");
+
+    let raster = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 64}})).unwrap();
+    assert!(raster["admission"].get("estimated_work_units").is_none());
+}
+
+#[test]
+fn render_start_without_settings_camera_keeps_render_camera_after_viewport_consumes_request() {
+    let (mut s, host) = session();
+    s.execute("solid.box", &json!({"length": 20, "width": 15, "height": 10})).unwrap();
+    let fitted = s.execute("render.camera.fit", &json!({})).unwrap()["camera"].clone();
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(1.0, 2.0, 3.0),
+        yaw: 0.7,
+        pitch: -0.3,
+        roll: 0.15,
+        distance: 42.0,
+        fov: 0.5,
+        ..Default::default()
+    };
+    assert_ne!(json!(custom), fitted);
+    s.execute("render.camera.set", &json!({"camera": custom})).unwrap();
+
+    // Simulate desktop `follow_view_request` consuming the transient viewport camera request.
+    assert_eq!(s.camera.take(), Some(custom));
+    assert!(s.camera.is_none());
+
+    let inspected = s.execute("render.camera.get", &json!({})).unwrap();
+    assert_eq!(inspected["explicit_view"], json!(true));
+    assert_eq!(inspected["camera"], json!(custom));
+
+    let no_settings = s.execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(no_settings["request"]["camera"], json!(custom));
+
+    let settings_without_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(settings_without_camera["request"]["camera"], json!(custom));
+
+    let other = solidcraft_viewport::Camera { yaw: -0.8, pitch: 0.4, distance: 75.0, ..Default::default() };
+    let explicit_camera = s.execute("render.preflight", &json!({"settings": {"width": 64, "height": 48, "camera": other}})).unwrap();
+    assert_eq!(explicit_camera["request"]["camera"], json!(other));
+
+    let started_default = s.execute("render.start", &json!({})).unwrap();
+    let default_id: JobId = serde_json::from_value(started_default["job"].clone()).unwrap();
+    let default_status = s.execute("render.status", &json!({"job": default_id})).unwrap();
+    assert_eq!(default_status["request"]["camera"], json!(custom));
+    s.execute("render.cancel", &json!({"job": default_id})).unwrap();
+    finish(&host);
+
+    let started_small = s.execute("render.start", &json!({"settings": {"width": 16, "height": 16}})).unwrap();
+    let small_id: JobId = serde_json::from_value(started_small["job"].clone()).unwrap();
+    finish(&host);
+    let small_status = s.execute("render.status", &json!({"job": small_id})).unwrap();
+    assert_eq!(small_status["progress"]["phase"], "completed");
+    assert_eq!(small_status["request"]["camera"], json!(custom));
 }

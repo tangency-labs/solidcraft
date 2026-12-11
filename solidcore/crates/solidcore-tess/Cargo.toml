@@ -11,9 +11,13 @@ repository = "https://github.com/tangency-labs/solidcore"
 keywords = ["cad", "brep", "nurbs", "tessellation", "mesh"]
 categories = ["graphics", "mathematics"]
 
-# Layers §3: tess depends on the kernel and the record only (and their one conversion).
+# Layers §3: tess depends on the kernel and the record only (and their one conversion), and the
+# open crates.
 [dependencies]
 solidcore = { path = "../solidcore" }
+# Display levels of detail (`simplify`) and the mesher's map hasher are the open maths crate's.
+cad-geom = { path = "../cad-geom" }
+cad-mesh = { path = "../cad-mesh" }
 solidcore-record = { path = "../solidcore-record" }
 solidcore-convert = { path = "../solidcore-convert" }
 serde = { version = "1", features = ["derive"] }
@@ -28,6 +32,8 @@ rayon = "1.12"
 serde_json = { version = "1", features = ["float_roundtrip"] }
 # The frozen records under tests/data are gzipped JSON.
 flate2 = "1.1"
+# The mesh path's tests model their bodies (a box joined with a sphere) through the modelling API.
+solidcore-ops = { path = "../solidcore-ops" }
 
 [lints]
 workspace = true

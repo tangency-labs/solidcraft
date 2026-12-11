@@ -1,8 +1,23 @@
-//! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, and the budget.
+//! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, the budget, and the
+//! pairs it keeps from one call to the next.
 
-use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
-use crate::Session;
+use cad_geom::det::DetMath;
+use serde_json::Value;
+use solidcraft_derive::json;
+use solidcraft_geom::Aabb3;
+use solidcraft_kernel::profile::KernelTimes;
+
+use super::{
+    Answer, DEFAULT_BUDGET_S, Job, MAX_BUDGET_S, MAX_CACHED, MAX_INTERFERENCE_PAIRS, MESH_NOT_CHECKED, MassSlot, OPEN_BODY_NOT_CHECKED, Outcome,
+    SLOWEST, Side, excluded_pairs, round_ms, run_jobs,
+};
+use crate::params::{bad, num, string_list};
+use crate::schema::clearance::Unchecked;
+use crate::schema::interference::{InterferenceResult, PairTime, PlacedOverlap, PlacedUnchecked};
+use crate::{Result, Session};
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     match s.execute(id, &p) {
@@ -40,7 +55,7 @@ fn separated_curved_bodies_are_cleared_without_a_boolean() {
     assert_eq!(i["pairs_intersected"], 1, "{i}");
     // The lens of two r5 circles 7 apart, 10 high.
     let (r, d): (f64, f64) = (5.0, 7.0);
-    let lens = 2.0 * r * r * (d / (2.0 * r)).acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
+    let lens = 2.0 * r * r * (d / (2.0 * r)).det_acos() - d / 2.0 * (4.0 * r * r - d * d).sqrt();
     let got = f(&i["interferences"][0]["volume_mm3"]);
     assert!((got - 10.0 * lens).abs() < 1e-3 * 10.0 * lens, "{got} against {}: {i}", 10.0 * lens);
 }
@@ -176,4 +191,1354 @@ fn a_body_name_that_is_no_body_is_refused() {
         !s.execute("inspect.interference", &json!({"bodies": ["Typo"]})).unwrap_err().to_string().contains("did you mean"),
         "nothing is near `Typo`"
     );
+    // A long name a rename gives (100 CJK characters, 300 bytes) still gets its suggestion.
+    let long = "中".repeat(100);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new_body", "body_name": long}));
+    let typo = format!("{}国", "中".repeat(99));
+    let e = s.execute("inspect.interference", &json!({"bodies": ["A", typo]})).unwrap_err().to_string();
+    assert!(e.contains(&format!("did you mean `{long}`?")), "{e}");
+}
+
+/// `exclude_pairs` leaves a pair out by body or by occurrence, and each pair reported says where
+/// its bodies sit (#5963).
+#[test]
+fn excluded_pairs_are_left_out_and_pairs_name_their_place() {
+    let mut s = Session::default();
+    for (name, x) in [("Pin", 0), ("Hole", 5)] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [x, 0, 0], "body_name": name}));
+    }
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!((i["count"].as_u64(), i["pairs_excluded"].as_u64()), (Some(1), Some(0)), "{i}");
+    let hit = &i["interferences"][0];
+    for side in ["a", "b"] {
+        let part = &hit[format!("{side}_part")];
+        let component = part["component"].as_str().unwrap_or_default();
+        assert!(["Pin", "Hole"].contains(&component), "{hit}");
+        assert_eq!(part["path"], json!([format!("{component}:1")]), "{hit}");
+    }
+    for pair in [json!(["Pin", "Hole"]), json!(["Hole:1", "Pin:1"]), json!([hit["a"], hit["b"]])] {
+        let i = run(&mut s, "inspect.interference", json!({"exclude_pairs": [pair]}));
+        assert_eq!((i["count"].as_u64(), i["pairs_excluded"].as_u64()), (Some(0), Some(1)), "{pair}: {i}");
+    }
+    for bad in [json!("Pin"), json!([["Pin"]]), json!([["Pin", "Nope"]]), json!([["root", "Pin"]])] {
+        assert!(s.execute("inspect.interference", &json!({"exclude_pairs": bad})).is_err(), "{bad}");
+    }
+}
+
+/// A component's envelope is left out unless named, never meets a body inside it, and with
+/// `envelopes` is intersected instead of the bodies inside it: a 10 mm housing and a 4 mm insert
+/// sharing 8 mm³ in a component, and a lid that overlaps the envelope but neither part.
+#[test]
+fn an_envelope_stands_in_for_its_components_bodies_when_asked() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, size: f64, corner: [f64; 3]| {
+        run(s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": corner, "operation": "new", "body_name": name}));
+    };
+    run(&mut s, "component.create", json!({"name": "Bought"}));
+    cube(&mut s, "Housing", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "component.create", json!({"name": "Insert part"}));
+    cube(&mut s, "Insert", 4.0, [8.0, 3.0, 3.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.bounding_solid", json!({"component": "Bought", "body_name": "Envelope"}));
+    // Over the insert's end (x 10..12), above the housing: inside the envelope only.
+    cube(&mut s, "Lid", 1.0, [10.5, 0.0, 0.0]);
+    let names = |i: &Value| -> Vec<[String; 2]> {
+        i["interferences"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|h| {
+                let mut p = [h["a"].as_str().unwrap_or("").to_string(), h["b"].as_str().unwrap_or("").to_string()];
+                p.sort();
+                p
+            })
+            .collect()
+    };
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(names(&all), vec![["Housing".to_string(), "Insert".to_string()]], "{all}");
+    assert!((f(&all["interferences"][0]["volume_mm3"]) - 2.0 * 4.0 * 4.0).abs() < 1e-6, "{all}");
+    assert_eq!(all["checked"], 3, "{all}");
+    let env = run(&mut s, "inspect.interference", json!({"envelopes": true}));
+    assert_eq!(names(&env), vec![["Envelope".to_string(), "Lid".to_string()]], "{env}");
+    assert!((f(&env["interferences"][0]["volume_mm3"]) - 1.0).abs() < 1e-6, "{env}");
+    assert_eq!(env["checked"], 2, "{env}");
+    // A pair naming a body inside the envelope excludes the envelope's pair.
+    let excluded = run(&mut s, "inspect.interference", json!({"envelopes": true, "exclude_pairs": [["Housing", "Lid"]]}));
+    assert_eq!((excluded["count"].as_u64(), excluded["pairs_excluded"].as_u64()), (Some(0), Some(1)), "{excluded}");
+    // Named, the envelope is checked, but not against the housing it encloses.
+    let named = run(&mut s, "inspect.interference", json!({"bodies": ["Envelope", "Housing", "Lid"]}));
+    assert_eq!(names(&named), vec![["Envelope".to_string(), "Lid".to_string()]], "{named}");
+    assert_eq!(named["pairs_excluded"], 1, "{named}");
+}
+
+/// A body added to an enveloped component after its envelope, outside the box, is checked on its
+/// own with `envelopes`: the envelope doesn't stand in for what it doesn't hold.
+#[test]
+fn a_body_outside_its_components_envelope_is_checked_on_its_own() {
+    let mut s = Session::default();
+    let cube = |s: &mut Session, name: &str, size: f64, corner: [f64; 3]| {
+        run(s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": corner, "operation": "new", "body_name": name}));
+    };
+    run(&mut s, "component.create", json!({"name": "Bought"}));
+    cube(&mut s, "Housing", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.bounding_solid", json!({"component": "Bought", "body_name": "Envelope"}));
+    run(&mut s, "component.activate", json!({"component": "Bought"}));
+    cube(&mut s, "Late", 10.0, [100.0, 0.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    cube(&mut s, "Other", 10.0, [105.0, 0.0, 0.0]);
+    let env = run(&mut s, "inspect.interference", json!({"envelopes": true}));
+    let hits: Vec<_> = env["interferences"].as_array().unwrap().iter().map(|h| (h["a"].as_str().unwrap(), h["b"].as_str().unwrap())).collect();
+    assert!(hits.iter().any(|&(a, b)| [a, b].contains(&"Late") && [a, b].contains(&"Other")), "{env}");
+}
+
+/// A small overlap with a large envelope is a finding, whichever order the pair comes in: the
+/// shared volume is measured against the smaller body, not the envelope's span.
+#[test]
+fn a_small_overlap_with_a_large_envelope_is_found() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Big"}));
+    run(&mut s, "solid.box", json!({"length": 2000, "width": 2000, "height": 2000, "corner": [0, 0, 0], "body_name": "Frame"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.bounding_solid", json!({"component": "Big", "body_name": "Envelope"}));
+    // 2 x 4 x 4 = 32 mm³ inside the envelope, under the 41.6 mm³ a 2 m box's span allows.
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [1998, 0, 0], "operation": "new", "body_name": "Small"}));
+    let env = run(&mut s, "inspect.interference", json!({"envelopes": true}));
+    assert_eq!(env["count"], 1, "{env}");
+    assert!((f(&env["interferences"][0]["volume_mm3"]) - 32.0).abs() < 1e-6, "{env}");
+}
+
+/// Two large envelopes sharing a sliver too small to count at their size are not passed as clear:
+/// the parts inside can be far smaller than the envelopes, so the pair is listed as not checked.
+#[test]
+fn a_sliver_shared_by_two_large_envelopes_is_listed_not_cleared() {
+    let mut s = Session::default();
+    for (name, corner) in [("A", [0.0, 0.0, 0.0]), ("B", [1999.5, 1999.5, 1999.5])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 2000, "width": 2000, "height": 2000, "corner": corner, "operation": "new", "body_name": format!("{name} Frame")}),
+        );
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "solid.bounding_solid", json!({"component": name, "body_name": format!("{name} Envelope")}));
+    }
+    // 0.5 mm cubed: 0.125 mm³, under the about 41.6 mm³ a 2 m box's span allows (1e-9 times
+    // the cube of its 3464 mm diagonal).
+    let env = run(&mut s, "inspect.interference", json!({"envelopes": true}));
+    assert_eq!(env["count"], 0, "{env}");
+    let unchecked = env["unchecked"].as_array().unwrap();
+    assert!(
+        unchecked.iter().any(|u| {
+            let pair = [u["a"].as_str().unwrap_or(""), u["b"].as_str().unwrap_or("")];
+            pair.contains(&"A Envelope") && pair.contains(&"B Envelope")
+        }),
+        "{env}"
+    );
+}
+
+/// A shared part bigger than the smaller body, or reaching outside where the two bodies' boxes
+/// overlap, can't be theirs (#21553): a plate of 200 x 100 x 30 mm and a pin of 8 x 20 mm seated
+/// in it, whose intersection came back as the whole plate. A real overlap inside the pin passes.
+#[test]
+fn a_shared_part_bigger_than_the_smaller_body_is_not_an_overlap() {
+    use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::api::record::Vec3;
+    let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
+    let plate_box = bounds([0.0, 0.0, 0.0], [200.0, 100.0, 30.0]);
+    let pin_box = bounds([96.0, 46.0, 10.0], [104.0, 54.0, 30.0]);
+    let (plate, pin) = ((599_000.0, &plate_box), (1005.3, &pin_box));
+    let whole = super::overlap_out_of_bounds(599_000.0, &plate_box, plate, pin).unwrap_or_default();
+    assert!(whole.contains("more than the smaller body"), "{whole}");
+    let outside = super::overlap_out_of_bounds(500.0, &bounds([90.0, 46.0, 10.0], [104.0, 54.0, 30.0]), plate, pin).unwrap_or_default();
+    assert!(outside.contains("reaches outside"), "{outside}");
+    assert_eq!(super::overlap_out_of_bounds(200.0, &bounds([96.0, 46.0, 25.0], [104.0, 54.0, 30.0]), plate, pin), None);
+    // The pin entirely inside the plate shares all of itself: that is the smaller body, not more.
+    assert_eq!(super::overlap_out_of_bounds(1005.3, &pin_box, plate, pin), None);
+}
+
+/// Per-body `OnceLock` mass caching in `impossible_overlap_cached` matches `impossible_overlap`
+/// identically across valid and bogus overlaps and reuses the cached mass when a body overlaps
+/// multiple neighbours.
+#[test]
+fn cached_impossible_overlap_matches_uncached_and_reuses_body_mass() {
+    use std::sync::OnceLock;
+
+    use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::MassMeasure;
+    use solidcraft_kernel::api::record::Vec3;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 10, "corner": [10, 10, 5], "operation": "new", "body_name": "PinA"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [40, 10, 5], "operation": "new", "body_name": "PinB"}));
+    let st = s.world_state().unwrap();
+    let plate = &st.body("Plate").unwrap().body;
+    let pin_a = &st.body("PinA").unwrap().body;
+    let pin_b = &st.body("PinB").unwrap().body;
+
+    let masses: Vec<super::MassSlot> = (0..3).map(|_| OnceLock::new()).collect();
+    let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
+    let meas = |volume: f64, bbox: Aabb3| MassMeasure { volume, area: 100.0, centroid: bbox.center(), bbox, measured_by: "smlib", notes: Vec::new() };
+
+    // Valid overlap of Plate (0) and PinA (1): 6 x 6 x 5 = 180 mm³ inside [10..16, 10..16, 5..10].
+    let valid_a = meas(180.0, bounds([10.0, 10.0, 5.0], [16.0, 16.0, 10.0]));
+    assert_eq!(super::impossible_overlap_cached(&valid_a, (0, plate), (1, pin_a), &masses), super::impossible_overlap(&valid_a, plate, pin_a));
+    assert_eq!(super::impossible_overlap_cached(&valid_a, (0, plate), (1, pin_a), &masses), None);
+    assert!(masses[0].get().is_some() && masses[1].get().is_some() && masses[2].get().is_none());
+
+    // Bogus volume larger than PinB (160 mm³) reusing Plate's cached mass slot (0).
+    let valid_b = meas(50_000.0, bounds([40.0, 10.0, 5.0], [44.0, 14.0, 10.0]));
+    let cached_too_big = super::impossible_overlap_cached(&valid_b, (0, plate), (2, pin_b), &masses);
+    let uncached_too_big = super::impossible_overlap(&valid_b, plate, pin_b);
+    assert_eq!(cached_too_big, uncached_too_big);
+    assert!(cached_too_big.as_deref().is_some_and(|w| w.contains("more than the smaller body")));
+    assert!(masses[2].get().is_some());
+
+    // Bogus bbox reaching outside Plate ∩ PinB.
+    let outside_b = meas(80.0, bounds([35.0, 10.0, 5.0], [44.0, 14.0, 10.0]));
+    let cached_out = super::impossible_overlap_cached(&outside_b, (0, plate), (2, pin_b), &masses);
+    let uncached_out = super::impossible_overlap(&outside_b, plate, pin_b);
+    assert_eq!(cached_out, uncached_out);
+    assert!(cached_out.as_deref().is_some_and(|w| w.contains("reaches outside")));
+}
+
+/// Unchecked measurement-only overlaps must satisfy strict geometric bounds (positive finite
+/// volume and area, bounded by both operands' boxes and volumes, no larger than their own
+/// bounding box, and centroid inside their own bounding box).
+#[test]
+fn unchecked_overlap_sanity_accepts_bounded_overlap_and_rejects_corrupted_results() {
+    use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::MassMeasure;
+    use solidcraft_kernel::api::record::Vec3;
+
+    let bounds = |min: [f64; 3], max: [f64; 3]| Aabb3 { min: Vec3::new(min[0], min[1], min[2]), max: Vec3::new(max[0], max[1], max[2]) };
+    let meas = |volume: f64, area: f64, centroid: [f64; 3], bbox: Aabb3| MassMeasure {
+        volume,
+        area,
+        centroid: Vec3::new(centroid[0], centroid[1], centroid[2]),
+        bbox,
+        measured_by: "smlib",
+        notes: Vec::new(),
+    };
+
+    let box_a = bounds([0.0, 0.0, 0.0], [100.0, 100.0, 100.0]);
+    let box_b = bounds([80.0, 0.0, 0.0], [180.0, 100.0, 100.0]);
+    let (op_a, op_b) = ((1_000_000.0, &box_a), (1_000_000.0, &box_b));
+    let shared_box = bounds([80.0, 10.0, 10.0], [90.0, 20.0, 20.0]);
+
+    // Valid overlap inside both operands and inside its own 10 x 10 x 10 = 1000 mm³ box.
+    let good = meas(650.0, 420.0, [85.0, 15.0, 15.0], shared_box);
+    assert_eq!(super::unchecked_overlap_out_of_bounds(&good, op_a, op_b), None);
+
+    // Corrupted / inverted / non-finite / out-of-bounds results are all rejected.
+    let bad_cases = [
+        ("zero volume", meas(0.0, 420.0, [85.0, 15.0, 15.0], shared_box)),
+        ("negative volume", meas(-650.0, 420.0, [85.0, 15.0, 15.0], shared_box)),
+        ("nan volume", meas(f64::NAN, 420.0, [85.0, 15.0, 15.0], shared_box)),
+        ("zero area", meas(650.0, 0.0, [85.0, 15.0, 15.0], shared_box)),
+        ("empty bbox", meas(650.0, 420.0, [85.0, 15.0, 15.0], Aabb3::EMPTY)),
+        ("nan centroid", meas(650.0, 420.0, [f64::NAN, 15.0, 15.0], shared_box)),
+        ("volume exceeds own bbox", meas(5_000.0, 420.0, [85.0, 15.0, 15.0], shared_box)),
+        ("centroid outside own bbox", meas(650.0, 420.0, [75.0, 15.0, 15.0], shared_box)),
+        ("bbox outside operand intersection", meas(650.0, 420.0, [85.0, 15.0, 15.0], bounds([70.0, 10.0, 10.0], [90.0, 20.0, 20.0]))),
+        ("volume exceeds smaller operand", meas(1_500_000.0, 420.0, [90.0, 50.0, 50.0], bounds([80.0, 0.0, 0.0], [100.0, 100.0, 100.0]))),
+    ];
+    for (label, m) in bad_cases {
+        assert!(super::unchecked_overlap_out_of_bounds(&m, op_a, op_b).is_some(), "{label} must be rejected");
+    }
+
+    // Invalid operand measurements also reject the unchecked overlap.
+    assert!(super::unchecked_overlap_out_of_bounds(&good, (0.0, &box_a), op_b).is_some());
+    assert!(super::unchecked_overlap_out_of_bounds(&good, op_a, (-10.0, &box_b)).is_some());
+    assert!(super::unchecked_overlap_out_of_bounds(&good, (1_000_000.0, &Aabb3::EMPTY), op_b).is_some());
+
+    // A small operand paired with a huge operand must scale volume, AABB, and centroid slack to
+    // the small operand / overlap box rather than the huge operand's diagonal.
+    let huge_box = bounds([0.0, 0.0, 0.0], [1_000.0, 1_000.0, 1_000.0]);
+    let tiny_box = bounds([500.0, 500.0, 500.0], [501.0, 501.0, 501.0]);
+    let (huge, tiny) = ((1_000_000_000.0, &huge_box), (1.0, &tiny_box));
+    assert_eq!(super::unchecked_overlap_out_of_bounds(&meas(0.5, 4.0, [500.5, 500.5, 500.5], tiny_box), huge, tiny), None);
+    assert_eq!(super::unchecked_overlap_out_of_bounds(&meas(1.0, 6.0, [500.5, 500.5, 500.5], tiny_box), huge, tiny), None);
+    for (label, m) in [
+        ("2 mm³ against 1 mm³ tiny operand", meas(2.0, 6.0, [500.5, 500.5, 500.5], tiny_box)),
+        ("0.5 mm³ inside 0.125 mm³ overlap box", meas(0.5, 1.5, [500.25, 500.25, 500.25], bounds([500.0, 500.0, 500.0], [500.5, 500.5, 500.5]))),
+        ("bbox 0.001 mm outside tiny overlap", meas(0.5, 4.0, [500.5, 500.5, 500.5], bounds([499.999, 500.0, 500.0], [501.0, 501.0, 501.0]))),
+        ("centroid 0.001 mm outside tiny overlap box", meas(0.5, 4.0, [501.001, 500.5, 500.5], tiny_box)),
+    ] {
+        assert!(super::unchecked_overlap_out_of_bounds(&m, huge, tiny).is_some(), "{label} must be rejected");
+    }
+    let far_box = bounds([2_000.0, 0.0, 0.0], [2_001.0, 1.0, 1.0]);
+    assert!(
+        super::unchecked_overlap_out_of_bounds(&meas(0.5, 4.0, [500.5, 500.5, 500.5], tiny_box), huge, (1.0, &far_box)).is_some(),
+        "disjoint operand boxes must be rejected"
+    );
+}
+
+/// When SMLib's `CheckLevel::All` alone refuses a temporary intersection solid (both operands
+/// valid), `resolve_overlap_with` recovers a sanity-checked overlap via `Validation::Off`, while
+/// keeping operand-invalid refusals, boolean operation errors, corrupted unchecked volumes, and
+/// below-threshold unchecked results safely in `unchecked`.
+#[test]
+fn result_only_check_refusal_falls_back_when_sane_and_stays_unchecked_otherwise() {
+    use std::cell::Cell;
+
+    use solidcraft_geom::Aabb3;
+    use solidcraft_kernel::api::record::Vec3;
+    use solidcraft_kernel::{KernelError, MassMeasure};
+
+    let result_only_err = || KernelError::Failed("SMLib boolean: SMLib's check refuses the result: 9 failed tests:\nSmFace::Test #33".into());
+    let operand_bad_err =
+        || KernelError::Failed("SMLib boolean: SMLib's check refuses the result (the first operand already fails it): 1 failed test".into());
+    let op_err = || KernelError::Failed("SMLib boolean: operation: relate conflict".into());
+
+    let sane_measure = |volume: f64| MassMeasure {
+        volume,
+        area: 1200.0,
+        centroid: Vec3::new(85.0, 15.0, 15.0),
+        bbox: Aabb3 { min: Vec3::new(80.0, 10.0, 10.0), max: Vec3::new(90.0, 20.0, 20.0) },
+        measured_by: "smlib",
+        notes: Vec::new(),
+    };
+
+    // 1. Both checked orders fail with result-only check refusal -> unchecked fallback succeeds.
+    let unchecked_calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Err::<Option<f64>, _>(result_only_err()),
+        run_unchecked: |swapped: bool| {
+            unchecked_calls.set(unchecked_calls.get() + 1);
+            assert!(!swapped, "first recoverable order (a, b) is tried first");
+            Ok(Some(6_000.0))
+        },
+        measure: |&v: &f64| Ok(sane_measure(v)),
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v >= 0.001,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert_eq!(unchecked_calls.get(), 1);
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - 6_000.0).abs() < 1e-9), "{got:?}");
+
+    // 2. First order fails as operation error, swapped order fails result-only check -> recovers swapped order.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| Err::<Option<f64>, _>(if swapped { result_only_err() } else { op_err() }),
+        run_unchecked: |swapped: bool| {
+            assert!(swapped, "only the swapped order had a result-only check refusal");
+            Ok(Some(5_478.0))
+        },
+        measure: |&v: &f64| Ok(sane_measure(v)),
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v >= 0.001,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - 5_478.0).abs() < 1e-9), "{got:?}");
+
+    // 3. Result-only check refusal, but unchecked result fails sanity bounds -> stays Unchecked.
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Err::<Option<f64>, _>(result_only_err()),
+        run_unchecked: |_| Ok(Some(999_999.0)),
+        measure: |&v: &f64| Ok(sane_measure(v)),
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| Some("more than the smaller body".into()),
+        accept_unchecked_volume: |v| v >= 0.001,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert!(
+        matches!(&got, super::OverlapOutcome::Unchecked { reason, measure_distance: true } if reason.contains("SMLib's check refuses the result:")),
+        "{got:?}"
+    );
+
+    // 4. Result-only check refusal, but unchecked result has zero/negative/below-threshold volume ->
+    //    stays Unchecked (never falsely clears a failed check as Empty or contact).
+    for bad_vol in [0.0, -50.0, 1e-6] {
+        let got = super::resolve_overlap_with(super::OverlapOps {
+            run_checked: |_| Err::<Option<f64>, _>(result_only_err()),
+            run_unchecked: |_| Ok(Some(bad_vol)),
+            measure: |&v: &f64| Ok(sane_measure(v)),
+            check_checked_bounds: |_: &MassMeasure| None,
+            check_unchecked_bounds: |_: &MassMeasure| None,
+            accept_unchecked_volume: |v| v >= 0.001,
+            is_disjoint: || false,
+            is_cancelled: || false,
+        });
+        assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: true, .. }), "vol {bad_vol}: {got:?}");
+    }
+
+    // 5. Operand-invalid check refusal and boolean operation errors NEVER invoke unchecked fallback.
+    for err_fn in [operand_bad_err as fn() -> KernelError, op_err as fn() -> KernelError] {
+        let unchecked_calls = Cell::new(0usize);
+        let got = super::resolve_overlap_with(super::OverlapOps {
+            run_checked: |_| Err::<Option<f64>, _>(err_fn()),
+            run_unchecked: |_| {
+                unchecked_calls.set(unchecked_calls.get() + 1);
+                Ok(Some(500.0))
+            },
+            measure: |&v: &f64| Ok(sane_measure(v)),
+            check_checked_bounds: |_: &MassMeasure| None,
+            check_unchecked_bounds: |_: &MassMeasure| None,
+            accept_unchecked_volume: |v| v > 0.0,
+            is_disjoint: || false,
+            is_cancelled: || false,
+        });
+        assert_eq!(unchecked_calls.get(), 0, "must not bypass operand-invalid or operation errors");
+        assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: true, .. }), "{got:?}");
+    }
+
+    // 6. When checked (b, a) succeeds cleanly, unchecked fallback is never invoked.
+    let unchecked_calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |swapped: bool| if swapped { Ok(Some(123.0)) } else { Err(result_only_err()) },
+        run_unchecked: |_| {
+            unchecked_calls.set(unchecked_calls.get() + 1);
+            Ok(Some(999.0))
+        },
+        measure: |&v: &f64| Ok(sane_measure(v)),
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || false,
+    });
+    assert_eq!(unchecked_calls.get(), 0);
+    assert!(matches!(&got, super::OverlapOutcome::Measured(m) if (m.volume - 123.0).abs() < 1e-9), "{got:?}");
+
+    // 7. Certified disjoint interiors take precedence over unchecked fallback.
+    let unchecked_calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Err::<Option<f64>, _>(result_only_err()),
+        run_unchecked: |_| {
+            unchecked_calls.set(unchecked_calls.get() + 1);
+            Ok(Some(500.0))
+        },
+        measure: |&v: &f64| Ok(sane_measure(v)),
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || true,
+        is_cancelled: || false,
+    });
+    assert_eq!(unchecked_calls.get(), 0);
+    assert!(matches!(got, super::OverlapOutcome::Empty), "{got:?}");
+
+    // 8. Pre-existing cancellation stops before starting any checked or unchecked overlap attempt.
+    let checked_calls = Cell::new(0usize);
+    let unchecked_calls = Cell::new(0usize);
+    let measure_calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| {
+            checked_calls.set(checked_calls.get() + 1);
+            Err::<Option<f64>, _>(result_only_err())
+        },
+        run_unchecked: |_| {
+            unchecked_calls.set(unchecked_calls.get() + 1);
+            Ok(Some(500.0))
+        },
+        measure: |&v: &f64| {
+            measure_calls.set(measure_calls.get() + 1);
+            Ok(sane_measure(v))
+        },
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || true,
+    });
+    assert_eq!((checked_calls.get(), unchecked_calls.get(), measure_calls.get()), (0, 0, 0));
+    assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: false, .. }), "{got:?}");
+
+    // 9. Cancellation occurring during an unchecked overlap stops before measuring that body.
+    let cancelled = Cell::new(false);
+    let unchecked_calls = Cell::new(0usize);
+    let measure_calls = Cell::new(0usize);
+    let got = super::resolve_overlap_with(super::OverlapOps {
+        run_checked: |_| Err::<Option<f64>, _>(result_only_err()),
+        run_unchecked: |_| {
+            unchecked_calls.set(unchecked_calls.get() + 1);
+            cancelled.set(true);
+            Ok(Some(500.0))
+        },
+        measure: |&v: &f64| {
+            measure_calls.set(measure_calls.get() + 1);
+            Ok(sane_measure(v))
+        },
+        check_checked_bounds: |_: &MassMeasure| None,
+        check_unchecked_bounds: |_: &MassMeasure| None,
+        accept_unchecked_volume: |v| v > 0.0,
+        is_disjoint: || false,
+        is_cancelled: || cancelled.get(),
+    });
+    assert_eq!(unchecked_calls.get(), 1);
+    assert_eq!(measure_calls.get(), 0, "must not measure an unchecked overlap after cancellation");
+    assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: false, .. }), "{got:?}");
+}
+
+/// An expired deadline stops `measure_overlap` and `check_pair` from starting new overlap
+/// attempts or measurements.
+#[test]
+fn measure_overlap_stops_when_deadline_expires() {
+    use std::cell::Cell;
+
+    use solidcraft_kernel::api::record::Vec3;
+
+    let a = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let b = solidcraft_kernel::box_solid(Vec3::new(5.0, 0.0, 0.0), Vec3::new(15.0, 10.0, 10.0)).unwrap();
+    let expired = web_time::Instant::now();
+    let measure_calls = Cell::new(0usize);
+    let got = super::measure_overlap(
+        &a,
+        &b,
+        |body| {
+            measure_calls.set(measure_calls.get() + 1);
+            solidcraft_kernel::measure_mass(body)
+        },
+        |_| None,
+        |v| v > 0.0,
+        false,
+        || web_time::Instant::now() >= expired,
+    );
+    assert_eq!(measure_calls.get(), 0, "expired deadline must stop before measuring");
+    assert!(matches!(got, super::OverlapOutcome::Unchecked { measure_distance: false, .. }), "{got:?}");
+
+    let names = ("A".to_string(), "B".to_string());
+    let stopped = super::check_pair((0, &a), (1, &b), &names, a.size(), false, &[], || web_time::Instant::now() >= expired);
+    assert!(matches!(stopped, super::Outcome::Unchecked(_)), "expired deadline must leave pair unchecked");
+    let active = super::check_pair((0, &a), (1, &b), &names, a.size(), false, &[], || false);
+    assert!(matches!(active, super::Outcome::Hit(h) if (h.volume_mm3 - 500.0).abs() < 1e-6), "active deadline must find the 500 mm³ overlap");
+}
+
+/// #2665: the overlap of an eccentric pin and its bore is a circular crescent.
+/// Opening the bore with a slot removes the entire crescent, even though the bodies'
+/// bounding boxes still overlap. The pin must not be reported as interfering.
+#[test]
+fn a_slot_through_the_bore_clears_an_eccentric_pin() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 5, "corner": [-10, -10, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 9, "base": [0, 0, -2], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 9, "base": [0.1, 0, -2], "operation": "new", "body_name": "Pin"}));
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["Plate", "Pin"]}));
+    // Independent reference: the crescent area is 2R² asin(d / (2R)) + (d/2) sqrt(4R² - d²).
+    // R = 3 mm, d = 0.1 mm, overlap height = 5 mm.
+    let want = 2.999_861_105_323_5;
+    assert_eq!(r["count"], 1, "{r}");
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(0), "{r}");
+    assert!((f(&r["interferences"][0]["volume_mm3"]) - want).abs() < 1e-4, "{r}: expected {want}");
+    // Every point in the crescent has x > d/2, so the slot covers it completely.
+    run(&mut s, "solid.box", json!({"length": 4, "width": 8, "height": 7, "corner": [0, -4, -1], "operation": "cut", "targets": ["Plate"]}));
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["Plate", "Pin"]}));
+    assert_eq!(r["count"], 0, "{r}");
+    assert_eq!(r["unchecked"].as_array().map(Vec::len), Some(0), "{r}");
+}
+
+/// Whole-body overlap verification rejects a fabricated 100%-volume overlap for a Ø12 x 2 disk
+/// sitting inside a Ø12.4 x 4.2 pocket (all interior points of the disk classify strictly outside
+/// the pocketed housing), while accepting a genuine 100%-volume overlap when the same disk is
+/// embedded inside a solid block without a pocket.
+#[test]
+fn whole_body_overlap_contradicted_rejects_pocket_seated_disk_and_accepts_embedded_disk() {
+    let (cx, cy) = (688.2, 656.8);
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 50, "height": 5, "corner": [cx - 25.0, cy - 25.0, 0.0], "operation": "new", "body_name": "Housing"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 6.2, "height": 5.2, "base": [cx, cy, 0.8], "operation": "cut", "targets": ["Housing"]}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 50, "height": 5, "corner": [cx - 25.0, cy - 25.0, 0.0], "operation": "new", "body_name": "SolidBlock"}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 6.0, "height": 2.0, "base": [cx, cy, 3.0], "operation": "new", "body_name": "Disk"}));
+
+    // End-to-end interference check: pocket-seated disk has zero interference with Housing.
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["Disk", "Housing"]}));
+    assert_eq!(i["count"], 0, "{i}");
+    assert_eq!(i["unchecked"], json!([]), "{i}");
+
+    // Direct sanity-gate unit check: even if a boolean returned a phantom overlap equal to 100% of
+    // Disk, both `impossible_overlap` and `unchecked_overlap_invalid` reject it against Housing
+    // and accept it against SolidBlock.
+    let st = s.world_state().unwrap();
+    let housing = &st.body("Housing").unwrap().body;
+    let solid_block = &st.body("SolidBlock").unwrap().body;
+    let disk = &st.body("Disk").unwrap().body;
+    let disk_mass = solidcraft_kernel::measure_mass(disk).unwrap();
+
+    let rejected_checked = super::impossible_overlap(&disk_mass, disk, housing);
+    assert!(rejected_checked.as_deref().is_some_and(|r| r.contains("interior points classify outside")), "{rejected_checked:?}");
+    let rejected_swapped = super::impossible_overlap(&disk_mass, housing, disk);
+    assert!(rejected_swapped.as_deref().is_some_and(|r| r.contains("interior points classify outside")), "{rejected_swapped:?}");
+    let rejected_unchecked = super::unchecked_overlap_invalid(&disk_mass, disk, housing);
+    assert!(rejected_unchecked.as_deref().is_some_and(|r| r.contains("interior points classify outside")), "{rejected_unchecked:?}");
+
+    assert_eq!(super::impossible_overlap(&disk_mass, disk, solid_block), None);
+    assert_eq!(super::unchecked_overlap_invalid(&disk_mass, disk, solid_block), None);
+}
+
+fn cube(s: &mut Session, name: &str, size: f64, corner: [f64; 3]) {
+    run(s, "solid.box", json!({"length": size, "width": size, "height": size, "corner": corner, "operation": "new", "body_name": name}));
+}
+
+/// The sorted pairs `{a, b}` of the interferences listed, sorted by name.
+fn hit_pairs(i: &Value) -> Vec<[String; 2]> {
+    let mut v: Vec<[String; 2]> = i["interferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let mut p = [h["a"].as_str().unwrap_or("").to_string(), h["b"].as_str().unwrap_or("").to_string()];
+            p.sort();
+            p
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+fn pair_of(a: &str, b: &str) -> [String; 2] {
+    [a.to_string(), b.to_string()]
+}
+
+/// `against` keeps the pairs with one body in `bodies` and the other in `against`, each pair once
+/// and never a body with itself, as `inspect.clearance` does: A and B share 200 mm³, B and C
+/// share 200 mm³, A and C are apart, and Far touches nothing.
+#[test]
+fn against_limits_the_pairs_to_bodies_and_against() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [8.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [16.0, 0.0, 0.0]);
+    cube(&mut s, "Far", 10.0, [100.0, 0.0, 0.0]);
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(hit_pairs(&all), vec![pair_of("A", "B"), pair_of("B", "C")], "{all}");
+    for (p, want) in [
+        (json!({"bodies": ["A"], "against": ["B", "C"]}), vec![pair_of("A", "B")]),
+        (json!({"bodies": ["B"], "against": ["A", "C"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"bodies": ["A"], "against": ["C"]}), vec![]),
+        (json!({"bodies": ["A"], "against": "B"}), vec![pair_of("A", "B")]),
+        // Without `bodies`: every body but those in `against`.
+        (json!({"against": ["B"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"against": ["A"]}), vec![pair_of("A", "B")]),
+        // A body in both lists pairs with either, and the pair A-B is listed once.
+        (json!({"bodies": ["A", "B"], "against": ["B", "C"]}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+        (json!({"bodies": ["A", "B"], "against": ["A", "B"]}), vec![pair_of("A", "B")]),
+        // An empty `against` pairs nothing; `null` is left out.
+        (json!({"against": []}), vec![]),
+        (json!({"against": null}), vec![pair_of("A", "B"), pair_of("B", "C")]),
+    ] {
+        let r = run(&mut s, "inspect.interference", p.clone());
+        assert_eq!(hit_pairs(&r), want, "{p}: {r}");
+        assert_eq!(r["count"].as_u64(), Some(want.len() as u64), "{p}: {r}");
+    }
+    // `checked` counts the bodies of `bodies` with `against`.
+    let r = run(&mut s, "inspect.interference", json!({"bodies": ["A", "B"], "against": ["C"]}));
+    assert_eq!(r["checked"], 2, "{r}");
+    // Only the pairs between the two lists are candidates: A-B is left out, B-C stays.
+    assert_eq!(r["pairs_candidate"], 1, "{r}");
+    // A name that is no body, in `against`, is refused as in `bodies`.
+    let e = s.execute("inspect.interference", &json!({"against": ["Nope"]})).unwrap_err().to_string();
+    assert!(e.contains("Nope"), "{e}");
+    assert!(s.execute("inspect.interference", &json!({"against": 5})).is_err());
+}
+
+/// Without `against` and `skip_within` (or with them `null`) the reply is what it was: the same
+/// hits in the same order and the same counts.
+#[test]
+fn without_against_and_skip_within_the_reply_is_unchanged() {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [8.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [16.0, 0.0, 0.0]);
+    let plain = run(&mut s, "inspect.interference", json!({}));
+    let nulls = run(&mut s, "inspect.interference", json!({"against": null, "skip_within": null}));
+    for k in [
+        "interferences",
+        "count",
+        "checked",
+        "unchecked",
+        "truncated",
+        "skipped_pairs",
+        "pairs_candidate",
+        "pairs_cleared",
+        "pairs_intersected",
+        "pairs_not_checked",
+        "pairs_excluded",
+        "budget_exceeded",
+    ] {
+        assert_eq!(plain[k], nulls[k], "{k}: {plain} against {nulls}");
+    }
+    assert_eq!(plain["checked"], 3, "{plain}");
+    assert_eq!(plain["pairs_candidate"], 2, "{plain}");
+}
+
+/// `skip_within` leaves out the pairs inside one component (two bodies made to touch, as the
+/// parts of a bought component do) and keeps those between components, as in `inspect.clearance`,
+/// also together with `against`.
+#[test]
+fn skip_within_leaves_out_a_components_own_pairs() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bought"}));
+    cube(&mut s, "Housing", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Insert", 4.0, [8.0, 3.0, 3.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Bracket"}));
+    cube(&mut s, "Plate", 10.0, [-9.5, 0.0, 0.0]);
+    let all = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(hit_pairs(&all), vec![pair_of("Housing", "Insert"), pair_of("Housing", "Plate")], "{all}");
+    for mode in ["component", "occurrence"] {
+        let r = run(&mut s, "inspect.interference", json!({"skip_within": mode}));
+        assert_eq!(hit_pairs(&r), vec![pair_of("Housing", "Plate")], "{mode}: {r}");
+        assert!((f(&r["interferences"][0]["volume_mm3"]) - 50.0).abs() < 1e-6, "{r}");
+        let r = run(&mut s, "inspect.interference", json!({"skip_within": mode, "bodies": ["Housing"], "against": ["Insert", "Plate"]}));
+        assert_eq!(hit_pairs(&r), vec![pair_of("Housing", "Plate")], "{mode}: {r}");
+    }
+    let r = run(&mut s, "inspect.interference", json!({"skip_within": null}));
+    assert_eq!(hit_pairs(&r), hit_pairs(&all), "{r}");
+    for bad in [json!({"skip_within": "body"}), json!({"skip_within": 1})] {
+        assert!(s.execute("inspect.interference", &bad).is_err(), "{bad}");
+    }
+}
+
+/// Whole-body overlap verification also rejects a fabricated 100%-volume overlap when the smaller
+/// body lies inside the larger body's bounding box and partially overlaps it (e.g. a screw whose
+/// shank overlaps a tapped hole while its head sits in an empty counterbore pocket): some interior
+/// points are `Inside` and others are strictly `Outside`, proving the shared part cannot equal
+/// 100% of the screw.
+#[test]
+fn whole_body_overlap_contradicted_rejects_partial_overlap_claiming_entire_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 16, "corner": [-20, -20, 0], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2.1, "height": 16, "base": [0, 0, 0], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6.0, "height": 6, "base": [0, 0, 10], "operation": "cut", "targets": ["Plate"]}));
+    // Screw inside Plate's bbox: shank Ø5 (overlaps Ø4.2 tap inside z = 2..10) + head Ø8.5 in empty counterbore (z = 10..15).
+    run(&mut s, "solid.cylinder", json!({"radius": 2.5, "height": 8, "base": [0, 0, 2], "operation": "new", "body_name": "Screw"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.25, "height": 5, "base": [0, 0, 10], "operation": "join", "targets": ["Screw"]}));
+
+    let st = s.world_state().unwrap();
+    let plate = &st.body("Plate").unwrap().body;
+    let screw = &st.body("Screw").unwrap().body;
+    let screw_mass = solidcraft_kernel::measure_mass(screw).unwrap();
+
+    // Fabricated 100% whole-screw overlap is caught by interior-point verification (bbox fits inside Plate).
+    let rejected = super::impossible_overlap(&screw_mass, screw, plate);
+    assert!(rejected.as_deref().is_some_and(|r| r.contains("interior points classify outside")), "{rejected:?}");
+    let rejected_swapped = super::impossible_overlap(&screw_mass, plate, screw);
+    assert!(rejected_swapped.as_deref().is_some_and(|r| r.contains("interior points classify outside")), "{rejected_swapped:?}");
+
+    // Genuine partial thread overlap (~15% of screw volume) is accepted untouched.
+    let mut partial_mass = screw_mass.clone();
+    partial_mass.volume = screw_mass.volume * 0.15;
+    assert_eq!(super::impossible_overlap(&partial_mass, screw, plate), None);
+}
+
+/// A surface body cutting through a solid is never passed as clear: its pair is listed under
+/// `unchecked` as an open body. A closed pair beside it is still intersected.
+#[test]
+fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    // A closed pair: a second box sharing 5 x 10 x 5 mm with the block, away from the strip.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [18, -5, 5], "operation": "new", "body_name": "Cube"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && u["b"].is_string()),
+        "the strip through the block must be reported, not cleared: {i}"
+    );
+    assert_eq!(i["count"], 1, "{i}");
+    assert!(i["pairs_intersected"].as_u64().unwrap_or(0) >= 1, "{i}");
+    let got = f(&i["interferences"][0]["volume_mm3"]);
+    assert!((got - 250.0).abs() < 1e-3 * 250.0, "{got}: {i}");
+}
+
+// `inspect.interference` keeps the pairs it answered ([`super::PairCache`], #28209): a call after
+// one that answered a pair answers it as checking it again would, without the pair's contact
+// test or boolean. The handler as it was before the cache is kept here as the reference, and
+// every reply is compared with its reply, timings aside.
+//
+// Bench: `cargo test -p solidcraft-engine --lib cmd::interference::tests::pair_cache_bench -- --ignored --nocapture`.
+
+/// `inspect.interference` as it was before [`super::PairCache`] (the reference): every pair's
+/// contact test and boolean on every call.
+fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "inspect.interference";
+    let started = web_time::Instant::now();
+    let budget_s = match p.get("budget_s") {
+        None | Some(Value::Null) => DEFAULT_BUDGET_S,
+        Some(_) => match num(p, "budget_s") {
+            Some(v) if v > 0.0 && v <= MAX_BUDGET_S => v,
+            _ => return Err(bad(cmd, format!("`budget_s` must be a number of seconds above 0, at most {MAX_BUDGET_S}"))),
+        },
+    };
+    let budget = std::time::Duration::from_secs_f64(budget_s);
+    let want = string_list(cmd, p, "bodies")?;
+    // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
+    // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing.
+    let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
+    let skip = crate::cmd::clearance::read_skip_within(p, cmd)?;
+    let use_envelopes = crate::cmd::envelopes::use_envelopes(p, cmd)?;
+    let ignore_engaged = crate::cmd::thread_engagement::ignore_requested(p, cmd)?;
+    let st = s.world_state()?;
+    // A name that is no body is refused, as inspect.clearance refuses it. Dropped, a misspelled
+    // body was never checked and the answer read as no interference (#9740).
+    if let Some(n) = want.iter().chain(against.iter().flatten()).find(|n| st.body(n).is_none()) {
+        return Err(bad(cmd, crate::cmd::no_body(n, st.bodies.iter().map(|b| b.name.as_str()))));
+    }
+    // Component envelopes are left out unless named; with `envelopes`, each stands in for the
+    // bodies inside it, a body named inside one meaning it.
+    let envelopes = crate::cmd::envelopes::Envelopes::of(s, &st);
+    let stand = |names: Vec<String>| -> Vec<String> {
+        if use_envelopes { names.iter().map(|n| envelopes.standing_in(n).to_string()).collect() } else { names }
+    };
+    let want: Vec<String> = stand(want);
+    let against: Option<Vec<String>> = against.map(stand);
+    let in_against = |name: &String| against.as_ref().is_some_and(|a| a.contains(name));
+    // Without `bodies`, every body but those in `against`; a body named in both is in both.
+    let is_subject = |name: &String| {
+        if want.is_empty() { envelopes.by_default(name, use_envelopes) && !in_against(name) } else { want.contains(name) }
+    };
+    let taken = |name: &String| is_subject(name) || in_against(name);
+    let (meshes_left, bodies): (Vec<&solidcraft_doc::ModelBody>, Vec<&solidcraft_doc::ModelBody>) =
+        st.bodies.iter().filter(|b| taken(&b.name)).partition(|b| b.body.is_mesh());
+    // Each body's roles, for `against`.
+    let roles: Vec<(bool, bool)> = bodies.iter().map(|b| (is_subject(&b.name), in_against(&b.name))).collect();
+
+    // Prune by bounding boxes first (sort and sweep), so the cost follows the pairs that can
+    // touch rather than the square of the body count.
+    let body_box = |b: &&solidcraft_doc::ModelBody| b.body.exact_bounds().map(|bb| bb.inflated(2.0 * b.body.tolerance())).unwrap_or(Aabb3::EMPTY);
+    let boxes: Vec<Aabb3> = if bodies.len() > 1 {
+        solidcraft_kernel::map_on_threads(&bodies, 16, body_box).into_iter().map(|r| r.unwrap_or(Aabb3::EMPTY)).collect()
+    } else {
+        bodies.iter().map(body_box).collect()
+    };
+    // Where each body sits (#5963): its occurrence path, for `exclude_pairs` and the reply.
+    let paths: HashMap<String, Vec<u64>> = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
+    let path_of = |name: &str| paths.get(name).map_or(&[][..], Vec::as_slice);
+    // `against` and `skip_within` as inspect.clearance applies them: with `against`, a pair has
+    // one body in `bodies` and the other in `against` (a body in both pairs with either); each
+    // unordered pair is listed once, never a body with itself. `skip_within` drops the pairs
+    // inside one occurrence or one placed component. Neither given: every pair stays.
+    let in_scope = |&(i, j): &(usize, usize)| {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return true };
+        let paired = against.is_none() || {
+            let (ri, rj) = (roles.get(i).copied().unwrap_or_default(), roles.get(j).copied().unwrap_or_default());
+            (ri.0 && rj.1) || (rj.0 && ri.1)
+        };
+        paired && crate::cmd::clearance::skip_keeps_pair(skip, path_of(&a.name), path_of(&b.name))
+    };
+    // The cap counts only the pairs in scope.
+    let (pairs, skipped) = crate::cmd::joints::overlapping_pairs_where(&boxes, MAX_INTERFERENCE_PAIRS, |i, j| in_scope(&(i, j)));
+    let excluded = excluded_pairs(s, p, &st, cmd)?;
+    // With `envelopes`, a body named in a pair means the envelope standing in for it.
+    let matches = |side: &Side, name: &str| match side {
+        Side::Body(n) => n == name || (use_envelopes && envelopes.standing_in(n) == name),
+        Side::Occurrence(o) => path_of(name).contains(o),
+    };
+    let left_out = |i: usize, j: usize| {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
+        // An envelope around the other body is no finding.
+        envelopes.encloses(&a.name, &b.name)
+            || excluded.iter().any(|(x, y)| (matches(x, &a.name) && matches(y, &b.name)) || (matches(x, &b.name) && matches(y, &a.name)))
+    };
+    let before = pairs.len();
+    let pairs: Vec<(usize, usize)> = pairs.into_iter().filter(|&(i, j)| !left_out(i, j)).collect();
+    let pairs_excluded = before - pairs.len();
+    let place = |name: &str| crate::cmd::motion::part_place(&s.doc, path_of(name));
+    let placed = |u: Unchecked| PlacedUnchecked { a_part: place(&u.a), b_part: u.b.as_deref().map(place), unchecked: u };
+
+    // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
+    // are clear without a boolean.
+    let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
+            return Ok(true);
+        };
+        if solidcraft_kernel::apart(&a.body, &b.body).unwrap_or(false) {
+            return Ok(false);
+        }
+        a.body.meets(&b.body)
+    });
+    let mut jobs = Vec::new();
+    let mut cleared = 0usize;
+    // Pairs with an open body (a surface body, an open shell): the intersection of solids
+    // measures a volume, which such a body does not enclose, so an empty result proves nothing.
+    let mut open_pairs: Vec<(String, String)> = Vec::new();
+    for (k, (&(i, j), exact)) in pairs.iter().zip(need_exact).enumerate() {
+        let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { continue };
+        if a.is_surface() || b.is_surface() {
+            // Only a pair the exact contact test says does not meet (no triangle contact, no
+            // containment either way) is clear.
+            if matches!(exact, Ok(false)) {
+                cleared += 1;
+            } else {
+                open_pairs.push((a.name.clone(), b.name.clone()));
+            }
+            continue;
+        }
+        if !exact.unwrap_or(true) {
+            cleared += 1;
+            continue;
+        }
+        let envelope = envelopes.is_envelope(&a.name) || envelopes.is_envelope(&b.name);
+        jobs.push(Job {
+            pair: k,
+            a_idx: i,
+            b_idx: j,
+            a: a.body.clone(),
+            b: b.body.clone(),
+            names: (a.name.clone(), b.name.clone()),
+            cost: a.body.face_count().saturating_mul(b.body.face_count()),
+            size: if envelope { a.body.size().min(b.body.size()) } else { a.body.size() },
+            envelope,
+        });
+    }
+    let intersected = jobs.len();
+    jobs.sort_by(|x, y| y.cost.cmp(&x.cost).then(x.pair.cmp(&y.pair)));
+
+    let masses: Arc<[MassSlot]> = (0..bodies.len()).map(|_| OnceLock::new()).collect();
+    let left = budget.saturating_sub(started.elapsed());
+    let waited = web_time::Instant::now();
+    let (done, threads) = run_jobs(jobs, masses, left);
+    let waited_ms = waited.elapsed().as_secs_f64() * 1000.0;
+
+    // Mesh bodies are not intersected: say so, rather than let `count: 0` read as "no overlap".
+    let mut unchecked: Vec<PlacedUnchecked> = meshes_left
+        .iter()
+        .map(|b| placed(Unchecked { a: b.name.clone(), b: None, reason: MESH_NOT_CHECKED.to_string(), distance_mm: None, exact: None }))
+        .collect();
+    for (a, b) in open_pairs {
+        unchecked.push(placed(Unchecked { a, b: Some(b), reason: OPEN_BODY_NOT_CHECKED.to_string(), distance_mm: None, exact: None }));
+    }
+    let (mut hits, mut timed) = (Vec::new(), Vec::new());
+    let (mut not_checked, mut boolean_ms, mut tessellate_ms) = (0usize, 0.0, 0.0);
+    for ((a, b), d) in done {
+        let Some(d) = d else {
+            not_checked += 1;
+            unchecked.push(placed(Unchecked {
+                a,
+                b: Some(b),
+                reason: format!("not checked: the time budget of {budget_s} s ran out (budget_s)"),
+                distance_mm: None,
+                exact: None,
+            }));
+            continue;
+        };
+        boolean_ms += d.kernel.boolean_ms;
+        tessellate_ms += d.kernel.tessellate_ms;
+        let time = PairTime {
+            a: a.clone(),
+            b: b.clone(),
+            ms: round_ms(d.ms),
+            boolean_ms: round_ms(d.kernel.boolean_ms),
+            tessellate_ms: round_ms(d.kernel.tessellate_ms),
+        };
+        timed.push((d.ms, time));
+        match d.outcome {
+            Outcome::Hit(overlap) => hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap }),
+            Outcome::Clear => {}
+            Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
+        }
+    }
+    // A timing profile of the command (`--profile`) counts the kernel time the workers spent,
+    // shared out over the time this thread waited for them (on the calling thread it is counted
+    // already).
+    if threads > 0 && boolean_ms + tessellate_ms > 0.0 {
+        let share = (waited_ms / (boolean_ms + tessellate_ms)).min(1.0);
+        solidcraft_kernel::profile::credit(KernelTimes { boolean_ms: boolean_ms * share, tessellate_ms: tessellate_ms * share });
+    }
+    timed.sort_by(|x, y| y.0.total_cmp(&x.0));
+    let slowest: Vec<PairTime> = timed.into_iter().take(SLOWEST).map(|t| t.1).collect();
+    // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
+    let mut thread_engagements = Vec::new();
+    let hits = crate::cmd::thread_engagement::ThreadIndex::new(&st).sift(
+        hits,
+        |h| (h.overlap.a.as_str(), h.overlap.b.as_str()),
+        ignore_engaged,
+        &mut thread_engagements,
+    );
+    let reply = InterferenceResult {
+        count: hits.len(),
+        thread_engagements,
+        interferences: hits,
+        // With `against`, the bodies of `bodies` that were solid, as inspect.clearance counts.
+        checked: if against.is_some() { roles.iter().filter(|r| r.0).count() } else { bodies.len() },
+        unchecked,
+        truncated: skipped > 0,
+        skipped_pairs: skipped,
+        pairs_candidate: pairs.len(),
+        pairs_cleared: cleared,
+        pairs_intersected: intersected,
+        pairs_not_checked: not_checked,
+        pairs_excluded,
+        budget_s,
+        budget_exceeded: not_checked > 0,
+        threads,
+        boolean_ms: round_ms(boolean_ms),
+        tessellate_ms: round_ms(tessellate_ms),
+        slowest,
+        ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
+}
+
+/// The handler with the cache.
+fn now(s: &mut Session, p: &Value) -> Value {
+    match super::interference(s, p) {
+        Ok(v) => v,
+        Err(e) => panic!("{p}: {e}"),
+    }
+}
+
+/// The handler before the cache.
+fn old(s: &mut Session, p: &Value) -> Value {
+    match old_interference(s, p) {
+        Ok(v) => v,
+        Err(e) => panic!("{p}: {e}"),
+    }
+}
+
+/// The reply without what timing decides (how long things took and the threads the checks ran
+/// on), as text, so numbers compare to the bit.
+fn answer(v: &Value) -> String {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads"] {
+            o.remove(k);
+        }
+    }
+    v.to_string()
+}
+
+/// The contact tests and exact checks the session's calls started so far.
+fn work(s: &Session) -> (usize, usize) {
+    s.interference_cache.lock().map(|c| c.work).unwrap_or_default()
+}
+
+/// The answers the session keeps.
+fn kept(s: &Session) -> usize {
+    s.interference_cache.lock().map(|c| c.answers.len()).unwrap_or_default()
+}
+
+/// What `p` costs on a call: the contact tests and exact checks it starts.
+fn cost(s: &mut Session, p: &Value) -> (Value, (usize, usize)) {
+    let before = work(s);
+    let v = now(s, p);
+    let after = work(s);
+    (v, (after.0 - before.0, after.1 - before.1))
+}
+
+/// The cached handler answers `p` twice as the old one answers it once; the work of each call.
+fn same_twice(s: &mut Session, p: &Value) -> ((usize, usize), (usize, usize)) {
+    let (first, cold) = cost(s, p);
+    let reference = old(s, p);
+    let (again, warm) = cost(s, p);
+    assert_eq!(answer(&first), answer(&reference), "{p}: first call");
+    assert_eq!(answer(&again), answer(&reference), "{p}: repeated call");
+    (cold, warm)
+}
+
+/// Two pairs that share volume (A and B 500 mm³, B and C 300 mm³) and two cylinders whose boxes
+/// overlap but which stay apart (cleared by their contact test).
+fn three_cubes_and_two_cylinders() -> Session {
+    let mut s = Session::default();
+    cube(&mut s, "A", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [5.0, 0.0, 0.0]);
+    cube(&mut s, "C", 10.0, [12.0, 0.0, 0.0]);
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [100, 0, 0], "operation": "new", "body_name": "C1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [109, 9, 0], "operation": "new", "body_name": "C2"}));
+    s
+}
+
+/// A fixed-seed generator (xorshift64*): every run builds the same scenes.
+struct Rng(u64);
+
+impl Rng {
+    fn draw(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Whole millimetres in `lo..=hi`, so faces of different bodies meet exactly now and then.
+    fn mm(&mut self, lo: u64, hi: u64) -> f64 {
+        (lo + self.draw() % (hi - lo + 1)) as f64
+    }
+}
+
+/// `n` boxes, cylinders and spheres `B0`, `B1`… placed at random in a `span` × `span` × `span / 2`
+/// region: pairs that overlap, touch, nest, or only have boxes that meet.
+fn scene(seed: u64, n: usize, span: u64) -> Session {
+    let mut rng = Rng(seed);
+    let mut s = Session::default();
+    for k in 0..n {
+        let name = format!("B{k}");
+        let at = [rng.mm(0, span), rng.mm(0, span), rng.mm(0, span / 2)];
+        let (a, b, c) = (rng.mm(3, 14), rng.mm(3, 14), rng.mm(3, 14));
+        match rng.draw() % 3 {
+            0 => run(&mut s, "solid.box", json!({"length": a, "width": b, "height": c, "corner": at, "operation": "new", "body_name": name})),
+            1 => run(&mut s, "solid.cylinder", json!({"radius": a / 2.0, "height": c, "base": at, "operation": "new", "body_name": name})),
+            _ => run(&mut s, "solid.sphere", json!({"radius": a / 2.0, "center": at, "operation": "new", "body_name": name})),
+        };
+    }
+    s
+}
+
+/// On random scenes, every call, first or repeated, with or without `bodies`, `against` and
+/// `exclude_pairs`, answers as the old handler does; a repeated call starts no exact check it
+/// answered before. A body moved or renamed is answered afresh where it stands, by its name.
+#[test]
+fn random_scenes_answer_as_the_old_handler_does() {
+    for seed in [0x5EED_0001_u64, 0x5EED_0002] {
+        let mut s = scene(seed, 10, 36);
+        let calls = [
+            json!({}),
+            json!({"bodies": ["B0", "B1", "B2", "B3", "B4", "B5"]}),
+            json!({"bodies": ["B0", "B1", "B2"], "against": ["B3", "B4", "B5", "B6", "B7"]}),
+            json!({"exclude_pairs": [["B0", "B1"], ["B2", "B3"]], "against": []}),
+        ];
+        for p in &calls {
+            let ((_, checks), (_, again)) = same_twice(&mut s, p);
+            assert!(again <= checks, "{seed:x} {p}: {again} checks on a repeated call, {checks} on the first");
+        }
+        run(&mut s, "solid.move", json!({"bodies": ["B3"], "translate": [1.5, -2, 0.5]}));
+        same_twice(&mut s, &json!({}));
+        run(&mut s, "body.rename", json!({"body": "B0", "name": "Renamed"}));
+        same_twice(&mut s, &json!({}));
+        same_twice(&mut s, &json!({"bodies": ["Renamed", "B1", "B2", "B3"]}));
+    }
+}
+
+/// The plain case: the first call tests 3 pairs' contact and intersects 2; the next starts
+/// neither a contact test nor a boolean, and says the same, `pairs_intersected` included.
+#[test]
+fn a_repeated_call_runs_no_contact_test_and_no_boolean() {
+    let mut s = three_cubes_and_two_cylinders();
+    let (cold, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (3, 2));
+    assert_eq!(warm, (0, 0));
+    let v = now(&mut s, &json!({}));
+    assert_eq!(
+        (&v["count"], &v["pairs_candidate"], &v["pairs_cleared"], &v["pairs_intersected"]),
+        (&json!(2), &json!(3), &json!(1), &json!(2)),
+        "{v}"
+    );
+    assert_eq!(kept(&s), 3);
+    // `slowest` lists the pairs taken from the cache as the old handler lists them, with the time
+    // their check took.
+    let names = |v: &Value| {
+        let mut n: Vec<String> = v["slowest"].as_array().into_iter().flatten().map(|t| format!("{} {}", t["a"], t["b"])).collect();
+        n.sort();
+        n
+    };
+    assert_eq!(names(&v), names(&old(&mut s, &json!({}))), "{v}");
+    assert_eq!(names(&v).len(), 2, "{v}");
+}
+
+/// A 4 × 4 grid of 10 mm cubes 8 mm apart, each overlapping its eight neighbours: 42 pairs. A
+/// repeated call starts none of their 42 contact tests and none of their 42 booleans.
+#[test]
+fn the_work_of_a_repeated_call_falls_by_a_large_factor() {
+    let mut s = Session::default();
+    for k in 0u32..16 {
+        cube(&mut s, &format!("G{k}"), 10.0, [8.0 * f64::from(k % 4), 8.0 * f64::from(k / 4), 0.0]);
+    }
+    let (cold, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!(cold, (42, 42));
+    assert_eq!(warm, (0, 0));
+}
+
+/// Pairs the time budget left are never kept: the next call checks them. The contact test that
+/// cleared a pair is complete, and kept.
+#[test]
+fn pairs_the_budget_left_are_checked_next_time() {
+    let mut s = three_cubes_and_two_cylinders();
+    let (cut, spent) = cost(&mut s, &json!({"budget_s": 1e-12}));
+    assert_eq!((&cut["pairs_not_checked"], &cut["budget_exceeded"]), (&json!(2), &json!(true)), "{cut}");
+    assert_eq!(spent, (3, 2));
+    assert_eq!(answer(&cut), answer(&old(&mut s, &json!({"budget_s": 1e-12}))));
+    assert_eq!(kept(&s), 1, "only the cleared pair");
+    // The two pairs the budget left are tested and intersected, the cleared one is not.
+    let (cold, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!((cold, warm), ((2, 2), (0, 0)));
+}
+
+/// Nothing a cancelled call worked out is kept, by the kernel's stop or by a watch.
+#[test]
+fn a_cancelled_call_keeps_nothing() {
+    struct Cancelled;
+    impl solidcraft_kernel::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _stage: &'static str, _done: usize, _total: usize) {}
+    }
+    let mut s = three_cubes_and_two_cylinders();
+    // The old handler first, so what the bodies keep of their own is worked out unstopped.
+    old(&mut s, &json!({}));
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let _ = stop.within(|| super::interference(&mut s, &json!({})));
+    assert_eq!(kept(&s), 0);
+    let _ = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || super::interference(&mut s, &json!({})));
+    assert_eq!(kept(&s), 0);
+    let (cold, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!((cold, warm), ((3, 2), (0, 0)));
+}
+
+/// A pair a boolean could not tell is never kept: two large envelopes sharing a sliver too small
+/// to count at their size are listed as not checked, and checked again on every call.
+#[test]
+fn an_unchecked_pair_is_checked_again() {
+    let mut s = Session::default();
+    for (name, corner) in [("A", [0.0, 0.0, 0.0]), ("B", [1999.5, 1999.5, 1999.5])] {
+        run(&mut s, "component.create", json!({"name": name}));
+        cube(&mut s, &format!("{name} Frame"), 2000.0, corner);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "solid.bounding_solid", json!({"component": name, "body_name": format!("{name} Envelope")}));
+    }
+    let p = json!({"envelopes": true});
+    let (cold, warm) = same_twice(&mut s, &p);
+    assert_eq!((cold, warm), ((1, 1), (1, 1)));
+    let v = now(&mut s, &p);
+    assert_eq!((&v["count"], &v["pairs_intersected"]), (&json!(0), &json!(1)), "{v}");
+    assert_eq!(v["unchecked"].as_array().map(Vec::len), Some(1), "{v}");
+    // Without `envelopes`, the frames (corner to corner) are a pair of their own.
+    same_twice(&mut s, &json!({}));
+}
+
+/// An envelope's pairs are answered as an envelope's whether `envelopes` is given or the
+/// envelope is named; the key tells them from the same bodies' pairs without it.
+#[test]
+fn envelopes_named_or_standing_in_answer_as_the_old_handler_does() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Bought"}));
+    cube(&mut s, "Housing", 10.0, [0.0, 0.0, 0.0]);
+    run(&mut s, "component.create", json!({"name": "Insert part"}));
+    cube(&mut s, "Insert", 4.0, [8.0, 3.0, 3.0]);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.bounding_solid", json!({"component": "Bought", "body_name": "Envelope"}));
+    cube(&mut s, "Lid", 1.0, [10.5, 0.0, 0.0]);
+    for p in [
+        json!({}),
+        json!({"envelopes": true}),
+        json!({"envelopes": true, "exclude_pairs": [["Housing", "Lid"]]}),
+        json!({"bodies": ["Envelope", "Housing", "Lid"]}),
+        json!({"skip_within": "component"}),
+        json!({"envelopes": true}),
+    ] {
+        same_twice(&mut s, &p);
+    }
+}
+
+/// A pair with an open body (a surface strip through a block) is listed as not checked on a
+/// repeated call too, and a closed pair beside it is not intersected again.
+#[test]
+fn an_open_bodys_pair_stays_listed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [3, -5, 5], "operation": "new", "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let line = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Line", "curves": [line], "distance": 20, "body_name": "Strip"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [18, -5, 5], "operation": "new", "body_name": "Cube"}));
+    let (_, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!(warm.1, 0, "the block and the cube are not intersected again");
+    let v = now(&mut s, &json!({}));
+    assert!(v["unchecked"].as_array().into_iter().flatten().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body"))), "{v}");
+}
+
+/// Mesh bodies are listed as before beside the solid pairs taken from the cache.
+#[test]
+fn mesh_bodies_stay_listed_beside_kept_pairs() {
+    let mut s = Session::default();
+    let meshes = insert_two_mesh_cubes(&mut s, "pair-cache");
+    assert_eq!(meshes.len(), 2, "{meshes:?}");
+    cube(&mut s, "A", 10.0, [100.0, 0.0, 0.0]);
+    cube(&mut s, "B", 10.0, [105.0, 0.0, 0.0]);
+    let (_, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!(warm, (0, 0));
+    same_twice(&mut s, &json!({"bodies": ["A", meshes[0].as_str()]}));
+}
+
+/// Two bodies of the same geometry at the same place, each paired with a third: both pairs are
+/// answered, under their own names.
+#[test]
+fn twin_bodies_are_answered_under_their_own_names() {
+    let mut s = Session::default();
+    cube(&mut s, "Twin 1", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Twin 2", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Third", 10.0, [6.0, 2.0, 1.0]);
+    same_twice(&mut s, &json!({}));
+    same_twice(&mut s, &json!({"bodies": ["Third"], "against": ["Twin 2", "Twin 1"]}));
+}
+
+/// `timeline.compute_all` forgets every pair, as it forgets `inspect.clearance`'s.
+#[test]
+fn timeline_compute_all_forgets_the_pairs() {
+    let mut s = three_cubes_and_two_cylinders();
+    same_twice(&mut s, &json!({}));
+    assert_eq!(kept(&s), 3);
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_eq!(kept(&s), 0);
+    let (cold, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!((cold, warm), ((3, 2), (0, 0)));
+}
+
+/// A full cache starts over: it never holds more than [`MAX_CACHED`] pairs, and its answers stay
+/// right.
+#[test]
+fn a_full_cache_starts_over() {
+    let mut s = three_cubes_and_two_cylinders();
+    if let Ok(mut cache) = s.interference_cache.lock() {
+        for k in 0..MAX_CACHED as u64 {
+            cache.answers.insert((k, k, [true; 3]), Answer::Apart);
+        }
+    }
+    assert_eq!(kept(&s), MAX_CACHED);
+    let (cold, warm) = same_twice(&mut s, &json!({}));
+    assert_eq!((cold, warm), ((3, 2), (0, 0)));
+    assert_eq!(kept(&s), 3);
+}
+
+/// The counts behind the cache on a random scene of 40 bodies, the old handler against the first
+/// and a repeated call. Run with `-- --ignored --nocapture`; the counts are what prove the gain.
+#[test]
+#[ignore]
+fn pair_cache_bench() {
+    let mut s = scene(0x9E37_79B9_7F4A_7C15, 40, 90);
+    let p = json!({});
+    s.world_state().unwrap();
+    let t = std::time::Instant::now();
+    let reference = old(&mut s, &p);
+    let old_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = std::time::Instant::now();
+    let (first, cold) = cost(&mut s, &p);
+    let first_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let t = std::time::Instant::now();
+    let (again, warm) = cost(&mut s, &p);
+    let again_ms = t.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(answer(&first), answer(&reference));
+    assert_eq!(answer(&again), answer(&reference));
+    let speedup = |before: f64, after: f64| if after > 0.0 { format!("{:.1}x", before / after) } else { "all reused".to_string() };
+    println!("pairs: {} candidates, {} intersected; first call {first_ms:.1} ms", reference["pairs_candidate"], reference["pairs_intersected"]);
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    println!("| contact tests, repeated call | {} | {} | {} |", cold.0, warm.0, speedup(cold.0 as f64, warm.0 as f64));
+    println!("| exact checks (booleans), repeated call | {} | {} | {} |", cold.1, warm.1, speedup(cold.1 as f64, warm.1 as f64));
+    println!("| time in ms, repeated call (indicative) | {old_ms:.1} | {again_ms:.1} | {} |", speedup(old_ms, again_ms));
 }

@@ -4,7 +4,7 @@ pub mod batch;
 pub(crate) mod batch_payload;
 
 use crate::{Result, Session, cmd::PreparedCapture};
-use serde_json::{Value, json};
+use serde_json::Value;
 use solidcraft_render::job::CancelToken;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -88,12 +88,11 @@ fn same_moves(a: &BTreeMap<u64, solidcraft_doc::Mat>, b: &BTreeMap<u64, solidcra
     a.len() == b.len()
         && a.iter().zip(b).all(|((ka, a), (kb, b))| ka == kb && a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()))
 }
-fn camera_bits(camera: Option<solidcraft_viewport::Camera>) -> Option<(solidcraft_viewport::UpAxis, [u64; 8])> {
-    camera.map(|camera| {
-        (
-            camera.up,
-            [camera.target.x, camera.target.y, camera.target.z, camera.yaw, camera.pitch, camera.roll, camera.distance, camera.fov].map(f64::to_bits),
-        )
+fn camera_bits(
+    camera: Option<solidcraft_viewport::Camera>,
+) -> Option<(solidcraft_viewport::UpAxis, Option<solidcraft_viewport::ViewFrame>, [u64; 8])> {
+    camera.map(|solidcraft_viewport::Camera { target, yaw, pitch, roll, distance, fov, up, frame }| {
+        (up, frame, [target.x, target.y, target.z, yaw, pitch, roll, distance, fov].map(f64::to_bits))
     })
 }
 fn current(source: &Session, session: &Session) -> bool {
@@ -103,6 +102,7 @@ fn current(source: &Session, session: &Session) -> bool {
         && Arc::ptr_eq(&source.model.state(), &session.model.state())
         && !session.model.is_stale()
         && source.active_sketch == session.active_sketch
+        && source.sketching_view == session.sketching_view
         && source.feature_edit_sketch == session.feature_edit_sketch
         && source.active_component == session.active_component
         && source.active_occurrence_path == session.active_occurrence_path
@@ -110,6 +110,7 @@ fn current(source: &Session, session: &Session) -> bool {
         && same_moves(&source.pending_moves, &session.pending_moves)
         && same_moves(&source.exploded, &session.exploded)
         && camera_bits(source.camera) == camera_bits(session.camera)
+        && camera_bits(source.render_camera) == camera_bits(session.render_camera)
 }
 
 /// Strict synchronous owner wrapper. Native UI completion uses finish_retained
@@ -144,16 +145,12 @@ fn finish_inner(session: &mut Session, prepared: &mut Prepared, ticket: Option<b
     captured.check_cancel().map_err(crate::render_jobs::job_error)?;
     if prepared.kind == Kind::Check {
         prepared.completed = true;
-        return Ok(std::mem::take(&mut prepared.capture.reply));
+        return serde_json::to_value(&prepared.capture.reply).map_err(|e| crate::params::bad(prepared.kind.command(), e.to_string()));
     }
-    let status = session
+    let (status, replaced) = session
         .render_jobs
         .try_start_prepared_inner(session.revision, &mut prepared.capture.submission, prepared.capture.replace, prepared.shot.clone(), ticket)
         .map_err(crate::render_jobs::job_error)?;
     prepared.completed = true;
-    let mut status = json!(status);
-    if let (Some(out), Some(ignored)) = (status.as_object_mut(), prepared.capture.reply.get("ignored_controls")) {
-        out.insert("ignored_controls".into(), ignored.clone());
-    }
-    Ok(status)
+    Ok(crate::cmd::render_started(prepared.kind.command(), &status, &prepared.capture.reply, &replaced))
 }

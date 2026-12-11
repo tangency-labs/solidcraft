@@ -40,6 +40,11 @@ pub(crate) fn size(app: &SolveApp) -> egui::Vec2 {
     if answers(app).is_none() {
         return egui::Vec2::ZERO;
     }
+    shown_size()
+}
+
+/// The pair's size whenever it shows.
+pub(crate) fn shown_size() -> egui::Vec2 {
     let t = Tokens::get();
     vec2(TARGET * 2.0 + t.space_4 * 3.0, TARGET + t.space_4 * 2.0)
 }
@@ -64,10 +69,7 @@ struct Choice {
 /// (`ViewportState::corner`), which acts on it as on its own OK and Cancel; a sketch's runs at
 /// once, the way the ribbon's Finish Sketch and Cancel do (a refusal shows as their errors do).
 pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
-    let host = app.universal_panel_host_enabled();
-    if host {
-        app.viewport.host_confirm = Some(Rect::NOTHING);
-    }
+    app.viewport.host_confirm = Some(Rect::NOTHING);
     let (Some(answers), Some(rect)) = (answers(app), rect(app)) else { return };
     let choices = match answers {
         Answers::Dialog => {
@@ -116,7 +118,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             crate::icons::paint_icon(ui.painter(), at.shrink(t.space_6), choice.icon, if choice.enabled { 1.0 } else { 0.35 });
             let label = solidcraft_ui_text::tr_label(choice.label);
             response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, choice.enabled, label));
-            if !host || painted {
+            if painted {
                 crate::scenario::publish_target(choice.key, at);
             }
             if response.backing_on_hover_text(label).clicked() && choice.enabled {
@@ -124,10 +126,8 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     });
-    if host {
-        app.viewport.host_confirm = Some(if painted { rect } else { Rect::NOTHING });
-    }
-    if !host || painted {
+    app.viewport.host_confirm = Some(if painted { rect } else { Rect::NOTHING });
+    if painted {
         crate::scenario::publish_rect("view:confirm", rect);
     }
     crate::scenario::publish_count("view:confirm:ok:enabled", f64::from(choices.first().is_some_and(|choice| choice.enabled)));

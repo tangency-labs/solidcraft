@@ -3,18 +3,69 @@
 //! once is one definition: what goes in it goes in every instance, placed by the one instance
 //! named (`parent_path`, else the active placement) and in the same place in the others. Paths
 //! through the placement change: the session's paths (selection, active and hidden placements,
-//! hidden folders) and the design's face attachments found through it follow it, and a move that
-//! would still leave a feature failing that worked before is refused.
+//! hidden folders), the design's face attachments found through it and the origin planes and axes
+//! its joints name follow it, and a move that would still leave a feature failing that worked
+//! before is refused.
 
 use super::placing::{parent_path, placement_of};
 use super::*;
 use crate::Sel;
+use solidcraft_doc::PlaneRef;
+use solidcraft_doc::construct::GeoRef;
 
 /// `path` with its leading `from` replaced by `to`, when it starts with `from`.
 fn rebased(path: &[u64], from: &[u64], to: &[u64]) -> Option<Vec<u64>> {
     path.strip_prefix(from).map(|rest| to.iter().chain(rest).copied().collect())
 }
 
+/// Calls `f` on each placement path from the design that `p` is built on, wherever it is nested
+/// (an offset of an origin datum, a plane through a datum point): the paths the model reads for
+/// it (`plane_datum_paths` in `eval.rs`). False when it is nested deeper than a design keeps.
+fn plane_paths(p: &mut PlaneRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    let depth = depth + 1;
+    match p {
+        PlaneRef::Datum { datum } => {
+            f(&mut datum.path);
+            true
+        }
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_paths(base, f, depth),
+        PlaneRef::ThroughPoint { base, point } => plane_paths(base, f, depth) & geo_paths(point, f, depth),
+        PlaneRef::AtAngle { base, line, pivot, .. } => {
+            let mut fine = plane_paths(base, f, depth);
+            for g in [line, pivot].into_iter().flatten() {
+                fine &= geo_paths(g, f, depth);
+            }
+            fine
+        }
+        _ => p.refs_mut().into_iter().fold(true, |fine, g| geo_paths(g, f, depth) & fine),
+    }
+}
+
+/// [`plane_paths`] for a construct reference: an origin datum, a plane, an edge on a placement
+/// or a snap point of one of them.
+fn geo_paths(g: &mut GeoRef, f: &mut impl FnMut(&mut Vec<u64>), depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    match g {
+        GeoRef::Datum { datum } => f(&mut datum.path),
+        GeoRef::PlacedEdge { path, author_path, .. } => {
+            f(path);
+            f(author_path);
+        }
+        GeoRef::Plane { plane } => return plane_paths(plane, f, depth + 1),
+        GeoRef::Snap { of, .. } => return geo_paths(of, f, depth + 1),
+        _ => {}
+    }
+    true
+}
+
+/// `occurrence.reparent`, as the module comment describes it. The move is made on a scratch copy
+/// of the session and taken over only when no feature that worked before fails after it, so a
+/// refusal changes nothing.
 pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "occurrence.reparent";
     let id = occurrence(s, p, cmd)?;
@@ -26,8 +77,14 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.inside_component(to, o.component) {
         return Err(bad(cmd, format!("{} can't go inside itself or a component within it", o.name)));
     }
-    if s.doc.marker.is_some() {
+    if let Some(why) = crate::cmd::component_link::kept_component_refusal(s, to) {
+        return Err(bad(cmd, why));
+    }
+    if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(cmd, "finish timeline rollback before moving placements"));
+    }
+    if let Some(why) = crate::cmd::component_link::kept_occurrence_refusal(s, id) {
+        return Err(bad(cmd, why));
     }
     if s.held_by_rigid_group(id).is_some() {
         return Err(bad(cmd, format!("{} is held by a rigid group: Unlock Contents (component.unlock) first", o.name)));
@@ -42,9 +99,12 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let world = solidcraft_doc::mat_mul(&from_frame, &local);
     let inverse = solidcraft_doc::mat_inverse(&to_frame).ok_or_else(|| bad(cmd, "the new parent's frame is not invertible"))?;
     let transform = solidcraft_doc::mat_mul(&inverse, &world);
-    if !solidcraft_doc::valid_transfer_matrix(&transform) {
-        return Err(bad(cmd, "the move exceeds the supported rigid coordinate range"));
-    }
+    // The product of the placements down both paths carries the rounding of each; it is stored
+    // as the exact placement nearest it.
+    let placements = from_path.len() + to_path.len() + 1;
+    let transform = solidcraft_doc::exact_placement(&transform)
+        .filter(|_| solidcraft_doc::is_composed_placement(&transform, placements))
+        .ok_or_else(|| bad(cmd, "the move exceeds the supported rigid coordinate range"))?;
     drop(doc);
     let old_path: Vec<u64> = from_path.iter().copied().chain([id]).collect();
     let new_path: Vec<u64> = to_path.iter().copied().chain([id]).collect();
@@ -56,16 +116,35 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     let uncaptured = s.uncaptured_moves().into_owned();
     for ancestor in from_path.iter().chain(&to_path) {
         let Some(pending) = uncaptured.get(ancestor).copied() else { continue };
-        scratch.pending_moves.remove(ancestor);
+        scratch.clear_pending_move(*ancestor);
         if let Some(x) = scratch.doc_mut().occurrences.iter_mut().find(|x| x.id == *ancestor) {
+            let prev = x.transform;
             x.transform = pending;
+            x.adjust_base_for_direct_move(&prev, &pending);
         }
     }
-    scratch.pending_moves.remove(&id);
+    scratch.clear_pending_move(id);
     if let Some(x) = scratch.doc_mut().occurrences.iter_mut().find(|x| x.id == id) {
+        let prev = x.transform;
+        if let Some(pending) = uncaptured.get(&id) {
+            x.adjust_base_for_direct_move(&prev, pending);
+        }
+        if let Some(base) = x.base_transform {
+            let reframed = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(&from_frame, &base));
+            x.base_transform = solidcraft_doc::exact_placement(&reframed).filter(|_| solidcraft_doc::is_composed_placement(&reframed, placements));
+        }
         x.parent = to;
         x.transform = transform;
+        // A move typed in world axes takes them into the new parent's frame.
+        if x.expressed_moves.iter().any(|m| m.world) {
+            let mut frame = inverse;
+            frame[3] = [0.0, 0.0, 0.0, 1.0];
+            for m in x.expressed_moves.iter_mut().filter(|m| m.world) {
+                m.frame = frame;
+            }
+        }
     }
+    let old_placed = s.placed_document();
     // Once all its placements sit in the new parent, the component belongs there too, so what
     // follows the component tree (the parent's eye, its bodies) takes it along.
     if scratch.doc.occurrences.iter().filter(|x| x.component == o.component).all(|x| x.parent == to)
@@ -73,12 +152,41 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     {
         c.parent = to;
     }
+    // Reparenting can change the common ancestor of a feature and its cross-component profile
+    // sketch; rebase stored `profile_frame` matrices so bodies keep their world position.
+    let new_placed = scratch.placed_document();
+    let rebased_frames: Vec<(u64, solidcraft_doc::Mat)> = scratch
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| {
+            let m = f.profile_frame?;
+            let sketch_id = f.kind.constructor_profile_sketch()?;
+            let owner = old_placed.feature(sketch_id)?.component;
+            let old_lca = old_placed.common_ancestor(f.component, owner);
+            let new_lca = new_placed.common_ancestor(f.component, owner);
+            if old_lca == new_lca {
+                return None;
+            }
+            let old_owner_in_lca = old_placed.component_transform_in(owner, old_lca);
+            let new_owner_in_lca = new_placed.component_transform_in(owner, new_lca);
+            let inv_old_o = solidcraft_doc::mat_inverse(&old_owner_in_lca)?;
+            let updated = solidcraft_doc::mat_mul(&new_owner_in_lca, &solidcraft_doc::mat_mul(&inv_old_o, &m));
+            solidcraft_doc::is_placement(&updated).then_some((f.id, updated))
+        })
+        .collect();
+    for (fid, frame) in rebased_frames {
+        if let Some(f) = scratch.doc_mut().feature_mut(fid) {
+            f.profile_frame = Some(frame);
+        }
+    }
     // Face attachments found through it follow it too (#11063): a sketch on a face of a body
     // inside it kept the old path, which no longer starts at the design, and the move was refused.
     // A path through it by way of any placement of its old parent (a parent placed more than once
     // is one definition) now runs through its one new place. A path that would grow past the 64
     // placements a design keeps is refused here rather than saved where it can't be read back.
     let mut too_deep = false;
+    let mut nested_too_deep = false;
     let mut rebase = |path: &mut Vec<u64>| {
         if let Some(at) = path.iter().position(|x| *x == id) {
             let moved: Vec<u64> = new_path.iter().chain(&path[at + 1..]).copied().collect();
@@ -98,11 +206,84 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
                     rebase(&mut anchor.author_path);
                 }
             }
+            FeatureKind::Mirror { plane, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
+                    rebase(&mut anchor.path);
+                    rebase(&mut anchor.author_path);
+                }
+                nested_too_deep |= !plane_paths(plane, &mut rebase, 0);
+            }
+            FeatureKind::Pattern { pattern, placements, .. } => {
+                for path in placements {
+                    rebase(path);
+                }
+                let skip_members = match pattern {
+                    solidcraft_doc::PatternKind::Rectangular { reference1, reference2, skip_members, .. } => {
+                        for end in [reference1, reference2].into_iter().flatten() {
+                            nested_too_deep |= !geo_paths(&mut end.target, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Circular { axis_ref, skip_members, .. } => {
+                        if let Some(geo) = axis_ref {
+                            nested_too_deep |= !geo_paths(geo, &mut rebase, 0);
+                        }
+                        skip_members
+                    }
+                    solidcraft_doc::PatternKind::Path { skip_members, .. } => skip_members,
+                };
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { path, .. }) = &mut member.2 {
+                        rebase(path);
+                    }
+                }
+            }
             _ => {}
         }
     }
-    if too_deep {
-        return Err(bad(cmd, format!("moving {} would nest a face attachment more than 64 placements deep", o.name)));
+    // So does the plane a mirrored occurrence is placed across.
+    for m in &mut scratch.doc_mut().assembly.mirrors {
+        if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(&mut m.plane) {
+            rebase(&mut anchor.path);
+            rebase(&mut anchor.author_path);
+        }
+        nested_too_deep |= !plane_paths(&mut m.plane, &mut rebase, 0);
+    }
+    // A joint side on a placement's origin plane or axis names it by its path from the design
+    // (`o:4/origin/XY`), which follows the move the same way (#22216), also when the plane is
+    // built on it (an offset of it, a plane through one of its points).
+    for joint in &mut scratch.doc_mut().assembly.joints {
+        for side in [&mut joint.a, &mut joint.b] {
+            fn rebase_snap(snap: &mut solidcraft_doc::joints::Snap, rebase: &mut impl FnMut(&mut Vec<u64>)) -> bool {
+                use solidcraft_doc::joints::{AxisRef, AxisTarget, Snap};
+                match snap {
+                    Snap::Plane { plane, .. } => !plane_paths(plane, rebase, 0),
+                    Snap::Axis { axis, .. } => match axis.as_mut() {
+                        AxisRef::Target(AxisTarget::Datum { datum }) => {
+                            rebase(&mut datum.path);
+                            false
+                        }
+                        AxisRef::Target(AxisTarget::Geo { geo }) => !geo_paths(geo, rebase, 0),
+                        _ => false,
+                    },
+                    Snap::BetweenFaces { snap: Some(inner), .. } => rebase_snap(inner, rebase),
+                    _ => false,
+                }
+            }
+            nested_too_deep |= rebase_snap(&mut side.snap, &mut rebase);
+        }
+    }
+    if too_deep || nested_too_deep {
+        return Err(bad(
+            cmd,
+            format!(
+                "moving {} would nest a face attachment, mirror or pattern placement, or joint origin plane more than 64 placements deep",
+                o.name
+            ),
+        ));
     }
     // The paths through it follow it before the model is worked out again: that drops a selected
     // or active placement whose path no longer leads anywhere.
@@ -116,6 +297,9 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(active) = scratch.active_occurrence_path.as_deref().and_then(|path| rebased(path, &old_path, &new_path)) {
         scratch.active_occurrence_path = Some(active);
     }
+    // Hidden placements follow too, or the refresh drops their old paths and accepting reads
+    // that as the move showing them (#22153).
+    follow_visibility(&mut scratch, &old_path, &new_path);
     scratch.refresh();
     for f in &scratch.doc.features {
         let broke = scratch.model.result(f.id).and_then(|r| r.error.as_ref());
@@ -124,18 +308,33 @@ pub(super) fn reparent(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("moving {} would break {}: {error}", o.name, f.name)));
         }
     }
-    s.accept_computed(scratch);
+    let names = s.placed_body_names();
+    s.accept_computed(scratch)?;
     follow_visibility(s, &old_path, &new_path);
+    s.follow_moved_body_opacity(&names, &[(old_path, new_path.clone())]);
+    // A mirrored occurrence: where it is once the design has refreshed. Its mirror places it again
+    // by its parent's first placement, which need not be the one named in `parent_path`. Any
+    // other occurrence replies with the transform worked out for `parent_path`, as before.
+    let transform = if s.doc.assembly.mirrors.iter().any(|m| m.occurrence == id) {
+        s.doc.occurrences.iter().find(|x| x.id == id).map_or(transform, |x| x.transform)
+    } else {
+        transform
+    };
     Ok(json!({"occurrence": id, "parent": to, "path": new_path, "transform": transform}))
 }
 
-/// Hidden placements and folders under `old_path` follow it to `new_path`. `accept_computed` does
-/// not carry them, so whoever accepts a computed move into a session does this after.
+/// Hidden and disabled placements and folders under `old_path` follow it to `new_path`: in the computed copy
+/// before its refresh, and in the session after accepting it, for what was hidden meanwhile.
 pub(super) fn follow_visibility(s: &mut Session, old_path: &[u64], new_path: &[u64]) {
-    for hidden in &mut s.visibility.hidden_occurrences {
+    for hidden in s.visibility.hidden_occurrences.iter_mut().chain(s.visibility.disabled_occurrences.iter_mut()) {
         if let Some(moved) = rebased(hidden, old_path, new_path) {
             *hidden = moved;
         }
+    }
+    let mut opacity = (*s.visibility.opacity).clone();
+    opacity.move_placements(|path| rebased(path, old_path, new_path));
+    if opacity != *s.visibility.opacity {
+        s.visibility.opacity = opacity.into();
     }
     let (old_scope, new_scope) = (Session::folder_scope(old_path), Session::folder_scope(new_path));
     for key in &mut s.visibility.hidden_folders {

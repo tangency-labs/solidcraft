@@ -7,7 +7,7 @@ description: Use when a SolidCraft user says something went wrong - the app cras
 
 A report the maintainers can act on reproduces in a fresh design, in as few steps as possible, with the exact message and numbers. Build that here, so nobody has to rebuild the problem from a description. Use `reference.md` from `solidcraft-modeling` for command shapes, and `reference/report-template.md` (next to this file) for the report.
 
-Written against SolidCraft 0.18.2. Report what you observed, never a guessed cause: "the fillet fails with `…`", not "the kernel can't handle tangent edges".
+Report what you observed, never a guessed cause: "the fillet fails with `…`", not "the kernel can't handle tangent edges".
 
 ## 1. Gather (ask only for what you cannot find)
 - **Version and OS.** Help → About in the app, `solidcraft --version` or `solidcraft-cli --version`; the MCP server reports its version in `initialize` (`serverInfo.version`). Note whether the user built from source.
@@ -20,7 +20,7 @@ Start from nothing, so the report does not depend on the user's file.
 - **Headless:** write the steps as a command script `{"commands":[...]}` and run `solidcraft-cli run repro.json`. A failing feature fails the run and names the feature. This never touches the design open in the app.
 - **Over MCP:** `new_design {}`, then the steps in one `batch {"commands":[...],"rollback":false}`. With `rollback: false` the steps before the failure stay, so you can inspect the state it failed in. When the server is bridged to the app and the open design is `dirty`, ask before `new_design`.
 - Find commands and parameters with `list_commands {"filter":"fillet"}` and `describe_command {"id":"solid.fillet"}`, not the unfiltered catalog.
-- **Only in the user's design:** `solidcraft-cli script design.sc --out repro.json` writes its history as a command script. `solidcraft-cli eval repro.json` replays it and prints the measurements; `solidcraft-cli run repro.json` stops at the first failing feature. If the script rebuilds without the problem, say so in the report: it then depends on something the history does not hold (an import, a file the design links to).
+- **Only in the user's design:** `solidcraft-cli script design.sc --out repro.json` writes its history as a command script. `solidcraft-cli eval repro.json` replays it and prints the measurements and the timeline (exit status 1 when a feature fails; `--allow-errors` exits 0); `solidcraft-cli run repro.json` stops at the first failing feature. If the script rebuilds without the problem, say so in the report: it then depends on something the history does not hold (an import, a file the design links to).
 - **Interactive only** (a dialog, a pick, a drag, the viewport): write the clicks as numbered app steps. A script cannot show those.
 - Check that it fails the same way twice. A problem that comes and goes is still worth reporting; say how often it happened.
 
@@ -40,7 +40,7 @@ Shrink while the same failure, with the same message, still happens. Re-run afte
 - Re-run the final minimal script from scratch once more. Its output goes into the report as it is.
 
 ## 5. Privacy
-- Never attach, upload or quote the user's design, a crash report's `design.sc`, or file contents without asking. The minimal synthetic script is the default attachment.
+- Never attach, upload or quote the user's design, a crash report's `design.sc`, or file contents without asking. The minimal synthetic script is the default evidence: paste it into the report body as a fenced `json` block, so the report needs no attachment.
 - GitHub does not accept `.sc` attachments. A design the user agrees to share goes up as a `.zip`: a `.sc` file is a ZIP already, so copy or rename it to `name.sc.zip`, or zip it. SolidCraft opens either kind of `.zip`.
 - Strip home folders, user names, part and project names and file paths from messages and logs (`/home/alice/clients/acme/bracket.sc` → `bracket.sc`).
 - Check screenshots for other windows, file names and anything personal.
@@ -48,7 +48,23 @@ Shrink while the same failure, with the same message, still happens. Re-run afte
 ## 6. Search, then write
 - Search before writing: `gh issue list -R tangency-labs/solidcraft --state all --search "fillet radius"` with two or three words from the error and the command. If one matches, add the minimal script and your version to it as a comment, instead of filing a new one.
 - Write the report with `reference/report-template.md`. Title `<Area>: <what fails>`, such as `Fillet: a radius above half the edge's face fails with "…"`.
-- Show the user the finished report. File it only after they approve: `gh issue create -R tangency-labs/solidcraft --label bug --title "…" --body-file report.md`, or let them paste it into **Report a bug** in the app's title bar, which adds a screenshot they review first.
+- Show the user the finished report. File it only after they approve, in one of these ways:
+  - **From the app**, when you drive it (the control channel, or MCP through `solidcraft-cli mcp --connect`): `diagnostics.report_issue`, below.
+  - **By the user**, with **Report a bug** in the app's title bar: a form for a ticket on tickets.solidcraft.io, where they paste your report and choose the attachments. If they turned on **Report a bug opens a public GitHub draft instead** in Preferences, it opens a public GitHub issue draft, not the form.
+  - **As a GitHub issue**, headless or when the user prefers it: `gh issue create -R tangency-labs/solidcraft --label bug --title "…" --body-file report.md`.
+
+## 7. Filing from the app
+`execute {"command":"diagnostics.report_issue","params":{"title":"…","description":"…","design":false}}`
+
+- `title` is required (at most 200 characters). Put your report in `description` (Markdown). `type` is `bug` (default), `feature` or `question`. `app` is the app the ticket is for (default `solidcraft`).
+- **Ask before you call it:** the call uploads the report and the attachments to tickets.solidcraft.io as a draft. Tell the user what goes with it.
+- **Sent unless you pass `false`:** `screenshot` (a picture of the 3D view), `log` (the end of the app's log: commands and messages), `system` (version, commit, graphics card, window size, language) and `repro` (recent commands and the failed one with its parameters and error).
+- `repro` sends the failed command's parameters unredacted, even without the design. If they may hold a private file path or name, pass `"repro": false`.
+- **`design`** is the user's `.sc` file. When you leave it out, it follows their saved choice for **Include your model (.sc file)**: if they last left that box ticked, even in a dialog they cancelled, the design is sent. Pass `"design": false` unless they agreed to send it now. `"design": true` without that saved choice sends nothing yet: the report dialog opens for the user to decide.
+- **`crash`** (the crash report) is off by default. `"crash": true` also opens the dialog for the user to decide. In that dialog the model box is as the user left it, even if you passed `"design": false`: ask them to check it before they send.
+- The attachments describe what is open in the app now, so reproduce the problem there before you call it.
+- It returns `{report, status: "pending"}`. Follow it with `execute {"command":"diagnostics.report_issue_status","params":{"report":"…"}}`: `awaiting_user` (the dialog waits for the user), `sending`, `opened` (the draft is in their browser, with its `url`: they sign in and click **File ticket**), `queued` (the server could not be reached; the user can press Retry) or `failed` (`message` says why). `opened` is not filed yet.
+- A headless session refuses the command.
 
 ## Traps
 - **The wrong version.** The CLI on `PATH` can be older or newer than the app the user ran. Reproduce with the user's version and say which one you used.

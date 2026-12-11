@@ -8,8 +8,7 @@
 //! three surfaces at once; 1 um of clearance makes the cut pass.
 //!
 //! Built from solidcore's own primitives the cut passes, so this pins the geometry
-//! rather than reproducing that refusal (`plan/findings/`
-//! `boolean.api_brep--2537-tilted-cylinder-cap-on-a-box-face.md`). What it holds is the
+//! rather than reproducing that refusal (finding `boolean.api_brep--2537-tilted-cylinder-cap-on-a-box-face`). What it holds is the
 //! volume: the whole family of cap offsets has a closed form, and three offsets of it
 //! are checked here, including the degenerate one, with the tool built both as a
 //! primitive cylinder and the way the issue builds it, a full-turn revolve.
@@ -39,6 +38,7 @@ use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::kernel::UpstreamFixes;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::primitive::api_primitives as api;
@@ -105,8 +105,9 @@ fn expected_volume(offset: f64) -> f64 {
         0.0
     } else {
         let c = -offset / k;
-        let a = c / 2.0 * (R * R - c * c).sqrt() + R * R / 2.0 * (c / R).asin() + PI / 4.0 * R * R;
-        -offset * a + k / 3.0 * (R * R - c * c).powf(1.5)
+        let a =
+            c / 2.0 * (R * R - c * c).sqrt() + R * R / 2.0 * det::asin(c / R) + PI / 4.0 * R * R;
+        -offset * a + k / 3.0 * det::powf(R * R - c * c, 1.5)
     };
     BOX_SIZE.0 * BOX_SIZE.1 * BOX_SIZE.2 - slab + ungula
 }
@@ -159,9 +160,9 @@ fn the_tool(k: &mut Kernel, tool: Tool, offset: f64) -> Brep {
 }
 
 /// Cuts the tool out of the box and returns the result's volume and face count.
-fn cut(tool: Tool, offset: f64, fixes: &UpstreamFixes) -> (f64, usize) {
+fn cut(tool: Tool, offset: f64, fixes: UpstreamFixes) -> (f64, usize) {
     let mut k = Kernel::default();
-    k.fixes = *fixes;
+    k.fixes.clone_from(&fixes);
     let a = the_box(&mut k);
     let b = the_tool(&mut k, tool, offset);
     let mut brep = boolean_difference(&mut k, a, b)
@@ -206,8 +207,7 @@ fn cut(tool: Tool, offset: f64, fixes: &UpstreamFixes) -> (f64, usize) {
 /// The case of the issue: the cap centre exactly on the box's top face plane, so the
 /// cap is bisected by that face and the seam's end lies on cylinder, cap plane and face
 /// at once. One closed solid of 1486369.884 mm3, not a refusal, however the tool is
-/// built and whichever upstream fixes are on (SolidCraft runs all but its held-back
-/// ones).
+/// built and whichever upstream fixes are on (SolidCraft runs all of them).
 #[test]
 fn cap_centre_on_the_top_face_leaves_one_closed_solid() {
     let want = expected_volume(0.0);
@@ -218,7 +218,7 @@ fn cap_centre_on_the_top_face_leaves_one_closed_solid() {
     assert_eq!(cap_centre(0.0).z, TOP_Z, "the degeneracy must be exact");
     for tool in [Tool::Primitive, Tool::Revolve] {
         for fixes in [UpstreamFixes::default(), UpstreamFixes::all()] {
-            let (_, faces) = cut(tool, 0.0, &fixes);
+            let (_, faces) = cut(tool, 0.0, fixes);
             assert_eq!(
                 faces, 10,
                 "{tool:?}: the box's 6 faces, the cut wall, its cap and the rims"
@@ -234,7 +234,7 @@ fn cap_centre_on_the_top_face_leaves_one_closed_solid() {
 fn neighbouring_cap_offsets_follow_the_same_closed_form() {
     for offset in [0.001, 2.0] {
         for tool in [Tool::Primitive, Tool::Revolve] {
-            cut(tool, offset, &UpstreamFixes::all());
+            cut(tool, offset, UpstreamFixes::all());
         }
     }
     // The cap plane spares material only where it dips below the face, so the higher

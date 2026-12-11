@@ -66,12 +66,23 @@ pub struct SaveMeshKeys {
     /// or `finest`, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<super::file::FlatFacesParam>,
     /// 3MF only: `body` is one object per body; `component` is one object for each placed
     /// component with two or more bodies, with those bodies as its parts, so a slicer loads them as
     /// one object with parts (other bodies stay objects of their own). `component` is refused for
     /// other formats. Default: body.
     #[serde(default)]
     pub objects: Option<MeshObjects>,
+    /// True saves each body with a print face (`body.print_face`) laid on it, as a slicer export
+    /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
+    /// body is laid on its own, so several land on the origin together; a part of a 3MF object
+    /// (`objects: component`) stays as it lies. A file sent to `slicer` is laid on them whatever
+    /// this says. Default: false.
+    #[serde(default)]
+    pub lay_on_print_faces: Option<bool>,
 }
 
 /// Leaves out the keys the handler never reads for this call: `ascii` unless `format` is `stl`,
@@ -345,12 +356,17 @@ pub struct SaveMeshResult {
     pub bytes: usize,
     /// The format written: StlBinary, StlAscii, ThreeMf or ThreeMfTagged.
     pub format: String,
-    /// With `slicer` only: the bodies that were laid on their print face for the slicer.
+    /// With `slicer` or `lay_on_print_faces` only: the bodies that were saved laid on their print face.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub print_faces: Vec<String>,
-    /// With `slicer` only: a warning for each body that has a print face but was saved as it lies.
+    /// With `slicer` or `lay_on_print_faces` only: a warning for each body that has a print face but
+    /// was saved as it lies, and for each face the mesh path left short of its smallest angle or
+    /// chord tolerance (led by its body's name).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// The bodies left out because they could not be meshed (each also has a line in `warnings`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<String>,
     /// With `slicer` only: what happened when the file was handed over.
     #[serde(flatten)]
     pub delivery: SlicerDelivery,

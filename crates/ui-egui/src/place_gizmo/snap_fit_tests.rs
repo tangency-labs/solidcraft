@@ -1,8 +1,9 @@
 //! The Snap Fit handles: the marker drags the arm onto a sketch
 //! point (#3423), the grip points the catch and the Catch Direction combo follows.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
@@ -40,6 +41,7 @@ fn hook(h: &Harness) -> usize {
 #[test]
 fn marker_drags_the_snap_fit_onto_a_sketch_point_and_the_grip_points_the_catch() {
     let mut h = plate();
+    h.call("ui.camera", json!({"target":[40,25,5],"distance":175}));
     h.app.run("sketch.create", json!({"plane": {"face": [40, 25, 10]}})).unwrap();
     h.app.run("sketch.point", json!({"point": [50, 30]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
@@ -56,7 +58,7 @@ fn marker_drags_the_snap_fit_onto_a_sketch_point_and_the_grip_points_the_catch()
     let ball = h.at(&json!({"handle": "snap_fit:position"})).unwrap();
     let grip = h.at(&json!({"handle": "snap_fit:rotate"})).unwrap();
     let (dx, dy) = (grip[0] - ball[0], grip[1] - ball[1]);
-    assert!(dx.hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
+    assert!(dx.det_hypot(dy) > 20.0, "the grip stands off the marker: {grip:?} {ball:?}");
     h.step(&json!({"drag": [grip, [ball[0] - dy, ball[1] + dx]], "steps": 16})).unwrap();
     h.settle();
     let after = hook(&h);

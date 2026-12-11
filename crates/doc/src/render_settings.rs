@@ -2,10 +2,10 @@
 
 use std::collections::BTreeMap;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_render::{BackendId, RenderFormat, RenderLimits, RenderMode};
-use solidcraft_viewport::{Camera, UpAxis};
+use solidcraft_viewport::{Camera, UpAxis, ViewFrame};
 
 pub use crate::render_job::{CpuJob, GpuJob, RenderJob, SkyEnvironment};
 use crate::{DocError, Result};
@@ -63,6 +63,8 @@ struct SavedCamera {
     fov: f64,
     #[serde(default)]
     up: UpAxis,
+    #[serde(default, deserialize_with = "solidcraft_viewport::frame_or_none")]
+    frame: Option<ViewFrame>,
 }
 
 impl Default for RenderSetup {
@@ -86,6 +88,35 @@ impl Default for RenderSetup {
             stage: Default::default(),
         }
     }
+}
+
+/// The largest size of exactly the shape `width` : `height`, no larger than it, that `accepts`
+/// takes (#28842): whole steps of the reduced ratio, so the shape stays exact. Every image limit
+/// takes a smaller size of a shape it takes, so the steps are searched by halving. `None` for a
+/// zero size or when no step is taken.
+pub fn largest_accepted_size(width: u32, height: u32, accepts: impl Fn(u32, u32) -> bool) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if accepts(width, height) {
+        return Some((width, height));
+    }
+    let (mut steps, mut rest) = (width, height);
+    while rest != 0 {
+        (steps, rest) = (rest, steps % rest);
+    }
+    let (step_w, step_h) = (width / steps, height / steps);
+    // `taken` steps are accepted (0: none known yet), `refused` steps are not.
+    let (mut taken, mut refused) = (0, steps);
+    while refused - taken > 1 {
+        let mid = taken + (refused - taken) / 2;
+        if accepts(step_w * mid, step_h * mid) {
+            taken = mid;
+        } else {
+            refused = mid;
+        }
+    }
+    (taken > 0).then(|| (step_w * taken, step_h * taken))
 }
 
 impl RenderSetup {
@@ -424,13 +455,28 @@ mod tests {
         let cloned = settings.clone();
         assert!(std::ptr::eq(settings.resources.required(&id).unwrap().bytes().as_ptr(), cloned.resources.required(&id).unwrap().bytes().as_ptr()));
         let document = Document { render: Arc::new(settings), ..Default::default() };
-        let reopened = Document::from_json(&document.to_json()).unwrap();
+        // Never written as text: an empty `data`. An older plain JSON design's base64 reads the same,
+        // and so does a container's part handed to the reader as bytes.
+        let saved: serde_json::Value = serde_json::from_str(&document.to_json()).unwrap();
+        assert_eq!(saved["render"]["resources"][id.to_string()]["data"], "");
+        assert!(Document::from_json(&saved.to_string()).unwrap_err().to_string().contains("has no data"), "no part, no file");
+        let mut older = saved.clone();
+        older["render"]["resources"][id.to_string()]["data"] =
+            crate::canvas::base64_encode(document.render.resources.required(&id).unwrap().bytes()).into();
+        let reopened = Document::from_json(&older.to_string()).unwrap();
         assert_eq!(document, reopened);
+        let mut parts = crate::render_resources::ContainerParts::default();
+        parts.hdr.insert(id, document.render.resources.required(&id).unwrap().bytes().to_vec());
+        // Every decode in the read gets the part: a newer file is checked a section at a time first.
+        let (from_part, again) = crate::render_resources::with_container_parts(parts, || {
+            (Document::from_json(&saved.to_string()), Document::from_json(&saved.to_string()))
+        });
+        assert_eq!((document.clone(), document.clone()), (from_part.unwrap(), again.unwrap()));
         assert_eq!(reopened.render.resources.len(), 1);
         let legacy: RenderSettings = serde_json::from_str(r#"{"setups":{"Old":{}}}"#).unwrap();
         assert!(legacy.resources.is_empty());
         assert!(legacy.setups["Old"].job.is_none());
-        let mut missing = serde_json::to_value(&document).unwrap();
+        let mut missing = older.clone();
         missing["render"]["resources"] = serde_json::json!({});
         assert!(Document::from_json(&missing.to_string()).unwrap_err().to_string().contains("missing embedded HDR"));
     }
@@ -441,11 +487,12 @@ mod tests {
         use serde_json::json;
         let source = HdrResource::new(hdr_fixture(128)).unwrap();
         let id = source.id().to_string();
-        let valid = serde_json::to_value(&source).unwrap();
+        let mut valid = serde_json::to_value(&source).unwrap();
+        valid["data"] = crate::canvas::base64_encode(source.bytes()).into();
         for (key, value) in [
             ("kind", json!("png")),
             ("data", json!("")),
-            ("data", json!(format!("{}\n", source.base64().unwrap()))),
+            ("data", json!(format!("{}\n", crate::canvas::base64_encode(source.bytes())))),
             ("data", json!("AA==")),
             ("path", json!("original.hdr")),
             ("hdr_blob", json!("blobs/not-in-plain-json.hdr")),
@@ -462,7 +509,7 @@ mod tests {
         let mut many = serde_json::Map::new();
         for pixel in 0..64 {
             let resource = HdrResource::new(hdr_fixture(pixel)).unwrap();
-            many.insert(resource.id().to_string(), json!(resource));
+            many.insert(resource.id().to_string(), json!({"kind":"radiance_hdr","data":crate::canvas::base64_encode(resource.bytes())}));
         }
         assert!(serde_json::from_value::<HdrResources>(serde_json::Value::Object(many.clone())).is_ok());
         many.insert("f".repeat(64), json!({"kind":"radiance_hdr","data":"invalid"}));
@@ -474,13 +521,13 @@ mod tests {
 
     #[test]
     fn embedded_hdr_parser_debits_aggregate_before_decoding_the_next_source() {
-        use crate::render_resources::{HdrId, HdrResources, MAX_HDR_BYTES, encode_hdr_base64};
+        use crate::render_resources::{HdrId, HdrResources, MAX_HDR_BYTES};
         use serde::de::value::{Error, MapDeserializer};
         // One borrowed base64 buffer supplies distinct valid prefixes: this exercises the
         // real aggregate visitor without constructing a >100 MiB JSON value/string tree.
         let mut bytes = hdr_fixture(128);
         bytes.resize(MAX_HDR_BYTES - 1, 0);
-        let encoded = encode_hdr_base64(&bytes).unwrap();
+        let encoded = crate::canvas::base64_encode(&bytes);
         assert!(!encoded.ends_with('='));
         let sources: Vec<_> = (0..5)
             .map(|i| {
@@ -499,10 +546,10 @@ mod tests {
         use crate::render_resources::{HdrResource, MAX_HDR_BYTES};
         let source = HdrResource::new(hdr_fixture(128)).unwrap();
         let id = source.id().to_string();
-        let encoded = source.base64().unwrap();
+        let encoded = crate::canvas::base64_encode(source.bytes());
         let escaped = format!("\\u{:04x}{}", encoded.as_bytes()[0], &encoded[1..]);
         let mut document = serde_json::to_value(Document::default()).unwrap();
-        document["render"] = serde_json::json!({"setups":{},"resources":{(id.clone()):source}});
+        document["render"] = serde_json::json!({"setups":{},"resources":{(id.clone()):{"kind":"radiance_hdr","data":encoded}}});
         let wire = document.to_string().replacen(&encoded, &escaped, 1);
         assert_eq!(Document::from_json(&wire).unwrap().render.resources.len(), 1, "legal bounded JSON escapes retain the same payload");
         // One escape makes deserialize_str require owned scratch. The borrowed RawValue
@@ -687,6 +734,45 @@ mod tests {
         assert!(!message.contains("CPU resource profile"), "{message}");
     }
 
+    /// #28842: under progressive CPU ray tracing on Compact (1,048,576 pixels), each frame
+    /// preset's largest size keeps its exact shape, is accepted, and one more step is refused.
+    #[test]
+    fn largest_accepted_size_keeps_the_exact_shape_within_the_job_limits() {
+        use solidcraft_render::job::{CpuBudget, CpuProgressiveOptions};
+        let job = |samples_per_pixel| {
+            let progressive = Some(CpuProgressiveOptions { samples_per_pixel, seed: 0 });
+            let options = Box::new(CpuJob { budget: CpuBudget::Compact, progressive, ..Default::default() });
+            Some(RenderJob::CpuRaytrace { transparent_background: false, options })
+        };
+        let setup = |samples, width, height| RenderSetup { width, height, job: job(samples), ..Default::default() };
+        let largest = |samples, width, height| largest_accepted_size(width, height, |w, h| setup(samples, w, h).validate().is_ok());
+        for ((width, height), fitted, next) in [
+            ((1920, 1080), (1360, 765), (1376, 774)),
+            ((1620, 1080), (1254, 836), (1257, 838)),
+            ((1080, 1080), (1024, 1024), (1025, 1025)),
+            ((864, 1080), (864, 1080), (864, 1080)),
+            ((1080, 1920), (765, 1360), (774, 1376)),
+        ] {
+            assert_eq!(largest(16, width, height), Some(fitted), "{width} × {height}");
+            setup(16, fitted.0, fitted.1).validate().unwrap();
+            if fitted != (width, height) {
+                assert!(setup(16, width, height).validate().is_err(), "{width} × {height}");
+                assert!(setup(16, next.0, next.1).validate().is_err(), "{next:?} is the next step past {fitted:?}");
+            }
+        }
+        // The job's camera samples bound the size too: 64 samples a pixel leave 262,144 pixels.
+        assert_eq!(largest(64, 1920, 1080), Some((672, 378)));
+        setup(64, 672, 378).validate().unwrap();
+        assert!(setup(64, 688, 387).validate().is_err());
+        // Sizes that fit come back unchanged; a zero size or a check that takes nothing gives none.
+        assert_eq!(
+            largest_accepted_size(1920, 1080, |w, h| RenderSetup { width: w, height: h, ..Default::default() }.validate().is_ok()),
+            Some((1920, 1080))
+        );
+        assert_eq!(largest(16, 0, 1080), None);
+        assert_eq!(largest_accepted_size(1920, 1080, |_, _| false), None);
+    }
+
     #[test]
     fn portable_jobs_preserve_complete_numerical_intent_and_legacy_omission() {
         use serde_json::json;
@@ -701,7 +787,7 @@ mod tests {
                 "area_samples":64,"seed":u32::MAX,"environment":{"color":[0.1,0.2,0.3],"intensity":0.5}
             }}},
             "GPU":{"camera":camera,"exposure_ev":-3.5,"job":{"method":"gpu_path","transparent_background":true,"options":{
-                "samples":4096,"max_depth":16,"seed":81,"tone_map":"aces_fitted","denoise":true,
+                "samples":4096,"max_depth":16,"seed":81,"tone_map":"aces_fitted","denoise":true,"clamp_indirect":8,
                 "lens":{"aperture_radius_mm":0.4,"focus_distance_mm":90},
                 "lighting":{"environment":[0.1,0.25,0.6],"sun":{"direction":[1,-1,-2],"angular_radius_rad":0.1,"radiance":[5,4,3]},
                     "area_lights":[{"center":[10,20,30],"u":[4,0,0],"v":[0,-2,0],"radiance":[3,2,1]}]},
@@ -730,7 +816,15 @@ mod tests {
         assert_eq!(runtime.exposure_ev, -3.5);
         assert_eq!(runtime.lighting.unwrap().environment, [0.1, 0.25, 0.6]);
         assert!(runtime.denoise);
+        assert_eq!(runtime.clamp_indirect, Some(8.0));
+        assert_eq!(saved["setups"]["GPU"]["job"]["options"]["clamp_indirect"], 8.0);
         assert!(saved["setups"]["GPU"]["job"]["options"].get("exposure_ev").is_none());
+        // Off is not written, and a limit that would round to zero or overflow in the shader is refused.
+        assert!(serde_json::to_value(GpuJob::default()).unwrap().get("clamp_indirect").is_none());
+        for limit in [0.0, -1.0, 2e6] {
+            let job = GpuJob { clamp_indirect: Some(limit), ..(**options).clone() };
+            assert!(job.validate(0.0).unwrap_err().to_string().contains("clamp_indirect"), "{limit}");
+        }
     }
 
     #[test]
@@ -1286,7 +1380,7 @@ mod saved_coat_tests {
             let old_value: Value = serde_json::from_str(&old).unwrap();
             assert!(old_value["render"]["setups"]["Coated"].get("coats").is_none());
             assert_eq!(Document::from_json(&old).unwrap().to_json(), old);
-            let coat = CoatMaterial { weight: -0.0, roughness: 0.22, ior: 1.74 };
+            let coat = CoatMaterial { weight: -0.0, roughness: 0.22, ior: 1.74, flakes: None };
             Arc::make_mut(&mut doc.render).setups.get_mut("Coated").unwrap().coats.set(SavedCoat { target: target(1), coat }, false).unwrap();
             let encoded = doc.to_json();
             let loaded = Document::from_json(&encoded).unwrap();
@@ -1305,6 +1399,54 @@ mod saved_coat_tests {
             assert!(setup.coats.remove(&target(1)));
             assert_eq!(doc.to_json(), old, "removing the only coat restores exact legacy document bytes");
         }
+    }
+    #[test]
+    fn saved_coat_flakes_roundtrip_refuse_bad_numbers_and_leave_flakeless_coats_unchanged() {
+        use crate::render_coat::FlakeMaterial;
+        let mut doc = document(true);
+        Arc::make_mut(&mut doc.render)
+            .setups
+            .get_mut("Coated")
+            .unwrap()
+            .coats
+            .set(SavedCoat { target: target(1), coat: Default::default() }, false)
+            .unwrap();
+        let plain = doc.to_json();
+        let plain_value: Value = serde_json::from_str(&plain).unwrap();
+        assert!(plain_value["render"]["setups"]["Coated"]["coats"][0]["coat"].get("flakes").is_none(), "a coat without flakes saves as before");
+        let flakes = FlakeMaterial { coverage: 0.35, size_mm: 0.08, spread: 0.6, depth: 0.25, color: [240, 220, 200], metallic: 1.0, roughness: 0.2 };
+        let coat = CoatMaterial { flakes: Some(flakes), ..Default::default() };
+        Arc::make_mut(&mut doc.render).setups.get_mut("Coated").unwrap().coats.set(SavedCoat { target: target(1), coat }, true).unwrap();
+        let encoded = doc.to_json();
+        let loaded = Document::from_json(&encoded).unwrap();
+        assert_eq!(loaded.render.setups["Coated"].coats.iter().next().unwrap().coat, coat);
+        let layer = coat.flake_layer().unwrap().unwrap();
+        assert!((layer.coverage() - 0.35).abs() < 1e-4 && (layer.size_mm() - 0.08).abs() < 1e-6);
+        assert_eq!(CoatMaterial { flakes: Some(FlakeMaterial { coverage: 0.0, ..flakes }), ..coat }.flake_layer().unwrap(), None);
+        let base: Value = serde_json::from_str(&encoded).unwrap();
+        for (key, value) in [
+            ("coverage", json!(1.01)),
+            ("size_mm", json!(0.001)),
+            ("size_mm", json!(10.5)),
+            ("spread", json!(-0.1)),
+            ("depth", json!(2)),
+            ("metallic", json!(1.5)),
+            ("roughness", json!(0.01)),
+            ("color", json!([300, 0, 0])),
+            ("unknown", json!(true)),
+        ] {
+            let mut bad = base.clone();
+            bad["render"]["setups"]["Coated"]["coats"][0]["coat"]["flakes"][key] = value;
+            assert!(Document::from_json(&bad.to_string()).is_err(), "invalid flake {key}");
+        }
+        Arc::make_mut(&mut doc.render)
+            .setups
+            .get_mut("Coated")
+            .unwrap()
+            .coats
+            .set(SavedCoat { target: target(1), coat: Default::default() }, true)
+            .unwrap();
+        assert_eq!(doc.to_json(), plain, "removing the flakes restores the coat's earlier bytes");
     }
     #[test]
     fn malformed_saved_coats_refuse_through_the_full_document_loader() {

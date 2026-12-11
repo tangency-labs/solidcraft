@@ -1,7 +1,7 @@
 use super::*;
 use crate::{FeatureKind, Model, PlaneRef};
+use cad_values::{Vec2, Vec3};
 use serde_json::json;
-use solidcore_record::{Vec2, Vec3};
 
 fn shell_document() -> (Document, u64, u64) {
     let mut doc = Document::new("certified shell");
@@ -43,15 +43,15 @@ fn face_index(body: &ModelBody, inner: bool) -> usize {
 
 #[test]
 fn shell_planar_raw_bounds_flat_identity_and_clone_remap() {
-    let plane = solidcore_record::Plane::XY;
-    let same = |planes: &[Option<solidcore_record::Plane>]| super::super::styles::shell_plane_family(planes.iter().copied());
+    let plane = cad_values::Plane::XY;
+    let same = |planes: &[Option<cad_values::Plane>]| super::super::styles::shell_plane_family(planes.iter().copied());
     assert!(same(&[Some(plane), Some(plane)]));
     assert!(!same(&[]));
     assert!(!same(&[Some(plane), None]));
     for different in [
-        solidcore_record::Plane { origin: Vec3::X, ..plane },
-        solidcore_record::Plane { x: -plane.x, y: -plane.y, ..plane },
-        solidcore_record::Plane { y: -plane.y, ..plane },
+        cad_values::Plane { origin: Vec3::X, ..plane },
+        cad_values::Plane { x: -plane.x, y: -plane.y, ..plane },
+        cad_values::Plane { y: -plane.y, ..plane },
     ] {
         assert!(!same(&[Some(plane), Some(different)]));
     }
@@ -109,7 +109,7 @@ fn shell_planar_anchor_rebuild_cold_geometry_and_missing_source_errors() {
     let sk = doc
         .add_feature(
             FeatureKind::Sketch {
-                plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())) },
+                plane: PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor.clone())), centred: false },
                 sketch,
             },
             Some("Inner face sketch"),
@@ -182,6 +182,7 @@ fn shell_planar_format13_keeps_v12_documents_and_refuses_future() {
     crate::format::pieces_in_shell_order(&mut legacy["features"]);
     for f in legacy["features"].as_array_mut().into_iter().flatten() {
         f["kernel_piece_order"] = json!(true);
+        f["least_face_piece_order"] = json!(true);
     }
     assert_eq!(legacy, current, "the migration preserves every prior field");
     legacy["format"] = json!(crate::format::format_string(crate::format::FORMAT + 1));
@@ -215,7 +216,17 @@ fn regularized_shell_keeps_legacy_and_explicit_single_face_projections_closed() 
             let source = solidcraft_sketch::LinkSource::Face { body: "Case".into(), at: point };
             let (values, _) = doc.param_values();
             let legacy = crate::project::resolve(&doc, &values, &state, &plane, solidcraft_sketch::LinkKind::Project, &source).unwrap();
-            let explicit = crate::project::resolve_face_indices(&state, &plane, solidcraft_sketch::LinkKind::Project, "Case", &[index]).unwrap();
+            let explicit = crate::project::resolve_face_indices(
+                &state,
+                &plane,
+                solidcraft_sketch::LinkKind::Project,
+                "Case",
+                &[index],
+                &Default::default(),
+                None,
+                false,
+            )
+            .unwrap();
             assert_eq!(legacy.geom, explicit.geom);
             assert_eq!(explicit.geom.len(), 4, "raw planar piece keeps all four edges");
             let mut sketch = solidcraft_sketch::Sketch::new();
@@ -259,7 +270,10 @@ fn saved_former_strip_projection_asks_for_its_face_again_without_expanding_healt
     sketch.links[0].face_name = Some(former.clone());
     let sk = doc
         .add_feature(
-            FeatureKind::Sketch { plane: PlaneRef::Face { plane, at: Vec3::new(20., 6., 1.), name: Some(former.clone()), anchor: None }, sketch },
+            FeatureKind::Sketch {
+                plane: PlaneRef::Face { plane, at: Vec3::new(20., 6., 1.), name: Some(former.clone()), anchor: None, centred: false },
+                sketch,
+            },
             Some("Saved strip sketch"),
         )
         .unwrap();
@@ -299,7 +313,7 @@ fn saved_former_strip_projection_asks_for_its_face_again_without_expanding_healt
 }
 
 #[test]
-fn saved_curved_strip_projection_asks_for_its_face_again_after_exact_wall_coalescence() {
+fn saved_curved_strip_projection_is_named_lost_after_exact_wall_coalescence() {
     use solidcraft_sketch::{LinkKind, LinkSource, Sketch};
     let mut doc = Document::new("saved curved strip");
     doc.set_param("width", "80", Some("mm"), None).unwrap();
@@ -355,7 +369,7 @@ fn saved_curved_strip_projection_asks_for_its_face_again_after_exact_wall_coales
     sketch.add_link(LinkKind::Project, source, &geometry).unwrap();
     sketch.links[0].face_name = Some(former);
     let sk = doc
-        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: solidcore_record::Plane::YZ }, sketch }, Some("Saved corner strip"))
+        .add_feature(FeatureKind::Sketch { plane: PlaneRef::Custom { plane: cad_values::Plane::YZ }, sketch }, Some("Saved corner strip"))
         .unwrap();
     let boss = doc
         .add_feature(
@@ -379,9 +393,11 @@ fn saved_curved_strip_projection_asks_for_its_face_again_after_exact_wall_coales
         cold.evaluate(&loaded);
         for current in [&model, &cold] {
             // No face is the piece any more, and the whole wall is not it: the sketch fails,
-            // asking for its face again, and so does the material made from it. The case builds.
+            // naming its lost projection, and so does the material made from it. The case builds.
             let result = current.results.iter().find(|r| r.id == sk).unwrap();
-            assert_eq!(result.error.as_deref().and_then(crate::reselect_parts), Some(("Saved corner strip", reference.as_str())), "{result:?}");
+            let error = result.error.as_deref().unwrap_or_default();
+            assert_eq!(crate::lost_projection_parts(error).map(|t| (t.feature, t.count)), Some(("Saved corner strip", 1)), "{result:?}");
+            assert!(!error.contains(reference.as_str()), "{error}");
             assert!(current.results.iter().find(|r| r.id == boss).unwrap().error.is_some());
             assert!(current.results.iter().filter(|r| r.id != sk && r.id != boss).all(|r| r.error.is_none()), "{:?}", current.results);
             let state = current.state();
@@ -392,7 +408,7 @@ fn saved_curved_strip_projection_asks_for_its_face_again_after_exact_wall_coales
 }
 
 #[test]
-fn saved_stepped_tab_cut_piece_projection_asks_for_its_face_again_without_expanding_material() {
+fn saved_stepped_tab_cut_piece_projection_is_named_lost_without_expanding_material() {
     use solidcraft_sketch::{LinkKind, LinkSource, Sketch};
     let mut doc = Document::new("public stepped tab case");
     doc.set_param("length", "40", Some("mm"), None).unwrap();
@@ -405,7 +421,17 @@ fn saved_stepped_tab_cut_piece_projection_asks_for_its_face_again_without_expand
         doc.feature_mut(id).unwrap().body_names = vec![name.into()];
     }
     doc.add_feature(
-        FeatureKind::Combine { target: "Case".into(), tools: vec!["Tab".into()], operation: crate::Operation::Join, keep_tools: false },
+        FeatureKind::Combine {
+            target: "Case".into(),
+            tools: vec!["Tab".into()],
+            operation: crate::Operation::Join,
+            keep_tools: false,
+            offset: None,
+            offset_edges: crate::OffsetEdges::Sharp,
+            offset_faces: Vec::new(),
+            offset_radius: None,
+            placement: Vec::new(),
+        },
         None,
     )
     .unwrap();
@@ -420,7 +446,17 @@ fn saved_stepped_tab_cut_piece_projection_asks_for_its_face_again_without_expand
         .unwrap();
     doc.feature_mut(tool).unwrap().body_names = vec!["Pocket tool".into()];
     doc.add_feature(
-        FeatureKind::Combine { target: "Case".into(), tools: vec!["Pocket tool".into()], operation: crate::Operation::Cut, keep_tools: false },
+        FeatureKind::Combine {
+            target: "Case".into(),
+            tools: vec!["Pocket tool".into()],
+            operation: crate::Operation::Cut,
+            keep_tools: false,
+            offset: None,
+            offset_edges: crate::OffsetEdges::Sharp,
+            offset_faces: Vec::new(),
+            offset_radius: None,
+            placement: Vec::new(),
+        },
         Some("Pocket"),
     )
     .unwrap();
@@ -431,7 +467,7 @@ fn saved_stepped_tab_cut_piece_projection_asks_for_its_face_again_without_expand
     // the patch y 10..20, z 0..20 by its piece name. The kernel leaves the wall one face now: the
     // patch is only that saved name and its rectangle on YZ.
     let at = Vec3::new(0., 15., 1.);
-    let plane = solidcore_record::Plane::YZ;
+    let plane = cad_values::Plane::YZ;
     let current_state = model.state();
     let current = current_state.body("Case").unwrap();
     let stem = crate::naming::face_name_at_body(current, at).unwrap();
@@ -480,9 +516,11 @@ fn saved_stepped_tab_cut_piece_projection_asks_for_its_face_again_without_expand
         cold.evaluate(&reopened);
         for current in [&model, &cold] {
             // No face is the patch any more, and the whole wall is not it: the sketch fails,
-            // asking for its face again, and so does the stock made from it.
+            // naming its lost projection, and so does the stock made from it.
             let result = current.results.iter().find(|r| r.id == sk).unwrap();
-            assert_eq!(result.error.as_deref().and_then(crate::reselect_parts), Some(("Saved wall patch", former.as_str())), "{result:?}");
+            let error = result.error.as_deref().unwrap_or_default();
+            assert_eq!(crate::lost_projection_parts(error).map(|t| (t.feature, t.count)), Some(("Saved wall patch", 1)), "{result:?}");
+            assert!(!error.contains(former.as_str()), "{error}");
             assert!(current.results.iter().find(|r| r.id == material).unwrap().error.is_some());
             let state = current.state();
             assert!(state.bodies.iter().all(|b| b.feature != material), "saved 10 x 20 patch must not become the 30 x 20 wall");
@@ -491,4 +529,38 @@ fn saved_stepped_tab_cut_piece_projection_asks_for_its_face_again_without_expand
             assert!((solidcraft_kernel::measure(&case.body).unwrap().volume - expected).abs() < 1e-6);
         }
     }
+}
+
+/// The shell's outer support is its source's original plane. Only the offset
+/// inner support depends on the shell having already run in the timeline.
+#[test]
+fn shell_outer_certificate_resolves_before_shell_but_inner_does_not() {
+    let (mut doc, _, _) = shell_document();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let shelled = model.state();
+    let body = shelled.body("Case").unwrap();
+    let outer_index = face_index(body, false);
+    let outer = doc.strong_face_target(body, outer_index, Vec3::default()).unwrap();
+    let inner = doc.strong_face_target(body, face_index(body, true), Vec3::default()).unwrap();
+    let plane = body.body.face_plane(outer_index).unwrap();
+    doc.marker = Some(1);
+    model.evaluate(&doc);
+    let earlier = model.state();
+    let original = earlier.body("Case").unwrap();
+    let indices = doc.configuration_face_indices(original, &outer).unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(original.body.face_plane(indices[0]), Some(plane));
+    assert!(doc.configuration_face_indices(original, &inner).is_err());
+    let mut wrong = outer.clone();
+    if let Some(FaceCertificate::ShellPlanar { source, .. }) = &mut wrong.certificate {
+        **source = FaceCertificate::Box { axis: 0, high: false };
+    }
+    // The saved role must agree with the certificate, rather than selecting another side.
+    assert!(doc.configuration_face_indices(original, &wrong).is_err());
+
+    // The same original face is not a substitute for a deliberately suppressed
+    // Shell support. Moving before an enabled Shell must remain distinct.
+    doc.features.iter_mut().find(|feature| feature.id == outer.origin_feature).unwrap().suppressed = true;
+    assert!(doc.configuration_face_indices(original, &outer).is_err());
 }

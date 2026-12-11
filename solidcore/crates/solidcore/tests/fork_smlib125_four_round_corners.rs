@@ -16,9 +16,9 @@
 //! - Each of the n - 2 patches lies on the sphere, along its edges too, with a radial normal.
 //! - Every patch is G1 to its neighbours along its edges.
 //!
-//! The square pyramid of WR-502 (`fillet_corner_sphere_from_four_arcs`, 40 across the base
-//! and 30 high, every edge R 2) is a regular apex of four. Its apex is the Ball: two patches on the ball touching the four faces (centre
-//! `z = (600 - 2 sqrt 1300) / 20`), G1 to the rounds, with or without the WR-502 flag.
+//! The square pyramid of WR-502 (40 across the base and 30 high, every edge R 2) is a regular
+//! apex of four. Its apex is the Ball: two patches on the ball touching the four faces (centre
+//! `z = (600 - 2 sqrt 1300) / 20`), G1 to the rounds.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -33,6 +33,7 @@ use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::curve::curve::Curve;
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
+use solidcore::math::det;
 use solidcore::math::{Point3, Vec3};
 use solidcore::nurbs::knots::Side;
 use solidcore::primitive::api_curves::create_line_segment;
@@ -46,14 +47,12 @@ use solidcore::topology::face::p2 as face2;
 use solidcore::topology::{edge, Brep, EdgeId, FaceId};
 use std::f64::consts::PI;
 
-/// Every opt-in fix on but `geometric_g2_continuity`.
+/// Every opt-in fix on.
 fn kernel() -> Kernel {
     let mut k = Kernel::new(&KernelOptions::default());
     let mut f = UpstreamFixes::default();
     for &name in UpstreamFixes::NAMES {
-        if name != "geometric_g2_continuity" {
-            *f.flag_mut(name).unwrap() = true;
-        }
+        *f.flag_mut(name).unwrap() = true;
     }
     k.fixes = f;
     // (the log changes no result: issue_2489_blend_faces_are_definitions)
@@ -132,7 +131,7 @@ fn apex_normals(leans: &[f64], pocket: bool) -> Vec<Vec3> {
         .map(|k| {
             let a = 2.0 * PI * k as f64 / n as f64;
             let s = if pocket { -1.0 } else { 1.0 };
-            unit(Vec3::new(s * a.cos(), s * a.sin(), leans[k]))
+            unit(Vec3::new(s * det::cos(a), s * det::sin(a), leans[k]))
         })
         .collect()
 }
@@ -406,9 +405,8 @@ fn four_face_pocket_floor_is_the_concave_setback() {
 
 /// WR-502's pyramid: the worst deviation of its apex's patches from the ball touching the
 /// four faces (and their count), whether the apex is the Ball.
-fn rounded_pyramid(four_arcs: bool) -> (f64, usize, Option<BlendCornerEvent>) {
+fn rounded_pyramid() -> (f64, usize, Option<BlendCornerEvent>) {
     let mut k = Kernel::default();
-    k.fixes.fillet_corner_sphere_from_four_arcs = four_arcs;
     let mut b = create_pyramid(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0).unwrap();
     let edges = b.edge_list().to_vec();
     let (event, lines) = round(&mut k, &mut b, &edges, 2.0, Point3::new(0.0, 0.0, 30.0));
@@ -424,11 +422,9 @@ fn rounded_pyramid(four_arcs: bool) -> (f64, usize, Option<BlendCornerEvent>) {
 }
 
 #[test]
-fn pyramid_apex_is_the_ball_with_or_without_the_four_arc_sphere() {
-    for four_arcs in [false, true] {
-        let (off, patches, event) = rounded_pyramid(four_arcs);
-        assert_eq!(event, Some(BlendCornerEvent::Ball));
-        assert_eq!(patches, 2);
-        assert!(off <= 1e-9, "{off}");
-    }
+fn pyramid_apex_is_the_ball() {
+    let (off, patches, event) = rounded_pyramid();
+    assert_eq!(event, Some(BlendCornerEvent::Ball));
+    assert_eq!(patches, 2);
+    assert!(off <= 1e-9, "{off}");
 }

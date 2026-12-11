@@ -28,7 +28,7 @@ use solidcore::surface::b_spline_volume::BSplineVolume;
 use solidcore::surface::plane::Plane;
 use solidcore::surface::surface::Surface;
 use solidcore::surface::volume::{Volume, VolumeKind};
-use solidcore::SolidError;
+use solidcore::math::det;
 
 /// Runner for curve classification part 8.
 pub struct Runner;
@@ -238,7 +238,9 @@ fn rust(input: Input) -> Result<Output, HarnessError> {
     }
     let status = match result {
         Ok(()) => 0,
-        Err(SolidError::Upstream { code, .. }) => code,
+        Err(e) if solidcore::error::upstream_status(&e).is_some() => {
+            solidcore::error::upstream_status(&e).unwrap_or(-1)
+        }
         _ => 1001,
     };
     let mut o = vec![f64::from(status), cc.size() as f64];
@@ -317,7 +319,7 @@ impl UnitDiff for Runner {
         let nv = 2 + rng.below(3);
         let a = rng.point3(-2., 2.);
         let b = rng.point3(-2., 2.);
-        let scale = 10f64.powi(rng.below(9) as i32 - 4);
+        let scale = det::powi(10f64, rng.below(9) as i32 - 4);
         let max = if kind == 1 { 360. } else { 1. };
         let t0 = if rng.below(3) == 0 { max * 0.2 } else { 0. };
         let t1 = if rng.below(3) == 0 { max * 0.8 } else { max };

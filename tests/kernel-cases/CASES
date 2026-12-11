@@ -221,7 +221,7 @@ booleans/cov-boundary-fill-point-outside-every-tool-refused
 booleans/cov-draft-two-adjacent-faces-meet-at-a-corner
 booleans/cov-pattern-path-bodies-turn-along-an-arc
 booleans/cov-pattern-path-bosses-along-a-line
-booleans/cov-pattern-path-past-the-end-refused
+booleans/cov-pattern-path-copy-past-the-end-runs-straight
 booleans/cov-press-pull-edge-rounds-it
 booleans/cov-project-face-loop-then-extrude
 booleans/cov-project-sphere-silhouette-then-extrude
@@ -362,7 +362,7 @@ fillets/2811-fillet-rib-roots
 fillets/2852-fillet-outer-round-concentric-with-inner
 fillets/2852-fillet-outer-round-r30-past-inner-round-refused
 fillets/2893-chamfer-distance-and-angle-past-the-wall-refused
-fillets/2893-chamfer-two-distances-across-the-whole-top-refused
+fillets/2893-chamfer-two-distances-across-the-whole-top-is-a-cone
 fillets/2893-chamfer-two-distances-elliptical-rim
 fillets/2893-chamfer-two-distances-past-the-bottom
 fillets/2893-chamfer-two-distances-past-the-top-refused

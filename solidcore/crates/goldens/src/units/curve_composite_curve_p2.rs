@@ -49,6 +49,7 @@ use solidcore::SolidError;
 
 use crate::case::CaseContext;
 use crate::{Case, HarnessError, Output, Rng, UnitDiff};
+use solidcore::math::det;
 
 /// Generated cases per run, whatever `--seeds` says (it can only raise this).
 pub const MIN_GENERATED: usize = 600;
@@ -703,7 +704,9 @@ fn pv(o: &mut Vec<f64>, v: Vec3) {
 fn status(e: &SolidError) -> f64 {
     match e {
         SolidError::InvalidInput { .. } | SolidError::PortInvariant { .. } => 1007.0,
-        SolidError::Upstream { code, .. } => f64::from(*code),
+        e if solidcore::error::upstream_status(e).is_some() => {
+            f64::from(solidcore::error::upstream_status(e).unwrap_or(-1))
+        }
         _ => -1.0,
     }
 }
@@ -1166,7 +1169,7 @@ fn polygon(rng: &mut Rng, o: [f64; 3], k: usize, r: f64) -> Vec<[f64; 3]> {
         .map(|i| {
             let ang = std::f64::consts::TAU * (i as f64 + rng.uniform(-0.25, 0.25)) / k as f64;
             let rr = r * rng.uniform(0.6, 1.0);
-            add(o, [rr * ang.cos(), rr * ang.sin(), 0.0])
+            add(o, [rr * det::cos(ang), rr * det::sin(ang), 0.0])
         })
         .collect()
 }

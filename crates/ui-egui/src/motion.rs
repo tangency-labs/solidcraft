@@ -62,12 +62,14 @@ pub fn tint(ctx: &Context, id: Id, colour: Option<Color32>, from: Color32, s: f3
     ctx.data(|d| d.get_temp::<Color32>(id.with("colour"))).filter(|_| t > 0.01).map(|c| from.lerp_to_gamma(c, t))
 }
 
-/// The gap a press keeps for its drag: `at_press` measures it from the pointer when the drag
-/// starts (none when it cannot), and every dragged frame gets it back, so what is dragged follows
-/// the pointer from where it was grabbed instead of jumping onto it at the first move.
+/// The gap a press keeps for its drag: `at_press` measures it from where the button went down
+/// (none when it cannot), and every dragged frame gets it back, so what is dragged follows the
+/// pointer from where it was grabbed instead of jumping onto it at the first move. Measured from
+/// the press, not the pointer when the drag starts: a handle that also takes clicks only knows it
+/// is dragged once the pointer has moved a few points.
 pub fn grab<T: Clone + Send + Sync + 'static>(ui: &Ui, id: Id, r: &Response, at_press: impl FnOnce(Pos2) -> Option<T>) -> Option<T> {
     if r.drag_started()
-        && let Some(p) = r.interact_pointer_pos()
+        && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| r.interact_pointer_pos())
     {
         match at_press(p) {
             Some(g) => {
@@ -77,6 +79,63 @@ pub fn grab<T: Clone + Send + Sync + 'static>(ui: &Ui, id: Id, r: &Response, at_
         }
     }
     if r.dragged() { ui.data(|d| d.get_temp::<T>(id)) } else { None }
+}
+
+/// A handle in the view that senses `sense` at `rect`: [`ui.interact`](Ui::interact) through
+/// [`primary_only`], so only the primary button drags it. Every handle a drag moves (tool arrows,
+/// gizmos, placement markers, spline and value-box grips) is made here.
+pub fn handle(ui: &Ui, rect: egui::Rect, id: Id, sense: egui::Sense) -> Response {
+    primary_only(ui.interact(rect, id, sense))
+}
+
+/// `r` with any drag by a button other than the primary one taken out: such a drag never starts,
+/// moves or ends it. The primary button is the left mouse button, a pen's tip and a finger; the
+/// right and middle buttons, a pen's barrel button, macOS's two-finger or Control click (which
+/// arrive as the right button) never move a handle. Their clicks and drags go on as they would
+/// off it: the right click to the view's context menu, the right and middle drags to the camera.
+///
+/// egui gives a drag to the widget under the press whichever button made it, so the button is
+/// read where the drag starts and kept until it ends: pressing the left button during a right
+/// drag does not take the handle over halfway, and a left drag that ends without a release (the
+/// window lost focus) still ends.
+pub fn primary_only(mut r: Response) -> Response {
+    let other = other_button_key(r.id);
+    if r.drag_started() {
+        // The press is this frame for a widget that only drags; a click-and-drag one starts once
+        // the pointer has moved, with the button still down.
+        let primary = r.ctx.input(|i| {
+            let p = &i.pointer;
+            p.button_pressed(egui::PointerButton::Primary) || (!p.any_pressed() && p.button_down(egui::PointerButton::Primary))
+        });
+        r.ctx.data_mut(|d| {
+            if primary {
+                d.remove::<bool>(other);
+            } else {
+                d.insert_temp(other, true);
+            }
+        });
+    }
+    let by_other = r.ctx.data(|d| d.get_temp::<bool>(other)).unwrap_or(false);
+    // egui's own drag, not this response's flags: a response passed through here twice has its
+    // flags taken out already, and must keep the mark for the frames to come.
+    if !r.ctx.is_being_dragged(r.id) {
+        r.ctx.data_mut(|d| d.remove::<bool>(other));
+    }
+    if by_other {
+        r.flags.remove(egui::response::Flags::DRAG_STARTED | egui::response::Flags::DRAGGED | egui::response::Flags::DRAG_STOPPED);
+    }
+    r
+}
+
+/// Whether the primary button is dragging the handle `id` (one made by [`handle`]): egui's
+/// `is_being_dragged` without the drags [`primary_only`] takes out.
+pub fn primary_dragging(ctx: &Context, id: Id) -> bool {
+    ctx.is_being_dragged(id) && !ctx.data(|d| d.get_temp::<bool>(other_button_key(id))).unwrap_or(false)
+}
+
+/// Where [`primary_only`] marks a handle a button other than the primary one is dragging.
+fn other_button_key(id: Id) -> Id {
+    id.with("sc_drag_by_other_button")
 }
 
 /// An offset that slides to `target` over `s` seconds instead of jumping there; the first call

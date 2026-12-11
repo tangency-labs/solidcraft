@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::CheckLevel;
+use cad_geom::det::DetMath;
 
 /// Relative accuracy of SMLib's volume integration in these tests.
 const ACC: f64 = 1e-7;
@@ -120,7 +121,7 @@ fn fillet_every_edge_of_a_cube() {
     // + 8·(π r³/6) (sphere octants at the corners) = 7804.6961… for a = 20, r = 2.
     let b = a - 2.0 * r;
     let pi = std::f64::consts::PI;
-    let want = b.powi(3) + 6.0 * b * b * r + 3.0 * pi * r * r * b + 4.0 / 3.0 * pi * r.powi(3);
+    let want = b.det_powi(3) + 6.0 * b * b * r + 3.0 * pi * r * r * b + 4.0 / 3.0 * pi * r.det_powi(3);
     let got = volume(&f);
     eprintln!("filleted cube: volume {got} (analytic {want}), counts {:?}", f.counts().unwrap());
     assert_close(got, want, 1e-6, "rounded cube volume");
@@ -157,8 +158,61 @@ fn shell_a_box_open_at_the_top() {
     assert_close(volume(&outward), 24.0 * 24.0 * 22.0 - 8000.0, 1e-9, "outward shell volume");
     let closed = c.shell(&[], 0.1, -2.0).unwrap();
     shot(&closed, "shell_closed");
-    assert_close(volume(&closed), 8000.0 - 16.0f64.powi(3), 1e-9, "closed hollow volume");
+    assert_close(volume(&closed), 8000.0 - 16.0f64.det_powi(3), 1e-9, "closed hollow volume");
     assert_untouched(&c, 8000.0, [6, 12, 8]);
+}
+
+/// The top of an extruded closed spline outline, its top edge rounded r1.6 all round, moved up 10
+/// and down 2 (#18575): the round follows, taken off and put back. Taking it off intersects the
+/// top's plane with the spline's extrusion, a solve that needed the faces' trimmed caches, which
+/// are not ported for a surface's face. Each moved body is the extrusion's section times its new
+/// height, less the round's material, measured on the body before the move.
+#[test]
+fn offset_face_beside_a_round_all_round_a_spline_outline_moves_the_round() {
+    let pts: [[f64; 2]; 10] = [
+        [30.0, 0.0],
+        [30.0, 14.0],
+        [12.0, 22.0],
+        [-12.0, 22.0],
+        [-30.0, 14.0],
+        [-30.0, -14.0],
+        [-12.0, -22.0],
+        [12.0, -22.0],
+        [30.0, -14.0],
+        [30.0, 0.0],
+    ];
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..7).map(|i| f64::from(i) / 7.0));
+    knots.extend([1.0; 4]);
+    // a closed clamped cubic, smooth where it closes (its end tangents both along +y)
+    let outline = crate::sweeps::Curve::Nurbs { degree: 3, points: pts.iter().map(|&[x, y]| [x, y, 0.0, 1.0]).collect(), knots };
+    let plain = Brep::extrude(&[outline], [0.0, 0.0, 1.0], 25.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    let section = volume(&plain) / 25.0;
+    // through the record, as the app hands SMLib a body
+    let rounded = Brep::from_record(&plain.fillet(&[[-28.0, 0.0, 25.0]], 3.0, 1.6).unwrap().to_native().unwrap(), true).unwrap();
+    let round = volume(&plain) - volume(&rounded);
+    // the round's section (1 - pi/4) 1.6^2 along the outline, some 158 mm round
+    assert!((round / ((1.0 - std::f64::consts::FRAC_PI_4) * 1.6 * 1.6) - 158.0).abs() < 10.0, "round {round}");
+    for (distance, height) in [(10.0, 35.0), (-2.0, 23.0)] {
+        let moved = rounded.offset_faces(&[[0.0, 0.0, 25.0]], 0.1, distance).unwrap();
+        shot(&moved, &format!("offset_face_spline_round_{distance}"));
+        assert_close(volume(&moved), section * height - round, 1e-7, "moved top");
+        assert_eq!(moved.counts().unwrap()[0], rounded.counts().unwrap()[0], "the same faces");
+    }
+}
+
+/// Moving the top of a closed hollow out keeps the hollow (#18570): the faces moved are rebuilt
+/// with the cavity's walls, which were taken for walls between two pieces of material and
+/// deleted, filling the cavity in (a solid 20 × 20 × 25 block).
+#[test]
+fn offset_face_of_a_closed_hollow_keeps_the_hollow() {
+    let c = cube(20.0);
+    let hollow = c.shell(&[], 0.1, -2.0).unwrap();
+    let raised = hollow.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 5.0).unwrap();
+    shot(&raised, "offset_face_closed_hollow");
+    assert_close(volume(&raised), 20.0 * 20.0 * 25.0 - 16.0f64.det_powi(3), 1e-9, "raised hollow volume");
+    // The outside's 6 faces and the cavity's 6.
+    assert_eq!(raised.counts().unwrap()[0], 12);
 }
 
 #[test]
@@ -174,7 +228,7 @@ fn fillet_takes_exactly_the_picked_edges() {
     // all of its edges are picked.
     let one = round.fillet(&[[7.5, 20.0, 20.0]], 0.1, 1.0).unwrap();
     shot(&one, "fillet_one_of_a_chain");
-    let arc = [15.0 + 5.0 * (pi / 4.0).cos(), 15.0 + 5.0 * (pi / 4.0).sin(), 20.0];
+    let arc = [15.0 + 5.0 * (pi / 4.0).det_cos(), 15.0 + 5.0 * (pi / 4.0).det_sin(), 20.0];
     let all = round.fillet(&[[7.5, 20.0, 20.0], arc, [20.0, 7.5, 20.0]], 0.1, 1.0).unwrap();
     shot(&all, "fillet_chain_picked");
     assert_eq!(one.counts().unwrap()[0], round.counts().unwrap()[0] + 1, "one round on the picked edge");
@@ -210,7 +264,7 @@ fn hostile_inputs_are_errors() {
     // the part of the cube's 20 x 20 section inside it, from (0, 10) to (10, 0), along x: 20 x
     // that area, 20 (F(40) - F(30) - 300) with F(u) = (u sqrt(2500 - u^2) + 2500 asin(u / 50)) / 2.
     let over = c.fillet(&mid, 0.1, 50.0).unwrap();
-    let f = |u: f64| 0.5 * (u * (2500.0 - u * u).sqrt() + 2500.0 * (u / 50.0).asin());
+    let f = |u: f64| 0.5 * (u * (2500.0 - u * u).sqrt() + 2500.0 * (u / 50.0).det_asin());
     let want = 20.0 * (f(40.0) - f(30.0) - 300.0);
     assert!((volume(&over) - want).abs() < 1e-6 * want, "radius larger than the cube: {} vs {want}", volume(&over));
     assert_eq!(over.counts().unwrap(), [5, 9, 6], "the two ends, the two far faces and the round");
@@ -220,10 +274,44 @@ fn hostile_inputs_are_errors() {
     let past = c.chamfer(&mid, 0.1, 30.0).unwrap();
     assert!((volume(&past) - 1000.0).abs() < 1e-6 * 1000.0, "{}", volume(&past));
     // A wall with no room inside it never reaches SMLib's offset.
-    assert_eq!(c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err(), Error::NoRoom);
+    let e = c.shell(&[[10.0, 10.0, 20.0]], 0.1, -15.0).unwrap_err();
+    assert!(matches!(e, Error::WallLeavesNoRoom { wall: 15.0, deepest: Some(d), .. } if d <= 10.0), "{e:?}");
     assert_eq!(c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, -20.0).unwrap_err(), Error::NoRoom);
     assert_eq!(c.thicken(1.0, false).unwrap_err(), Error::Argument, "a solid is no sheet");
     assert_untouched(&c, 8000.0, [6, 12, 8]);
+}
+
+/// A cone (Ø6 to Ø1, 10 tall) with a 0.12 mm square pad on its top, turned 45°, whose corner
+/// is `inset` inside the top's rim on the cone's seam, shelled 0.05 inward open at the top
+/// (#18568, #22791). 0.00002 in, the join merges the corner with the rim's seam vertex, so the
+/// top's outline touches itself there; 0.0001 in, the corner is its own vertex. Both shell to
+/// the same hollow: the cone and the pad, (π 10 / 3)(3² + 3 · 0.5 + 0.5²) + 0.12³, less the
+/// cone's inset, a frustum from z = 0.05 to the open top, its radii 3 - 0.25 · 0.05 - δ and
+/// 0.5 - δ (δ = 0.05 √(1 + 0.25²), the side's slope 0.25), and the pad's, a 0.02 square column
+/// from the open top to 0.05 under the pad's top. The merge moves the corner by its 0.00002
+/// tolerance, a few 1e-8 of the volume.
+#[test]
+fn a_shell_of_a_face_whose_outline_touches_itself_builds_its_hollow() {
+    let padded = |inset: f64| {
+        let cone = Brep::make_cone([0.0; 3], 3.0, 0.5, 10.0).unwrap();
+        let (x, h) = (0.5 - inset, 0.12 / 2f64.sqrt());
+        let diamond = [[x, 0.0, 10.0], [x - h, h, 10.0], [x - 2.0 * h, 0.0, 10.0], [x - h, -h, 10.0]];
+        let sides: Vec<crate::sweeps::Curve> = (0..4).map(|i| crate::sweeps::Curve::Line { start: diamond[i], end: diamond[(i + 1) % 4] }).collect();
+        let pad = Brep::extrude(&sides, [0.0, 0.0, 1.0], 0.12, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+        cone.boolean(&pad, BooleanOp::Union).unwrap().unwrap()
+    };
+    let top = [[0.15, -0.25, 10.0]];
+    let d = 0.05 * (1.0f64 + 0.0625).sqrt();
+    let (a, b, h) = (3.0 - 0.25 * 0.05 - d, 0.5 - d, 9.95);
+    let want = std::f64::consts::PI * 10.0 / 3.0 * (9.0 + 1.5 + 0.25) + 0.12f64.det_powi(3)
+        - std::f64::consts::PI * h / 3.0 * (a * a + a * b + b * b)
+        - 0.02f64.det_powi(2) * 0.07;
+    for (inset, rel) in [(2e-5, 1e-6), (1e-4, 1e-7)] {
+        let hollow = padded(inset).shell(&top, 0.01, -0.05).unwrap();
+        assert_eq!(hollow.solid_count().unwrap(), 1, "inset {inset}");
+        assert_close(volume(&hollow), want, rel, &format!("inset {inset}"));
+        shot(&hollow, &format!("shell-pad-{inset}-inside-the-rim"));
+    }
 }
 
 /// Rig case shell/4711: a 60 x 40 x 10 block with an r3 through hole at (22.5, 7), 4 from the
@@ -283,6 +371,30 @@ fn blends_take_a_size_per_edge() {
     let chord = c.blend(Blend::Chord, &tops[..1], &[2.0 * 2f64.sqrt()], 0.1).unwrap();
     assert_close(volume(&chord), 8000.0 - q * 4.0 * 20.0, 2e-6, "chord");
     assert!(c.blend(Blend::Round, &tops, &[2.0], 0.1).is_err());
+}
+
+/// A chain of one edge takes the whole law along that edge: the round of [`Brep::fillet_variable`],
+/// from either end. Edges that are not one chain (two of the cube's parallel top edges) are refused.
+#[test]
+fn a_variable_round_along_a_chain_of_one_edge_is_the_edge_round() {
+    let c = cube(20.0);
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    for start in [[0.0, 20.0, 20.0], [20.0, 20.0, 20.0]] {
+        let one = c.fillet_variable([10.0, 20.0, 20.0], 0.1, start, 1, &knots, &[3.0, 1.0]).unwrap();
+        let chain = c.fillet_variable_chain(&[[10.0, 20.0, 20.0]], 0.1, start, 1, &knots, &[3.0, 1.0]).unwrap();
+        assert_close(volume(&chain), volume(&one), 1e-9, "a chain of one edge");
+        // At 0.5 mm inward from both faces, R3 removes the point and R1
+        // retains it: (R - 0.5) sqrt(2) exceeds R only for R > 1.707.
+        // Sample well away from the ends; the law still clearly separates them.
+        for x in [2.0, 18.0] {
+            let expected = if (x - start[0]).abs() < 10.0 { crate::PointClass::Outside } else { crate::PointClass::Inside };
+            let point = [x, 19.5, 19.5];
+            assert_eq!(one.classify_point(point).unwrap(), expected);
+            assert_eq!(chain.classify_point(point).unwrap(), expected);
+        }
+    }
+    let apart = c.fillet_variable_chain(&[[10.0, 20.0, 20.0], [10.0, 0.0, 20.0]], 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]);
+    assert!(matches!(apart, Err(Error::Unported(_))), "{:?}", apart.err());
 }
 
 /// A variable round is the union of its balls: in each plane square to the edge, the corner cut off
@@ -350,10 +462,45 @@ fn chamfers_with_two_setbacks() {
     }
     let angle = c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(30f64.to_radians()), [0.0, 0.0, 1.0]).unwrap();
     shot(&angle, "chamfer-5-at-30");
-    assert_close(volume(&angle), 8000.0 - 5.0 * 5.0 * 30f64.to_radians().tan() / 2.0 * 20.0, 1e-9, "5 at 30 degrees");
+    assert_close(volume(&angle), 8000.0 - 5.0 * 5.0 * 30f64.to_radians().det_tan() / 2.0 * 20.0, 1e-9, "5 at 30 degrees");
     assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Angle(4.0), [0.0, 0.0, 1.0]).unwrap_err(), Error::Argument);
     assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0; 3]).unwrap_err(), Error::Argument);
     assert_eq!(c.chamfer_sides(&top, 0.1, 5.0, ChamferSecond::Distance(-2.0), [0.0, 0.0, 1.0]).unwrap_err(), Error::Argument);
+}
+
+/// A hollow cylinder (Ø3 × 4, walls 0.18) with a Ø0.36 notch centred on its rim, whose wall
+/// touches the void's along a line, keeps its void through an unequal chamfer of the rim
+/// (#18851): the stitch joins the void's walls to the rest at the line's two end vertices
+/// only, and the closed shell's split gave both sides of them to the material, which no
+/// record allows. The chamfered body's record has the regions and shells the notched one's
+/// has (the void with the outside, through the line).
+#[test]
+fn chamfer_of_a_hollow_whose_notch_touches_the_void_keeps_the_void() {
+    let hollow = Brep::make_cylinder([0.0; 3], 1.5, 4.0).unwrap().shell(&[], 0.01, -0.18).unwrap();
+    let notch = Brep::make_cylinder([1.4892009792507173, 0.1796675913978502, 2.5], 0.18, 1.5).unwrap();
+    let before = hollow.boolean(&notch, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = [[0.0, -1.5, 4.0], [1.3104968617406312, 0.1581074804301082, 4.0]];
+    let touching = before.chamfer_sides(&rim, 0.01, 0.3, ChamferSecond::Distance(0.15), [0.0, 0.0, 1.0]).unwrap();
+    shot(&touching, "chamfer_hollow_notch_touching_void");
+    let record = touching.to_native().unwrap();
+    solidcore_ops::record_check::validate(&record).unwrap();
+    let record_before = before.to_native().unwrap();
+    assert_eq!((record.regions.len(), record.shells.len()), (record_before.regions.len(), record_before.shells.len()));
+    // The notched body: the hollow less the notch's lens (Ø0.36 about a point on the Ø3 rim)
+    // over its 1.5 mm.
+    let (big, small, d) = (1.5f64, 0.18f64, 1.5f64);
+    let kite = ((-d + small + big) * (d + small - big) * (d - small + big) * (d + small + big)).sqrt() / 2.0;
+    let lens = small * small * ((d * d + small * small - big * big) / (2.0 * d * small)).det_acos()
+        + big * big * ((d * d + big * big - small * small) / (2.0 * d * big)).det_acos()
+        - kite;
+    let solid = std::f64::consts::PI * (big * big * 4.0 - 1.32 * 1.32 * 3.64);
+    assert_close(volume(&before), solid - 1.5 * lens, 1e-9, "notched hollow");
+    // The chamfer takes a 0.3 × 0.15 triangle round the rim: round a plain Ø3 rim that is
+    // 2π · 1.4 · 0.0225 (its centroid a third of 0.3 in); the notch swaps 0.36 mm of the rim
+    // for its own longer arc, within a few percent of that.
+    let ring = 2.0 * std::f64::consts::PI * 1.4 * 0.3 * 0.15 / 2.0;
+    let taken = volume(&before) - volume(&touching);
+    assert!((taken - ring).abs() < 0.05 * ring, "the chamfer took {taken}, a plain rim's {ring}");
 }
 
 #[test]
@@ -374,7 +521,7 @@ fn imprint_cuts_faces_where_a_tool_meets_them() {
 fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     let c = cube(20.0);
     let deg = std::f64::consts::PI / 180.0;
-    let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).tan() * 20.0;
+    let wedge = 0.5 * 20.0 * 20.0 * (5.0 * deg).det_tan() * 20.0;
     let side = [[20.0, 10.0, 10.0]];
     let up = [0.0, 0.0, 1.0];
     let leaned = c.draft(&side, 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap();
@@ -382,9 +529,41 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     let out = c.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((out.volume(ACC).unwrap() - (8000.0 + wedge)).abs() < 1e-6);
     // The top isn't parallel to the pull.
-    assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Unsupported);
+    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is not parallel to the pull"));
+    assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), across);
     assert_eq!(c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(), Error::Argument);
     assert_eq!(c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
+    assert_untouched(&c, 8000.0, [6, 12, 8]);
+}
+
+/// Draft and Offset Faces of a face given by its index give the body its point pick gives: the
+/// +x side leaned in 5° at the top, the top moved up 3 (8000 + 20 × 20 × 3). An index past the
+/// last face is an argument error.
+#[test]
+fn face_index_drafts_and_offsets_match_point_picks() {
+    use crate::PointClass::{Inside, Outside};
+    let c = cube(20.0);
+    let deg = std::f64::consts::PI / 180.0;
+    let up = [0.0, 0.0, 1.0];
+    let inside = c.face_points().unwrap();
+    let far = |axis: usize| inside.iter().position(|p| (p[axis] - 20.0).abs() < 1e-9).expect("a face at 20");
+    let (side, top) = (far(0), far(2));
+
+    let by_pt = c.draft(&[[20.0, 10.0, 10.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap();
+    let by_idx = c.draft_faces(&[side], [0.0; 3], up, up, 5.0 * deg).unwrap();
+    assert_close(volume(&by_idx), volume(&by_pt), 1e-9, "draft_faces");
+    assert_eq!(by_idx.counts().unwrap(), by_pt.counts().unwrap());
+    assert_eq!(by_idx.classify_point([19.5, 10.0, 19.5]).unwrap(), Outside);
+    assert_eq!(by_idx.classify_point([0.5, 10.0, 19.5]).unwrap(), Inside);
+
+    let by_pt = c.offset_faces(&[[10.0, 10.0, 20.0]], 0.1, 3.0).unwrap();
+    let by_idx = c.offset_faces_by_index(&[top], 3.0).unwrap();
+    assert_close(volume(&by_pt), 9200.0, 1e-9, "offset_faces");
+    assert_close(volume(&by_idx), 9200.0, 1e-9, "offset_faces_by_index");
+    assert_eq!(by_idx.classify_point([10.0, 10.0, 22.5]).unwrap(), Inside);
+
+    assert_eq!(c.draft_faces(&[6], [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
+    assert_eq!(c.offset_faces_by_index(&[6], 3.0).unwrap_err(), Error::Argument);
     assert_untouched(&c, 8000.0, [6, 12, 8]);
 }
 
@@ -417,4 +596,43 @@ fn a_setback_corner_left_open_returns_its_hole() {
     assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
     let refused = b.blend_setback(Blend::Round, &edges[..2], &[5.0; 2], &[[60.0, 40.0, 20.0]], &[8.0], 0.1);
     assert!(matches!(refused, Err(Error::CornerRefused { corner: 0 })), "{refused:?}");
+}
+
+#[test]
+fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
+    let c = cube(20.0);
+    let edge_mid = [10.0, 20.0, 20.0];
+    let (by_pt, d_pt) = c.blend_dropping(Blend::Round, Turn::Mitre, &[edge_mid], &[2.0], 0.1).unwrap();
+    let edge_idx = (0..12)
+        .find(|&i| {
+            let Ok((b, _)) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[i], &[2.0]) else { return false };
+            (volume(&b) - volume(&by_pt)).abs() < 1e-6 && b.classify_point([10.0, 19.5, 19.5]).ok() == Some(crate::PointClass::Outside)
+        })
+        .expect("an edge matching the top-front round");
+    let (by_idx, d_idx) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx], &[2.0]).unwrap();
+    assert_eq!(d_pt, d_idx);
+    assert_close(volume(&by_idx), volume(&by_pt), 1e-9, "blend_dropping_edges");
+
+    // Repeated index takes first size and propagates dropped flags per input slot.
+    let (dup, d_dup) = c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[edge_idx, edge_idx], &[2.0, 3.0]).unwrap();
+    assert_eq!(d_dup.len(), 2);
+    assert_close(volume(&dup), volume(&by_pt), 1e-9, "duplicate index takes first size");
+
+    let knots = [0.0, 0.0, 1.0, 1.0];
+    let var_pt = c.fillet_variable(edge_mid, 0.1, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    let var_idx = c.fillet_variable_edge(edge_idx, [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    assert_close(volume(&var_idx), volume(&var_pt), 1e-9, "fillet_variable_edge");
+    let chain_idx = c.fillet_variable_chain_edges(&[edge_idx], [0.0, 20.0, 20.0], 1, &knots, &[3.0, 1.0]).unwrap();
+    assert_close(volume(&chain_idx), volume(&var_pt), 1e-9, "fillet_variable_chain_edges");
+
+    let sides_pt = c.chamfer_sides(&[edge_mid], 0.1, 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    let sides_idx = c.chamfer_sides_edges(&[edge_idx], 5.0, ChamferSecond::Distance(2.0), [0.0, 0.0, 1.0]).unwrap();
+    assert_close(volume(&sides_idx), volume(&sides_pt), 1e-9, "chamfer_sides_edges");
+
+    assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[], &[]).err(), Some(Error::Argument));
+    assert_eq!(c.blend_dropping_edges(Blend::Round, Turn::Mitre, &[999], &[2.0]).err(), Some(Error::Argument));
+    assert_eq!(c.chamfer_sides_edges(&[], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.chamfer_sides_edges(&[999], 1.0, ChamferSecond::Distance(1.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
+    assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
 }

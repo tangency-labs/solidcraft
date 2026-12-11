@@ -4,11 +4,12 @@
 //! design, many sizes) can be checked across its whole range before it is trusted, and the
 //! report says what moved where, so a lost face or a flipped joint is found before a part is.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use super::CommandSpec;
 use crate::params::{bad, num, str_};
@@ -76,12 +77,16 @@ fn look(s: &Session) -> Look {
         }
     }
     // In its own part's frame: an origin that turns over on its part is a lost reference; a part
-    // the joints place anew is only its consequence.
-    let frame = |o: &solidcraft_doc::joints::JointOrigin| -> std::result::Result<Frame, String> {
-        let f = solidcraft_doc::joints::resolve_origin(&s.doc, &st, o).map_err(|e| e.to_string())?;
+    // the joints place anew is only its consequence. The bodies are grouped by component once for
+    // every origin, as the solver groups them.
+    let origins = solidcraft_doc::joints::OriginResolver::new(&s.doc, &st);
+    let frame = |o: &solidcraft_doc::joints::JointOrigin, joint: Option<&solidcraft_doc::joints::Joint>| -> std::result::Result<Frame, String> {
+        let f = origins.resolve(o).map_err(|e| e.to_string())?;
+        let f = joint.map_or(f, |j| j.offset_frame_a(f));
         Ok((Vec3::new(f[3][0], f[3][1], f[3][2]), Vec3::new(f[2][0], f[2][1], f[2][2])))
     };
-    let joints = s.doc.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| (j.id, (j.name.clone(), frame(&j.a), frame(&j.b)))).collect();
+    let joints =
+        s.doc.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| (j.id, (j.name.clone(), frame(&j.a, Some(j)), frame(&j.b, None)))).collect();
     let unsolved = if s.doc.assembly.joints.is_empty() {
         BTreeMap::new()
     } else {
@@ -101,7 +106,7 @@ fn look(s: &Session) -> Look {
 /// The angle between two directions, in degrees (none if either has no length).
 fn degrees(a: Vec3, b: Vec3) -> Option<f64> {
     let (a, b) = (a.normalized()?, b.normalized()?);
-    Some(a.dot(b).clamp(-1.0, 1.0).acos().to_degrees())
+    Some(a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees())
 }
 
 /// What changed from `base` (the design as it is) to `at` (at one value).
@@ -346,7 +351,3 @@ fn sweep(s: &mut Session, p: &Value) -> Result<Value> {
     summary.values = results.len();
     serde_json::to_value(ParameterSweep { parameter: name, results, summary, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "parameter_sweep_tests.rs"]
-mod tests;

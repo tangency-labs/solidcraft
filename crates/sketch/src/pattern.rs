@@ -1,7 +1,8 @@
 //! Stored parameters and stable entity ids for editing an existing sketch pattern.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec2;
 use solidcraft_geom::prelude::*;
 
 use crate::{ConstraintKind, Curve, CurveKind, Sketch, SketchError};
@@ -26,6 +27,123 @@ impl PatternAlignment {
             Self::Center => index.div_ceil(2) as f64,
         };
         if reversed { -value } else { value }
+    }
+}
+
+/// What a rectangular pattern direction is given, the rest worked out (#8523).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PatternDistance {
+    /// The count and the spacing between neighbours.
+    #[default]
+    CountSpacing,
+    /// The count and the extent from the first copy to the last: the spacing is the extent
+    /// divided by one less than the count.
+    CountExtent,
+    /// The spacing and the extent: as many evenly spaced copies as fit in the extent.
+    SpacingExtent,
+    /// The count and a list of spacings, used in turn and from the start again.
+    CountList,
+}
+
+impl PatternDistance {
+    pub fn is_default(&self) -> bool {
+        *self == Self::CountSpacing
+    }
+
+    /// The word the command and the design file use.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CountSpacing => "count_spacing",
+            Self::CountExtent => "count_extent",
+            Self::SpacingExtent => "spacing_extent",
+            Self::CountList => "count_list",
+        }
+    }
+
+    /// Read [`PatternDistance::as_str`]'s word.
+    pub fn from_word(word: &str) -> Option<Self> {
+        [Self::CountSpacing, Self::CountExtent, Self::SpacingExtent, Self::CountList].into_iter().find(|d| d.as_str() == word)
+    }
+
+    /// Whether the count is given (else worked out from the spacing and the extent).
+    pub fn uses_count(self) -> bool {
+        self != Self::SpacingExtent
+    }
+
+    /// Whether one spacing is given (else worked out from the count and the extent, or the
+    /// list's first).
+    pub fn uses_spacing(self) -> bool {
+        matches!(self, Self::CountSpacing | Self::SpacingExtent)
+    }
+
+    /// Whether an extent is given.
+    pub fn uses_extent(self) -> bool {
+        matches!(self, Self::CountExtent | Self::SpacingExtent)
+    }
+
+    /// Whether a list of spacings is given.
+    pub fn uses_list(self) -> bool {
+        self == Self::CountList
+    }
+}
+
+/// How one direction of a rectangular sketch pattern is set when it is not by count and spacing
+/// (#23878), as a solid Rectangular Pattern's direction is. The pattern's `count` and `spacing`
+/// always hold what the direction came to, so everything that reads them sees the copies as
+/// placed.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SketchPatternRow {
+    /// What the direction is given: the rest is worked out.
+    #[serde(default, skip_serializing_if = "PatternDistance::is_default")]
+    pub distance: PatternDistance,
+    /// The distance from the original to the last copy, a length expression. Kept when the distance
+    /// type doesn't use it, so switching back finds it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extent: Option<String>,
+    /// The gaps between neighbours going out from the original, length expressions used in turn
+    /// and from the start again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spacing_list: Vec<String>,
+    /// Spacing and extent: one more copy exactly at the extent's end when the spacing doesn't
+    /// divide it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copy_at_end: bool,
+    /// Where each slot stands along the direction, the original's (zero) first, when the gaps
+    /// are not all the spacing (a spacing list, a copy at the end). Empty: slot `i` stands at
+    /// the spacing times the alignment's multiplier.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub offsets: Vec<f64>,
+}
+
+impl SketchPatternRow {
+    /// Count and spacing with nothing else kept: what every pattern saved before #23878 has.
+    pub fn is_plain(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// The length expressions the row holds: its extent and its spacing list.
+    pub fn expressions(&self) -> impl Iterator<Item = &String> {
+        self.extent.iter().chain(&self.spacing_list)
+    }
+
+    /// [`SketchPatternRow::expressions`], to rewrite (a renamed parameter).
+    pub fn expressions_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        self.extent.iter_mut().chain(&mut self.spacing_list)
+    }
+
+    fn valid(&self, count: usize) -> bool {
+        let text = |e: &String| !e.trim().is_empty() && e.len() <= 4096;
+        self.spacing_list.len() <= 500
+            && self.expressions().all(text)
+            && (self.offsets.is_empty() || self.offsets.len() == count)
+            && self.offsets.iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD)
+            && self.offsets.first().is_none_or(|v| *v == 0.0)
+    }
+
+    /// Where slot `index` stands along the direction.
+    fn offset(&self, index: usize, spacing: f64, alignment: PatternAlignment, reversed: bool) -> f64 {
+        self.offsets.get(index).copied().unwrap_or_else(|| spacing * alignment.multiplier(index, reversed))
     }
 }
 
@@ -61,7 +179,49 @@ pub enum SketchPatternKind {
         reversed: bool,
         #[serde(default)]
         reversed2: bool,
+        /// How the first direction is set when not by count and spacing. Boxed: few patterns
+        /// have one, and the kind is copied and compared at every solve.
+        #[serde(default, skip_serializing_if = "SketchPatternRow::is_plain")]
+        row: Box<SketchPatternRow>,
+        /// The same for the second direction.
+        #[serde(default, skip_serializing_if = "SketchPatternRow::is_plain")]
+        row2: Box<SketchPatternRow>,
     },
+}
+
+impl SketchPatternKind {
+    /// The two directions' rows of a rectangular pattern.
+    pub fn rows(&self) -> Option<[&SketchPatternRow; 2]> {
+        match self {
+            Self::Rectangular { row, row2, .. } => Some([row.as_ref(), row2.as_ref()]),
+            Self::Circular { .. } => None,
+        }
+    }
+
+    /// The rows' length expressions with the name of the input each one is: `extent`,
+    /// `spacing_list`, and `extent2`, `spacing_list2` for the second direction.
+    pub fn row_inputs(&self) -> impl Iterator<Item = (&str, &String)> {
+        let names = [("extent", "spacing_list"), ("extent2", "spacing_list2")];
+        self.rows()
+            .into_iter()
+            .flatten()
+            .zip(names)
+            .flat_map(|(row, (extent, list))| row.extent.iter().map(move |e| (extent, e)).chain(row.spacing_list.iter().map(move |e| (list, e))))
+    }
+
+    /// The length expressions the rows hold, beside the pattern's `expressions`.
+    pub fn row_expressions(&self) -> impl Iterator<Item = &String> {
+        self.rows().into_iter().flatten().flat_map(SketchPatternRow::expressions)
+    }
+
+    /// [`SketchPatternKind::row_expressions`], to rewrite (a renamed parameter).
+    pub fn row_expressions_mut(&mut self) -> impl Iterator<Item = &mut String> {
+        let rows = match self {
+            Self::Rectangular { row, row2, .. } => Some([row.as_mut(), row2.as_mut()]),
+            Self::Circular { .. } => None,
+        };
+        rows.into_iter().flatten().flat_map(SketchPatternRow::expressions_mut)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -94,6 +254,11 @@ impl SketchPattern {
             return Err(SketchError::Invalid("circular pattern Quantity must be a whole number from 2 to 500".into()));
         }
         Ok(count as usize)
+    }
+
+    /// Whether an expression sets any of the pattern's inputs, so it follows the parameters.
+    pub fn has_expressions(&self) -> bool {
+        self.count_expression.is_some() || !self.expressions.is_empty() || self.kind.row_expressions().next().is_some()
     }
 
     pub fn contains(&self, entity: &str) -> bool {
@@ -140,7 +305,7 @@ impl Sketch {
                     return Err(SketchError::Invalid("pattern angle must be nonzero and at most 360 degrees".into()));
                 }
             }
-            SketchPatternKind::Rectangular { count, count2, spacing, spacing2, .. } => {
+            SketchPatternKind::Rectangular { count, count2, spacing, spacing2, row, row2, .. } => {
                 check_count(*count)?;
                 check_count(*count2)?;
                 if count.checked_mul(*count2).is_none_or(|n| n > 500) {
@@ -148,6 +313,9 @@ impl Sketch {
                 }
                 if ![spacing, spacing2].iter().all(|v| v.is_finite() && v.abs() <= crate::MAX_COORD) {
                     return Err(SketchError::Invalid("pattern spacing must be finite and in range".into()));
+                }
+                if !row.valid(*count) || !row2.valid(*count2) {
+                    return Err(SketchError::Invalid("invalid sketch pattern distance settings".into()));
                 }
             }
         }
@@ -226,7 +394,20 @@ impl Sketch {
                 }
                 instance
             } else {
-                let cs: Vec<_> = entity_ids.iter().filter_map(|id| self.curve_index(id)).collect();
+                let mut cs: Vec<_> = entity_ids.iter().filter_map(|id| self.curve_index(id)).collect();
+                let spline_ids: std::collections::BTreeSet<String> = cs
+                    .iter()
+                    .filter_map(|index| self.curves.get(*index))
+                    .filter(|curve| matches!(curve.kind, CurveKind::Spline { .. }))
+                    .map(|curve| curve.id.clone())
+                    .collect();
+                let helpers = self
+                    .curves
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, curve)| curve.spline_guide_owner().is_some_and(|parent| spline_ids.contains(parent)).then_some(index));
+                let mut seen: std::collections::BTreeSet<usize> = cs.iter().copied().collect();
+                cs.extend(helpers.filter(|index| seen.insert(*index)));
                 let ps: Vec<_> = entity_ids.iter().filter(|id| self.curve_index(id).is_none()).filter_map(|id| self.resolve_point(id)).collect();
                 let (made, map) = copy_through(self, &cs, &ps, &transform)?;
                 let mut cons = Vec::new();
@@ -278,7 +459,7 @@ impl Sketch {
                             let Some(seed) = self.point(p) else { continue };
                             let c = center.and_then(|c| self.point(c)).unwrap_or(Vec2::ZERO);
                             let d = seed - c;
-                            let (sin, cos) = angle.sin_cos();
+                            let (sin, cos) = angle.det_sin_cos();
                             if let Some(copy) = self.points.get_mut(q) {
                                 copy.pos = c + Vec2::new(d.x * cos - d.y * sin, d.x * sin + d.y * cos) + offset;
                             }
@@ -301,6 +482,17 @@ impl Sketch {
         }
         self.refresh_pattern_shapes();
     }
+    /// A trim or break that opens circle `ci` into arcs leaves it no radius of its own for a
+    /// pattern radius relation to follow, so the relations naming it go, and with them their
+    /// patterns' association, as a trimmed line copy's removed end breaks it (#27474). The
+    /// seed and every copy stay where they are as ordinary geometry.
+    pub fn release_pattern_radius(&mut self, ci: usize) {
+        let before = self.constraints.len();
+        self.constraints.retain(|c| !matches!(c.kind, ConstraintKind::PatternRadius { a, b } if a == ci || b == ci));
+        if self.constraints.len() != before {
+            self.prune_patterns();
+        }
+    }
     /// Deleting a seed, instance or relation breaks that pattern's association. Remaining
     /// geometry stays in the sketch, without stale metadata that could resurrect a deletion.
     pub fn prune_patterns(&mut self) {
@@ -310,7 +502,9 @@ impl Sketch {
         let curves: std::collections::HashSet<_> = self.curves.iter().map(|c| c.id.as_str()).collect();
         let points: std::collections::HashSet<_> = self.points.iter().map(|p| p.id.as_str()).collect();
         let constraint_ids: std::collections::HashSet<_> = self.constraints.iter().map(|c| c.id.as_str()).collect();
-        let retired: Vec<_> = self
+        // A set, since each pattern is looked up in it twice below. With a list, a design with
+        // many patterns to drop took minutes at every solve.
+        let retired: std::collections::HashSet<_> = self
             .patterns
             .iter()
             .filter(|pattern| {
@@ -329,7 +523,9 @@ impl Sketch {
         let constraints: std::collections::BTreeSet<_> =
             self.patterns.iter().filter(|p| retired.contains(&p.id)).flat_map(|p| &p.instances).flat_map(|i| i.constraints.iter().cloned()).collect();
         self.patterns.retain(|p| !retired.contains(&p.id));
-        self.constraints.retain(|c| !constraints.contains(&c.id));
+        self.constraints.retain(|c| {
+            !constraints.contains(&c.id) && !matches!(&c.kind, ConstraintKind::PatternSpacing { pattern, .. } if retired.contains(pattern))
+        });
     }
 
     /// Conic rho is an authored shape parameter rather than a solver unknown. Like its
@@ -386,10 +582,41 @@ impl Sketch {
         }
     }
 
+    /// The ids of the sketch's pattern relations (the constraints that keep a pattern copy
+    /// following its original), in order. Each call walks every constraint, so many lookups
+    /// belong in a set built from one call.
+    pub(crate) fn pattern_relation_ids(&self) -> impl Iterator<Item = &str> {
+        #[cfg(test)]
+        crate::tests::count_id_search();
+        self.constraints
+            .iter()
+            .filter(|c| matches!(c.kind, ConstraintKind::PatternPoint { .. } | ConstraintKind::PatternRadius { .. }))
+            .map(|c| c.id.as_str())
+    }
+
     pub fn validate_patterns(&self) -> Result<(), SketchError> {
-        if self.patterns.len() > crate::MAX_CONSTRAINTS {
+        if self.patterns.len() > crate::CEILING_CONSTRAINTS {
             return Err(SketchError::TooLarge);
         }
+        // The ids patterns and their copies may name, each index built once at its first use. A
+        // linear search per reference or per pattern cost references × ids comparisons, up to
+        // about 3e11 and many minutes per sketch for a hostile design file within the size
+        // limits, paid by everything that reads designs. Each curve id maps to its first curve,
+        // the one `curve_index` finds.
+        let curves = std::cell::LazyCell::new(|| {
+            let mut first = std::collections::HashMap::with_capacity(self.curves.len());
+            for curve in &self.curves {
+                first.entry(curve.id.as_str()).or_insert(curve);
+            }
+            first
+        });
+        let points = std::cell::LazyCell::new(|| self.points.iter().map(|p| p.id.as_str()).collect::<std::collections::HashSet<_>>());
+        let relations = std::cell::LazyCell::new(|| self.pattern_relation_ids().collect::<std::collections::HashSet<_>>());
+        // What `resolve_point` finds, a point id first, else `<curve>.<role>` on the first curve of that id.
+        let resolves = |r: &str| {
+            points.contains(r) || r.rsplit_once('.').is_some_and(|(id, role)| curves.get(id).is_some_and(|c| Self::curve_point(c, role).is_some()))
+        };
+        let line = |id: &str| curves.get(id).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
         let mut ids = std::collections::BTreeSet::new();
         for pattern in &self.patterns {
             if pattern.expressions.len() > 5
@@ -410,7 +637,7 @@ impl Sketch {
                 || pattern.id.len() > 512
                 || !ids.insert(&pattern.id)
                 || pattern.entities.is_empty()
-                || pattern.entities.len() > crate::MAX_CURVES + crate::MAX_POINTS
+                || pattern.entities.len() > crate::CEILING_CURVES + crate::CEILING_POINTS
                 || pattern.instances.len() >= 500
             {
                 return Err(SketchError::Invalid("invalid sketch pattern".into()));
@@ -419,10 +646,12 @@ impl Sketch {
             let finite = |v: f64| v.is_finite() && v.abs() <= crate::MAX_COORD;
             let valid = match &pattern.kind {
                 SketchPatternKind::Circular { count, angle, center, .. } => {
-                    valid_count(*count) && angle.is_finite() && angle.abs() > 1e-9 && angle.abs() <= 360.0 && self.resolve_point(center).is_some()
+                    valid_count(*count) && angle.is_finite() && angle.abs() > 1e-9 && angle.abs() <= 360.0 && resolves(center)
                 }
-                SketchPatternKind::Rectangular { count, count2, spacing, spacing2, dir, dir2, direction, direction2, .. } => {
+                SketchPatternKind::Rectangular { count, count2, spacing, spacing2, dir, dir2, direction, direction2, row, row2, .. } => {
                     valid_count(*count)
+                        && row.valid(*count)
+                        && row2.valid(*count2)
                         && valid_count(*count2)
                         && count.checked_mul(*count2).is_some_and(|n| n <= 500)
                         && finite(*spacing)
@@ -431,9 +660,7 @@ impl Sketch {
                         && finite(dir.y)
                         && (dir.len() - 1.0).abs() < 1e-6
                         && dir2.is_none_or(|d| finite(d.x) && finite(d.y) && (d.len() - 1.0).abs() < 1e-6)
-                        && direction.iter().chain(direction2).all(|id| {
-                            self.curve_index(id).is_some_and(|l| matches!(self.curves.get(l).map(|c| &c.kind), Some(CurveKind::Line { .. })))
-                        })
+                        && direction.iter().chain(direction2).all(|id| line(id))
                 }
             };
             if !valid {
@@ -454,21 +681,15 @@ impl Sketch {
                     || j >= n2
                     || (i == 0 && j == 0)
                     || !slots.insert(instance.index)
-                    || instance.points.len() > crate::MAX_POINTS
-                    || instance.curves.len() > crate::MAX_CURVES
-                    || instance.constraints.len() > crate::MAX_CONSTRAINTS
-                    || instance.curves.iter().any(|id| !valid_id(id) || self.curve_index(id).is_none())
+                    || instance.points.len() > crate::CEILING_POINTS
+                    || instance.curves.len() > crate::CEILING_CURVES
+                    || instance.constraints.len() > crate::CEILING_CONSTRAINTS
+                    || instance.curves.iter().any(|id| !valid_id(id) || !curves.contains_key(id.as_str()))
                     || instance
                         .points
                         .iter()
-                        .any(|(p, q)| !valid_id(p) || !valid_id(q) || self.point_index(p).is_none() || self.point_index(q).is_none())
-                    || instance.constraints.iter().any(|id| {
-                        !valid_id(id)
-                            || !self.constraints.iter().any(|c| {
-                                c.id == *id
-                                    && matches!(c.kind, crate::ConstraintKind::PatternPoint { .. } | crate::ConstraintKind::PatternRadius { .. })
-                            })
-                    })
+                        .any(|(p, q)| !valid_id(p) || !valid_id(q) || !points.contains(p.as_str()) || !points.contains(q.as_str()))
+                    || instance.constraints.iter().any(|id| !valid_id(id) || !relations.contains(id.as_str()))
                 {
                     return Err(SketchError::Invalid("invalid sketch pattern instance".into()));
                 }
@@ -486,14 +707,28 @@ impl Sketch {
 /// Keep sampled vector directions compatible with older designs, while picked lines are
 /// solver references. The default second direction follows the first line's perpendicular.
 fn linear_displacement(sk: &Sketch, kind: &SketchPatternKind, [i, j]: [usize; 2], fallback: Vec2) -> (Vec2, [Option<(usize, Vec2)>; 2]) {
-    let SketchPatternKind::Rectangular { dir, dir2, direction, direction2, spacing, spacing2, alignment, alignment2, reversed, reversed2, .. } = kind
+    let SketchPatternKind::Rectangular {
+        dir,
+        dir2,
+        direction,
+        direction2,
+        spacing,
+        spacing2,
+        alignment,
+        alignment2,
+        reversed,
+        reversed2,
+        row,
+        row2,
+        ..
+    } = kind
     else {
         return (fallback, [None; 2]);
     };
     let mut offset = Vec2::ZERO;
     let mut directions = [None; 2];
-    let d1 = *spacing * alignment.multiplier(i, *reversed);
-    let d2 = *spacing2 * alignment2.multiplier(j, *reversed2);
+    let d1 = row.offset(i, *spacing, *alignment, *reversed);
+    let d2 = row2.offset(j, *spacing2, *alignment2, *reversed2);
     if let Some(l) = direction.as_ref().and_then(|id| sk.curve_index(id)) {
         directions[0] = Some((l, Vec2::new(d1, if dir2.is_none() && direction2.is_none() { d2 } else { 0.0 })));
     } else {
@@ -529,7 +764,7 @@ fn involved_points(sk: &Sketch, cs: &[usize], ps: &[usize]) -> Vec<usize> {
 
 /// Copy seed curves and their points, returning curves and the original-to-copy point map.
 fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2) -> Result<(Vec<usize>, Vec<(usize, usize)>), SketchError> {
-    if sk.curves.len().saturating_add(cs.len()) > crate::MAX_CURVES {
+    if sk.curves.len().saturating_add(cs.len()) > crate::limits::max_curves() {
         return Err(crate::SketchError::TooLarge);
     }
     let pts = involved_points(sk, cs, ps);
@@ -540,23 +775,29 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
         map.push((*q, n));
     }
     let m = |q: usize| map.iter().find(|x| x.0 == q).map(|x| x.1).unwrap_or(q);
-    let mut made = Vec::new();
+    let mut clones = Vec::with_capacity(cs.len());
+    let mut curve_map = std::collections::BTreeMap::new();
     for c in cs {
         let Some(cu) = sk.curves.get(*c).cloned() else { continue };
         let mut kind = cu.kind.clone();
         kind.map_points(&m);
-        let prefix = match &kind {
-            CurveKind::Ellipse { .. } => "e",
-            CurveKind::Spline { .. } => "s",
-            CurveKind::Conic { .. } => "n",
-            CurveKind::Line { .. } => "l",
-            CurveKind::Circle { .. } => "c",
-            CurveKind::Arc { .. } => "a",
+        let prefix = if cu.spline_guide_owner().is_some() {
+            "h"
+        } else {
+            match &kind {
+                CurveKind::Ellipse { .. } => "e",
+                CurveKind::Spline { .. } => "s",
+                CurveKind::Conic { .. } => "n",
+                CurveKind::Line { .. } => "l",
+                CurveKind::Circle { .. } => "c",
+                CurveKind::Arc { .. } => "a",
+            }
         };
         let id = sk.fresh(prefix)?;
         // Copies retain the seed line's extent.
         let infinite = cu.infinite && matches!(kind, CurveKind::Line { .. });
-        sk.curves.push(Curve {
+        curve_map.insert(cu.id.clone(), id.clone());
+        clones.push(Curve {
             id,
             kind,
             construction: cu.construction,
@@ -565,7 +806,17 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
             centerline: false,
             fixed: false,
             infinite,
+            spline_handle_of: cu.spline_handle_of,
+            spline_control_polygon_of: cu.spline_control_polygon_of,
+            cut_from: None,
         });
+    }
+    let mut made = Vec::with_capacity(clones.len());
+    for mut copy in clones {
+        for parent in [&mut copy.spline_handle_of, &mut copy.spline_control_polygon_of].into_iter().flatten() {
+            *parent = curve_map.get(parent).cloned().ok_or_else(|| SketchError::Invalid("missing spline handle parent".into()))?;
+        }
+        sk.curves.push(copy);
         made.push(sk.curves.len() - 1);
     }
     Ok((made, map))
@@ -574,16 +825,283 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
 fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
     move |q: Vec2| {
         let d = q - c;
-        let (s, co) = ang.sin_cos();
+        let (s, co) = ang.det_sin_cos();
         c + Vec2::new(d.x * co - d.y * s, d.x * s + d.y * co)
     }
 }
 
 /// Each id's first index, as `position` finds it.
-fn first_index<'a>(ids: impl Iterator<Item = &'a str>) -> std::collections::HashMap<&'a str, usize> {
+pub(crate) fn first_index<'a>(ids: impl Iterator<Item = &'a str>) -> std::collections::HashMap<&'a str, usize> {
     let mut map = std::collections::HashMap::new();
     for (i, id) in ids.enumerate() {
         map.entry(id).or_insert(i);
     }
     map
+}
+
+/// A direction a driven pattern steps along, as the solve reads it.
+#[derive(Clone, Copy, Debug)]
+enum Way {
+    Fixed(Vec2),
+    Line(usize),
+    Across(usize),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Spacing {
+    /// The pair's steps are distances.
+    Given,
+    /// Measured by the pair at this index: its copy's step along the direction over its slot's.
+    Measured(usize),
+}
+
+/// A rectangular pattern with a driven spacing, as the solve reads it: each copy point its
+/// seed point moved by its slot's steps of each spacing. A driven spacing is one more unknown,
+/// measured by its first copy along that direction, which keeps only its row across it.
+#[derive(Clone, Debug)]
+pub(crate) struct DrivenPattern {
+    /// Seed point, copy point, and the copy's steps along each direction: a count of spacings
+    /// along a driven one, a distance along the other.
+    pairs: Vec<(usize, usize, f64, f64)>,
+    ways: [Way; 2],
+    spacing: [Spacing; 2],
+}
+
+type At<'a> = &'a dyn Fn(usize) -> Vec2;
+type LineAt<'a> = &'a dyn Fn(usize) -> (Vec2, Vec2);
+
+impl DrivenPattern {
+    fn units(&self, line: LineAt) -> [Vec2; 2] {
+        let unit = |way: Way| match way {
+            Way::Fixed(u) => u,
+            Way::Line(l) => {
+                let (a, b) = line(l);
+                (b - a).normalized().unwrap_or(Vec2::X)
+            }
+            Way::Across(l) => {
+                let (a, b) = line(l);
+                (b - a).normalized().unwrap_or(Vec2::X).perp()
+            }
+        };
+        [unit(self.ways[0]), unit(self.ways[1])]
+    }
+
+    fn spacings(&self, p: At, u: [Vec2; 2]) -> [f64; 2] {
+        let one = |k: usize| match self.spacing[k] {
+            Spacing::Given => 1.0,
+            Spacing::Measured(r) => {
+                let Some(&(a, b, m1, m2)) = self.pairs.get(r) else { return 0.0 };
+                let m = if k == 0 { m1 } else { m2 };
+                (p(b) - p(a)).dot(u[k]) / m
+            }
+        };
+        [one(0), one(1)]
+    }
+
+    /// The spacing of the second direction, or the first.
+    pub(crate) fn spacing(&self, second: bool, p: At, line: LineAt) -> f64 {
+        let u = self.units(line);
+        self.spacings(p, u)[usize::from(second)]
+    }
+
+    pub(crate) fn reads(&self) -> (Vec<usize>, Vec<usize>) {
+        let points = self.pairs.iter().flat_map(|(a, b, _, _)| [*a, *b]).collect();
+        let lines = self.ways.iter().filter_map(|w| match w {
+            Way::Line(l) | Way::Across(l) => Some(*l),
+            Way::Fixed(_) => None,
+        });
+        (points, lines.collect())
+    }
+
+    pub(crate) fn rows(&self, p: At, line: LineAt, out: &mut Vec<f64>) {
+        let u = self.units(line);
+        let s = self.spacings(p, u);
+        for (n, &(a, b, m1, m2)) in self.pairs.iter().enumerate() {
+            let delta = p(b) - p(a) - u[0] * (m1 * s[0]) - u[1] * (m2 * s[1]);
+            match self.spacing.iter().position(|x| matches!(x, Spacing::Measured(r) if *r == n)) {
+                Some(k) => out.push(delta.dot(u[k].perp())),
+                None => out.extend([delta.x, delta.y]),
+            }
+        }
+    }
+}
+
+impl Sketch {
+    /// Each rectangular pattern with a driven spacing, with the constraint indices of the
+    /// relations its block stands for.
+    pub(crate) fn driven_patterns(&self) -> Vec<(DrivenPattern, Vec<usize>)> {
+        let driven: Vec<(&str, bool)> = self
+            .constraints
+            .iter()
+            .filter_map(|c| match &c.kind {
+                ConstraintKind::PatternSpacing { pattern, second, .. } if c.driven => Some((pattern.as_str(), *second)),
+                _ => None,
+            })
+            .collect();
+        if driven.is_empty() {
+            return Vec::new();
+        }
+        self.patterns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, pattern)| {
+                let which = [false, true].map(|second| driven.contains(&(pattern.id.as_str(), second)));
+                if !which.contains(&true) {
+                    return None;
+                }
+                self.driven_pattern(index, which)
+            })
+            .collect()
+    }
+
+    /// Pattern `index` as a solve reads it, its spacings driven as `which` says: `None` unless it
+    /// is rectangular and each driven direction is set by count and spacing.
+    fn driven_pattern(&self, index: usize, which: [bool; 2]) -> Option<(DrivenPattern, Vec<usize>)> {
+        let pattern = self.patterns.get(index)?;
+        let SketchPatternKind::Rectangular {
+            dir,
+            dir2,
+            direction,
+            direction2,
+            spacing,
+            spacing2,
+            alignment,
+            alignment2,
+            reversed,
+            reversed2,
+            row,
+            row2,
+            ..
+        } = &pattern.kind
+        else {
+            return None;
+        };
+        for (driven, row) in which.iter().zip([row, row2]) {
+            if *driven && !(row.distance == PatternDistance::CountSpacing && row.offsets.is_empty()) {
+                return None;
+            }
+        }
+        let line = |id: &Option<String>| id.as_deref().and_then(|id| self.curve_index(id));
+        let (l1, l2) = (line(direction), line(direction2));
+        let follows = dir2.is_none() && direction2.is_none();
+        let first = match l1 {
+            Some(l) => Way::Line(l),
+            None => Way::Fixed(*dir),
+        };
+        let second = match (l2, l1, follows) {
+            (Some(l), _, _) => Way::Line(l),
+            (None, Some(l), true) => Way::Across(l),
+            (None, None, true) => Way::Fixed(dir.perp()),
+            (None, _, false) => Way::Fixed(dir2.unwrap_or(Vec2::ZERO)),
+        };
+        let ids: std::collections::HashMap<&str, usize> = self.constraints.iter().enumerate().map(|(i, c)| (c.id.as_str(), i)).collect();
+        let mut pairs = Vec::new();
+        let mut relations = Vec::new();
+        let mut reference = [None, None];
+        let step = |driven: bool, row: &SketchPatternRow, k: usize, spacing: f64, alignment: PatternAlignment, reversed: bool| {
+            if driven { alignment.multiplier(k, reversed) } else { row.offset(k, spacing, alignment, reversed) }
+        };
+        for instance in &pattern.instances {
+            let [i, j] = instance.index;
+            let steps = (step(which[0], row, i, *spacing, *alignment, *reversed), step(which[1], row2, j, *spacing2, *alignment2, *reversed2));
+            for cid in &instance.constraints {
+                let Some(&ci) = ids.get(cid.as_str()) else { continue };
+                let Some(ConstraintKind::PatternPoint { p, q, .. }) = self.constraints.get(ci).map(|c| &c.kind) else { continue };
+                let (p, q) = (*p, *q);
+                relations.push(ci);
+                if reference[0].is_none() && j == 0 && steps.0 != 0.0 {
+                    reference[0] = Some(pairs.len());
+                } else if reference[1].is_none() && i == 0 && steps.1 != 0.0 {
+                    reference[1] = Some(pairs.len());
+                }
+                pairs.push((p, q, steps.0, steps.1));
+            }
+        }
+        let measured = |driven: bool, r: Option<usize>| if driven { r.map(Spacing::Measured) } else { Some(Spacing::Given) };
+        let spacing = [measured(which[0], reference[0])?, measured(which[1], reference[1])?];
+        Some((DrivenPattern { pairs, ways: [first, second], spacing }, relations))
+    }
+}
+
+impl Sketch {
+    /// The spacing dimensions, as (pattern index, second, value, driven).
+    fn spacing_dimensions(&self) -> Vec<(usize, bool, f64, bool)> {
+        self.constraints
+            .iter()
+            .filter_map(|c| match &c.kind {
+                ConstraintKind::PatternSpacing { pattern, second, value } => {
+                    Some((self.patterns.iter().position(|p| p.id == *pattern)?, *second, *value, c.driven))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Set each pattern's spacings from their driving dimensions, and refuse a driven one the
+    /// solve can't find.
+    pub fn refresh_pattern_spacings(&mut self) -> Result<(), SketchError> {
+        for (index, second, value, driven) in self.spacing_dimensions() {
+            if driven {
+                let which = [!second, second];
+                if self.driven_pattern(index, which).is_none() {
+                    return Err(SketchError::Invalid("only a rectangular pattern set by count and spacing can have a driven spacing".into()));
+                }
+                continue;
+            }
+            let Some(mut kind) = self.patterns.get(index).map(|p| p.kind.clone()) else { continue };
+            if let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &mut kind {
+                let slot = if second { spacing2 } else { spacing };
+                if *slot == value {
+                    continue;
+                }
+                *slot = value;
+            }
+            self.update_pattern(index, kind)?;
+        }
+        Ok(())
+    }
+
+    /// A driven spacing's measured value, as the pattern's own, its relations restated at it.
+    pub(crate) fn keep_driven_spacings(&mut self) {
+        for (index, second, value, driven) in self.spacing_dimensions() {
+            if !driven || !value.is_finite() || value.abs() > crate::MAX_COORD {
+                continue;
+            }
+            let Some(pattern) = self.patterns.get_mut(index) else { continue };
+            if let SketchPatternKind::Rectangular { spacing, spacing2, .. } = &mut pattern.kind {
+                *if second { spacing2 } else { spacing } = value;
+            }
+            let Some(pattern) = self.patterns.get(index).cloned() else { continue };
+            let ids: std::collections::HashMap<String, usize> = self.constraints.iter().enumerate().map(|(i, c)| (c.id.clone(), i)).collect();
+            for instance in &pattern.instances {
+                let (offset, directions) = linear_displacement(self, &pattern.kind, instance.index, Vec2::ZERO);
+                for cid in &instance.constraints {
+                    if let Some(c) = ids.get(cid).and_then(|i| self.constraints.get_mut(*i))
+                        && let ConstraintKind::PatternPoint { offset: o, directions: d, .. } = &mut c.kind
+                    {
+                        *o = offset;
+                        *d = directions;
+                    }
+                }
+            }
+        }
+    }
+
+    /// What a spacing dimension of pattern `id` measures, while it is driven.
+    pub(crate) fn measured_spacing(&self, id: &str, second: bool, p: At, line: LineAt) -> Option<f64> {
+        let index = self.patterns.iter().position(|x| x.id == id)?;
+        let (pattern, _) = self.driven_pattern(index, [!second, second])?;
+        matches!(pattern.spacing[usize::from(second)], Spacing::Measured(_)).then(|| pattern.spacing(second, p, line))
+    }
+}
+
+impl Sketch {
+    /// Where a spacing dimension of pattern `id` runs: from the seed's first point to its copy
+    /// one step along the direction.
+    pub fn pattern_spacing_points(&self, id: &str, second: bool) -> Option<(Vec2, Vec2)> {
+        let pattern = self.patterns.iter().find(|p| p.id == id)?;
+        let slot = if second { [0, 1] } else { [1, 0] };
+        let (seed, copy) = pattern.instances.iter().find(|i| i.index == slot)?.points.first()?;
+        Some((self.point(self.resolve_point(seed)?)?, self.point(self.resolve_point(copy)?)?))
+    }
 }

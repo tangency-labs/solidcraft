@@ -1,7 +1,8 @@
 use super::build_scene;
 use crate::{Services, SolveApp};
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
+use solidcraft_engine::geom::{Vec2Geom as _, Vec3Geom as _};
 use solidcraft_engine::{Session, doc, kernel};
 
 #[test]
@@ -36,7 +37,7 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 assert!(remainder.is_empty());
                 let halo = super::c4(tokens.sketch_halo);
                 let halo_count = lines.iter().filter(|line| line_color(&scene, *line) == halo).count();
-                crate::prefs::set(&mut app, &json!({"sketch_halo": false})).unwrap();
+                crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
                 assert_ne!(super::sketch_scene_key(&app, &projection), enabled_key, "changing the preference rebuilds the sketch scene");
                 let disabled = super::build_sketch_scene(&app, &projection);
                 let disabled_bytes = if finished { &disabled.lines } else { &disabled.overlay };
@@ -78,22 +79,201 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
     solidcraft_theme::set_vision(original_vision);
 }
 
+/// With a component active, a finished sketch of another component is drawn faded, in the colour
+/// its bodies fade to; the active component's own sketch keeps its colour. With the design itself
+/// active, or with the preference off (the old look), nothing fades (#12896).
+#[test]
+fn sketches_of_other_components_fade_while_a_component_is_active() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_a = app.run("sketch.create", json!({"plane": "XY", "name": "In A"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_b = app.run("sketch.create", json!({"plane": "XY", "name": "In B"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.line", json!({"points": [[0, 20], [10, 20]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(app.session.active_component, b);
+    assert!(app.preferences.fade_other_component_sketches, "on by default");
+
+    let faded = |app: &SolveApp, sketch: u64| super::outside_work(app, super::WorkItem::Sketch(sketch));
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let finished = super::c4(solidcraft_theme::Tokens::get().sketch_fixed);
+    let greyed = super::faded_colour(finished);
+    assert_eq!(greyed[..3], finished[..3], "faded keeps the theme's hue");
+    assert!(greyed[3] < finished[3], "and is faint");
+    // Lines in the finished colour and in the faded one.
+    let counts = |app: &SolveApp| {
+        let scene = super::build_sketch_scene(app, &super::projection(app, rect));
+        let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+        (count(finished), count(greyed))
+    };
+
+    assert!(faded(&app, sketch_a) && !faded(&app, sketch_b));
+    let (full, faint) = counts(&app);
+    assert!(full > 0 && faint > 0, "B's sketch in its colour, A's faded: {full} and {faint}");
+
+    let projection = super::projection(&app, rect);
+    let key = super::sketch_scene_key(&app, &projection);
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": false})).unwrap();
+    assert_ne!(super::sketch_scene_key(&app, &projection), key, "changing the preference rebuilds the sketch scene");
+    assert!(!faded(&app, sketch_a));
+    assert_eq!(counts(&app), (full + faint, 0), "off: every sketch in its own colour, as before");
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": true})).unwrap();
+
+    app.run("component.activate", json!({"component": a})).unwrap();
+    assert!(!faded(&app, sketch_a) && faded(&app, sketch_b), "the fade follows the active component");
+
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert!(!faded(&app, sketch_a) && !faded(&app, sketch_b));
+    assert_eq!(counts(&app), (full + faint, 0), "with the design itself active nothing fades");
+}
+
+/// A finished sketch of nothing but points fades with its component too: with B active, the
+/// points of A's sketch are drawn in the faded sketch colour and B's in full; with the preference
+/// off, or the design itself active, every point keeps the sketch colour (#12896 review).
+#[test]
+fn standalone_points_of_other_components_fade_while_a_component_is_active() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_a = app.run("sketch.create", json!({"plane": "XY", "name": "Points in A"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point": [5, 4]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    let sketch_b = app.run("sketch.create", json!({"plane": "XY", "name": "Points in B"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point": [5, 24]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(app.session.active_component, b);
+
+    let points = super::standalone_sketch_points(&app);
+    for sketch in [sketch_a, sketch_b] {
+        assert_eq!(points.iter().filter(|(s, _)| *s == sketch).count(), 1, "one point per sketch: {points:?}");
+    }
+    let full = solidcraft_theme::Tokens::get().sketch;
+    let faint = super::faded_colour(super::c4(full));
+    let colour = |app: &SolveApp, sketch: u64| super::standalone_point_colour(app, sketch);
+    assert_eq!(colour(&app, sketch_a), faint, "A's point fades");
+    assert_eq!(colour(&app, sketch_b), super::c4(full), "B's point keeps the sketch colour");
+
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": false})).unwrap();
+    assert_eq!(colour(&app, sketch_a), super::c4(full), "off: as before");
+    crate::prefs::set(&mut app, &json!({"fade_other_component_sketches": true})).unwrap();
+
+    app.run("component.activate", json!({"component": a})).unwrap();
+    assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), faint), "the fade follows the active component");
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    assert_eq!((colour(&app, sketch_a), colour(&app, sketch_b)), (super::c4(full), super::c4(full)));
+}
+
+/// Drawing on another component's body keeps that body lit (#12896, #27654). While a sketch of
+/// the active component is edited on a face of B's box, the box is not faded, though it lies
+/// outside the active component. After the sketch is finished it stays lit while that sketch is
+/// still drawn: the sketch fill is see-through, so a faded face under it would make the sketch
+/// look faded. Hiding the sketch lets the box fade with the rest of B.
+#[test]
+fn the_body_a_sketch_is_drawn_on_stays_lit_while_the_sketch_is_edited() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name": "B"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    let a = app.run("component.create", json!({"name": "A"})).unwrap()["component"].as_u64().unwrap();
+    assert_eq!(app.session.active_component, a);
+    let base = |app: &SolveApp| {
+        let world = app.session.world_state().unwrap();
+        let body = world.bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+        super::body_faded(app, &body, &super::active_body_names(app))
+    };
+    assert!(base(&app), "B's box lies outside the active component A");
+
+    let sketch = app.run("sketch.create", json!({"plane": {"face": [10, 10, 10]}, "name": "On B", "project_edges": false})).unwrap()["sketch"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(crate::sketch_view::active_sketch(&app), Some(sketch));
+    assert!(!base(&app), "the body being drawn on stays lit");
+    assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "and so does the sketch being edited");
+
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert!(!base(&app), "finished, the box the sketch sits on stays lit so the profile does not look faded");
+    assert!(!super::outside_work(&app, super::WorkItem::Sketch(sketch)), "A's own sketch never fades while A is active");
+    let body = app.session.world_state().unwrap().bodies.iter().find(|b| b.name == "Base").cloned().expect("B's box");
+    assert!(
+        super::body_out_of_scope(&app, &body, &super::active_body_names(&app)),
+        "a click or a drag still leaves the other part's box out of the selection"
+    );
+    let index = app.session.doc.feature_index(sketch).expect("the sketch is in the history");
+    app.run("timeline.roll_to", json!({"position": index})).unwrap();
+    assert!(base(&app), "rolled back before the sketch, the box fades because the sketch is not drawn");
+    app.run("timeline.roll_to", json!({})).unwrap();
+    assert!(!base(&app), "moving the history forward shows the sketch and lights the box again");
+    app.session.visibility.hidden_sketches.push(sketch);
+    assert!(base(&app), "hiding the sketch lets B's box fade again");
+}
+
+/// With two placements of B, drawing on the second one's box keeps that box lit and leaves the
+/// first placement's box faded: the host is the placement the sketch sits on, not every body
+/// with its definition name (#12896 review).
+#[test]
+fn only_the_placement_a_sketch_is_drawn_on_stays_lit() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let b = app.run("component.create", json!({"name": "B"})).unwrap()["component"].as_u64().unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Base"})).unwrap();
+    app.run("component.activate", json!({"component": 0})).unwrap();
+    app.run("occurrence.copy", json!({"component": b, "translate": [40, 0, 0]})).unwrap();
+    app.run("component.create", json!({"name": "A"})).unwrap();
+    // B's two boxes, the first at x 0..20 and the copy at x 40..60, each faded or not.
+    let boxes = |app: &SolveApp| {
+        let world = app.session.world_state().unwrap();
+        let active = super::active_body_names(app);
+        let mut found: Vec<(f64, bool)> = world
+            .bodies
+            .iter()
+            .filter(|body| body.definition_name() == "Base")
+            .map(|body| (body.mesh_bounds().min.x, super::body_faded(app, body, &active)))
+            .collect();
+        found.sort_by(|l, r| l.0.total_cmp(&r.0));
+        found.into_iter().map(|(_, faded)| faded).collect::<Vec<_>>()
+    };
+    assert_eq!(boxes(&app), [true, true], "both of B's boxes lie outside the active component A");
+
+    app.run("sketch.create", json!({"plane": {"face": [50, 10, 10]}, "name": "On the copy", "project_edges": false})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "only the copy being drawn on is lit");
+    app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(boxes(&app), [true, false], "the finished sketch keeps only its own copy lit");
+}
+
 #[test]
 fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
     let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))
         .unwrap()
         .with_color(Some([0.2, 0.6, 0.8]))
-        .with_paint(Some(kernel::Paint { opacity: 0.4, faces: Vec::new() }));
+        .with_paint(Some(kernel::Paint { opacity: 0.4, faces: Vec::new(), name: None, layer: None }));
     let step =
         kernel::step_export_bodies(&[kernel::ExportBody { name: "Imported glass".into(), body: &body, color: body.color() }], &Default::default())
             .unwrap();
     let mut document = doc::Document::default();
     let component = document.add_component(Some("Imported part"), 0).unwrap();
     let feature = document
-        .add_feature(doc::FeatureKind::Import { file: "glass.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new() }, None)
+        .add_feature(
+            doc::FeatureKind::Import {
+                file: "glass.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
+            None,
+        )
         .unwrap();
     document.features.iter_mut().find(|f| f.id == feature).unwrap().component = component;
-    let mut session = Session::new(document);
+    let mut session = solidcraft_engine_app::session_new(document);
     let source = session.model.state().bodies[0].name.clone();
     assert!((session.doc.model_body_opacity(&session.model.state().bodies[0]) - 0.4).abs() < 1e-6);
     session.execute("occurrence.copy", &json!({"component":component,"translate":[30,0,0]})).unwrap();
@@ -132,7 +312,7 @@ fn placed_step_body_uses_imported_opacity_until_a_design_look_overrides_it() {
 
 /// The colour of a built triangle vertex: its palette index resolves through the scene.
 fn vertex_color(scene: &crate::gpu::GpuScene, v: &[u8]) -> [u8; 4] {
-    let index = v.get(crate::gpu::TRI_SIZE - 4..crate::gpu::TRI_SIZE).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
+    let index = v.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
     scene.palette.get(crate::gpu::PaletteIndex(index)).unwrap_or([0; 4])
 }
 
@@ -140,6 +320,36 @@ fn vertex_color(scene: &crate::gpu::GpuScene, v: &[u8]) -> [u8; 4] {
 fn line_color(scene: &crate::gpu::GpuScene, line: &[u8]) -> [u8; 4] {
     let index = line.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
     scene.palette.get(crate::gpu::PaletteIndex(index)).unwrap_or([0; 4])
+}
+
+#[test]
+fn projected_centerline_has_the_same_dashes_and_dots_as_a_drawn_centerline() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("sketch.create", json!({"plane":"XY","name":"Guide"})).unwrap();
+    app.run("sketch.line", json!({"points":[[0,0],[40,0]],"ids":["guide"]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","offset":5})).unwrap();
+    let linked = app.run("sketch.project", json!({"refs":[{"sketch":"Guide","curve":"guide"}]})).unwrap()["links"][0]["curves"][0].clone();
+    app.run("sketch.line", json!({"points":[[0,10],[40,10]],"ids":["drawn"],"infer":false})).unwrap();
+    app.run("sketch.centerline", json!({"curves":[linked,"drawn"],"value":true})).unwrap();
+
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+    // Both lines span the same x coordinates. Compare the start and end of every painted stroke.
+    let spans = |color| {
+        scene
+            .overlay
+            .as_chunks::<{ crate::gpu::LINE_SIZE }>()
+            .0
+            .iter()
+            .filter(|line| line_color(&scene, &line[..]) == super::c4(color))
+            .map(|line| (f32::from_le_bytes(line[0..4].try_into().unwrap()), f32::from_le_bytes(line[12..16].try_into().unwrap())))
+            .collect::<Vec<_>>()
+    };
+    let tokens = solidcraft_theme::Tokens::get();
+    let drawn = spans(tokens.sketch_centerline);
+    assert!(drawn.len() >= 2 && drawn[0].1 - drawn[0].0 > drawn[1].1 - drawn[1].0, "expected a dash followed by a dot: {drawn:?}");
+    assert_eq!(spans(tokens.sketch_projected), drawn);
 }
 
 /// The first vertex's palette index and its colour.
@@ -154,9 +364,12 @@ fn selection_does_not_rebuild_the_model_scene() {
     h.app.home.open = false;
     h.app.ui.ground_shadow = false;
     h.app.set_origin_shown(false);
+    // Refinement follows the wall clock and changes the scene once the camera has rested
+    // (`camera_rested`): this checks what a selection changes, against fixed display geometry.
+    h.app.viewport.suspend_refinement = true;
     h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
     h.app.viewport.gpu =
-        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false });
+        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
     h.frame();
     let key = h.app.viewport.key;
     let highlight = h.app.viewport.hl_key;
@@ -164,10 +377,85 @@ fn selection_does_not_rebuild_the_model_scene() {
     let _ = h.app.viewport.slot.lock().unwrap().take();
     let name = h.app.session.world_state().unwrap().bodies[0].name.clone();
     h.app.session.selection = vec![solidcraft_engine::Sel::Body { name }];
+    camera_rested(&mut h.app);
     h.frame();
     assert_eq!(h.app.viewport.key, key, "a selection does not change the model scene key");
     assert!(h.app.viewport.slot.lock().unwrap().is_none(), "and does not rebuild it");
     assert_ne!(h.app.viewport.hl_key, highlight, "the highlight scene does rebuild");
+}
+
+/// What a busy test run does between two frames: the camera has stood still for longer than
+/// display refinement waits ([`super::REFINE_STILL_MS`] of wall time), so the next frame chooses
+/// the bodies' refinements and edge steps, which change the model scene's key.
+fn camera_rested(app: &mut SolveApp) {
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+}
+
+/// The model and highlight scenes follow the display quality this window draws at, not the
+/// process-wide level: another window in the process (every other test's, on a busy test run)
+/// setting its own level inside this window's frame rebuilt the scenes with nothing changed here.
+#[test]
+fn scene_keys_follow_this_windows_display_quality_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::DisplayQuality;
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.ui.ground_shadow = false;
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
+    h.app.viewport.gpu =
+        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: true, oit: false, edges: false });
+    // Only the display quality changes the keys here, not the wall clock (see `camera_rested`).
+    h.app.viewport.suspend_refinement = true;
+    h.frame();
+    let keys = |h: &crate::scenario::Harness| (h.app.viewport.key, h.app.viewport.hl_key);
+    let before = keys(&h);
+    let _ = h.app.viewport.slot.lock().unwrap().take();
+    {
+        let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Fine);
+        h.frame();
+    }
+    assert_eq!(keys(&h), before, "another window's display quality does not change this window's scene keys");
+    assert!(h.app.viewport.slot.lock().unwrap().is_none(), "and does not rebuild the model scene");
+    // This window's own quality still does.
+    h.app.preferences.display_quality = "fine".into();
+    {
+        let _other = crate::dialogs::other_window_draws_at(DisplayQuality::Normal);
+        h.frame();
+    }
+    assert_ne!(keys(&h).0, before.0, "this window's display quality rebuilds its model scene");
+    assert_ne!(keys(&h).1, before.1, "and its highlight scene");
+}
+
+/// Isocurve Analysis draws its curves at the display quality this window draws at, as the scene
+/// key says (#152): another window in the process setting its own level changed how finely the
+/// curves were drawn with the key unchanged, so a cached scene and a rebuilt one disagreed.
+#[test]
+fn isocurves_are_drawn_at_this_windows_display_quality_while_another_window_draws_at_its_own() {
+    use solidcraft_engine::doc::display_quality::{DisplayQuality, current, set_current};
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.viewport.suspend_refinement = true;
+    h.app.preferences.display_quality = "coarse".into();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 30})).unwrap();
+    h.app.run("inspect.isocurve", json!({"faces": [[10, 0, 15]]})).unwrap();
+    h.frame();
+    assert_eq!(crate::prefs::drawn_quality(&h.app), DisplayQuality::Coarse);
+    let segments = |app: &SolveApp| {
+        let mut scene = crate::gpu::GpuScene::default();
+        super::isocurves(&mut scene, app);
+        scene.lines.len() / crate::gpu::LINE_SIZE
+    };
+    let (before, key) = (segments(&h.app), super::scene_key(&h.app));
+    assert!(before > 0, "the cylinder's side shows its isocurves");
+    let level = current();
+    let other = crate::dialogs::other_window_draws_at(DisplayQuality::Ultra);
+    crate::dialogs::another_window_sets_quality();
+    let after = segments(&h.app);
+    let key_after = super::scene_key(&h.app);
+    drop(other);
+    set_current(level);
+    assert_eq!(key_after, key, "another window's display quality does not change this window's scene key");
+    assert_eq!(after, before, "nor how finely this window draws its isocurves");
 }
 
 #[test]
@@ -264,8 +552,14 @@ fn appearance_edits_upload_palette_rows_only() {
     let mut app = SolveApp::new(Session::default(), Services::default());
     app.ui.ground_shadow = false;
     app.set_origin_shown(false);
-    app.viewport.gpu =
-        Some(crate::gpu::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false });
+    app.viewport.gpu = Some(crate::gpu::GpuTarget {
+        format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+        depth: None,
+        samples: 1,
+        tess: false,
+        oit: false,
+        edges: false,
+    });
     app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
     app.fit_view();
     let name = app.session.world_state().unwrap().bodies[0].name.clone();
@@ -290,6 +584,94 @@ fn appearance_edits_upload_palette_rows_only() {
     let glass = draw(&app);
     assert_eq!(glass.geometry, 0, "a see-through body's colour edit uploads no geometry: {glass:?}");
     assert!(glass.palette > 0, "it writes the palette: {glass:?}");
+}
+
+/// A part placed many times goes to the GPU once: drawn indirectly, its triangles are uploaded
+/// to the indirect draws' buffer alone, not to buffers of their own as well, and its shared
+/// edges (where the device draws them) to the edges' buffer; a scene adding a part that fits
+/// the buffers' room uploads that part's triangles and edges alone, not again every part before
+/// it (a design being opened adds parts at every scene); and the same parts again upload none,
+/// nor a highlight lighting a placement's edges. Every placement is drawn each time. Skipped
+/// without a GPU adapter.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_placed_parts_triangles_and_edges_are_uploaded_once_and_a_part_added_alone_after() {
+    const SIZE: u32 = 64;
+    let Some(mut frames) = crate::gpu::OffscreenFrames::new(SIZE, false) else {
+        eprintln!("skipping: no GPU adapter");
+        return;
+    };
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.viewport.gpu = frames.target();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "operation": "new"})).unwrap();
+    app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [30, 0, 0]})).unwrap();
+    app.fit_view();
+    // The cylinder first: the buffers made for it have room for half as much again, which the
+    // box added after fits in (a part that does not fit makes them again, with every part).
+    let meshes: Vec<_> = app.session.model.state().bodies.iter().rev().map(|b| std::sync::Arc::new(crate::gpu::SharedTris::new(&b.mesh()))).collect();
+    assert_eq!(meshes.len(), 2, "a cylinder and a box");
+    assert!(meshes[1].vertices.len() * 2 < meshes[0].vertices.len(), "the box is the smaller");
+    let with_edges = frames.target().is_some_and(|t| t.edges);
+    let edges: Vec<_> = app
+        .session
+        .model
+        .state()
+        .bodies
+        .iter()
+        .rev()
+        .map(|b| std::sync::Arc::new(solidcraft_viewport_gpu::view::SharedEdges::new(&b.mesh(), |_| true, Vec::new())))
+        .collect();
+    let edge_bytes = |k: usize| if with_edges { edges[k].levels.iter().map(|(r, _)| r.len() as u64).sum() } else { 0 };
+    let bytes = |k: usize| (meshes[k].vertices.len() + meshes[k].indices.len() * 4) as u64 + edge_bytes(k);
+    // Each part placed three times, close together (all in view).
+    let scene = |parts: usize| {
+        let mut sc = crate::gpu::GpuScene::default();
+        let red = sc.color([200, 30, 30, 255]);
+        for (k, tris) in meshes.iter().take(parts).enumerate() {
+            let mut inst = solidcraft_viewport_gpu::view::InstancedMesh {
+                key: k as u64 + 1,
+                tris: tris.clone(),
+                instances: Vec::new(),
+                look: solidcraft_viewport_gpu::view::InstanceLook::Opaque,
+                levels: Vec::new(),
+                closed: true,
+                edges: with_edges.then(|| edges[k].clone()),
+            };
+            for i in 0..3 {
+                inst.place([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.5 * i as f32], [0.0, 0.0, 1.0, 0.0]], red);
+            }
+            sc.instanced.push(inst);
+        }
+        sc
+    };
+    let none: crate::gpu::SceneSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let mut key = 0;
+    let mut draw = |parts: usize| {
+        key += 1;
+        let slot: crate::gpu::SceneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(scene(parts))));
+        frames.frame(crate::scale_tests::view_frame(&app, SIZE, (key, &slot), (0, &none)));
+        (frames.uploads(), frames.stats().triangles)
+    };
+    let drawn = |parts: usize| meshes.iter().take(parts).map(|t| 3 * (t.indices.len() as u64 / 3)).sum::<u64>();
+    let (one, triangles) = draw(1);
+    assert_eq!(one.geometry, bytes(0), "the first part's triangles and edges, once");
+    assert_eq!(triangles, drawn(1), "its three placements are drawn");
+    let (two, triangles) = draw(2);
+    assert_eq!(two.geometry, bytes(1), "the part added alone");
+    assert_eq!(triangles, drawn(2), "every placement of both parts is drawn");
+    let (again, triangles) = draw(2);
+    assert_eq!(again.geometry, 0, "the same parts upload no triangles or edges");
+    assert_eq!(triangles, drawn(2), "and are drawn as before");
+    // A placement lit (hovered or selected) draws its edges again from the model's segment
+    // buffer: the highlight uploads none of them.
+    if with_edges {
+        let lit = crate::gpu::GpuScene { lit_instanced_edges: scene(1).instanced, ..Default::default() };
+        let lit: crate::gpu::SceneSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(lit)));
+        frames.frame(crate::scale_tests::view_frame(&app, SIZE, (key, &none), (1, &lit)));
+        assert_eq!(frames.highlight_uploads().geometry, 0, "a lit part's edges are the model's");
+    }
 }
 
 /// A body out of the view is left out of its block's draws: two boxes far apart, drawn with
@@ -326,7 +708,7 @@ fn bodies_out_of_the_view_are_not_drawn() {
     frames.frame(crate::scale_tests::view_frame(&app, SIZE, (1, &slot), (0, &none)));
     let both = frames.stats().triangles;
     assert_eq!(both, near + far, "both boxes in view");
-    app.cam.target = solidcore_record::Vec3::new(5.0, 5.0, 5.0);
+    app.cam.target = cad_values::Vec3::new(5.0, 5.0, 5.0);
     app.cam.distance = 40.0;
     frames.frame(crate::scale_tests::view_frame(&app, SIZE, (1, &slot), (0, &none)));
     assert_eq!(frames.stats().triangles, near, "the far box is not drawn");
@@ -343,9 +725,12 @@ fn theme_switches_refresh_cached_viewport_colours_without_remeshing() {
     h.app.home.open = false;
     h.app.ui.ground_shadow = false;
     h.app.set_origin_shown(false);
+    // Refinement follows the wall clock and changes the scene once the camera has rested
+    // (`camera_rested`): this checks what a theme changes, against fixed display geometry.
+    h.app.viewport.suspend_refinement = true;
     h.app.run("solid.box", json!({"length": 20, "width": 15, "height": 10})).unwrap();
     h.app.viewport.gpu =
-        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false });
+        Some(super::GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
     let body = crate::open_meshing::session_world(&h.app.session).bodies[0].name.clone();
     h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: body.clone() }];
     h.frame();
@@ -370,6 +755,7 @@ fn theme_switches_refresh_cached_viewport_colours_without_remeshing() {
         assert!(vertices.iter().all(|v| vertex_color(&scene, v) == colour), "{theme}: stale body colour");
         assert_eq!(h.app.session.revision, revision, "theme changes must not edit the design");
         assert!(std::sync::Arc::ptr_eq(&mesh, &crate::open_meshing::session_world(&h.app.session).bodies[0].cached_mesh().unwrap()));
+        camera_rested(&mut h.app);
         h.frame();
         assert_eq!((h.app.viewport.key, h.app.viewport.sketch_key, h.app.viewport.hl_key), keys);
         assert!(h.app.viewport.slot.lock().unwrap().is_none(), "an unchanged theme reuses its scene");
@@ -414,7 +800,16 @@ fn cancelling_theme_preview_restores_viewport_palette_keys() {
 /// The on/off state a screen reader hears for the widget labelled `label`.
 fn announced_state(h: &crate::scenario::Harness, label: &str) -> Option<egui::accesskit::Toggled> {
     let tree = h.output.accesskit_update.as_ref().unwrap();
-    tree.nodes.iter().find(|(_, n)| n.label() == Some(label)).and_then(|(_, n)| n.toggled())
+    let row = crate::scenario::rect_of("dropdown:inspect.colored_components").unwrap();
+    tree.nodes
+        .iter()
+        .find(|(_, node)| {
+            node.label() == Some(label)
+                && node
+                    .bounds()
+                    .is_some_and(|bounds| row.contains(egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32)))
+        })
+        .and_then(|(_, node)| node.toggled())
 }
 
 #[test]
@@ -422,7 +817,7 @@ fn inspect_menu_toggles_component_colors_without_a_dialog_and_refreshes_scene() 
     let mut h = crate::scenario::Harness::new();
     h.app.preferences.language = "en".into();
     h.frames(3);
-    let command = solidcraft_engine::find_command("inspect.colored_components").unwrap();
+    let command = solidcraft_engine_app::find_command("inspect.colored_components").unwrap();
     let info = command.info(&h.app.session);
     assert_eq!((info.label, info.icon), ("Component Colors", "colored_components"));
     h.step(&json!({"click": {"handle": "tab:INSPECT"}})).unwrap();
@@ -465,6 +860,53 @@ fn painted_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> u
         }
     }
     shapes.iter().map(|s| walk(&s.shape, colour)).sum()
+}
+
+#[test]
+fn projected_and_lost_point_colours_need_no_option() {
+    fn points_in(shapes: &[egui::epaint::ClippedShape], colour: egui::Color32) -> usize {
+        fn walk(shape: &egui::Shape, colour: egui::Color32) -> usize {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().map(|shape| walk(shape, colour)).sum(),
+                egui::Shape::Rect(rect) => usize::from(rect.fill == colour && rect.rect.size() == egui::vec2(5.0, 5.0)),
+                _ => 0,
+            }
+        }
+        shapes.iter().map(|shape| walk(&shape.shape, colour)).sum()
+    }
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call(
+        "ui.prefs",
+        json!({"theme_import":{"format":"solidcraft-theme/1","name":"Projection markers","base":"light",
+            "colors":{"sketch_projected":"#12ab34","sketch_lost":"#ef1256","sketch_point":"#ab3412","sketch_point_free":"#3412ab"}}}),
+    );
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+    let source = h.app.session.doc.features.last().unwrap().id;
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"body":"Body1"}]})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.app.cam.distance = 80.0;
+    for lost in [false, true] {
+        if lost {
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("timeline.suppress", json!({"feature":source,"suppressed":true})).unwrap();
+            h.app.edit_sketch(sketch);
+        }
+        h.settle();
+        let projected = egui::Color32::from_rgb(0x12, 0xab, 0x34);
+        let missing = egui::Color32::from_rgb(0xef, 0x12, 0x56);
+        let expected = if lost { missing } else { projected };
+        assert!(points_in(&h.shapes, expected) >= 4, "lost={lost}: projected corners show their reference status");
+        assert_eq!(points_in(&h.shapes, if lost { projected } else { missing }), 0, "lost={lost}: only the current status colour shows");
+        let determined = egui::Color32::from_rgb(0xab, 0x34, 0x12);
+        let free = egui::Color32::from_rgb(0x34, 0x12, 0xab);
+        assert_eq!(
+            points_in(&h.shapes, determined) + points_in(&h.shapes, free),
+            0,
+            "lost={lost}: linked points no longer use the determined or free colours"
+        );
+    }
 }
 
 #[test]
@@ -592,6 +1034,29 @@ fn vertex_markers_follow_the_edges_display_mode() {
     }
 }
 
+/// #18508: a ball cut through by a slot with walls at x = ±7 and its roof at z = 4.5 is marked at
+/// the roof's four corners alone, two on each wall: not where the ball's seam ends on the +7
+/// wall's rim, which is one edge to the user though the record holds it in two pieces, nor where
+/// the roof's rims run on through a vertex of their own.
+#[test]
+fn vertex_markers_leave_out_where_a_seam_splits_a_rim() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.ground_shadow = false;
+    app.set_origin_shown(false);
+    app.run("solid.sphere", json!({"center": [0, 0, 12.5], "radius": 12.5})).unwrap();
+    app.run("solid.box", json!({"corner": [-7, -30, -4.5], "length": 14, "width": 60, "height": 9, "operation": "cut"})).unwrap();
+    app.preferences.vertex_markers = true;
+    app.ui.visual_style = 0;
+    let scene = build_scene(&app).merged();
+    let (records, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+    let xs: Vec<f32> =
+        records.iter().filter(|r| r[..12] == r[12..24] && r[31] & 0x80 != 0).map(|r| f32::from_le_bytes([r[0], r[1], r[2], r[3]])).collect();
+    assert_eq!(xs.len(), 4, "{xs:?}");
+    for x in [7.0f32, -7.0] {
+        assert_eq!(xs.iter().filter(|m| (**m - x).abs() < 1e-4).count(), 2, "x = {x}: {xs:?}");
+    }
+}
+
 /// The radius is 4% of what the frame draws (#9327): in an empty design a preview's box, not the
 /// floor that left the depth map's precision to show as specks; nothing drawn, or AO off, is off.
 #[test]
@@ -612,4 +1077,762 @@ fn the_ambient_occlusion_radius_follows_what_is_drawn() {
     app.ui.visual_style = 0;
     app.preferences.ambient_occlusion = false;
     assert_eq!(super::ao_radius(&app), 0.0, "off");
+}
+
+/// A body whose appearance has a PBR finish (brass) carries it in the model scene's palette on
+/// its body, instance and face slots; a plain body has none (the shader gives it a satin finish).
+/// The finish is shown by default, and the preference that turns it off reaches the shader.
+#[test]
+fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shader() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.box", json!({"length": 20, "width": 15, "height": 10, "body_name": "Part"})).unwrap();
+    app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Plain", "operation": "new"})).unwrap();
+    app.run("render.library.appearance.apply", json!({"id": "SURF-010", "variant": "uniform_opaque", "bodies": ["Part"]})).unwrap();
+    assert!(app.preferences.viewport_material_finish, "on by default");
+    let scene = build_scene(&app);
+    let slots = |name: &str| app.viewport.palette.lock().unwrap().slots(name).unwrap();
+    let at =
+        |scene: &crate::gpu::GpuScene, slot: crate::gpu::PaletteIndex| scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+    let (part, plain) = (slots("Part"), slots("Plain"));
+    for slot in [part.body, part.instance, part.face(0), part.face(5)] {
+        let m = at(&scene, slot);
+        assert!(m.pbr && m.metallic == 1.0 && (m.roughness - 0.29).abs() < 1e-6, "brass on slot {slot:?}: {m:?}");
+    }
+    for slot in [plain.body, plain.instance, plain.face(0)] {
+        assert!(!at(&scene, slot).pbr, "a plain body has no finish");
+    }
+    let old: crate::prefs::Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
+    assert!(old.viewport_material_finish, "older preferences get the finish too (a changed default)");
+    let up = solidcraft_viewport::UpAxis::Z;
+    let sky = |app: &SolveApp| super::sky_uniform(app.preferences.dark_parts_shading, app.preferences.viewport_material_finish, up);
+    assert_eq!(sky(&app), [0.0, 0.0, 1.0, 2.0]);
+    crate::prefs::set(&mut app, &json!({"viewport_material_finish": false})).unwrap();
+    assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
+}
+
+/// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
+/// and sketch Outline on a construction plane 30 off XZ projecting both front faces beside a circle;
+/// then the block's front side drawn again, so its face takes a new name and Outline fails for
+/// its projection. `peg`: Peg is extruded from the circle first, so Outline is used by a feature.
+/// Returns (harness, Outline, the part's placement).
+fn part_lost(peg: bool) -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("solid.extrude", json!({"sketch":"Base","distance":10,"body_name":"Block"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base2"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[60,0],"p1":[100,20]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("solid.extrude", json!({"sketch":"Base2","distance":10,"body_name":"Block2"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XZ","offset":30,"name":"Guide"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"Guide","name":"Outline"})).unwrap();
+    let outline = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"face":[20,0,5],"body":"Block"}]})).unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"face":[80,0,5],"body":"Block2"}]})).unwrap();
+    let circle = h.app.run("sketch.circle.center", json!({"center":[50,5],"radius":3})).unwrap()["created"]["curves"][0].clone();
+    h.app.finish_sketch();
+    if peg {
+        h.app.run("solid.extrude", json!({"sketch":"Outline","profiles":[{"curves":[circle]}],"distance":5,"name":"Peg"})).unwrap();
+    }
+    h.app.run("sketch.edit", json!({"sketch":"Base"})).unwrap();
+    h.app.run("sketch.delete", json!({"entities":["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[40,0]]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let error = h.app.session.model.result(outline).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("projected face of Block"), "{error}");
+    (h, outline, part)
+}
+
+/// The sketch scene's lines drawn in `colour`.
+fn sketch_lines_in(app: &SolveApp, colour: egui::Color32) -> usize {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let scene = super::build_sketch_scene(app, &super::projection(app, rect));
+    [&scene.lines, &scene.overlay]
+        .into_iter()
+        .flat_map(|buffer| buffer.as_chunks::<{ crate::gpu::LINE_SIZE }>().0)
+        .filter(|line| line_color(&scene, &line[..]) == super::c4(colour))
+        .count()
+}
+
+/// A sketch that failed for a lost projection, shown, draws its last geometry with the
+/// projection in the lost colour; used by the extrude built on it, or hidden, it draws nothing.
+/// Display only: it is no sketch of the model's, so nothing in it can be picked or framed.
+#[test]
+fn a_shown_sketch_failing_for_a_lost_projection_draws_its_last_geometry() {
+    let (mut h, outline, _) = part_lost(true);
+    let t = solidcraft_theme::Tokens::get();
+    assert!(!solidcraft_engine::view::sketch_shown(&h.app.session, outline), "used by Peg");
+    assert_eq!(sketch_lines_in(&h.app, t.sketch_lost), 0, "used by Peg");
+    h.app.session.visibility.shown_sketches.push(outline);
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "the lost projection is drawn");
+    assert!(sketch_lines_in(&h.app, t.sketch_projected) > 0, "so is the projection still found");
+    assert!(!super::visible_sketches(&h.app).contains(&outline), "not one to pick or frame");
+    assert!(crate::open_meshing::session_world(&h.app.session).sketch(outline).is_none());
+    h.app.session.visibility.hidden_sketches.push(outline);
+    assert_eq!(sketch_lines_in(&h.app, t.sketch_lost), 0, "hidden");
+}
+
+/// A sketch that failed for a lost projection marks where the lost face was on the model: the
+/// point the face was picked at, with the point under it in the sketch's plane (#5048). Shown
+/// or open for editing it is marked once; used by another feature, or hidden, it isn't. The mark
+/// follows its component when the component moves.
+#[test]
+fn a_lost_projection_marks_where_its_face_was_on_the_model() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, outline, part) = part_lost(true);
+    assert!(super::lost_sources(&h.app).is_empty(), "used by Peg, not shown");
+    h.app.session.visibility.shown_sketches.push(outline);
+    let marked = |h: &crate::scenario::Harness| super::lost_sources(&h.app);
+    let check = |sources: &[super::LostSource], at: Vec3| {
+        let [source] = sources else { panic!("{sources:?}") };
+        assert!(source.at.dist(at) < 1e-6, "picked on the block's front face: {source:?}");
+        // Guide is 30 off XZ: the foot is straight across from the pick, in the sketch's plane.
+        let across = source.foot - source.at;
+        assert!(across.x.abs() < 1e-6 && across.z.abs() < 1e-6 && (across.len() - 30.0).abs() < 1e-6, "{source:?}");
+    };
+    // Only Block's face lost its name: Block2's projection is still found.
+    check(&marked(&h), Vec3::new(20.0, 0.0, 5.0));
+    h.app.run("occurrence.move", json!({"occurrence": part, "translate": [0, 0, 50]})).unwrap();
+    h.frames(2);
+    check(&marked(&h), Vec3::new(20.0, 0.0, 55.0));
+    h.app.session.visibility.hidden_sketches.push(outline);
+    assert!(marked(&h).is_empty(), "hidden");
+    h.app.session.visibility.hidden_sketches.retain(|s| *s != outline);
+    h.app.run("sketch.edit", json!({"sketch": "Outline"})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.active_sketch, Some(outline));
+    check(&marked(&h), Vec3::new(20.0, 0.0, 55.0));
+}
+
+/// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,
+/// Outline2, ...) on a plane `offset` off XZ, each projecting the block's front face beside a
+/// circle; then the block's front side drawn again, so each fails for its projection. Returns
+/// (harness, the sketches).
+fn lost_without_components(offset: f64, copies: usize) -> (crate::scenario::Harness, Vec<u64>) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("solid.extrude", json!({"sketch":"Base","distance":10,"body_name":"Block"})).unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"XZ","offset":offset,"name":"Guide"})).unwrap();
+    let mut sketches = Vec::new();
+    for n in 0..copies {
+        let name = if n == 0 { "Outline".to_string() } else { format!("Outline{}", n + 1) };
+        h.app.run("sketch.create", json!({"plane":"Guide","name":name})).unwrap();
+        sketches.push(h.app.session.active_sketch.unwrap());
+        h.app.run("sketch.project", json!({"refs":[{"face":[20,0,5],"body":"Block"}]})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[50,5],"radius":3})).unwrap();
+        h.app.finish_sketch();
+    }
+    h.app.run("sketch.edit", json!({"sketch":"Base"})).unwrap();
+    h.app.run("sketch.delete", json!({"entities":["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[40,0]]})).unwrap();
+    h.app.finish_sketch();
+    h.frames(3);
+    assert!(h.app.session.doc.occurrences.is_empty());
+    for sketch in &sketches {
+        let error = h.app.session.model.result(*sketch).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("projected face of Block"), "{error}");
+    }
+    (h, sketches)
+}
+
+/// Without components the world is the model's own state, and a failing sketch evaluated
+/// again leaves it as it was: what is drawn follows the shown failed sketch all the same,
+/// after an edit of it and after Redefine Sketch Plane.
+#[test]
+fn a_shown_failed_sketch_follows_its_edits_in_a_design_without_components() {
+    let (mut h, sketches) = lost_without_components(30.0, 1);
+    let outline = sketches[0];
+    let t = solidcraft_theme::Tokens::get();
+    let drawn = |h: &crate::scenario::Harness| {
+        let (shown, _) = super::failed_sketches(&h.app);
+        shown.iter().find(|ss| ss.feature == outline).map(|ss| (ss.sketch.curves.len(), ss.plane.origin))
+    };
+    let (curves, origin) = drawn(&h).expect("shown");
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0);
+    let world = crate::open_meshing::session_world(&h.app.session);
+    h.app.edit_sketch(outline);
+    h.frames(2);
+    assert_eq!(h.app.session.active_sketch, Some(outline));
+    h.app.run("sketch.circle.center", json!({"center":[10,5],"radius":2})).unwrap();
+    h.app.finish_sketch();
+    h.frames(2);
+    assert!(std::sync::Arc::ptr_eq(&world, &crate::open_meshing::session_world(&h.app.session)), "the same world as before the edit");
+    assert!(h.app.session.model.result(outline).is_some_and(|r| r.error.is_some()), "it still fails");
+    assert_eq!(drawn(&h).map(|(n, _)| n), Some(curves + 1), "the edit's circle is drawn");
+    h.app.run("sketch.redefine", json!({"sketch":outline,"plane":"XZ"})).unwrap();
+    h.frames(2);
+    assert!(std::sync::Arc::ptr_eq(&world, &crate::open_meshing::session_world(&h.app.session)));
+    let moved = drawn(&h).expect("still shown").1;
+    assert!((moved.y - origin.y).abs() > 1.0, "drawn on its new plane: {moved:?} {origin:?}");
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0);
+}
+
+/// Dragging in a sketch that comes after a failed one builds the failed one no more: it is
+/// built for its own result and the model before it, which the drag leaves as they were.
+#[test]
+fn dragging_in_a_later_sketch_does_not_build_an_earlier_failed_one_again() {
+    let (mut h, _) = lost_without_components(30.0, 1);
+    let t = solidcraft_theme::Tokens::get();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":50,"name":"Later"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]]})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("sketch.edit", json!({"sketch":"Later"})).unwrap();
+    h.frames(2);
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0);
+    let (builds, _) = super::failed_sketch_counts(&h.app);
+    for i in 0..5 {
+        let (from, to) = ([10 + i, i], [11 + i, i + 1]);
+        h.app.run("sketch.drag", json!({"entity":"l1.end","from":from,"to":to,"live":true})).unwrap();
+        h.frames(1);
+    }
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "still drawn");
+    assert_eq!(super::failed_sketch_counts(&h.app).0, builds, "five drag frames, no build");
+}
+
+/// A camera move asks which sketches failed many times a frame. Only a sketch that lost a
+/// projection is looked up among the model's sketches: looking up every feature's took most of
+/// each frame in a design of thousands of features.
+#[test]
+fn a_camera_move_looks_up_only_the_sketches_that_lost_a_projection() {
+    let orbit = |h: &mut crate::scenario::Harness| {
+        let before = super::failed_sketches_asked(&h.app);
+        for _ in 0..3 {
+            h.app.cam.yaw += 0.1;
+            h.frame();
+        }
+        super::failed_sketches_asked(&h.app) - before
+    };
+    let mut h = crate::scenario::Harness::new();
+    for i in 0..4 {
+        h.app.run("sketch.create", json!({"plane":"XY","offset":10 * i,"name":format!("Sound{i}")})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":3})).unwrap();
+        h.app.finish_sketch();
+    }
+    h.frames(3);
+    assert!(h.app.session.model.results.len() >= 4);
+    assert_eq!(orbit(&mut h), 0, "no sketch lost a projection: none is looked up");
+
+    // One that did, among sound ones: it alone is looked up, as often as it is asked for.
+    let (mut h, sketches) = lost_without_components(30.0, 1);
+    let asked = orbit(&mut h);
+    let once = super::failed_sketches_asked(&h.app);
+    let (shown, _) = super::failed_sketches(&h.app);
+    assert_eq!(shown.iter().map(|ss| ss.feature).collect::<Vec<_>>(), sketches, "still found");
+    assert_eq!(super::failed_sketches_asked(&h.app) - once, 1, "one answer looks up one sketch");
+    assert!(asked > 0);
+    assert!(h.app.session.model.results.len() > 1, "there are others it could have looked up");
+}
+
+/// A shown failed sketch 10 m from the bodies is in the depth range the picture is drawn
+/// with, so it is not clipped away; Fit frames the bodies and the sketches it can pick only.
+#[test]
+fn a_failed_sketch_far_from_the_bodies_is_in_the_depth_range_not_in_fit() {
+    let (h, _) = lost_without_components(10_000.0, 1);
+    let (shown, far) = super::failed_sketches(&h.app);
+    assert_eq!(shown.len(), 1);
+    let inside = |b: &solidcraft_engine::geom::Aabb3| {
+        [(b.min.x, b.max.x, far.min.x, far.max.x), (b.min.y, b.max.y, far.min.y, far.max.y), (b.min.z, b.max.z, far.min.z, far.max.z)]
+            .into_iter()
+            .all(|(lo, hi, flo, fhi)| lo <= flo + 1e-6 && fhi <= hi + 1e-6)
+    };
+    assert!(far.min.y.abs() > 9_000.0, "{far:?}");
+    assert!(inside(&super::scene_bounds(&h.app)), "{:?} {far:?}", super::scene_bounds(&h.app));
+    assert!(!inside(&super::view_bounds(&h.app)), "{:?}", super::view_bounds(&h.app));
+}
+
+/// Each failed sketch drawn is sampled with a budget of its own (#6524): two alike, under a
+/// budget one of them uses up, both draw their lost projection.
+#[test]
+fn failed_sketches_drawn_each_have_their_own_sampling_budget() {
+    let (mut h, sketches) = lost_without_components(30.0, 2);
+    let t = solidcraft_theme::Tokens::get();
+    h.app.session.visibility.hidden_sketches.push(sketches[1]);
+    let one = sketch_lines_in(&h.app, t.sketch_lost);
+    assert!(one > 0);
+    let (shown, _) = super::failed_sketches(&h.app);
+    let ss = &shown[0];
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let proj = super::projection(&h.app, rect);
+    let ppp = h.app.viewport.pixels_per_point();
+    let mut all = solidcraft_engine::render::SamplingBudget::new(131_072, 1_048_576);
+    let need: usize = (0..ss.sketch.curves.len())
+        .filter(|i| solidcraft_engine::view::sketch_curve_visible(&ss.sketch, *i))
+        .map(|i| crate::sketch_display::curve_with_budget(&ss.sketch, i, &ss.plane, &proj, ppp, &mut all).vertex_count)
+        .sum();
+    h.app.session.visibility.hidden_sketches.clear();
+    crate::sketch_display::UNCACHED_VERTICES.with(|v| v.set(Some(need)));
+    let both = sketch_lines_in(&h.app, t.sketch_lost);
+    crate::sketch_display::UNCACHED_VERTICES.with(|v| v.set(None));
+    assert_eq!(both, 2 * one, "a budget of {need} vertices each");
+}
+
+/// While the model can't be placed (here an uncaptured move that is no rigid motion) no
+/// failed sketch is drawn or placed, on any call; placed again once it can be.
+#[test]
+fn a_failed_sketch_is_not_drawn_while_the_model_cannot_be_placed() {
+    let (mut h, outline, part) = part_lost(false);
+    let t = solidcraft_theme::Tokens::get();
+    assert!(solidcraft_engine::view::sketch_shown(&h.app.session, outline));
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0);
+    h.app.session.pending_moves.insert(part, [[0.0; 4]; 4]);
+    assert!(h.app.session.world_state().is_err(), "the model can't be placed");
+    let (_, placements) = super::failed_sketch_counts(&h.app);
+    for _ in 0..3 {
+        assert!(super::failed_sketches(&h.app).0.is_empty());
+    }
+    assert_eq!(super::failed_sketch_counts(&h.app).1, placements, "nothing placed while it can't be");
+    assert_eq!(sketch_lines_in(&h.app, t.sketch_lost), 0);
+    h.app.session.pending_moves.remove(&part);
+    assert!(sketch_lines_in(&h.app, t.sketch_lost) > 0, "placed again");
+}
+
+/// Editing one sketch keeps the other sketch's line types recognisable, but faint, including
+/// construction lines, centre lines and standalone points in the same component (#26221).
+#[test]
+fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.ui.show_grid = false;
+    app.set_origin_shown(false);
+    app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,0],[20,0]],"ids":["edge"],"infer":false})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["guide"],"construction":true,"infer":false})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,20],[20,20]],"ids":["axis"],"infer":false})).unwrap();
+    app.run("sketch.centerline", json!({"curves":["axis"]})).unwrap();
+    app.run("sketch.point", json!({"point":[5,25],"id":"reference_point"})).unwrap();
+    let reference = app.session.active_sketch.unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+    app.run("sketch.line", json!({"points":[[-20,40],[20,40]],"ids":["edge"],"infer":false})).unwrap();
+    let working = app.session.active_sketch.unwrap();
+    app.preferences.sketch_halo = false;
+    app.preferences.dimension_rim = false;
+    let original_dark = solidcraft_theme::is_dark();
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let saved = serde_json::to_value(&app.session.doc).unwrap();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let t = solidcraft_theme::Tokens::get();
+        let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+        let (lines, rest) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        assert!(rest.is_empty());
+        for (y, colour) in [(0.0, t.sketch_fixed), (10.0, t.sketch_construction), (20.0, t.sketch_centerline)] {
+            let row: Vec<_> = lines
+                .iter()
+                .filter(|line| {
+                    let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
+                    let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
+                    (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
+                })
+                .collect();
+            assert!(!row.is_empty(), "the reference line at y={y} is actually drawn");
+            assert!(
+                row.iter().all(|line| line_color(&scene, *line) == super::faded_colour(super::c4(colour))),
+                "reference line at y={y} stays in its line-type colour, faded"
+            );
+        }
+        let (active, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        assert!(!active.is_empty(), "the working sketch is drawn on top");
+        assert!(active.iter().all(|line| line_color(&scene, line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
+        assert_eq!(super::standalone_point_colour(&app, reference), super::faded_colour(super::c4(t.sketch)));
+        assert_eq!(super::standalone_point_colour(&app, working), super::c4(t.sketch));
+        assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), saved, "display does not edit either sketch");
+    }
+    solidcraft_theme::set_dark(original_dark);
+    app.run("sketch.finish", json!({})).unwrap();
+    let t = solidcraft_theme::Tokens::get();
+    assert_eq!(super::standalone_point_colour(&app, reference), super::c4(t.sketch), "finishing returns to the ordinary finished-sketch appearance");
+}
+
+fn ring_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
+    fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, at, colour)),
+            egui::Shape::Circle(circle) => circle.center.distance(at) < 1.0 && circle.stroke.width == 1.5 && circle.stroke.color == colour,
+            _ => false,
+        }
+    }
+    shapes.iter().any(|shape| walk(&shape.shape, at, colour))
+}
+
+/// The Rectangle tool can hover another sketch's line, but its source is marked as a reference.
+/// The same line id in the working sketch retains ordinary hover feedback (#26221).
+#[test]
+fn rectangle_hover_distinguishes_an_external_sketch_without_projecting_it() {
+    use crate::scenario::Harness;
+    fn outline_at(shapes: &[egui::epaint::ClippedShape], at: egui::Pos2, colour: egui::Color32) -> bool {
+        fn walk(shape: &egui::Shape, at: egui::Pos2, colour: egui::Color32) -> bool {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| walk(shape, at, colour)),
+                egui::Shape::LineSegment { points, stroke } => {
+                    stroke.width == 3.0 && stroke.color == colour && egui::Rect::from_two_pos(points[0], points[1]).expand(1.0).contains(at)
+                }
+                egui::Shape::Path(path) => {
+                    path.stroke.width == 3.0
+                        && path.stroke.color == egui::epaint::ColorMode::Solid(colour)
+                        && path.points.windows(2).any(|pair| egui::Rect::from_two_pos(pair[0], pair[1]).expand(1.0).contains(at))
+                }
+                _ => false,
+            }
+        }
+        shapes.iter().any(|shape| walk(&shape.shape, at, colour))
+    }
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    let reference = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["edge"],"infer":false})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[7,-4],"radius":10})).unwrap();
+    let working = h.app.session.active_sketch.unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    let saved = serde_json::to_value(&h.app.session.doc).unwrap();
+    for drawing in [false, true] {
+        if drawing {
+            h.app.start("sketch.rectangle.two_point");
+            h.frames(3);
+            assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
+        }
+        h.step(&json!({"move":{"world":[17,-4,0]}})).unwrap();
+        h.frames(2);
+        for (sketch, y, colour) in [
+            (reference, -10.0, solidcraft_theme::Tokens::get().sketch_projected),
+            (working, 10.0, solidcraft_theme::Tokens::get().hover_profile_edge),
+        ] {
+            let [x, screen_y] = h.at(&json!({"world":[7,y,0]})).unwrap();
+            h.step(&json!({"move":[x,screen_y]})).unwrap();
+            h.frames(2);
+            assert!(
+                matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::SketchCurve { sketch: owner, id, .. }) if *owner == sketch && id == "edge"),
+                "the actual hover names its source sketch: {:?}",
+                h.app.viewport.hover
+            );
+            assert!(
+                outline_at(&h.shapes, egui::pos2(x as f32, screen_y as f32), colour),
+                "the actual hovered source is outlined in its own feedback colour"
+            );
+            if sketch == reference {
+                let [cx, cy] = h.at(&json!({"handle":"woken_centre"})).unwrap();
+                assert!(
+                    ring_at(&h.shapes, egui::pos2(cx as f32, cy as f32), solidcraft_theme::Tokens::get().hover_profile_edge),
+                    "the working circle keeps its own centre colour over a reference line"
+                );
+            }
+            assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "hovering does not project or change either sketch");
+        }
+    }
+}
+/// Review captures use the real viewport renderer in a complete egui window, without creating
+/// a desktop window. The ordinary regression tests above require no GPU.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn evidence_inactive_sketch_and_rectangle_reference_feedback() {
+    let Some(dir) = std::env::var_os("SOLIDCRAFT_SCENARIO_SHOTS").map(std::path::PathBuf::from) else { return };
+    if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() {
+        return;
+    }
+    let dir = dir.join("inactive-sketch");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (width, height) in [(1280, 720), (640, 480)] {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-25,-15],"p1":[5,10]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[-25,-2],[5,-2]],"ids":["guide"],"construction":true,"infer":false})).unwrap();
+        let reference = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[15,-15],"p1":[45,10]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[15,-2],[45,-2]],"ids":["guide"],"construction":true,"infer":false})).unwrap();
+        let working = h.app.session.active_sketch.unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        if width == 640 {
+            // Fold the Browser with its normal layout action, then pan both guides into
+            // the exposed canvas below its header and to the left of the sketch palette.
+            use solidcraft_engine::panels::{InstanceId, LayoutAction, Mutation};
+            let layout = h.app.panel_runtime().unwrap().layout().layout();
+            let section = layout.containing(&InstanceId::new("browser").unwrap()).unwrap().id.clone();
+            h.app
+                .dispatch_panel_layout(LayoutAction::Apply {
+                    expected_revision: None,
+                    mutations: vec![Mutation::Collapse { section, collapsed: true }],
+                })
+                .unwrap();
+            h.app.cam.distance = 180.0;
+            h.app.cam.target = Vec3::new(65.0, 12.0, 0.0);
+        } else {
+            h.app.cam.distance = 160.0;
+            h.app.cam.target = Vec3::new(10.0, 0.0, 0.0);
+        }
+        h.ctx = egui::Context::default();
+        crate::fonts::setup_bundled_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut gpu = crate::gpu::EguiFixture::new(&mut h.app, [width, height]).expect("review captures require the actual viewport renderer");
+        let paint = |gpu: &mut crate::gpu::EguiFixture, h: &mut crate::scenario::Harness, events| {
+            gpu.frame(&h.ctx, events, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            })
+        };
+        for _ in 0..8 {
+            paint(&mut gpu, &mut h, vec![]);
+        }
+        let saved = serde_json::to_value(&h.app.session.doc).unwrap();
+        for (state, target) in [
+            ("editing", None),
+            ("rectangle-reference", Some((reference, -3.0))),
+            ("rectangle-reference-snap", Some((reference, -10.0))),
+            ("rectangle-working", Some((working, 37.0))),
+        ] {
+            if let Some((sketch, x)) = target {
+                if h.app.tool.is_none() {
+                    h.app.start("sketch.rectangle.two_point");
+                    for _ in 0..4 {
+                        paint(&mut gpu, &mut h, vec![]);
+                    }
+                }
+                let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
+                let pointer = projection.to_screen(Vec3::new(x, -2.0, 0.0)).unwrap();
+                assert!(
+                    projection.rect.contains(pointer) && !crate::shell::covered(&h.app, pointer),
+                    "{state}: the guide at {pointer:?} is on the exposed canvas"
+                );
+                paint(&mut gpu, &mut h, vec![egui::Event::PointerMoved(pointer)]);
+                if state == "rectangle-reference-snap" {
+                    assert!(
+                        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.distance(Vec3::new(x,-2.0,0.0)) < 1e-9),
+                        "the capture follows the actual MID vertex: {:?}",
+                        h.app.viewport.hover
+                    );
+                    assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"));
+                } else {
+                    assert!(
+                        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::SketchCurve { sketch: owner, id, .. }) if *owner == sketch && id == "guide"),
+                        "the capture shows the actual source hover: {:?}",
+                        h.app.viewport.hover
+                    );
+                }
+                assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.rectangle.two_point"));
+            }
+            for _ in 0..4 {
+                paint(&mut gpu, &mut h, vec![]);
+            }
+            let pixels = paint(&mut gpu, &mut h, vec![]);
+            assert!(gpu.viewport_callbacks > 0, "the real viewport is drawn");
+            assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "the preview and capture do not edit the design");
+            let path = dir.join(format!("{state}-{width}x{height}.png"));
+            assert!(!path.exists(), "review captures use a fresh output directory");
+            image::RgbaImage::from_raw(width, height, pixels).unwrap().save(path).unwrap();
+        }
+    }
+}
+#[test]
+fn editing_a_sketch_keeps_the_other_component_fade_preference() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("component.create", json!({"name":"A"})).unwrap();
+    let a = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point":[5,5]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    app.run("component.activate", json!({"component":0})).unwrap();
+    app.run("component.create", json!({"name":"B"})).unwrap();
+    let b = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    app.run("sketch.point", json!({"point":[10,5]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let working = app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    let full = super::c4(solidcraft_theme::Tokens::get().sketch);
+    let faded = super::faded_colour(full);
+    for enabled in [false, true] {
+        crate::prefs::set(&mut app, &json!({"fade_other_component_sketches":enabled})).unwrap();
+        assert_eq!(
+            super::standalone_point_colour(&app, a),
+            if enabled { faded } else { full },
+            "A follows the explicit component preference during editing too"
+        );
+        assert_eq!(super::standalone_point_colour(&app, b), faded, "the other sketch in the working component is distinct");
+        assert_eq!(super::standalone_point_colour(&app, working), full, "the edited sketch stays lit");
+    }
+}
+
+/// The selected inference is a woken MID vertex, rather than an ordinary sketch-curve hover.
+/// Its reference cue follows that candidate even though the two hover paths are different.
+#[test]
+fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
+    use crate::scenario::Harness;
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Reference"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,-10],[20,-10]],"ids":["edge"],"infer":false})).unwrap();
+    let reference = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Working"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,10],[20,10]],"ids":["edge"],"infer":false})).unwrap();
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    h.app.cam.distance = 100.0;
+    h.settle();
+    h.app.start("sketch.rectangle.two_point");
+    h.frames(3);
+    let saved = serde_json::to_value(&h.app.session.doc).unwrap();
+    h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+    h.frames(2);
+    assert!(
+        matches!(h.app.viewport.woken.item.as_ref(), Some(solidcraft_engine::Sel::ExternalSketchCurve { sketch, id }) if *sketch == reference && id == "edge"),
+        "the actual reference curve woke its points"
+    );
+    let [x, y] = h.at(&json!({"world":[0,-10,0]})).unwrap();
+    h.step(&json!({"move":[x,y]})).unwrap();
+    h.frames(2);
+    assert!(
+        matches!(h.app.viewport.hover.as_ref(), Some(super::Hit::Vertex { point, .. }) if point.distance(Vec3::new(0.0,-10.0,0.0)) < 1e-9),
+        "the inference has a vertex hover, not an ordinary sketch curve: {:?}",
+        h.app.viewport.hover
+    );
+    assert!(crate::sketch_tools::current_snap_labels().contains(&"Mid"), "the actual selected inference is MID");
+    let actual = h.app.tool.as_ref().unwrap().hover.as_ref().unwrap().0;
+    assert!(actual.distance(kernel::api::Vec2::new(0.0, -10.0)) < 1e-9, "the actual Rectangle point follows the reference middle");
+    let at = egui::pos2(x as f32, y as f32);
+    assert!(ring_at(&h.shapes, at, solidcraft_theme::Tokens::view().sketch_projected), "the Rectangle cursor marks its actual external inference");
+    assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), saved, "waking and snapping do not project geometry");
+    crate::prefs::set(&mut h.app, &json!({"snap_points":false})).unwrap();
+    h.frames(2);
+    assert!(h.app.viewport.woken.points.is_empty(), "the existing snap preference still disables the handles");
+    assert!(ring_at(&h.shapes, at, solidcraft_theme::Tokens::view().sketch_accent), "the ordinary cursor returns with the snap disabled");
+    crate::prefs::set(&mut h.app, &json!({"snap_points":true})).unwrap();
+    for tool in ["sketch.trim", "sketch.break"] {
+        h.app.start("sketch.rectangle.two_point");
+        h.frames(3);
+        h.step(&json!({"move":{"world":[7,-10,0]}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"move":[x,y]})).unwrap();
+        h.frames(2);
+        assert!(crate::sketch_tools::reference_snap_at(actual), "Rectangle has picked the external midpoint");
+        h.app.start(tool);
+        assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} starts without Rectangle's inference");
+        h.frames(2);
+        assert!(crate::sketch_tools::current_snap_labels().is_empty(), "{tool} uses the raw piece under the cursor");
+    }
+}
+
+/// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
+/// The same stroke still draws lines up close and in explicit wireframe.
+#[test]
+fn a_thin_stroke_keeps_its_shaded_colour_at_board_scale() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Board"], "color": "#17563a"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ink"], "color": "#ffffff"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    for (distance, style, scale, ink_edge, markers) in [
+        (75.0, 0, 1.0, false, false),
+        (7.5, 0, 1.0, true, false),
+        (75.0, 2, 1.0, true, false),
+        (75.0, 0, 2.0, true, false),
+        (75.0, 0, 1.0, false, true),
+    ] {
+        app.preferences.vertex_markers = markers;
+        app.cam.distance = distance;
+        app.ui.visual_style = style;
+        app.viewport.set_pixels_per_point(scale);
+        let scene = build_scene(&app).merged();
+        let lines = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        let ink = |line: &[u8]| {
+            [4, 16].into_iter().all(|at| {
+                let y = f32::from_le_bytes(line[at..at + 4].try_into().unwrap());
+                (11.999..12.101).contains(&y)
+            })
+        };
+        assert!(lines.iter().any(|line| !ink(line) && line_color(&scene, line)[3] != 0), "the board keeps its edges");
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] != line[12..24] && line_color(&scene, line)[3] != 0),
+            ink_edge,
+            "distance {distance}, style {style}, scale {scale}"
+        );
+        assert_eq!(
+            lines.iter().any(|line| ink(line) && line[..12] == line[12..24] && line_color(&scene, line)[3] != 0),
+            markers,
+            "vertex markers follow their setting even when a body's ordinary edges are suppressed"
+        );
+        if style == 0 {
+            let vertices = scene.tris.as_chunks::<{ crate::gpu::TRI_SIZE }>().0;
+            assert!(vertices.iter().any(|vertex| vertex_color(&scene, vertex) == [255; 4]), "the stroke keeps its white faces");
+        }
+    }
+    app.cam.roll = 0.0;
+    app.run(
+        "solid.move",
+        json!({
+            "bodies": ["Ink"], "axis": [0,0,1], "origin": [25,12.05,0], "angle": "45 deg"
+        }),
+    )
+    .unwrap();
+    let world = crate::open_meshing::shown_world(&app);
+    let (_, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "a model-space turn keeps the stroke thin");
+    assert!(!masked.contains("Board"), "the board keeps its edges");
+
+    let before_rename = super::base_scene_key(&app, &world);
+    app.run("body.rename", json!({"body": "Ink", "name": "Lettering"})).unwrap();
+    let previous_names = std::collections::BTreeMap::from([("Lettering", "Ink")]);
+    let renamed = crate::open_meshing::shown_world(&app);
+    assert!(super::thin_edges(&app, &renamed).1.contains("Lettering"));
+    assert_eq!(super::base_scene_key_with_names(&app, &renamed, Some(&previous_names)), before_rename);
+}
+
+/// A curve that blends into the coloured part its sketch is drawn on gets the halo and keeps its
+/// state colour (#28149); over an uncoloured or a hidden part nothing changes.
+#[test]
+fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colour() {
+    let original_dark = solidcraft_theme::is_dark();
+    for dark in [false, true] {
+        solidcraft_theme::set_dark(dark);
+        let tokens = solidcraft_theme::Tokens::get();
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let halo = super::c4(tokens.sketch_halo);
+        let ink = super::c4(tokens.sketch_fixed);
+        // (halo lines, lines in the finished-sketch colour) of a sketch on the top face.
+        let drawn = |colour: Option<[u8; 3]>, hidden: bool| {
+            let mut app = SolveApp::new(Session::default(), Services::default());
+            app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+            if let Some(c) = colour {
+                app.run("appearance.assign", json!({"bodies":["Body1"],"color":c})).unwrap();
+            }
+            if hidden {
+                app.run("browser.visibility", json!({"items":["Body1"],"visible":false})).unwrap();
+                assert!(!super::body_shown(&app, "Body1"));
+            }
+            app.run("sketch.create", json!({"plane":{"face":[20,15,20]}})).unwrap();
+            app.run("sketch.line", json!({"points":[[-4,0],[4,0]]})).unwrap();
+            app.run("sketch.finish", json!({})).unwrap();
+            crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
+            let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
+            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
+            (count(halo), count(ink))
+        };
+        let on_ink = [ink[0], ink[1], ink[2]];
+        let (halos, cores) = drawn(Some(on_ink), false);
+        assert!(halos > 0 && cores > 0, "dark {dark}: a curve over its own colour gets a halo and keeps its colour ({halos}, {cores})");
+        let far = if dark { [10, 10, 10] } else { [250, 250, 250] };
+        assert_eq!(drawn(Some(far), false).0, 0, "dark {dark}: a curve that reads gets none");
+        assert_eq!(drawn(None, false).0, 0, "dark {dark}: an uncoloured host changes nothing");
+        assert_eq!(drawn(Some(on_ink), true).0, 0, "dark {dark}: a hidden host changes nothing");
+    }
+    solidcraft_theme::set_dark(original_dark);
 }

@@ -4,12 +4,13 @@
 //! `sketch.edit_text` live; the whole gesture is one undo step and Esc cancels it (the drag
 //! shares [`crate::viewport::Viewport::text_drag`] with moving a text, so it ends and cancels
 //! the same way). A drag from anywhere else inside the frame moves the text ([`grab_inside`]).
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
+use cad_values::Vec2;
 use egui::{Align2, CursorIcon, FontId, Painter, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::sketch::{CurveKind, LinkKind, LinkSource};
 
 use crate::SolveApp;
@@ -59,7 +60,7 @@ impl Frame {
 }
 
 fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -192,7 +193,7 @@ pub(crate) fn grab_inside(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Hit>
     let ss = state.sketch(sketch)?;
     let curve = ss.sketch.curves.iter().find(|c| c.id == id)?;
     let straight = matches!(curve.kind, CurveKind::Line { .. });
-    Some(Hit::SketchCurve { sketch, id, straight, point: ss.plane.to_world(at) })
+    Some(Hit::SketchCurve { sketch, id, straight, point: ss.plane.to_world(at), ink_frame: None })
 }
 
 /// Where the pointer is on the active sketch's plane.
@@ -249,7 +250,7 @@ fn follow(d: &Drag, to: Vec2, shift: bool) -> Option<(Vec2, f64, f64)> {
             if a.len() < 1e-9 || b.len() < 1e-9 {
                 return None;
             }
-            let mut turn = b.y.atan2(b.x) - a.y.atan2(a.x);
+            let mut turn = b.y.det_atan2(b.x) - a.y.det_atan2(a.x);
             if shift {
                 let step = ANGLE_STEP_DEG.to_radians();
                 turn = ((f.angle + turn) / step).round() * step - f.angle;

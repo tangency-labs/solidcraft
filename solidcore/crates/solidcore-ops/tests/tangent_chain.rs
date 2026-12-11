@@ -1,4 +1,5 @@
-//! `tangent::tangent_chain_ordered` and `tangent_face_chain_ordered` (#3141), on record order.
+//! `blend::tangent_chain`, `tangent::tangent_face_chain_ordered` (#3141),
+//! `tangent::edges_smooth_ordered` and `tangent::curve_chain_ordered`, on record order.
 //!
 //! A stadium prism: two straight walls and two half-cylinders, 4 high. Its top outline is
 //! four edges each running on tangentially into the next, so a pick of one top edge chains
@@ -19,9 +20,13 @@
     clippy::indexing_slicing
 )] // test helpers
 
+use solidcore_ops::blend::tangent_chain;
 use solidcore_ops::boolean::{boolean, BooleanOp};
+use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
-use solidcore_ops::tangent::{tangent_chain_ordered, tangent_face_chain_ordered};
+use solidcore_ops::tangent::{
+    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
+};
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -30,8 +35,8 @@ const H: f64 = 4.0;
 /// SolidCraft's smooth-edge angle, the caller's: half a degree.
 const ANGLE: f64 = 0.5 * PI / 180.0;
 
-fn stadium() -> Body {
-    let profile = [
+fn stadium_profile() -> [Curve; 4] {
+    [
         Curve::Line {
             start: [0.0, 0.0, 0.0],
             end: [20.0, 0.0, 0.0],
@@ -56,7 +61,11 @@ fn stadium() -> Body {
             start: FRAC_PI_2,
             end: 1.5 * PI,
         },
-    ];
+    ]
+}
+
+fn stadium() -> Body {
+    let profile = stadium_profile();
     extrude(
         &profile,
         [0.0, 0.0, 1.0],
@@ -117,7 +126,7 @@ fn a_stadium_s_top_outline_is_one_chain() {
     let b = stadium();
     let (r, order) = b.to_record().unwrap();
     let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
-    let chain = tangent_chain_ordered(&b, &order, &[front], &[], ANGLE).unwrap();
+    let chain = tangent_chain(&b, Some(&order), &[front], &[], ANGLE).unwrap();
     assert!(chain.undecided.is_empty(), "{chain:?}");
     assert_eq!(chain.members.len(), 4, "{chain:?}");
     assert_eq!(chain.members[0], front);
@@ -130,7 +139,7 @@ fn a_passed_over_edge_stops_the_chain() {
     let (r, order) = b.to_record().unwrap();
     let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
     let back = edge(&r, [20.0, 10.0, H], [0.0, 10.0, H]);
-    let chain = tangent_chain_ordered(&b, &order, &[front], &[back], ANGLE).unwrap();
+    let chain = tangent_chain(&b, Some(&order), &[front], &[back], ANGLE).unwrap();
     assert_eq!(chain.members.len(), 3, "{chain:?}");
     assert!(!chain.members.contains(&back));
 }
@@ -140,7 +149,7 @@ fn a_box_edge_chains_alone() {
     let b = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
     let (r, order) = b.to_record().unwrap();
     let front = edge(&r, [0.0, 0.0, H], [10.0, 0.0, H]);
-    let chain = tangent_chain_ordered(&b, &order, &[front], &[], ANGLE).unwrap();
+    let chain = tangent_chain(&b, Some(&order), &[front], &[], ANGLE).unwrap();
     assert_eq!(chain.members, vec![front]);
     assert!(chain.undecided.is_empty());
 }
@@ -173,6 +182,13 @@ fn a_box_face_chains_alone() {
 /// The plate of side `plate` with the stadium boss on top.
 fn plate_with_stadium(plate: f64) -> Body {
     let base = make_box([-plate / 2.0, -plate / 2.0, 0.0], [plate, plate, 10.0]).unwrap();
+    boolean(base, stadium_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// The 50 x 10 stadium boss about y = 0, from z = 10 to 20.
+fn stadium_boss() -> Body {
     let z = 10.0;
     let profile = [
         Curve::Line {
@@ -200,7 +216,7 @@ fn plate_with_stadium(plate: f64) -> Body {
             end: 1.5 * PI,
         },
     ];
-    let boss = extrude(
+    extrude(
         &profile,
         [0.0, 0.0, 1.0],
         10.0,
@@ -208,8 +224,7 @@ fn plate_with_stadium(plate: f64) -> Body {
         DraftCorner::default(),
         true,
     )
-    .unwrap();
-    boolean(base, boss, BooleanOp::Union).unwrap().unwrap()
+    .unwrap()
 }
 
 #[test]
@@ -218,7 +233,7 @@ fn one_pick_follows_the_boss_rim_at_any_part_size() {
         let b = plate_with_stadium(plate);
         let (r, order) = b.to_record().unwrap();
         let back = edge(&r, [20.0, 5.0, 20.0], [-20.0, 5.0, 20.0]);
-        let chain = tangent_chain_ordered(&b, &order, &[back], &[], ANGLE).unwrap();
+        let chain = tangent_chain(&b, Some(&order), &[back], &[], ANGLE).unwrap();
         assert!(chain.undecided.is_empty(), "plate {plate}: {chain:?}");
         assert_eq!(chain.members.len(), 4, "plate {plate}: {chain:?}");
         let at_top = |i: usize| {
@@ -232,4 +247,284 @@ fn one_pick_follows_the_boss_rim_at_any_part_size() {
             "plate {plate}: {chain:?}"
         );
     }
+}
+
+/// A prism on (0, 0), (10, 0), (20, 10 tan a), (20, 12), (0, 12), `a` 0.3 degrees: its walls
+/// at (10, 0) meet `a` apart. A pick of the wall on y = 0 joins the next wall at half a degree,
+/// not at 0.2 degrees, and at 0.3 degrees, the angle itself, the kernel decides neither: the
+/// edge between them is listed undecided and joins nothing.
+#[test]
+fn walls_at_the_asked_angle_are_listed_undecided() {
+    // 10 tan(0.3 degrees), as a literal: ops tests use no float methods
+    let rise = 0.052_360_356_057_001_275;
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [10.0, 0.0, 0.0],
+        [20.0, rise, 0.0],
+        [20.0, 12.0, 0.0],
+        [0.0, 12.0, 0.0],
+    ];
+    let profile: Vec<Curve> = (0..5)
+        .map(|i| Curve::Line {
+            start: pts[i],
+            end: pts[(i + 1) % 5],
+        })
+        .collect();
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        H,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let (r, order) = b.to_record().unwrap();
+    let front: Vec<usize> = plane_along(&r, [0.0, 1.0, 0.0])
+        .into_iter()
+        .filter(|&f| match r.faces[f].surface {
+            Surface::Plane { origin, .. } => origin[1].abs() < 1e-9,
+            _ => false,
+        })
+        .collect();
+    assert_eq!(front.len(), 1, "{front:?}");
+    let kink = edge(&r, [10.0, 0.0, 0.0], [10.0, 0.0, H]);
+    // 0.5, 0.2 and 0.3 degrees in radians
+    let (half, fifth, level) = (
+        0.008_726_646_259_971_648,
+        0.003_490_658_503_988_659,
+        0.005_235_987_755_982_988,
+    );
+    let at = |angle: f64| tangent_face_chain_ordered(&b, &order, &front, angle).unwrap();
+    let wide = at(half);
+    assert_eq!(wide.members.len(), 2, "{wide:?}");
+    assert!(wide.undecided.is_empty(), "{wide:?}");
+    let narrow = at(fifth);
+    assert_eq!(narrow.members, front, "{narrow:?}");
+    assert!(narrow.undecided.is_empty(), "{narrow:?}");
+    let level = at(level);
+    assert_eq!(level.members, front, "{level:?}");
+    assert_eq!(level.undecided, vec![kink], "{level:?}");
+}
+
+/// The stadium as a sheet (extruded without caps): its top edges have one face each, so a pick
+/// of one chains nothing more: an edge not between two faces does not join.
+#[test]
+fn a_sheet_s_one_face_edges_do_not_join() {
+    let profile = stadium_profile();
+    let b = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        H,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (r, order) = b.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    let chain = tangent_chain(&b, Some(&order), &[front], &[], ANGLE).unwrap();
+    assert_eq!(chain.members, vec![front], "{chain:?}");
+    assert!(chain.undecided.is_empty(), "{chain:?}");
+}
+
+/// A plate 80 x 40 x 10 at y >= 0 with the 50 x 10 stadium boss, 10 tall, on its top about
+/// y = 0, so the boss's front half overhangs the plate's front face. The boss's base outline at
+/// z = 10 is concave where it stands on the plate (the back straight and the back halves of its
+/// end arcs) and convex where it overhangs (the boss's underside meets its wall). At
+/// (+-25, 0, 10) each end arc's back quarter runs on tangentially into its front quarter, of
+/// the other convexity: a pick of the back straight chains the back straight and the two back
+/// quarters, and stops there.
+#[test]
+fn a_chain_stops_where_it_would_turn_over() {
+    let base = make_box([-40.0, 0.0, 0.0], [80.0, 40.0, 10.0]).unwrap();
+    let b = boolean(base, stadium_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (r, order) = b.to_record().unwrap();
+    let back = edge(&r, [20.0, 5.0, 10.0], [-20.0, 5.0, 10.0]);
+    let chain = tangent_chain(&b, Some(&order), &[back], &[], ANGLE).unwrap();
+    assert!(chain.undecided.is_empty(), "{chain:?}");
+    assert_eq!(chain.members.len(), 3, "{chain:?}");
+    for &e in &chain.members {
+        for v in r.edges[e].vertices {
+            let q = r.vertices[v as usize].point;
+            assert!((q[2] - 10.0).abs() < 1e-9 && q[1] > -1e-9, "{e}: {q:?}");
+        }
+    }
+    let front = edge(&r, [-20.0, -5.0, 10.0], [20.0, -5.0, 10.0]);
+    assert!(!chain.members.contains(&front), "{chain:?}");
+}
+
+/// Curve chains (`curve_chain_ordered`): the stadium's top outline is one chain as a blend's
+/// is, and a box's edge chains alone.
+#[test]
+fn a_curve_chain_follows_the_stadium_s_top_outline() {
+    let b = stadium();
+    let (r, order) = b.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    let chain = curve_chain_ordered(&b, &order, &[front], ANGLE).unwrap();
+    assert_eq!(chain.members.len(), 4, "{chain:?}");
+    assert_eq!(chain.members[0], front);
+    assert!(chain.members.iter().all(|&e| on_top(&r, e)), "{chain:?}");
+    let square = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
+    let (r, order) = square.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [10.0, 0.0, H]);
+    let chain = curve_chain_ordered(&square, &order, &[front], ANGLE).unwrap();
+    assert_eq!(chain.members, vec![front]);
+}
+
+/// A curve chain does not care for the faces: the sheet stadium's one-face top edges chain
+/// (a blend's chain does not, `a_sheet_s_one_face_edges_do_not_join`), and so does the
+/// overhanging boss's whole base outline, concave and convex (a blend's chain stops where it
+/// would turn over, `a_chain_stops_where_it_would_turn_over`).
+#[test]
+fn a_curve_chain_runs_on_where_a_blend_s_chain_stops() {
+    let sheet = extrude(
+        &stadium_profile(),
+        [0.0, 0.0, 1.0],
+        H,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
+    let (r, order) = sheet.to_record().unwrap();
+    let front = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    let chain = curve_chain_ordered(&sheet, &order, &[front], ANGLE).unwrap();
+    assert_eq!(chain.members.len(), 4, "{chain:?}");
+    assert!(chain.members.iter().all(|&e| on_top(&r, e)), "{chain:?}");
+
+    let base = make_box([-40.0, 0.0, 0.0], [80.0, 40.0, 10.0]).unwrap();
+    let b = boolean(base, stadium_boss(), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (r, order) = b.to_record().unwrap();
+    let back = edge(&r, [20.0, 5.0, 10.0], [-20.0, 5.0, 10.0]);
+    let front = edge(&r, [-20.0, -5.0, 10.0], [20.0, -5.0, 10.0]);
+    let chain = curve_chain_ordered(&b, &order, &[back], ANGLE).unwrap();
+    assert!(chain.members.contains(&front), "{chain:?}");
+    for &e in &chain.members {
+        for v in r.edges[e].vertices {
+            let q = r.vertices[v as usize].point;
+            assert!((q[2] - 10.0).abs() < 1e-9, "{e}: {q:?}");
+        }
+    }
+}
+
+/// Hostile picks are refused, never a panic: none, an index past the edges, a bad angle.
+#[test]
+fn a_curve_chain_refuses_bad_picks() {
+    let b = stadium();
+    let (_, order) = b.to_record().unwrap();
+    assert!(curve_chain_ordered(&b, &order, &[], ANGLE).is_err());
+    assert!(curve_chain_ordered(&b, &order, &[usize::MAX], ANGLE).is_err());
+    assert!(curve_chain_ordered(&b, &order, &[0], f64::NAN).is_err());
+    assert!(curve_chain_ordered(&b, &order, &[0], 2.0).is_err());
+}
+
+/// The 140 plate with the boss, as the union leaves it: under `Contract::Closed` the boolean
+/// gives some faces no UV trims, and each of the boss's top rim edges (the four at z = 20) has
+/// a use with no pcurve (#3347). With no record order (so no `to_record`, which builds every trim) a
+/// pick of the boss's back top straight chains that whole rim, as
+/// `one_pick_follows_the_boss_rim_at_any_part_size` finds on the body with its trims; its base
+/// outline at z = 10, wholly on the plate and concave all round, chains its four edges too. The
+/// walk builds the trims it reads from the exact geometry instead of refusing an edge use with
+/// no pcurve.
+#[test]
+fn a_chain_on_a_body_without_uv_trims_builds_them() {
+    use solidcore::topology::trimming_tools::face_uv_curves_present;
+    let b = plate_with_stadium(140.0);
+    let lacking = {
+        let g = b.kernel();
+        g.face_list()
+            .iter()
+            .filter(|&&f| !face_uv_curves_present(&g, f).unwrap())
+            .count()
+    };
+    assert!(lacking > 0, "the union gave every face its trims");
+    for z in [20.0, 10.0] {
+        let mut rim = solidcore_ops::pick::edges(
+            &b,
+            &[
+                [0.0, 5.0, z],
+                [0.0, -5.0, z],
+                [25.0, 0.0, z],
+                [-25.0, 0.0, z],
+            ],
+            1e-6,
+        )
+        .unwrap()
+        .unwrap();
+        let chain = tangent_chain(&b, None, &rim[..1], &[], ANGLE).unwrap();
+        assert!(chain.undecided.is_empty(), "z {z}: {chain:?}");
+        let mut members = chain.members.clone();
+        members.sort_unstable();
+        rim.sort_unstable();
+        assert_eq!(members, rim, "z {z}: {chain:?}");
+    }
+}
+
+/// A stadium's vertical edges, where a wall runs on into a half-cylinder, are smooth; its top
+/// edges and a box's edges, square, are not; an index past the order or an angle not between 0
+/// and a right angle is refused.
+#[test]
+fn edges_smooth_reads_each_edge_as_the_chains_do() {
+    let b = stadium();
+    let (r, order) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let top = edge(&r, [0.0, 0.0, H], [20.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&b, &order, &[side, top], ANGLE).unwrap(),
+        [Some(true), Some(false)]
+    );
+    assert_eq!(edges_smooth_ordered(&b, &order, &[], ANGLE).unwrap(), []);
+    let boxed = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
+    let (rb, ob) = boxed.to_record().unwrap();
+    let front = edge(&rb, [0.0, 0.0, H], [10.0, 0.0, H]);
+    assert_eq!(
+        edges_smooth_ordered(&boxed, &ob, &[front], ANGLE).unwrap(),
+        [Some(false)]
+    );
+    assert!(edges_smooth_ordered(&boxed, &ob, &[rb.edges.len()], ANGLE).is_err());
+    for angle in [0.0, FRAC_PI_2, f64::NAN] {
+        assert!(
+            edges_smooth_ordered(&boxed, &ob, &[front], angle).is_err(),
+            "{angle}"
+        );
+    }
+}
+
+/// A pick on a stadium's vertical edge at [0, 0, H/2], where the wall y = 0 runs on into the
+/// half-cylinder about [0, 5]: swept along y neither face is run along, and they meet smoothly
+/// there, one surface, so it is no edge pick; swept along x the wall is run along and the
+/// cylinder, the one face left, ends the sweep. A guard on the smoothness test, not on the
+/// flat-only rule it replaced (which gave the same answers here): a plane and a curved face
+/// that both can end the sweep are Both only where they meet at an angle, never where one
+/// runs on into the other.
+#[test]
+fn an_edge_pick_where_a_wall_runs_on_into_a_cylinder_is_one_surface() {
+    let b = stadium();
+    let (r, _) = b.to_record().unwrap();
+    let side = edge(&r, [0.0, 0.0, 0.0], [0.0, 0.0, H]);
+    let p = [0.0, 0.0, H / 2.0];
+    assert_eq!(
+        edge_end(&r, p, [0.0, 1.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::NotEdge
+    );
+    let cylinder = r.edges[side]
+        .uses
+        .iter()
+        .map(|u| u.face as usize)
+        .find(|&f| {
+            !matches!(
+                r.faces[f].surface,
+                Surface::Plane { .. } | Surface::PlaneThrough { .. }
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        edge_end(&r, p, [1.0, 0.0, 0.0], 0.5).unwrap(),
+        EdgeEnd::Face(cylinder)
+    );
 }

@@ -25,7 +25,7 @@ rejected before any jobs or output directories are created. The maximum seed
 - **Checks after every step:** the command succeeds; every body is a sound solid (each shell
   closed and consistently oriented, every face meshes, positive finite volume:
   `Body::validity`); the volume moves the right way (a cut never adds, a join never removes).
-- **Boolean identity** (`crates/kernel/src/fuzz.rs`): for two random primitives on the same
+- **Boolean identity** (`crates/kernel-solidcore/src/fuzz.rs`): for two random primitives on the same
   grid (boxes, cylinders, spheres, tori), union, intersection and cut each give a sound solid
   and V(A∪B) + V(A∩B) = V(A) + V(B), V(A−B) = V(A) − V(A∩B), within 0.2 %.
 - Each seed runs in its own process with a time limit, so hangs and hard crashes are recorded
@@ -72,7 +72,7 @@ original geometric reference independently of those choices.
 ## Booleans
 
 Booleans run in SMLib, with no retries or fallbacks: a Boolean SMLib cannot do exactly is an
-error that names why, never a nudged or approximate result. The retry reports truck's Booleans
+error that names why, never a nudged or approximate result. The retry reports the old kernel's Booleans
 kept (`boolean_diagnostics` in `timeline.inspect` and `doc.inspect`) are gone with them.
 
 ## Results
@@ -163,6 +163,4 @@ Found by QA on new users' first steps, each with an engine test against the anal
 
 - Partial unions of a cap and a face (a cylinder's end lying partly on a box face): pushing
   one face into the other adds material where they don't overlap.
-- Shells of partial annuli (a half ring) whose cavity truck's boolean rejects although the
-  same cavity built another way cuts cleanly.
 - Very slow booleans on bodies with many patterned features.

@@ -6,9 +6,7 @@ use std::collections::BTreeMap;
 
 use egui::Color32;
 use serde::{Deserialize, Serialize};
-use solidcraft_theme::{
-    Custom, Environment, Fade, PublishedTab, Surfaces, TAB_NAMES, TabAccent, Tokens, is_dark, set_custom, set_published, viewport_dark, vision,
-};
+use solidcraft_theme::{AccentRamp, Custom, Environment, Fade, PublishedTab, Surfaces, TabAccent, Tokens, set_custom, set_published};
 
 #[derive(Clone)]
 struct PreparedTheme {
@@ -110,7 +108,7 @@ impl TabThemeState {
             self.fade = None;
         }
         // Bound the cache even if an internal caller supplies an unknown tab name.
-        let tab = if TAB_NAMES.contains(&tab) { tab } else { "MODEL" };
+        let tab = if crate::workspace::TAB_ACCENTS.contains(tab) { tab } else { "MODEL" };
         // Borrow the key on resting frames; own a name only when caching a new target.
         let target = if let Some(target) = self.targets.get(tab) {
             *target
@@ -124,11 +122,12 @@ impl TabThemeState {
             } else {
                 Tokens::themed(environment.dark, environment.vision)
             };
-            let accent = TabAccent::for_tab(&window, tab);
-            let window = if viewport_dark() == is_dark() { window } else { window.with_viewport(Tokens::themed(viewport_dark(), vision())) };
+            let accent = crate::workspace::tab_accent(&window, tab);
+            let own = Tokens::viewport_own(environment.vision);
+            let window = own.map_or(window, |view| window.with_viewport(view));
             let target = TabTarget {
                 tokens: window.with_background(environment.background),
-                view: Tokens::themed(viewport_dark(), vision()).with_background(environment.background),
+                view: own.unwrap_or_else(|| Tokens::themed(environment.dark, environment.vision)).with_background(environment.background),
                 accent,
             };
             self.targets.insert(tab.to_owned(), target);
@@ -168,9 +167,10 @@ impl TabThemeState {
             tokens.protect_tab_panel();
         }
         self.shown = Some(Surfaces::of(tokens));
-        let mut view = if viewport_dark() == is_dark() { tokens } else { target.view };
+        let mut view = if environment.viewport.is_none() { tokens } else { target.view };
         view.viewport_top = tokens.viewport_top;
         view.viewport_bottom = tokens.viewport_bottom;
+        view.viewport_middle = tokens.viewport_middle;
         let tab_surfaces = self.prepared.as_ref().is_some_and(|p| p.enabled && !p.file.tabs.is_empty());
         (PublishedTab { environment, tokens, view, tab_surfaces }, target.accent, self.fade.is_some())
     }
@@ -207,7 +207,7 @@ pub(crate) fn scoped_file(file: &crate::theme_files::ThemeFile) -> impl Drop {
     let restore = Restore(solidcraft_theme::custom(), crate::icon_svg::theme_palette_state());
     let values = BTreeMap::new();
     let tokens = crate::theme_files::resolve_with(file, &values);
-    set_file_palette(Some(FilePalette { dark: is_dark(), tokens, icons: crate::theme_files::resolve_icon_palette(file, &values) }));
+    set_file_palette(Some(FilePalette { dark: solidcraft_theme::is_dark(), tokens, icons: crate::theme_files::resolve_icon_palette(file, &values) }));
     restore
 }
 
@@ -238,12 +238,7 @@ pub fn publish_tab(tab: &str, sketch_open: bool, tool_active: bool, ctx: &egui::
     if fading {
         ctx.request_repaint();
     }
-    accent.set_current(tab, sketch_open, tool_active, ctx);
-}
-
-/// The common conversion boundary for compiled icon palette data.
-pub(crate) const fn icon_color(rgb: [u8; 3]) -> Color32 {
-    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+    accent.set_current(crate::workspace::TAB_ACCENTS.icon_accent(tab), sketch_open.then_some(AccentRamp::Sketch), tool_active, ctx);
 }
 
 /// The 3D view's colours (#4146): the theme's own, or the built-in Light or Dark theme's whatever
@@ -313,7 +308,7 @@ mod tests {
     use solidcraft_theme::{ColorVision, apply, composite, contrast_ratio, set_dark, set_viewport_background, set_viewport_dark, set_vision};
 
     fn tabs_state(base: &str, overrides: BTreeMap<String, crate::theme_files::OptionValue>) -> TabThemeState {
-        let file = crate::theme_files::tab_fixture(base);
+        let file = crate::test_support::tab_fixture(base);
         let values = crate::theme_files::effective_values(&file, &overrides).0;
         let (enabled, fade_ms) = crate::theme_options::tab_settings(&file, &values);
         let base = FilePalette {
@@ -331,6 +326,7 @@ mod tests {
 
     #[test]
     fn tabs_fade_retargets_from_displayed_surfaces_and_stops_resolving_at_rest() {
+        crate::test_support::host_data();
         for opacity in [40.0, 100.0] {
             let mut state = tabs_state("dark", BTreeMap::from([("opacity".into(), crate::theme_files::OptionValue::Num(opacity))]));
             let (model, _, repaint) = state.publish("MODEL", 0.0);
@@ -360,6 +356,7 @@ mod tests {
 
     #[test]
     fn tabs_panel_text_contrast_holds_at_five_fade_steps_with_opacity() {
+        crate::test_support::host_data();
         use crate::theme_files::OptionValue;
         for base in ["dark", "light"] {
             for percent in [40.0, 75.0, 100.0] {
@@ -391,6 +388,7 @@ mod tests {
 
     #[test]
     fn blur_intent_cache_resolves_only_when_theme_or_raw_values_change() {
+        crate::test_support::host_data();
         let ctx = egui::Context::default();
         let source: serde_json::Value = serde_json::from_str(include_str!("../tests/fixtures/theme-blur.json")).unwrap();
         let mut file = crate::theme_files::from_value(&source).unwrap();
@@ -436,8 +434,9 @@ mod tests {
 
     #[test]
     fn tabs_cache_invalidates_for_theme_values_vision_and_viewport_overrides() {
+        crate::test_support::host_data();
         let ctx = egui::Context::default();
-        let mut file = crate::theme_files::tab_fixture("dark");
+        let mut file = crate::test_support::tab_fixture("dark");
         let normalizations = Cell::new(0);
         let prepare = |file: &crate::theme_files::ThemeFile, raw: Option<&BTreeMap<String, serde_json::Value>>| {
             let custom = prepare_tabs(&ctx, Some(file), raw, || {
@@ -466,7 +465,7 @@ mod tests {
         assert_eq!(publish().0.tokens.axis_x, before.with_vision(true, ColorVision::Tritan).axis_x);
         set_viewport_dark(Some(false));
         assert_eq!(publish().0.tokens.viewport_top, Tokens::light().viewport_top);
-        set_viewport_background(Some([3, 7, 11]));
+        set_viewport_background(Some(solidcraft_theme::ViewBackground::flat([3, 7, 11])));
         assert_eq!(publish().0.tokens.viewport_top, Color32::from_rgb(3, 7, 11));
         set_viewport_background(None);
         set_viewport_dark(None);
@@ -487,7 +486,7 @@ mod tests {
             let mut out = ctx.run_ui(egui::RawInput { time: Some(time), ..Default::default() }, |ui| {
                 publish_tab("SKETCH", false, false, ui.ctx());
                 let t = Tokens::get();
-                solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_bottom);
+                solidcraft_viewport_egui::paint_background(ui.painter(), ui.max_rect(), t.viewport_top, t.viewport_middle, t.viewport_bottom);
             });
             let colors: Vec<_> = out
                 .shapes
@@ -523,12 +522,13 @@ mod tests {
 
     #[test]
     fn built_in_selected_tab_labels_hold_wcag_small_text_contrast() {
+        crate::test_support::host_data();
         let mut themes = vec![("Dark", super::Tokens::dark()), ("Light", super::Tokens::light())];
         themes.extend(crate::theme_files::builtin().iter().map(|theme| (theme.name.as_str(), crate::theme_files::resolve(theme))));
         let mut failures = Vec::new();
         for (name, tokens) in themes {
-            for tab in super::TAB_NAMES.iter().copied() {
-                let accent = super::TabAccent::for_tab(&tokens, tab);
+            for tab in crate::workspace::TAB_ACCENTS.names() {
+                let accent = crate::workspace::tab_accent(&tokens, tab);
                 let ratio = contrast_ratio(accent.ink, accent.soft);
                 if ratio < 4.5 {
                     failures.push(format!("{name} {tab}: {ratio:.4}:1 ({:?} on {:?})", accent.ink, accent.soft));
@@ -559,7 +559,7 @@ mod tests {
         use crate::theme_files::{OptionValue, ThemeFile};
         for base in ["dark", "light"] {
             let ctx = crate::fonts::test_context();
-            let file = crate::theme_files::tab_fixture(base);
+            let file = crate::test_support::tab_fixture(base);
             set_dark(file.base.is_dark());
             set_vision(ColorVision::Off);
             set_viewport_dark(None);
@@ -614,5 +614,64 @@ mod tests {
             publish("SKETCH", 2.1);
             assert_eq!(ctx.global_style().visuals, before, "restoring a no-option theme must release the surface fills");
         }
+    }
+
+    /// Every built-in theme's accent option (its own, or the app's default): every swatch and the Custom corners keep
+    /// text on the accent and on its soft tint at 4.5:1 and the accent itself at 3:1 on the panel; tab accents stay.
+    #[test]
+    fn every_accent_a_theme_offers_stays_readable() {
+        use crate::theme_accent::AccentSwatch;
+        use crate::theme_files::OptionValue;
+        crate::workspace::install_tabs();
+        let mut files: Vec<crate::theme_files::ThemeFile> = crate::theme_files::builtin().to_vec();
+        files.extend(["dark", "light"].into_iter().filter_map(|id| crate::theme_files::mode_file(id).cloned()));
+        let mut checked = 0;
+        for file in &files {
+            let Some(spec) = crate::theme_files::accent_spec(file) else {
+                assert!(file.accent_off, "{}: no accent option without an opt-out", file.id);
+                continue;
+            };
+            let dark = file.base.is_dark();
+            let base = crate::theme_files::resolve_with(file, &BTreeMap::new());
+            let (text_floor, mark_floor) = spec.floors();
+            let mut values: Vec<OptionValue> = (0..spec.swatch_list().len()).map(|i| OptionValue::Num(i as f32)).collect();
+            if let Some(limits) = spec.custom_limits(dark) {
+                for hue in (0..360).step_by(30) {
+                    for vividness in [limits.vividness.0, limits.vividness.1] {
+                        values.push(OptionValue::Accent { hue: hue as f32, vividness });
+                    }
+                }
+            }
+            for value in values {
+                let saved = BTreeMap::from([("accent".to_string(), value.clone())]);
+                let t = crate::theme_files::resolve_with(file, &saved);
+                let name = format!("{} {value:?}", file.id);
+                let own = matches!(value, OptionValue::Num(0.0)) && matches!(spec.swatch_list().first(), Some(AccentSwatch::Plain(c)) if c == "own");
+                if own {
+                    assert_eq!(t, base, "{name}: the theme's own accent changes nothing");
+                    continue;
+                }
+                let ink = contrast_ratio(t.selected_ink, t.accent_soft);
+                assert!(ink >= text_floor.min(4.5), "{name}: selected ink {ink:.2}:1 on the soft tint");
+                let on = contrast_ratio(t.on_accent, t.accent);
+                assert!(on >= text_floor.min(4.5), "{name}: ink on the accent {on:.2}:1");
+                let mark = contrast_ratio(t.accent, t.panel.to_opaque());
+                assert!(mark >= 1.5_f64.max(mark_floor.min(3.0)), "{name}: accent on the panel {mark:.2}:1");
+                for tab in ["SKETCH", "SURFACE", "SHEET METAL"] {
+                    assert_eq!(
+                        crate::workspace::tab_accent(&t, tab).color,
+                        crate::workspace::tab_accent(&base, tab).color,
+                        "{name}: {tab} keeps its own accent"
+                    );
+                }
+                assert_eq!(
+                    (t.error, t.warning, t.axis_x, t.axis_y, t.axis_z),
+                    (base.error, base.warning, base.axis_x, base.axis_y, base.axis_z),
+                    "{name}: meaning colours are untouched"
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 40, "the sweep ran ({checked} choices)");
     }
 }
