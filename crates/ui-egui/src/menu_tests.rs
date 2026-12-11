@@ -1672,6 +1672,50 @@ fn v_on_a_selected_profile_toggles_its_sketch() {
     assert!(crate::browser::sketch_visible(&app, sk), "and shows it again");
 }
 
+/// Show/Hide and Lock on a selected canvas row, and Show/Hide on a selected construction plane
+/// row, act on every selected one, as V and a joint row do, in one undo step. A row outside the
+/// selection acts only on itself.
+#[test]
+fn show_hide_and_lock_take_every_selected_canvas_and_construction_row() {
+    let mut app = sample_app();
+    let png = crate::scenario::image_file(&[
+        0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+        .iter()
+        .map(|plane| app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .collect();
+    app.tree.picked_canvases = canvases[..2].to_vec();
+    let state = |app: &SolveApp| app.session.doc.canvases.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>();
+    let row = Target::Canvas { id: canvases[0] };
+    for (label, after) in [("Show/Hide", (false, false)), ("Lock", (true, true))] {
+        let before = app.session.undo.len();
+        act(&mut app, &row, label);
+        assert_eq!(state(&app), [after, after, (true, false)], "{label}");
+        assert_eq!(app.session.undo.len(), before + 1, "{label} is one undo step");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(state(&app), [(true, false); 3], "{label} undone");
+        app.tree.picked_canvases = canvases[..2].to_vec();
+    }
+    act(&mut app, &Target::Canvas { id: canvases[2] }, "Lock");
+    assert_eq!(state(&app), [(true, false), (true, false), (true, true)], "a row outside the selection");
+    app.tree.picked_canvases.clear();
+    for offset in [5, 10, 15] {
+        app.run("construct.plane.offset", json!({"base": "XY", "offset": offset})).unwrap();
+    }
+    let planes: Vec<(u64, String)> = app.session.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| (f.id, f.name.clone())).collect();
+    app.run("select.set", json!({"items": planes[..2].iter().map(|(id, _)| json!({"type": "feature", "id": id})).collect::<Vec<_>>()})).unwrap();
+    let hidden = |app: &SolveApp| planes.iter().map(|(_, name)| app.session.visibility.hidden_origin.contains(name)).collect::<Vec<_>>();
+    let mut seen = Vec::new();
+    act(&mut app, &Target::Plane { id: planes[2].0 }, "Show/Hide");
+    seen.push(hidden(&app));
+    act(&mut app, &Target::Plane { id: planes[0].0 }, "Show/Hide");
+    seen.push(hidden(&app));
+    act(&mut app, &Target::Plane { id: planes[1].0 }, "Show/Hide");
+    seen.push(hidden(&app));
+    assert_eq!(seen, [[false, false, true], [true, true, true], [false, false, true]], "planes hidden after each Show/Hide");
+}
+
 /// A construction plane, axis or point picked as a feature (its Features row or its timeline
 /// step) shows and hides with V and with its Features row's menu, as from the Construction folder.
 #[test]
