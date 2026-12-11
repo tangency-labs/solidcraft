@@ -46,6 +46,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
+use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
@@ -1741,10 +1742,22 @@ impl FilletCorner {
                         && seam.is_none()
                         && total == 3
                         && pseudo.geoms().len() == 1
-                        && matches!(solver, SolverObject::ConstantRadius(_)) =>
+                        && matches!(solver, SolverObject::ConstantRadius(_))
+                        && matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
+                            if round.class == ExactClass::Circle) =>
                 {
+                    // The other rail ends on a trim of the circular round, inside
+                    // its original section. Carry that section along the spine to
+                    // reach the tangent rail beyond the seam.
+                    let other = if tangent_side[0] { sides[1] } else { sides[0] };
+                    let other_on_end = match eu1::edge(target, other)? {
+                        Some(other) => edge::edgeuse_of_face(target, other, Some(face))?.is_some(),
+                        None => false,
+                    };
                     let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
-                    if opposite_end_has_own_plane(k, target, filleted, vertex, angle)? {
+                    if other_on_end
+                        && opposite_end_has_own_plane(k, target, filleted, vertex, angle)?
+                    {
                         tangent_end_extension_sides(k, target, surface, face, edge)?
                     } else {
                         &BoxSide::ALL
