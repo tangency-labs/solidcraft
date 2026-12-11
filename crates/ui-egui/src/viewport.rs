@@ -4166,7 +4166,13 @@ fn thin_edges(
         cache.world = Some(world.clone());
         cache.view = None;
     }
-    if cache.view != Some(key) {
+    // A moving camera keeps the mask it had: a body crossing the thin-edge size changes the scene
+    // key, and the whole model scene is built again for it, which in a large assembly costs a
+    // hundred milliseconds or more on every frame of an orbit or a zoom. The mask follows once
+    // the camera has stood still for [`REFINE_STILL_MS`], as the display refinement does (the
+    // refinement asks for that frame).
+    let moving = cache.view.is_some() && crate::now_ms() - app.viewport.lod_rest.moved_at < REFINE_STILL_MS;
+    if cache.view != Some(key) && !moving {
         let limit = f64::from(THIN_BODY_PX / pixels_per_point);
         let screen = Vec2::new(f64::from(rect.width()), f64::from(rect.height()));
         let bodies: std::collections::BTreeSet<String> = cache
