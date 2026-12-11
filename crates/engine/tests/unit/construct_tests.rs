@@ -920,6 +920,39 @@ fn plane_tangent_to_a_cylinder() {
     assert!(parallel(u.normal(), Vec3::Z) && on_plane(&u, Vec3::new(3.0, 3.0, 65.0)), "{u:?}");
 }
 
+/// #26900: an `at` the command cannot read is refused, not dropped. `at` takes a point in
+/// space today, and reading it with `and_then(vec3)` made anything else — a `{"construct_point":
+/// "P"}` reference, a name, two numbers — mean "no `at`", so the plane was built at the face's
+/// own pick and nothing said why. The entry points disagreed about it: MCP's `call_command` and
+/// `batch` check the contract whatever the level, so only `execute`, the CLI and a direct engine
+/// call reached that fallback. Checking is off by default, so the handler refuses them itself.
+/// Taking a reference there is this issue's next part.
+#[test]
+fn a_tangent_plane_refuses_an_at_it_cannot_read() {
+    let mut s = part();
+    // The handler's own refusal, not the contract's: nothing checks this session's parameters.
+    assert_eq!(s.param_check, solidcraft_engine::schema::ParamCheck::Off);
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [65, 0, 10]}, "t": 0, "name": "P"}));
+    let count = construction_planes(&s).len();
+    for (p, why) in [
+        (json!({"face": {"face": [65, 0, 5]}, "at": {"construct_point": "P"}}), "a construction point"),
+        (json!({"face": {"face": [65, 0, 5]}, "at": "P"}), "a name"),
+        (json!({"face": {"face": [65, 0, 5]}, "at": [65, 0]}), "two numbers"),
+    ] {
+        let e = s.execute("construct.plane.tangent", &p).err().map(|e| e.to_string());
+        let e = e.unwrap_or_else(|| panic!("{why} should be refused"));
+        assert!(e.contains("`at` must be a point"), "{why}: {e}");
+    }
+    assert_eq!(construction_planes(&s).len(), count, "a refused `at` adds no plane");
+    // Left out or null still means "where the face was picked", so the plane touches there: on a
+    // cylinder every `at` up one ruling gives the same plane, so pin the foot, not a point on it.
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [65, 0, 5]}, "at": null, "name": "T"}));
+    assert!(near(plane(&s, "T").origin, Vec3::new(65.0, 0.0, 5.0)), "a null `at` falls back to the pick: {:?}", plane(&s, "T"));
+    // `{x, y, z}` is a point too, and touches the side at that height.
+    run(&mut s, "construct.plane.tangent", json!({"face": {"face": [65, 0, 5]}, "at": {"x": 65, "y": 0, "z": 9}, "name": "O"}));
+    assert!(near(plane(&s, "O").origin, Vec3::new(65.0, 0.0, 9.0)), "an x/y/z `at`: {:?}", plane(&s, "O"));
+}
+
 /// #8822: with a reference plane or planar face, the plane touches where the face turns towards
 /// the reference (parallel to it, on the side of the pick), turned by an angle about the axis,
 /// and follows the reference when it moves.
@@ -2776,4 +2809,26 @@ fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
         s.execute("construct.point.center", &json!({"of": {"edge": [15, 3.75, 0]}, "name": "C"})).expect_err("a spline has no centre").to_string();
     assert!(error.contains("the edge is not circular"), "{error}");
     assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
+}
+
+/// #30164: Edit Feature can make an offset plane into a plane through three points. It stays the
+/// same feature, so an offset plane and a sketch built on it follow it.
+#[test]
+fn an_offset_plane_redefined_through_three_points_keeps_what_is_built_on_it() {
+    let mut s = part();
+    let datum = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Datum"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"base": "Datum", "offset": 10, "name": "Upper"}));
+    run(&mut s, "sketch.create", json!({"plane": "Datum", "name": "Profile"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Datum", "command": "construct.plane.three_points", "params": {"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [40, 0, 20]}, "c": {"vertex": [40, 30, 20]}}}),
+    );
+    let f = s.doc.find_feature("Datum").unwrap();
+    assert_eq!(f.id, datum, "the same feature");
+    assert!(matches!(&f.kind, crate::doc::FeatureKind::ConstructionPlane { plane: crate::doc::PlaneRef::ThreePoints { .. } }), "{:?}", f.kind);
+    assert!(on_plane(&plane(&s, "Datum"), Vec3::new(10.0, 10.0, 20.0)), "{:?}", plane(&s, "Datum"));
+    assert!(on_plane(&plane(&s, "Upper"), Vec3::new(10.0, 10.0, 30.0)), "the offset plane follows: {:?}", plane(&s, "Upper"));
+    assert!(s.doc.find_feature("Profile").is_some(), "the sketch stays");
 }

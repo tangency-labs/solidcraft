@@ -229,6 +229,12 @@ pub fn placed(s: &Session) -> bool {
         || s.doc.occurrences.iter().any(|o| !is_identity(&o.transform) || !components.insert(o.component))
 }
 
+/// A point written `{x, y, z}` as the array `[x, y, z]`; None for anything else.
+fn xyz_array(v: &Value) -> Option<Value> {
+    let o = v.as_object()?;
+    Some(Value::Array(vec![o.get("x")?.clone(), o.get("y")?.clone(), o.get("z")?.clone()]))
+}
+
 fn vec3(v: &Value) -> Option<Vec3> {
     let a = v.as_array()?;
     if a.len() != 3 {
@@ -426,7 +432,7 @@ impl Mapper<'_> {
         }
         let m = self.f.active;
         // A point written `{x, y, z}` (as `point_param` reads it) maps like `[x, y, z]`.
-        let xyz = v.as_object().and_then(|o| Some(Value::Array(vec![o.get("x")?.clone(), o.get("y")?.clone(), o.get("z")?.clone()])));
+        let xyz = xyz_array(v);
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
         self.local_point(&m, p)
@@ -617,8 +623,17 @@ impl Mapper<'_> {
         };
         let target = frame.unwrap_or(self.f.active);
         let alike = |a: &Mat, b: &Mat| a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
-        let (source, plane) = match self.s.doc.find_feature(&name) {
-            Some(f) if matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. }) => {
+        // The plane the command reads by this name (`plane_param`): the active component's own
+        // first (#11258), never the first plane of that name in the timeline. A name several
+        // planes share is left for the command to refuse.
+        let is_plane = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::ConstructionPlane { .. });
+        let named = match self.s.doc.find_one_feature_in(&name, Some(self.s.active_component), is_plane) {
+            Ok(Some(f)) => Some(f),
+            Ok(None) => self.s.doc.find_feature(&name),
+            Err(_) => return None,
+        };
+        let (source, plane) = match named {
+            Some(f) if is_plane(f) => {
                 let source =
                     if f.component == self.s.active_component { self.f.active } else { self.s.placed_document().component_transform(f.component) };
                 if alike(&source, &target) {
@@ -1807,6 +1822,8 @@ fn map_local_with_input(
                 }),
                 Moved => {
                     let frame = m.first.unwrap_or(m.f.active);
+                    let xyz = xyz_array(v);
+                    let v = xyz.as_ref().unwrap_or(v);
                     match vec3(v) {
                         Some(p) => m.local_point(&frame, p),
                         None => m.map_expr(&frame, v, map_point_expr),

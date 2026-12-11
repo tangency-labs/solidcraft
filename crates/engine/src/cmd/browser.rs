@@ -160,7 +160,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&VIEW_APPLY_CONTRACT)
         .output(output_schema_for::<CameraReply>)
         .params(
-        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in (as ui.camera and the view commands give it; null or missing: the design's current frame); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
+        "view?: front|back|top|bottom|left|right|iso|home (frames the model) | a named view's name; or camera?: {target: [x,y,z], yaw, pitch, distance, fov?, roll?} (radians, mm, about the frame the camera is in: the design's own FRONT and TOP when it has them, else its up axis; yaw: heading of the line of sight, 0 along +Y (Front), π/2 along +X (Left), π (Back), −π/2 (Right); pitch: the eye's elevation, within ±π/2, π/2 = Top; roll defaults to 0, turns the picture clockwise, must be finite and is clamped to ±π; frame? is the design frame the angles are in, {front, top} or null for none (ui.camera and the view commands always give it, so a camera given back shows the view it was captured at; missing: the design's current frame; anything else is refused); the View angles readout shows these in degrees; up is refused: the up axis comes from the design settings) → camera. The viewport (and the MCP screenshot) moves there. View state: not saved, not an undo step",
     ),
     CommandSpec::new("view.frame", "Set View Orientation", crate::checked!("view.frame", view_frame))
         .icon("camera")
@@ -449,7 +449,14 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
         Some(_) => return Err(bad(cmd, "`name` is too long")),
-        None => format!("Group{}", d.browser_groups.iter().filter(|g| g.folder == folder).count() + 1),
+        // The number one past the folder's groups, or the first after it no group there has.
+        None => {
+            let there = || d.browser_groups.iter().filter(|g| g.folder == folder);
+            (there().count().saturating_add(1)..)
+                .map(|n| format!("Group{n}"))
+                .find(|n| there().all(|g| g.name != *n))
+                .unwrap_or_else(|| "Group".into())
+        }
     };
     take_out(d, component, &folder, &gone);
     let items = gone;
@@ -627,7 +634,8 @@ fn item_keys(p: &Value, cmd: &str) -> Result<Vec<ItemKey>> {
 ///
 /// Text is a name, the same rule for showing and for hiding: an exact name wins over a name that
 /// only matches it by case, so the body called "Back Lid" is not the sketch called "Back lid"
-/// (#6967). Among the exact matches a feature comes first, then a body, then a joint. Only then
+/// (#6967). Among the exact matches a feature comes first, then a body, then a joint; but a sketch
+/// or construction item whose name is also a body's is that body (`shown_feature`). Only then
 /// is text that is a number read as a feature's id, so a body named "1" is the body, not the
 /// feature whose id is 1 (#26501). With no match yet the key may name a component origin item
 /// by its key; else the name is compared without regard to case, as it always was: a feature
@@ -669,12 +677,14 @@ fn shown_item_ignore_case(s: &Session, world: &solidcraft_doc::ModelState, key: 
 
 /// The item a feature is: a sketch, or construction geometry by name. A feature that is neither
 /// (an extrude, a fillet) is not an item of its own, and the key goes on to the next kind. A
-/// sketch that shares its name with a body is the body's (#7206).
+/// sketch or construction item that shares its name with a body, named by text, is the body's
+/// (#7206, #28152); its feature id names the item itself.
 fn shown_feature(world: &solidcraft_doc::ModelState, f: &solidcraft_doc::Feature, key: &str) -> Option<Shown> {
-    // A sketch and a body with exactly the same name, a sketch named after the body it makes
-    // (#7206): the name is the body's. The browser names a sketch by its id and a body only by
+    // A sketch or construction item with exactly a body's name, a sketch named after the body it
+    // makes (#7206): the name is the body's. The browser names these by id and a body only by
     // its name, so the body could not be reached otherwise.
-    if matches!(f.kind, FeatureKind::Sketch { .. }) && f.name == key && world.bodies.iter().any(|b| b.name == key) {
+    let shares = matches!(f.kind, FeatureKind::Sketch { .. }) || f.kind.is_construction();
+    if shares && f.name == key && world.bodies.iter().any(|b| b.name == key) {
         return Some(Shown::Body(key.to_string()));
     }
     feature_item(f)
@@ -1894,16 +1904,19 @@ fn document_certify_geometry(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(DocumentCertifyGeometryResult { on, param_warnings: Vec::new() }).map_err(|e| bad(cmd, e.to_string()))
 }
 
-/// Whether a camera says which frame its angles are in: a `frame` that is there and not null. Null
-/// and a missing key both mean the design's current frame.
+/// Whether a camera says which frame its angles are in: a `frame` key, `null` (no design frame:
+/// the up axis) included, as every camera the view commands and `ui.camera` give back has. A
+/// camera with no `frame` key is written by hand and means the design's current frame
+/// ([`solidcraft_viewport::stated_frame`]; the forms below refuse a bad `frame`).
 fn has_frame(c: &Value) -> bool {
-    c.get("frame").is_some_and(|f| !f.is_null())
+    c.get("frame").is_some()
 }
 
 /// The current view `view.frame` reads, as the handler reads it (and `FrameCamera`, its contract
 /// type): a camera of finite numbers with a positive distance and whether it names its frame, or
 /// the message the handler refuses it with.
 pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_viewport::Camera, bool), String> {
+    solidcraft_viewport::stated_frame(c)?;
     let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() {
         return Err("the camera must be finite with a positive distance".into());
@@ -1915,6 +1928,7 @@ pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_vi
 /// [`solidcraft_doc::NamedView`] of finite numbers with a positive distance, or the message the
 /// handler refuses it with.
 pub(crate) fn saved_view_form(c: &Value) -> std::result::Result<solidcraft_doc::NamedView, String> {
+    solidcraft_viewport::stated_frame(c)?;
     let v: solidcraft_doc::NamedView = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     let values = [v.target.x, v.target.y, v.target.z, v.yaw, v.pitch, v.distance, v.fov, v.roll];
     if !(values.iter().all(|x| x.is_finite()) && v.distance > 0.0) {
@@ -1933,6 +1947,7 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     if c.get("up").is_some() {
         return Err("camera `up` is not supported: the up axis comes from the design settings".into());
     }
+    solidcraft_viewport::stated_frame(c)?;
     let roll = match c.get("roll") {
         Some(value) => value.as_f64().filter(|r| r.is_finite()).ok_or("camera `roll` must be a finite number in radians")?,
         None => 0.0,
@@ -2093,8 +2108,8 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cam = match (str_(p, "view"), p.get("camera")) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `view` or `camera`, not both")),
         (None, None) => return Err(bad(cmd, "`view` (a name) or `camera` is required")),
-        // A camera given without a frame is read in the design's own frame; one with a frame is
-        // turned into it, keeping the view it shows.
+        // A camera given without a `frame` key is read in the design's own frame; one with a
+        // `frame` (null: no design frame) is turned into it, keeping the view it shows.
         (None, Some(c)) => {
             let cam = applied_camera_form(c).map_err(|e| bad(cmd, e))?;
             if has_frame(c) { cam.in_frame(s.doc.view_frame) } else { solidcraft_viewport::Camera { frame: s.doc.view_frame, ..cam } }
@@ -2359,7 +2374,14 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The longest body name `body.rename` gives.
-const MAX_BODY_NAME: usize = 128;
+pub(super) const MAX_BODY_NAME: usize = 128;
+
+/// Whether `name` holds a control character (a line break, a tab): an Emboss on a face of a body
+/// keeps the body's name, and a design file refuses such a name there, so the design would no
+/// longer save.
+pub(super) fn body_name_has_control(name: &str) -> bool {
+    name.chars().any(char::is_control)
+}
 
 /// Rename a body and update the later references that identify it, including exact gusset faces.
 fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2370,7 +2392,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|n| !n.is_empty() && n.chars().count() <= MAX_BODY_NAME)
             .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
         // A drawing's references and saved selections keep the name, and refuse a line break.
-        if name.chars().any(char::is_control) {
+        if body_name_has_control(name) {
             return Err(bad(cmd, "`name` must not contain line breaks or other control characters"));
         }
         Ok(name)
@@ -2411,29 +2433,37 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{target}` is longer than {MAX_BODY_NAME} characters; choose a shorter name")));
     }
     // Each rename reads the model (a feature's other bodies, the bodies named after this one),
-    // so the model follows each one before the next, as it follows a `body.rename` of one body;
+    // so the model follows each one before the next, as it follows a `body.rename` of one body
+    // (where it can't and the design must be evaluated, that waits for the last one);
     // so do the selection and the hidden and locked bodies (#9737). With one body that changes
     // its name the session follows it after the command, as for `body`, unless a removed body
     // moved aside first: that is a second change the session can't tell from this one.
     let changes = olds.iter().zip(&targets).filter(|(old, target)| old != target).count();
     let selection = s.selection.clone();
     let mut renamed = Vec::new();
+    let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
+        // A removed body of that name moves aside in the design as evaluated.
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+            s.finish_renames(&mut owed);
+        }
         let before = s.doc.clone();
         let one = match rename_one(s, cmd, old, target, true) {
             Ok(one) => one,
             Err(e) => {
                 // The session puts the design and the visibility back; the selection is this
                 // command's to put back.
+                s.finish_renames(&mut owed);
                 s.selection = selection;
                 return Err(e);
             }
         };
         if (changes > 1 || moved) && !std::sync::Arc::ptr_eq(&before, &s.doc) {
-            s.refresh_from(&before, false);
+            s.refresh_renamed(&before, &mut owed);
         }
         renamed.push(RenamedBody { body: one.body, name: one.name });
     }
+    s.finish_renames(&mut owed);
     let (body, name) = renamed.first().map(|r| (r.body.clone(), r.name.clone())).unwrap_or_default();
     reply(cmd, BodyRenamed { body, name, renamed, param_warnings: Vec::new() })
 }
@@ -2870,6 +2900,7 @@ fn apply_feature_body_renames(
             if let Some(stored) = f.kept_names.get_mut(k) {
                 *stored = target.to_string();
             }
+            f.set_requested_kept_name(k, target);
         }
     }
     if indexed.is_empty() && !kept_renames.is_empty() {
@@ -3327,6 +3358,30 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("{id} {p}: {e}"),
         }
+    }
+
+    /// #28152: a construction plane named like a body. A body is named by text, so the name
+    /// reached the plane: Isolate refused ("no body") and Hide hid the plane. The name is the
+    /// body's; the plane is reached by its feature id.
+    #[test]
+    fn a_body_sharing_its_name_with_a_plane_is_isolated_hidden_and_shown() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "Top Plate", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"body_name": "Base", "length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+        let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"}))["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": false}));
+        assert!(!s.body_visible("Top Plate"), "Hide hides the body: {:?}", s.visibility.hidden_bodies);
+        assert!(s.visibility.hidden_origin.is_empty(), "the plane stays shown: {:?}", s.visibility.hidden_origin);
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": true}));
+        assert!(s.body_visible("Top Plate") && s.visibility.hidden_bodies.is_empty());
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": true, "isolate": true}));
+        assert!(s.body_visible("Top Plate") && !s.body_visible("Base"), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "browser.unisolate", json!({}));
+        run(&mut s, "browser.visibility", json!({"items": [plane], "visible": false}));
+        assert!(s.body_visible("Top Plate"), "hiding the plane by id leaves the body shown");
+        assert_eq!(s.visibility.hidden_origin, ["Top Plate"]);
     }
 
     fn names(s: &Session) -> Vec<String> {
@@ -5858,6 +5913,22 @@ mod tests {
         assert_eq!(s.visibility, before);
     }
 
+    /// A new group's automatic name skips the names the folder's groups have: once the first of
+    /// two groups went, the next new group was a second `Group2`.
+    #[test]
+    fn automatic_group_names_skip_names_in_use() {
+        let mut s = Session::default();
+        for x in [0, 20, 40] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        let bodies = names(&s);
+        let group = |s: &mut Session, body: &str| run(s, "browser.group", json!({"folder": "bodies", "items": [body]}));
+        let first = group(&mut s, &bodies[0])["group"].as_u64().unwrap();
+        group(&mut s, &bodies[1]);
+        run(&mut s, "browser.ungroup", json!({"group": first}));
+        assert_eq!(group(&mut s, &bodies[2])["name"], "Group3");
+    }
+
     #[test]
     fn groups_hold_items_and_follow_renames() {
         let mut s = Session::default();
@@ -6949,9 +7020,12 @@ mod tests {
         assert!(s.camera.expect("the view is applied").back().dist(east) < 1e-9);
     }
 
-    /// `"frame": null` means the design's current frame, as a missing key does (view.apply).
+    /// `"frame": null` says the angles are about the up axis (no design frame), as a camera
+    /// captured before the design had one carries; a missing key means the design's current frame
+    /// (view.apply).
     #[test]
-    fn a_null_frame_applies_as_the_design_frame() {
+    fn a_null_frame_is_the_up_axis_and_a_missing_one_the_design_frame() {
+        use solidcraft_viewport::vec::Vec3Ops;
         use solidcraft_viewport::{Camera, StandardView};
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
@@ -6963,13 +7037,72 @@ mod tests {
         let angles = json!({"target": [0, 0, 0], "yaw": 1, "pitch": 0.2, "distance": 80, "fov": 0.5});
         let mut with_null = angles.clone();
         with_null["frame"] = Value::Null;
-        run(&mut s, "view.apply", json!({"camera": with_null}));
+        let r = run(&mut s, "view.apply", json!({"camera": with_null}));
         let null_view = s.camera.expect("the view is applied");
+        assert_eq!(null_view.frame, Some(f), "turned into the design's frame");
+        let up_axis = Camera { yaw: 1.0, pitch: 0.2, distance: 80.0, fov: 0.5, ..Camera::default() };
+        assert!(null_view.back().dist(up_axis.back()) < 1e-9, "it looks where it did about the up axis");
+        assert_eq!(r["camera"]["frame"], serde_json::to_value(f).unwrap(), "the reply says its frame: {r}");
         run(&mut s, "view.apply", json!({"camera": angles}));
         let missing_view = s.camera.expect("the view is applied");
-        assert_eq!(null_view, missing_view);
-        assert_eq!(null_view.frame, Some(f));
-        assert_eq!(null_view.yaw, 1.0);
+        assert_eq!((missing_view.frame, missing_view.yaw), (Some(f), 1.0), "read in the design's frame");
+        assert!(missing_view.back().dist(null_view.back()) > 0.1);
+    }
+
+    /// A camera the view commands gave back before the design had its own frame, saved as a named
+    /// view or as Home after Set as Front, still goes to the view it was captured at; the same
+    /// angles written by hand (no `frame`) are read in the design's frame.
+    #[test]
+    fn a_captured_camera_saved_after_a_frame_change_keeps_its_view() {
+        use solidcraft_viewport::vec::Vec3Ops;
+        use solidcraft_viewport::{Camera, StandardView};
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let captured = run(&mut s, "view.apply", json!({"view": "right"}))["camera"].clone();
+        assert_eq!(captured["frame"], Value::Null, "a reply always says its frame: {captured}");
+        let looked = s.camera.expect("the view is applied").back();
+        let mut from_front = Camera::default();
+        from_front.set_view(StandardView::Front);
+        run(&mut s, "view.frame", json!({"set": "top", "camera": from_front}));
+        assert!(s.doc.view_frame.is_some());
+        run(&mut s, "view.save", json!({"name": "Captured", "camera": captured}));
+        assert_eq!(s.doc.named_views.last().map(|v| v.frame), Some(None), "kept in the frame it was captured in");
+        run(&mut s, "view.set_home", json!({"camera": captured}));
+        let mut by_hand = captured.clone();
+        if let Some(o) = by_hand.as_object_mut() {
+            o.remove("frame");
+        }
+        run(&mut s, "view.save", json!({"name": "By hand", "camera": by_hand}));
+        run(&mut s, "view.apply", json!({"view": "Captured"}));
+        assert!(s.camera.expect("applied").back().dist(looked) < 1e-9);
+        run(&mut s, "view.apply", json!({"view": "home"}));
+        assert!(s.camera.expect("applied").back().dist(looked) < 1e-9);
+        run(&mut s, "view.apply", json!({"view": "By hand"}));
+        assert!(s.camera.expect("applied").back().dist(looked) > 0.1, "a camera with no frame is in the design's frame");
+    }
+
+    /// A `frame` that is there but is not null or two principal axes at right angles is refused by
+    /// every view command that takes a camera, not read as no frame.
+    #[test]
+    fn a_bad_camera_frame_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+        let mut cam = json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 80});
+        for bad in
+            [json!({"front": [0.9, 0.1, 0.0], "top": [0.0, 0.0, 1.0]}), json!({"front": [1.0, 0.0, 0.0], "top": [1.0, 0.0, 0.0]}), json!("front")]
+        {
+            cam["frame"] = bad.clone();
+            for (id, p) in [
+                ("view.apply", json!({"camera": cam})),
+                ("view.save", json!({"name": "Bad", "camera": cam})),
+                ("view.set_home", json!({"camera": cam})),
+                ("view.frame", json!({"set": "front", "camera": cam})),
+            ] {
+                let err = s.execute(id, &p).unwrap_err().to_string();
+                assert!(err.contains("two principal world axes at right angles"), "{id} {bad}: {err}");
+            }
+        }
+        assert!(s.doc.named_views.is_empty() && s.doc.home_view.is_none() && s.doc.view_frame.is_none());
     }
 
     /// "Certify geometry" is saved with the design when on, and is off for a new design and for

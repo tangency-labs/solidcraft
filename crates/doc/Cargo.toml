@@ -53,6 +53,9 @@ thiserror = { workspace = true }
 log = { workspace = true }
 sha2 = { workspace = true }
 web-time = { workspace = true }
+# New object ids (#1017): 128 bits from the operating system's random source; `js` is the
+# browser's source in the wasm build.
+getrandom = { version = "0.2", features = ["js"] }
 
 # Lists the format change files (build.rs).
 [build-dependencies]

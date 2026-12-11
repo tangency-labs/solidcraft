@@ -5,8 +5,8 @@
 //! across that axis. Gaps are paper millimetres measured along the shortening axis.
 //! Removed model points and empty paper gaps
 //! have no image/preimage. Measurements must use the original geometry, never this map.
-//! This first slice handles parallel, disjoint bands and exact straight-line clipping;
-//! it neither changes a model nor creates persistent drawing objects.
+//! It handles parallel, disjoint bands, with exact clipping of straight lines and circular
+//! arcs; it neither changes a model nor creates persistent drawing objects.
 //!
 //! Classification uses a roundoff budget from the scaled break coordinates, accumulated
 //! shortening and maximum paper extent (16 machine epsilons of their combined magnitude).

@@ -332,9 +332,9 @@ impl BlendQuadric {
 
         // the offset there, along the base's normal at its foot (SolidCraft #19679: past a
         // periodic seam, `uv` wrapped as the offset wraps it)
-        let (p, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
-        let q = surface.evaluate_point(k, uv)?;
-        Ok(base_q.offset((q - p).dot(n), tol))
+        let (_, n) = point_and_normal(k, base, offset.evaluated_uv(k, uv)?)?;
+        let dist = offset.signed_offset_along(k, uv, n)?;
+        Ok(base_q.offset(dist, tol))
     }
 
     /// `SmBlendQuadric::Offset`: this quadric moved `dist` along its normal (a cylinder or
