@@ -1330,14 +1330,16 @@ pub fn curves_cross(a: &BlendQuadric, b: &BlendQuadric, near: Point3, tol: f64) 
         [points[1], points[2]] = chord_ends(c.point, c.dir, circle, tol);
     } else {
         let (m, w) = (c.dir, c.point - circle.point);
-        // the line the two planes share: x = O + (m - n g) h / (1 - g^2), along n x m
-        let g = n.dot(m);
+        // the line the two planes share: x = O + ((n x m) x n) (m.w) / |n x m|^2, along
+        // n x m; (n x m) x n is m - n (n.m) for a unit n, but square to n for any n, and
+        // m.((n x m) x n) = |n x m|^2, so the point stays on both planes however far
+        // near-parallel planes scale it out
         let shared = n.cross(m);
         let len2 = shared.length_squared();
         if len2 > 0.0 {
             // the chord of each circle: the line may touch one where it cuts the other (an
             // upright circle standing on the first), a crossing all the same
-            let on = circle.point + (m - n * g) * (m.dot(w) / len2);
+            let on = circle.point + shared.cross(n) * (m.dot(w) / len2);
             let along = shared * (1.0 / len2.sqrt());
             [points[1], points[2]] = chord_ends(on, along, circle, tol);
             [points[5], points[6]] = chord_ends(on, along, c, tol);
