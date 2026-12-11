@@ -118,6 +118,10 @@ pub struct ExportStepParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
     /// `file.verify_export`. Default: false, the header as before.
     #[serde(default)]
@@ -153,6 +157,10 @@ pub struct ExportMeshParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -177,6 +185,10 @@ pub struct ExportStlParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -225,6 +237,10 @@ pub struct Export3mfParams {
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out. Refused with a
+    /// non-empty `bodies`, and when no body is visible. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
@@ -500,6 +516,12 @@ pub struct ExportParams {
     /// complete design, so they refuse a list.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// True writes only the bodies the view shows, leaving hidden bodies out; when a body is
+    /// hidden, a design with components is written flat, as with `bodies`. Refused with a
+    /// non-empty `bodies`, when no body is visible, for an exporter plugin, and for design JSON,
+    /// URDF, MJCF and SDF. Default: false, every body.
+    #[serde(default)]
+    pub visible_only: Option<bool>,
     /// How closely the mesh follows curved faces (STL, OBJ, 3MF, GLB, OpenUSD, Rhino, URDF and
     /// SDF). Default: standard.
     #[serde(default)]
@@ -625,6 +647,18 @@ fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<boo
     Ok((expand, pose))
 }
 
+/// The refusal of `visible_only` with a list of `bodies` (#26619).
+pub(crate) const VISIBLE_ONLY_WITH_BODIES: &str = "`visible_only` and `bodies` both choose the bodies; give one of them";
+
+/// The refusal of `visible_only` for a format that does not take it.
+pub(crate) const VISIBLE_ONLY_NOT_AVAILABLE: &str = "`visible_only` is not available for design JSON, URDF, MJCF and SDF: leave it out";
+
+/// The formats `file.export` refuses `visible_only` for: design JSON, URDF and MJCF write the
+/// complete design, and SDF its own model folder.
+pub(crate) fn refuses_visible_only(format: Format) -> bool {
+    matches!(format, Format::Design | Format::Urdf | Format::Mjcf | Format::Sdf)
+}
+
 fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
 }
@@ -737,6 +771,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             options: None,
             overwrite: None,
             bodies: None,
+            visible_only: None,
             quality: None,
             chord: None,
             objects: None,
@@ -783,6 +818,15 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         };
         out.bodies = names::<D::Error>(&m)?;
+        out.visible_only = flag::<D::Error>(&m, "visible_only")?;
+        if out.visible_only == Some(true) {
+            if out.bodies.as_ref().is_some_and(|b| !b.0.is_empty()) {
+                return Err(refuse(VISIBLE_ONLY_WITH_BODIES));
+            }
+            if refuses_visible_only(format) {
+                return Err(refuse(VISIBLE_ONLY_NOT_AVAILABLE));
+            }
+        }
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,
