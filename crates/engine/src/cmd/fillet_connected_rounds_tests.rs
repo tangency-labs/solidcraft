@@ -1139,7 +1139,7 @@ enum StepPocket {
 /// wall. Turning the sketch on YZ puts the seam through the pocket, splitting its floor in two.
 fn ring_step_round(pocket: StepPocket, radius: &str) -> Session {
     let mut s = Session::default();
-    let mut turn = |s: &mut Session, name: &str, points: Value| {
+    let turn = |s: &mut Session, name: &str, points: Value| {
         run(s, "sketch.create", json!({"plane": "YZ", "name": name}));
         run(s, "sketch.line", json!({"points": points, "closed": true}));
         run(s, "sketch.finish", json!({}));
