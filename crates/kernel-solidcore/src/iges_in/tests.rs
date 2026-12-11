@@ -52,8 +52,8 @@ fn a_surface_body_round_trips_through_iges_as_an_open_body() {
     let body = ExportBody { name: "Hull skin".into(), body: &sheet, color: Some([0.2, 0.4, 0.8]) };
     let text = iges_export_bodies(&[body], &StepHeader::default()).unwrap();
     let imp = iges_import(&text).unwrap();
-    // The one note is the one STEP gives the same body.
-    assert_eq!(imp.warnings, ["solid 'Hull skin': imported as an open body (the shell is not closed)"]);
+    // A surface the file declares as one gets no open-body note, as in STEP (#30058).
+    assert!(imp.warnings.is_empty(), "{:?}", imp.warnings);
     assert_eq!(imp.bodies.len(), 1);
     assert!(!imp.bodies[0].closed);
     assert_eq!(imp.bodies[0].name, "Hull skin");

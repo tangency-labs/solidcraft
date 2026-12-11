@@ -1490,7 +1490,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     let mut n = 0usize;
     let mut fallback = String::new();
     let watch = crate::watch::current();
-    let held = shells_held_by_solids(&t, &seqs);
+    let held = shells_held_by_solids(&t, &seqs)?;
     for &s in &seqs {
         if watch.as_ref().is_some_and(|w| w.cancelled()) {
             return Err("IGES import cancelled".into());
@@ -1899,18 +1899,23 @@ fn brep(t: &mut Tr, seq: i64, face_styles: &mut Vec<(u64, [f32; 3])>) -> R<(u64,
 
 /// The shells (514) that manifold solid B-reps (186) hold, as outer shell or void: every other
 /// shell is a body of its own, as SolidCraft's IGES export writes a surface body.
-fn shells_held_by_solids(t: &Tr, seqs: &[usize]) -> std::collections::HashSet<i64> {
+/// A void count larger than the fields the record holds reads only the fields there are.
+fn shells_held_by_solids(t: &Tr, seqs: &[usize]) -> R<std::collections::HashSet<i64>> {
     let mut held = std::collections::HashSet::new();
+    let watch = crate::watch::current();
     for &s in seqs {
+        if watch.as_ref().is_some_and(|w| w.cancelled()) {
+            return Err("IGES import cancelled".into());
+        }
         if t.f.des.get(&s).is_none_or(|de| de.typ != 186) {
             continue;
         }
-        let s = s as i64;
-        held.extend(t.i(s, 1).ok());
-        let nv = t.i(s, 3).unwrap_or(0).clamp(0, 10_000) as usize;
-        held.extend((0..nv).filter_map(|k| t.i(s, 4 + 2 * k).ok()));
+        let Some(p) = t.f.params.get(&s) else { continue };
+        held.extend(p.get(1).and_then(|v| int(v)));
+        let nv = p.get(3).and_then(|v| int(v)).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        held.extend(p.iter().skip(4).step_by(2).take(nv).filter_map(|v| int(v)));
     }
-    held
+    Ok(held)
 }
 
 /// A shell (514) that no solid holds: a solid when it closes, else an open body.
