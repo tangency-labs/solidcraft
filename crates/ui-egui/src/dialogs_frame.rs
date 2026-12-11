@@ -275,6 +275,63 @@ fn feature_centrelines(p: &solidcraft_engine::Preview, id: u64) -> Vec<Centrelin
         .collect()
 }
 
+/// The bodies of the Frame Members a preview's commands made or changed, each with its member's
+/// id (a line's, a pair's, or a piece's `L>X`, [`frame::members_of_bodies`]) and its mesh: a Path
+/// row and its member light together.
+pub(crate) fn member_bodies(p: &solidcraft_engine::Preview) -> Vec<(String, String, std::sync::Arc<solidcraft_engine::geom::Mesh>)> {
+    let features = p.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)).filter_map(|id| p.doc.feature(id));
+    let mut out = Vec::new();
+    for f in features.filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. })) {
+        let bodies: Vec<_> = p.after.bodies.iter().filter(|b| b.feature == f.id).collect();
+        let names: Vec<&str> = bodies.iter().map(|b| b.name.as_str()).collect();
+        let Ok(ids) = frame::members_of_bodies(&p.doc, &p.after, f, &names) else { continue };
+        out.extend(bodies.iter().zip(ids).filter_map(|(b, id)| Some((id?, b.name.clone(), b.mesh()))));
+    }
+    out
+}
+
+/// The member id of a Path row: a line's own, a pair's as the preview numbered it.
+fn row_member<'a>(centrelines: &'a [Centreline], items: &'a [Sel], row: PathRow) -> Option<&'a str> {
+    match row {
+        PathRow::Line(i) => line_id(items.get(i)),
+        PathRow::Pair { number, .. } => {
+            let k = number.checked_sub(1)?;
+            centrelines.iter().find(|c| c.pair == Some(k)).map(|c| c.id.as_str())
+        }
+    }
+}
+
+/// The line or pair a member id is of: a piece split off where another tube overlaps it (`L>X`)
+/// is its line's.
+fn member_root(id: &str) -> &str {
+    id.split('>').next().unwrap_or(id)
+}
+
+/// The bodies of the members of the Path row under the pointer, or of the row a click marked:
+/// the view lights them (`viewport::build_highlight`). None while the preview computes: its pairs
+/// may be numbered for another path ([`tubes`]).
+pub(crate) fn hovered_members(app: &SolveApp) -> Vec<&str> {
+    let Some(d) = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy) else { return Vec::new() };
+    let Some((0, hovered)) = d.list_hover.as_ref().or(d.marked.as_ref()) else { return Vec::new() };
+    let items = crate::selection::items(&d.inputs, 0);
+    let row = path_entries(items).into_iter().find(|r| items.get(r.first()) == Some(hovered));
+    let Some(id) = row.and_then(|r| row_member(&app.preview.centrelines, items, r)) else { return Vec::new() };
+    app.preview.members.iter().filter(|(m, ..)| member_root(m) == id).map(|(_, b, _)| b.as_str()).collect()
+}
+
+/// The Path row that has the member `body`, by its place in the list ([`path_rows`]), with the
+/// row's first pick: the row lit when the pointer is on it, and the one a click there takes out
+/// (two pairs may start at one point). None while the preview computes, as for
+/// [`hovered_members`].
+pub(crate) fn row_of_body(app: &SolveApp, body: &str) -> Option<(usize, Sel)> {
+    let d = app.dialog.as_ref().filter(|d| matches!(d.kind, Kind::Frame(_)) && !app.preview.busy)?;
+    let (id, ..) = app.preview.members.iter().find(|(_, b, _)| b == body)?;
+    let items = crate::selection::items(&d.inputs, 0);
+    let rows = path_entries(items);
+    let at = rows.iter().position(|r| row_member(&app.preview.centrelines, items, *r) == Some(member_root(id)))?;
+    Some((at, items.get(rows.get(at)?.first())?.clone()))
+}
+
 /// The centrelines shown and picked: the open Frame Member dialog's, while its preview is up to
 /// date with the path (a preview still computing may be of another path).
 fn tubes(app: &SolveApp) -> &[Centreline] {

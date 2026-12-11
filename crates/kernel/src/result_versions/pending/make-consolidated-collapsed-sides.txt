@@ -1,0 +1,1 @@
+make: seam angle apex certification now uses the shared exact projective collapsed-side check across varying rational weights (#30265)
