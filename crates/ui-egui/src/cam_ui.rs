@@ -37,6 +37,7 @@ pub enum OpKind {
     Pocket,
     Drill,
     VCarve,
+    Clearing,
 }
 
 impl OpKind {
@@ -47,6 +48,7 @@ impl OpKind {
             OpKind::Pocket => "cam.op.pocket",
             OpKind::Drill => "cam.op.drill",
             OpKind::VCarve => "cam.op.vcarve",
+            OpKind::Clearing => "cam.op.engagement_driven",
         }
     }
     fn title(self) -> &'static str {
@@ -56,6 +58,7 @@ impl OpKind {
             OpKind::Pocket => "2D POCKET",
             OpKind::Drill => "DRILL",
             OpKind::VCarve => "V-CARVE",
+            OpKind::Clearing => "ENGAGEMENT-DRIVEN",
         }
     }
 }
@@ -153,6 +156,11 @@ pub struct OpForm {
     /// A V-carve's flat floor depth and its ring spacing.
     pub depth_limit: String,
     pub step: String,
+    /// An engagement-driven clearing's engaged arc, shortest cut and allowances.
+    pub max_arc: String,
+    pub min_cut: String,
+    pub wall_allowance: String,
+    pub floor_allowance: String,
     pub stepdown: String,
     pub stepover: String,
     pub side: usize,
@@ -474,6 +482,10 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
             bottom: if kind != OpKind::VCarve && faces.is_empty() && !(kind == OpKind::Face && has_bodies) { "-5 mm".into() } else { String::new() },
             depth_limit: String::new(),
             step: String::new(),
+            max_arc: String::new(),
+            min_cut: String::new(),
+            wall_allowance: String::new(),
+            floor_allowance: String::new(),
             faces,
             sketch,
             profiles,
@@ -534,6 +546,7 @@ pub fn start(app: &mut SolveApp, id: &str) -> bool {
         "cam.op.pocket" => Some(op(OpKind::Pocket)),
         "cam.op.drill" => Some(op(OpKind::Drill)),
         "cam.op.vcarve" => Some(op(OpKind::VCarve)),
+        "cam.op.engagement_driven" => Some(op(OpKind::Clearing)),
         _ => None,
     };
     if id == "cam.toolpath" {
@@ -717,6 +730,13 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
                     optional(&mut p, "ramp_angle", &f.ramp_angle);
                 }
                 OpKind::Drill => optional(&mut p, "peck", &f.peck),
+                OpKind::Clearing => {
+                    optional(&mut p, "max_arc", &f.max_arc);
+                    optional(&mut p, "min_cut", &f.min_cut);
+                    optional(&mut p, "wall_allowance", &f.wall_allowance);
+                    optional(&mut p, "floor_allowance", &f.floor_allowance);
+                    optional(&mut p, "ramp_angle", &f.ramp_angle);
+                }
                 OpKind::VCarve => {
                     optional(&mut p, "depth_limit", &f.depth_limit);
                     // A cleared step goes back to the default on an edit.
@@ -755,7 +775,7 @@ pub fn command(form: &Form) -> Result<(&'static str, Value), String> {
             if f.kind == OpKind::Contour {
                 p.insert("side".into(), json!(SIDES.get(f.side).copied().unwrap_or("outside")));
             }
-            if matches!(f.kind, OpKind::Contour | OpKind::Pocket) {
+            if matches!(f.kind, OpKind::Contour | OpKind::Pocket | OpKind::Clearing) {
                 p.insert("climb".into(), json!(f.climb));
             }
             p.insert("coolant".into(), json!(f.coolant));
@@ -828,6 +848,7 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         "pocket" => OpKind::Pocket,
         "drill" => OpKind::Drill,
         "v-carve" => OpKind::VCarve,
+        "engagement-driven" => OpKind::Clearing,
         _ => return None,
     };
     let number = |v: &Value| v.as_f64().map(|x| x.to_string()).unwrap_or_default();
@@ -891,6 +912,10 @@ pub fn edit_form(app: &SolveApp, setup: &Value, op: &Value) -> Option<Form> {
         bottom: text(op, "bottom"),
         depth_limit: text(inputs, "depth_limit"),
         step: text(inputs, "step"),
+        max_arc: text(inputs, "max_arc"),
+        min_cut: text(inputs, "min_cut"),
+        wall_allowance: text(inputs, "wall_allowance"),
+        floor_allowance: text(inputs, "floor_allowance"),
         stepdown: text(op, "stepdown"),
         stepover: text(inputs, "stepover"),
         side: SIDES.iter().position(|s| Some(*s) == inputs["side"].as_str()).unwrap_or(0),
@@ -1394,8 +1419,14 @@ fn form_ui(ui: &mut egui::Ui, form: &mut Form, selected: &[(String, Vec3)], sele
                     field(ui, "Dwell (s)", &mut f.dwell, "0");
                 }
                 OpKind::VCarve => {}
+                OpKind::Clearing => {
+                    field(ui, "Max engaged arc", &mut f.max_arc, "90 deg");
+                    field(ui, "Shortest cut", &mut f.min_cut, "a tenth of the tool");
+                    field(ui, "Leave on walls", &mut f.wall_allowance, "0 mm");
+                    field(ui, "Leave on the floor", &mut f.floor_allowance, "0 mm");
+                }
             }
-            if matches!(f.kind, OpKind::Contour | OpKind::Pocket) {
+            if matches!(f.kind, OpKind::Contour | OpKind::Pocket | OpKind::Clearing) {
                 field(ui, "Ramp angle", &mut f.ramp_angle, "3 deg (0: plunge)");
                 ui_kit::row(ui, "Direction", |ui| {
                     ui_kit::checkbox(ui, "Climb", &mut f.climb);
