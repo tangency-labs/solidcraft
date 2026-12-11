@@ -838,7 +838,12 @@ pub(crate) fn rows(
                         "split_face_options",
                         "Options",
                         true,
-                        vec![Field::toggle("keep_direction", "ui.split_face_keep_direction", keep_direction)],
+                        // Its own value only: a direction picked is used instead while it is
+                        // picked and leaves the tick as it is (the tip says so).
+                        vec![
+                            Field::toggle("keep_direction", "ui.split_face_keep_direction", keep_direction)
+                                .with_help(solidcraft_ui_text::tr_by_id("ui.split_face_keep_direction_tip")),
+                        ],
                     )],
                 );
             }
@@ -882,6 +887,94 @@ pub(crate) fn split_tool_pick_is_whole(s: &solidcraft_engine::Session, picked: &
         Sel::SketchCurve { sketch, id } => is_3d_curve(*sketch, id),
         _ => false,
     })
+}
+
+/// The tool picks Split Face shows as one card each: every curve picked, unless the tool is one
+/// plane, face or curve of a planar sketch (one reference, which its pick field shows alone). A
+/// curve the edited split names but its sketch no longer holds gets a card too, so it can be
+/// taken out.
+fn split_card_picks(s: &solidcraft_engine::Session, picks: &[Sel]) -> Vec<usize> {
+    let st = crate::open_meshing::session_world(s);
+    let planar = |sketch: Option<u64>, id: &str| sketch.and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.curve_index(id).is_some());
+    if let [only] = picks {
+        let whole = match only {
+            Sel::ExternalSketchCurve { sketch, id } => planar(Some(*sketch), id),
+            Sel::SketchCurve { sketch, id } => planar(*sketch, id),
+            _ => true,
+        };
+        if whole {
+            return Vec::new();
+        }
+    }
+    picks.iter().enumerate().filter(|(_, x)| pick_sketch(x).is_some()).map(|(at, _)| at).collect()
+}
+
+/// Whether input `i` is Split Face's tool showing its curves as cards ([`split_curve_cards`])
+/// instead of a list under its pick field.
+pub(crate) fn split_tool_cards(s: &solidcraft_engine::Session, kind: &Kind, inputs: &[SelInput], i: usize) -> bool {
+    i == SPLIT_TOOL && matches!(kind, Kind::Surface(Surf::SplitFace { .. })) && !split_card_picks(s, items(inputs, i)).is_empty()
+}
+
+/// Split Face's curves picked as the tool, one card each under the Splitting tool field: named by
+/// its sketch and curve ("Marks · curve w1"), with a remove action that takes out that curve
+/// only. Hovering a card lights its curve in the view, as a list row does. Picking in the view
+/// still adds and removes curves; the cards follow the picks.
+pub(crate) fn split_curve_cards(app: &SolveApp, d: &mut crate::dialogs::Dialog, host: &mut impl ToolBody) {
+    struct Card {
+        at: usize,
+        key: String,
+        label: String,
+        target: String,
+        removed: bool,
+        hovered: bool,
+    }
+    let s = &app.session;
+    if !split_tool_cards(s, &d.kind, &d.inputs, SPLIT_TOOL) {
+        return;
+    }
+    let Some(inp) = d.inputs.get(SPLIT_TOOL) else { return };
+    let names = app.preferences.origin_plane_names;
+    let mut cards: Vec<Card> = split_card_picks(s, &inp.items)
+        .into_iter()
+        .filter_map(|at| {
+            let x = inp.items.get(at)?;
+            let label = crate::dialogs::selection_label(s, names, d, inp, x);
+            Some(Card {
+                at,
+                key: format!("split_curve:{x:?}"),
+                target: format!("dialog:list:{}:{label}:remove", inp.label),
+                label,
+                removed: false,
+                hovered: false,
+            })
+        })
+        .collect();
+    let tip = app.tr("ui.split_face_remove_curve").to_string();
+    let fields: Vec<Field> = cards
+        .iter_mut()
+        .map(|c| {
+            Field::reference_card(&c.key, &c.label, "split_face", false, Vec::new())
+                .with_card_hover(&mut c.hovered)
+                .with_card_delete(solidcraft_panel_layout::form::CardDelete { tooltip: &tip, target: &c.target, clicked: &mut c.removed })
+        })
+        .collect();
+    render(host, fields);
+    let hovered = cards.iter().find(|c| c.hovered).and_then(|c| d.inputs.get(SPLIT_TOOL)?.items.get(c.at).cloned());
+    if hovered.is_some() || d.list_hover.as_ref().is_some_and(|(j, _)| *j == SPLIT_TOOL) {
+        let hover = hovered.map(|x| (SPLIT_TOOL, x));
+        if d.list_hover != hover {
+            host.request_repaint();
+        }
+        d.list_hover = hover;
+    }
+    // A card's remove action takes out its own curve and nothing else.
+    if let Some(at) = cards.iter().find(|c| c.removed).map(|c| c.at)
+        && let Some(tool) = d.inputs.get_mut(SPLIT_TOOL)
+        && at < tool.items.len()
+    {
+        tool.items.remove(at);
+        host.request_repaint();
+    }
 }
 
 /// Whether `a` and `b` hold the same ids, in any order.

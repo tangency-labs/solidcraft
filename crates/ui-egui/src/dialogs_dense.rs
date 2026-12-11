@@ -879,6 +879,13 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
         // A list of a network's curves names each curve, with its own continuity and strength (#24168).
         enter |= crate::boundary_curves::input_rows(app, d, host);
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
+        // The faces and the splitting tool, the tool's curves one card each, then the direction.
+        picks_range(host, d, &app.session, 0..crate::dialogs_surface::SPLIT_TOOL + 1, PickLayout::Group);
+        crate::dialogs_surface::split_curve_cards(app, d, host);
+        let n = d.inputs.len();
+        picks_range(host, d, &app.session, crate::dialogs_surface::SPLIT_TOOL + 1..n, PickLayout::Group);
+        crate::command_sketch::offer_row(app, d, host);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // The group switcher determines which path the pick row edits.
         crate::dialogs_frame::group_rows(host, d);

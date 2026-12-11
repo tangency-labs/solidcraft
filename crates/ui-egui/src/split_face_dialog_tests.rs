@@ -415,6 +415,153 @@ fn a_plane_clicked_again_stays_the_tool() {
     assert_eq!(d.inputs[1].items, vec![wire(sketch, w2)], "a 3D curve clicked again comes out");
 }
 
+/// The remove action on the card of 3D curve `id` of the sketch `Marks`.
+fn card_remove(id: &str) -> String {
+    format!("dialog:list:Splitting tool:Marks · curve {id}:remove")
+}
+
+/// Whether the card of 3D curve `id` of `Marks` is drawn (its remove action is).
+fn card_shown(id: &str) -> bool {
+    crate::scenario::handle_at(&card_remove(id)).is_some()
+}
+
+/// The dialog's values: the picks of each input and the saved direction with its tick.
+fn values(h: &Harness) -> (Vec<Vec<Sel>>, Option<Vec3>, bool) {
+    let d = h.app.dialog.as_ref().expect("the dialog is open");
+    let Kind::Surface(Surf::SplitFace { direction, keep_direction }) = &d.kind else { panic!("{:?}", d.kind) };
+    (d.inputs.iter().map(|i| i.items.clone()).collect(), *direction, *keep_direction)
+}
+
+/// The 3D curves picked as the tool show one card each, named by sketch and curve, and the cards
+/// follow the picks made in the view. A plane, or a curve of a planar sketch, is one reference:
+/// its pick field shows it, with no card.
+#[test]
+fn each_3d_curve_picked_has_its_own_card() {
+    let mut h = Harness::new();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(10.0), line_on_sheet(20.0), line_on_sheet(30.0)]);
+    let [w1, w2, w3] = wires.as_slice() else { panic!("{wires:?}") };
+    for n in 1..=3 {
+        let picked: Vec<Sel> = wires.iter().take(n).map(|id| wire(sketch, id)).collect();
+        h.app.dialog = Some(split_dialog(&h, ON_SHEET, picked, None));
+        h.frames(4);
+        let cards = wires.iter().filter(|id| card_shown(id)).count();
+        assert_eq!(cards, n, "{n} curves picked: {n} cards");
+        assert!(wires.iter().take(n).all(|id| card_shown(id)), "each picked curve has its card");
+        assert!(drawn(&h, &format!("Marks · curve {}", wires[n - 1])), "the card names its curve");
+    }
+    // A curve picked in the view adds its card; clicked again, its card goes.
+    h.app.dialog = Some(split_dialog(&h, ON_SHEET, vec![wire(sketch, w1)], None));
+    h.app.dialog.as_mut().unwrap().active = 1;
+    let app = &mut h.app;
+    app.dialog.as_mut().unwrap().pick(&app.session, wire(sketch, w2));
+    h.frames(4);
+    assert!(card_shown(w1) && card_shown(w2) && !card_shown(w3));
+    let app = &mut h.app;
+    app.dialog.as_mut().unwrap().pick(&app.session, wire(sketch, w1));
+    h.frames(4);
+    assert!(!card_shown(w1) && card_shown(w2), "the card follows the pick");
+
+    // One reference: no cards.
+    h.app.dialog = Some(split_dialog(&h, ON_SHEET, vec![Sel::Plane { name: "YZ".into(), feature: None }], None));
+    h.frames(4);
+    assert!(wires.iter().all(|id| !card_shown(id)) && !drawn(&h, "Marks · curve"), "a plane has no card");
+    let mut p = Harness::new();
+    let (flat_sketch, _) = sheet_with(&mut p, &[("sketch.line", json!({"points": [[0, -5], [40, -5]]}))]);
+    let planar = sketch_curves(&p, flat_sketch).1;
+    let [flat] = planar.as_slice() else { panic!("{planar:?}") };
+    p.app.dialog = Some(split_dialog(&p, ON_SHEET, vec![wire(flat_sketch, flat)], None));
+    p.frames(4);
+    assert!(!card_shown(flat), "a planar sketch's curve has no card");
+}
+
+/// A card's remove action takes out its own curve and nothing else: the other curves, the faces
+/// and the direction picked stay as they were.
+#[test]
+fn removing_a_card_removes_only_its_curve() {
+    let mut h = Harness::new();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(10.0), line_on_sheet(20.0), line_on_sheet(30.0)]);
+    let [w1, w2, w3] = wires.as_slice() else { panic!("{wires:?}") };
+    let y = Sel::Axis { name: "Y".into(), feature: None };
+    let picked = vec![wire(sketch, w1), wire(sketch, w2), wire(sketch, w3)];
+    h.app.dialog = Some(split_dialog(&h, ON_SHEET, picked, Some(y.clone())));
+    h.frames(4);
+    let (before, direction, keep) = values(&h);
+    h.step(&json!({"click": {"handle": card_remove(w2)}})).unwrap();
+    h.frames(4);
+    let (after, direction_after, keep_after) = values(&h);
+    assert_eq!(after[1], vec![wire(sketch, w1), wire(sketch, w3)], "only the curve of that card");
+    assert_eq!((&after[0], &after[2]), (&before[0], &before[2]), "the faces and the direction stay");
+    assert_eq!((direction_after, keep_after), (direction, keep));
+    assert!(card_shown(w1) && !card_shown(w2) && card_shown(w3), "its card goes, the others stay");
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!((&p["wires"], &p["direction"]), (&json!([w1, w3]), &json!([0.0, 1.0, 0.0])), "{p}");
+}
+
+/// Each control changes its own value only. In an edit of a split with a saved direction:
+/// "Keep the saved direction" changes only its tick; a direction picked, or cleared, changes only
+/// the Direction pick (the tick stays; its tip says a picked direction is used instead); a curve
+/// picked changes only the tool; a card removed changes only the tool.
+#[test]
+fn no_control_changes_another_controls_value() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "B"})).unwrap();
+    let (sketch, wires) = marks(
+        &mut h,
+        &[("sketch.line3d", json!({"points": [[5, 15, 20], [35, 15, 20]]})), ("sketch.line3d", json!({"points": [[5, 5, 20], [35, 5, 20]]}))],
+    );
+    let [w1, w2] = wires.as_slice() else { panic!("{wires:?}") };
+    h.app
+        .run(
+            "solid.split_face",
+            json!({"faces": [[20, 10, 20]], "body": "B", "sketch": "Marks", "wires": [w1], "direction": [0.0, 0.6, 0.8], "name": "Slanted"}),
+        )
+        .unwrap();
+    edit(&mut h, "Slanted");
+    let start = values(&h);
+    assert_eq!((start.0[1].clone(), start.1, start.2), (vec![wire(sketch, w1)], Some(Vec3::new(0.0, 0.6, 0.8)), true));
+    let tip = solidcraft_ui_text::tr_by_id("ui.split_face_keep_direction_tip");
+    assert!(tip.contains("direction picked is used instead"), "the tip says which applies: {tip:?}");
+
+    // The tick: its own value only.
+    h.step(&json!({"widget": "Keep the saved direction"})).unwrap();
+    h.frames(2);
+    let ticked = values(&h);
+    assert_eq!((&ticked.0, ticked.1, ticked.2), (&start.0, start.1, false), "only the tick changed");
+    h.step(&json!({"widget": "Keep the saved direction"})).unwrap();
+    h.frames(2);
+    assert_eq!(values(&h), start);
+
+    // A direction picked, then cleared: the Direction pick only.
+    let z = Sel::Axis { name: "Z".into(), feature: None };
+    let app = &mut h.app;
+    let d = app.dialog.as_mut().unwrap();
+    d.active = 2;
+    d.pick(&app.session, z.clone());
+    h.frames(2);
+    let picked = values(&h);
+    assert_eq!((&picked.0[..2], &picked.0[2], picked.1, picked.2), (&start.0[..2], &vec![z], start.1, start.2), "only the Direction pick");
+    h.app.dialog.as_mut().unwrap().inputs[2].items.clear();
+    h.frames(2);
+    assert_eq!(values(&h), start);
+
+    // A curve picked in the view: the tool only.
+    let app = &mut h.app;
+    let d = app.dialog.as_mut().unwrap();
+    d.active = 1;
+    d.pick(&app.session, wire(sketch, w2));
+    h.frames(4);
+    let added = values(&h);
+    assert_eq!(added.0[1], vec![wire(sketch, w1), wire(sketch, w2)]);
+    assert_eq!((&added.0[0], &added.0[2], added.1, added.2), (&start.0[0], &start.0[2], start.1, start.2), "only the tool");
+
+    // A card removed: the tool only.
+    h.step(&json!({"click": {"handle": card_remove(w1)}})).unwrap();
+    h.frames(4);
+    let removed = values(&h);
+    assert_eq!(removed.0[1], vec![wire(sketch, w2)]);
+    assert_eq!((&removed.0[0], &removed.0[2], removed.1, removed.2), (&start.0[0], &start.0[2], start.1, start.2), "only the tool");
+}
+
 /// A split the command refuses leaves the design unchanged and says why in the dialog: on a box,
 /// a 3D line across the top swept along Y lies in the top all along, so it cannot cut across it.
 #[test]
