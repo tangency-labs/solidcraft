@@ -3203,7 +3203,13 @@ fn origin_item(app: &SolveApp, name: &str) -> Value {
 fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
     let hidden = &app.session.visibility.hidden_origin;
     let selected = selected_origin_names(app);
-    let (keys, show) = if selected.iter().any(|n| n == name) {
+    // By id for a picked feature: another component may have a plane of the same name.
+    let among = app.session.selection.iter().any(|s| match s {
+        Sel::Feature { id: picked } => *picked == id,
+        Sel::Plane { name: picked, .. } | Sel::Axis { name: picked, .. } | Sel::ConstructionPoint { name: picked, .. } => picked == name,
+        _ => false,
+    });
+    let (keys, show) = if among {
         (selected.iter().map(|n| origin_item(app, n)).collect(), selected.iter().all(|n| hidden.contains(n)))
     } else {
         (vec![json!(id)], hidden.iter().any(|n| n == name))

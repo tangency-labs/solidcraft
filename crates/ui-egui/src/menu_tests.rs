@@ -4507,3 +4507,20 @@ fn viewport_menu_builds_the_placement_table_once() {
     assert_eq!(select(&mut h, &placed), 1);
     assert_eq!(select(&mut h, std::slice::from_ref(&root)), 0, "a root body has no table");
 }
+
+/// Two components can each hold a plane of one name. Show/Hide on the row of one that is not
+/// selected acts on that row alone, not on what is selected beside its namesake.
+#[test]
+fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
+    let mut app = sample_app();
+    app.run("component.create", json!({"name": "L", "activate": true})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"})).unwrap();
+    app.run("component.create", json!({"name": "R", "parent": 0, "activate": true})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"})).unwrap();
+    app.run("construct.plane.offset", json!({"base": "XY", "offset": 15, "name": "Upper"})).unwrap();
+    let mids: Vec<u64> = app.session.doc.features.iter().filter(|f| f.name == "Mid").map(|f| f.id).collect();
+    let upper = app.session.doc.find_feature("Upper").unwrap().id;
+    app.run("select.set", json!({"items": [{"type": "feature", "id": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
+    act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
+    assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+}
