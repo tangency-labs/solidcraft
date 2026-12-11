@@ -2834,6 +2834,7 @@ fn as_built_takes_a_component_with_a_sub_component_as_one() {
     click_row(&mut h, outer);
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!((d.inputs[0].items.len(), d.active), (3, 0), "Outer's three bodies, one component");
+    assert_eq!(apply_commands(&h.app, d).unwrap_err(), "select two components", "one component, not three");
 
     // The other order: Inner by its own row, then Outer by its row, are two components too.
     let (mut h, outer, inner, _) = outer_inner_other();
@@ -3270,6 +3271,99 @@ fn rigid_group_second_row_click_takes_out_only_that_row() {
     assert_eq!(group(&h), select, "Stand is one component");
     click_row_again(&mut h, &[stand]);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: bodies[0].clone() }], "the view's pick is left");
+
+    // A body a row's second click leaves in because another row holds it goes with that row:
+    // rows Outer, Inner1, Outer, Inner1 leave nothing, and so do rows Inner1, Outer, Inner1, Outer.
+    for outer_first in [true, false] {
+        let (mut h, outer, inner1, _) = outer_two_inners();
+        h.app.start("joint.rigid_group");
+        h.frames(2);
+        let (a, b) = if outer_first { (vec![outer], vec![outer, inner1]) } else { (vec![outer, inner1], vec![outer]) };
+        click_row_at(&mut h, &a);
+        click_row_at(&mut h, &b);
+        click_row_at(&mut h, &a);
+        click_row_at(&mut h, &b);
+        assert_eq!(items(&h), 0, "both rows clicked in and out (Outer first {outer_first})");
+    }
+
+    // Outer selected when the window opens counts as Outer's row: Inner1's row, then Outer's, leave
+    // Inner1, as the rows alone do.
+    let (mut h, outer, inner1, _) = outer_two_inners();
+    let i1 = h.app.session.occurrence_bodies(&[outer, inner1], true).unwrap()[0].clone();
+    h.app.session.selection = vec![Sel::Occurrence { path: vec![outer] }];
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    assert_eq!(items(&h), 3, "Outer's three bodies from the selection");
+    click_row_at(&mut h, &[outer, inner1]);
+    click_row(&mut h, outer);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Body { name: i1 }], "Inner1's body is left");
+}
+
+/// #30313: a Browser row click in Rigid Group that only counts a component whole, or only stops
+/// counting it, picks nothing into Components and still goes back with Undo, before the design.
+#[test]
+fn rigid_group_row_clicks_that_change_only_whole_picks_go_back_with_undo() {
+    let group = |h: &crate::scenario::Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let want = |occurrences: [u64; 2]| Ok(vec![("joint.rigid_group".to_string(), json!({ "occurrences": occurrences }))]);
+    let select = Err("Select two or more components.".to_string());
+    let key = |h: &mut crate::scenario::Harness, key: &str| {
+        h.step(&json!({"key": key, "cmd": true})).unwrap();
+        h.frames(4);
+    };
+    let (mut h, outer, inner1, _) = outer_two_inners();
+    let depth = h.app.session.undo.len();
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    click_row(&mut h, outer);
+    click_row_at(&mut h, &[outer, inner1]);
+    assert_eq!(group(&h), want([outer, inner1]), "Outer and Inner1");
+    click_row_again(&mut h, &[outer, inner1]);
+    assert_eq!(group(&h), select, "Inner1 no longer counted");
+    key(&mut h, "Z");
+    assert_eq!(group(&h), want([outer, inner1]), "Undo counts Inner1 again");
+    key(&mut h, "Z");
+    assert_eq!(group(&h), select, "Undo takes back Inner1's first click");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 3, "Outer's bodies stay");
+    key(&mut h, "Z");
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items.len(), 0, "and Outer's click");
+    assert_eq!(h.app.session.undo.len(), depth, "the design is left as it was");
+}
+
+/// #30313: a body the placed world does not show (one a later feature removes, while a sketch is
+/// edited) never comes into Components, so a component row holding one still takes its other
+/// bodies out on a second click in Rigid Group.
+#[test]
+fn rigid_group_row_ignores_a_body_removed_later() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({ "name": "Outer" })).unwrap()["occurrence"].as_u64().unwrap();
+    for (name, x) in [("Kept", 0), ("Gone", 20)] {
+        let sketch = format!("{name} sketch");
+        h.app.run("sketch.create", json!({"plane": "XY", "name": sketch})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch": sketch, "distance": 5, "body_name": name})).unwrap();
+    }
+    h.app.run("sketch.create", json!({"plane": "XY", "offset": "30 mm", "name": "Edited"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.remove", json!({"bodies": ["Gone"]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.preferences.browser_components_open = true;
+    let sketch = h.app.session.doc.find_feature("Edited").map(|f| f.id).unwrap();
+    h.app.edit_sketch(sketch);
+    h.frames(3);
+    let names = h.app.session.occurrence_bodies(&[outer], true).unwrap();
+    let gone = names.iter().find(|n| h.app.session.body_removed_later(n)).cloned();
+    assert!(gone.is_some(), "Outer lists a body removed later: {names:?}");
+    h.app.start("joint.rigid_group");
+    h.frames(2);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Assembly(Asm::RigidGroup { .. }))), "Rigid Group is open");
+    click_row(&mut h, outer);
+    let items = |h: &crate::scenario::Harness| h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    assert_eq!(items(&h).len(), 1, "the body shown comes in, the removed one does not");
+    click_row_again(&mut h, &[outer]);
+    assert_eq!(items(&h), vec![], "a second click takes it out");
 }
 
 /// Two top faces mate face to face: B ends up upside down on A, not inside it;

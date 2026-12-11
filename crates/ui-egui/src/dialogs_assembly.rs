@@ -3520,15 +3520,30 @@ fn whole_picks(k: &Asm) -> Option<&Vec<WholeComponent>> {
     }
 }
 
+/// As-built and Rigid Group's components picked whole, to change.
+fn whole_picks_mut(k: &mut Kind) -> Option<&mut Vec<WholeComponent>> {
+    match k {
+        Kind::Assembly(Asm::Joint(f)) if f.as_built => Some(&mut f.whole_components),
+        Kind::Assembly(Asm::RigidGroup { whole_components }) => Some(whole_components),
+        _ => None,
+    }
+}
+
+/// Whether two states of a window hold the same components picked whole: a row click that changes
+/// only them goes back with Undo as a pick does.
+pub(crate) fn same_whole_picks(a: &Kind, b: &Kind) -> bool {
+    let of = |k: &Kind| match k {
+        Kind::Assembly(k) => whole_picks(k).cloned(),
+        _ => None,
+    };
+    of(a) == of(b)
+}
+
 /// As-built, Rigid Group: the component placed at `path` was picked whole, as these bodies, of
 /// which it put `added` into Components. Kept while Components holds them all.
 pub(crate) fn picked_whole_component(d: &mut Dialog, path: &[u64], bodies: &[String], added: &[String]) {
     let held = d.inputs.first().is_some_and(|i| bodies.iter().all(|b| i.items.contains(&Sel::Body { name: b.clone() })));
-    let whole_components = match &mut d.kind {
-        Kind::Assembly(Asm::Joint(f)) if f.as_built => &mut f.whole_components,
-        Kind::Assembly(Asm::RigidGroup { whole_components }) => whole_components,
-        _ => return,
-    };
+    let Some(whole_components) = whole_picks_mut(&mut d.kind) else { return };
     if held && !bodies.is_empty() && !whole_components.iter().any(|w| w.path == path) {
         whole_components.push(WholeComponent { path: path.to_vec(), bodies: bodies.to_vec(), added: added.to_vec() });
     }
@@ -3537,9 +3552,10 @@ pub(crate) fn picked_whole_component(d: &mut Dialog, path: &[u64], bodies: &[Str
 /// A component's Browser row clicked while a window takes bodies: `offer` puts `bodies` in (`true`:
 /// only adds) or toggles them (`false`), and says whether the window took them. As-Built and Rigid
 /// Group count a component picked by its row whole (#30313): a second click on that row takes out
-/// only the bodies it added and no other whole pick holds; a row with bodies not yet picked adds
-/// them; a row whose bodies are all picked adds it as a component of its own when it is nested
-/// with one picked whole, and otherwise takes them out. Other windows toggle the bodies.
+/// only the bodies it added and no other whole pick holds, and hands those another one holds to
+/// it, so its own second click takes them out; a row with bodies not yet picked adds them; a row
+/// whose bodies are all picked adds it as a component of its own when it is nested with one picked
+/// whole, and otherwise takes them out. Other windows toggle the bodies.
 pub(crate) fn row_picks_bodies(
     app: &mut SolveApp,
     path: &[u64],
@@ -3551,30 +3567,47 @@ pub(crate) fn row_picks_bodies(
         _ => None,
     });
     let Some((whole, items)) = state else { return offer(app, bodies, false) };
+    // Only the bodies the window can take, as `offer` picks them: one the placed world lacks (a
+    // design that cannot be placed) or one a later feature removes while a sketch is edited never
+    // comes in, so counting it as not yet picked would make the row add on every click.
+    let world = crate::open_meshing::session_world(&app.session);
+    let bodies: Vec<String> = bodies.iter().filter(|n| world.body(n).is_some() && !app.session.body_removed_later(n)).cloned().collect();
     let picked = |b: &String| items.contains(&Sel::Body { name: b.clone() });
+    let before = whole.len();
     if let Some(own) = whole.iter().find(|w| w.path == path) {
-        let out: Vec<String> =
-            own.added.iter().filter(|b| picked(b) && !whole.iter().any(|w| w.path != path && w.bodies.contains(b))).cloned().collect();
+        let held_elsewhere = |b: &String| whole.iter().any(|w| w.path != path && w.bodies.contains(b));
+        let (kept, out): (Vec<String>, Vec<String>) = own.added.iter().filter(|b| picked(b)).cloned().partition(|b| held_elsewhere(b));
         // Nothing of its own to take out: adding what is all there already changes nothing, and
         // still asks the window whether it takes bodies now.
-        let took = if out.is_empty() { offer(app, bodies, true) } else { offer(app, &out, false) };
-        if took && let Some(Kind::Assembly(k)) = app.dialog.as_mut().map(|d| &mut d.kind) {
-            match k {
-                Asm::Joint(f) if f.as_built => f.whole_components.retain(|w| w.path != path),
-                Asm::RigidGroup { whole_components } => whole_components.retain(|w| w.path != path),
-                _ => {}
+        let took = if out.is_empty() { offer(app, &bodies, true) } else { offer(app, &out, false) };
+        if took && let Some(d) = app.dialog.as_mut() {
+            if let Some(list) = whole_picks_mut(&mut d.kind) {
+                list.retain(|w| w.path != path);
+                for w in list.iter_mut() {
+                    for b in kept.iter().filter(|b| w.bodies.contains(b)) {
+                        if !w.added.contains(b) {
+                            w.added.push(b.clone());
+                        }
+                    }
+                }
             }
+            d.drag_undo.picked();
         }
         return took;
     }
     let added: Vec<String> = bodies.iter().filter(|b| !picked(b)).cloned().collect();
     let nested = whole.iter().any(|w| path.starts_with(&w.path) || w.path.starts_with(path));
-    if added.is_empty() && !nested {
-        return offer(app, bodies, false);
+    if bodies.is_empty() || (added.is_empty() && !nested) {
+        return offer(app, &bodies, false);
     }
-    let took = offer(app, bodies, true);
+    let took = offer(app, &bodies, true);
     if took && let Some(d) = app.dialog.as_mut() {
-        picked_whole_component(d, path, bodies, &added);
+        picked_whole_component(d, path, &bodies, &added);
+        // A row that only counts its component whole picks nothing into Components: it still goes
+        // back with Undo.
+        if whole_picks_mut(&mut d.kind).is_some_and(|list| list.len() != before) {
+            d.drag_undo.picked();
+        }
     }
     took
 }

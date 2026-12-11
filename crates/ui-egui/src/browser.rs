@@ -689,13 +689,15 @@ fn selected_eye_drag_reuses_its_first_visibility_target() {
 enum Take {
     /// A second click on the same set removes it.
     Toggle,
-    /// A Shift range only adds.
+    /// Bodies already picked stay: a Shift range, and a component's row in As-Built and Rigid
+    /// Group ([`crate::dialogs_assembly::row_picks_bodies`]).
     Add,
 }
 
 /// Put these bodies into the open dialog's active input, the same way as clicking each one
 /// ([`pick_from_browser`]). Returns false when that input does not take bodies, so the click
-/// keeps its ordinary meaning. A Shift range only adds; a group or component toggles.
+/// keeps its ordinary meaning. A Shift range only adds; a group toggles, and so does a component
+/// except in As-Built and Rigid Group, which decide per row.
 fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     let world = crate::open_meshing::session_world(&app.session);
     let picked: Vec<Sel> =

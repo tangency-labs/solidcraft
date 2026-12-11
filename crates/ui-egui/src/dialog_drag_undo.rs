@@ -111,7 +111,7 @@ fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            if before.inputs != d.inputs || before.auto != d.auto {
+            if before.inputs != d.inputs || before.auto != d.auto || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind) {
                 track.keep(before);
             }
         }
