@@ -1665,12 +1665,29 @@ pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
 }
 
-/// Whether Automatic placement moves a dimension laid out as `frame`. Not an angle: where its
-/// value is chooses which of the four sectors at the vertex it measures, and the command reads the
-/// sector from the spot against the sketch before the solve, so a spot chosen on the solved
-/// preview could measure another sector than the one the pointer chose (review of #29997).
-fn auto_places(frame: &DimFrame) -> bool {
-    !matches!(frame, DimFrame::Angular { .. })
+/// The sector an angle between two lines measures for the pointer's text spot `pointer`
+/// (stored form), in the sketch as the design holds it before the dimension is solved: the one
+/// `sketch.dimension` reads `text_at` against. None for any other dimension.
+fn unsolved_sector(app: &SolveApp, kind: &ConstraintKind, pointer: Vec2) -> Option<DimFrame> {
+    if !matches!(kind, ConstraintKind::Angle { .. }) {
+        return None;
+    }
+    let sk = app.session.doc.sketch(app.session.active_sketch?).ok()?;
+    dim_frame_at(sk, kind, Some(pointer))
+}
+
+/// Whether Automatic placement may put an angle's value at `spot` (stored form, from the
+/// vertex): where the value is chooses which of the four sectors at the vertex the command
+/// measures (review of #29997), so the spot must lie well inside `sector`, the one the pointer
+/// chose before the solve, and not within a tenth of its sweep of either line. True for every
+/// dimension but an angle between two lines; false for one whose sector is unknown.
+fn keeps_sector(kind: &ConstraintKind, sector: Option<DimFrame>, spot: Vec2) -> bool {
+    if !matches!(kind, ConstraintKind::Angle { .. }) {
+        return true;
+    }
+    let Some(DimFrame::Angular { d0, sweep, .. }) = sector else { return false };
+    let off = (spot.angle() - d0.angle()).rem_euclid(std::f64::consts::TAU);
+    spot.len() > 1e-12 && spot.is_finite() && off >= 0.1 * sweep && off <= 0.9 * sweep
 }
 
 /// See `AUTO_SPOT`: the parameter, the spot in its stored form, the dimension, the measurement
@@ -2235,17 +2252,24 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && auto_place(app) && auto_places(&frame) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             let others: Vec<([Pos2; 2], bool)> =
                 drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
-            let covering = crate::shell::covered_rects(app);
+            // Panels over the view, and the constraint glyphs already drawn: a value is never
+            // put over a glyph.
+            let mut covering = crate::shell::covered_rects(app);
+            covering.extend(crate::sketch_tools::glyph_rects(crate::sketch_tools::glyph_px_now()));
             let scene = auto_place::Scene { texts: &placed, lines: &others, curves: &curve_polys, canvas: proj.rect, covered: &covering };
             let pointer = text.unwrap_or_else(|| default_text_offset(&frame, px, half));
             // A spot keeps the frame, and for an ellipse's half-axis the end the command will take
             // from it: the end on the text's side (#29994 review).
+            // An angle's spot also stays inside the sector it measures in the sketch the command
+            // reads it against (before the solve), so the command measures the same sector.
+            let sector = unsolved_sector(app, &c.kind, pointer);
             let same = |s: Vec2| {
                 shown_frame(half_axes, sk, &c.kind, Some(s)) == Some(frame)
                     && keeps_half_axis_end(sk, &c.kind, solidcraft_engine::sketch::decode_text(&frame, s))
+                    && keeps_sector(&c.kind, sector, s)
             };
             let spot = auto_place::choose(&frame, pointer, px, half, reach, size, &to, &same, &scene);
             if let Some(spot) = spot {
@@ -2301,6 +2325,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
+                // The arrowhead's two sides, so a value placed later keeps clear of it too.
+                let along = (back - t).normalized() * 9.0;
+                let across = along.rot90().normalized() * 3.0;
+                segs.extend([[t, t + along + across], [t, t + along - across]]);
                 match rim {
                     Some(rim) => crate::icons::markers::dimension_arrow_rimmed(painter, t, back, col, rim),
                     None => crate::icons::markers::dimension_arrow(painter, t, back, col),
@@ -3454,12 +3482,25 @@ mod tests {
         assert!(!value_drag_declined(one), "its own release forgets it");
     }
 
-    /// Automatic placement leaves an angle where the pointer put it: its spot chooses the sector
-    /// it measures (review of #29997). Lengths, radii and arc lengths are placed.
+    /// Automatic placement moves an angle's value only within the sector the pointer chose: its
+    /// spot chooses the sector the command measures (review of #29997). For a 90° sector from
+    /// +x, the bisector and spots a quarter of the sweep off it are allowed; the opposite
+    /// sector, the neighbouring ones and spots within a tenth of the sweep of a line are not,
+    /// nor any spot when the sector is unknown. Other dimensions are not limited.
     #[test]
-    fn automatic_placement_leaves_angles_alone() {
-        assert!(!auto_places(&DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::new(1.0, 0.0), sweep: 0.3 }));
-        assert!(auto_places(&DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0) }));
+    fn automatic_placement_keeps_an_angle_in_its_sector() {
+        let angle = ConstraintKind::Angle { a: 0, b: 1, value: std::f64::consts::FRAC_PI_2, flip: false };
+        let sector = Some(DimFrame::Angular { vertex: Vec2::new(5.0, 5.0), d0: Vec2::new(1.0, 0.0), sweep: std::f64::consts::FRAC_PI_2 });
+        let at = |deg: f64| Vec2::from_angle(deg.to_radians()) * 10.0;
+        for deg in [45.0, 22.5, 67.5] {
+            assert!(keeps_sector(&angle, sector, at(deg)), "{deg} degrees is inside");
+        }
+        for deg in [225.0, 135.0, -45.0, 3.0, 87.0] {
+            assert!(!keeps_sector(&angle, sector, at(deg)), "{deg} degrees is outside or on a line");
+        }
+        assert!(!keeps_sector(&angle, None, at(45.0)), "no sector known: not moved");
+        let length = ConstraintKind::Distance { p: 0, q: 1, value: 10.0 };
+        assert!(keeps_sector(&length, None, at(225.0)), "a length is not limited");
     }
 
     /// #29997 review: a dimension a closed group holds is not dragged, as a click on it does not

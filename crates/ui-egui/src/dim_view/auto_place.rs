@@ -5,11 +5,10 @@
 //! The rules follow the dimensioning conventions Kakoulis et al. (2023) collect from ISO 128-1
 //! and ASME Y14.5, scored in the candidate-and-cost manner Christensen, Marks and Shieber (1995)
 //! found best for label placement:
-//! - hard: the value overlaps no other value or dimension line (a margin of a quarter of the text
-//!   height), and the new dimension line crosses no other dimension's lines; extension lines may
-//!   cross each other;
-//! - cost: sketch curves the value or the dimension line run over (dimensioning over the
-//!   object), how long the extension lines get (as close to the feature as possible), and how
+//! - hard: the value overlaps no other value, dimension line, arrowhead, sketch curve,
+//!   constraint glyph or panel (a margin of a quarter of the text height), and the new dimension
+//!   line crosses no other dimension's lines; extension lines may cross each other;
+//! - cost: sketch curves the dimension line runs over (dimensioning over the object), how long the extension lines get (as close to the feature as possible), and how
 //!   far down the drafter's order of trial the spot is; a spot in line with another value is
 //!   preferred, so parallel dimensions stand in rows.
 //!
@@ -35,7 +34,7 @@ pub(super) struct Scene<'a> {
     /// (the pointer's own spot stays when none is left).
     pub canvas: Rect,
     /// What covers the canvas (floating panels, the ribbon's overlays, cards): a value box under
-    /// one would not be seen either.
+    /// one would not be seen either; and the constraint glyphs, which it would hide.
     pub covered: &'a [Rect],
 }
 
@@ -164,7 +163,13 @@ fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, sc
         return None;
     }
     let clear = text.expand(size.y * 0.25);
-    if scene.texts.iter().any(|r| r.intersects(clear)) || scene.lines.iter().any(|(s, _)| seg_hits_rect(s[0], s[1], clear)) {
+    // Nothing drawn under the value or within a quarter of its height of it: no other value,
+    // dimension line, arrowhead or sketch curve (a curve through a value makes it unreadable,
+    // however cheap the spot is otherwise).
+    if scene.texts.iter().any(|r| r.intersects(clear))
+        || scene.lines.iter().any(|(s, _)| seg_hits_rect(s[0], s[1], clear))
+        || scene.curves.iter().flat_map(|c| c.windows(2)).any(|w| seg_hits_rect(w[0], w[1], clear))
+    {
         return None;
     }
     let split = lay.extensions.min(lay.lines.len());
@@ -195,7 +200,6 @@ fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, sc
             return None;
         }
     }
-    cost += 10.0 * scene.curves.iter().flat_map(|c| c.windows(2)).filter(|w| seg_hits_rect(w[0], w[1], text)).count() as f64;
     let reach: f64 = extensions.iter().filter_map(screen).map(|p| label_place::polyline_length(&p.into_iter().map(plain).collect::<Vec<_>>())).sum();
     cost += reach / f64::from(size.y.max(1.0)) * 0.5;
     // In line with another value: parallel dimensions read as a row.
@@ -283,6 +287,20 @@ mod tests {
     /// canvas ending just above the line, the usual spot above (y 25) and every row further out
     /// lie outside it, so the value goes below, on the visible side; with no visible spot at all
     /// nothing is chosen and the pointer's spot stays.
+    /// A curve that passes just beside the usual spot, inside the quarter-height margin but
+    /// outside the value's own box, moves the value: a curve that close reads as struck through.
+    /// On the old code only a curve through the box itself counted, and only as a cost, so the
+    /// value stayed at the usual spot (0, 25).
+    #[test]
+    fn a_curve_grazing_the_usual_spot_moves_the_value() {
+        let curve = vec![vec![Pos2::new(-50.0, 31.5), Pos2::new(150.0, 31.5)]];
+        let scene = Scene { texts: &[], lines: &[], curves: &curve, canvas: Rect::EVERYTHING, covered: &[] };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!((spot.y - 25.0).abs() > 5.0, "moved off the curve: {spot:?}");
+        let text = Rect::from_center_size(Pos2::new(50.0, spot.y as f32), egui::vec2(20.0, 10.0)).expand(2.5);
+        assert!(!seg_hits_rect(curve[0][0], curve[0][1], text), "clear of it, margin included: {spot:?}");
+    }
+
     #[test]
     fn a_spot_off_the_canvas_is_not_taken() {
         let below = Rect::from_min_max(Pos2::new(-1000.0, -1000.0), Pos2::new(1000.0, 15.0));
@@ -363,13 +381,15 @@ mod tests {
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 0.0)));
     }
 
-    /// #29994 review: a crowded outside still beats inside. Three hundred short curves cross
-    /// every outside row but stop short of the measured span, so each outside spot costs far
+    /// #29994 review: a crowded outside still beats inside. Short curves cross every outside
+    /// row's dimension line but stop short of the measured span, so each outside spot costs far
     /// more than the old fixed premium on inside (1000); inside must still wait until no spot
-    /// outside is allowed at all.
+    /// outside is allowed at all. The hatch leaves a band free where the value goes (x 50 ± 14):
+    /// a curve under the value itself rules the spot out.
     #[test]
     fn inside_waits_however_crowded_the_outside_is() {
         let hatch: Vec<Vec<Pos2>> = (0..300)
+            .filter(|i| !(108..=192).contains(i))
             .flat_map(|i| {
                 let x = i as f32 / 3.0;
                 [vec![Pos2::new(x, 8.0), Pos2::new(x, 200.0)], vec![Pos2::new(x, -8.0), Pos2::new(x, -200.0)]]

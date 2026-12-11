@@ -1449,6 +1449,17 @@ pub fn active_glyph_deletion(app: &SolveApp, id: &str) -> Vec<solidcraft_engine:
     }
 }
 
+/// The screen boxes of the constraint and fixed glyphs drawn last frame, `glyph` pixels a side
+/// with a 2-pixel rim: what a badge or a dimension value placed beside them keeps clear of.
+pub(crate) fn glyph_rects(glyph: f32) -> Vec<egui::Rect> {
+    let boxed = |list: &RefCell<Vec<(String, Pos2)>>| -> Vec<egui::Rect> {
+        list.borrow().iter().map(|(_, c)| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0)).collect()
+    };
+    let mut rects = GLYPHS.with(boxed);
+    rects.extend(FIXED_GLYPHS.with(boxed));
+    rects
+}
+
 /// The side of the glyphs drawn this frame, in screen pixels.
 pub(crate) fn glyph_px_now() -> f32 {
     GLYPH_PX.with(Cell::get)
@@ -3544,13 +3555,7 @@ pub(crate) fn current_snap_labels() -> Vec<&'static str> {
 /// or the tool-cursor badge.
 fn clear_snap_badge_rect(app: &SolveApp, painter: &egui::Painter, view_rect: egui::Rect, sp: egui::Pos2, size: egui::Vec2, glyph: f32) -> egui::Rect {
     let default_rect = crate::tool_cursor::clear_of_badge(app, painter, view_rect, egui::Rect::from_min_size(sp + egui::vec2(12.0, -24.0), size));
-    let glyph_rects: Vec<egui::Rect> = GLYPHS.with(|g| {
-        g.borrow()
-            .iter()
-            .chain(FIXED_GLYPHS.with(|f| f.borrow().clone()).iter())
-            .map(|(_, c)| egui::Rect::from_center_size(*c, egui::vec2(glyph, glyph)).expand(2.0))
-            .collect()
-    });
+    let glyph_rects = glyph_rects(glyph);
     let clear_of_glyphs = |cand: egui::Rect| !glyph_rects.iter().any(|g| g.intersects(cand));
     if clear_of_glyphs(default_rect) {
         return default_rect;
