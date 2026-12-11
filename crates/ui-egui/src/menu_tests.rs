@@ -2902,6 +2902,30 @@ fn a_browser_body_menu_keeps_every_selected_body() {
     }
 }
 
+/// Physical Material, Properties and Lock on a selected Browser row act on all selected bodies,
+/// as the row's Appearance and Move/Copy do; a row outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_material_properties_and_lock_take_every_selected_body() {
+    for (clicked, expected) in [("Two", vec!["One", "Two"]), ("Other", vec!["Other"])] {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        let row = Target::Body { name: clicked.into() };
+        let items = context_menu::items(&app, &row);
+        for label in ["Physical Material", "Properties", "Lock"] {
+            assert_eq!(find(&items, label).params.unwrap()["bodies"], json!(expected), "{label} on {clicked}");
+        }
+        act(&mut app, &row, "Lock");
+        assert_eq!(app.session.visibility.locked_bodies, expected);
+    }
+    // With one of the two locked, the row locks the other too; then it unlocks both.
+    let mut app = appearance_selection_app();
+    app.session.visibility.locked_bodies.push("One".into());
+    let row = Target::Body { name: "One".into() };
+    act(&mut app, &row, "Lock");
+    assert_eq!(app.session.visibility.locked_bodies, ["One", "Two"]);
+    act(&mut app, &row, "Unlock");
+    assert!(app.session.visibility.locked_bodies.is_empty());
+}
+
 #[test]
 fn a_browser_move_cannot_include_a_locked_sibling() {
     let mut app = appearance_selection_app(); // One and Two are selected.

@@ -449,7 +449,14 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
         Some(_) => return Err(bad(cmd, "`name` is too long")),
-        None => format!("Group{}", d.browser_groups.iter().filter(|g| g.folder == folder).count() + 1),
+        // The number one past the folder's groups, or the first after it no group there has.
+        None => {
+            let there = || d.browser_groups.iter().filter(|g| g.folder == folder);
+            (there().count().saturating_add(1)..)
+                .map(|n| format!("Group{n}"))
+                .find(|n| there().all(|g| g.name != *n))
+                .unwrap_or_else(|| "Group".into())
+        }
     };
     take_out(d, component, &folder, &gone);
     let items = gone;
@@ -627,7 +634,8 @@ fn item_keys(p: &Value, cmd: &str) -> Result<Vec<ItemKey>> {
 ///
 /// Text is a name, the same rule for showing and for hiding: an exact name wins over a name that
 /// only matches it by case, so the body called "Back Lid" is not the sketch called "Back lid"
-/// (#6967). Among the exact matches a feature comes first, then a body, then a joint. Only then
+/// (#6967). Among the exact matches a feature comes first, then a body, then a joint; but a sketch
+/// or construction item whose name is also a body's is that body (`shown_feature`). Only then
 /// is text that is a number read as a feature's id, so a body named "1" is the body, not the
 /// feature whose id is 1 (#26501). With no match yet the key may name a component origin item
 /// by its key; else the name is compared without regard to case, as it always was: a feature
@@ -669,12 +677,14 @@ fn shown_item_ignore_case(s: &Session, world: &solidcraft_doc::ModelState, key: 
 
 /// The item a feature is: a sketch, or construction geometry by name. A feature that is neither
 /// (an extrude, a fillet) is not an item of its own, and the key goes on to the next kind. A
-/// sketch that shares its name with a body is the body's (#7206).
+/// sketch or construction item that shares its name with a body, named by text, is the body's
+/// (#7206, #28152); its feature id names the item itself.
 fn shown_feature(world: &solidcraft_doc::ModelState, f: &solidcraft_doc::Feature, key: &str) -> Option<Shown> {
-    // A sketch and a body with exactly the same name, a sketch named after the body it makes
-    // (#7206): the name is the body's. The browser names a sketch by its id and a body only by
+    // A sketch or construction item with exactly a body's name, a sketch named after the body it
+    // makes (#7206): the name is the body's. The browser names these by id and a body only by
     // its name, so the body could not be reached otherwise.
-    if matches!(f.kind, FeatureKind::Sketch { .. }) && f.name == key && world.bodies.iter().any(|b| b.name == key) {
+    let shares = matches!(f.kind, FeatureKind::Sketch { .. }) || f.kind.is_construction();
+    if shares && f.name == key && world.bodies.iter().any(|b| b.name == key) {
         return Some(Shown::Body(key.to_string()));
     }
     feature_item(f)
@@ -2359,7 +2369,14 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The longest body name `body.rename` gives.
-const MAX_BODY_NAME: usize = 128;
+pub(super) const MAX_BODY_NAME: usize = 128;
+
+/// Whether `name` holds a control character (a line break, a tab): an Emboss on a face of a body
+/// keeps the body's name, and a design file refuses such a name there, so the design would no
+/// longer save.
+pub(super) fn body_name_has_control(name: &str) -> bool {
+    name.chars().any(char::is_control)
+}
 
 /// Rename a body and update the later references that identify it, including exact gusset faces.
 fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2370,7 +2387,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|n| !n.is_empty() && n.chars().count() <= MAX_BODY_NAME)
             .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
         // A drawing's references and saved selections keep the name, and refuse a line break.
-        if name.chars().any(char::is_control) {
+        if body_name_has_control(name) {
             return Err(bad(cmd, "`name` must not contain line breaks or other control characters"));
         }
         Ok(name)
@@ -3328,6 +3345,30 @@ mod tests {
             Ok(v) => v,
             Err(e) => panic!("{id} {p}: {e}"),
         }
+    }
+
+    /// #28152: a construction plane named like a body. A body is named by text, so the name
+    /// reached the plane: Isolate refused ("no body") and Hide hid the plane. The name is the
+    /// body's; the plane is reached by its feature id.
+    #[test]
+    fn a_body_sharing_its_name_with_a_plane_is_isolated_hidden_and_shown() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"body_name": "Top Plate", "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"body_name": "Base", "length": 10, "width": 10, "height": 10, "corner": [30, 0, 0]}));
+        let plane = run(&mut s, "construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"}))["feature"]
+            .as_u64()
+            .unwrap();
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": false}));
+        assert!(!s.body_visible("Top Plate"), "Hide hides the body: {:?}", s.visibility.hidden_bodies);
+        assert!(s.visibility.hidden_origin.is_empty(), "the plane stays shown: {:?}", s.visibility.hidden_origin);
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": true}));
+        assert!(s.body_visible("Top Plate") && s.visibility.hidden_bodies.is_empty());
+        run(&mut s, "browser.visibility", json!({"items": ["Top Plate"], "visible": true, "isolate": true}));
+        assert!(s.body_visible("Top Plate") && !s.body_visible("Base"), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "browser.unisolate", json!({}));
+        run(&mut s, "browser.visibility", json!({"items": [plane], "visible": false}));
+        assert!(s.body_visible("Top Plate"), "hiding the plane by id leaves the body shown");
+        assert_eq!(s.visibility.hidden_origin, ["Top Plate"]);
     }
 
     fn names(s: &Session) -> Vec<String> {
@@ -5857,6 +5898,22 @@ mod tests {
             assert!(s.execute("browser.visibility", &json!({"tree_folders": [invalid], "visible": true})).is_err(), "{invalid}");
         }
         assert_eq!(s.visibility, before);
+    }
+
+    /// A new group's automatic name skips the names the folder's groups have: once the first of
+    /// two groups went, the next new group was a second `Group2`.
+    #[test]
+    fn automatic_group_names_skip_names_in_use() {
+        let mut s = Session::default();
+        for x in [0, 20, 40] {
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        let bodies = names(&s);
+        let group = |s: &mut Session, body: &str| run(s, "browser.group", json!({"folder": "bodies", "items": [body]}));
+        let first = group(&mut s, &bodies[0])["group"].as_u64().unwrap();
+        group(&mut s, &bodies[1]);
+        run(&mut s, "browser.ungroup", json!({"group": first}));
+        assert_eq!(group(&mut s, &bodies[2])["name"], "Group3");
     }
 
     #[test]

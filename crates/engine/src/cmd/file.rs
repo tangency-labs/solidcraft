@@ -1038,6 +1038,11 @@ fn import_key_options(options: &StepOptions) -> Value {
     if !solidcraft_kernel::heals_tolerance_defects() {
         key["tolerance_heal"] = json!(false);
     }
+    // The file's PMI comes in as annotations of the opened design. Named only when asked for, so
+    // the keys of opens without it stay as they were.
+    if options.pmi {
+        key["pmi"] = json!(true);
+    }
     key
 }
 
@@ -4492,6 +4497,8 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`as_mesh` needs `keep_history: false`: a package with history keeps every body as its features build it"));
     }
     let quality = mesh_quality(p, cmd)?;
+    // A package's meshes (for `as_mesh` bodies) are shaped: a compact one is refused, not ignored (#24520).
+    refuse_compact(p, cmd)?;
     // The package is a new file: never the design it is made from, nor a file that design links.
     let target = std::path::Path::new(&path);
     if s.path.as_deref().is_some_and(|own| super::design_link::same_file(std::path::Path::new(own), target)) {
@@ -4508,7 +4515,7 @@ fn package(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         use super::package_flatten::{BodyKind, FlattenOptions, flattened};
         let bodies = as_mesh.into_iter().map(|name| (name, BodyKind::Mesh)).collect();
-        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality, joints: None })?;
+        let flat = flattened(&unlinked.session, &FlattenOptions { default: BodyKind::Brep, bodies, quality: quality.quality, joints: None })?;
         (flat.session, flat.breps, flat.meshes, flat.left_out)
     };
     // The rebuild cache and display meshes stay out: opening the package rebuilds the model from
@@ -4598,7 +4605,7 @@ fn save_all(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A mesh export's `quality`: standard (as every export was) unless asked for (#4747), or one
 /// chord tolerance in mm for every body when `chord` is given (#20393). Both given are refused.
-fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
+fn chord_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
     let chord = match p.get("chord") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().and_then(solidcraft_io::MeshQuality::from_chord).ok_or_else(|| {
@@ -4614,6 +4621,34 @@ fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshQuality> {
             .and_then(solidcraft_io::MeshQuality::from_name)
             .ok_or_else(|| bad(cmd, format!("`quality` must be standard, fine or finest, not {v}"))),
     }
+}
+
+/// A mesh export's `flat_faces`: `shaped` (the default, as every export was) or `compact`, each
+/// face on a plane meshed from its boundary alone, so a box is 12 triangles (#24520).
+fn flat_faces(p: &Value, cmd: &str) -> Result<solidcraft_kernel::PlanarFaces> {
+    match p.get("flat_faces") {
+        None | Some(Value::Null) => Ok(solidcraft_kernel::PlanarFaces::Shaped),
+        Some(v) => match v.as_str() {
+            Some("shaped") => Ok(solidcraft_kernel::PlanarFaces::Shaped),
+            Some("compact") => Ok(solidcraft_kernel::PlanarFaces::Compact),
+            _ => Err(bad(cmd, format!("`flat_faces` must be shaped or compact, not {v}"))),
+        },
+    }
+}
+
+/// `flat_faces: compact` refused by an export that does not write that mesh, rather than ignored
+/// (#24520): `file.export` for formats other than STL, 3MF and OBJ, and the SDF and URDF exports,
+/// which `file.export_sdf` and `file.export_urdf` also reach.
+fn refuse_compact(p: &Value, cmd: &str) -> Result<()> {
+    if flat_faces(p, cmd)? == solidcraft_kernel::PlanarFaces::Compact {
+        return Err(bad(cmd, "`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+    }
+    Ok(())
+}
+
+/// A mesh export's [`chord_quality`] and [`flat_faces`].
+fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshOptions> {
+    Ok(solidcraft_io::MeshOptions { quality: chord_quality(p, cmd)?, planar: flat_faces(p, cmd)? })
 }
 
 /// The 3MF parts a mesh export's `objects` asks for (#8139): none for `body` (the default, one
@@ -4661,7 +4696,7 @@ fn export_to(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
 ) -> Result<Value> {
     export_to_stamped(s, cmd, path, format, bodies, parts, quality, hierarchy, false)
@@ -4685,7 +4720,7 @@ fn export_to_stamped(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
     hierarchy: bool,
     stamp: bool,
 ) -> Result<Value> {
@@ -4866,7 +4901,7 @@ fn write_laid(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
 ) -> Result<(usize, print_face::Laid)> {
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let mut state = s.doc.painted(&*s.world_state()?);
@@ -4888,7 +4923,7 @@ fn export_laid(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
 ) -> Result<Value> {
     let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality)?;
     let skipped = skipped_from_warnings(&laid.warnings);
@@ -4912,7 +4947,7 @@ fn export_laid_to(
     format: Format,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
 ) -> Result<Value> {
     let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality)?;
     let reply = SaveMeshResult {
@@ -4958,6 +4993,11 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Checked first so URDF and SDF refuse `solids: face` too, rather than ignoring it.
     let face_solids = stl_solids(p, cmd, format)?;
+    // Checked here too, so URDF, SDF and the other formats refuse a compact mesh they would not
+    // write, rather than ignoring it (#24520).
+    if !matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) {
+        refuse_compact(p, cmd)?;
+    }
     // A format asked for by name is written whatever the path's extension, as it always was
     // (`format: stl` writes STL to `part.usda`), but for one cadmpeg writes: a Rhino or OpenUSD
     // file asked for under another format's extension is refused, rather than written under
@@ -5043,7 +5083,7 @@ fn hierarchy(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 
 /// `file.export` through an exporter plugin: the whole design, with the slot's options.
 fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::plugin::FormatSlot, p: &Value) -> Result<Value> {
-    for key in ["bodies", "quality", "chord", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
+    for key in ["bodies", "quality", "chord", "flat_faces", "objects", "lay_on_print_faces", "mesh_prefix", "effort", "velocity"] {
         if p.get(key).is_some_and(|v| !v.is_null()) {
             return Err(bad(cmd, format!("`{key}` is for SolidCraft's own formats; an exporter plugin writes the whole design with its `options`")));
         }
@@ -5113,7 +5153,7 @@ fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
         let (bytes, stamped) = if stamp { stamp_step(s, cmd, bytes)? } else { (bytes, None) };
         return write_export_reply(path, Format::Step, &bytes, warnings, proof_notes, stamped);
     }
-    export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default(), true, stamp)
+    export_to_stamped(s, cmd, path, Format::Step, &bodies, &[], solidcraft_io::MeshQuality::default().into(), true, stamp)
 }
 
 fn export_stl(s: &mut Session, p: &Value) -> Result<Value> {
@@ -5153,7 +5193,7 @@ fn stl_solids(p: &Value, cmd: &str, format: Format) -> Result<bool> {
 /// The ASCII STL export with `solids: face` (docs/formats/stl-face-solids.md): one named solid for
 /// each B-rep face, from the same mesh as the plain STL export. With `lay` each body with a print
 /// face is laid on it, as [`write_laid`] does.
-fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, lay: bool) -> Result<Value> {
+fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, lay: bool) -> Result<Value> {
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let mut state = s.doc.painted(&*s.world_state()?);
     let laid = if lay { print_face::lay_on_print_faces(s, &mut state, bodies, &[]) } else { print_face::Laid::default() };
@@ -5214,7 +5254,7 @@ fn export_sdf_cmd(s: &mut Session, p: &Value) -> Result<Value> {
 /// The OBJ export: the mesh file and the material library beside it, with the colours of the
 /// bodies. Every path is checked before anything is written; the library goes first and the
 /// mesh file last, so a mesh file never names a library that is not there.
-fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality) -> Result<Value> {
+fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions) -> Result<Value> {
     let mtl_path = std::path::Path::new(path).with_extension("mtl");
     let mtl_name = mtl_path.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| String::from("model.mtl"));
     let files = solidcraft_io::export_obj(&s.doc.painted(&*s.world_state()?), bodies, &mtl_name, quality)?;
@@ -5252,7 +5292,7 @@ fn export_obj(s: &Session, path: &str, bodies: &[String], quality: solidcraft_io
 /// a render setup gives a body is written as glTF transmission (#5296). A body a render setup
 /// gives an image texture is refused: the file has no place for it, and writing the body without
 /// it would show it wrongly.
-fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshQuality, hierarchy: bool) -> Result<Value> {
+fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: solidcraft_io::MeshOptions, hierarchy: bool) -> Result<Value> {
     solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let name = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let world = s.world_state()?;
@@ -5284,7 +5324,14 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         moved = d;
         &moved
     };
-    let bytes = solidcraft_io::export_glb(doc, &s.model.state(), &world, bodies, &name, &solidcraft_io::GlbOptions { quality, hierarchy, glass })?;
+    let bytes = solidcraft_io::export_glb(
+        doc,
+        &s.model.state(),
+        &world,
+        bodies,
+        &name,
+        &solidcraft_io::GlbOptions { quality: quality.quality, hierarchy, glass },
+    )?;
     solidcraft_io::write_atomic(std::path::Path::new(path), &bytes, false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     Ok(json!({"path": path, "bytes": bytes.len(), "format": format!("{:?}", Format::Glb)}))
 }
@@ -5410,6 +5457,7 @@ fn sdf_folder(path: &str) -> std::path::PathBuf {
 /// `meshes/` and `textures/` subfolders are made if missing, the meshes and images go first and
 /// `model.sdf` last.
 fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
+    refuse_compact(p, cmd)?;
     let flag = |key: &str, default: bool| match p.get(key) {
         None | Some(Value::Null) => Ok(default),
         Some(Value::Bool(b)) => Ok(*b),
@@ -5467,7 +5515,7 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         is_static,
         model_uris,
         folder: folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| name.clone()),
-        quality,
+        quality: quality.quality,
         bodies,
         decals,
         component_decals,
@@ -5591,7 +5639,7 @@ fn export_cadmpeg(
     cmd: &str,
     path: &str,
     bodies: &[String],
-    quality: solidcraft_io::MeshQuality,
+    quality: solidcraft_io::MeshOptions,
     format: Format,
     choices: CadmpegChoices<'_>,
 ) -> Result<Value> {
@@ -5623,7 +5671,7 @@ fn export_cadmpeg(
     let decals = if images { usd_decals(&doc, &s.model.state(), &mut warnings) } else { Vec::new() };
     let options = solidcraft_io::CadmpegOptions { hidden, physics, surfaces, decals, optics, meshes_only };
     let (bytes, written) =
-        solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality, format).map_err(EngineError::Other)?;
+        solidcraft_io::cadmpeg_export(&doc, &s.model.state(), &world, bodies, &options, path, quality.quality, format).map_err(EngineError::Other)?;
     warnings.extend(written);
     warnings.extend(held.iter().map(|name| held_warning(name)));
     let label = match format {
@@ -5757,6 +5805,7 @@ fn percent_decoded(text: &str) -> Option<String> {
 /// The assembly as a URDF and its meshes next to it (docs/urdf.md). Every path is checked before
 /// anything is written; the meshes go first and the `.urdf` last.
 fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
+    refuse_compact(p, cmd)?;
     let positive = |k: &str| match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(_) => num(p, k).filter(|x| *x > 0.0).map(Some).ok_or_else(|| bad(cmd, format!("`{k}` must be a positive number"))),
@@ -5773,7 +5822,7 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         velocity: positive("velocity")?,
         mimic: flag("mimic", false)?,
         decals: Vec::new(),
-        quality: mesh_quality(p, cmd)?,
+        quality: chord_quality(p, cmd)?,
         robot: robot_options(s, cmd, p)?,
         jointed_copies: false,
         decal_obj: false,
@@ -6125,7 +6174,12 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     // The copy holds the linked bodies the design had; a link not read before the copy was made
     // is read now by the same rule as when the design opens.
     let (opened, warnings) = Session::opened_at_reading(doc, None, entry.path.as_deref(), s.validation(), which);
-    let recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    let mut recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    // The file as the app that made the copy knew it, not as it is now: Save asks before it
+    // replaces work written since, and a design opened read-only stays so.
+    let saving = crate::recovery::saving(&dir, id);
+    recovered.disk = saving.disk;
+    recovered.read_only = saving.read_only;
     if bool_(p, "discard").unwrap_or(false) {
         crate::recovery::remove(&dir, id)?;
     }
@@ -7381,6 +7435,34 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `doc.open` brings a STEP file's PMI in exactly when `pmi: true` is given, whether the import
+    /// is fresh or reused from the cache, and whatever an earlier open of the file asked for.
+    #[test]
+    fn a_reused_import_has_the_files_pmi_exactly_when_asked() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-reuse-import-pmi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cache = solidcraft_io::ImportCache::new(dir.join("imports"));
+        // A box with datum A on its bottom face, written with its PMI.
+        let mut source = Session::default();
+        source.execute("solid.box", &json!({"length": 80, "width": 40, "height": 30})).unwrap();
+        let plane = source.execute("annotation.plane.add", &json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+        source.execute("annotation.datum.add", &json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap();
+        let path = dir.join("Box.step").to_string_lossy().to_string();
+        let wrote = source.execute("file.export_step", &json!({"path": path, "pmi": true})).unwrap();
+        assert_eq!(wrote["pmi"]["datums"].as_u64(), Some(1), "{wrote}");
+        let open = |pmi: bool| {
+            let (s, reply) = open_step(&path, &json!({"pmi": pmi}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap();
+            let datums: usize = s.doc.annotations.planes.iter().map(|plane| plane.datums.len()).sum();
+            (datums, reply.get("pmi").is_some(), reply["import_reused"].clone())
+        };
+        assert_eq!(open(false), (0, false, json!(false)), "no PMI, fresh import");
+        assert_eq!(open(true), (1, true, json!(false)), "PMI, fresh import");
+        assert_eq!(open(true), (1, true, json!(true)), "PMI, reused import");
+        assert_eq!(open(false), (0, false, json!(true)), "no PMI, reused import");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn import_digest_is_of_original_bytes_for_open_and_insert() {
         use sha2::{Digest, Sha256};
@@ -7438,6 +7520,100 @@ Shape { geometry Box { size 2 2 2 } }",
             let e = s.execute("file.export", &json!({"path": dir.join("bad.stl").to_string_lossy(), "quality": bad})).unwrap_err().to_string();
             assert!(e.contains("`quality` must be standard, fine or finest"), "{bad}: {e}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: `flat_faces: compact` writes the issue's 20 x 10 x 5 box as 12 triangles in STL,
+    /// 3MF and OBJ (108 without it, the default unchanged); the same plate with a hole keeps the
+    /// hole's wall as it was and has fewer triangles in all; a format that does not write this
+    /// mesh, and a value that is neither mode, are refused.
+    #[test]
+    fn a_compact_flat_face_export_writes_a_box_as_twelve_triangles() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-flat-faces-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let stl_triangles = |path: &str| {
+            let b = std::fs::read(path).unwrap();
+            u32::from_le_bytes([b[80], b[81], b[82], b[83]])
+        };
+        let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+        s.execute("file.export", &json!({"path": path("box.stl")})).unwrap();
+        s.execute("file.export", &json!({"path": path("box-shaped.stl"), "flat_faces": "shaped"})).unwrap();
+        s.execute("file.export", &json!({"path": path("box-compact.stl"), "flat_faces": "compact"})).unwrap();
+        assert_eq!(stl_triangles(&path("box.stl")), stl_triangles(&path("box-shaped.stl")), "shaped is the default");
+        assert!(stl_triangles(&path("box.stl")) > 12);
+        assert_eq!(stl_triangles(&path("box-compact.stl")), 12);
+        s.execute("file.export", &json!({"path": path("box-compact.3mf"), "flat_faces": "compact"})).unwrap();
+        let (objects, _) = solidcraft_io::read_3mf(&std::fs::read(path("box-compact.3mf")).unwrap()).unwrap();
+        assert_eq!(objects.iter().map(|o| o.triangles.len()).sum::<usize>(), 12);
+        s.execute("file.export", &json!({"path": path("box-compact.obj"), "flat_faces": "compact"})).unwrap();
+        let obj = std::fs::read_to_string(path("box-compact.obj")).unwrap();
+        assert_eq!(obj.lines().filter(|l| l.starts_with("f ")).count(), 12);
+        s.execute("solid.cylinder", &json!({"base": [10, 5, -1], "radius": 2, "height": 7, "operation": "cut"})).unwrap();
+        s.execute("file.export", &json!({"path": path("plate.stl")})).unwrap();
+        s.execute("file.export", &json!({"path": path("plate-compact.stl"), "flat_faces": "compact"})).unwrap();
+        assert!(stl_triangles(&path("plate-compact.stl")) < stl_triangles(&path("plate.stl")));
+        let e = s.execute("file.export", &json!({"path": path("box.glb"), "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{e}");
+        let e = s.execute("file.export", &json!({"path": path("bad.stl"), "flat_faces": "flat"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces` must be shaped or compact"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: `file.save_mesh` reads `flat_faces` as `file.export` does, so its contract declares
+    /// it: under strict checking the box saves with `flat_faces: compact` as 12 triangles (an
+    /// undeclared key was refused as unknown before the handler ran), and a value that is neither
+    /// mode is refused.
+    #[test]
+    fn save_mesh_takes_flat_faces_under_strict_checking() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = dir.join("box.stl").to_string_lossy().to_string();
+        s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "compact"})).unwrap();
+        let b = std::fs::read(&path).unwrap();
+        assert_eq!(u32::from_le_bytes([b[80], b[81], b[82], b[83]]), 12);
+        assert!(s.execute("file.save_mesh", &json!({"path": path, "flat_faces": "flat"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: SDF and URDF do not write the compact mesh, so `flat_faces: compact` is refused
+    /// by their own commands as `file.export` refuses it for their extensions, rather than
+    /// ignored (they wrote shaped meshes without a word before); `shaped`, the default, is kept.
+    #[test]
+    fn sdf_and_urdf_refuse_a_compact_mesh_from_either_command() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-flat-faces-sdf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().to_string();
+        for (cmd, file) in
+            [("file.export_sdf", "model.sdf"), ("file.export_urdf", "robot.urdf"), ("file.export", "model.sdf"), ("file.export", "robot.urdf")]
+        {
+            let e = s.execute(cmd, &json!({"path": path(file), "flat_faces": "compact"})).unwrap_err().to_string();
+            assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{cmd} {file}: {e}");
+        }
+        s.execute("file.export_urdf", &json!({"path": path("robot.urdf"), "flat_faces": "shaped"})).unwrap();
+        assert!(std::fs::read_to_string(path("robot.urdf")).unwrap().contains("<robot"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #24520: a package writes no compact mesh (its meshes, for `as_mesh` bodies, are shaped),
+    /// so `flat_faces: compact` is refused rather than ignored; the same package without it is
+    /// written as before.
+    #[test]
+    fn a_package_refuses_a_compact_mesh() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-package-flat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "operation": "new_body"})).unwrap();
+        let path = dir.join("flat.sc").to_string_lossy().to_string();
+        let e = s.execute("file.package", &json!({"path": path, "keep_history": false, "flat_faces": "compact"})).unwrap_err().to_string();
+        assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{e}");
+        s.execute("file.package", &json!({"path": path, "keep_history": false})).unwrap();
+        assert!(std::path::Path::new(&path).is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

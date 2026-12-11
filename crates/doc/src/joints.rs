@@ -4335,8 +4335,11 @@ fn build<'a>(
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
     dof.insert(0, 0);
+    // Looked up once: a search of the design for each grounded or held occurrence made a solve
+    // of a large design take seconds.
+    let worlds = LazyCell::new(|| placed::Worlds::of(doc));
     for o in doc.occurrences.iter().filter(|o| o.grounded) {
-        placed.insert(o.id, occurrence_world(doc, o.id));
+        placed.insert(o.id, worlds.world(o.id));
         dof.insert(o.id, 0);
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
@@ -4382,14 +4385,19 @@ fn build<'a>(
         if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
             continue;
         }
+        // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
+        // this one, so the search starts at `from`: starting at the first joint made the groups of
+        // a large design quadratic.
         let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
             joints
                 .iter()
+                .skip(nth / 2)
                 .flat_map(|j| [j.a.occurrence, j.b.occurrence])
-                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+                .skip(nth % 2)
+                .find(|occ| group.contains(occ) && worlds.has(*occ))
         });
         if let Some(hold) = hold {
-            placed.insert(hold, occurrence_world(doc, hold));
+            placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
             if !(keep_first && nth == 0) {
                 afloat.insert(hold);
@@ -4836,13 +4844,19 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
 /// that follow an expression keep theirs, the others stay within their limits. None when a side
 /// can't be placed, or for a joint that has no values.
 pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    values_holding_poses_at(doc, st, j, &|occ| occurrence_world(doc, occ))
+}
+
+/// [`values_holding_poses`] with `placed` giving where an occurrence is, as [`occurrence_world`]
+/// does: for many joints, from lookups made once rather than a search of the design for each.
+pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<Vec<f64>> {
     let n = j.kind.dofs().len();
     if n == 0 {
         return None;
     }
     let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
     let fb = resolve_origin(doc, st, &j.b).ok()?;
-    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { placed(occ) };
     let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
     let mut x = j.values.clone();
     x.resize(n, 0.0);
@@ -5617,6 +5631,7 @@ mod tests {
                     components: vec![parent],
                     occurrences: vec![inactive],
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Copies"),
             )

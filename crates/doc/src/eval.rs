@@ -688,7 +688,7 @@ impl ModelBody {
         }
         match self.mesh_placement.as_deref() {
             Some(placed) => self.mesh.get_or_init(|| placed.mesh()).clone(),
-            None => placed_mesh::reference_mesh(&self.body, &self.mesh, self.display_tol()),
+            None => placed_mesh::reference_mesh(&self.body, &self.mesh, &self.plan, self.display_tol()),
         }
     }
 
@@ -780,6 +780,19 @@ impl ModelBody {
             // A placed part shows its definition's plan, moved (planned once for every placement).
             Some(placed) => cell.get_or_init(|| placed.plan(q, &self.name)).clone(),
             None => placed_mesh::definition_plan(&self.body, cell, q, &self.name),
+        }
+    }
+
+    /// Make the display plan at `q` this body is drawn from where it is defined: its own, or a
+    /// placed copy's definition's, unmoved. Asked for before [`ModelBody::mesh`] or
+    /// [`ModelBody::mesh_in_place`], it has the body planned once: at Normal quality the reference
+    /// mesh takes the plan made here, where a plan made after the mesh plans the body again.
+    pub fn warm_plan_in_place(&self, q: crate::display_quality::DisplayQuality) {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.warm_plan(q, &self.name),
+            None => {
+                let _ = self.display_plan_at(q);
+            }
         }
     }
 
@@ -965,6 +978,15 @@ impl ModelBody {
         let axis = |a: Vec3| (Vec3::new(c0.dot(a), c1.dot(a), c2.dot(a)), offset.dot(a));
         let ((ax, ox), (ay, oy)) = (axis(plane.x), axis(plane.y));
         mesh.positions.iter().map(|p| Vec2::new(p.dot(ax) + ox, p.dot(ay) + oy)).collect()
+    }
+
+    /// Whether [`ModelBody::mesh_in_place`] is made already, so asking for it does not mesh now:
+    /// a placed copy's is its definition's, shared by every copy.
+    pub fn mesh_in_place_made(&self) -> bool {
+        match self.mesh_placement.as_deref() {
+            Some(placed) => placed.definition_cell().get().is_some(),
+            None => self.mesh.get().is_some(),
+        }
     }
 
     /// Whether [`ModelBody::plan_mesh_in_place_at`] is made already (tried, at least), so asking
@@ -3424,6 +3446,7 @@ impl ModelState {
         let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
         let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
         kernel::for_each_on_threads(&cold, 16, |b| {
+            b.warm_plan_in_place(q);
             let _ = b.mesh();
             let _ = b.display_plan();
         });
@@ -3435,6 +3458,9 @@ impl ModelState {
         let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
         let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
         kernel::for_each_on_threads(&cold, 16, |body| {
+            if go_on() {
+                body.warm_plan_in_place(quality);
+            }
             if go_on() {
                 let _ = body.mesh();
             }
@@ -3785,6 +3811,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Patch { .. } | FeatureKind::Repair { .. } | FeatureKind::Form { .. }) {
+        // Saved fills (Patch, Repair's patched holes, Form Surface) predating the fill solved
+        // about a point of its own (#30233) rebuild once.
+        "fill-solved-about-own-point-30233".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceLoft { .. }) {
         // Saved lofts predating the pieces of one drawn curve lofted as one curve, and tangent
@@ -10975,12 +11006,41 @@ fn solve_step_joints_with(d: &mut Document, state: &ModelState, has_base_joints:
     let mut sol = crate::joints::solve_holding_with_analysis(d, state, &BTreeMap::new(), crate::joints::Analysis::Placement);
     let all_resolved = sol.errors.is_empty();
     if !has_base_joints {
-        sol.world.retain(|occ, _| !moved_occs.contains(occ));
+        // A captured move keeps a part where it was moved to, unless its joints tie it to a fixed
+        // part: then the joints place it, as the session shows it after the capture (#29883).
+        let tied = tied_to_fixed(d);
+        sol.world.retain(|occ, _| !moved_occs.contains(occ) || tied.contains(occ));
     }
     if !sol.world.is_empty() || !sol.values.is_empty() {
         d.apply_joint_solution(&sol);
     }
     all_resolved
+}
+
+/// The occurrences that `doc`'s active rigid joints and rigid groups join, directly or through
+/// other parts, to the root or a grounded occurrence: nothing moves them, they are where those
+/// joints put them. A joint that moves keeps a captured move of its part. Read from the assembly
+/// the solver places ([`Document::active_assembly`]): an inactive pattern copy, or a joint waiting
+/// for its marker, ties nothing.
+fn tied_to_fixed(doc: &Document) -> std::collections::HashSet<u64> {
+    let active = doc.active_assembly();
+    let doc = &*active;
+    let fixed: std::collections::HashSet<u64> = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).chain([0]).collect();
+    let rigid_groups = doc.rigid_group_joints();
+    let mut joined: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
+    let rigid = |j: &&crate::joints::Joint| !j.suppressed && j.kind == crate::joints::JointKind::Rigid;
+    for j in doc.assembly.joints.iter().filter(rigid).chain(&rigid_groups) {
+        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+    }
+    let mut tied = std::collections::HashSet::new();
+    let mut walk: Vec<u64> = fixed.iter().copied().filter(|o| joined.contains_key(o)).collect();
+    while let Some(occ) = walk.pop() {
+        if tied.insert(occ) {
+            walk.extend(joined.get(&occ).into_iter().flatten().copied());
+        }
+    }
+    tied
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25337,8 +25397,8 @@ fn pattern_hole_direction(
 /// The tools source `src` of a pattern or mirror builds, where it built them, in `st` (an
 /// extrude, a revolve, a primitive: not a hole or a rib, whose tools are built at each spot).
 /// Its face points follow their named faces, to where the feature found them before it ran; a
-/// finite To Object source is built from its seed's inputs, before a later feature consumed its
-/// reference face.
+/// finite To Object or a To Next source is built from its seed's inputs, before a later feature
+/// consumed its reference face or the seed's own body stood in its way.
 fn source_tools(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -25350,7 +25410,10 @@ fn source_tools(
 ) -> Result<Vec<Traced>> {
     // A point alone does not define a curved end. Use the seed's input bodies before
     // the seed (or a later feature) cut, joined, or removed its reference face.
-    let historical = replays_finite_to_object(src).then(|| inputs.history.seed_inputs(vals, src)).flatten();
+    // A To Next end is the seed's too: run again in the model the seed made, the copy would start
+    // inside the seed's own body and run on through the body the seed ends on (#30177).
+    let to_next = matches!(&src.kind, FeatureKind::Extrude { extent, .. } if extent.to_next);
+    let historical = (replays_finite_to_object(src) || to_next).then(|| inputs.history.seed_inputs(vals, src)).flatten();
     let (seed_doc, seed_state, resolved) = match &historical {
         Some((stepper, before, after)) => (stepper.as_ref().map_or(inputs.history.doc, CaptureStepper::doc), *before, *after),
         None => (doc, st, st),
@@ -25581,6 +25644,156 @@ struct ReplayBuilt {
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
     /// Rays along a sketch normal used by [`sketch_hole_dir`]: must stay clear of pending cuts.
     probe_rays: Vec<(Vec3, Vec3)>,
+}
+
+/// The fewest copies worth blending together: one is blended on its own first, to learn how many
+/// faces a copy adds, so fewer than three gain nothing.
+const FILLET_COPIES_TOGETHER: usize = 3;
+
+/// The most edge picks one blend call of the kernel takes (`fillet_each` and its kin in
+/// `crates/kernel-solidcore/src/blend.rs` refuse more: "select 1…1000 edges").
+const KERNEL_MAX_PICKS: usize = 1000;
+
+#[cfg(test)]
+thread_local! {
+    /// [`FILLET_COPIES_TOGETHER`] for this thread's tests: `usize::MAX` blends one copy at a time,
+    /// as before #27889, to compare with.
+    static FILLET_COPIES_TOGETHER_MIN: std::cell::Cell<usize> = const { std::cell::Cell::new(FILLET_COPIES_TOGETHER) };
+    /// The copies this thread's tests blended together with others, after the first one.
+    static FILLET_COPIES_BLENDED_TOGETHER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The first copies this thread's tests blended on their own and then again one by one,
+    /// because a check after that blend did not hold.
+    static FILLET_FIRST_COPIES_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// [`KERNEL_MAX_PICKS`] for this thread's tests, so a test reaches the limit with a few
+    /// copies instead of a thousand.
+    static KERNEL_MAX_PICKS_FOR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(KERNEL_MAX_PICKS) };
+}
+
+#[cfg(test)]
+fn kernel_max_picks() -> usize {
+    KERNEL_MAX_PICKS_FOR_TESTS.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn kernel_max_picks() -> usize {
+    KERNEL_MAX_PICKS
+}
+
+#[cfg(test)]
+fn fillet_copies_together_min() -> usize {
+    FILLET_COPIES_TOGETHER_MIN.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn fillet_copies_together_min() -> usize {
+    FILLET_COPIES_TOGETHER
+}
+
+/// Whether every copy of the blend `src` is `src` itself at other edges: [`moved_blend`] moves
+/// nothing (no radius law start, no corner setbacks).
+fn copy_blend_is_the_source(src: &Feature) -> bool {
+    match &src.kind {
+        FeatureKind::Fillet { style, setbacks, .. } => {
+            setbacks.is_empty() && !matches!(style, crate::FilletStyle::Variable { .. } | crate::FilletStyle::Spline { .. })
+        }
+        FeatureKind::Chamfer { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether the edges picked at `pts`, `per_copy` points for each copy in turn, fall in groups of
+/// [`kernel::blend_edge_groups`] that each hold one copy's edges only.
+fn copies_apart(body: &kernel::Body, pts: &[Vec3], per_copy: usize) -> bool {
+    let Some(groups) = kernel::blend_edge_groups(body, pts) else { return false };
+    let copy_of = |i: &usize| i.checked_div(per_copy);
+    groups.iter().all(|g| g.iter().map(copy_of).collect::<std::collections::BTreeSet<_>>().len() <= 1)
+}
+
+/// A pattern's copies of a fillet or chamfer blended in one call when no two copies can meet, as
+/// one blend of each copy after the other would make them. Each blend rebuilds the whole body and
+/// checks the whole result for openings, so one per copy grows with the copies: 96 copies of a
+/// hole's round took 85 s (#27889).
+///
+/// `blend` blends a body at the given edge points, as one copy is blended; `Ok(None)` when it
+/// made the blend differently than one copy alone would (a reduced radius, a taper).
+///
+/// Sound as a shortcut, not only fast:
+/// - every copy lands on one body, the same for all of them (else one by one, as before);
+/// - the first copy is blended on its own, as before, which gives the faces one copy adds;
+/// - the other copies' edges are picked on that result, and must fall in separate groups of
+///   [`kernel::blend_edge_groups`]: no edge of one copy shares a face or a vertex with an edge of
+///   another, directly or through other picked edges;
+/// - the result must have the first copy's added faces once more for each other copy.
+///
+/// `Ok(false)` (nothing changed) whenever one of these does not hold or the blend of the other
+/// copies fails: the caller then blends one copy after the other, as it always did. An error of
+/// the first copy's blend is the error one copy at a time gives too.
+fn fillet_copies_together(
+    st: &mut ModelState,
+    picks: &PickFrames,
+    found: &[Vec3],
+    mats: &[PatternPlacement],
+    blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
+) -> Result<bool> {
+    let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
+    if kept.len() < fillet_copies_together_min() || found.is_empty() {
+        return Ok(false);
+    }
+    // The other copies go to the kernel in one call, which takes at most `KERNEL_MAX_PICKS`
+    // picks: more go one by one, before any pick is resolved or any copy blended twice.
+    let joint = kept.len().saturating_sub(1).checked_mul(found.len());
+    if joint.is_none_or(|n| n > kernel_max_picks()) {
+        return Ok(false);
+    }
+    // Each copy's edges, all on one body (the same for every copy).
+    let mut target: Option<usize> = None;
+    let mut copies: Vec<Vec<Vec3>> = Vec::with_capacity(kept.len());
+    for placement in &kept {
+        let mut moved = Vec::with_capacity(found.len());
+        for p in found {
+            let (m, on) = picks.copy(st, &placement.transform, *p, edge_through)?;
+            let q = crate::apply_point(&m, *p);
+            let Some(ti) = on.or_else(|| body_on_edge(st, q)) else { return Ok(false) };
+            if *target.get_or_insert(ti) != ti {
+                return Ok(false);
+            }
+            moved.push(q);
+        }
+        copies.push(moved);
+    }
+    let Some(ti) = target else { return Ok(false) };
+    let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
+    let Some((first, rest)) = copies.split_first() else { return Ok(false) };
+    // No copy's edges may meet another copy's before any is blended: where they do (rounds on one
+    // shared face), nothing is blended here, so the one-by-one path does no work twice.
+    if !copies_apart(&before.body, &copies.concat(), found.len()) {
+        return Ok(false);
+    }
+    // The first copy on its own: the faces one copy adds.
+    let Some(made) = blend(&before, first)? else { return Ok(false) };
+    let one = before.remade(made);
+    // The other copies together, on that result: `None` where a check below does not hold.
+    let all = || -> Option<ModelBody> {
+        let added = one.body.face_count().checked_sub(before.body.face_count())?;
+        // The other copies' edges, picked on that result, must not meet across copies.
+        let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
+        if !copies_apart(&one.body, &pts, found.len()) {
+            return None;
+        }
+        let together = blend(&one, &pts).ok()??;
+        let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
+        (expected == Some(together.body.face_count())).then(|| one.remade(together))
+    };
+    let (Some(made), Some(slot)) = (all(), st.bodies.get_mut(ti)) else {
+        // The first copy's blend is redone one by one: work done twice, counted for the tests.
+        #[cfg(test)]
+        FILLET_FIRST_COPIES_REDONE.with(|c| c.set(c.get().saturating_add(1)));
+        return Ok(false);
+    };
+    *slot = made;
+    #[cfg(test)]
+    FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(c.get().saturating_add(rest.len())));
+    Ok(true)
 }
 
 /// One source feature's slice of a [`ReplayCutBatch`].
@@ -26266,6 +26479,43 @@ fn replay_planned(
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
             let picks = PickFrames::new(doc, st, own, src);
+            // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
+            // since (`blend_copies_together`). Its copies' rounds are named after the edges they
+            // round on either path, so a switch between them renames nothing. An older pattern
+            // blends them one by one and names them as before: by their place in the body, which
+            // a joint blend would change, so every saved pick of them finds the same face.
+            let copies_together = matches!(f.kind, FeatureKind::Pattern { blend_copies_together: true, .. });
+            let _names = crate::lineage::CopiedBlendNames::on(copies_together);
+            let together = copies_together
+                && match (&src.kind, st.fitted.get(&src.id).cloned()) {
+                    // At the radii the original was fitted to, each copy's edge with its radius.
+                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
+                        fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        })?
+                    }
+                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
+                        let all = each_r.as_deref().unwrap_or(&[]);
+                        let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
+                        fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                            let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
+                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                        })?
+                    }
+                    // The same blend at every copy's edges: only where the copy reads nothing from its
+                    // place (no radius law start, no corner setbacks), and it must keep the radius and
+                    // taper nothing, as one copy alone does not either.
+                    (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => fillet_copies_together(st, &picks, &found, mats, |mb, pts| {
+                        let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
+                        Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
+                    })?,
+                    _ => false,
+                };
+            if together {
+                continue;
+            }
             for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
                 let m = &placement.transform;
                 // Each edge's copy, in the frame of the body it lands on.
@@ -32442,11 +32692,11 @@ impl PlacedBodies {
         }
     }
 
-    /// Release kernel forms (`smlib`, `ops`) of every placed copy held by this cache (e.g. when a
+    /// Take the kernel forms (`smlib`, `ops`) of every placed copy held by this cache (e.g. when a
     /// tab moves to the background while keeping its display meshes intact).
-    pub fn release_kernel_forms(&self) {
+    pub fn take_kernel_forms(&self, out: &mut Vec<kernel::LetGoForm>) {
         for (_, placed) in self.by_source.values() {
-            placed.body.release_kernel_form();
+            placed.body.take_kernel_form(out);
         }
     }
 }
@@ -32502,11 +32752,11 @@ impl FrameBodies {
         }
     }
 
-    /// Release kernel forms of all moved copies held in this frame cache.
-    pub(crate) fn release_kernel_forms(&self) {
-        self.now.release_kernel_forms();
-        self.before.release_kernel_forms();
-        self.designed.release_kernel_forms();
+    /// Take the kernel forms of all moved copies held in this frame cache.
+    pub(crate) fn take_kernel_forms(&self, out: &mut Vec<kernel::LetGoForm>) {
+        self.now.take_kernel_forms(out);
+        self.before.take_kernel_forms(out);
+        self.designed.take_kernel_forms(out);
     }
 
     fn begin(&mut self) {
@@ -32950,6 +33200,21 @@ mod display_preparation_tests {
         assert_eq!(body.display_tol(), tolerance);
         for other in DisplayQuality::ALL.into_iter().filter(|other| *other != quality) {
             assert!(body.plan[other.index()].get().is_none() && body.plan_mesh[other.index()].get().is_none());
+        }
+    }
+
+    /// Preparing a body's display at Normal quality plans it once: its reference mesh is the plan's.
+    /// (One body is prepared on the calling thread, whose count this reads.)
+    #[test]
+    fn a_body_prepared_for_display_is_planned_once() {
+        let quality = crate::display_quality::DisplayQuality::Normal;
+        let by_world: [fn(&ModelState); 2] = [|s| s.warm_display(), |s| s.warm_display_at(crate::display_quality::DisplayQuality::Normal, || true)];
+        for prepare in by_world {
+            let state = state();
+            let ((), taken) = cost_tests::planned_meshes(|| prepare(&state));
+            let body = &state.bodies[0];
+            assert!(body.mesh.get().is_some() && body.plan[quality.index()].get().is_some());
+            assert_eq!(taken, 1);
         }
     }
 

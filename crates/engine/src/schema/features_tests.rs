@@ -68,6 +68,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "component_name",
             "convention",
+            "corner",
             "curves",
             "direction",
             "distance",
@@ -356,6 +357,7 @@ fn combine_schema_and_the_key_check_agree() {
             "starts",
             "steep_flank",
             "tip",
+            "to_bottom",
             "up_to",
         ],
     );
@@ -532,6 +534,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "extent": "full", "length": 5})),
         ("solid.thread", json!({"face": [3, 0, 5], "from": "top"})),
         ("solid.thread", json!({"face": [3, 0, 5], "continuous_flanks": 1})),
+        ("solid.thread", json!({"face": [3, 0, 5], "to_bottom": 1})),
     ]);
 }
 
@@ -2238,6 +2241,7 @@ fn thread_replies_match_its_output_schema() {
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}, {"body": "B", "point": [23, 0, 5]}], "designation": "M6"}),
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}], "single_face_selection": true, "designation": "M6x0.75"}),
         json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "tip": "start", "chamfer_angle": "30 deg", "chamfer_depth": 0.5, "ease_out": "standard", "from": [3, 0, 10]}),
+        json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "to_bottom": false, "from": [3, 0, 10]}),
         json!({"face": [3, 0, 5], "designation": "M6", "up_to": {"origin": [0, 0, 6], "normal": [0, 0, 1]}, "from": [3, 0, 0]}),
         json!({"face": [3, 0, 5], "designation": "M6", "extent": "up_to", "up_to": [3, 0, 7], "from": [3, 0, 0]}),
     ];
@@ -2264,6 +2268,28 @@ fn thread_replies_match_its_output_schema() {
     let mut s = shafts();
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("solid.thread", &json!({"face": [3, 0, 5], "desigation": "M6"})).is_err());
+}
+
+/// `solid.extrude`'s `corner`, how a taper closes a sharp corner of the profile, runs under the
+/// strict check without warnings, and the input schema takes each rule.
+#[test]
+fn extrude_taper_corner_passes_the_strict_check() {
+    let schema = input_schema_for::<ExtrudeParams>();
+    let schema = schema.as_value();
+    for corner in ["preserve_curvature", "tangent", "round"] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        for (id, p) in [
+            ("sketch.create", json!({"name": "Base", "plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let p = json!({"sketch": "Base", "distance": 10, "taper": "5 deg", "corner": corner});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.extrude", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
 }
 
 /// `solid.extrude` with the second side To a plane, a plane's name or a construction point

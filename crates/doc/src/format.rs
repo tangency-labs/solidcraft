@@ -268,6 +268,7 @@ impl From<solidcraft_format::FormatError> for DocError {
         match e {
             solidcraft_format::FormatError::Invalid(why) => DocError::Invalid(why),
             solidcraft_format::FormatError::Cancelled => DocError::Invalid("cancelled".into()),
+            too_large @ solidcraft_format::FormatError::TooLarge { .. } => DocError::Invalid(too_large.to_string()),
         }
     }
 }

@@ -1230,6 +1230,8 @@ struct FaceB {
     sense: bool,
     loops: Vec<Vec<(usize, bool)>>,
     color: Option<[f32; 3]>,
+    /// The name of the surface it was read from, when it is a surface of its own (#30372).
+    name: Option<String>,
 }
 
 struct Sewer {
@@ -1573,11 +1575,18 @@ fn sew_surfaces(
     // Faces that share no edge, directly or through others, are separate bodies: one shell of
     // two lumps is closed edge by edge but not a solid.
     let pieces = connected(faces);
-    let name = name.replace('\'', "''");
+    let group = name.replace('\'', "''");
     let mut items = Vec::with_capacity(pieces.len());
     for (k, piece) in pieces.into_iter().enumerate() {
         let (shell, closed) = write_shell(&mut t.o, sw, &piece, styles);
-        let name = if k == 0 { name.clone() } else { format!("{name} {}", k + 1) };
+        // A body whose surfaces all carry one name takes it, as a solid takes its own (#30372);
+        // otherwise it is named after its group, numbered.
+        let own = piece.first().and_then(|f| f.name.as_deref()).filter(|n| piece.iter().all(|f| f.name.as_deref() == Some(*n)));
+        let name = match own {
+            Some(own) => own.replace('\'', "''"),
+            None if k == 0 => group.clone(),
+            None => format!("{group} {}", k + 1),
+        };
         items.push(if closed {
             t.o.add(format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"))
         } else {
@@ -1628,6 +1637,8 @@ struct Draft {
     surface: u64,
     loops: Vec<Vec<Seg>>,
     color: Option<[f32; 3]>,
+    /// The surface entity's name, or else its underlying surface's ([`assembly::entity_name`]).
+    name: Option<String>,
 }
 
 /// Gaps between the pieces of a trim loop wider than this (mm) are left open: past it, the ends
@@ -1724,7 +1735,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
                         .collect()
                 })
                 .collect();
-            FaceB { surface: f.surface, sense: true, loops, color: f.color }
+            FaceB { surface: f.surface, sense: true, loops, color: f.color, name: f.name }
         })
         .collect()
 }
@@ -1734,6 +1745,8 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
     let de = t.de(seq)?;
     let xf = t.own_xf(seq, 0)?;
     let color = color_of(t, seq);
+    let file = t.f;
+    let named = |s: i64| usize::try_from(s).ok().and_then(|s| assembly::entity_name(file, s)).map(str::to_owned);
     let loop_of = |segs: Vec<Seg>| -> Vec<Seg> { segs.into_iter().filter(|s| norm(sub(s.a, s.b)) > tol || norm(sub(s.a, s.mid)) > tol).collect() };
     match de.typ {
         144 => {
@@ -1752,7 +1765,7 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             if loops.is_empty() {
                 return Err("no boundary".into());
             }
-            Ok(Draft { surface, loops, color })
+            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
         }
         143 => {
             let surf_seq = t.i(seq, 2)?;
@@ -1768,13 +1781,13 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             if loops.is_empty() {
                 return Err("no boundary".into());
             }
-            Ok(Draft { surface, loops, color })
+            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
         }
         _ => {
             let surface = t.surface(seq, &Xf::ID)?;
             let outer = t.natural_boundary(seq, &Xf::ID)?;
             let l = loop_of(outer);
-            Ok(Draft { surface, loops: vec![l], color })
+            Ok(Draft { surface, loops: vec![l], color, name: named(seq) })
         }
     }
 }
@@ -1960,7 +1973,7 @@ fn brep_face(t: &mut Tr, sw: &mut Sewer, done: &mut HashMap<(i64, i64), (usize, 
     if loops.is_empty() {
         return Err("no loops".into());
     }
-    Ok(FaceB { surface, sense: true, loops, color: color_of(t, seq) })
+    Ok(FaceB { surface, sense: true, loops, color: color_of(t, seq), name: None })
 }
 
 /// Edge `ndx` (1-based) of an edge list (504) as a sewn edge.
