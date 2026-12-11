@@ -3123,8 +3123,9 @@ fn intersecting_another_bodys_edge_at_the_same_spot_links_it() {
 }
 
 /// The same for two placements of one part side by side: both copies' bodies have one name, so
-/// the placement tells the references apart. The touching face of the second copy goes in with its
-/// own link, and the same edge of the same copy again is refused, its point included.
+/// the placement tells their edges' points apart, and the same edge of the same copy again is
+/// refused. The touching faces' lines lie on one another and keep main's rule: the second is
+/// refused.
 #[test]
 fn intersecting_the_second_placements_face_at_the_same_spot_links_it() {
     let mut s = Session::default();
@@ -3150,14 +3151,14 @@ fn intersecting_the_second_placements_face_at_the_same_spot_links_it() {
     }
     assert_eq!(points(&mut s), 2);
     run(&mut s, "sketch.finish", json!({}));
-    // The faces at x = 20 touch on the sketch plane: one line each, read from its own copy.
+    // The faces at x = 20 touch on the sketch plane: their lines lie on one another, and a line
+    // already in the sketch counts wherever it came from, as on main.
     run(&mut s, "sketch.create", json!({"plane":"XY","offset":5}));
-    for path in [first, copy] {
-        let r = s.execute("sketch.intersect", &pick(path, "face", [20.0, 10.0, 5.0])).map_err(|e| e.to_string());
-        assert!(r.is_ok(), "copy {path}: {r:?}");
-    }
+    run(&mut s, "sketch.intersect", pick(first, "face", [20.0, 10.0, 5.0]));
+    let e = s.execute("sketch.intersect", &pick(copy, "face", [20.0, 10.0, 5.0])).unwrap_err().to_string();
+    assert!(e.contains("already intersected into this sketch"), "{e}");
     let si = inspect(&mut s);
-    assert_eq!(linked_curves(&si).len(), 2, "{si}");
+    assert_eq!(linked_curves(&si).len(), 1, "{si}");
 }
 
 /// Two placements of one part, side by side with a gap.
@@ -3170,6 +3171,30 @@ fn part_placed_twice() -> (Session, u64, u64) {
     let first = s.doc.occurrences[0].id;
     let copy = s.doc.occurrences.iter().map(|o| o.id).find(|id| *id != first).unwrap();
     (s, first, copy)
+}
+
+/// A sketch line of a part placed twice, both copies crossing the sketch plane at one spot: read
+/// through each placement, each gives its own point, as on main.
+#[test]
+fn intersecting_a_sketch_line_through_each_placement_gives_two_points() {
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name":"Part"}));
+    let source = run(&mut s, "sketch.create", json!({"plane":"XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points":[[20,-20],[20,20]],"ids":["post"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"],"translate":[0,0,10]}));
+    let first = s.doc.occurrences[0].id;
+    let copy = s.doc.occurrences.iter().map(|o| o.id).find(|id| *id != first).unwrap();
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":5}));
+    for path in [first, copy] {
+        let r = s
+            .execute("sketch.intersect", &json!({"refs":[{"sketch":source,"curve":"post","path":[path]}],"strict_occurrence_references":true}))
+            .map_err(|e| e.to_string());
+        assert!(r.is_ok(), "copy {path}: {r:?}");
+    }
+    let points = inspect(&mut s)["points"].as_array().unwrap().iter().filter(|p| !p["link"].is_null()).count();
+    assert_eq!(points, 2);
 }
 
 /// The border of the face a sketch sits on names no placement, and still counts for a pick of the
@@ -3219,9 +3244,9 @@ fn intersecting_an_origin_plane_under_another_name_is_refused() {
 }
 
 /// A body stacked flush on the face a sketch sits on: its section at the sketch plane lies on the
-/// face's border, which the sketch shows from the face. The section is another body, so it goes in
-/// with its own four lines over the border, the profiles stay as they were, and the same body
-/// again is refused.
+/// face's border, which the sketch shows from the face. Lines keep main's rule (a line already in
+/// the sketch counts wherever it came from), so the call is refused and the profiles stay as they
+/// were.
 #[test]
 fn intersecting_a_body_stacked_on_the_sketchs_face_keeps_its_profiles() {
     let mut s = Session::default();
@@ -3233,13 +3258,11 @@ fn intersecting_a_body_stacked_on_the_sketchs_face_keeps_its_profiles() {
     run(&mut s, "sketch.create", json!({"plane":{"face":[20,15,10],"body":"Plate","index":top}}));
     let before = inspect(&mut s);
     assert_eq!(linked_curves(&before).len(), 4, "{before}");
-    let r = run(&mut s, "sketch.intersect", json!({"refs":[{"body":"Block"}]}));
-    assert_eq!(r["links"][0]["curves"].as_array().map(Vec::len), Some(4), "{r}");
+    let e = s.execute("sketch.intersect", &json!({"refs":[{"body":"Block"}]})).map_err(|e| e.to_string());
+    assert!(e.as_ref().is_err_and(|e| e.contains("already intersected into this sketch")), "{e:?}");
     let after = inspect(&mut s);
-    assert_eq!(linked_curves(&after).len(), 8, "{after}");
+    assert_eq!(linked_curves(&after).len(), 4, "{after}");
     assert_eq!(after["profiles"], before["profiles"]);
-    let e = s.execute("sketch.intersect", &json!({"refs":[{"body":"Block"}]})).unwrap_err().to_string();
-    assert!(e.contains("already intersected into this sketch"), "{e}");
 }
 
 /// The curves sketch Intersect makes, on `plane`, of the first body `steps` build: each line's ends,
