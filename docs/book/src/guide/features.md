@@ -488,7 +488,7 @@ reference-object placement and multi-curve chains are not yet available in this 
 
 ## Splitting a body with a surface
 
-**Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any
+**Split Body** (Model › Modify, or Surface › Edit) can cut a body with an open surface body of any
 shape. You don't pick the surface body as a whole at first: you pick one of its faces, then say
 that all of it cuts.
 
