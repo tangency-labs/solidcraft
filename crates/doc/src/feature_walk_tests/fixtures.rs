@@ -111,6 +111,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             json!({"type": "cone", "base": o, "radius": "cone.radius", "top_radius": "cone.top_radius", "height": "cone.height",
                 "references": [{"edge": o, "distance": "cone.reference1"}, {"edge": o, "distance": "cone.reference2"}]}),
         ),
+        (
+            "wedge",
+            json!({"type": "wedge", "corner": ["wdg.x", "wdg.y", "wdg.z"], "length": "wdg.length", "width": "wdg.width", "height": "wdg.height",
+                "top_x_min": "wdg.x0", "top_x_max": "wdg.x1", "top_z_min": "wdg.z0", "top_z_max": "wdg.z1"}),
+        ),
         ("combine", json!({"type": "combine", "target": "A", "tools": ["B"], "operation": "join"})),
         (
             "finger_joint",
@@ -146,6 +151,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h
         }),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
+        // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
+        // position, so the inputs a build before it knew keep theirs.
+        (
+            "thread_with_clearance",
+            json!({"type": "thread", "face": o, "length": "thread.length", "tip": "start", "chamfer_angle": "thread.chamfer_angle",
+                "chamfer_depth": "thread.chamfer_depth", "clearance": "thread.clearance"}),
+        ),
         (
             "shaft_spline",
             json!({"type": "shaft_spline", "shaft": o, "shaft_start": o, "bore": o, "bore_start": o, "form": "involute",
@@ -205,11 +217,12 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("delete_face", json!({"type": "delete_face", "faces": [o]})),
         ("bounding_solid", json!({"type": "bounding_solid", "bodies": ["B"], "margin": "bounding.margin"})),
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
+        ("cable_body", json!({"type": "cable_body", "route": 7})),
         (
             "frame_member",
             json!({"type": "frame_member", "path_sketch": 1, "lines": ["l1"],
                 "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}, "angle": "frame_member.angle",
-                "pairs": [{"id": "pair1", "a": {"type": "construct_point", "name": "CP"}, "b": {"type": "vertex", "at": o}}], "next_pair": 2}),
+                "pairs": [{"id": "pair1", "a": {"type": "construct_point", "feature": 3}, "b": {"type": "vertex", "at": o}}], "next_pair": 2}),
         ),
         (
             "frame_member_sketch",
@@ -219,8 +232,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("frame_cope", json!({"type": "frame_cope", "member": "B", "tools": ["B"], "end": "start"})),
         (
             "frame_trim",
-            json!({"type": "frame_trim", "members": [{"feature": "F", "line": "l1"}],
-                "to": [{"type": "member", "member": {"feature": "F", "line": "l2"}, "side": "left"}, {"type": "plane", "plane": plane("frame_trim")}],
+            json!({"type": "frame_trim", "members": [{"feature": 3, "line": "l1"}],
+                "to": [{"type": "member", "member": {"feature": 3, "line": "l2"}, "side": "left"}, {"type": "plane", "plane": plane("frame_trim")}],
                 "end": "start", "gap": "frame_trim.gap"}),
         ),
         (
@@ -360,7 +373,8 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
-                "control": "B", "control_face": o, "scale": "smorph.scale", "tolerance": "smorph.tolerance"}),
+                "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},
+                "scale": "smorph.scale", "tolerance": "smorph.tolerance"}),
         ),
         ("unstitch", json!({"type": "unstitch", "body": "B"})),
         ("reverse_normal", json!({"type": "reverse_normal", "body": "B"})),
@@ -451,6 +465,12 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     };
     if let (Some(o), Some(e)) = (v.as_object_mut(), extra.as_object()) {
         o.extend(e.clone());
+    }
+    // A flange's profile sketch (#3516), so the walks see that reference as well.
+    if name == "sheet_flange"
+        && let Some(o) = v.as_object_mut()
+    {
+        o.insert("profile".into(), json!(2));
     }
     v
 }

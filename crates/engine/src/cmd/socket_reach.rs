@@ -4,8 +4,8 @@
 //! body whose box meets it is intersected with it on the exact faces; a body taking more than a
 //! contact's volume blocks the socket. Nothing is added to the design.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::affine;
 

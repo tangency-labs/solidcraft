@@ -46,18 +46,18 @@ fn create(s: &mut Session, name: Option<&str>) -> Result<u64> {
     reply.get("component").and_then(Value::as_u64).ok_or_else(|| EngineError::Other("the new component has no id".into()))
 }
 
-/// Runs the extrude constructor `build`, in a new component when `p` asks for one.
-pub(super) fn construct(s: &mut Session, p: &Value, build: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
-    let cmd = "solid.extrude";
+/// Runs the constructor `build` of the command `cmd` (`solid.extrude` or `solid.revolve`), in a
+/// new component when `p` asks for one.
+pub(super) fn construct(s: &mut Session, p: &Value, cmd: &str, build: fn(&mut Session, &Value) -> Result<Value>) -> Result<Value> {
     if request(p, cmd)? != Some(true) {
         return build(s, p);
     }
     let active = s.active_component;
     let path = s.active_occurrence_path.clone();
     let made = create(s, component_name(p)).and_then(|component| {
-        let first = s.doc.features.len();
         let mut reply = build(s, p)?;
-        for feature in s.doc_mut().features.iter_mut().skip(first).filter(|f| f.component == component) {
+        // The component is new, so only the feature just made belongs to it, wherever the history marker put it.
+        for feature in s.doc_mut().features.iter_mut().filter(|f| f.component == component) {
             feature.started_component = component;
         }
         if let Some(map) = reply.as_object_mut() {
@@ -114,7 +114,7 @@ pub(super) fn plan(doc: &Document, id: u64, params: &mut Value, cmd: &str) -> Re
 /// A change that keeps New Body (New Component to or from New Body) only moves ownership, so it
 /// is refused when it would give any body another shape or place, or break a later feature.
 pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: Option<solidcraft_doc::Mat>, cmd: &str) -> Result<()> {
-    let new_body = matches!(trial.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Extrude { operation: Operation::NewBody, .. }));
+    let new_body = trial.doc.feature(id).is_some_and(|f| f.kind.can_start_component());
     match change {
         Change::Stay(None) => Ok(()),
         Change::Stay(Some((component, name))) => {
@@ -149,7 +149,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             if new_body && displaced(trial, *from) {
                 return Err(bad(
                     cmd,
-                    "can't move the feature out of its component: the component has been moved or turned, or has a joint. Move it back and remove the joint first",
+                    "can't move the feature out of its component: the component has been moved or turned (now or by a step in the history), or has a joint. Move it back, delete those steps and remove the joint first",
                 ));
             }
             let before = trial.doc.clone();
@@ -166,13 +166,18 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
 }
 
 /// Whether a placement of `component` is, or can be, anywhere but on its parent's axes: moved or
-/// turned, with a move not captured yet, or on a joint (which history steps can drive).
+/// turned, with a move not captured yet, moved by a captured position step (which can turn it and
+/// turn it back), or on a joint.
 fn displaced(trial: &Session, component: u64) -> bool {
     let doc = &trial.doc;
     doc.occurrences.iter().filter(|o| o.component == component).any(|o| {
         let moved = o.transform.iter().flatten().zip(solidcraft_doc::IDENTITY.iter().flatten()).any(|(x, y)| (x - y).abs() > 1e-9);
         let jointed = doc.assembly.joints.iter().any(|j| [&j.a, &j.b].iter().any(|end| end.occurrence == o.id || end.inside.contains(&o.id)));
-        moved || jointed || trial.pending_moves.contains_key(&o.id)
+        let captured = doc.features.iter().any(|f| match &f.kind {
+            FeatureKind::CapturePosition { moves, .. } => moves.iter().any(|m| m.occurrence == o.id),
+            _ => false,
+        });
+        moved || jointed || captured || trial.pending_moves.contains_key(&o.id)
     })
 }
 
@@ -293,8 +298,3 @@ fn same_model(trial: &mut Session, before: std::sync::Arc<Document>, id: u64, cm
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "extrude_component_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;

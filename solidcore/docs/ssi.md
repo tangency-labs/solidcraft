@@ -343,7 +343,11 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    tangents that do not point into each other, is a touching point and ends the search.
 3. **Boundary planes.** `do_boundary_plane_test` (`p2.rs`) compares the planar boundaries of the two
    control nets: every sample of each boundary beyond the other's plane proves the surfaces apart;
-   a pair just touching is a graze, answered by intersecting the two boundary curves.
+   a pair just touching is a graze, answered by intersecting the two boundary curves. A stretch
+   the two boundaries share is returned as a curve, typed (coincident, tangent or crossing) from
+   its two end points; an end where the normals are parallel and no direction can be read from
+   the curvatures counts as a point of a tangent curve, because the curve through it is already
+   known.
 4. **Boundary start points.** `find_boundary_start_points` (`p3.rs`) intersects each surface's
    natural boundary curves with the other surface. Each start point is traced (§4.3), backwards too
    when the curve is open and starts along a boundary. A solution on the seam of a closed
@@ -410,6 +414,15 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is
   the trace's point (`root_beside_seam`, `p3.rs`): the curve reaches a seam only where the
   intersection does, and does not end at one it runs beside.
+- **At a cylinder's tangent rim.** A cylinder of radius `r` and a ring torus of minor radius
+  `r` and major radius `R`, with perpendicular axes `R` apart, meet along the rim `z = 0`
+  and the crossing arch `z² = -4Rx`. Here `z` is height along the cylinder and `x` points
+  away from the torus axis. The normals are parallel along the whole rim, not just at the
+  two junctions `x = z = 0`, `y = ±r`. On the arch the corrector solves the arch factor
+  using the predicted height near the rim and `y` near the apex, where height is stationary.
+  It inverts the point on each surface separately, within the trace's domains, and tests the span as usual
+  (`step_on_tangent_rim_arch`, `p3.rs`). This keeps a shallow crossing from
+  turning onto the rim and overlapping the rim edge.
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.

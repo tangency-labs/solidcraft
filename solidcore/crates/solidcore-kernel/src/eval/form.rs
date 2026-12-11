@@ -4,12 +4,12 @@
 //!
 //! Angles are on rational quadratic quarter arcs laid on their frame's quarter grid: quarter `q`
 //! runs from `q·π/2` to `(q+1)·π/2` from the frame's x axis, and the form parameter of an angle
-//! `θ` in it is `q + u`, `u` the arc's own parameter (closed form, [`quarter_u`]). Every form on one
+//! `θ` in it is `q + u`, `u` the arc's own parameter (closed form, [`param`]). Every form on one
 //! frame therefore has the same parameter at the same angle, whatever quarters it spans: a circle
 //! edge's form and its cylinder's form agree along it, so its pcurve is a straight line in (u, v).
 //! A form spans the quarters its interval needs (at most five for one turn), so an arc across the
 //! frame's x axis has a form like any other. A curve's form of five is cut to its interval's ends
-//! ([`cut_to`]): whole, it would run a quarter past one turn. A face of five would cover part of
+//! ([`forms::cut_to`]): whole, it would run a quarter past one turn. A face of five would cover part of
 //! its surface twice: its frame is turned about its axis first ([`turned`], [`turn_quarters`]),
 //! so that it starts on a quarter line and its form spans four; a torus face's tube likewise
 //! starts from its tube start ([`tube_turned`], [`tube_quarters`]).
@@ -22,6 +22,11 @@
 //! A face that winds round its axis more than a turn (a thread's flank) has a form of as many
 //! quarters as it winds, up to 511 turns ([`wound_quarters`]): it does not close on itself, and a
 //! turn more is four more form parameters.
+//!
+//! The quarter grid, its arcs, the angles a tolerance reaches, a face's quarter count about its
+//! axis and the forms of lines, circles and ellipses are `cad-geom`'s ([`cad_geom::forms`]), the
+//! one implementation the kernel interface's forms use too; this module reads the record's curves
+//! and surfaces into them and builds the faces' forms on the same arcs.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 #![allow(clippy::type_complexity)] // knots with weighted arc points
@@ -29,12 +34,20 @@
 use super::geometry::{Curve, Frame, Surface};
 use super::vec::VecExt;
 use super::{CurveEval, EvalError, SurfaceEval};
+use crate::geom::tol::ZONE_TOL_3D;
 use crate::math::det;
 use crate::math::Vec3;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
+use cad_geom::forms::{self, arcs, arcs_between, on_quarter_line, params, quarter_of, quarters};
+use std::f64::consts::{FRAC_PI_2, TAU};
+
+pub use cad_geom::forms::{angle, param};
 
 /// Rounding room on an angle at a quarter's end.
 const SLACK: f64 = 1e-12;
+
+// The pole tolerance [`turn_quarters`] keeps a face's arcs clear of ([`forms::POLE`]) is the
+// check's test #15's (`SM_ZONE_TOL_3D / 10`, `SmBSplineCurve::Assert`).
+const _: () = assert!(forms::POLE == ZONE_TOL_3D / 10.0);
 
 /// Rounding room on a turn, as a fraction of it: the one [`extent`] and [`face_arcs`] already
 /// use to tell a whole turn from less.
@@ -48,34 +61,6 @@ pub fn winds([u, _]: [[f64; 2]; 2]) -> bool {
     u[1] - u[0] > TAU * (1.0 + TURN_ROUNDING)
 }
 
-/// The quarter arc's parameter `u` in `[0, 1]` at angle `ψ` in `[0, π/2]` from its start: the
-/// arc with ends `±π/4` from its bisector and middle weight `cos π/4` has
-/// `tan((ψ − π/4)/2) = tan(π/8)(2u − 1)`.
-fn quarter_u(psi: f64) -> f64 {
-    0.5 * (1.0 + det::tan(0.5 * psi - FRAC_PI_8) / det::tan(FRAC_PI_8))
-}
-
-fn quarter_psi(u: f64) -> f64 {
-    2.0 * (det::atan((2.0 * u - 1.0) * det::tan(FRAC_PI_8)) + FRAC_PI_8)
-}
-
-/// The quarter an angle lies in (an angle on a quarter's end lies in the one after it).
-fn quarter_of(theta: f64) -> f64 {
-    (theta / FRAC_PI_2 + SLACK).floor()
-}
-
-/// The form parameter of angle `theta`: its quarter plus the arc's parameter there.
-pub fn param(theta: f64) -> f64 {
-    let q = quarter_of(theta);
-    q + quarter_u((theta - q * FRAC_PI_2).clamp(0.0, FRAC_PI_2))
-}
-
-/// The angle at form parameter `s`.
-pub fn angle(s: f64) -> f64 {
-    let q = s.floor();
-    q * FRAC_PI_2 + quarter_psi(s - q)
-}
-
 /// The forms' parameter intervals are finite and ordered.
 fn valid_interval([a0, a1]: [f64; 2]) -> bool {
     a0.is_finite() && a1.is_finite() && a1 > a0
@@ -84,30 +69,6 @@ fn valid_interval([a0, a1]: [f64; 2]) -> bool {
 /// The analytic forms cover a finite, positive interval of at most one turn.
 fn valid_angles([a0, a1]: [f64; 2]) -> bool {
     valid_interval([a0, a1]) && a1 - a0 <= TAU * (1.0 + 1e-9)
-}
-
-/// The quarters an angle interval needs: the first one and how many. An end within `reach` (an
-/// angle) of a quarter's end is on it: a face whose boundary lies within its tolerance of a
-/// quarter's end needs no part of the quarter past it.
-fn quarters([a0, a1]: [f64; 2], reach: f64) -> Option<(f64, usize)> {
-    if !valid_angles([a0, a1]) {
-        return None;
-    }
-    let (a0, a1) = (on_quarter_line(a0, reach), on_quarter_line(a1, reach));
-    let q0 = quarter_of(a0);
-    let q1 = (a1 / FRAC_PI_2 - SLACK).ceil();
-    let n = (q1 - q0).max(1.0) as usize;
-    (n <= 5).then_some((q0, n))
-}
-
-/// An angle within `reach` of a quarter's end, on it; another as it is.
-fn on_quarter_line(a: f64, reach: f64) -> f64 {
-    let end = (a / FRAC_PI_2).round() * FRAC_PI_2;
-    if (a - end).abs() <= reach {
-        end
-    } else {
-        a
-    }
 }
 
 /// A face's quarters along an angle direction and its domain there: a whole turn is exactly
@@ -152,47 +113,6 @@ fn wound_quarters([a0, a1]: [f64; 2], reach: f64) -> Option<((f64, usize), [f64;
     Some((grid, params([a0, a1], grid)))
 }
 
-/// The form parameters of an angle interval on the quarters `quarters` chose for it (its ends kept
-/// on them: an end within rounding past a quarter's end stays in that quarter).
-fn params([a0, a1]: [f64; 2], (q0, n): (f64, usize)) -> [f64; 2] {
-    let end = q0 + n as f64;
-    [param(a0).clamp(q0, end), param(a1).clamp(q0, end)]
-}
-
-/// Equal arcs from angle `a0` to `a1` (less than a turn), as few as keep each within a quarter:
-/// their knot vector (0 at `a0`, one more at each arc's end) and control points (as
-/// [`arcs`]). A form on them is not on the quarter grid: for a face whose angle range needs the
-/// four quarters of a turn (or five) without being a turn, which on the grid would be a form that
-/// closes on itself (or overlaps itself) around a face that does not.
-fn arcs_between(a0: f64, a1: f64) -> Option<(Vec<f64>, Vec<([f64; 2], f64)>)> {
-    let span = a1 - a0;
-    if !(a0.is_finite() && span > 0.0 && span < TAU) {
-        return None;
-    }
-    let n = ((span / FRAC_PI_2) - 1e-9).ceil().max(1.0) as usize;
-    let phi = span / n as f64;
-    let w = det::cos(0.5 * phi);
-    let at = |a: f64| [det::cos(a), det::sin(a)];
-    let mut pts = Vec::new();
-    let mut knots = vec![0.0; 3];
-    for k in 0..n {
-        let start = a0 + phi * k as f64;
-        if k == 0 {
-            pts.push((at(start), 1.0));
-        }
-        let mid = at(start + 0.5 * phi);
-        pts.push(([mid[0] / w, mid[1] / w], w));
-        pts.push((at(start + phi), 1.0));
-        let end = (k + 1) as f64;
-        knots.extend(if k + 1 < n {
-            vec![end; 2]
-        } else {
-            vec![end; 3]
-        });
-    }
-    Some((knots, pts))
-}
-
 /// The arcs of a face's angle range `a` and its domain on them: the quarter grid's
 /// ([`face_quarters`]), or with `own` and a range short of a turn, arcs of its own from its start
 /// ([`arcs_between`], the domain all of them).
@@ -221,7 +141,7 @@ fn face_arcs(
         let n = made.0.last().copied()?;
         let phi = (a1 - a0) / n;
         // The form parameter at angle `t`: its arc, plus the arc's own parameter there (as
-        // `quarter_u`, for an arc of `phi`).
+        // `forms::param` on a quarter, for an arc of `phi`).
         let at = |t: f64| {
             let k = ((t - a0) / phi).floor().clamp(0.0, n - 1.0);
             let psi = (t - a0 - k * phi).clamp(0.0, phi);
@@ -231,29 +151,6 @@ fn face_arcs(
     }
     let (grid, d) = face_quarters(a, reach)?;
     Some((arcs(grid.0, grid.1), d))
-}
-
-/// Quarter arcs from quarter `q0`, `n` of them: their knot vector (in form parameter) and their
-/// control points (as `(cos, sin)` factors on the unit circle's plane) with weights.
-fn arcs(q0: f64, n: usize) -> (Vec<f64>, Vec<([f64; 2], f64)>) {
-    let at = |a: f64| [det::cos(a), det::sin(a)];
-    let mut pts = Vec::new();
-    let mut knots = vec![q0; 3];
-    for k in 0..n {
-        let q = q0 + k as f64;
-        let (p, r) = (at(q * FRAC_PI_2), at((q + 1.0) * FRAC_PI_2));
-        if k == 0 {
-            pts.push((p, 1.0));
-        }
-        pts.push(([p[0] + r[0], p[1] + r[1]], FRAC_1_SQRT_2));
-        pts.push((r, 1.0));
-        knots.extend(if k + 1 < n {
-            vec![q + 1.0; 2]
-        } else {
-            vec![q + 1.0; 3]
-        });
-    }
-    (knots, pts)
 }
 
 fn v3(a: [f64; 3]) -> Vec3 {
@@ -270,91 +167,35 @@ fn axes(f: &Frame) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     Some((v3(f.origin), x, y, x.cross(y).normalized()?))
 }
 
-/// The NURBS form of a line, circle or ellipse edge and its interval in the form's parameter;
-/// `None` for another kind, or an arc of more than one turn. An arc's form is the quarters of its
-/// frame's grid that it needs; where those are five (it starts inside a quarter and ends past
-/// the fourth quarter line on from it), the first and the last are cut to the arc's ends, so
-/// the form does not run past one turn.
-pub fn curve(c: &Curve, [t0, t1]: [f64; 2]) -> Option<(Curve, [f64; 2])> {
+/// The NURBS form of a line, circle or ellipse edge and its interval in the form's parameter
+/// ([`forms::line`], [`forms::conic`]); `None` for another kind, or an arc of more than one turn.
+/// An arc's form is the quarters of its frame's grid that it needs; where those are five (it
+/// starts inside a quarter and ends past the fourth quarter line on from it), the first and the
+/// last are cut to the arc's ends, so the form does not run past one turn.
+pub fn curve(c: &Curve, interval: [f64; 2]) -> Option<(Curve, [f64; 2])> {
+    let axes = |f: &Frame| [f.origin, f.x_axis, f.y_axis];
+    let rational = |(c, on): (forms::RationalCurve, [f64; 2])| {
+        (
+            Curve::RationalSpline {
+                knots: c.knots,
+                homogeneous: c.homogeneous,
+            },
+            on,
+        )
+    };
     match c {
         Curve::Line { start, end } => {
-            let (a, d) = (v3(*start), v3(*end) - v3(*start));
-            let (p0, p1) = (a + d * t0, a + d * t1);
-            Some((
-                Curve::Spline {
-                    knots: vec![t0, t0, t1, t1],
-                    points: vec![[p0.x, p0.y, p0.z], [p1.x, p1.y, p1.z]],
-                },
-                [t0, t1],
-            ))
+            let (knots, points) = forms::line(*start, *end, interval);
+            Some((Curve::Spline { knots, points }, interval))
         }
-        Curve::Circle { frame, radius } => conic(frame, [*radius; 2], [t0, t1]),
-        Curve::Ellipse { frame, radii } => conic(frame, *radii, [t0, t1]),
+        Curve::Circle { frame, radius } => {
+            forms::conic(&axes(frame), [*radius; 2], interval).map(rational)
+        }
+        Curve::Ellipse { frame, radii } => {
+            forms::conic(&axes(frame), *radii, interval).map(rational)
+        }
         _ => None,
     }
-}
-
-fn conic(frame: &Frame, [rx, ry]: [f64; 2], t: [f64; 2]) -> Option<(Curve, [f64; 2])> {
-    let (o, x, y, _) = axes(frame)?;
-    let grid = quarters(t, 0.0)?;
-    let on = params(t, grid);
-    let whole = arcs(grid.0, grid.1);
-    let (knots, pts) = match grid.1 {
-        5 => cut_to(&whole, on).unwrap_or(whole),
-        _ => whole,
-    };
-    let homogeneous = pts
-        .iter()
-        .map(|([c, s], w)| hom(o + x * (rx * c) + y * (ry * s), *w))
-        .collect();
-    Some((Curve::RationalSpline { knots, homogeneous }, on))
-}
-
-/// Quarter arcs ([`arcs`]) with the first and the last cut to `[s0, s1]`, form parameters inside
-/// those two arcs: the same curve at the same parameters, from `s0` to `s1` and no further. Five
-/// whole quarters run a quarter past one turn, and the kernel takes a conic's form for at most
-/// one (`curve::from_parameters::conic_on_form`); cut to an arc of at most one turn they are
-/// that arc. Each cut is the arc's blossom at its new ends, in homogeneous coordinates. `None`
-/// where an end is not inside its arc.
-fn cut_to(
-    (knots, pts): &(Vec<f64>, Vec<([f64; 2], f64)>),
-    [s0, s1]: [f64; 2],
-) -> Option<(Vec<f64>, Vec<([f64; 2], f64)>)> {
-    let (mut knots, mut pts) = (knots.clone(), pts.clone());
-    let (k, n) = (knots.len(), pts.len());
-    // Each new end as its own arc's parameter in [0, 1].
-    let (a, b) = (s0 - knots.first()?, s1 - (knots.last()? - 1.0));
-    if !(n >= 5 && (0.0..1.0).contains(&a) && b > 0.0 && b <= 1.0) {
-        return None;
-    }
-    let blossom = |arc: &[([f64; 2], f64)], u: f64, v: f64| -> Option<([f64; 2], f64)> {
-        let [([x0, y0], w0), ([x1, y1], w1), ([x2, y2], w2)] = arc else {
-            return None;
-        };
-        let (c0, c1, c2) = (
-            (1.0 - u) * (1.0 - v) * w0,
-            ((1.0 - u) * v + u * (1.0 - v)) * w1,
-            u * v * w2,
-        );
-        let w = c0 + c1 + c2;
-        (w > 0.0).then(|| {
-            (
-                [
-                    (c0 * x0 + c1 * x1 + c2 * x2) / w,
-                    (c0 * y0 + c1 * y1 + c2 * y2) / w,
-                ],
-                w,
-            )
-        })
-    };
-    let (start, end) = (pts.get(..3)?, pts.get(n - 3..)?);
-    let head = [blossom(start, a, a)?, blossom(start, a, 1.0)?];
-    let tail = [blossom(end, 0.0, b)?, blossom(end, b, b)?];
-    pts.splice(..2, head);
-    pts.splice(n - 2.., tail);
-    knots.get_mut(..3)?.fill(s0);
-    knots.get_mut(k - 3..)?.fill(s1);
-    Some((knots, pts))
 }
 
 /// The NURBS form of a cylinder, cone, sphere or torus face over `domain` (in the label's
@@ -364,73 +205,79 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
-/// The angles `tolerance` (mm) makes along a face's two directions ([`surface_within`]): on the
-/// widest circle of the face about the axis (over `v`, the height of a cylinder or cone), and on
-/// a sphere's meridian or a torus's tube.
-fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
-    // The angle `tolerance` makes on a circle of `radius`.
-    let reach = |radius: f64| {
-        if tolerance > 0.0 && radius > 0.0 && radius.is_finite() {
-            tolerance / radius
-        } else {
-            0.0
-        }
-    };
-    match s {
-        Surface::Cylinder { radius, .. } => (reach(radius.abs()), 0.0),
+/// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
+/// aside); `None` for another surface.
+fn round(s: &Surface) -> Option<forms::Round> {
+    Some(match s {
+        Surface::Cylinder { radius, .. } => forms::Round::Cylinder { radius: *radius },
         Surface::Cone {
             radius_at_origin,
             half_angle,
             ..
-        } => {
-            let slope = det::tan(*half_angle);
-            (
-                reach(
-                    v.iter()
-                        .map(|h| (radius_at_origin + h * slope).abs())
-                        .fold(0.0, f64::max),
-                ),
-                0.0,
-            )
-        }
-        Surface::Sphere { radius, .. } => (reach(radius.abs()), reach(radius.abs())),
+        } => forms::Round::Cone {
+            radius_at_origin: *radius_at_origin,
+            half_angle: *half_angle,
+        },
+        Surface::Sphere { radius, .. } => forms::Round::Sphere { radius: *radius },
         Surface::Torus {
             major_radius,
             minor_radius,
+            tube_start,
             ..
-        } => (
-            reach(major_radius.abs() + minor_radius.abs()),
-            reach(minor_radius.abs()),
-        ),
-        _ => (0.0, 0.0),
+        } => forms::Round::Torus {
+            major_radius: *major_radius,
+            minor_radius: *minor_radius,
+            tube_start: *tube_start,
+        },
+        _ => return None,
+    })
+}
+
+/// The angles `tolerance` (mm) makes along a face's two directions ([`forms::reaches`]); none on
+/// a surface that is not round.
+fn reaches(s: &Surface, v: [f64; 2], tolerance: f64) -> (f64, f64) {
+    round(s).map_or((0.0, 0.0), |r| forms::reaches(&r, v, tolerance))
+}
+
+/// A cone face's height range `v` with the end that lies within `tolerance` (mm) of the apex put
+/// on the apex itself; any other surface's, or a range neither or both of whose ends are that
+/// near, as it is. A face that reaches its apex has its box end where its boundary's points
+/// project, which rounding leaves a little short of the apex or past it, onto the other nappe: a
+/// form over that box has its end row a circle of a radius of rounding, not the apex point (and
+/// a negative one turns its control net back on itself). The end circle's points lie `|radius|
+/// / sin(half angle)` from the apex, so an end within `tolerance` of it is the apex to the face's
+/// tolerance, as a quarter's end within its reach is that quarter's ([`face_quarters`]). With the
+/// range comes which of its ends is now the apex.
+fn on_apex(s: &Surface, [lo, hi]: [f64; 2], tolerance: f64) -> ([f64; 2], [bool; 2]) {
+    let as_is = ([lo, hi], [false, false]);
+    let Surface::Cone {
+        radius_at_origin,
+        half_angle,
+        ..
+    } = s
+    else {
+        return as_is;
+    };
+    let slope = det::tan(*half_angle);
+    let apex = -radius_at_origin / slope;
+    let sine = det::sin(*half_angle).abs();
+    if !(tolerance > 0.0 && sine > 0.0 && apex.is_finite()) {
+        return as_is;
+    }
+    let near = |h: f64| (radius_at_origin + h * slope).abs() <= tolerance * sine;
+    match (near(lo), near(hi)) {
+        (true, false) if apex < hi => ([apex, hi], [true, false]),
+        (false, true) if apex > lo => ([lo, apex], [false, true]),
+        _ => as_is,
     }
 }
 
 /// How many quarters a cylinder, cone, sphere or torus face over `[u, v]` (its box on the label,
-/// as for [`surface_within`]) spans about the axis on its frame's quarter grid: five when the face
-/// does not start on a quarter line and more than three quarters are left to it. A face of less
-/// than one turn then has a form past one turn (a NURBS that covers part of its surface twice); a
-/// whole turn has a form of four quarters from the one it starts in, which ends short of the
-/// face's seam, so the seam's second use lies off the form. [`turned`] puts its start on a quarter
-/// line. A whole turn's start is on a quarter line only as its seam circle's is ([`conic`], no
-/// tolerance reach): its seam is a whole-turn circle on the same grid, whose form needs a fifth
-/// quarter whenever it starts off the line, however close. `None` for another surface.
-pub fn turn_quarters(s: &Surface, [u, v]: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
-    if !matches!(
-        s,
-        Surface::Cylinder { .. }
-            | Surface::Cone { .. }
-            | Surface::Sphere { .. }
-            | Surface::Torus { .. }
-    ) {
-        return None;
-    }
-    let reach = if u[1] - u[0] >= TAU * (1.0 - TURN_ROUNDING) {
-        0.0
-    } else {
-        reaches(s, v, tolerance).0
-    };
-    Some(quarters(u, reach)?.1)
+/// as for [`surface_within`]) spans about the axis on its frame's quarter grid
+/// ([`forms::turn_quarters`]): five when the face's frame is to be turned ([`turned`]) before it
+/// has a form. `None` for another surface.
+pub fn turn_quarters(s: &Surface, domain: [[f64; 2]; 2], tolerance: f64) -> Option<usize> {
+    forms::turn_quarters(&round(s)?, domain, tolerance)
 }
 
 /// A cylinder, cone, sphere or torus with its frame turned by `angle` about its own axis (its x
@@ -530,7 +377,8 @@ pub fn tube_turned(s: &Surface, angle: f64) -> Option<Surface> {
 /// of the face in that direction), the form ends there too. A face's box is the extent of its
 /// boundary's points ([`extent`]), which may run past a quarter's end by as much as its edges lie
 /// off the surface; the form then covers no quarter for that alone (a torus face of half a tube
-/// would otherwise go round the whole tube).
+/// would otherwise go round the whole tube). A cone face's height range that ends within
+/// `tolerance` of the apex ends on the apex, its end row the apex point.
 pub fn surface_within(
     s: &Surface,
     domain: [[f64; 2]; 2],
@@ -673,6 +521,7 @@ fn surface_on(
             ))
         };
     }
+    let (v, apex_end) = on_apex(s, v, tolerance);
     let (reach_u, reach_v) = reaches(s, v, tolerance);
     let ((u_knots, ring), fu) = face_arcs(u, reach_u, own, wound)?;
     // The ring of arcs times a profile `(control, weight)` mapped to (radial, axial) about the
@@ -716,7 +565,17 @@ fn surface_on(
             half_angle,
         } => {
             let slope = det::tan(*half_angle);
-            let homogeneous = net(frame, &line, &|[h, _]| (radius_at_origin + h * slope, h))?;
+            // An end on the apex ([`on_apex`]) has its row the apex point itself: its radial
+            // exactly zero, not the rounding `radius_at_origin + apex * slope` leaves.
+            let [lo, hi] = [(v[0], apex_end[0]), (v[1], apex_end[1])].map(|(h, on)| {
+                if on {
+                    0.0
+                } else {
+                    radius_at_origin + h * slope
+                }
+            });
+            let ends = [([v[0], lo], 1.0), ([v[1], hi], 1.0)];
+            let homogeneous = net(frame, &ends, &|[h, radial]| (radial, h))?;
             Some((
                 Surface::RationalSpline {
                     u_knots,

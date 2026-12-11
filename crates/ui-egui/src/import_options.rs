@@ -176,6 +176,16 @@ fn parse(o: &OptionSpec, v: &Value) -> Option<Choice> {
     }
 }
 
+/// Hover text for a row: what the option does. Text fields already hover their hint.
+fn option_hover_help(param: &str) -> Option<&'static str> {
+    Some(match param {
+        "names" => tr!("import_options.names_help"),
+        "split_to_files" => tr!("import_options.split_to_files_help"),
+        "structure" => tr!("import_options.structure_help"),
+        _ => return None,
+    })
+}
+
 /// The command parameter for a row's value.
 fn to_json(o: &OptionSpec, v: &Choice) -> Option<Value> {
     match (&o.kind, v) {
@@ -198,11 +208,16 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             continue;
         };
         let handle = format!("import_options:{}", field.param);
-        let response = match (&spec.kind, &mut field.value) {
+        let help = option_hover_help(field.param);
+        let mut response = match (&spec.kind, &mut field.value) {
             (OptionKind::Bool { .. }, Choice::Bool(on)) => ui_kit::checkbox(ui, solidcraft_ui_text::tr_label(spec.label), on),
             (OptionKind::Choice { choices, .. }, Choice::Choice(index)) => {
                 let labels: Vec<&str> = choices.iter().map(|(_, label)| *label).collect();
-                ui_kit::choice_row(ui, spec.label, &handle, index, &labels)
+                let mut add = |ui: &mut egui::Ui| ui_kit::choice_row(ui, spec.label, &handle, index, &labels);
+                match help {
+                    Some(help) => ui_kit::with_row_label_tooltip(ui, help, add),
+                    None => add(ui),
+                }
             }
             (OptionKind::Text { hint, .. }, Choice::Text(text)) => {
                 ui_kit::row(ui, spec.label, |ui| ui_kit::text_field_reserving(ui, text, hint, 0.0).1)
@@ -215,6 +230,10 @@ pub fn option_rows(ui: &mut egui::Ui, values: &mut Values) {
             (OptionKind::Color { .. }, Choice::Color(rgb)) => ui_kit::row(ui, spec.label, |ui| ui_kit::color_field(ui, rgb)),
             _ => continue,
         };
+        if let Some(help) = help {
+            use ui_kit::BackingTooltipExt as _;
+            response = response.backing_on_hover_text(help);
+        }
         crate::scenario::publish_handle(&handle, response.rect.center());
     }
 }
@@ -342,7 +361,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     match action {
         ui_kit::Action::Ok => {
             let r = request(app, &ask);
-            let _ = file_load::begin_request(app, r);
+            // A refused insert says why: the browser refuses a board whose design is gone, and the
+            // request has no reply channel to carry it (#26309).
+            if let Err(error) = file_load::begin_request(app, r) {
+                app.set_localized_status(error, true);
+            }
         }
         ui_kit::Action::None if !closed => {
             app.import_options = Some(ask);
@@ -367,7 +390,7 @@ mod tests {
         let none = Map::new();
         let step = Values::for_path("part.STEP", &[], &none).expect("STEP imports");
         let params: Vec<&str> = step.fields.iter().map(|f| f.param).collect();
-        assert_eq!(params, ["names", "split_to_files", "split_folder"], "the up axis stays with the stand-up offer");
+        assert_eq!(params, ["names", "split_to_files", "split_folder", "structure"], "the up axis stays with the stand-up offer");
         assert!(step.params().is_empty(), "untouched, the import is as before");
 
         let mut solids = Map::new();
@@ -390,6 +413,7 @@ mod tests {
             let v = Values::for_path(path, &[], &none).expect("imports");
             assert!(v.fields.iter().all(|f| f.param != "up"), "{path}: its up axis is the stand-up offer's");
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
+            assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
         let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
         assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
@@ -416,6 +440,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Hover help on STEP split rows is in the catalogs, so the tooltip is translated.
+    #[test]
+    fn step_import_options_have_translated_hover_help() {
+        crate::i18n::install();
+        let mut english = std::collections::HashSet::new();
+        solidcraft_ui_text::each_english_message(|_, text| {
+            english.insert(text.to_string());
+        });
+        for param in ["names", "split_to_files", "structure"] {
+            let help = super::option_hover_help(param);
+            assert!(help.is_some_and(|h| english.contains(h)), "{param} hover help missing from catalogs: {help:?}");
+        }
+        assert!(super::option_hover_help("split_folder").is_none(), "the folder row already hovers its hint");
     }
 
     #[test]
@@ -464,7 +503,7 @@ mod tests {
         let asked = app.docs.current_tab();
         let held = app.import_options.take().expect("asked");
         assert_eq!(held.tab, Some(asked));
-        crate::documents::open_tab(&mut app, solidcraft_engine::Session::default()).unwrap();
+        crate::documents::open_tab(&mut app, solidcraft_engine_app::session()).unwrap();
         assert_ne!(app.docs.current_tab(), asked, "another tab is shown");
         assert_eq!(request(&app, &held).tab, Some(asked), "the insert is for the tab that asked");
 
@@ -575,7 +614,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-options-{}-{name}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{name}.step"));
-        let mut src = solidcraft_engine::Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         src.execute("file.export", &json!({"path": path.to_string_lossy()})).unwrap();
         path
@@ -669,13 +708,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-options-{}-gltf", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("slab.glb").to_string_lossy().to_string();
-        let mut src = solidcraft_engine::Session::default();
+        let mut src = solidcraft_engine_app::session();
         src.execute("solid.box", &json!({"length": 10, "width": 40, "height": 5})).unwrap();
         src.execute("file.export", &json!({"path": path})).unwrap();
         // What the command makes of the file by itself, and with its axes kept.
-        let mut by_default = solidcraft_engine::Session::default();
+        let mut by_default = solidcraft_engine_app::session();
         by_default.execute("doc.open", &json!({"path": path})).unwrap();
-        let mut kept = solidcraft_engine::Session::default();
+        let mut kept = solidcraft_engine_app::session();
         kept.execute("doc.open", &json!({"path": path, "up": "z"})).unwrap();
         let (stood, axes) = (size(&by_default), size(&kept));
         assert!((stood[1] - axes[1]).abs() > 1.0, "the two imports differ: {stood:?} {axes:?}");
@@ -919,7 +958,7 @@ mod tests {
         h.settle();
         assert!(h.app.import_options.is_none() && !h.app.file_load.busy());
 
-        let mut direct = solidcraft_engine::Session::default();
+        let mut direct = solidcraft_engine_app::session();
         let mut with_path = params.clone();
         with_path.insert("path".into(), json!(p));
         direct.execute("doc.open", &Value::Object(with_path)).unwrap();

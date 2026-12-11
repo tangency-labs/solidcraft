@@ -1,11 +1,15 @@
 //! The Sketch report window (#6262): what `sketch.inspect` says about the active sketch, for
 //! people. The solver status and degrees of freedom left, how many curves, points and
 //! constraints the sketch has, and which curves and points are not fully constrained yet.
-//! Copy JSON puts the whole `sketch.inspect` result on the clipboard. `ui.start` of
-//! `sketch.inspect` (its ribbon button) opens it; `engine.execute` still only returns the JSON.
+//! A click on one of those rows selects it and brings it into view. Copy JSON puts the whole
+//! `sketch.inspect` result on the clipboard. `ui.start` of `sketch.inspect` (its ribbon
+//! button) opens it; `engine.execute` still only returns the JSON.
 //! The report follows edits while it is open.
 
 use serde_json::Value;
+
+use solidcraft_engine::Sel;
+use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -37,20 +41,55 @@ pub fn open(app: &mut SolveApp) {
     app.sketch_report = Some(SketchReport { revision: app.session.revision, sketch, result });
 }
 
-/// The ids of the entries in `list` that are not fully constrained.
+/// The names of the entries in `list` that are not fully constrained, as the report shows them.
 pub fn loose(v: &Value, list: &str) -> Vec<String> {
+    loose_entries(v, list).into_iter().map(|(_, name)| name).collect()
+}
+
+/// The entries in `list` that are not fully constrained: each one's id and the name shown.
+fn loose_entries(v: &Value, list: &str) -> Vec<(String, String)> {
     v[list]
         .as_array()
         .map(|a| {
             a.iter()
                 .filter(|e| !e["fully_constrained"].as_bool().unwrap_or(false))
-                .map(|e| match e["type"].as_str() {
-                    Some(kind) => format!("{} ({kind})", e["id"].as_str().map(str::to_string).unwrap_or_else(|| e["id"].to_string())),
-                    None => e["id"].as_str().map(str::to_string).unwrap_or_else(|| e["id"].to_string()),
+                .map(|e| {
+                    let id = e["id"].as_str().map(str::to_string).unwrap_or_else(|| e["id"].to_string());
+                    let name = match e["type"].as_str() {
+                        Some(kind) => format!("{id} ({kind})"),
+                        None => id.clone(),
+                    };
+                    (id, name)
                 })
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// The selection a row of the list stands for.
+fn row_sel(list: &str, id: &str) -> Sel {
+    if list == "points" { Sel::SketchPoint { id: id.to_string() } } else { Sel::SketchCurve { id: id.to_string(), sketch: None } }
+}
+
+/// Select a loose curve or point and bring it into view. The box framed is at least a fifth of
+/// the sketch across, so a point or a short line is shown with what is around it, not alone.
+fn show_in_view(app: &mut SolveApp, sel: Sel) {
+    if app.run("select.set", serde_json::json!({ "items": [sel] })).is_err() {
+        return;
+    }
+    let Some(bounds) = crate::viewport::selection_bounds(app) else { return };
+    let st = crate::open_meshing::shown_world(app);
+    // The sketch's box in the world, from two opposite corners: its diagonal is the sketch's.
+    let mut sketch = solidcraft_engine::geom::Aabb3::EMPTY;
+    if let Some(ss) = app.session.active_sketch.and_then(|id| st.sketch(id))
+        && let Some((lo, hi)) = ss.sketch.bounds()
+    {
+        sketch.add(ss.plane.to_world(lo));
+        sketch.add(ss.plane.to_world(hi));
+    }
+    let across = if sketch.is_empty() { 0.0 } else { sketch.diagonal() };
+    let pad = ((across / 5.0 - bounds.diagonal()) / 2.0).max(0.0);
+    app.frame_bounds(if pad > 0.0 { bounds.inflated(pad) } else { bounds });
 }
 
 fn count(v: &Value, list: &str) -> usize {
@@ -73,6 +112,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         r.revision = app.session.revision;
         r.result = read(app, r.sketch);
     }
+    let selected = app.session.selection.clone();
+    let mut clicked = None;
     let title = solidcraft_ui_text::tr_label("Sketch Report");
     let (closed, action) = ui_kit::Window::new(egui::Id::unique("sc_sketch_report"), "inspect", title)
         .fields()
@@ -94,7 +135,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 for (label, list) in [("Points", "points"), ("Constraints", "constraints"), ("Profiles", "profiles")] {
                     ui_kit::row(ui, solidcraft_ui_text::tr_label(label), |ui| ui_kit::text(ui, &count(v, list).to_string(), ui_kit::Text::Cell));
                 }
-                let (curves, points) = (loose(v, "curves"), loose(v, "points"));
+                let (curves, points) = (loose_entries(v, "curves"), loose_entries(v, "points"));
                 if curves.is_empty() && points.is_empty() {
                     ui_kit::text(ui, solidcraft_ui_text::tr_label("Everything is fully constrained."), ui_kit::Text::Note("all_constrained"));
                 } else {
@@ -105,12 +146,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 2.0).flex(),
                         ];
                         ui_kit::report_list(ui, "sketch_loose", ui_kit::table_row_height() * LIST_ROWS, &columns, "", |ui, table| {
-                            for (label, ids) in [("Curve", &curves), ("Point", &points)] {
-                                for id in ids {
-                                    table.row(ui, &format!("{label}:{id}"), false, |row| {
-                                        row.cell(|ui| ui_kit::text(ui, solidcraft_ui_text::tr_label(label), ui_kit::Text::Cell));
-                                        row.cell(|ui| ui_kit::text(ui, id, ui_kit::Text::Cell));
+                            // A click on a row selects that curve or point and frames it.
+                            for (label, list, entries) in [("Curve", "curves", &curves), ("Point", "points", &points)] {
+                                for (id, name) in entries {
+                                    let sel = row_sel(list, id);
+                                    // The text cells take the click over the row, so each counts.
+                                    let mut hit = false;
+                                    let response = table.row(ui, &format!("{label}:{name}"), selected.contains(&sel), |row| {
+                                        hit |= row.cell(|ui| ui_kit::text(ui, solidcraft_ui_text::tr_label(label), ui_kit::Text::Cell)).clicked();
+                                        hit |= row.cell(|ui| ui_kit::text(ui, name, ui_kit::Text::Cell)).clicked();
                                     });
+                                    if hit || response.clicked() {
+                                        clicked = Some(sel);
+                                    }
                                 }
                             }
                         });
@@ -125,6 +173,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     app.sketch_report = Some(r);
+    if let Some(sel) = clicked {
+        show_in_view(app, sel);
+    }
 }
 
 #[cfg(test)]
@@ -164,8 +215,31 @@ mod tests {
     }
 
     #[test]
+    fn a_click_on_a_loose_row_selects_it_and_brings_it_into_view() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        // A big outline and, far from it, a short free line: the one to find.
+        h.app.run("sketch.line", json!({"points": [[0, 0], [200, 0], [200, 100], [0, 100]], "closed": true})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[300, 300], [301, 300]], "ids": ["short"]})).unwrap();
+        h.step(&json!({"start": "sketch.inspect"})).unwrap();
+        h.frames(4);
+        let v = h.app.sketch_report.as_ref().and_then(|r| r.result.as_ref().ok()).expect("the report is open").clone();
+        let (id, name) = super::loose_entries(&v, "curves").into_iter().find(|(id, _)| id == "short").expect("the short line is listed");
+        let at = crate::scenario::rect_of(&format!("dialog:table:sketch_loose:Curve:{name}")).expect("its row is drawn").center();
+        // The squared distance from the camera target to the short line's middle.
+        let far = |c: cad_values::Vec3| (c.x - 300.5) * (c.x - 300.5) + (c.y - 300.0) * (c.y - 300.0);
+        let before = far(h.app.cam.target);
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(30);
+        assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchCurve { id, sketch: None }], "the row selects its curve");
+        assert!(far(h.app.cam.target) < before / 4.0, "the view moves to the curve: {} from {before}", far(h.app.cam.target));
+        assert!(h.app.sketch_report.is_some(), "the report stays open to pick the next one");
+    }
+
+    #[test]
     fn the_command_is_on_the_sketch_tab() {
-        let spec = solidcraft_engine::find_command("sketch.inspect").unwrap();
+        let spec = solidcraft_engine_app::find_command("sketch.inspect").unwrap();
         assert_eq!((spec.tab, spec.panel), ("SKETCH", "INSPECT"));
         // While a sketch is open the Sketch tab shows it, not the Inspect tab's drop-down.
         let mut h = Harness::new();

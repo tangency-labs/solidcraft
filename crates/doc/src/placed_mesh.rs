@@ -1,11 +1,12 @@
 //! Reference triangles belong to a definition, even while its occurrences move. Keep one lazy
 //! source mesh and map it into each pose; retain the exact placed B-rep separately in ModelBody.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::{Arc, OnceLock};
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::Mesh;
-use solidcraft_geom::tess::TessPlan;
+use solidcraft_kernel::api::TessPlan;
 use solidcraft_kernel::{self as kernel, Body};
 
 use super::ModelBody;
@@ -100,19 +101,37 @@ impl PlacedMesh {
         Arc::as_ptr(&self.mesh) as usize
     }
 
+    /// The definition's display cells, whose address is [`PlacedMesh::definition_id`].
+    pub(super) fn definition_cell(&self) -> Arc<OnceLock<Arc<Mesh>>> {
+        self.mesh.clone()
+    }
+
+    /// The definition's body, in the definition's place.
+    pub(super) fn body(&self) -> &Body {
+        &self.body
+    }
+
     /// Where this placement puts the definition.
     pub(super) fn transform(&self) -> &crate::Mat {
         &self.transform
     }
 
     pub(super) fn mesh(&self) -> Arc<Mesh> {
-        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, self.tolerance)))
+        Arc::new(self.moved(&reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance)))
     }
 
     /// The definition's display plan at quality `q` (made once, in its own cell), moved here.
     pub(super) fn plan(&self, q: crate::display_quality::DisplayQuality, name: &str) -> Option<Arc<TessPlan>> {
         let source = definition_plan(&self.body, self.plans.get(q.index())?, q, name)?;
-        Some(Arc::new(source.transformed(&self.transform)))
+        Some(Arc::new(kernel::transformed_plan(&source, &self.transform)))
+    }
+
+    /// The definition's display plan at quality `q`, made once in its own cell
+    /// ([`ModelBody::warm_plan_in_place`]).
+    pub(super) fn warm_plan(&self, q: crate::display_quality::DisplayQuality, name: &str) {
+        if let Some(cell) = self.plans.get(q.index()) {
+            let _ = definition_plan(&self.body, cell, q, name);
+        }
     }
 
     /// The definition's display plan mesh at quality `q`, moved here.
@@ -123,7 +142,7 @@ impl PlacedMesh {
 
     /// The definition's reference mesh (shared by every placement of it) and this placement.
     pub(super) fn source_mesh(&self) -> (Arc<Mesh>, crate::Mat) {
-        (reference_mesh(&self.body, &self.mesh, self.tolerance), self.transform)
+        (reference_mesh(&self.body, &self.mesh, &self.plans, self.tolerance), self.transform)
     }
 
     /// The definition's display plan mesh at quality `q` (shared by every placement of it) and
@@ -145,7 +164,7 @@ impl PlacedMesh {
     }
 
     /// `source` (in the definition's place) moved by this placement.
-    fn moved(&self, source: &Mesh) -> Mesh {
+    pub(super) fn moved(&self, source: &Mesh) -> Mesh {
         Mesh {
             positions: source.positions.iter().map(|p| crate::apply_point(&self.transform, *p)).collect(),
             normals: source.normals.iter().map(|n| crate::apply_vector(&self.transform, *n)).collect(),
@@ -192,6 +211,7 @@ impl ModelBody {
             self.mesh = old.mesh.clone();
             self.plan = old.plan.clone();
             self.plan_mesh = old.plan_mesh.clone();
+            self.held_plan = old.held_plan.clone();
             self.opposite_hand = old.opposite_hand.clone();
         }
     }
@@ -229,11 +249,26 @@ pub(super) fn definition_plan(
     .clone()
 }
 
-pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance: f64) -> Arc<Mesh> {
+/// The reference mesh of a definition `body`, made once in `mesh`. Where its display plan is made
+/// already (in `plans`) at this very tolerance, as Normal quality's is, the mesh is that plan's,
+/// to the bit the one planning the body again gives.
+pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, plans: &[OnceLock<Option<Arc<TessPlan>>>; 4], tolerance: f64) -> Arc<Mesh> {
     mesh.get_or_init(|| {
-        let mut mesh = body.mesh(&solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) }).unwrap_or_default();
+        let t = solidcraft_kernel::MeshTolerance { chord: tolerance, angle: Some(kernel::DISPLAY_ANGLE) };
+        let q = crate::display_quality::DisplayQuality::Normal;
+        let planned_at = || solidcraft_kernel::MeshTolerance { chord: q.chord(body.size()), angle: Some(q.angle()) };
+        let plan = plans.get(q.index()).and_then(OnceLock::get).and_then(Option::as_ref).filter(|_| planned_at().key() == t.key());
+        let made = match plan {
+            Some(plan) => {
+                #[cfg(test)]
+                super::cost_tests::count_planned_mesh();
+                body.mesh_with_plan(&t, plan)
+            }
+            None => body.mesh(&t),
+        };
+        let mut mesh = made.unwrap_or_default();
         if let Some((positions, triangles)) = body.triangle_mesh() {
-            mesh.edges = mesh_outlines(positions, triangles);
+            mesh.edges = mesh_outlines(positions, triangles, body.fan_diagonals().unwrap_or_default());
             mesh.display_only_edges = true;
         }
         Arc::new(mesh)
@@ -243,8 +278,12 @@ pub(super) fn reference_mesh(body: &Body, mesh: &OnceLock<Arc<Mesh>>, tolerance:
 
 /// Display lines for an imported triangle mesh: open boundaries, non-manifold sides and
 /// creases of at least 30 degrees. The shared vertex indices come from the existing mesh body;
-/// the geometry, winding and triangle topology are left to the importer.
-fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Vec<Vec3>> {
+/// the geometry, winding and triangle topology are left to the importer. Sides the reader
+/// marked as fan diagonals are left out whatever their fold when they are an interior side of
+/// exactly two valid triangles, as a polygon fan split's own diagonal is: a degenerate
+/// neighbour or a second face using the side turns it into a boundary or a non-manifold side,
+/// which is drawn (#26924).
+fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]], fan_diagonals: &[[u32; 2]]) -> Vec<Vec<Vec3>> {
     let normal = |index: usize| {
         let t = triangles.get(index)?;
         let (a, b, c) = (positions.get(t[0] as usize)?, positions.get(t[1] as usize)?, positions.get(t[2] as usize)?);
@@ -262,10 +301,14 @@ fn mesh_outlines(positions: &[Vec3], triangles: &[[u32; 3]]) -> Vec<Vec<Vec3>> {
         }
     }
     sides.sort_unstable();
-    let cos = 30f64.to_radians().cos();
+    let marked: std::collections::HashSet<(u32, u32)> = fan_diagonals.iter().map(|&[a, b]| (a.min(b), a.max(b))).filter(|&(a, b)| a != b).collect();
+    let cos = 30f64.to_radians().det_cos();
     let mut edges = Vec::new();
     for side in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
         let Some(&(a, b, _)) = side.first() else { continue };
+        if marked.contains(&(a, b)) && side.len() == 2 {
+            continue;
+        }
         let visible = match side {
             [(_, _, i), (_, _, j)] => normal(*i as usize).zip(normal(*j as usize)).is_some_and(|(n, m)| n.dot(m) <= cos),
             _ => true,
@@ -321,6 +364,69 @@ fn straight_runs(positions: &[Vec3], sides: &[(u32, u32)]) -> Vec<Vec<Vec3>> {
     runs
 }
 
+/// A placement's measure from the measure of the body it places (#27247). A proper rigid
+/// motion keeps the volume, the area and the topology counts, and moves the centre of mass; the
+/// box is the placement's own exact box. So a part placed 1,936 times is integrated once, not
+/// once per placement, and a placement measures the same whether its definition was evaluated
+/// or opened from a saved model: the definition's measure is.
+#[derive(Debug)]
+pub(super) struct PlacedMeasure {
+    /// The definition's body and its own measure cell (shared with the definition).
+    source: Body,
+    measured: Arc<OnceLock<(Body, kernel::BodyMeasure)>>,
+    /// The placed body this was made for, to tell a holder whose body was replaced.
+    placed: Body,
+    transform: crate::Mat,
+}
+
+impl PlacedMeasure {
+    /// `None` (the placement measures itself) for a motion that is not a proper rigid one, a
+    /// definition that is itself measured from another's, or a mesh body: a mesh's measure is
+    /// not carried by a motion (an open mesh's centre is its box's, and its box keeps positions
+    /// no triangle uses, which its measure leaves out).
+    pub(super) fn new(source: &ModelBody, placed: &Body, transform: &crate::Mat) -> Option<Self> {
+        if !proper_rigid(transform) || source.measure_placement.is_some() || source.body.is_mesh() {
+            return None;
+        }
+        Some(Self { source: source.body.clone(), measured: source.measured.clone(), placed: placed.clone(), transform: *transform })
+    }
+
+    /// The measure of `body` (the placement) from its definition's, or `None` when `body` is not
+    /// the body this placement was made for.
+    pub(super) fn measure(&self, body: &Body) -> Option<kernel::Result<kernel::BodyMeasure>> {
+        if !self.placed.same(body) {
+            return None;
+        }
+        let definition = match self.measured.get() {
+            Some((measured, m)) if measured.same(&self.source) => m.clone(),
+            _ => {
+                #[cfg(test)]
+                super::cost_tests::count(|c| c.measures += 1);
+                // Measured for its placements only: a kernel form the definition did not hold
+                // before is let go again (the measure stays on its record), so placing a body
+                // keeps no form of the definition that measuring the placement itself would not
+                // have kept. The definition's body can be shared with another session opened from
+                // the same records, which must not find a form there (#27248).
+                let before = self.source.kernel_forms_snapshot();
+                let measured = kernel::measure(&self.source);
+                self.source.release_kernel_forms_since(before);
+                match measured {
+                    Ok(m) => {
+                        let _ = self.measured.set((self.source.clone(), m.clone()));
+                        m
+                    }
+                    Err(e) => return Some(Err(e)),
+                }
+            }
+        };
+        let bbox = match body.exact_bounds() {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(kernel::BodyMeasure { centroid: crate::apply_point(&self.transform, definition.centroid), bbox, ..definition }))
+    }
+}
+
 /// Only proper rotations and translations preserve triangle winding, normal lengths and the
 /// reference chord tolerance. Scale, shear, reflection and malformed matrices use the mesher.
 fn proper_rigid(m: &crate::Mat) -> bool {
@@ -336,26 +442,68 @@ fn proper_rigid(m: &crate::Mat) -> bool {
 }
 #[cfg(test)]
 mod tests {
-    use solidcore_record::{Plane, Vec2};
+    use cad_geom::det::DetMath;
+    use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_geom::tess::EvaluateMesh as _;
+    use solidcraft_kernel::services::tess::EvaluateMesh as _;
+
+    #[test]
+    fn fan_diagonals_stay_out_of_the_drawn_edges() {
+        // One warped quad, fan split [0,1,2] [0,2,3]: the fold across the diagonal 0-2 is
+        // about 55 degrees, so the crease rule alone would draw the diagonal (#26924).
+        let q = [Vec3::ZERO, Vec3::X, Vec3::new(1., 1., 1.), Vec3::new(0., 1., 0.)];
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let unmarked = mesh_outlines(&q, &triangles, &[]);
+        assert_eq!(unmarked.len(), 5, "the fold draws the diagonal without a mark");
+        let marked = mesh_outlines(&q, &triangles, &[[0, 2], [2, 0]]);
+        assert_eq!(marked.len(), 4, "the marked diagonal is not drawn, whatever its fold");
+        let diagonal = [Vec3::ZERO, Vec3::new(1., 1., 1.)];
+        assert!(!marked.iter().any(|e| e == &diagonal || e == &[diagonal[1], diagonal[0]]), "{marked:?}");
+        // A planar quad's diagonal was already hidden by the crease rule; the mark changes
+        // nothing there, and the boundary stays.
+        let p = [Vec3::ZERO, Vec3::X, Vec3::new(1., 1., 0.), Vec3::new(0., 1., 0.)];
+        assert_eq!(mesh_outlines(&p, &triangles, &[[0, 2]]).len(), 4);
+        // A pair that collapsed onto one vertex marks no side and hides nothing.
+        assert_eq!(mesh_outlines(&q, &triangles, &[[1, 1]]).len(), 5);
+    }
+
+    #[test]
+    fn fan_diagonal_marks_keep_the_boundaries_and_non_manifold_sides_they_leave() {
+        // A fan-split face whose first triangle collapsed onto the split's own line: the
+        // degenerate triangle carries no normal, so the mark's side has one valid incident
+        // triangle and is the surface boundary it used to be. Hiding it would erase the
+        // outline the reader's face leaves (#26924).
+        let p = [Vec3::ZERO, Vec3::X, Vec3::X * 2., Vec3::new(0., 1., 0.)];
+        let triangles = [[0, 1, 2], [0, 2, 3]];
+        let edges = mesh_outlines(&p, &triangles, &[[0, 2]]);
+        assert_eq!(edges.len(), 3, "{edges:?}");
+        assert!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X * 2.] || e == &[Vec3::X * 2., Vec3::ZERO]), "{edges:?}");
+        // A second face using the marked pair as its own side makes it non-manifold: the
+        // three triangles leave seven distinct sides and every one is drawn, as before the
+        // mark existed.
+        let p = [Vec3::ZERO, Vec3::new(0.5, 1., 0.5), Vec3::X, Vec3::new(0.5, -1., 0.5), Vec3::new(0.5, 0., -1.)];
+        let triangles = [[0, 1, 2], [0, 2, 3], [0, 2, 4]];
+        let edges = mesh_outlines(&p, &triangles, &[[0, 2]]);
+        assert_eq!(edges.len(), 7, "{edges:?}");
+        assert!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X] || e == &[Vec3::X, Vec3::ZERO]), "{edges:?}");
+    }
 
     #[test]
     fn mesh_outlines_keep_boundaries_and_creases_without_smooth_facet_lines() {
         // Flat (0 degrees), the sides from Y through the origin to -Y run straight on: one line.
         for (degrees, expected) in [(0.0f64, 3), (15.0, 4), (30.0, 5), (45.0, 5), (90.0, 5)] {
             let angle = degrees.to_radians();
-            let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.cos(), angle.sin())];
+            let p = [Vec3::ZERO, Vec3::X, Vec3::Y, Vec3::new(0., -angle.det_cos(), angle.det_sin())];
             let triangles = [[0, 1, 2], [1, 0, 3]];
-            let edges = mesh_outlines(&p, &triangles);
+            let edges = mesh_outlines(&p, &triangles, &[]);
             assert_eq!(edges.len(), expected, "hinge angle {degrees}");
             assert_eq!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X]), degrees >= 30.);
-            assert_eq!(edges, mesh_outlines(&p, &triangles), "deterministic order");
+            assert_eq!(edges, mesh_outlines(&p, &triangles, &[]), "deterministic order");
         }
         // A third triangle makes the common side non-manifold: keep it once, even if coplanar.
         let p = [Vec3::ZERO, Vec3::X, Vec3::Y, -Vec3::Y, Vec3::Y * 2.];
-        let edges = mesh_outlines(&p, &[[0, 1, 2], [1, 0, 3], [0, 1, 4]]);
+        let edges = mesh_outlines(&p, &[[0, 1, 2], [1, 0, 3], [0, 1, 4]], &[]);
         assert_eq!(edges.len(), 7);
         assert_eq!(edges.iter().filter(|e| **e == [Vec3::ZERO, Vec3::X]).count(), 1);
         // The rings of an open faceted cylinder stay visible, but its smooth wall has no
@@ -365,7 +513,7 @@ mod tests {
         for z in [0., 10.] {
             p.extend((0..n).map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / f64::from(n);
-                Vec3::new(a.cos(), a.sin(), z)
+                Vec3::new(a.det_cos(), a.det_sin(), z)
             }));
         }
         let triangles: Vec<_> = (0..n)
@@ -374,24 +522,24 @@ mod tests {
                 [[i, j, j + n], [i, j + n, i + n]]
             })
             .collect();
-        let edges = mesh_outlines(&p, &triangles);
+        let edges = mesh_outlines(&p, &triangles, &[]);
         assert_eq!(edges.len(), 2 * n as usize);
         assert!(edges.iter().all(|e| e[0].z == e[1].z));
         // A straight edge in pieces (a node at its middle, where the facets of the face meet)
         // is one outline; its corners stay corners.
         let p = [Vec3::ZERO, Vec3::X * 2., Vec3::new(2., 1., 0.), Vec3::Y, Vec3::X];
-        let edges = mesh_outlines(&p, &[[0, 4, 3], [4, 1, 2], [4, 2, 3]]);
+        let edges = mesh_outlines(&p, &[[0, 4, 3], [4, 1, 2], [4, 2, 3]], &[]);
         assert_eq!(edges.len(), 4, "{edges:?}");
         assert!(edges.iter().any(|e| e == &[Vec3::ZERO, Vec3::X, Vec3::X * 2.] || e == &[Vec3::X * 2., Vec3::X, Vec3::ZERO]), "{edges:?}");
         // Bad indices and zero-area facets do not invent outlines or panic.
-        assert!(mesh_outlines(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.], &[[0, 1, 99], [0, 1, 2]]).is_empty());
+        assert!(mesh_outlines(&[Vec3::ZERO, Vec3::X, Vec3::X * 2.], &[[0, 1, 99], [0, 1, 2]], &[]).is_empty());
     }
 
     /// A kernel holding a box in its own form: its box, counts and triangles given as made
     /// when it was set up, its record (a solidcore box's) only if asked.
     #[derive(Debug)]
     struct HeldBox {
-        record: solidcore_record::brep::Brep,
+        record: solidcraft_kernel::api::record::brep::Brep,
         mesh: kernel::api::HeldMesh,
         bounds: [[f64; 3]; 2],
         counts: (usize, usize),

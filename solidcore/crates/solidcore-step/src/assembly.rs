@@ -96,9 +96,13 @@ pub(crate) const VERTEX_GROWTH_RATIO: f64 = 2.0 * solidcore::geom::tol::LARGE_SM
 /// the face by that gap, which the edge's tolerance holds for the edge's own check (a raised
 /// edge's, [`Assembly::cover_edge`], [`Assembly::raise_edges`]) whatever the file states, but the
 /// check holds a vertex's gap to a quarter of its record tolerance, an edge's to a half
-/// ([`CHECKED_GAP_FACTOR`]). A vertex is raised only where its zone (half the cover) stays short
-/// of every vertex it shares an edge with, so its ball reaches none of them, and the cover is
-/// under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
+/// ([`CHECKED_GAP_FACTOR`]). A vertex on the face lies off the edge's end by that gap instead, so
+/// its gap from the curve is covered too where the same bound reaches it, by the least record
+/// tolerance the check takes for it: twice `geom::tol::vertex_tol_covering_gap`, whose pad covers
+/// the check measuring the gap again. That vertex grows no more than it must, so its ball stays
+/// clear of the edges near it. A vertex is raised only where its zone (half the cover) stays
+/// short of every vertex it shares an edge with, so its ball reaches none of them, and the cover
+/// is under [`MAX_TOLERANCE`] and [`VERTEX_GROWTH_RATIO`] times the body's tolerance; otherwise it
 /// keeps its tolerance and the check names the gap, as before. Run on the finished, validated
 /// record, so the reader's own decisions (vertices joined, poles, seams) keep the reach they were
 /// made with; a curve, pcurve or surface that does not evaluate is the record check's to name.
@@ -130,10 +134,18 @@ fn cover_use_ends(brep: &mut Brep, stated: f64) {
                 for (t, v) in edge.interval.into_iter().zip(edge.vertices) {
                     let (Some(x), Some(end)) = (brep.vertices.get(v as usize), curve.point(t)) else { continue };
                     let p = v3(x.point);
-                    let mut cover = vertex_cover(end.dist(p), stated);
+                    let gap = end.dist(p);
+                    let mut cover = vertex_cover(gap, stated);
                     if let Some(s) = solidcore_ops::pcurve::eval(&u.pcurve, t).and_then(|q| surface.point(q)) {
                         let edge_gap = CHECKED_GAP_FACTOR * VERTEX_GAP_MARGIN * s.dist(end);
                         cover = cover.max(vertex_cover(s.dist(p), stated.max(edge_gap)));
+                        // The least record tolerance the check takes for the gap from the curve's
+                        // end: the kernel's zone is half of it.
+                        let at = solidcore::geom::vector3d::Vec3::new(x.point[0], x.point[1], x.point[2]);
+                        let least = 2.0 * solidcore::geom::tol::vertex_tol_covering_gap(gap, at);
+                        if least <= edge_gap {
+                            cover = cover.max(least);
+                        }
                     }
                     if let Some(n) = need.get_mut(v as usize) {
                         *n = n.max(cover);
@@ -517,9 +529,75 @@ impl<'t> Assembly<'t> {
     /// seam. The sphere is about `origin`, `axis` its north, `reference` its meridian's plane. A
     /// vertex bound away from either pole is refused.
     pub(crate) fn whole_sphere(&mut self, origin: P3, axis: P3, reference: P3, radius: f64, loops: &[Bound]) -> R<Vec<Bound>> {
-        let unsupported_here = || unsupported("a face without an edge loop");
         let (o, z, x) = (v3(origin), v3(axis), v3(reference));
-        let poles = [o - z * radius, o + z * radius];
+        let frame = Frame { origin, x_axis: [x.x, x.y, x.z], y_axis: [z.x, z.y, z.z] };
+        let half = FRAC_PI_2;
+        self.seam_between([o - z * radius, o + z * radius], BCurve::Circle { frame, radius }, [-half, half], loops)
+    }
+
+    /// A spline face bounded by vertex loops alone (#8269), as Open CASCADE writes an ellipsoid:
+    /// the surface closed on itself in u, each of its v sides drawn to a pole, each vertex at one
+    /// of the poles. That is the whole surface, its loop the first u control line from the first
+    /// pole to the second and back, as a sphere's meridian ([`Assembly::whole_sphere`]): the
+    /// surface is clamped ([`spline_surface`]), so that line is its exact isocurve. Refused unless
+    /// the last control line is the first (their weights by one common factor), each side's
+    /// control points lie within the tolerance of one point, and the two poles are apart.
+    pub(crate) fn whole_spline(&mut self, surface: &BSurface, loops: &[Bound]) -> R<Vec<Bound>> {
+        let unsupported_here = || unsupported("a face without an edge loop");
+        let (v_knots, rows): (&[f64], Vec<Vec<[f64; 4]>>) = match surface {
+            BSurface::Spline { v_knots, points, .. } => {
+                (v_knots, points.iter().map(|row| row.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
+            }
+            BSurface::RationalSpline { v_knots, homogeneous, .. } => (v_knots, homogeneous.clone()),
+            _ => return Err(unsupported_here()),
+        };
+        let point = |h: &[f64; 4]| (h[3] > 0.0).then(|| v3([h[0] / h[3], h[1] / h[3], h[2] / h[3]]));
+        let (Some(first), Some(last)) = (rows.first(), rows.last()) else { return Err(unsupported_here()) };
+        let ratio = match (first.first(), last.first()) {
+            (Some(a), Some(b)) if a[3] > 0.0 && b[3] > 0.0 => b[3] / a[3],
+            _ => return Err(unsupported_here()),
+        };
+        if rows.len() < 3 || first.len() < 2 || rows.iter().any(|row| row.len() != first.len()) {
+            return Err(unsupported_here());
+        }
+        // Written to accept, so a ratio that overflows or a NaN distance refuses.
+        let same = |r: f64| r.is_finite() && r > 0.0 && (r - ratio).abs() <= 1e-9 * ratio;
+        for (a, b) in first.iter().zip(last) {
+            let (Some(pa), Some(pb)) = (point(a), point(b)) else { return Err(unsupported_here()) };
+            if !(pa.dist(pb) <= self.tol && same(b[3] / a[3])) {
+                return Err(unsupported_here());
+            }
+        }
+        let mut poles = [v3([0.0; 3]); 2];
+        for (side, pole) in poles.iter_mut().enumerate() {
+            let line: Option<Vec<_>> = rows.iter().map(|row| if side == 0 { row.first() } else { row.last() }).map(|h| h.and_then(point)).collect();
+            let line = line.ok_or_else(unsupported_here)?;
+            let &p = line.first().ok_or_else(unsupported_here)?;
+            if !line.iter().all(|q| q.dist(p) <= self.tol) {
+                return Err(unsupported_here());
+            }
+            *pole = p;
+        }
+        if !(poles[0].dist(poles[1]) > self.tol) {
+            return Err(unsupported_here());
+        }
+        let degree = v_knots.len().checked_sub(first.len() + 1).ok_or_else(unsupported_here)?;
+        let interval = match (v_knots.get(degree), v_knots.get(first.len())) {
+            (Some(&lo), Some(&hi)) if lo < hi => [lo, hi],
+            _ => return Err(unsupported_here()),
+        };
+        let curve = match surface {
+            BSurface::Spline { .. } => BCurve::Spline { knots: v_knots.to_vec(), points: first.iter().map(|h| [h[0], h[1], h[2]]).collect() },
+            _ => BCurve::RationalSpline { knots: v_knots.to_vec(), homogeneous: first.clone() },
+        };
+        self.seam_between(poles, curve, interval, loops)
+    }
+
+    /// The loop of a whole closed surface bounded by vertices at its `poles`: one edge on `curve`
+    /// over `interval` from the first pole to the second, used both ways (its seam). Each vertex
+    /// bound must lie at a pole; a pole no bound names gets a vertex of its own.
+    fn seam_between(&mut self, poles: [Vec3; 2], curve: BCurve, interval: [f64; 2], loops: &[Bound]) -> R<Vec<Bound>> {
+        let unsupported_here = || unsupported("a face without an edge loop");
         let mut at = [None, None];
         for l in loops {
             let Bound::Vertex(v) = l else { return Err(unsupported_here()) };
@@ -538,11 +616,9 @@ impl<'t> Assembly<'t> {
             };
         }
         let e = index(self.edges.len())?;
-        let frame = Frame { origin, x_axis: [x.x, x.y, x.z], y_axis: [z.x, z.y, z.z] };
-        let half = std::f64::consts::FRAC_PI_2;
         self.edges.push(EdgeB {
-            curve: BCurve::Circle { frame, radius },
-            interval: [-half, half],
+            curve,
+            interval,
             vertices: ends,
             tolerance: self.tol,
             pcurve_tolerance: self.pcurve_tolerance(),
@@ -785,7 +861,8 @@ impl<'t> Assembly<'t> {
         let starts = crate::kernel::Starts::default();
         let period = on.domain().period;
         // The form's box in the label's angles, along the directions that are angles (a cylinder's
-        // or cone's height is the form's own parameter, and its form does not end short of it).
+        // or cone's height is the form's own parameter, and its form does not end short of it,
+        // but on a cone's apex where the domain ends within the tolerance of it).
         let angular = match surface {
             BSurface::Cylinder { .. } | BSurface::Cone { .. } => [true, false],
             BSurface::Sphere { .. } | BSurface::Torus { .. } => [true, true],
@@ -1551,7 +1628,16 @@ impl<'t> Assembly<'t> {
             signs_certified = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
-                let Ok(positive) = crate::kernel::shell_volume_positive(&brep, shell) else {
+                // A solid without voids already has consistent sides. Checking whether it
+                // faces outward is optional: an estimate that agrees with the file keeps its
+                // sides, and only a certified negative sign, within a capped enclosure even for
+                // small nets, turns it (#24948).
+                let sign = if kind == Kind::Solid {
+                    crate::kernel::solid_faces_out(&brep, shell)
+                } else {
+                    crate::kernel::shell_volume_positive(&brep, shell)
+                };
+                let Ok(positive) = sign else {
                     signs_certified = false;
                     if cavity {
                         continue;
@@ -3427,8 +3513,8 @@ fn loop_area_sampled(l: &[(u32, bool)], pcs: &[Curve2], periodic: [bool; 2], ste
 /// on a sphere's meridian or a torus's tube; along a cylinder's or cone's height, the height that
 /// moves the surface by `tolerance` along its line (the whole of it on a cylinder, its cosine of
 /// the half angle on a cone). `form::surface_within` ends a face's form on a quarter line its
-/// domain ends within these angles of, and at the heights its domain ends at; zero along another
-/// direction.
+/// domain ends within these angles of, and at the heights its domain ends at (on a cone's apex
+/// where a height lies within this reach of it); zero along another direction.
 fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
     let reach = |radius: f64| if tolerance > 0.0 && radius > 0.0 && radius.is_finite() { tolerance / radius } else { 0.0 };
     let along = |cosine: f64| if tolerance > 0.0 && cosine.is_finite() { tolerance * cosine } else { 0.0 };
@@ -3450,7 +3536,7 @@ fn form_reach(label: &BSurface, v: [f64; 2], tolerance: f64) -> [f64; 2] {
 /// `tolerance` past it: a pcurve control point past the form's end by no more than the form
 /// parameter of that angle (less than the angle: a quarter's parameter changes by at most 1/√2
 /// per radian, [`form_reach`]) is moved onto the end. Along a cylinder's or cone's height the form
-/// ends where the domain does, and a pcurve fitted a few µm past it (an edge's end that lies
+/// ends where the domain does (or on a cone's apex, where the domain ends that near it), and a pcurve fitted a few µm past it (an edge's end that lies
 /// within its tolerance of the vertex, not on it, or a rim whose middle rises a little over the
 /// face) is moved onto it where that height moves the surface by no more than `tolerance`. There a
 /// point is moved together with the points beside a joint it is part of ([`joint_groups`]), all by

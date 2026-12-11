@@ -13,8 +13,9 @@
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::joints::{self, JointKind};
@@ -103,8 +104,12 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 
 /// Change the Move Type to `m`, keeping the move made so far.
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
+    // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
+    // so a parameter they name still drives the move. Folded into `chain` they would be numbers.
+    let carried = if m == TRANSLATE { unturned_free_translation(app, d) } else { None };
     // A type whose picks are missing or whose values don't evaluate adds nothing.
-    if let Ok(Step::Made(p)) = step(app, d)
+    if carried.is_none()
+        && let Ok(Step::Made(p)) = step(app, d)
         && let Ok(made) = transform(app, &p)
     {
         let total = chain(d).map_or(made, |c| mat_mul(&made, &c));
@@ -112,6 +117,9 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     }
     let bodies = d.inputs.first().map(|i| i.items.clone()).unwrap_or_default();
     d.kind = kind(m, &app.session.doc);
+    if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
+        (*x, *y, *z) = (cx, cy, cz);
+    }
     d.inputs = inputs(m);
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
@@ -121,6 +129,15 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
         d.extra.remove(key);
     }
     d.active = if bodies_empty(d) { 0 } else { 1.min(d.inputs.len() - 1) };
+}
+
+/// Free Move's X, Y and Z as typed, when it turns nothing: no angle that is or could become
+/// (a parameter) other than zero, and no turn kept from an edited move.
+fn unturned_free_translation(app: &SolveApp, d: &Dialog) -> Option<[String; 3]> {
+    let Kind::Move { mode: FREE, x, y, z, rx, ry, rz, .. } = &d.kind else { return None };
+    let still = |a: &String| solidcraft_engine::doc::expr::references(a).is_empty() && ang(app, a).is_ok_and(|v| v.abs() <= 1e-12);
+    let kept_turn = ["axis", "angle"].iter().any(|k| d.extra.contains_key(*k));
+    ([rx, ry, rz].into_iter().all(still) && !kept_turn).then(|| [x.clone(), y.clone(), z.clone()])
 }
 
 /// What the dialog moves ([`OBJECTS`]): an edited Move feature moves bodies.
@@ -601,6 +618,12 @@ fn compute_constraint(app: &SolveApp, places: &[Vec<u64>]) -> MoveConstraint {
     let mut blocked: Vec<(&[u64], u64, String)> = Vec::new();
     for path in places {
         let Some(&occ_id) = path.last() else { continue };
+        // Move/Copy places a component on purpose, so a grounded one moves and stays grounded
+        // (`move_grounded`). Grounding stops drags and joints, not this dialog. A design's
+        // first component is grounded when it is made, so without this it could never move here.
+        if is_grounded(app, occ_id) && s.held_by_rigid_group(occ_id).is_none() {
+            continue;
+        }
         if let Err(err) = s.drag_group(path) {
             blocked.push((path.as_slice(), occ_id, err.to_string()));
         }
@@ -859,6 +882,9 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
                     "space": "world",
                     "capture": false,
                 });
+                if is_grounded(app, occurrence) {
+                    cmd_params["move_grounded"] = json!(true);
+                }
                 if let Some(ref matrix) = matrix {
                     cmd_params["matrix"] = json!(matrix);
                     cmd_params["tolerance"] = json!(1e-6);
@@ -885,6 +911,11 @@ pub fn commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, Stri
         out.push(("solid.move".to_string(), p));
     }
     Ok(out)
+}
+
+/// Whether the occurrence `id` is grounded.
+fn is_grounded(app: &SolveApp, id: u64) -> bool {
+    app.session.doc.occurrences.iter().any(|o| o.id == id && o.grounded)
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
@@ -1129,9 +1160,9 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
         }
-        Sel::ConstructionPoint { name } => solidcraft_engine::view::construction_points(&app.session)
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(_, candidate, point)| (candidate == *name).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
         _ => None,
     }
 }
@@ -1223,13 +1254,13 @@ fn length(app: &SolveApp, v: f64) -> String {
 }
 
 fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Length)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Length)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
-    crate::length_input::eval(&app.session.doc, s, ValueKind::Angle)
+    crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
@@ -1425,15 +1456,17 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     // parameter conversion which unit these distances use.
     let point_delta = |t: Vec3| json!(<[f64; 3]>::from(t).map(|distance| format!("{distance} mm")));
     let mut p = targets_json(app, d);
+    let axis_len = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Length);
+    let axis_ang = |s: &str| crate::length_input::or_zero(&app.session.doc, s, ValueKind::Angle);
     match *mode {
-        TRANSLATE => p["translate"] = json!([x, y, z]),
+        TRANSLATE => p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]),
         FREE => {
             let a = [ang(app, rx)?, ang(app, ry)?, ang(app, rz)?];
             let turned: Vec<usize> = (0..3).filter(|i| a[*i].abs() > 1e-12).collect();
             let zero_param: Vec<usize> =
                 (0..3).filter(|i| a[*i].abs() <= 1e-12 && !solidcraft_engine::doc::expr::references([rx, ry, rz][*i]).is_empty()).collect();
             if turned.is_empty() && zero_param.is_empty() {
-                p["translate"] = json!([x, y, z]);
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 // A rotation kept from an edited move about another axis.
                 for k in ["axis", "angle", "origin"] {
                     if let Some(v) = d.extra.get(k) {
@@ -1451,7 +1484,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 let r = gizmo::turn_of(a, order(d));
                 let (axis, th) = gizmo::axis_angle(&r);
                 p["origin"] = if items(d, 1).is_empty() { d.extra.get("origin").cloned().unwrap_or_else(|| num(piv)) } else { num(piv) };
-                p["translate"] = json!([x, y, z]);
+                p["translate"] = json!([axis_len(x), axis_len(y), axis_len(z)]);
                 let single = match turned.as_slice() {
                     [i] => Some(*i),
                     [] => zero_param.first().copied(),
@@ -1461,7 +1494,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                     // A single turn keeps its angle expression and pivot independently.
                     Some(i) => {
                         p["axis"] = json!([[1, 0, 0], [0, 1, 0], [0, 0, 1]][i]);
-                        p["angle"] = json!([rx, ry, rz][i]);
+                        p["angle"] = json!(axis_ang([rx, ry, rz][i]));
                     }
                     None => {
                         p["axis"] = json!([axis.x, axis.y, axis.z]);
@@ -1487,7 +1520,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
                 p["axis"] = json!([a.x, a.y, a.z]);
             }
             ang(app, angle)?;
-            p["angle"] = json!(angle);
+            p["angle"] = json!(axis_ang(angle));
             // A body's edge or round face is kept as a reference, so the turn follows it when an
             // earlier step moves the body (#17974).
             if let Some(about) = items(d, 1).first().and_then(turn_about) {
@@ -1514,7 +1547,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
 }
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
-/// cone or torus face (`dialogs::axis_of`), or a straight edge of a body where it was modelled;
+/// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
 /// on a moved body, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
@@ -1534,7 +1567,7 @@ fn turn_about(s: &Sel) -> Option<Value> {
 }
 
 fn modelled_axis(app: &SolveApp, s: &Sel) -> Option<(Vec3, Vec3)> {
-    if let Some(a) = crate::dialogs::axis_of(app, s) {
+    if let Some(a) = crate::dialogs::picked_axis(app, s) {
         return Some(a);
     }
     let Sel::Edge { body, index, .. } = s else { return None };
@@ -1774,12 +1807,12 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     let axis = axis.normalized().unwrap_or(Vec3::Z);
     let m = gizmo::rotation(axis, angle);
     // R = Rz(rz) * Ry(ry) * Rx(rx): row 2 is (-sin ry, cos ry sin rx, cos ry cos rx).
-    let ry = (-m[2][0]).clamp(-1.0, 1.0).asin();
+    let ry = (-m[2][0]).clamp(-1.0, 1.0).det_asin();
     if m[2][1].abs() + m[2][2].abs() < 1e-9 {
         // Half a turn about X or Y: only rx + rz shows; keep rz at zero.
-        ((-m[1][2]).atan2(m[1][1]), ry, 0.0)
+        ((-m[1][2]).det_atan2(m[1][1]), ry, 0.0)
     } else {
-        (m[2][1].atan2(m[2][2]), ry, m[1][0].atan2(m[0][0]))
+        (m[2][1].det_atan2(m[2][2]), ry, m[1][0].det_atan2(m[0][0]))
     }
 }
 
@@ -1815,7 +1848,15 @@ pub fn for_feature(
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
     // dialog works in world space while the reference stays as saved, so it is not carried there.
     let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
-    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still { ROTATE } else { FREE };
+    // A move that only translates reopens in Translate, whichever type made it: the move keeps no
+    // type, and Free Move would show the same values beside angles it doesn't have.
+    let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
+        ROTATE
+    } else if angle.is_none() && origin.is_none() {
+        TRANSLATE
+    } else {
+        FREE
+    };
     let [x, y, z] = translate.map(String::from);
     let mut k = kind(mode, doc);
     if let (Some(a), Kind::Move { angle: ka, .. }) = (angle, &mut k)

@@ -586,8 +586,9 @@ pub fn analytic_label(k: &Kernel, nurbs: &Record, domain: [[f64; 2]; 2]) -> Resu
 /// Analytic surfaces are tried first (certified on the NURBS net by [`AnalyticSupport::derive`] and
 /// [`AnalyticSupport::build`]); where none matches, [`AnalyticSupport::derive_revolution`] checks
 /// for a general rational surface of revolution and canonicalises its axis and meridian half-plane
-/// so two pieces rotated about the same axis share one frame. Multi-turn sweeps (past 360°) and
-/// non-rational splines return `Ok(None)`.
+/// so two pieces rotated about the same axis share one frame. Multi-turn rational cylinders
+/// (past 360°, certified on a single-turn prefix and checked over the full net) are also
+/// recognised; other multi-turn sweeps and non-rational splines return `Ok(None)`.
 ///
 /// # Errors
 ///
@@ -677,7 +678,10 @@ pub fn recognise_revolved(
         }
     }
 
-    recognise_placed_revolution_from_net(k, &net, ref_pt, ref_normal, true)
+    if let Some(found) = recognise_placed_revolution_from_net(k, &net, ref_pt, ref_normal, true)? {
+        return Ok(Some(found));
+    }
+    recognise_multi_turn_cylinder(k, nurbs, &net, domain, ref_pt, &orientation_flips)
 }
 
 /// Recognise a rational B-spline surface as a canonical `Record::PlacedRevolution` (without
@@ -820,10 +824,20 @@ fn recognise_placed_revolution_from_net(
     Ok(orientation_flips(&rec).map(|flip| (rec, flip)))
 }
 
-/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not wrap
-/// past 360° or fold back on itself along its control polygon.
+/// Verify that a rational NURBS proved to lie on an analytic surface of revolution does not
+/// wrap past 360° (unless `allow_multi_turn_cylinder`, which instead requires >360° along the
+/// winding axis and <=1e-6 along the generator) or fold back on itself along its control polygon.
 #[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
 fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> bool {
+    valid_sweep(net, support, false)
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn valid_sweep(
+    net: &BSplineSurface,
+    support: &AnalyticSupport,
+    allow_multi_turn_cylinder: bool,
+) -> bool {
     use core::f64::consts::{PI, TAU};
     let Some(nurb) = net.gw_nurb() else {
         return false;
@@ -922,9 +936,6 @@ fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> boo
     let Some(u_turn) = monotone_turn_about(&u_seq, origin, axis) else {
         return false;
     };
-    if !(u_turn <= TAU + 1e-6) {
-        return false;
-    }
 
     let col_reach = |i: usize| -> f64 {
         rows.get(i).map_or(0.0, |r| {
@@ -945,7 +956,14 @@ fn non_overlapping_sweep(net: &BSplineSurface, support: &AnalyticSupport) -> boo
     let Some(v_turn) = monotone_turn_about(v_seq, origin, axis) else {
         return false;
     };
-    if !(v_turn <= TAU + 1e-6) {
+    if allow_multi_turn_cylinder {
+        if !matches!(support, AnalyticSupport::Cylinder { .. })
+            || !(u_turn.max(v_turn) > TAU + 1e-6)
+            || !(u_turn.min(v_turn) <= 1e-6)
+        {
+            return false;
+        }
+    } else if !(u_turn <= TAU + 1e-6 && v_turn <= TAU + 1e-6) {
         return false;
     }
 
@@ -1223,8 +1241,8 @@ fn normalised_analytic_record(support: AnalyticSupport, ref_pt: Vec3) -> Option<
     }
 }
 
-/// Canonical revolution frame `(origin, axis)` and meridian curve rotated about `(origin, axis)`
-/// into a deterministic half-plane fixed solely by `axis`.
+/// Revolution frame with its origin beside the profile, its axis oriented deterministically,
+/// and its meridian rotated into a deterministic half-plane fixed solely by the axis.
 fn canonical_revolution(
     raw_origin: Vec3,
     raw_axis: Vec3,
@@ -1239,7 +1257,10 @@ fn canonical_revolution(
             break;
         }
     }
-    let origin = raw_origin - axis * raw_origin.dot(axis);
+    // Keep the axis origin beside the profile. Moving it towards the world origin
+    // makes the radial subtraction cancel two large axial vectors for a small,
+    // distant part. Translation along an axis does not change its revolution.
+    let origin = raw_origin;
     let seed = if axis.x.abs() < 0.9 {
         Vec3::new(1.0, 0.0, 0.0)
     } else {
@@ -1386,6 +1407,211 @@ pub(crate) fn transform_record_curve(
 /// quarters of a turn, which [`form::wound_surface`] gives one span each.
 const TURN_SPANS: usize = 4;
 
+fn knot_runs(knots: &[f64]) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for (i, t) in knots.iter().enumerate() {
+        match (runs.last_mut(), i.checked_sub(1).and_then(|j| knots.get(j))) {
+            (Some((_, n)), Some(before)) if before == t => *n += 1,
+            _ => runs.push((i, 1)),
+        }
+    }
+    runs
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn continuous_knots(knots: &[f64], n_ctrl: usize) -> bool {
+    let Some(degree) = knots
+        .len()
+        .checked_sub(n_ctrl)
+        .and_then(|d| d.checked_sub(1))
+    else {
+        return false;
+    };
+    if degree == 0
+        || knots.iter().any(|k| !k.is_finite())
+        || knots
+            .iter()
+            .zip(knots.iter().skip(1))
+            .any(|(a, b)| !(a <= b))
+    {
+        return false;
+    }
+    let runs = knot_runs(knots);
+    if runs.len() < 2 {
+        return false;
+    }
+    let last_run = runs.len().saturating_sub(1);
+    runs.get(1..last_run)
+        .is_some_and(|mid| mid.iter().all(|(_, n)| *n <= degree))
+}
+
+fn transpose_rational_spline(nurbs: &Record) -> Option<Record> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return None;
+    };
+    let nu = homogeneous.len();
+    let nv = homogeneous.first()?.len();
+    if nu == 0 || nv == 0 || homogeneous.iter().any(|r| r.len() != nv) {
+        return None;
+    }
+    let mut transposed = Vec::new();
+    for j in 0..nv {
+        let mut row = Vec::new();
+        for r in homogeneous {
+            row.push(*r.get(j)?);
+        }
+        transposed.push(row);
+    }
+    Some(Record::RationalSpline {
+        u_knots: v_knots.clone(),
+        v_knots: u_knots.clone(),
+        homogeneous: transposed,
+    })
+}
+
+fn u_slice_piece(
+    u_knots: &[f64],
+    v_knots: &[f64],
+    homogeneous: &[Vec<[f64; 4]>],
+    runs: &[(usize, usize)],
+    degree: usize,
+    from: usize,
+    to: usize,
+    v: [f64; 2],
+) -> Option<(Record, [[f64; 2]; 2])> {
+    let (&(i0, n0), &(i1, n1)) = (runs.get(from)?, runs.get(to)?);
+    if n0 < degree || n1 < degree {
+        return None;
+    }
+    let (t0, t1) = (*u_knots.get(i0)?, *u_knots.get(i1)?);
+    let inner = u_knots.get(i0 + n0 - degree..i1 + degree)?;
+    let mut knots = Vec::new();
+    knots.push(t0);
+    knots.extend_from_slice(inner);
+    knots.push(t1);
+    let rows = homogeneous.get(i0 + n0 - degree - 1..i1)?;
+    Some((
+        Record::RationalSpline {
+            u_knots: knots,
+            v_knots: v_knots.to_vec(),
+            homogeneous: rows.to_vec(),
+        },
+        [[t0, t1], v],
+    ))
+}
+
+fn u_prefix_piece(
+    nurbs: &Record,
+    v: [f64; 2],
+    max_spans: usize,
+) -> Option<(Record, [[f64; 2]; 2])> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return None;
+    };
+    let degree = u_knots
+        .len()
+        .checked_sub(homogeneous.len())?
+        .checked_sub(1)?;
+    if degree == 0 {
+        return None;
+    }
+    let runs = knot_runs(u_knots);
+    let spans = runs.len().checked_sub(1)?;
+    let clamped = |r: Option<&(usize, usize)>| r.is_some_and(|(_, n)| *n == degree + 1);
+    if spans == 0 || !clamped(runs.first()) || !clamped(runs.last()) {
+        return None;
+    }
+    let to = max_spans.min(spans);
+    u_slice_piece(u_knots, v_knots, homogeneous, &runs, degree, 0, to, v)
+}
+
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guards
+fn recognise_multi_turn_cylinder(
+    k: &Kernel,
+    nurbs: &Record,
+    net: &BSplineSurface,
+    domain: [[f64; 2]; 2],
+    ref_pt: Vec3,
+    orientation_flips: &impl Fn(&Record) -> Option<bool>,
+) -> Result<Option<(Record, bool)>> {
+    let Record::RationalSpline {
+        u_knots,
+        v_knots,
+        homogeneous,
+    } = nurbs
+    else {
+        return Ok(None);
+    };
+    let nu = homogeneous.len();
+    let nv = homogeneous.first().map_or(0, Vec::len);
+    if nu < 2
+        || nv < 2
+        || homogeneous.iter().any(|r| r.len() != nv)
+        || !continuous_knots(u_knots, nu)
+        || !continuous_knots(v_knots, nv)
+    {
+        return Ok(None);
+    }
+    let stopped = |e: &SolidError| {
+        matches!(
+            e,
+            SolidError::Unported { .. }
+                | SolidError::Cancelled { .. }
+                | SolidError::OutOfFuel { .. }
+        )
+    };
+    let mut candidates = Vec::new();
+    for max_spans in [TURN_SPANS, 2, 1] {
+        if let Some(piece) = u_prefix_piece(nurbs, domain[1], max_spans) {
+            candidates.push(piece);
+        }
+    }
+    if let Some(transposed) = transpose_rational_spline(nurbs) {
+        for max_spans in [TURN_SPANS, 2, 1] {
+            if let Some(piece) = u_prefix_piece(&transposed, domain[0], max_spans) {
+                candidates.push(piece);
+            }
+        }
+    }
+    for (piece_rec, piece_dom) in candidates {
+        let (piece_net, _) = match spline(k, &piece_rec, piece_dom) {
+            Ok(pair) => pair,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let support = match AnalyticSupport::derive(k, SupportKind::Cylinder, &piece_net) {
+            Ok(support) => support,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        let implicit_ok = match crate::surface::implicit::lies_on(net, &support.implicit()) {
+            Ok(ok) => ok,
+            Err(e) if stopped(&e) => return Err(e),
+            Err(_) => continue,
+        };
+        if !implicit_ok || !valid_sweep(net, &support, true) {
+            continue;
+        }
+        let Some(rec) = normalised_analytic_record(support, ref_pt) else {
+            continue;
+        };
+        if let Some(flip) = orientation_flips(&rec) {
+            return Ok(Some((rec, flip)));
+        }
+    }
+    Ok(None)
+}
+
 /// The pieces of a spline record cut along u after every [`TURN_SPANS`] knot spans, each with
 /// its box (`v` as given): `None` for a record that is not a clamped rational spline, for one
 /// of [`TURN_SPANS`] spans or fewer, and where a cut falls on a knot the form is smooth across
@@ -1408,17 +1634,7 @@ fn turn_pieces(nurbs: &Record, v: [f64; 2]) -> Option<Vec<(Record, [[f64; 2]; 2]
     if degree == 0 {
         return None;
     }
-    // each distinct knot: its first index and how many times it stands
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for (i, t) in u_knots.iter().enumerate() {
-        match (
-            runs.last_mut(),
-            i.checked_sub(1).and_then(|j| u_knots.get(j)),
-        ) {
-            (Some((_, n)), Some(before)) if before == t => *n += 1,
-            _ => runs.push((i, 1)),
-        }
-    }
+    let runs = knot_runs(u_knots);
     let spans = runs.len().checked_sub(1)?;
     let clamped = |r: Option<&(usize, usize)>| r.is_some_and(|(_, n)| *n == degree + 1);
     if spans <= TURN_SPANS || !clamped(runs.first()) || !clamped(runs.last()) {
@@ -1428,28 +1644,16 @@ fn turn_pieces(nurbs: &Record, v: [f64; 2]) -> Option<Vec<(Record, [[f64; 2]; 2]
     let mut from = 0;
     while from < spans {
         let to = (from + TURN_SPANS).min(spans);
-        let (&(i0, n0), &(i1, n1)) = (runs.get(from)?, runs.get(to)?);
-        // an inner cut needs the knot `degree` times: the row both pieces end on
-        if n0 < degree || n1 < degree {
-            return None;
-        }
-        let (t0, t1) = (*u_knots.get(i0)?, *u_knots.get(i1)?);
-        // the knots from the last `degree` of `t0` to the first `degree` of `t1`, one more
-        // of each at the ends; the rows from the one at `t0` to the one at `t1`
-        let inner = u_knots.get(i0 + n0 - degree..i1 + degree)?;
-        let mut knots = Vec::new();
-        knots.push(t0);
-        knots.extend_from_slice(inner);
-        knots.push(t1);
-        let rows = homogeneous.get(i0 + n0 - degree - 1..i1)?;
-        pieces.push((
-            Record::RationalSpline {
-                u_knots: knots,
-                v_knots: v_knots.clone(),
-                homogeneous: rows.to_vec(),
-            },
-            [[t0, t1], v],
-        ));
+        pieces.push(u_slice_piece(
+            u_knots,
+            v_knots,
+            homogeneous,
+            &runs,
+            degree,
+            from,
+            to,
+            v,
+        )?);
         from = to;
     }
     Some(pieces)

@@ -23,12 +23,13 @@
 //! Points of a curve are placed on each patch by inversion (`invert::Side`),
 //! and each patch's domain clips it by parameters, never by distance.
 
+use solidcore::geom::expansion::{dot2, two_sum};
 use std::f64::consts::TAU;
 
 use crate::patches::algebraic::{Algebraic, Fitter};
 use crate::patches::field::Field;
 use crate::patches::geom3::{Frame, V3 as Exact3};
-use crate::patches::intersect::{Curve, CurvePoint, Param};
+use crate::patches::intersect::{Arc, Curve, CurveKind, CurvePoint, Param};
 use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
 use crate::patches::piece::{add, cross, dot, norm, scale, sub, Piece, V3};
@@ -49,7 +50,7 @@ pub(crate) struct Settings {
 pub(crate) struct Closed {
     /// Arcs a patch's boundary cut, oriented along nA × nB, to be joined with
     /// the other pairs' arcs.
-    pub arcs: Vec<Vec<CurvePoint>>,
+    pub arcs: Vec<Arc>,
     /// Closed curves wholly inside both patches, finished: a loop smaller than
     /// the link would not survive joining (all its points within the link of
     /// its first, it reads as a curve of no length).
@@ -262,26 +263,6 @@ fn arr(v: Exact3) -> V3 {
     [v.x, v.y, v.z]
 }
 
-/// a + b and its rounding error (Knuth's two-sum).
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let z = s - a;
-    (s, (a - (s - z)) + (b - z))
-}
-
-/// Σ `x_i` `y_i` as if in twice the precision, rounded once (Ogita, Rump and
-/// Oishi's Dot2, with fused products).
-fn dot2(x: &[f64], y: &[f64]) -> f64 {
-    let (mut p, mut s) = (0.0_f64, 0.0_f64);
-    for (&a, &b) in x.iter().zip(y) {
-        let h = a * b;
-        let (q, e) = two_sum(p, h);
-        p = q;
-        s += e + a.mul_add(b, -h);
-    }
-    p + s
-}
-
 /// p's parameters on both patches, and the smaller of their margins inside the
 /// domains. Parameters past a collapsed edge that name the same point are
 /// clamped onto it.
@@ -356,6 +337,7 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
         orient(sides, &mut points);
         out.loops.push(Curve {
             closed: true,
+            kind: CurveKind::Crossing,
             points,
         });
         return;
@@ -378,7 +360,10 @@ fn clip(c: &Ellipse, sides: &[Side; 2], settings: &Settings, out: &mut Closed) {
                 let mut done = std::mem::take(&mut arc);
                 if done.len() > 1 {
                     orient(sides, &mut done);
-                    out.arcs.push(done);
+                    out.arcs.push(Arc {
+                        kind: CurveKind::Crossing,
+                        points: done,
+                    });
                 }
             }
             (None, None) => {}

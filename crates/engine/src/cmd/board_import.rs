@@ -27,6 +27,7 @@
 //! no design of its own to hold it. The board's own options (`thickness`, `components`, `copper`,
 //! `silkscreen`, `holes`, `color`, `representation`) are `doc.open`'s, and only a board reads them.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -56,7 +57,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.insert_gerber", "
     .icon("import")
     .contract(&CONTRACT)
     .output(output_schema_for::<PcbInserted>)
-    .params("set?: a board's files as one: a zip, a folder, or any file in the board's folder; each file's layer is found from what it says (Gerber X2, Excellon), the job file (.gbrjob, which also gives thickness and finish) and its name, and outline, drills and layers then name files in the set to use instead; or a KiCad board (.kicad_pcb, or a .kicad_pro standing for its board), inserted as a component linked to the board file, with thickness?, components?, copper?, silkscreen?, holes?, color? and representation? as doc.open reads a board (ignored for a set of files); outline: path of the board outline Gerber (RS-274X) layer | outline_text: its text; drills?: path or [paths] of Excellon drill files (up to 16) and/or drills_text?: text or [texts]; thickness?: mm (default 1.6, more than 0, at most 20); name?: the new component's (default: the outline file's name without its extension, or Board); origin?: file (default: keep the files' coordinates) | corner (the lower-left corner of the box around the outline at the origin); layers?: {top_copper?, bottom_copper?, top_mask?, bottom_mask?, top_silk?, bottom_silk?: path of that Gerber layer} and/or layers_text?: the same keys with the layers' text; finish?: hasl (default) | enig, how bare copper looks → {component, component_name, sketch, feature, body, bodies, holes, slots, skipped, thickness, offset: [x, y] added to the files' coordinates, layer_sketches?: ids, prints?: names, warnings}, or, for a KiCad board, {component, component_name, occurrence, feature, name, bodies, created_bodies, board_path, board_solid?, subcomponents?, rigid_members?, warnings}: a new component in the active one, named after the board, holding a sketch Outline on XY with the outline (closed loops inside it are cut-outs) and every hole and slot wholly inside the board, and one extrude of the board by its thickness as the body Board; its properties pcb.outline, pcb.drills and pcb.thickness name the files and the thickness; a hole or slot outside the board or across its edge is skipped with a warning; gaps in the outline up to 0.05 mm are closed with a line and a warning, a wider gap is refused, naming it; each layer given is kept exactly as hidden sketches in the component (Top copper, Bottom mask...) and the board gets each side's printed look (solder mask, copper, finish, silkscreen) as an image on its face, Top print and Bottom print; component properties pcb.<layer> name the layer files. A sketch being edited is finished first. One undo step"),
+    .params("set?: a board's files as one: a zip, a folder, or any file in the board's folder; each file's layer is found from what it says (Gerber X2, Excellon), the job file (.gbrjob, which also gives thickness and finish) and its name, and outline, drills and layers then name files in the set to use instead; or a KiCad board (.kicad_pcb, or a .kicad_pro standing for its board), inserted as a component linked to the board file, with thickness?, components?, copper?, silkscreen?, holes?, color? and representation? as doc.open reads a board (ignored for a set of files); outline: path of the board outline Gerber (RS-274X) layer | outline_text: its text; drills?: path or [paths] of Excellon drill files (up to 16) and/or drills_text?: text or [texts]; thickness?: mm (default 1.6, more than 0, at most 20 for a set of files or 1000 for a KiCad board); name?: the new component's (default: the outline file's name without its extension, or Board); origin?: file (default: keep the files' coordinates) | corner (the lower-left corner of the box around the outline at the origin); layers?: {top_copper?, bottom_copper?, top_mask?, bottom_mask?, top_silk?, bottom_silk?: path of that Gerber layer} and/or layers_text?: the same keys with the layers' text; finish?: hasl (default) | enig, how bare copper looks → {component, component_name, sketch, feature, body, bodies, holes, slots, skipped, thickness, offset: [x, y] added to the files' coordinates, layer_sketches?: ids, prints?: names, warnings}, or, for a KiCad board, {component, component_name, occurrence, feature, name, bodies, created_bodies, board_path, board_solid?, subcomponents?, rigid_members?, warnings}: a new component in the active one, named after the board, holding a sketch Outline on XY with the outline (closed loops inside it are cut-outs) and every hole and slot wholly inside the board, and one extrude of the board by its thickness as the body Board; its properties pcb.outline, pcb.drills and pcb.thickness name the files and the thickness; a hole or slot outside the board or across its edge is skipped with a warning; gaps in the outline up to 0.05 mm are closed with a line and a warning, a wider gap is refused, naming it; each layer given is kept exactly as hidden sketches in the component (Top copper, Bottom mask...) and the board gets each side's printed look (solder mask, copper, finish, silkscreen) as an image on its face, Top print and Bottom print; component properties pcb.<layer> name the layer files. A sketch being edited is finished first. One undo step"),
     CommandSpec::new("file.gerber_files", "PCB Files", crate::checked!("file.gerber_files", gerber_files))
         .icon("import")
         .noundo()
@@ -190,7 +191,7 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
             .as_f64()
             .filter(|t| t.is_finite() && *t > 0.0 && *t <= MAX_THICKNESS)
             .map(Some)
-            .ok_or_else(|| bad(CMD, "`thickness` must be a number of mm, more than 0 and at most 20"))?,
+            .ok_or_else(|| bad(CMD, crate::schema::board_import::THICKNESS_RANGE))?,
     };
     let origin = match p.get("origin") {
         None | Some(Value::Null) => Origin::File,
@@ -307,6 +308,13 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
 /// the board file, read with `p`'s board options: exactly the component, with the same link, that
 /// `doc.open` makes when it opens the board into a design of its own (#26309).
 fn insert_kicad(s: &mut Session, path: &str, p: &Value) -> Result<Value> {
+    // The same words a set's thickness is refused in: the parameter check sees no route, so a
+    // board's out-of-range value must read the same with the check on and off (#26309).
+    if let Some(t) = p.get("thickness").and_then(Value::as_f64)
+        && !(t.is_finite() && t > 0.0 && t <= crate::schema::board_import::KICAD_THICKNESS_MAX)
+    {
+        return Err(bad(CMD, crate::schema::board_import::THICKNESS_RANGE));
+    }
     // A sketch being edited is finished first, as a person would before inserting a board.
     if s.active_sketch.is_some() {
         run(s, "sketch.finish", &json!({}))?;
@@ -785,7 +793,7 @@ impl Edge {
                 stops
                     .windows(2)
                     .filter(|w| {
-                        let right = (from + (w[0] + w[1]) / 2.0).cos() > 0.0;
+                        let right = (from + (w[0] + w[1]) / 2.0).det_cos() > 0.0;
                         crosses(p, point(w[0]), point(w[1]), |p| {
                             let dy = p.y - c.y;
                             let h = (r * r - dy * dy).max(0.0).sqrt();
@@ -926,7 +934,7 @@ fn on_arc(pts: &[Vec2]) -> Option<Geom2> {
         if !near(q) || !near((p + q) * 0.5) {
             return None;
         }
-        let turn = (p - c).cross(q - c).atan2((p - c).dot(q - c));
+        let turn = (p - c).cross(q - c).det_atan2((p - c).dot(q - c));
         if sweep != 0.0 && turn * sweep < 0.0 {
             return None;
         }
@@ -1030,7 +1038,7 @@ impl Outline {
             // steps lies within `TRACE` of the arc the other tool draws.
             match (edge, e) {
                 (Edge::Arc { c, r, from, sweep, .. }, Some((i, j))) => {
-                    let mid = c + Vec2::new((from + sweep / 2.0).cos(), (from + sweep / 2.0).sin()) * r;
+                    let mid = c + Vec2::new((from + sweep / 2.0).det_cos(), (from + sweep / 2.0).det_sin()) * r;
                     let kept = arcs.entry((i, j)).or_default();
                     if kept.iter().any(|m| m.dist(mid) <= TRACE) {
                         repeated += 1;

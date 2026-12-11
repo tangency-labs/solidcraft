@@ -79,6 +79,20 @@ fn freecad_and_rhino_files_come_in_as_a_component_named_after_the_file() {
     }
 }
 
+/// A FreeCAD file whose history is rebuilt replies with the name of the feature its `feature`
+/// gives, as every insert does; the component's name is `component_name`.
+#[test]
+fn a_rebuilt_freecad_history_replies_with_its_first_features_name() {
+    let (dir, path) = file("fcname", "block.FCStd", BLOCK_FCSTD);
+    let mut s = Session::default();
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    assert_eq!(r["history"], "features", "{r}");
+    let feature = r["feature"].as_u64().unwrap();
+    assert_eq!(r["name"].as_str(), s.doc.feature(feature).map(|f| f.name.as_str()), "{r}");
+    assert_eq!(r["component_name"], "block", "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A broken file is refused with a message naming it, and the design is left as it was.
 #[test]
 fn a_broken_freecad_or_rhino_file_is_refused_cleanly() {
@@ -282,11 +296,15 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         kernel_piece_order: false,
         least_face_piece_order: false,
         section_face_order: false,
+        plate_face_history: false,
         pattern_names_in_order: false,
-        inserted: false,
+        made_component: None,
         link_faces: Vec::new(),
         link_threads: Vec::new(),
         touching: solidcraft_doc::Touching::Separate,
+        keep_removed: false,
+        kept_names: Vec::new(),
+        requested_kept_names: Vec::new(),
         profile_frame: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
@@ -350,7 +368,7 @@ fn the_reader_option_chooses_the_step_route_or_the_records() {
 /// (186) in an IGES file, as SolidCraft's IGES export writes them: two solids, 12000 mm³
 /// together, spanning 0..110 × 0..20 × 0..30.
 fn two_boxes_iges() -> Vec<u8> {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     let a = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
     let b = crate::kernel::box_solid(Vec3::new(100.0, 0.0, 0.0), Vec3::new(110.0, 20.0, 30.0)).unwrap();
     let bodies = [
