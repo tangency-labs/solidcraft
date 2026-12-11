@@ -832,6 +832,15 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 if !found.contains(&Some(true)) {
                     return Err(fail(if found.contains(&None) { REACHES_CURVED_CUT } else { NOT_ON_FACE }));
                 }
+                // A curve the wrap cannot follow inside the profile: no segment meets its box (so
+                // the whole box is on one side of every loop), and one point of it says which.
+                let inside = edges.iter().flat_map(|l| &l.edges).any(|e| match e {
+                    WallEdge::Hull { a, .. } => scan::region_contains(region, *a),
+                    _ => false,
+                });
+                if inside {
+                    return Err(fail(REACHES_CURVED_CUT));
+                }
             }
         }
         // A loop of one closed curve (a circle) is split in two, so each wall has two corners.
@@ -1692,6 +1701,24 @@ fn wall_outline(
             return Err("a degenerate wall boundary".into());
         }
         out.push(WallLoop { edges });
+    }
+    // Each loop starts at its own first point's angle, so a hole's loop can come out a whole turn
+    // from the outer loop's run (the widest: a seam's loop spans the whole turn). The wall repeats
+    // every turn, so each other loop is moved by the whole turns that put its middle in the
+    // widest loop's span.
+    let span = |l: &WallLoop| {
+        l.edges.iter().map(WallEdge::bounds).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (bl, bh)| (lo.min(bl.x), hi.max(bh.x)))
+    };
+    let widest = out.iter().map(span).enumerate().max_by(|(_, a), (_, b)| (a.1 - a.0).total_cmp(&(b.1 - b.0)));
+    if let Some((w, (olo, ohi))) = widest {
+        let turn = std::f64::consts::TAU * r;
+        for (i, l) in out.iter_mut().enumerate() {
+            let (lo, hi) = span(l);
+            let k = (0.5 * ((olo + ohi) - (lo + hi)) / turn).round();
+            if i != w && k.is_finite() && k != 0.0 {
+                *l = l.shifted(k * turn);
+            }
+        }
     }
     Ok(out)
 }
@@ -3958,11 +3985,18 @@ mod tests {
             let change = volume(&result) - volume(body);
             assert!((change - want).abs() < 1e-6 * area, "depth {depth}: {change} vs {want}");
         }
-        // On the side the hole comes out of, a disc across its lower edge (the hole's lowest point
-        // there is at height 40) is refused.
+        // A disc across the hole's rim, or round the whole of it, is refused, raised or sunk: on
+        // the side the hole comes out of, across its lower edge (the hole's lowest point there is
+        // at height 40) and round it; and from the sketch a quarter turn away, across its top.
         let side = Plane::new(Vec3::new(-20., 0., 45.), -Vec3::Y, Vec3::Z).unwrap();
-        let e = emboss_cylinder(&drilled, &side, &[disc(Vec2::new(0., -5.5), 1.)], -1.).unwrap_err();
-        assert!(e.to_string().contains("curved cut"), "{e}");
+        for (plane, c, radius) in
+            [(&side, Vec2::new(0., -5.5), 1.), (&side, Vec2::ZERO, 7.5), (&low, Vec2::new(-std::f64::consts::FRAC_PI_2 * r, 37.), 3.)]
+        {
+            for depth in [-1., 1.] {
+                let e = emboss_cylinder(&drilled, plane, &[disc(c, radius)], depth).unwrap_err();
+                assert!(e.to_string().contains("curved cut"), "{c:?} r{radius} depth {depth}: {e}");
+            }
+        }
     }
 
     /// A wall face of any body is wrapped, bounded by that face (#12029): a half tube, the
