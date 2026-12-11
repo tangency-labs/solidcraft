@@ -1820,15 +1820,20 @@ fn far_x(s: &Session, feature: u64) -> f64 {
     stored_points(s, feature).iter().map(|p| p.x).fold(f64::MIN, f64::max)
 }
 
-/// The same through a configuration row: activating a row whose value collapses the line is
-/// refused, and the Default row can still be activated afterwards.
+/// The same through a configuration row: the strict switch (`refuse_failures`) refuses a row
+/// whose value collapses the line; the plain switch opens it, keeps the line's stored shape and
+/// lists the sketch; the Default row can still be activated afterwards.
 #[test]
 fn a_configuration_row_that_shrinks_a_dimensioned_line_to_a_point_is_refused() {
     let (mut s, feature) = line_dimensioned_by_a_parameter();
     run(&mut s, "config.configure", json!({"params": ["L"]}));
     run(&mut s, "config.row", json!({"name": "Zero", "values": {"param:L": "0"}}));
-    let e = err(&mut s, "config.activate", json!({"row": "Zero"}));
+    let e = err(&mut s, "config.activate", json!({"row": "Zero", "refuse_failures": true}));
     assert!(e.contains("shrink l1 to a point"), "{e}");
+    let opened = run(&mut s, "config.activate", json!({"row": "Zero"}));
+    assert_eq!(opened["active"], "Zero", "{opened}");
+    assert!(opened.to_string().contains("shrink l1 to a point"), "{opened}");
+    assert!((far_x(&s, feature) - 30.0).abs() < 1e-6, "the line keeps its stored shape");
     // The Default row still activates and the line is untouched.
     run(&mut s, "config.activate", json!({"row": "Default"}));
     assert!((far_x(&s, feature) - 30.0).abs() < 1e-6);

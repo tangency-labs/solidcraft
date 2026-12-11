@@ -1135,7 +1135,7 @@ impl SavedModel {
                 .into_iter()
                 .map(|SavedFaceInfo(aliases, bounds, verified, synonyms, former)| FaceInfo { aliases, synonyms, bounds, verified, former })
                 .collect();
-            names.push(Arc::new(Names { faces: Arc::new(faces), info }));
+            names.push(Arc::new(Names::new(faces, info)));
         }
         let sketches: Vec<Arc<SolvedSketch>> = kernel::map_on_threads(list("sketches")?, 16, |s: &Json| -> Result<Arc<SolvedSketch>> {
             let sketch: solidcraft_sketch::Sketch = serde_json::from_value(parse(s.get("sketch"))?).map_err(|_| bad("saved model: sketch"))?;
@@ -2567,6 +2567,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2633,6 +2634,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2688,6 +2690,7 @@ mod tests {
                 turn: crate::FilletTurn::Auto,
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -2775,6 +2778,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -2833,6 +2837,7 @@ mod tests {
                     turn: crate::FilletTurn::Auto,
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )

@@ -223,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: curvature-continuous section between planar faces, with the same area as the circular one, along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
@@ -453,6 +453,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
+            "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
             "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
@@ -697,7 +698,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // The participants only pick the scope here; the feature itself refuses a list of the
     // wrong type (`add_feature`), so a wrong type cannot make this cut anything. This preview
     // cannot fail, so it reads the list leniently.
-    let parts = string_list_or_default(p, "participants");
+    let mut parts = string_list_or_default(p, "participants");
+    // "*" is what a cut that takes every body saves, which Edit Feature gives back (#1234): it is
+    // no body's name, and `auto` reads it as the command did when it made the cut.
+    if parts == ["*"] {
+        parts.clear();
+    }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
@@ -3791,6 +3797,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
         Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
     };
+    // What a round bigger than a face beside its edge does at that face's far edge: a new
+    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
+    let overflow = match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
+        None => solidcraft_doc::FilletOverflow::NEW,
+        Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
+        Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
+        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+    };
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -3809,6 +3823,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         turn,
         tangent_chain,
         edge_radii,
+        overflow,
     };
     let mut out = match &face_picked {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
@@ -8638,6 +8653,21 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
+    // A value that is no length is refused, as the strict schema check refuses it; left out or
+    // null, there is no clearance.
+    let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
+    if let Some(c) = &clearance {
+        check_expr(s, c, Kind::Length, cmd, "clearance")?;
+        // as the thread evaluates it: a bare number beside a parameter in the design's unit
+        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
+            .map_err(|err| bad(cmd, format!("clearance: {err}")))?;
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
+        }
+        if value > 0.0 && !modeled {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_COSMETIC));
+        }
+    }
     let designation_is_none = designation.is_none();
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,
@@ -8665,6 +8695,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
@@ -9050,6 +9081,115 @@ mod corner_tests {
         let err = s.execute("solid.fillet", &mixed).unwrap_err().to_string();
         eprintln!("mixed corner g2: {err}");
         assert!(err.contains("not supported yet") && err.contains("(40.000, 20.000, 20.000)") && err.contains("all convex or all concave"), "{err}");
+    }
+
+    /// `solid.fillet overflow?: keep_edges|roll_past` (#30466): the top front edge of a 40 x 30 x 10
+    /// box (y = 0, z = 10) rounded r 15, bigger than the 10 mm front face. In the section (y, z):
+    /// - keep_edges, a new fillet's default: the ball is tangent to the top and passes through
+    ///   the bottom edge (0, 0), its centre (xc, -5), xc = sqrt(r² - (r - 10)²); the section loses
+    ///   `r xc - ∫₀^xc sqrt(r² - u²) du`, and the bottom edge stays at y = 0;
+    /// - roll_past, as fillets were built before the option: the ball is tangent to the top and
+    ///   to the front continued below the box, its centre (r, -5), and crosses the bottom at
+    ///   xm = r - sqrt(r² - (r - 10)²); the section loses `10 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
+    ///
+    /// Each over the edge's 40. Every save writes the field, a new fillet's `keep_edges` too, and
+    /// a design saved without it (as every design before the option) rebuilds rolling past, the
+    /// same body bit for bit as `roll_past` asked; an unknown overflow is refused as a parameter.
+    #[test]
+    fn a_new_fillet_keeps_the_edge_past_a_short_face_and_an_old_one_rolls_past() {
+        let r: f64 = 15.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xc = (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+        let keep = 12000.0 - 40.0 * (r * xc - q(xc));
+        let xm = r - xc;
+        let roll = 12000.0 - 40.0 * (10.0 * xm + r * (r - xm) - q(r - xm));
+        let filleted = |overflow: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            let mut p = json!({"edges": [[20, 0, 10]], "radius": r});
+            if let Some(o) = overflow {
+                p["overflow"] = json!(o);
+            }
+            run(&mut s, "solid.fillet", &p);
+            s
+        };
+        let measured = |s: &Session| {
+            let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            (solidcraft_kernel::measure(&body).unwrap(), body)
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let new = filleted(None);
+        let (kept, _) = measured(&new);
+        assert!(near(kept.volume, keep), "{} vs keep_edges {keep}", kept.volume);
+        assert!(kept.bbox.min.y.abs() < 1e-9, "the bottom edge stays at y = 0");
+        let rolled = filleted(Some("roll_past"));
+        let (past, past_body) = measured(&rolled);
+        assert!(near(past.volume, roll), "{} vs roll_past {roll}", past.volume);
+        assert!((past.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
+        assert_eq!(kept.faces, 6);
+        assert_eq!(past.faces, 6);
+        // Every save writes the field, whatever its value.
+        let saved = new.doc.to_json();
+        assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
+        assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past\""));
+        // A design saved before the option, without the field: it rolls past, bit for bit.
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&saved).unwrap();
+        without_overflow(&mut old);
+        let old = old.to_string();
+        assert!(!old.contains("\"overflow\""), "{old}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+        let (legacy, legacy_body) = measured(&reopened);
+        assert_eq!(legacy.volume.to_bits(), past.volume.to_bits());
+        assert_eq!(legacy_body.record(), past_body.record());
+        assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past\""), "saved again, it states its choice");
+        let e = filleted(None).execute("solid.fillet", &json!({"edges": [[0, 15, 10]], "radius": 2, "overflow": "keep"})).unwrap_err().to_string();
+        assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
+    }
+
+    /// A design saved before `overflow` (no field) whose fillet is moved by an Offset Face: the
+    /// 40 x 30 x 10 box's top front edge rounded r 8 (it fits the 10 mm front), then the top
+    /// offset by -4. The offset rolls the round again, now bigger than the 6 mm front, and it
+    /// rolls past, as before #30466: the 40 x 30 x 6 box less
+    /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`, xm = r - sqrt(r² - (r - 6)²), over 40.
+    #[test]
+    fn an_old_design_s_fillet_moved_by_an_offset_face_rolls_past() {
+        let r: f64 = 8.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xm = r - (r * r - (r - 6.0) * (r - 6.0)).sqrt();
+        let want = 7200.0 - 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": r}));
+        run(&mut s, "solid.offset_face", &json!({"faces": [[30, 25, 10]], "distance": -4}));
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        without_overflow(&mut old);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let body = reopened.world_state().unwrap().body("B").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        assert!((m.volume - want).abs() < 1e-9 * want, "{} vs roll_past {want}", m.volume);
+        assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
     /// `solid.fillet turn?: auto|mitre|swept` on the four base edges of a 10 x 10 x 5 boss on a
