@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "de": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "en": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "he": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "ja": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "ko": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "vi": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  },
+  "zh": {
+    "cmd.workshop.library.install": "Install Parts Library",
+    "cmd.workshop.list": "List Parts Libraries",
+    "cmd.workshop.refresh": "Refresh Parts Libraries",
+    "parts_library.find": "Find libraries…",
+    "parts_library.install": "Install…",
+    "parts_library.local": "Local libraries",
+    "parts_library.refresh_index": "Refresh",
+    "workshop.stale": "The library index needs refreshing. Please choose again once it has refreshed."
+  }
+}

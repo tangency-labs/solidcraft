@@ -597,3 +597,45 @@ fn the_question_ignores_keys_for_its_first_second() {
     crate::ui_kit::set_dialog_mnemonics(false);
     assert!(h.app.workshop.asked_at.is_none());
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn library_browser_filters_and_obeys_network_policy() {
+    let mut h = crate::scenario::Harness::new();
+    super::browser::fixture(&mut h.app).unwrap();
+    assert!(super::browser::offered(&h.app));
+    let shared = h.app.workshop.browser.shared.clone();
+    assert_eq!(super::browser::lock(&shared).kept("FASTENERS", 3).len(), 1);
+    assert!(super::browser::lock(&shared).kept("missing", 3).is_empty());
+    h.app.policy = crate::policy::Policy::from_json(r#"{"CheckForUpdates":0}"#);
+    assert!(!super::browser::offered(&h.app));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn library_browser_choosing_uses_the_existing_question() {
+    let mut h = crate::scenario::Harness::new();
+    super::browser::fixture(&mut h.app).unwrap();
+    super::browser::choose_after(&mut h.app, solidcraft_engine::workshop::Kind::Part, "fasteners", None);
+    let item = h.app.workshop.ask.as_ref().expect("existing confirmation");
+    assert_eq!(item.kind, Kind::Part);
+    assert_eq!(item.id, "fasteners");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn hostile_library_indexes_are_refused_without_panicking() {
+    for body in [b"null".as_slice(), b"[]", b"{", b"{\"items\":[null]}"] {
+        assert!(
+            super::browser::read(
+                &[],
+                &|_| Ok(Signed { body: body.to_vec(), signature: None, key_id: None }),
+                None,
+                0,
+                0,
+                &semver::Version::new(1, 0, 0)
+            )
+            .is_err()
+        );
+    }
+}

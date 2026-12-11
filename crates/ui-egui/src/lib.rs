@@ -5865,6 +5865,8 @@ impl SolveApp {
         #[cfg(feature = "usage-stats")]
         usage_stats::tick(self, ctx);
         plugin_updates::tick(self, ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        workshop::browser::install(self);
         workshop::tick(self, ctx);
         if fresh_input && self.issue_report.draft.is_none() && self.file_picker.is_none() {
             // Files dropped on the theme Import tile are themes (#8226).
