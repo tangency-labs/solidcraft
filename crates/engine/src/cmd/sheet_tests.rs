@@ -13801,3 +13801,34 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
         assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
     }
 }
+
+#[test]
+fn obsolete_sheet_face_attachment_reopens_only_on_its_unique_exact_plane() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    circle_sketch(&mut s, "Holes", json!({"face": [30, 20, 2.5]}), [30.0, 20.0], 4.0);
+    let id = s.doc.find_feature("Holes").unwrap().id;
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    // Old sheet labels are panel/side labels, never indices in today's face array.
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!("sheet:Body1:#0:bottom");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, plane);
+    // Rectangular stock: 100 * 60 * 2.5 mm³. No geometric change on reopen.
+    assert!((volume(&mut reopened) - 15000.0).abs() < 1e-6);
+    cut_through(&mut reopened, "Holes");
+    // Through circle: pi * (4/2)^2 * 2.5 = 10 pi mm³ removed.
+    assert!((volume(&mut reopened) - (15000.0 - 10.0 * PI)).abs() < 1e-5);
+    let again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(again.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(again.model.state().sketch(id).unwrap().plane, plane);
+
+    let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    sketch["plane"]["at"] = json!([300, 200, 2.5]);
+    let rejected = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let error = rejected.model.results.iter().find(|r| r.name == "Holes").unwrap().error.as_ref().unwrap();
+    assert!(error.contains("sheet:Body1:#0:bottom"));
+}

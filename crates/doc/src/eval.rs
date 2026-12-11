@@ -29860,8 +29860,8 @@ fn eval_feature_kind(
                     }
                     pl
                 }
-                // On a flat face of a sheet by the sheet's name for it: no such face now.
-                None if crate::sheet::plane_sheet_face(plane).is_some() => return Err(lost_sheet_face(plane)),
+                // Old sheet names require a unique exact face at the saved plane and pick.
+                None if crate::sheet::plane_sheet_face(plane).is_some() => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // A plane of numbers alone reads no body: placing them all is the design's size.
                 None if plane_is_fixed(plane) => doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?,
                 // Picks on bodies of other (moved) components are where those bodies are shown.
@@ -31628,8 +31628,8 @@ fn eval_sketch(
     };
     let (plane, face_warning) = match (anchor, plane) {
         (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
-        // A flat face of a sheet by the sheet's name for it: no such face now.
-        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => return Err(lost_sheet_face(plane)),
+        // Old sheet names require a unique exact face at the saved plane and pick.
+        (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => (doc.resolve_plane_in(vals, plane, 0, f.component, Some(&fst))?, None),
         (None, PlaneRef::Face { plane: picked, at, name, anchor: None, .. }) => face_plane(&fst, picked, *at, name.as_deref())?,
         (None, other) => {
             (doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst))?, None)
