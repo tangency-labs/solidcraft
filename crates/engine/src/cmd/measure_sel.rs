@@ -212,7 +212,6 @@ fn unmeasured_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> 
         CurveKind::Ellipse { .. } => Some("ellipse"),
         CurveKind::Spline { .. } => Some("spline"),
         CurveKind::Conic { .. } => Some("conic"),
-        _ => Some("curve"),
     }
 }
 
