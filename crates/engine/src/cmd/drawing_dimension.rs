@@ -760,7 +760,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
     let drawn =
         if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
-    let text_height_mm = crate::drawing_dimension_paper::text_height_mm(d, &dimension);
+    let text_height_mm = crate::drawing_dimension_paper::text_height_mm(d, dimension);
     dragged(
         dimension,
         &r,
