@@ -703,13 +703,15 @@ fn selected_eye_drag_reuses_its_first_visibility_target() {
 enum Take {
     /// A second click on the same set removes it.
     Toggle,
-    /// A Shift range only adds.
+    /// Bodies already picked stay: a Shift range, and a component's row in As-Built and Rigid
+    /// Group ([`crate::dialogs_assembly::row_picks_bodies`]).
     Add,
 }
 
 /// Put these bodies into the open dialog's active input, the same way as clicking each one
 /// ([`pick_from_browser`]). Returns false when that input does not take bodies, so the click
-/// keeps its ordinary meaning. A Shift range only adds; a group or component toggles.
+/// keeps its ordinary meaning. A Shift range only adds; a group toggles, and so does a component
+/// except in As-Built and Rigid Group, which decide per row.
 fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     let world = crate::open_meshing::session_world(&app.session);
     let picked: Vec<Sel> =
@@ -1344,6 +1346,10 @@ pub(crate) fn present(
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
         .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
+        // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
+        // view: a row clicked into it is not opened, which would drop the form. The arrows still
+        // move through the rows.
+        .enter_opens(app.dialog.is_none() && app.tree.redefine.is_none())
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
@@ -2700,11 +2706,11 @@ fn occurrence_rows_inner(
         }
     } else if r.clicked && !r.double && !rename_here {
         let names = app.session.occurrence_bodies(path, true).unwrap_or_default();
-        let nested_whole = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::row_adds_nested_whole(d, path));
-        if !offer_bodies(app, &names, if nested_whole { Take::Add } else { Take::Toggle }) {
+        let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
+            offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
+        });
+        if !offered {
             click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
-        } else if let Some(d) = app.dialog.as_mut() {
-            crate::dialogs_assembly::picked_whole_component(d, path, &names);
         }
     }
     if rename_here {
@@ -4392,8 +4398,12 @@ fn entry_row(
             && same_document(app, d)
             && item_drag(d).is_some_and(|d| d.comp == comp && d.folder == folder && !d.keys.contains(&e.key) && fits(d))
     };
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    // Scripts and the rename box keep the name alone.
+    let marked = crate::sketch_state::SketchState::marked(e.sketch_state, app.preferences.sketch_state_marks, &e.label);
+    let shift = marked.as_ref().map_or(0, |shown| shown.len().saturating_sub(e.label.len()));
     // A row listed in a search is a match: the matched part of its name is drawn strong.
-    let emphasis = app.tree.search.hits().and_then(|h| h.span(&e.label));
+    let emphasis = app.tree.search.hits().and_then(|h| h.span(&e.label)).map(|span| span.start + shift..span.end + shift);
     let r = node_row(
         rows,
         // Items don't drag during a search, as groups don't (`folder_level`).
@@ -4410,7 +4420,8 @@ fn entry_row(
             eye: Some(visible),
             icon: e.icon,
             kind_tip: e.tip,
-            label: &e.label,
+            label: marked.as_deref().unwrap_or(&e.label),
+            handle: marked.is_some().then_some(e.label.as_str()),
             name: true,
             rename: true,
             selected,

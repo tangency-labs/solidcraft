@@ -152,6 +152,10 @@ macro_rules! sketch_preferences {
             /// view while the tool runs (#27902). Off: it is not shown; errors, warnings and the other
             /// messages still are.
             sketch_tool_hints: bool = true, PAGE_SKETCH => check_tr("prefs.sketch.tool_hints");
+            /// A sketch's name in the Browser and History follows a mark of its solve state: `(-)`
+            /// while it is under constrained, `(+)` while its constraints conflict. Off (the
+            /// default): names alone.
+            sketch_state_marks: bool = false, PAGE_SKETCH;
             /// Temporary horizontal/vertical guides from hovered centres and edge midpoints.
             sketch_tracking_guides: bool = true, PAGE_SKETCH;
             /// While a drawing tool waits for a point, hovered sketch points (ends, corners, free

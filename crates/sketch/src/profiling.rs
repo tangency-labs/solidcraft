@@ -345,7 +345,10 @@ mod tests {
             assert_eq!(serde_json::to_value(a).unwrap(), serde_json::to_value(&b).unwrap());
             assert_eq!(plain, measured);
             assert_eq!(profile.counters.solve_calls, 1);
-            assert_eq!(profile.counters.lm_runs, 1);
+            // A solve that succeeds is polished: LM stops below its tolerance of 1e-9, above
+            // the rounding of these coordinates (10 x 64 units in the last place, 1.4e-13), so
+            // the polish is a second run. A stalled solve is not accepted and not polished.
+            assert_eq!(profile.counters.lm_runs, if stalled { 1 } else { 2 });
             assert_eq!(
                 profile.counters.linear_solves,
                 profile.counters.accepted_trials + profile.counters.rejected_trials + profile.counters.linear_failures
