@@ -1527,7 +1527,7 @@ impl OffsetExecutive {
             let margin = self
                 .original_extension_margin(plane)
                 .max(self.original_extension_margin(cylinder));
-            if super::reach::plane_cylinder_apart_near_edge(
+            let apart = super::reach::plane_cylinder_apart_near_edge(
                 kernel,
                 original,
                 edge,
@@ -1535,7 +1535,9 @@ impl OffsetExecutive {
                 &offset_cylinder,
                 distance,
                 margin,
-            )? {
+            )?;
+            kernel.check_cancelled(OP_OFFSET)?;
+            if apart {
                 return Ok(Some(plane));
             }
         }
