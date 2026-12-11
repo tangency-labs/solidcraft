@@ -5903,6 +5903,130 @@ fn scale_and_sketch_inserts_refuse_a_point_that_is_not_numbers() {
     run(&mut s, "sketch.insert_svg", json!({"text": svg, "at": null}));
 }
 
+/// A modelled thread's clearance (#4087) moves its whole profile away from the material, radially:
+/// an M6 shaft's crests and roots both move in by it, a tapped M6 hole's crests and roots both move
+/// out by it, so the thread keeps its depth, pitch and flanks and only its fit changes. A clearance
+/// of 0 is the thread itself, the same faces and volume as a thread without one. A cosmetic thread
+/// (nothing cut to move), a negative clearance and one as deep as the teeth are refused, the
+/// document unchanged. Before, the clearance did not exist: the shaft and hole came out at the
+/// thread's own size.
+#[test]
+fn a_clearance_moves_a_modelled_threads_whole_profile_away_from_the_material() {
+    let c = 0.2;
+    let part = |hole: bool| {
+        let mut s = Session::default();
+        if hole {
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "Part"}));
+            run(&mut s, "solid.cylinder", json!({"base": [10, 10, 0], "radius": 2.5, "height": 10, "operation": "cut", "targets": ["Part"]}));
+        } else {
+            run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        }
+        s
+    };
+    let face = |hole: bool| if hole { json!([12.5, 10, 5]) } else { json!([3.1, 0, 6]) };
+    // (smallest cylinder radius, largest, exact volume) after an M6 thread with `clearance`
+    let threaded = |hole: bool, clearance: Option<f64>| {
+        let mut s = part(hole);
+        let mut ask = json!({"face": face(hole), "designation": "M6", "modeled": true});
+        if let Some(c) = clearance {
+            ask["clearance"] = json!(c);
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "hole {hole}, {clearance:?}: {made}");
+        let radii = cylinder_radii(&s, "Part");
+        let lo = radii.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = radii.iter().copied().fold(0.0, f64::max);
+        (lo, hi, exact_volume(&s, "Part"))
+    };
+    for hole in [false, true] {
+        let own = threaded(hole, None);
+        assert_eq!(threaded(hole, Some(0.0)), own, "hole {hole}: a clearance of 0 changes nothing");
+        let (lo, hi, volume) = threaded(hole, Some(c));
+        // away from the material: in on a shaft, out in a hole; crests and roots alike
+        let away = if hole { c } else { -c };
+        assert!((lo - (own.0 + away)).abs() < 1e-6, "hole {hole}: smallest radius {lo}, not {} + {away}", own.0);
+        assert!((hi - (own.1 + away)).abs() < 1e-6, "hole {hole}: largest radius {hi}, not {} + {away}", own.1);
+        // either way the part loses material to the clearance
+        assert!(volume < own.2, "hole {hole}: {volume} against {}", own.2);
+    }
+    for (ask, says) in [
+        (json!({"face": face(false), "designation": "M6", "clearance": c}), "modeled: true"),
+        (json!({"face": face(false), "designation": "M6", "modeled": true, "clearance": -0.1}), "0 or more"),
+        (json!({"face": face(false), "designation": "M6", "modeled": true, "clearance": 1.0}), "as deep as"),
+    ] {
+        let mut s = part(false);
+        let saved = s.doc.to_json();
+        let e = s.execute("solid.thread", &ask).unwrap_err().to_string();
+        assert!(e.contains(says), "{ask}: {e}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
+}
+
+/// A modelled shaft thread's chamfered ends follow its clearance (#4087): an M6 shaft with a 0.2 mm
+/// clearance has its crest at 2.8 mm, so a 0.1 mm deep chamfer's foot is 2.7 mm, measured from that
+/// crest. Before, the foot was taken from the nominal crest (2.9 mm), above the moved crest, so the
+/// chamfer met nothing and was left out without a word: the threaded shaft with `tip: both` had the
+/// same volume as the one without. Now both ends are cut: the part is smaller by the two cones.
+#[test]
+fn a_shaft_threads_chamfer_is_measured_from_the_crest_its_clearance_moved() {
+    let volume = |tip: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        let mut ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": 0.2, "tip": tip});
+        if tip != "none" {
+            ask["chamfer_depth"] = json!("0.1 mm");
+        }
+        let made = run(&mut s, "solid.thread", ask);
+        assert!(s.model.state().body("Part").unwrap().body.validity().is_empty(), "tip {tip}: {made}");
+        exact_volume(&s, "Part")
+    };
+    let (plain, chamfered) = (volume("none"), volume("both"));
+    assert!(chamfered < plain - 1e-3, "the chamfers took nothing: {chamfered} against {plain}");
+}
+
+/// A clearance is checked as the thread evaluates it (#4087): a bare number in an expression in an
+/// inch design is inches.
+#[test]
+fn a_clearance_in_an_inch_design_reads_a_bare_number_in_inches() {
+    // A clearance is checked as the thread evaluates it: a bare number beside a parameter in an
+    // inch design is inches. With gap = 0.1 mm, `0.005 - gap` is 0.127 - 0.1 = 0.027 mm and is
+    // kept; read in millimetres it was 0.005 - 0.1 = -0.095 mm and refused as negative. The
+    // explicit `0.005 in - gap` means the same.
+    for clearance in ["0.005 - gap", "0.005 in - gap"] {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0.1 mm"}));
+        run(&mut s, "solid.cylinder", json!({"radius": "3.1 mm", "height": "12 mm", "body_name": "Part"}));
+        let ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": clearance});
+        if let Err(e) = s.execute("solid.thread", &ask) {
+            panic!("{clearance}: a clearance of 0.027 mm in an inch design was refused: {e}");
+        }
+    }
+}
+
+/// A clearance that is neither a length nor an expression (`true`, a list) is refused with the
+/// reason, the document unchanged, as a strict schema check refuses it; leaving it out or giving
+/// null is no clearance. Before, such a value was read as no clearance and the thread was cut at
+/// its own size without a word.
+#[test]
+fn a_clearance_that_is_no_length_is_refused_not_read_as_none() {
+    let part = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 3.1, "height": 12, "body_name": "Part"}));
+        s
+    };
+    for bad in [json!(true), json!([]), json!({})] {
+        let mut s = part();
+        let saved = s.doc.to_json();
+        let ask = json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": bad});
+        let e = s.execute("solid.thread", &ask).expect_err("a clearance of no length was taken").to_string();
+        assert!(e.contains("`clearance` must be a number or an expression"), "{ask}: {e}");
+        assert_eq!(s.doc.to_json(), saved);
+    }
+    let mut s = part();
+    run(&mut s, "solid.thread", json!({"face": [3.1, 0, 6], "designation": "M6", "modeled": true, "clearance": null}));
+}
+
 #[test]
 fn camera_filter_series_auto_sizes_and_models_thread() {
     use solidcraft_doc::thread_forms::ThreadItem;
