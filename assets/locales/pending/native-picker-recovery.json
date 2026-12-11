@@ -1,0 +1,6 @@
+{
+  "en": {
+    "file.picker_recovery_failed": "The recovery copy could not be saved. Your design is still open.",
+    "file.picker_recovery_saved": "A recovery copy is saved in {path}. Your design is still open."
+  }
+}

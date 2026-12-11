@@ -65,7 +65,7 @@ impl Wake for Repaint {
 }
 
 // AppKit can return nil when constructing a native panel. The Objective-C
-// binding panics in that case; treat just this known failure as cancellation.
+// binding panics in that case; turn just this known failure into a recoverable dialog error.
 fn guard_picker<T>(f: impl FnOnce() -> T) -> Result<T, ()> {
     #[cfg(any(target_os = "macos", test))]
     {
@@ -135,11 +135,12 @@ impl SolveApp {
             return;
         }
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
-        let Some(future) = self.services.pick_open_many.as_ref().map(|pick| pick(&filters)) else {
-            complete(self, Vec::new());
-            return;
-        };
-        self.begin_file_task(future, complete);
+        let future = guard_picker(|| self.services.pick_open_many.as_ref().map(|pick| pick(&filters)));
+        match future {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, Vec::new()),
+            Err(()) => self.begin_guarded_picker::<Vec<String>>(Err(()), complete),
+        }
     }
 
     /// Ask for one file of a kind (`label`, `extensions`), with the host's dialog for it, or the
@@ -184,8 +185,8 @@ impl SolveApp {
         }
         match self.services.pick_files.as_ref() {
             Some(pick) => {
-                let future = pick(label, extensions);
-                self.begin_file_task(future, complete);
+                let future = guard_picker(|| pick(label, extensions));
+                self.begin_guarded_picker(future, complete);
             }
             None => self.pick_file(label, extensions, move |app, path| complete(app, path.into_iter().collect())),
         }
@@ -200,8 +201,8 @@ impl SolveApp {
         }
         match self.services.pick_folders.as_ref() {
             Some(pick) => {
-                let future = pick();
-                self.begin_file_task(future, complete);
+                let future = guard_picker(pick);
+                self.begin_guarded_picker(future, complete);
             }
             None => self.pick_folder("", move |app, path| complete(app, path.into_iter().collect())),
         }
@@ -216,8 +217,8 @@ impl SolveApp {
         }
         match self.services.pick_files_or_folders.as_ref() {
             Some(pick) => {
-                let future = pick();
-                self.begin_file_task(future, complete);
+                let future = guard_picker(pick);
+                self.begin_guarded_picker(future, complete);
             }
             None => complete(self, Vec::new()),
         }
@@ -235,15 +236,25 @@ impl SolveApp {
     }
 
     fn begin_picker(&mut self, open: impl FnOnce(&crate::Services) -> Option<FilePickerFuture>, complete: Completion) {
-        let mut future = match guard_picker(|| open(&self.services)) {
-            Ok(Some(future)) => future,
-            Ok(None) => {
-                complete(self, None);
-                return;
-            }
+        match guard_picker(|| open(&self.services)) {
+            Ok(Some(future)) => self.begin_guarded_picker(Ok(future), complete),
+            Ok(None) => complete(self, None),
+            Err(()) => self.begin_guarded_picker::<Option<String>>(Err(()), complete),
+        }
+    }
+
+    // Panel creation can happen either in the service call or on the first poll.
+    // All single and batch pickers must cross both boundaries.
+    fn begin_guarded_picker<T: Default + 'static>(
+        &mut self,
+        future: Result<Pin<Box<dyn Future<Output = T>>>, ()>,
+        complete: impl FnOnce(&mut SolveApp, T) + 'static,
+    ) {
+        let mut future = match future {
+            Ok(future) => future,
             Err(()) => {
-                complete(self, None);
-                self.set_status(tr!(self, "file.picker_unavailable").to_string(), true);
+                self.picker_unavailable();
+                complete(self, T::default());
                 return;
             }
         };
@@ -255,10 +266,27 @@ impl SolveApp {
         self.begin_file_task(future, move |app, result| match result {
             Ok(path) => complete(app, path),
             Err(()) => {
-                complete(app, None);
-                app.set_status(tr!(app, "file.picker_unavailable").to_string(), true);
+                app.picker_unavailable();
+                complete(app, T::default());
             }
         });
+    }
+
+    fn picker_unavailable(&mut self) {
+        let mut message = tr!(self, "file.picker_unavailable").to_string();
+        if self.session.is_dirty() {
+            if let Some(autosave) = self.autosave.as_mut() {
+                let dir = autosave.dir.display().to_string();
+                let result = autosave.save(&self.session);
+                message = match result {
+                    Ok(_) => format!("{message} {}", tr!(self, "file.picker_recovery_saved", path = &dir)),
+                    Err(error) => format!("{message} {} {error}", tr!(self, "file.picker_recovery_failed")),
+                };
+            } else {
+                message = format!("{message} {}", tr!(self, "file.picker_recovery_failed"));
+            }
+        }
+        self.set_status(message, true);
     }
 
     /// Keep the existing picker/input lock while asynchronous file work runs.
@@ -416,6 +444,101 @@ mod tests {
             tick(&mut h.app, &h.ctx);
             assert_eq!(completed.get(), 1);
             assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+
+    #[test]
+    fn unavailable_native_panels_write_recovery_before_completion() {
+        // Nine host services, with both eager and lazy AppKit construction.
+        for kind in 0..9 {
+            for during_poll in [false, true] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+                let before = h.app.session.doc.to_json();
+                let dir = h.dir.join("panel-recovery");
+                crate::recovery_ui::start(&mut h.app, &dir, std::time::Duration::ZERO);
+                let fail = move || {
+                    if !during_poll {
+                        panic!("unexpected NULL returned from +[NSOpenPanel openPanel]");
+                    }
+                };
+                let single = move || -> FilePickerFuture {
+                    fail();
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSSavePanel savePanel]") })
+                };
+                let batch = move || -> FilesPickerFuture {
+                    fail();
+                    Box::pin(async { panic!("unexpected NULL returned from +[NSOpenPanel openPanel]") })
+                };
+                let completed = Rc::new(Cell::new(false));
+                let done = completed.clone();
+                let check = move |app: &mut SolveApp| {
+                    // Recovery must already be durable when cancellation is delivered.
+                    let autosave = app.autosave.as_ref().unwrap();
+                    let saver = autosave.active.as_ref().unwrap();
+                    let (doc, _) = solidcraft_engine::recovery::load(&autosave.dir, &saver.id).unwrap();
+                    assert_eq!(doc.to_json(), app.session.doc.to_json());
+                    assert!(app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains(&autosave.dir.display().to_string())));
+                    done.set(true);
+                };
+                let one = move |app: &mut SolveApp, path: Option<String>| {
+                    assert!(path.is_none());
+                    check(app);
+                };
+                let done = completed.clone();
+                let many = move |app: &mut SolveApp, paths: Vec<String>| {
+                    assert!(paths.is_empty());
+                    let autosave = app.autosave.as_ref().unwrap();
+                    let saver = autosave.active.as_ref().unwrap();
+                    let (doc, _) = solidcraft_engine::recovery::load(&autosave.dir, &saver.id).unwrap();
+                    assert_eq!(doc.to_json(), app.session.doc.to_json());
+                    assert!(app.status.as_ref().is_some_and(|(message, _, error)| *error && message.contains(&autosave.dir.display().to_string())));
+                    done.set(true);
+                };
+                match kind {
+                    0 => {
+                        h.app.services.pick_save = Some(Box::new(move |_, _| single()));
+                        h.app.pick_save("part.sc", &["sc"], one);
+                    }
+                    1 => {
+                        h.app.services.pick_open = Some(Box::new(move |_| single()));
+                        h.app.pick_open(one);
+                    }
+                    2 => {
+                        h.app.services.pick_file = Some(Box::new(move |_, _| single()));
+                        h.app.pick_file("Files", &[], one);
+                    }
+                    3 => {
+                        h.app.services.pick_folder = Some(Box::new(move |_| single()));
+                        h.app.pick_folder("", one);
+                    }
+                    4 => {
+                        h.app.services.pick_program = Some(Box::new(move |_| single()));
+                        h.app.pick_program("Program", one);
+                    }
+                    5 => {
+                        h.app.services.pick_open_many = Some(Box::new(move |_| batch()));
+                        h.app.pick_open_many_for(&[], many);
+                    }
+                    6 => {
+                        h.app.services.pick_files = Some(Box::new(move |_, _| batch()));
+                        h.app.pick_files("Files", &[], many);
+                    }
+                    7 => {
+                        h.app.services.pick_folders = Some(Box::new(batch));
+                        h.app.pick_folders(many);
+                    }
+                    _ => {
+                        h.app.services.pick_files_or_folders = Some(Box::new(batch));
+                        h.app.pick_files_or_folders(many);
+                    }
+                }
+                tick(&mut h.app, &h.ctx);
+                assert!(completed.get());
+                assert!(!h.app.file_picker_busy());
+                assert!(h.app.session.is_dirty());
+                assert_eq!(h.app.session.doc.to_json(), before);
+            }
         }
     }
 
