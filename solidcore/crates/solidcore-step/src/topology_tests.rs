@@ -9249,3 +9249,60 @@ fn surface_of_revolution_whole_turn_with_oblique_seam_meridian() {
         assert!((area - expected_area).abs() / expected_area < 1e-6, "deg={deg}: area {area} vs {expected_area}");
     }
 }
+
+/// An upper half-tube sector straddling the torus's U=0 seam. Its boundary consists of
+/// two parallels and two meridians; an annular sector and two half-disks close it.
+/// All curves are circles or lines, independent of any imported reference data.
+#[test]
+fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
+    let (major, minor, angle) = (20.0, 5.0, 0.2_f64);
+    let mut w = W::default();
+    let a = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{a},{major},{minor})"));
+    let point = |radius: f64, u: f64| [radius * det::cos(u), radius * det::sin(u), 0.0];
+    let outer = [point(major + minor, -angle), point(major + minor, angle)];
+    let inner = [point(major - minor, -angle), point(major - minor, angle)];
+    let vo = outer.map(|p| w.vertex(p));
+    let vi = inner.map(|p| w.vertex(p));
+    let parallel = |w: &mut W, radius: f64, vertices: [u64; 2]| {
+        let c = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], radius);
+        w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vertices[0], vertices[1]))
+    };
+    let outside = parallel(&mut w, major + minor, vo);
+    let inside = parallel(&mut w, major - minor, vi);
+    let mut meridians = Vec::new();
+    let mut radii = Vec::new();
+    let mut planes = Vec::new();
+    for (i, u) in [-angle, angle].into_iter().enumerate() {
+        let radial = [det::cos(u), det::sin(u), 0.0];
+        let normal = [det::sin(u), -det::cos(u), 0.0];
+        let c = w.circle(point(major, u), normal, radial, minor);
+        meridians.push(w.add(format!("EDGE_CURVE('',#{},#{},#{c},.T.)", vo[i], vi[i])));
+        radii.push(w.line_edge((vo[i], outer[i]), (vi[i], inner[i]), true, 1.0));
+        planes.push(w.plane(point(major, u), normal, radial));
+    }
+    let face = |w: &mut W, edges: &[(u64, bool)], surface, same_sense| {
+        let uses: Vec<_> = edges.iter().map(|&(e, forward)| w.oe(e, forward)).collect();
+        let bound = w.bound(&uses, true, true);
+        w.face(&[bound], surface, same_sense)
+    };
+    let tube = face(&mut w, &[(outside, true), (meridians[1], true), (inside, false), (meridians[0], false)], torus, true);
+    let plane = w.plane([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bottom = face(&mut w, &[(outside, false), (radii[0], true), (inside, true), (radii[1], false)], plane, false);
+    let left = face(&mut w, &[(meridians[0], true), (radii[0], false)], planes[0], true);
+    let right = face(&mut w, &[(meridians[1], false), (radii[1], true)], planes[1], false);
+    let shell = closed_shell(&mut w, &[tube, bottom, left, right]);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('trimmed torus',#{shell})"));
+    let s = one_solid(&w.file(&[solid]));
+    assert!(!s.sheet);
+    assert!(!s.notes.iter().any(|note| note.contains("left out")), "{:?}", s.notes);
+    assert_eq!(s.brep.faces.len(), 4);
+    let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+    let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+    assert_eq!(check.failures, 0, "{check:?}");
+    // Integrate r(R+r cos(v)) over u in [-a,a], v in [0,π], then add
+    // the annular sector (4aRr) and the two half-disks (πr²).
+    let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
+    let area = body.area(1e-7).unwrap();
+    assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}

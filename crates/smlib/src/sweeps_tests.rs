@@ -326,8 +326,7 @@ fn all_lateral_faces_of_a_partial_thread_offset_together() {
         }
     }
     let cut = Brep::from_record(&design, true).unwrap();
-    let points = cut.face_points_of(&selected).unwrap();
-    let moved = cut.offset_faces(&points, 1e-5, -0.2).expect("all 27 lateral faces must move together");
+    let moved = cut.offset_faces_by_index(&selected, -0.2).expect("all 27 lateral faces must move together");
     let record = moved.to_native().unwrap();
     let reopened = Brep::from_record(&record, true).unwrap();
     // A solid has a bounded material region as well as the infinite exterior region.

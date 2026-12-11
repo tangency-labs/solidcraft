@@ -4259,6 +4259,48 @@ fn socket_reach_lists_the_rib_in_the_sockets_way_and_shows_its_space() {
     assert_eq!(shown, 2, "the socket's space and the rib's part of it");
 }
 
+/// A result shown goes with its shapes when the design changes under it (a rib added by a script
+/// or an agent): the dialog never shows the socket clear beside a design where it is blocked.
+#[test]
+fn socket_reach_drops_its_result_when_the_design_changes() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 5, "body_name": "Plate"})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [30, 30, 5], "radius": 6.5, "height": 5, "operation": "new", "body_name": "Head"})).unwrap();
+    let mut app = SolveApp::new(s, Services::default());
+    app.apply_off_thread = Some(std::time::Duration::ZERO);
+    let ctx = crate::fonts::test_context();
+    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0));
+    app.start("inspect.socket_reach");
+    if let Some(input) = app.dialog.as_mut().and_then(|d| d.inputs.first_mut()) {
+        input.items = vec![Sel::Edge { body: "Head".into(), index: 0, point: Vec3::new(36.5, 30.0, 10.0) }];
+    }
+    let c = socket_reach(&app, app.dialog.as_ref().map_or(&[][..], |d| &d.inputs[..]), "19", "30", false);
+    if let Some(Kind::Assembly(Asm::SocketReach { diameter, length, flip, result, shown, asked, check, .. })) =
+        app.dialog.as_mut().map(|d| &mut d.kind)
+    {
+        (*result, *shown, *check) = (None, Vec::new(), Some(c));
+        *asked = (diameter.clone(), length.clone(), *flip);
+    }
+    let mut done = false;
+    for _ in 0..3000 {
+        let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        if matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::SocketReach { result: Some(_), check: None, .. }))) {
+            done = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(done, "the check never came back");
+    app.run("solid.box", json!({"corner": [39, 26, 5], "length": 3, "width": 8, "height": 40, "operation": "new", "body_name": "Rib"})).unwrap();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), ..Default::default() }, |ui| crate::dialogs::show(&mut app, ui.ctx()));
+    out.textures_delta.clear();
+    assert!(
+        matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Assembly(Asm::SocketReach { result: None, shown, .. })) if shown.is_empty()),
+        "the clear result was for the design before the rib"
+    );
+}
+
 /// The Joint dialog over two boxes, Component 1 taking a pick, in the harness (a real viewport).
 fn joint_picking_component_1() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
