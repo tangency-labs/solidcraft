@@ -1046,9 +1046,11 @@ pub(crate) fn entry_shows_in_model_group(entry: &solidcraft_engine::plugin::Entr
 
 /// Whether the Plugins menu and the Model tab's Plugins group list `entry`. An entry that only a
 /// docked panel of the plugin runs (a panel helper) stays out, unless it also declares a `menu` or
-/// `ribbon` slot (#22060). It remains a `<plugin>.<entry>` command for panels, scripts and MCP.
+/// `ribbon` slot (#22060). An entry that declares `"host_ui": false` (#30268) always stays out (the
+/// manifest allows it no slots). Either remains a `<plugin>.<entry>` command for panels, scripts and MCP.
 fn listed_in_menus(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> bool {
-    !plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some()
+    entry.host_ui != Some(false)
+        && (!plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some())
 }
 
 /// Whether the user has `plugin` turned on in Preferences › Plugins (read live, so turning it off
@@ -1111,6 +1113,9 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
         }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
+            if entry.host_ui == Some(false) {
+                continue;
+            }
             if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }

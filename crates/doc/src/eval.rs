@@ -2161,13 +2161,7 @@ impl ModelState {
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
                         let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-                        if f.id == b.feature
-                            && matches!(
-                                &f.kind,
-                                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                            )
-                            && olds.is_empty()
-                        {
+                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && olds.is_empty() {
                             cell.cached_construction = Some(f.id);
                         }
                         b.names = cell;
@@ -3831,6 +3825,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And lofts predating a small section far from its sketch's origin being paired as it is
         // near it (#30288).
         "loft-far-section-30288".hash(&mut h);
+    }
+    if let FeatureKind::Loft { rails, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        // Saved solid lofts along three or more rails predating each drawn curve going to the
+        // railed skin as one curve (#25084), rebuild once.
+        "loft-many-rails-joined-25084".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceRevolve { .. }) {
         // Saved lofts and surface revolves predating the plane of a flat face with several loops

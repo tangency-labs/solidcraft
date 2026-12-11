@@ -1287,7 +1287,7 @@ mod tests {
         ];
         let painted_solid = solid.with_paint(Some(solidcraft_kernel::Paint { opacity: 1.0, faces: imported_faces, name: None, layer: None }));
         let mut body = crate::ModelBody::new("TestBody".into(), painted_solid, 1);
-        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+        body.names = crate::naming::NameCell::saved(Arc::new(Names::new(face_names, info)), Some(1));
 
         let mut doc = Document::default();
         let make = |name: Option<&str>, point: Vec3, rgb: [u8; 3]| FaceLook {
@@ -1422,7 +1422,7 @@ mod tests {
             info.push(fi);
         }
         let mut body = crate::ModelBody::new("BenchBody".into(), solid, 1);
-        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+        body.names = crate::naming::NameCell::saved(Arc::new(Names::new(face_names, info)), Some(1));
 
         let mut doc = Document::default();
         for k in 0..500usize {
