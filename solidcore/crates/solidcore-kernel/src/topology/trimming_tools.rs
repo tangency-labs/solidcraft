@@ -4243,23 +4243,89 @@ mod tests {
         // length under 1.2e-4, against the outline's (0, 0, 2 * 200 * 200). Each of the
         // 14 point pairs adds terms of at most 2 * 200 * 200, so each sum rounds by at
         // most 14 * 14 * 8e4 * EPSILON, and the plane tips by at most
-        // (1e-4 + rounding) / (8e4 - 1.2e-4 - rounding).
-        let mut cs = outline(10.0);
-        cs.extend([
+        // (1e-4 + rounding) / (8e4 - 1.2e-4 - rounding). The same holds with the
+        // sliver listed first, as the first loop that starts the sum.
+        let sliver = [
             line3([60.0, 20.0, 10.0], [80.0, 20.0, 10.0]),
             line3([80.0, 20.0, 10.0], [70.0, 20.0 + 3e-6, 10.0 + 5e-6]),
             line3([70.0, 20.0 + 3e-6, 10.0 + 5e-6], [60.0, 20.0, 10.0]),
-        ]);
-        let r = order_curves_into_loops(&k, &cs, tol).unwrap();
-        assert!(r.status().is_ok(), "{:?}", r.status());
-        assert_eq!(r.loop_counts, vec![4, 3]);
+        ];
         let rounding = 14.0 * 14.0 * 8.0e4 * f64::EPSILON;
         let bound = (1e-4 + rounding) / (8.0e4 - 1.2e-4 - rounding);
+        for (cs, counts) in [
+            ([outline(10.0), sliver.to_vec()].concat(), vec![4, 3]),
+            ([sliver.to_vec(), outline(10.0)].concat(), vec![3, 4]),
+        ] {
+            let r = order_curves_into_loops(&k, &cs, tol).unwrap();
+            assert!(r.status().is_ok(), "{:?}", r.status());
+            assert_eq!(r.loop_counts, counts);
+            let n = r.plane_normal;
+            assert!(
+                (n.x * n.x + n.y * n.y).sqrt() <= bound,
+                "{counts:?}: {n:?} tips more than {bound}"
+            );
+        }
+    }
+
+    /// solidcore#3659: two loops of different areas at a small angle, a 10 x 10 square
+    /// on `z = 0` and a 20 x 20 square tilted by `t` about the x axis. Their doubled
+    /// area vectors are `(0, 0, 200)` and `800 (0, -sin t, cos t)`, so the plane's
+    /// normal is along their sum `(0, -4 sin t, 1 + 4 cos t)`, tipped by about `0.8 t`
+    /// (the mean of the unit normals tips by `t / 2`, the larger loop alone by `t`, the
+    /// first loop alone not at all).
+    #[test]
+    fn issue_3659_loops_count_by_their_area() {
+        let k = Kernel::default();
+        let t: f64 = 1e-4;
+        let (s, c) = det::sin_cos(t);
+        let tilted = |y: f64, x: f64| [x, y * c, y * s];
+        let cs = vec![
+            line3([0.0, 0.0, 0.0], [10.0, 0.0, 0.0]),
+            line3([10.0, 0.0, 0.0], [10.0, 10.0, 0.0]),
+            line3([10.0, 10.0, 0.0], [0.0, 10.0, 0.0]),
+            line3([0.0, 10.0, 0.0], [0.0, 0.0, 0.0]),
+            line3(tilted(-10.0, 20.0), tilted(-10.0, 40.0)),
+            line3(tilted(-10.0, 40.0), tilted(10.0, 40.0)),
+            line3(tilted(10.0, 40.0), tilted(10.0, 20.0)),
+            line3(tilted(10.0, 20.0), tilted(-10.0, 20.0)),
+        ];
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert!(r.status().is_ok(), "{:?}", r.status());
+        assert_eq!(r.loop_counts, vec![4, 4]);
+        let want = Vec3::new(0.0, -4.0 * s, 1.0 + 4.0 * c);
+        let want = want * (1.0 / want.length());
+        let n = r.plane_normal * r.plane_normal.z.signum();
+        // The corners are rounded by at most 40 * EPSILON, which moves each doubled
+        // area by at most its perimeter, 80, times that; the sums round by at most
+        // sqrt(3) gamma(16 + 2 + 4) times the sum of |d1| |d2| over the 16 terms, each
+        // under 30 * 30. Against the sum's length, over 900, the normal turns by at
+        // most their sum over 900, and the unit vector by at most twice that.
+        let corners = 2.0 * 80.0 * 40.0 * f64::EPSILON;
+        let sums = 3.0_f64.sqrt() * crate::nurbs::math::gamma(22) * 16.0 * 900.0;
+        let bound = 2.0 * (corners + sums) / 900.0;
+        assert!((n - want).length() <= bound, "{n:?} against {want:?}");
+    }
+
+    /// solidcore#3659: loops with no area between them keep upstream's plane. Each loop
+    /// runs from `P` to `Q` and back to 5e-6 past `P` along the line `y = z` on
+    /// `x = 10` (and on `x = 20`). Every difference about the first point is `(0, a, a)`,
+    /// so every cross product, and the sum, is exactly zero; the plane is then
+    /// upstream's, square to y, which the lines leave, so they are refused as off it.
+    /// (Upstream's Newell sum of a loop is `(-2.5e-11, -20 * 5e-6, 0)` on `x = 10` and
+    /// `(-2.5e-11, -40 * 5e-6, 0)` on `x = 20`: its x is under 1e-6 of its length.)
+    #[test]
+    fn issue_3659_loops_without_area_keep_upstreams_plane() {
+        let k = Kernel::default();
+        let mut cs = Vec::new();
+        for x in [10.0, 20.0] {
+            cs.push(line3([x, 0.0, 0.0], [x, 10.0, 10.0]));
+            cs.push(line3([x, 10.0, 10.0], [x, 5e-6, 5e-6]));
+        }
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![2, 2]);
+        assert!(r.closed && !r.on_plane, "{:?}", r.status());
         let n = r.plane_normal;
-        assert!(
-            (n.x * n.x + n.y * n.y).sqrt() <= bound,
-            "{n:?} tips more than {bound}"
-        );
+        assert!(n.x.abs() < 1e-6 && n.z.abs() < 1e-6, "{n:?}");
     }
 
     #[test]

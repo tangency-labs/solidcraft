@@ -2396,8 +2396,19 @@ mod tests {
         ];
         let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
         let z = Vec3::new(0.0, 0.0, 1.0);
-        let body = create_linear_sweep(&mut k, &curves, z, 10.0, true).unwrap();
+        let mut body = create_linear_sweep(&mut k, &curves, z, 10.0, true).unwrap();
+        // A wall per line and two caps; a bottom, a top and a side edge per line; a
+        // bottom and a top vertex per line end.
         assert_eq!(body.face_list().len(), 9, "seven walls and two caps");
+        assert_eq!(body.edge_list().len(), 21);
+        assert_eq!(body.vertex_list().len(), 14);
         assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        let check = crate::topology::brep::validation::check_brep(
+            &mut k,
+            &mut body,
+            crate::topology::brep::validation::CheckLevel::Level0,
+        )
+        .unwrap();
+        assert!(check.is_valid(), "{:?}", check.lines());
     }
 }
