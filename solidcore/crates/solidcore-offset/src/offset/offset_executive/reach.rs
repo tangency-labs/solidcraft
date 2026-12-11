@@ -4554,6 +4554,22 @@ mod tests {
     use crate::topology::brep::p1 as bp1;
     use crate::topology::EdgeId;
 
+    #[test]
+    fn cancellation_stops_the_edge_hull_diagnostic() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let (body, _) = box_faceuses(&mut k, false);
+        let edge = body.edge_list()[0];
+        let start = edge::start_vertex(&body, edge).unwrap().unwrap();
+        let centre = body.vertex(start).unwrap().point;
+        assert!(edge_hull_radius(&k, &body, edge, centre).unwrap().is_some());
+
+        k.set_cancel_token(CancelToken::after_polls(2));
+        let error = edge_hull_radius(&k, &body, edge, centre).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
+    }
+
     /// The basin's ruled side: rows 46 long at its rim and 20 at its floor.
     #[test]
     fn a_narrowing_side_is_short_of_its_distance_where_it_narrows() {
