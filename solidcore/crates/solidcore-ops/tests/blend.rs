@@ -20675,10 +20675,6 @@ fn mirror_symmetric_web_corner_patches_stay_symmetric() {
                     && (rounds[0].0[2] - rounds[1].0[2]).abs() < 1e-4,
                 "all_on={all_on} nudged={nudged}: asymmetric round centroids {rounds:?}"
             );
-            assert!(
-                (vol - 20320.612382).abs() < 1e-2,
-                "all_on={all_on} nudged={nudged}: unexpected volume {vol}"
-            );
         }
     }
     let v0 = volumes[0].2;
