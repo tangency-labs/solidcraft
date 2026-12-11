@@ -1,0 +1,305 @@
+//! The host role: an app that shows another app in one of its panels.
+//!
+//! The host starts the guest as a child process, opens the textures the guest announces on its
+//! own wgpu device, and keeps track of which one holds the latest finished frame.
+
+use std::process::{Child, Command};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+use crate::Result;
+use crate::channel::{self, Fd, Sender};
+use crate::protocol::{AdapterId, GuestToHost, HostToGuest, PROTOCOL_VERSION, ToolSet};
+use crate::surface::{self, ImportSource, SharedTexture};
+
+/// What the host tells a guest at `Welcome`.
+#[derive(Clone, Debug)]
+pub struct HostConfig {
+    /// Panel size in physical pixels.
+    pub width: u32,
+    pub height: u32,
+    pub pixels_per_point: f32,
+    pub dark_mode: bool,
+    /// Tool sets to show. Empty means the guest's own embedded default.
+    pub tool_sets: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum HostEvent {
+    /// The guest said hello and has been welcomed.
+    Connected {
+        app: String,
+        tool_sets: Vec<ToolSet>,
+    },
+    /// A new frame is ready; see [`Host::frame`].
+    Frame,
+    ToolSetsChanged(Vec<String>),
+    /// Something failed that the session survives (for example a texture pool that had already
+    /// been replaced by the time we tried to open it).
+    Warning(String),
+    /// The guest is gone: it closed, crashed, or broke the protocol. The panel should say so
+    /// and offer a restart.
+    Exited(String),
+}
+
+/// The frame currently on show.
+pub struct Frame {
+    /// Changes whenever a different texture is on show; use it to key a texture registration.
+    pub key: (u32, u32),
+    pub view: wgpu::TextureView,
+    /// The part of the texture the frame fills, from its top-left, in physical pixels.
+    pub width: u32,
+    pub height: u32,
+    /// The whole texture, which is usually larger than the frame.
+    pub texture_width: u32,
+    pub texture_height: u32,
+}
+
+pub struct Host {
+    child: Child,
+    tx: Sender,
+    rx: mpsc::Receiver<Option<(GuestToHost, Vec<Fd>)>>,
+    device: wgpu::Device,
+    adapter: AdapterId,
+    config: HostConfig,
+    pool: Vec<SharedTexture>,
+    pool_size: (u32, u32),
+    generation: u32,
+    frame_rate: crate::stats::FrameRate,
+    frame: Option<Frame>,
+    connected: bool,
+    /// The guest asked for a `DrawNext` that has not been sent yet.
+    frame_requested: bool,
+    started: Instant,
+    exited: bool,
+}
+
+impl Host {
+    /// Start `command` as a guest. Returns at once; the handshake completes in [`Host::poll`].
+    ///
+    /// `wake` is called from another thread whenever the guest sent something, so the caller's
+    /// event loop can wake up and call `poll` (for egui: `ctx.request_repaint()`).
+    pub fn spawn(
+        command: Command,
+        device: &wgpu::Device,
+        adapter: &wgpu::Adapter,
+        config: HostConfig,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Host> {
+        let (child, tx, mut receiver) = channel::spawn(command)?;
+        let (forward, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("craft-embed host reader".into())
+            .spawn(move || {
+                loop {
+                    let received = receiver.recv_with_fds::<GuestToHost>();
+                    let done = received.is_err();
+                    if let Err(e) = &received {
+                        log::info!("guest channel closed: {e}");
+                    }
+                    if forward.send(received.ok()).is_err() {
+                        break;
+                    }
+                    wake();
+                    if done {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| crate::Error(format!("could not start the reader thread: {e}")))?;
+        Ok(Host {
+            child,
+            tx,
+            rx,
+            device: device.clone(),
+            adapter: AdapterId::of(adapter),
+            config,
+            pool: Vec::new(),
+            pool_size: (0, 0),
+            generation: 0,
+            frame_rate: crate::stats::FrameRate::new("host: guest frames received"),
+            frame: None,
+            connected: false,
+            frame_requested: false,
+            started: Instant::now(),
+            exited: false,
+        })
+    }
+
+    /// Handle everything the guest sent since the last call. Never blocks.
+    pub fn poll(&mut self) -> Vec<HostEvent> {
+        let mut events = Vec::new();
+        while !self.exited {
+            let Ok(message) = self.rx.try_recv() else { break };
+            let Some((message, fds)) = message else {
+                self.exit(&mut events, "the guest closed its end of the channel");
+                break;
+            };
+            match message {
+                GuestToHost::Hello { protocol, app, tool_sets } => {
+                    if protocol != PROTOCOL_VERSION {
+                        self.exit(&mut events, &format!("the guest speaks protocol {protocol}, this host {PROTOCOL_VERSION}"));
+                        break;
+                    }
+                    let welcome = HostToGuest::Welcome {
+                        protocol: PROTOCOL_VERSION,
+                        adapter: self.adapter.clone(),
+                        width: self.config.width,
+                        height: self.config.height,
+                        pixels_per_point: self.config.pixels_per_point,
+                        dark_mode: self.config.dark_mode,
+                        tool_sets: self.config.tool_sets.clone(),
+                    };
+                    self.send(&mut events, &welcome);
+                    self.connected = true;
+                    events.push(HostEvent::Connected { app, tool_sets });
+                }
+                GuestToHost::SurfaceSet { generation, width, height, textures } => {
+                    let source = ImportSource { guest: &self.child };
+                    match surface::import_pool(&self.device, width, height, &textures, fds, &source) {
+                        Ok(pool) => {
+                            // The frame on show keeps its own reference to its texture, so the
+                            // old pool can go.
+                            self.pool = pool;
+                            self.pool_size = (width, height);
+                            self.generation = generation;
+                        }
+                        Err(e) => events.push(HostEvent::Warning(format!("could not open the guest's textures: {e}"))),
+                    }
+                }
+                GuestToHost::FrameReady { generation, index, width, height } => {
+                    if generation != self.generation {
+                        continue; // A frame of a pool we never opened or have replaced.
+                    }
+                    let Some(texture) = self.pool.get(index as usize) else {
+                        self.exit(&mut events, "the guest named a texture it never announced");
+                        break;
+                    };
+                    if width == 0 || height == 0 || width > self.pool_size.0 || height > self.pool_size.1 {
+                        self.exit(&mut events, "the guest sent a frame larger than its texture");
+                        break;
+                    }
+                    let shown = Frame {
+                        key: (generation, index),
+                        view: texture.view.clone(),
+                        width,
+                        height,
+                        texture_width: self.pool_size.0,
+                        texture_height: self.pool_size.1,
+                    };
+                    self.frame_rate.frame(&[]);
+                    if let Some(previous) = self.frame.replace(shown) {
+                        let release = HostToGuest::FrameRelease { generation: previous.key.0, index: previous.key.1 };
+                        self.send(&mut events, &release);
+                    }
+                    events.push(HostEvent::Frame);
+                }
+                GuestToHost::ToolSetsChanged { enabled } => events.push(HostEvent::ToolSetsChanged(enabled)),
+                GuestToHost::Goodbye => {
+                    self.exit(&mut events, "the guest closed");
+                    break;
+                }
+                GuestToHost::RequestFrame => self.frame_requested = true,
+            }
+        }
+        events
+    }
+
+    fn exit(&mut self, events: &mut Vec<HostEvent>, reason: &str) {
+        if !self.exited {
+            self.exited = true;
+            events.push(HostEvent::Exited(reason.to_owned()));
+        }
+    }
+
+    fn send(&mut self, events: &mut Vec<HostEvent>, message: &HostToGuest) {
+        if self.exited {
+            return;
+        }
+        if let Err(e) = self.tx.send(message) {
+            self.exit(events, &format!("the guest stopped listening ({e})"));
+        }
+    }
+
+    /// Send without anywhere to report a failure; the next `poll` reports the closed channel.
+    fn send_quietly(&mut self, message: &HostToGuest) {
+        if self.connected && !self.exited {
+            let _ = self.tx.send(message);
+        }
+    }
+
+    /// The latest finished frame, if the guest has produced one.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected && !self.exited
+    }
+
+    pub fn has_exited(&self) -> bool {
+        self.exited
+    }
+
+    /// Tell the guest its panel changed size (physical pixels). Cheap to call every frame: it
+    /// only sends when something changed.
+    pub fn resize(&mut self, width: u32, height: u32, pixels_per_point: f32) {
+        let (width, height) = (width.max(1), height.max(1));
+        if (width, height, pixels_per_point) == (self.config.width, self.config.height, self.config.pixels_per_point) {
+            return;
+        }
+        self.config.width = width;
+        self.config.height = height;
+        self.config.pixels_per_point = pixels_per_point;
+        self.send_quietly(&HostToGuest::Resize { width, height, pixels_per_point });
+    }
+
+    /// The size last given to the guest, in physical pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
+    }
+
+    /// Call once at the start of every host frame that shows the guest: when the guest asked for
+    /// a frame, it is told to draw now. A panel that is not shown never calls this, so a hidden
+    /// guest draws nothing.
+    pub fn begin_frame(&mut self) {
+        if self.frame_requested && self.connected && !self.exited {
+            self.frame_requested = false;
+            let time_ms = u32::try_from(self.started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            self.send_quietly(&HostToGuest::DrawNext { time_ms });
+        }
+    }
+
+    /// Forward input, already translated into the panel's coordinates.
+    pub fn send_input(&mut self, events: Vec<egui::Event>, focused: bool) {
+        self.send_quietly(&HostToGuest::Input { events, focused });
+    }
+
+    pub fn set_tool_sets(&mut self, enabled: Vec<String>) {
+        self.config.tool_sets = enabled.clone();
+        self.send_quietly(&HostToGuest::ToolSetsSet { enabled });
+    }
+
+    /// Ask the guest to close. It answers by exiting, which `poll` reports as `Exited`.
+    pub fn close(&mut self) {
+        self.send_quietly(&HostToGuest::Close);
+    }
+}
+
+impl Drop for Host {
+    /// Never leave a guest running without its host: ask it to close, give it a moment, then
+    /// end it.
+    fn drop(&mut self) {
+        let _ = self.tx.send(&HostToGuest::Close);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                _ => break,
+            }
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
