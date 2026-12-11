@@ -180,7 +180,7 @@ pub(crate) fn item(app: &SolveApp, id: &str) -> Option<Item> {
             Some((_, label)) => act("ui.repeat", &format!("Repeat {label}"), "redo").on(app.repeat_refusal().is_none()),
             None => act("ui.repeat", "Repeat", "redo").on(false),
         }),
-        "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(app.session.has_selection())),
+        "delete" => Some(act("ui.delete", "Delete", "delete").key("Del").on(!crate::delete::nothing_to_delete(app))),
         "undo" => Some(cmd(app, "edit.undo", "Undo").on(!app.session.undo.is_empty())),
         _ if crate::render_workspace::active(app)
             && matches!(id, "appearance.assign" | "render.settings.set" | "render.camera.fit" | "render.compare") =>
