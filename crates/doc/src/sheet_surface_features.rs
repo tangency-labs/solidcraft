@@ -4052,12 +4052,6 @@ pub(crate) fn close_corners_on(
             continue;
         }
         let parts = |m: Vec2, an: &Anchor, e: f64| m.dot(if e == 0.0 { an.dir } else { -an.dir }) < -1e-6;
-        // When a new flange on `p` meets `p`'s own parent panel across `k` (`!across && side_q < 0.0`),
-        // and the meeting line leans backward out of either panel, they part into open space; closing
-        // would grow a wedge outward past the panel's own edge, so leave the corner open.
-        if !across && side_q < 0.0 && open_in.is_none() && (parts(mf, &on_f, e1) || parts(mw, &on_w, e2)) {
-            continue;
-        }
         // Across a bend, on its outside: the line leans back past the new flange's end, away from
         // its bend, so the flanges part as they rise. Closed, each would grow past its end into
         // the V over the bend; and each, running to the bend's sharp, already lies past the bend's
@@ -4139,7 +4133,12 @@ pub(crate) fn close_corners_on(
         );
         let ((rf, of), (rw, ow)) =
             if open_in.is_some() { (fill_bites(&rf, of, at_f, reach), fill_bites(&rw, ow, at_w, reach)) } else { ((rf, of), (rw, ow)) };
-        let (Some(moved_f), Some(moved_w)) = (to_line(&rf, of, &on_f, -1.0, e1, s1, mf, t)?, to_line(&rw, ow, &on_w, side_w, e2, s2, mw, t)?) else {
+        // Do not use the inside-bend thickness band when a `!across && side_q < 0.0` meeting line
+        // leans backward out of either panel: exact-anchor corners (e.g. a leaning converted wall)
+        // still close as before, while unstretched inside-bend parent panels stay open.
+        let band = if !across && side_q < 0.0 && open_in.is_none() && (parts(mf, &on_f, e1) || parts(mw, &on_w, e2)) { 0.0 } else { t };
+        let (Some(moved_f), Some(moved_w)) = (to_line(&rf, of, &on_f, -1.0, e1, s1, mf, band)?, to_line(&rw, ow, &on_w, side_w, e2, s2, mw, band)?)
+        else {
             continue;
         };
         let (hf, hw) = (moved_f.rise, moved_w.rise);
