@@ -4523,4 +4523,8 @@ fn show_hide_on_a_plane_row_tells_a_selected_namesake_apart() {
     app.run("select.set", json!({"items": [{"type": "feature", "id": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
     act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
     assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
+    // The same with the namesake picked as a plane, which carries its feature id.
+    app.run("select.set", json!({"items": [{"type": "plane", "name": "Mid", "feature": mids[1]}, {"type": "feature", "id": upper}]})).unwrap();
+    act(&mut app, &Target::Plane { id: mids[0] }, "Show/Hide");
+    assert!(!app.session.visibility.hidden_origin.iter().any(|n| n == "Upper"), "{:?}", app.session.visibility.hidden_origin);
 }

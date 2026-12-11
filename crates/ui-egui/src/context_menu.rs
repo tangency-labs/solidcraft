@@ -3206,7 +3206,9 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
     // By id for a picked feature: another component may have a plane of the same name.
     let among = app.session.selection.iter().any(|s| match s {
         Sel::Feature { id: picked } => *picked == id,
-        Sel::Plane { name: picked, .. } | Sel::Axis { name: picked, .. } | Sel::ConstructionPoint { name: picked, .. } => picked == name,
+        Sel::Plane { name: picked, feature } | Sel::Axis { name: picked, feature } | Sel::ConstructionPoint { name: picked, feature } => {
+            feature.map_or(picked == name, |f| f == id)
+        }
         _ => false,
     });
     let (keys, show) = if among {
