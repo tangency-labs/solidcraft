@@ -308,6 +308,11 @@ pub(crate) fn forget_found(app: &mut SolveApp) {
     app.tree.found = None;
 }
 
+/// The design the tree was last read from is let go of: the tree reads the one shown again.
+pub(crate) fn forget_model(app: &mut SolveApp) {
+    app.tree.model = None;
+}
+
 /// The placement a body (by its world name) is in: its component, its name in that component and
 /// the placement's path. One look through the placements.
 fn body_placement(app: &SolveApp, body: &str) -> Option<(u64, String, Vec<u64>)> {
@@ -1164,9 +1169,11 @@ pub(crate) fn node_id(key: &str) -> NodeId {
     egui::Id::unique(("sc_browser_row", key)).value()
 }
 
-/// The kinds of rows the Browser drags: a folder's items or groups, and placements.
+/// The kinds of rows the Browser drags, one number each: a folder's items or groups, placements,
+/// and a drawing's sheets (`drawing_workspace::browser`).
 const DRAG_ITEMS: u32 = 0;
 const DRAG_PLACEMENTS: u32 = 1;
+pub(crate) const DRAG_SHEETS: u32 = 2;
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
 /// (in the order a Shift range spans), the kind it drags as, the drops it takes and its rule for
@@ -1335,7 +1342,7 @@ pub(crate) fn present(
 }
 
 /// Whether rows dragged in the panel come from this document.
-fn same_document(app: &SolveApp, dragged: &Dragged) -> bool {
+pub(crate) fn same_document(app: &SolveApp, dragged: &Dragged) -> bool {
     dragged.source.scope == app.session.uid
 }
 
@@ -1574,6 +1581,11 @@ impl Actions {
 
     fn drop_from(&mut self, source: crate::semantic_content::ContentSource, action: DropAction) {
         self.drop = Some((source, action));
+    }
+
+    /// A drawing's sheets dropped into a new `order` (every sheet's id), from the drag's `source`.
+    pub(crate) fn drop_sheets(&mut self, source: panel::Source, order: Vec<u64>) {
+        self.drop_from(crate::semantic_content::content_source(source), DropAction::SheetOrder { order });
     }
 }
 
@@ -2038,8 +2050,8 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
         let output = egui::Frame::NONE
             .inner_margin(inset)
             .show(ui, |ui| {
-                present(app, ui, acts, (true, shrink_height), |app, rows, _| {
-                    crate::drawing_workspace::browser::show(app, rows);
+                present(app, ui, acts, (true, shrink_height), |app, rows, acts| {
+                    crate::drawing_workspace::browser::show(app, rows, acts);
                 })
             })
             .inner;
@@ -4481,6 +4493,11 @@ fn entry_row(
         && let Thing::Plane(name) = &e.thing
     {
         acts.hover_plane = Some(name.clone());
+        // Its feature too, as an axis or point row names its own: the view draws a hidden plane
+        // for this row only, not for another of the same name (#30340).
+        if let Ok(id) = e.key.parse() {
+            acts.hover_feature = Some(id);
+        }
     }
     if r.hovered
         && let Thing::Sketch(id) = &e.thing
@@ -4611,6 +4628,10 @@ enum DropAction {
         parent: u64,
         parent_path: Vec<u64>,
     },
+    /// A drawing's sheets, every one's id in the new order.
+    SheetOrder {
+        order: Vec<u64>,
+    },
 }
 
 fn entry_json(e: &BrowserEntry) -> Value {
@@ -4670,6 +4691,7 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
                 Err(e) => app.set_status(e, true),
             }
         }
+        DropAction::SheetOrder { order } => crate::drawing_workspace::reorder_sheets(app, &order),
     }
 }
 

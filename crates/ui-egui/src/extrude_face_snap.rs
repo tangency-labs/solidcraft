@@ -10,7 +10,7 @@
 //! The distance stays a distance: the face is not stored with the extrude (To Object does that).
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use cad_values::{Plane, Vec2, Vec3};
 use egui::{Pos2, Stroke};
@@ -49,11 +49,11 @@ struct FlatFace {
     points: Vec<Vec3>,
 }
 
-/// What is known of the bodies of the last model state looked at, by body: its mesh's box and
-/// its flat faces, each worked out when first asked.
+/// What is known of the bodies of the last model state looked at (held weakly: a closed design's
+/// is freed), by body: its mesh's box and its flat faces, each worked out when first asked.
 #[derive(Default)]
 struct Known {
-    state: Option<Arc<ModelState>>,
+    state: Weak<ModelState>,
     boxes: Vec<Option<Option<Aabb3>>>,
     faces: Vec<Option<Arc<Vec<FlatFace>>>>,
 }
@@ -61,8 +61,8 @@ struct Known {
 impl Known {
     /// What is known of `st`'s bodies: forgotten when the state is another.
     fn of(&mut self, st: &Arc<ModelState>) -> &mut Self {
-        if !self.state.as_ref().is_some_and(|known| Arc::ptr_eq(known, st)) {
-            *self = Known { state: Some(st.clone()), boxes: vec![None; st.bodies.len()], faces: vec![None; st.bodies.len()] };
+        if !std::ptr::eq(self.state.as_ptr(), Arc::as_ptr(st)) {
+            *self = Known { state: Arc::downgrade(st), boxes: vec![None; st.bodies.len()], faces: vec![None; st.bodies.len()] };
         }
         self
     }

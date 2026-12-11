@@ -1502,13 +1502,24 @@ fn openings(r: &Region2) -> Vec<Region2> {
 /// Whether `p` lies in `r` and at least `margin` from each of its edges (not on its outline or a
 /// hole's, where a wall's own rim and bores have their edges).
 fn well_inside(r: &Region2, p: Vec2, margin: f64) -> bool {
-    r.contains(p) && r.loops().flat_map(|l| l.segs.iter()).all(|s| s.point_at(s.closest_param(p)).dist(p) >= margin)
+    r.contains(p) && clear_of_edges(r, p, margin)
+}
+
+/// Whether `p` lies at least `margin` from each edge of `r`.
+fn clear_of_edges(r: &Region2, p: Vec2, margin: f64) -> bool {
+    r.loops().flat_map(|l| l.segs.iter()).all(|s| s.point_at(s.closest_param(p)).dist(p) >= margin)
 }
 
 #[cfg(test)]
 thread_local! {
     /// How many times [`HalfWalls`] has asked the kernel's wall test on this thread.
     static HALF_WALL_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many loops [`HalfWalls::first`] has prepared on this thread: a polyline each at most.
+    static LOOPS_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many points it has tested on this thread: each made at least one polyline before.
+    static POINTS_TESTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: it tests each point with [`well_inside`], as before.
+    static TESTED_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The samples (exact points of the body's edges) between the two faces of a flat wall `gap`
@@ -1539,13 +1550,32 @@ impl<'a> HalfWalls<'a> {
     }
 
     /// The first sample, not one of `skip`, that lies strictly between the two faces, more than
-    /// the margin from either, and well inside `shared`. `None` when there is none.
+    /// the margin from either, and well inside `shared`. `None` when there is none. The regions'
+    /// polylines are made once for the search, when a sample first needs them.
     fn first(&mut self, shared: &[Region2], skip: &[[f64; 3]]) -> Option<[f64; 3]> {
         let HalfWalls { samples, frame, halves, margin, seen } = self;
         let (frame, halves, margin) = (&*frame, &halves[..], *margin);
+        #[cfg(test)]
+        if TESTED_AS_BEFORE.get() {
+            return samples.iter().zip(seen.iter_mut()).filter(|((p, _), _)| !skip.contains(p)).find_map(|((p, _), seen)| {
+                let at = *seen.get_or_insert_with(|| in_half(halves, frame, *p));
+                at.filter(|uv| shared.iter().any(|r| well_inside(r, *uv, margin))).map(|_| *p)
+            });
+        }
+        let mut regions: Option<Vec<_>> = None;
         samples.iter().zip(seen.iter_mut()).filter(|((p, _), _)| !skip.contains(p)).find_map(|((p, _), seen)| {
-            let at = *seen.get_or_insert_with(|| in_half(halves, frame, *p));
-            at.filter(|uv| shared.iter().any(|r| well_inside(r, *uv, margin))).map(|_| *p)
+            let uv = (*seen.get_or_insert_with(|| in_half(halves, frame, *p)))?;
+            let regions = regions.get_or_insert_with(|| {
+                #[cfg(test)]
+                LOOPS_PREPARED.with(|n| n.set(n.get() + shared.iter().flat_map(Region2::loops).count()));
+                shared.iter().map(|r| (r, r.prepared())).collect()
+            });
+            let inside = regions.iter().any(|(r, prepared)| {
+                #[cfg(test)]
+                POINTS_TESTED.with(|n| n.set(n.get() + 1));
+                prepared.contains(uv) && clear_of_edges(r, uv, margin)
+            });
+            inside.then_some(*p)
         })
     }
 }
@@ -1590,10 +1620,67 @@ fn edge_inside(
 /// point classification: `Some(false)` in its material, `None` on its boundary or where the
 /// classification refuses.
 fn air_at(body: &Body, p: [f64; 3]) -> Option<bool> {
-    match body.classify_point(vec3(p)).ok()? {
+    #[cfg(test)]
+    AIR_ASKS.with(|n| n.set(n.get() + 1));
+    air(body.classify_point(vec3(p)).ok()?)
+}
+
+/// [`air_at`]'s answer for a point of class `c`.
+fn air(c: solidcraft_kernel::PointClass) -> Option<bool> {
+    match c {
         solidcraft_kernel::PointClass::Outside => Some(true),
         solidcraft_kernel::PointClass::Inside => Some(false),
         solidcraft_kernel::PointClass::OnBoundary => None,
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times the openings' middle points were classified on this thread (a batch counts
+    /// once).
+    static AIR_ASKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Test switch: [`Airs`] classifies each point on its own, as before the batch.
+    static AIR_ONE_BY_ONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// [`air_at`] at the middle point of each opening of a wall (`None`: it has none), with all the
+/// points classified in one call ([`Body::classify_points`]: one classification of the body, not
+/// one a point). The batch gives each point the class [`Body::classify_point`] gives it. When it
+/// fails (as a whole, on the first point it cannot classify) or another kernel holds the body
+/// (which the single call asks first), each point is classified on its own when it is read.
+struct Airs<'a> {
+    body: &'a Body,
+    middles: Vec<Option<[f64; 3]>>,
+    /// Each opening's class from the batch, when it answered.
+    batch: Option<Vec<Option<solidcraft_kernel::PointClass>>>,
+}
+
+impl<'a> Airs<'a> {
+    fn of(body: &'a Body, middles: Vec<Option<[f64; 3]>>) -> Self {
+        let at: Vec<Vec3> = middles.iter().flatten().map(|p| vec3(*p)).collect();
+        #[cfg(test)]
+        if AIR_ONE_BY_ONE.get() {
+            return Airs { body, middles, batch: None };
+        }
+        let batch = if at.len() > 1 && body.held_body().is_none() {
+            #[cfg(test)]
+            AIR_ASKS.with(|n| n.set(n.get() + 1));
+            body.classify_points(&at).ok().map(|classes| {
+                let mut classes = classes.into_iter();
+                middles.iter().map(|p| p.and_then(|_| classes.next())).collect()
+            })
+        } else {
+            None
+        };
+        Airs { body, middles, batch }
+    }
+
+    /// [`air_at`] at opening `i`'s middle point; `None` when it has none.
+    fn at(&self, i: usize) -> Option<bool> {
+        match &self.batch {
+            Some(classes) => air(classes.get(i).copied().flatten()?),
+            None => air_at(self.body, self.middles.get(i).copied().flatten()?),
+        }
     }
 }
 
@@ -1679,18 +1766,22 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     // The edges' points between the faces, tested once for every opening below and the blocking
     // test after them.
     let mut walls = HalfWalls::new(samples, a, &mid, gap, tol * 100.0);
-    for r in &mouths {
+    // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a boss on
+    // each face): the body's exact point classification says which, at the mouth's middle on the
+    // mid-plane. Every mouth's middle is classified in one call.
+    let middles = mouths
+        .iter()
+        .map(|r| ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p)).ok())
+        .collect();
+    let airs = Airs::of(body, middles);
+    for (i, r) in mouths.iter().enumerate() {
         // The one bore behind the mouth (its section's centre in it), if just one.
         let behind: Vec<&Bore> = bores.iter().filter(|x| r.contains(x.centre)).collect();
         let bore = if let [one] = behind.as_slice() { Some(*one) } else { None };
         let cut = bore.map_or(r, |x| &x.section);
         let own = bore.map(|x| own_points(&x.faces)).unwrap_or_default();
-        // Nothing met between the faces is the same for air (a bore) and for solid (a pin, a
-        // boss on each face): the body's exact point classification says which, at the mouth's
-        // middle on the mid-plane.
-        let middle = ms::from_frame(&frame_of(&a.plane), [r.interior_point().x, r.interior_point().y]).and_then(|p| ms::onto_plane(&mid, p));
         match between(r.interior_point(), &[]) {
-            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+            Ok(None) => match airs.at(i) {
                 Some(false) => {}
                 None => notes.push(format!(
                     "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
@@ -2203,11 +2294,12 @@ fn drafted_pair(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, d: &DraftedP
     // As for a flat wall: an opening through both faces is a hole only where nothing lies between
     // them along the bisector's normal, and no edge of the body stands inside its mouth.
     let mut through = Vec::new();
-    for r in mouths {
-        // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector.
-        let middle = ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]);
+    // As for a flat wall: air (a bore) or solid (a pin) at the mouth's middle on the bisector,
+    // every mouth's middle classified in one call.
+    let airs = Airs::of(body, mouths.iter().map(|r| ms::from_frame(&frame, [r.interior_point().x, r.interior_point().y]).ok()).collect());
+    for (i, r) in mouths.into_iter().enumerate() {
         match between(r.interior_point())? {
-            Ok(None) => match middle.ok().and_then(|p| air_at(body, p)) {
+            Ok(None) => match airs.at(i) {
                 Some(false) => {}
                 None => notes.push(format!(
                     "unchecked: whether an opening in faces {} and {} goes through air or solid could not be told; it is filled over",
@@ -3311,6 +3403,7 @@ pub fn surface_bodies(sheets: &[Sheet], sew: bool) -> Result<Vec<Body>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::{Loop2, Vec2};
     use solidcraft_kernel::extrude;
     use std::f64::consts::{FRAC_PI_2, PI};
@@ -3627,6 +3720,60 @@ mod tests {
         let points = 9 * plate.edge_count();
         println!("half-wall tests for 16 holes: {asks} for {points} edge points");
         assert!(asks > 0 && asks <= 2 * points, "{asks} tests for {points} points");
+    }
+
+    #[test]
+    fn half_wall_searches_over_regions_with_holes_find_what_they_found_before() {
+        // The wall of the half-wall test above, searched over its face less holes, as a sheet's
+        // region is: up to 30 holes placed at random (fixed seed), some points left out.
+        let a = Flat { plane: Plane::XY, out: Vec3::new(0.0, 0.0, 1.0), region: rect(40.0, 30.0) };
+        let mid = OutwardPlane { point: [0.0, 0.0, 1.0], outward: [0.0, 0.0, 1.0] };
+        let (gap, margin) = (2.0, 0.1);
+        let mut seed = 2_995_001_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let samples: Vec<([f64; 3], usize)> = (0..300).map(|e| ([40.0 * unit(), 30.0 * unit(), 3.0 * unit() - 0.5], e)).collect();
+        let mut walls = HalfWalls::new(&samples, &a, &mid, gap, margin);
+        let mut asks = 0;
+        for k in 0..30_u32 {
+            let holes = (0..=k).map(|_| Loop2::circle(Vec2::new(40.0 * unit(), 30.0 * unit()), 0.5 + 4.0 * unit())).collect();
+            let shared = [Region2 { outer: rect(40.0, 30.0).outer, holes }];
+            let skip: Vec<[f64; 3]> = samples.iter().map(|(p, _)| *p).filter(|_| unit() < 0.3).collect();
+            let pool: Vec<([f64; 3], usize)> = samples.iter().filter(|(p, _)| !skip.contains(p)).copied().collect();
+            let old = half_wall_search_as_before(&pool, &a, &mid, gap, &shared, margin, &mut asks);
+            let new = walls.first(&shared, &skip);
+            assert_eq!(old.map(|p| p.map(f64::to_bits)), new.map(|p| p.map(f64::to_bits)), "search {k}");
+        }
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_makes_each_loop_polyline_once_per_search() {
+        // The plate above: 16 mouths searched for an edge between the faces, then the sheet with
+        // its 16 holes. The old test of each point and the new one give the same analysis and
+        // the same sheets.
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        let plate = extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap();
+        let run = |before: bool| {
+            TESTED_AS_BEFORE.with(|s| s.set(before));
+            LOOPS_PREPARED.with(|n| n.set(0));
+            POINTS_TESTED.with(|n| n.set(0));
+            let a = analyze(&plate, &opts(5.0)).unwrap();
+            TESTED_AS_BEFORE.with(|s| s.set(false));
+            let made = (LOOPS_PREPARED.with(std::cell::Cell::get), POINTS_TESTED.with(std::cell::Cell::get));
+            let built = sheets(&plate, &a.pairs).unwrap();
+            (format!("{a:?}"), format!("{built:?}"), made)
+        };
+        let (before, before_sheets, _) = run(true);
+        let (now, now_sheets, (polylines, tests)) = run(false);
+        assert_eq!(now, before);
+        assert_eq!(now_sheets, before_sheets);
+        // Each search makes its regions' polylines once: a mouth's circle, then the sheet's
+        // outline and its 16 holes. Before, each point tested made at least the outline's.
+        println!("loop polylines for 16 holes: {polylines} now, at least {tests} before ({tests} points tested)");
+        assert!(polylines > 0 && polylines <= 16 + 17, "{polylines}");
+        assert!(tests >= 10 * polylines, "{tests} points tested, {polylines} polylines");
     }
 
     #[test]
@@ -4046,7 +4193,7 @@ mod tests {
         // frame (parallel to the shared face) they touch. Neither needs a decision.
         let a = analyze(&block(40.0, 30.0, 2.0), &opts(5.0)).unwrap();
         let plate = a.pairs[0].clone();
-        let (c, s5) = (5.0_f64.to_radians().cos(), 5.0_f64.to_radians().sin());
+        let (c, s5) = (5.0_f64.to_radians().det_cos(), 5.0_f64.to_radians().det_sin());
         let at = |x0: f64, y0: f64, x1: f64, y1: f64| Region2 {
             outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]),
             holes: vec![],
@@ -4774,7 +4921,7 @@ mod tests {
         // degrees from z: the halfway plane z = 1 cuts it in an ellipse of semi-axes 3 and
         // 3 / cos 30, centred at (20, 15). The sheet is 1200 - 9 pi / cos 30. The two faces'
         // openings are that ellipse moved 1 tan 30 either way; what they share is smaller.
-        let (s30, c30) = (30f64.to_radians().sin(), 30f64.to_radians().cos());
+        let (s30, c30) = (30f64.to_radians().det_sin(), 30f64.to_radians().det_cos());
         let axis = Vec3::new(s30, 0.0, c30);
         let drill = solidcraft_kernel::cylinder(Vec3::new(20.0, 15.0, 1.0) - axis * 10.0, axis, 3.0, 20.0).unwrap();
         let part = cut(&block(40.0, 30.0, 2.0), &drill);
@@ -5245,7 +5392,7 @@ mod tests {
     /// A plate 40 tall standing on XY, its profile a wedge: the face y = 0 and a face from (0, 2)
     /// to (`len`, 2 + `len` tan `deg`), drafted `deg` against it.
     fn wedge(len: f64, deg: f64) -> Body {
-        let rise = len * deg.to_radians().tan();
+        let rise = len * deg.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(len, 0.0), Vec2::new(len, 2.0 + rise), Vec2::new(0.0, 2.0)];
         extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap()
     }
@@ -5262,8 +5409,8 @@ mod tests {
         assert_eq!(a.pairs.len(), 1, "{a:?}");
         let p = &a.pairs[0];
         let d = deg.to_radians();
-        let (big_d, c, h) = (2.0 / d.tan(), (d / 2.0).cos(), (d / 2.0).tan());
-        let (s0, s1) = (big_d * c / d.cos(), (len + big_d) * c);
+        let (big_d, c, h) = (2.0 / d.det_tan(), (d / 2.0).det_cos(), (d / 2.0).det_tan());
+        let (s0, s1) = (big_d * c / d.det_cos(), (len + big_d) * c);
         assert!((p.draft - deg).abs() < 1e-9, "{p:?}");
         assert!((p.thinnest - 2.0 * s0 * h).abs() < 1e-6, "{p:?}");
         assert!((p.thickest - 2.0 * s1 * h).abs() < 1e-6, "{p:?}");
@@ -5283,14 +5430,14 @@ mod tests {
         assert_eq!(s.len(), 1, "{s:?}");
         assert!((area(&s[0].corners) - p.overlap_area).abs() < 1e-3, "{s:?}");
         let n = s[0].normal;
-        assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).sin()).abs() < 1e-9, "{n:?}");
+        assert!((n[2]).abs() < 1e-12 && (n[0].abs() - (d / 2.0).det_sin()).abs() < 1e-9, "{n:?}");
         assert!((s[0].thickness - p.thickness).abs() < 1e-12);
         assert!(s[0].notes.iter().any(|x| x.starts_with("a drafted wall")), "{s:?}");
         let said = report(&a, &s);
         assert_eq!(said.iter().filter(|n| n.contains("is a drafted wall (3.00 degrees between its faces)")).count(), 1, "{said:?}");
         // Its corners are as far behind one face as behind the other.
         let behind_bottom = |q: [f64; 3]| q[1];
-        let behind_top = |q: [f64; 3]| (2.0 + q[0] * d.tan() - q[1]) * d.cos();
+        let behind_top = |q: [f64; 3]| (2.0 + q[0] * d.det_tan() - q[1]) * d.det_cos();
         for q in &s[0].corners {
             assert!((behind_bottom(*q) - behind_top(*q)).abs() < 1e-9, "{q:?}");
         }
@@ -5352,12 +5499,12 @@ mod tests {
         assert!(a.pairs.iter().all(|p| p.confidence == Confidence::High), "{a:?}");
         let leg = a.pairs.iter().find(|p| p.draft > 0.0).unwrap();
         let base = a.pairs.iter().find(|p| p.draft == 0.0).unwrap();
-        let d = (1.0_f64 / 28.0).atan();
+        let d = (1.0_f64 / 28.0).det_atan();
         assert!((leg.draft - d.to_degrees()).abs() < 1e-9, "{leg:?}");
         // On the bisector the wall is twice the distance to x = 0 over cos(d / 2): 3 at the base's
         // top corner (3, 2), 2 at the leg's inner tip (2, 30), whose ends bound the sheet.
-        assert!((leg.thickest - 3.0 / (d / 2.0).cos()).abs() < 1e-6, "{leg:?}");
-        assert!((leg.thinnest - 2.0 / (d / 2.0).cos()).abs() < 1e-6, "{leg:?}");
+        assert!((leg.thickest - 3.0 / (d / 2.0).det_cos()).abs() < 1e-6, "{leg:?}");
+        assert!((leg.thinnest - 2.0 / (d / 2.0).det_cos()).abs() < 1e-6, "{leg:?}");
         assert!((base.thickness - 2.0).abs() < 1e-9);
         // The base's halfway plane y = 1 meets the leg's bisector, -x = (28 (x - 3) + (y - 2)) /
         // sqrt 785, at x = 85 / (28 + sqrt 785). Both sheets reach that line.
@@ -5377,7 +5524,7 @@ mod tests {
     fn a_frame_with_one_drafted_wall_joins_all_four_sheets_at_its_corners() {
         // A frame 60 x 40, 3 thick, 20 deep, its top wall's inner face drafted from (57, 37) to
         // (3, 37 - 54 tan 2 degrees): 3 thick at the right, about 4.9 at the left.
-        let t = 2.0_f64.to_radians().tan();
+        let t = 2.0_f64.to_radians().det_tan();
         let outer = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 40.0), Vec2::new(0.0, 40.0)];
         let inner = [Vec2::new(3.0, 3.0), Vec2::new(3.0, 37.0 - 54.0 * t), Vec2::new(57.0, 37.0), Vec2::new(57.0, 3.0)];
         let region = Region2 { outer: Loop2::polygon(&outer).ccw(), holes: vec![Loop2::polygon(&inner).ccw().reversed()] };
@@ -5410,7 +5557,7 @@ mod tests {
         // (x = 200) the drafted plane is about 12.5 away, past three times the 3 mm limit; the
         // drafted face's (x = -190) lies below the bottom's plane, with no material between. The
         // first look must read the faces' whole extents, not one point of either.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5455,8 +5602,8 @@ mod tests {
         let p = drafted[0];
         assert_eq!(p.confidence, Confidence::High, "{p:?}");
         let half = 1.5_f64.to_radians();
-        let d = (2.0 + 30.0 * 3.0_f64.to_radians().tan()) * half.sin();
-        let lens = PI * 16.0 * half.cos() - 2.0 * 4.0 * d;
+        let d = (2.0 + 30.0 * 3.0_f64.to_radians().det_tan()) * half.det_sin();
+        let lens = PI * 16.0 * half.det_cos() - 2.0 * 4.0 * d;
         assert!((whole - p.overlap_area - lens).abs() < 0.1, "{whole} - {} against {lens}", p.overlap_area);
         let s = sheets(&drilled, std::slice::from_ref(p)).unwrap();
         assert_eq!(s.len(), 1, "{s:?}");
@@ -5514,7 +5661,7 @@ mod tests {
         // round edge and skips the first look. Where they come closest (x = 0 and x = -1) they
         // stand 2 apart: past the thinnest asked for (1), so they are a gap without overlap, not
         // a wall too thin.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5544,7 +5691,7 @@ mod tests {
         // closest, beside a 4 mm plate, analysed up to 5. The two faces are said as a miss at
         // 5.5 (past the limit), but no limit could make them a wall: the suggested limit is the
         // plate's, 4 x 1.5 = 6, not halfway to 5.5 (4.75).
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 5.5 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5574,7 +5721,7 @@ mod tests {
         // like one drafted wall 4 to 6.1 thick, past a limit of 5. The probe finds the plates'
         // inner faces between them: said as too thick, but no limit could make it one wall, so
         // the thinnest wall left out is no longer 6.1.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let lower = cuboid([0.0, 0.0, 0.0], [40.0, 1.0, 40.0]);
         let pts = [Vec2::new(0.0, 3.0), Vec2::new(40.0, 3.0), Vec2::new(40.0, 4.0 + 40.0 * t), Vec2::new(0.0, 4.0)];
         let upper = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
@@ -5588,7 +5735,7 @@ mod tests {
         // straight-edged, analysed up to 5: past three times the limit, the first look passes
         // them over before their overlap (none) is read. They are said as too far, but the
         // thinnest wall left out is the part's own 30 between its bottom and top, not 16.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 16.0 + x * t;
         let pts = [
             Vec2::new(0.0, 0.0),
@@ -5616,7 +5763,7 @@ mod tests {
         // thickest at the sheet's two ends, a distance (thickest - thinnest) / 2 tan 1.5 apart.
         let p = analyze(&wedge(60.0, 3.0), &opts(10.0)).unwrap().pairs[0].clone();
         let g = Vec3::new(p.thickness_gradient[0], p.thickness_gradient[1], p.thickness_gradient[2]);
-        let rate = 2.0 * 1.5_f64.to_radians().tan();
+        let rate = 2.0 * 1.5_f64.to_radians().det_tan();
         assert!((g.len() - rate).abs() < 1e-9 && g.z.abs() < 1e-12 && g.x > 0.0, "{g:?}");
         // The centroid lies halfway across the sheet's length, where the linear thickness is the
         // mean of its ends.
@@ -5704,7 +5851,7 @@ mod tests {
         // own edges out leaves no room, so it says so, and the pair needs a decision. The same
         // wedge from 2 thick is checked everywhere.
         let loose = Options { tolerance: 0.03, ..opts(10.0) };
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         for (start, unchecked) in [(0.1, true), (2.0, false)] {
             let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, start + 60.0 * t), Vec2::new(0.0, start)];
             let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
@@ -5721,7 +5868,7 @@ mod tests {
         // 0.1201 thick at its thinnest (the wedge 0.1197 at x = 0; the faces share from a little
         // in) is thicker than twice the margin (0.12), but the insets leave it no room there.
         let loose = Options { tolerance: 0.03, ..opts(15.0) };
-        let t = 9.5_f64.to_radians().tan();
+        let t = 9.5_f64.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(60.0, 0.0), Vec2::new(60.0, 0.1197 + 60.0 * t), Vec2::new(0.0, 0.1197)];
         let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&body, &loose).unwrap();
@@ -5738,7 +5885,7 @@ mod tests {
         // tolerances (0.5) leaves no room for. Nothing was looked for between the faces, so
         // whether they bound one wall is not known: unchecked, not too steep.
         let loose = Options { tolerance: 0.125, ..opts(1.0) };
-        let t = 11.0_f64.to_radians().tan();
+        let t = 11.0_f64.to_radians().det_tan();
         let pts = [Vec2::new(0.0, 0.0), Vec2::new(2.0, 0.0), Vec2::new(2.0, 0.1 + 2.0 * t), Vec2::new(0.0, 0.1)];
         let body = extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 40.0).unwrap().pop().unwrap();
         let a = analyze(&body, &loose).unwrap();
@@ -5770,7 +5917,7 @@ mod tests {
         // would span void inside the wall there: the sphere's edges inside the wall are read, and
         // the pair needs a decision.
         let plate = wedge(60.0, 3.0);
-        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().tan());
+        let middle = 0.5 * (2.0 + 30.0 * 3.0_f64.to_radians().det_tan());
         let ball = solidcraft_kernel::sphere(Vec3::new(30.0, middle, 20.0), 6.0).unwrap();
         let cut = solidcraft_kernel::boolean(&plate, &ball, BoolOp::Cut).unwrap().unwrap();
         let a = analyze(&cut, &opts(10.0)).unwrap();
@@ -5786,7 +5933,7 @@ mod tests {
         // underside, drafted 3 degrees (y = 2 + x tan 3), runs x = -390 to -1 over air: the two face
         // each other across air and share nothing. Joined by a spine and a base so the part is one
         // solid. With a thinnest of 1 they are no wall, not a wall too thin.
-        let t = 3.0_f64.to_radians().tan();
+        let t = 3.0_f64.to_radians().det_tan();
         let y = |x: f64| 2.0 + x * t;
         let pts = [
             Vec2::new(-400.0, -40.0),
@@ -5824,7 +5971,7 @@ mod tests {
         // plate's top lean 15 degrees apart within the limits (2 to 20), but the plates' own faces
         // and the air lie between them: not one steep wall. Each plate is 1 thick, under the
         // thinnest asked for.
-        let (t, c) = (15.0_f64.to_radians().tan(), 15.0_f64.to_radians().cos());
+        let (t, c) = (15.0_f64.to_radians().det_tan(), 15.0_f64.to_radians().det_cos());
         let low = |x: f64| 3.0 + x * t;
         let high = |x: f64| low(x) + 1.0 / c;
         // Plane::XZ reads (u, v) as (x, -z) and extrudes along +y.
@@ -5930,7 +6077,7 @@ mod tests {
         let body = solidcraft_kernel::boolean(&wedge(20.0, 15.0), &ring, BoolOp::Cut).unwrap().unwrap();
         let a = analyze(&body, &opts(10.0)).unwrap();
         assert!(a.pairs.is_empty(), "{:?}", a.pairs);
-        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().tan(), 10.0]] {
+        for at in [[10.0, 0.0, 10.0], [10.0, 2.0 + 10.0 * 15.0_f64.to_radians().det_tan(), 10.0]] {
             let f = face_at(&body, at).unwrap();
             let reason = a.leftovers.iter().find(|l| l.face == f).map(|l| l.reason.clone());
             assert!(matches!(&reason, Some(Reason::Unchecked { why }) if why.contains("could not be tested")), "{at:?}: {reason:?}");
@@ -6312,5 +6459,68 @@ mod tests {
         for (name, old_time, new_time) in times {
             println!("| {name} | {:.1} | {:.1} |", old_time.as_secs_f64() * 1e3, new_time.as_secs_f64() * 1e3);
         }
+    }
+
+    /// A plate 100 x 100 x 4 with 4 x 4 through holes of radius 3, centred 20 apart from (20, 20).
+    fn plate_with_16_holes() -> Body {
+        let holes = (0..16_u32).map(|i| Loop2::circle(Vec2::new(20.0 + 20.0 * f64::from(i % 4), 20.0 + 20.0 * f64::from(i / 4)), 3.0)).collect();
+        extrude(&Plane::XY, &[Region2 { outer: rect(100.0, 100.0).outer, holes }], 0.0, 4.0).unwrap().pop().unwrap()
+    }
+
+    #[test]
+    fn the_middles_of_the_openings_get_the_class_each_point_gets_on_its_own() {
+        let plate = plate_with_16_holes();
+        let mut seed = 29_924_u64;
+        let mut unit = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        // Random points in and around the plate (in a hole, in the material, outside), a hole's
+        // middle, points on the top face, on a side face and on a hole's wall, a duplicate, and
+        // no point at all.
+        let mut points: Vec<Option<[f64; 3]>> = (0..40).map(|_| Some([110.0 * unit() - 5.0, 110.0 * unit() - 5.0, 6.0 * unit() - 1.0])).collect();
+        points.extend([
+            Some([20.0, 20.0, 2.0]),
+            Some([30.0, 30.0, 4.0]),
+            Some([0.0, 50.0, 2.0]),
+            Some([23.0, 20.0, 2.0]),
+            Some([20.0, 20.0, 2.0]),
+            None,
+        ]);
+        let airs = Airs::of(&plate, points.clone());
+        assert!(airs.batch.is_some(), "the batch answered");
+        let answers: Vec<Option<bool>> = (0..points.len()).map(|i| airs.at(i)).collect();
+        let one_by_one: Vec<Option<bool>> = points.iter().map(|p| p.and_then(|p| air_at(&plate, p))).collect();
+        assert_eq!(answers, one_by_one);
+        assert!(answers.contains(&Some(true)) && answers.contains(&Some(false)) && answers.contains(&None), "{answers:?}");
+        // A point the kernel refuses fails the batch as a whole: every point is then asked alone,
+        // with the same answers.
+        points.insert(7, Some([f64::NAN, 50.0, 2.0]));
+        let airs = Airs::of(&plate, points.clone());
+        assert!(airs.batch.is_none());
+        let answers: Vec<Option<bool>> = (0..points.len()).map(|i| airs.at(i)).collect();
+        assert_eq!(answers, points.iter().map(|p| p.and_then(|p| air_at(&plate, p))).collect::<Vec<_>>());
+        assert_eq!(answers[7], None);
+    }
+
+    #[test]
+    fn a_plate_with_a_grid_of_holes_classifies_its_openings_in_one_call_and_builds_the_same_sheet() {
+        let plate = plate_with_16_holes();
+        let run = |one_by_one: bool| {
+            AIR_ONE_BY_ONE.with(|s| s.set(one_by_one));
+            AIR_ASKS.with(|n| n.set(0));
+            let a = analyze(&plate, &opts(5.0)).unwrap();
+            let asks = AIR_ASKS.with(std::cell::Cell::get);
+            AIR_ONE_BY_ONE.with(|s| s.set(false));
+            let built = sheets(&plate, &a.pairs).unwrap();
+            (format!("{a:?}"), format!("{built:?}"), asks)
+        };
+        let (before, before_sheets, asks_before) = run(true);
+        let (now, now_sheets, asks_now) = run(false);
+        println!("classifications of the 16 openings' middles: {asks_before} before, {asks_now} now");
+        assert_eq!(now, before);
+        assert_eq!(now_sheets, before_sheets);
+        assert!(now.contains("High"), "{now}");
+        assert_eq!((asks_before, asks_now), (16, 1));
     }
 }

@@ -1,1 +1,0 @@
-make: a loft along one or two guide rails keeps a side whose section edges lie in a plane a rail runs in, sizing its stations along and across the plane instead of turning them where that follows the rails (#7746); the app's railed loft now moves its stations with solidcore's map (last-bit differences possible for lofts that keep no plane)

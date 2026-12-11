@@ -1415,7 +1415,7 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "image",
  "naga",
@@ -1429,7 +1429,7 @@ dependencies = [
 
 [[package]]
 name = "craft-plugin-wasm"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cap-std",
  "craft-plugin",
@@ -1441,7 +1441,7 @@ dependencies = [
 
 [[package]]
 name = "craft-script"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "rhai",
  "serde",
@@ -6136,6 +6136,7 @@ dependencies = [
  "solidcore-deform",
  "solidcore-develop",
  "solidcore-forms",
+ "solidcore-hlr",
  "solidcore-kernel",
  "solidcore-local",
  "solidcore-meshfit",
@@ -6195,7 +6196,17 @@ name = "solidcore-forms"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-hlr"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "solidcore-kernel",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -6312,7 +6323,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "block2 0.6.2",
  "eframe",
@@ -6365,11 +6376,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-3dx-client"
-version = "0.59.0"
+version = "0.60.2"
 
 [[package]]
 name = "solidcraft-bookmarks"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "objc2 0.6.5",
  "objc2-foundation 0.3.2",
@@ -6378,8 +6389,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-cadmpeg"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -6397,8 +6409,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-cli"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "image",
  "log",
@@ -6419,11 +6432,11 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-color"
-version = "0.59.0"
+version = "0.60.2"
 
 [[package]]
 name = "solidcraft-control"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "getrandom 0.3.4",
  "serde",
@@ -6432,7 +6445,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-control-egui"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "egui",
  "image",
@@ -6442,7 +6455,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-derive"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -6451,7 +6464,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-design-preview"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -6460,14 +6473,15 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-display-units"
-version = "0.59.0"
+version = "0.60.2"
 
 [[package]]
 name = "solidcraft-doc"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "getrandom 0.2.17",
  "log",
  "serde",
  "serde_json",
@@ -6501,8 +6515,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-dynamics"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "serde",
  "serde_json",
  "solidcraft-geom",
@@ -6512,7 +6527,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "backtrace",
  "cad-geom",
@@ -6579,7 +6594,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-app"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "solidcraft-engine",
  "solidcraft-engine-cam",
@@ -6587,7 +6602,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-engine-cam"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "serde_json",
  "solidcraft-engine",
@@ -6598,8 +6613,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-exchange"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6613,15 +6629,17 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-cam"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-feature-cell-grid"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6634,8 +6652,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-contact"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-kernel",
  "solidcraft-math",
@@ -6643,8 +6662,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-drawing"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "solidcraft-geom",
  "solidcraft-kernel-api",
@@ -6654,8 +6674,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-fabrication"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "solidcraft-feature-holes",
@@ -6667,19 +6688,22 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-forms"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "solidcraft-feature-frames"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6691,8 +6715,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-holes"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6704,8 +6729,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-mesh-fit"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "rayon",
  "serde",
@@ -6719,10 +6745,10 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-plastic"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
- "solidcore-record",
  "solidcraft-feature-sheet-metal",
  "solidcraft-geom",
  "solidcraft-kernel",
@@ -6732,7 +6758,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-route"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-values",
@@ -6741,7 +6767,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-shaft-spline"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-values",
@@ -6755,8 +6781,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-sheet-metal"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6767,8 +6794,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-weld"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "serde",
  "serde_json",
@@ -6780,7 +6808,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-format"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "crc32fast",
  "serde_json",
@@ -6790,7 +6818,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-geom"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-mesh",
@@ -6808,7 +6836,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-gpu"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "image",
@@ -6836,14 +6864,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-icon-svg"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "tiny-skia",
 ]
 
 [[package]]
 name = "solidcraft-image-orientation"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "image",
  "png",
@@ -6851,8 +6879,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-io"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "cad-values",
  "cavalier_contours",
  "chardetng",
@@ -6900,7 +6929,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "log",
@@ -6913,7 +6942,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-api"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-mesh",
@@ -6927,14 +6956,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-probe"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "solidcraft-kernel-api",
 ]
 
 [[package]]
 name = "solidcraft-kernel-services"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-mesh",
@@ -6949,7 +6978,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-kernel-solidcore"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "log",
@@ -6979,7 +7008,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-look"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "egui",
  "log",
@@ -6992,7 +7021,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-math"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-values",
@@ -7007,8 +7036,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-mcp"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "image",
  "serde_json",
  "solidcraft-control",
@@ -7024,14 +7054,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-mcp-server"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "solidcraft-panel-layout"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "schemars",
  "serde",
@@ -7041,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-profile"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "serde_json",
  "web-time",
@@ -7049,7 +7079,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-quicklook"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "block2 0.6.2",
  "objc2 0.6.5",
@@ -7066,7 +7096,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-render"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-values",
  "flate2",
@@ -7090,7 +7120,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-sketch"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-values",
@@ -7109,8 +7139,9 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-smlib"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
+ "cad-geom",
  "flate2",
  "log",
  "serde_json",
@@ -7124,21 +7155,21 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-space-mouse"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "solidcraft-testkit"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "rustix 1.1.6",
 ]
 
 [[package]]
 name = "solidcraft-theme"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "egui",
  "serde",
@@ -7148,9 +7179,10 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-egui"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "arboard",
+ "cad-geom",
  "cad-values",
  "craft-plugin",
  "craft-plugin-wasm",
@@ -7187,7 +7219,6 @@ dependencies = [
  "solidcraft-gpu",
  "solidcraft-io",
  "solidcraft-kernel",
- "solidcraft-kernel-api",
  "solidcraft-look",
  "solidcraft-panel-layout",
  "solidcraft-space-mouse",
@@ -7213,7 +7244,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-intent"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "schemars",
  "serde",
@@ -7223,7 +7254,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-kit"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "arboard",
  "egui",
@@ -7251,14 +7282,14 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-registry"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "egui",
 ]
 
 [[package]]
 name = "solidcraft-ui-text"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "flate2",
  "log",
@@ -7269,7 +7300,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-ui-text-macros"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -7279,7 +7310,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-mesh",
@@ -7292,7 +7323,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-egui"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -7303,7 +7334,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-viewport-gpu"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "cad-mesh",
  "cad-values",
@@ -7320,7 +7351,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-views"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "schemars",
  "serde",
@@ -7330,7 +7361,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-web"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "eframe",
  "egui",
@@ -7355,7 +7386,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-window-gpu"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -7898,7 +7929,7 @@ dependencies = [
 
 [[package]]
 name = "ui-kit-gallery"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "eframe",
  "egui",
@@ -9488,7 +9519,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.59.0"
+version = "0.60.2"
 dependencies = [
  "flate2",
  "object 0.40.0",
