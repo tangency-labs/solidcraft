@@ -579,7 +579,8 @@ fn a_revealed_row_is_scrolled_into_view_and_reported_once() {
 }
 
 /// #30727: rows dragged to the bottom edge of their scroll area and held there scroll it, so they
-/// can be dropped where they were out of view; a press held still by that edge scrolls nothing.
+/// can be dropped where they were out of view; a press held still by that edge for a click's time
+/// scrolls nothing.
 #[test]
 fn rows_dragged_and_held_at_the_bottom_edge_scroll_them() {
     let rig = Rig::new();
@@ -590,10 +591,11 @@ fn rows_dragged_and_held_at_the_bottom_edge_scroll_them() {
     let a = rig.at("row:A");
     let edge = pos2(a.x, top + 116.0);
     let folder_top = || rig.drawn.borrow().iter().find(|d| d.id == 1).map(|d| d.rect.top());
-    // Pressed by the edge and held still past egui's long-press time: not a drag to the edge.
+    // Pressed by the edge and held still for half a second, within egui's click time: a click,
+    // not a drag to the edge.
     rig.frame(vec![Input::PointerMoved(edge)]);
     rig.press(edge, PointerButton::Primary, true, Modifiers::NONE);
-    for _ in 0..60 {
+    for _ in 0..30 {
         rig.frame(vec![Input::PointerMoved(edge)]);
     }
     assert_eq!(folder_top(), Some(top), "a press held still scrolls nothing");

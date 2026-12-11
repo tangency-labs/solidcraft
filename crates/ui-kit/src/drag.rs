@@ -23,12 +23,13 @@ const HELD_DRAG_SCROLL_SPEED: f32 = 600.0;
 /// A drag held near an end of the scroll area `ui` draws in scrolls it that way, faster the nearer
 /// the end and at full speed past it: sideways along a strip (`vertical` false, the History bar,
 /// #28536) or up and down a list (the Browser's rows and the side History, #30727), so a row can be
-/// dropped where it was out of view. Only once the pointer has moved from where it was pressed: a
-/// press on something that drags at once (the History marker) and a long press held still are not
-/// a drag to the edge. Where the pointer is across that direction is the caller's to check.
-/// Returns whether it scrolled.
+/// dropped where it was out of view. Only once egui has decided the press is a drag (it moved
+/// farther than a click may, at any time since the press, or was held longer than a click lasts):
+/// a click on something that drags at once (the History marker) by the edge scrolls nothing, and
+/// neither does the frame the button is released on, where the drop lands. Where the pointer is
+/// across that direction is the caller's to check. Returns whether it asked the list to scroll.
 pub fn held_drag_scroll(ui: &egui::Ui, pointer: egui::Pos2, vertical: bool) -> bool {
-    if !moved_since_press(ui, pointer) {
+    if !ui.input(|i| i.pointer.is_decidedly_dragging() && !i.pointer.any_released()) {
         return false;
     }
     let band = Tokens::get().space_24;
@@ -44,27 +45,6 @@ pub fn held_drag_scroll(ui: &egui::Ui, pointer: egui::Pos2, vertical: bool) -> b
     ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
     ui.ctx().request_repaint();
     true
-}
-
-/// Whether the pointer has gone more than a click's distance from where the button was pressed at
-/// any time since that press: a drag carried back to its press point is still a drag. Remembered for
-/// the press (its time and place), so the next press starts afresh.
-fn moved_since_press(ui: &egui::Ui, pointer: egui::Pos2) -> bool {
-    let click = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let Some((from, at)) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.press_start_time())) else {
-        return false;
-    };
-    let press = (from.x.to_bits(), from.y.to_bits(), at.to_bits());
-    let id = egui::Id::unique("held_drag_scroll_moved");
-    let moved = ui.ctx().data(|d| d.get_temp::<(u32, u32, u64)>(id)) == Some(press);
-    if moved {
-        return true;
-    }
-    if from.distance(pointer) > click {
-        ui.ctx().data_mut(|d| d.insert_temp(id, press));
-        return true;
-    }
-    false
 }
 
 /// Whether `pointer` is where a drag scrolls the list `ui` draws up and down
