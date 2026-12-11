@@ -91,10 +91,11 @@ fn cadir_lines_held_from_1_km_are_reanchored_before_pcurves_are_built() {
     // With the producer's interval on the carrier, and with none (taken from the vertices).
     for given in [Some([1e6, 1e6 + 10.0]), None] {
         let mut ir = cube();
-        for edge in &mut ir.model.edges {
+        for i in 0..ir.geometry.edges.len() {
+            let edge = ir.geometry.edges[i].clone();
             let point = |id: &cadmpeg_ir::ids::VertexId| {
-                let vertex = ir.model.vertices.iter().find(|v| &v.id == id).unwrap();
-                ir.model
+                let vertex = ir.geometry.vertices.iter().find(|v| &v.id == id).unwrap();
+                ir.geometry
                     .points
                     .iter()
                     .find(|p| p.id == vertex.point)
@@ -102,22 +103,19 @@ fn cadir_lines_held_from_1_km_are_reanchored_before_pcurves_are_built() {
                     .position()
                     .get()
             };
-            let (p, q) = (point(&edge.start), point(&edge.end));
+            let (p, q) = (point(edge.start().unwrap()), point(edge.end().unwrap()));
             let (dx, dy, dz) = (q.x - p.x, q.y - p.y, q.z - p.z);
             let length = (dx * dx + dy * dy + dz * dz).sqrt();
             let d = Vector3::new(dx / length, dy / length, dz / length);
             let far = Point3::new(p.x - 1e6 * d.x, p.y - 1e6 * d.y, p.z - 1e6 * d.z);
-            let curve = ir
-                .model
-                .curves
-                .iter_mut()
-                .find(|c| Some(&c.id) == edge.carrier.curve())
-                .unwrap();
+            let id = edge.carrier.curve().unwrap().clone();
+            let curve = ir.geometry.curves.iter_mut().find(|c| c.id == id).unwrap();
             curve.geometry = CurveGeometry::Solved(SolvedCurveGeometry::Line(
                 LineCurve::try_new(far, d).unwrap(),
             ));
-            edge.carrier = EdgeCarrier::new(Some(curve.id.clone()), given).unwrap();
+            ir.geometry.edges[i].carrier = EdgeCarrier::new(Some(id), given).unwrap();
         }
+        ir.finalize();
         let solid = one(&ir);
         for e in &solid.brep.edges {
             assert_eq!(
