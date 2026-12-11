@@ -163,6 +163,8 @@ pub use model::Constraint;
 pub use model::ConstraintKind;
 pub use model::Curve;
 pub use model::CurveKind;
+pub use model::FitSplineCursorHit;
+pub use model::FitSplineIntervalPreview;
 pub use model::MAX_CONSTRAINTS;
 pub use model::MAX_COORD;
 pub use model::MAX_CURVES;

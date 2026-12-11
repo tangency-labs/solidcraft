@@ -1279,7 +1279,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         // An open window (Extrude, Fillet, ...) keeps OpenSCAD's left-drag orbit on empty space:
         // its picks are clicks, and Shift+left drag still box-selects for it (#22918).
         let openscad_orbit = app.preferences.nav == crate::prefs::OPENSCAD_NAV && app.tool.is_none() && !mods.shift && empty_space(app);
-        let preset = if app.preferences.nav != crate::prefs::OPENSCAD_NAV || openscad_orbit {
+        let spline_drag = crate::prefs::spline_gesture_modifier(&app.preferences).is_held(mods)
+            && hover.is_some_and(|p| crate::viewport::alt_spline_drag_at(app, &projection(app, rect), p));
+        let preset = if spline_drag {
+            None
+        } else if app.preferences.nav != crate::prefs::OPENSCAD_NAV || openscad_orbit {
             crate::prefs::nav_mode(app, crate::prefs::NavButton::Left, mods)
         } else {
             None

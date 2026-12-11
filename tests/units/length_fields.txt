@@ -1152,6 +1152,11 @@ sketch.spline.fit_point .points<SplinePoints>[]<SnapPoint>.at Point2
 sketch.spline.fit_point .points<SplinePoints>[]<SnapPoint>.on_edge Point3
 sketch.spline.fit_point .points<SplinePoints>[]<SnapPoint>.vertex Point3
 sketch.spline.fit_point .points<SplinePoints>[]<SnapPoint>[] LengthExpr
+sketch.spline.fit_point_5 .points<SplinePoints>[]<SnapPoint> Point2
+sketch.spline.fit_point_5 .points<SplinePoints>[]<SnapPoint>.at Point2
+sketch.spline.fit_point_5 .points<SplinePoints>[]<SnapPoint>.on_edge Point3
+sketch.spline.fit_point_5 .points<SplinePoints>[]<SnapPoint>.vertex Point3
+sketch.spline.fit_point_5 .points<SplinePoints>[]<SnapPoint>[] LengthExpr
 sketch.spline.insert_point .at Point2
 sketch.spline3d .points<DrawnPoints>[] PointExpr3
 sketch.spline3d .points<DrawnPoints>[]<PointExpr3>.x LengthExpr

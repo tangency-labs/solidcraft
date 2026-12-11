@@ -2009,6 +2009,10 @@ fn ui_drag(app: &mut SolveApp, q: params::Drag) -> Outcome {
     // Positioning precedes the press by a frame: it is not a modifier-only gesture.
     app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     app.synthetic.push(egui::Event::PointerMoved(a));
+    // ModifiersChanged drives gesture routing; the modifiers on PointerButton alone only
+    // describe the click event. Apply held modifiers after positioning and keep them through
+    // movement so synthetic Alt/Shift/Ctrl drags match physical input.
+    app.synthetic.push(egui::Event::ModifiersChanged(q.mods.held()));
     app.synthetic.push(egui::Event::PointerButton { pos: a, button, pressed: true, modifiers });
     // `chord`: a second button held down with the first for the whole drag (CATIA's middle
     // plus a side button, which turns the view). `chord_tap`: the same button pressed and
@@ -2049,6 +2053,7 @@ fn ui_drag(app: &mut SolveApp, q: params::Drag) -> Outcome {
         app.synthetic.push(egui::Event::PointerButton { pos: z, button: side, pressed: false, modifiers });
     }
     app.synthetic.push(egui::Event::PointerButton { pos: z, button, pressed: false, modifiers });
+    app.synthetic.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
     ok(Value::Null)
 }
 

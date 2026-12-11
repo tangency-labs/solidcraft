@@ -6,6 +6,179 @@ use cad_values::{Plane, Seg2, Vec2, Vec3};
 
 use crate::*;
 
+#[test]
+fn quintic_split_keeps_exact_spans_and_separates_shared_tangent_handles() {
+    let mut sketch = Sketch::new();
+    let fit: Vec<usize> =
+        [(0., 0.), (8., 5.), (16., -2.), (25., 7.), (34., 1.)].into_iter().map(|(x, y)| sketch.add_point(v(x, y), None).unwrap()).collect();
+    let curve = sketch
+        .add_curve(CurveKind::Spline { pts: fit.clone(), control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
+        .unwrap();
+    sketch.add_spline_handles(curve).unwrap();
+    let natural = sketch.exact_segs(curve).unwrap();
+    sketch.add_spline_handles(curve).unwrap();
+    let materialized = sketch.exact_segs(curve).unwrap();
+    assert_eq!(natural.len(), materialized.len());
+    for (before, after) in natural.iter().zip(&materialized) {
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            assert!(before.point_at(t).dist(after.point_at(t)) < 1e-8);
+        }
+    }
+    let CurveKind::Spline { handles, .. } = &sketch.curves[curve].kind else { panic!("spline") };
+    let (tangent, acceleration) = (handles[2][0], handles[2][1]);
+    sketch.points[tangent].pos += v(1., 2.);
+    sketch.points[acceleration].pos += v(-0.5, 0.75);
+    let original_tangent_length = sketch.point(tangent).unwrap().dist(sketch.point(fit[2]).unwrap());
+    let circles = sketch.spline_osculating_circles(curve).unwrap();
+    assert_eq!(circles.len(), fit.len());
+    assert!(circles[2].is_some());
+    let fixed = sketch.add_constraint(ConstraintKind::Fix { p: fit[2] }, None).unwrap();
+    let before = sketch.exact_segs(curve).unwrap();
+    let probe = sketch.add_point(before[3].point_at(0.5), None).unwrap();
+    let probe_id = sketch.points[probe].id.clone();
+    let on_right = sketch.add_constraint(ConstraintKind::PointOnCurve { p: probe, c: curve }, None).unwrap();
+    let coincident_end = sketch.add_point(sketch.point(fit[4]).unwrap(), None).unwrap();
+    let tail = sketch.add_point(v(40., 3.), None).unwrap();
+    let line = sketch.add_line_pts(coincident_end, tail, None).unwrap();
+    let line_id = sketch.curves[line].id.clone();
+    sketch.add_constraint(ConstraintKind::Coincident { p: fit[4], q: coincident_end }, None).unwrap();
+    let tangent_constraint = sketch.add_constraint(ConstraintKind::Tangent { a: curve, b: line }, None).unwrap();
+    let (left_id, right_id) = sketch.split_fit_point_spline(curve, fit[2]).unwrap();
+    let left = sketch.curve_index(&left_id).unwrap();
+    let right = sketch.curve_index(&right_id).unwrap();
+    let after: Vec<Seg2> = sketch.exact_segs(left).unwrap().into_iter().chain(sketch.exact_segs(right).unwrap()).collect();
+    assert_eq!(after.len(), before.len());
+    for (old, new) in before.iter().zip(&after) {
+        for t in [0., 0.2, 0.5, 0.8, 1.] {
+            assert!(old.point_at(t).dist(new.point_at(t)) < 1e-7);
+        }
+    }
+    assert!(sketch.constraints.iter().any(|c| c.id == fixed && matches!(c.kind, ConstraintKind::Fix { p } if p == fit[2])));
+    let probe_after = sketch.point_index(&probe_id).unwrap();
+    assert!(
+        sketch
+            .constraints
+            .iter()
+            .any(|c| c.id == on_right && matches!(c.kind, ConstraintKind::PointOnCurve { p, c: side } if p == probe_after && side == right))
+    );
+    let line_after = sketch.curve_index(&line_id).unwrap();
+    assert!(
+        sketch
+            .constraints
+            .iter()
+            .any(|c| c.id == tangent_constraint && matches!(c.kind, ConstraintKind::Tangent { a, b } if a == right && b == line_after))
+    );
+    let (left_tip, right_tip) = match (&sketch.curves[left].kind, &sketch.curves[right].kind) {
+        (CurveKind::Spline { pts: a, handles: h1, .. }, CurveKind::Spline { pts: b, handles: h2, .. }) => {
+            assert_eq!(a.last(), b.first());
+            (*h1.last().and_then(|row| row.first()).unwrap(), *h2.first().and_then(|row| row.first()).unwrap())
+        }
+        _ => panic!("split halves must be splines"),
+    };
+    assert_ne!(left_tip, right_tip);
+    assert!((sketch.point(left_tip).unwrap().dist(sketch.point(fit[2]).unwrap()) - original_tangent_length).abs() < 1e-9);
+    assert!((sketch.point(right_tip).unwrap().dist(sketch.point(fit[2]).unwrap()) - original_tangent_length).abs() < 1e-9);
+    let right_before = sketch.exact_segs(right).unwrap();
+    sketch.points[left_tip].pos += v(2., -1.);
+    assert_eq!(sketch.exact_segs(right).unwrap(), right_before);
+    assert!(sketch.exact_segs(left).unwrap()[1].point_at(0.5).dist(after[1].point_at(0.5)) > 1e-4);
+}
+
+#[test]
+fn degree_five_control_spline_converts_to_one_unit_interval_fit_spline() {
+    let mut sketch = Sketch::new();
+    let controls: Vec<usize> = [(0., 0.), (1., 5.), (2., -2.), (6., 8.), (18., -3.), (21., 9.), (40., 0.)]
+        .into_iter()
+        .map(|(x, y)| sketch.add_point(v(x, y), None).unwrap())
+        .collect();
+    let curve = sketch
+        .add_curve(CurveKind::Spline { pts: controls, control: true, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
+        .unwrap();
+    let source = sketch.exact_segs(curve).unwrap();
+    assert_eq!(source.len(), 2);
+    let ids = sketch.convert_spline_to_fit_point(curve).unwrap();
+    assert_eq!(ids, vec!["s1".to_string()]);
+    let converted = sketch.curve_index("s1").unwrap();
+    sketch.validate_spline_handles().unwrap();
+    let CurveKind::Spline { pts, handles, control: false, degree: 5, .. } = &sketch.curves[converted].kind else {
+        panic!("one degree-five fit spline")
+    };
+    let fitted = sketch.exact_segs(converted).unwrap();
+    assert_eq!(fitted.len(), source.len());
+    for (span, (before, after)) in source.iter().zip(&fitted).enumerate() {
+        for t in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            let old = before.point_at(t);
+            let new = after.point_at(t);
+            assert!(old.dist(new) < 1e-8, "span {span} at {t} changed by {}", old.dist(new));
+        }
+    }
+    let (Some(Seg2::Bezier { n: 5, p: start_controls }), Some(Seg2::Bezier { n: 5, p: end_controls })) = (source.first(), source.last()) else {
+        panic!("quintic Bezier spans")
+    };
+    let start = sketch.point(pts[0]).unwrap();
+    let end = sketch.point(*pts.last().unwrap()).unwrap();
+    assert!(sketch.point(handles[0][0]).unwrap().dist(start + (start_controls[1] - start_controls[0]) * (5.0 / 3.0)) < 1e-9);
+    assert!(sketch.point(handles.last().unwrap()[0]).unwrap().dist(end - (end_controls[5] - end_controls[4]) * (5.0 / 3.0)) < 1e-9);
+}
+
+#[test]
+fn degree_five_unit_handles_work_with_coincident_fit_endpoints() {
+    let mut sketch = Sketch::new();
+    let start = sketch.add_point(v(0.0, 0.0), None).unwrap();
+    let end = sketch.add_point(v(0.0, 0.0), None).unwrap();
+    let start_tangent = sketch.add_point(v(4.0, 0.0), None).unwrap();
+    let end_tangent = sketch.add_point(v(-4.0, 0.0), None).unwrap();
+    let start_acceleration = sketch.add_point(v(0.0, 1.0), None).unwrap();
+    let end_acceleration = sketch.add_point(v(0.0, -1.0), None).unwrap();
+    let curve = sketch
+        .add_curve(
+            CurveKind::Spline {
+                pts: vec![start, end],
+                control: false,
+                degree: 5,
+                periodic: false,
+                nurbs: None,
+                handles: vec![vec![start_tangent, start_acceleration], vec![end_tangent, end_acceleration]],
+            },
+            None,
+        )
+        .unwrap();
+    let segment = sketch.exact_segs(curve).unwrap().remove(0);
+    assert_eq!(segment.start(), segment.end());
+    assert!(segment.point_at(0.25).dist(v(0.0, 0.0)) > 1.0);
+}
+
+#[test]
+fn deleting_quintic_spline_removes_its_derivative_points() {
+    let mut sketch = Sketch::new();
+    let fit: Vec<usize> = [(0., 0.), (8., 5.), (16., 1.)].into_iter().map(|(x, y)| sketch.add_point(v(x, y), None).unwrap()).collect();
+    let curve = sketch
+        .add_curve(CurveKind::Spline { pts: fit.clone(), control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    sketch.add_spline_handles(curve).unwrap();
+    let CurveKind::Spline { handles, .. } = &sketch.curves[curve].kind else { panic!("spline") };
+    let ids: Vec<String> = handles.iter().flatten().map(|p| sketch.points[*p].id.clone()).collect();
+    sketch.remove_points(&[fit[1]]);
+    assert!(sketch.curves.iter().all(|c| !matches!(c.kind, CurveKind::Spline { .. })));
+    assert!(ids.iter().all(|id| sketch.point_index(id).is_none()));
+}
+
+#[test]
+fn coincident_spline_endpoints_count_as_a_shared_joint() {
+    let mut sketch = Sketch::new();
+    let a = sketch.add_point(v(0., 0.), None).unwrap();
+    let joint_a = sketch.add_point(v(8., 5.), None).unwrap();
+    let joint_b = sketch.add_point(v(8., 5.), None).unwrap();
+    let b = sketch.add_point(v(16., 1.), None).unwrap();
+    for pts in [vec![a, joint_a], vec![joint_b, b]] {
+        sketch.add_curve(CurveKind::Spline { pts, control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    }
+    assert!(!sketch.shared_spline_endpoint(joint_a));
+    sketch.add_constraint(ConstraintKind::Coincident { p: joint_a, q: joint_b }, None).unwrap();
+    assert!(sketch.shared_spline_endpoint(joint_a));
+    assert!(sketch.shared_spline_endpoint(joint_b));
+}
+
 pub(crate) fn v(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
 }
@@ -4761,7 +4934,8 @@ fn spline_handle_preview_matches_the_stored_handles() {
     sk.add_spline_handles(spline).unwrap();
     let CurveKind::Spline { handles, .. } = &sk.curves[spline].kind else { panic!("a fit spline") };
     for (shown, stored) in preview.iter().zip(handles) {
-        assert!(shown.dist(sk.point(*stored).unwrap()) < 1e-12, "{shown:?}");
+        let tangent = stored.first().copied().expect("a degree-three fit-point spline has a tangent handle");
+        assert!(shown.dist(sk.point(tangent).unwrap()) < 1e-12, "{shown:?}");
     }
     assert!(sk.spline_handle_preview(spline).is_none(), "stored handles are not previewed");
     let control_pts: Vec<usize> = fit.iter().map(|p| sk.add_point(*p + Vec2::new(0.0, 50.0), None).unwrap()).collect();
@@ -5576,13 +5750,19 @@ fn spline_variants_round_trip_after_deleting_guides_and_points() {
             deleted.remove_curves(&[guides[2]]);
             round_trip(&deleted);
             let parent = &deleted.curves[deleted.curve_index("s1").unwrap()];
-            assert!(matches!(&parent.kind, CurveKind::Spline { handles, .. } if handles.is_empty()));
+            let CurveKind::Spline { pts, periodic, handles, .. } = &parent.kind else { panic!("the parent is a spline") };
+            if control {
+                assert!(handles.is_empty());
+            } else {
+                assert_eq!(handles.len(), if *periodic { pts.len().saturating_sub(1) } else { pts.len() });
+                assert!(handles.iter().all(|row| row.len() == 1));
+            }
             assert!(deleted.curves.iter().all(|c| c.spline_guide_owner().is_none()));
         }
         for handle in [false, true] {
             let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("spline") };
             let point = if handle {
-                let Some(point) = handles.get(2) else { continue };
+                let Some(point) = handles.get(2).and_then(|row| row.first()) else { continue };
                 *point
             } else {
                 pts[2]
@@ -5796,6 +5976,8 @@ mod chain_adjacency {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            differentiability: None,
+            fit_parameters: None,
             cut_from: None,
         });
         sk.curves.len() - 1

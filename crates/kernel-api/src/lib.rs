@@ -34,7 +34,7 @@ pub use cad_mesh::TessPlan;
 pub use cad_mesh::{Mesh, MeshTolerance};
 /// The kernel-neutral values (points, planes, profiles): `cad-values`, which belongs to no kernel
 /// (`docs/design/kernel-layer.md` §3, "The neutral crate").
-pub use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+pub use cad_values::{Loop2, MAX_BEZIER_DEGREE, Plane, Region2, Seg2, Vec2, Vec3};
 /// The record, the exchange format a body crosses kernels in (`docs/design/kernel-layer.md` §3):
 /// a kernel's adapter names records, curves, surfaces and histories through it, and needs no
 /// dependency of its own on the record's crate.

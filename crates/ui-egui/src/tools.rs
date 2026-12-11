@@ -100,6 +100,9 @@ pub struct Tool {
     pub kind: Kind,
     /// Clicked points (sketch coordinates) and the sketch point they snapped to.
     pub pts: Vec<(Vec2, Option<String>)>,
+    /// Tangent tips specified by click and drag while drawing a fit-point spline.
+    pub spline_tips: Vec<Option<Vec2>>,
+    pub spline_drag: bool,
     pub hover: Option<(Vec2, Option<String>)>,
     /// Picked entity ids.
     pub picks: Vec<String>,
@@ -212,6 +215,8 @@ impl Tool {
             cmd,
             kind,
             pts: Vec::new(),
+            spline_tips: Vec::new(),
+            spline_drag: false,
             hover: None,
             picks: Vec::new(),
             picks_dropped: false,
@@ -1611,10 +1616,13 @@ pub(crate) fn curve_operands(cmd: &str, hits: Vec<Hit>) -> Vec<Hit> {
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     let Some(t) = app.tool.as_mut() else { return false };
-    if !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5") || t.pts.is_empty() {
+    if !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        || t.pts.is_empty()
+    {
         return false;
     }
     t.pts.pop();
+    t.spline_tips.truncate(t.pts.len());
     crate::sketch_dims::reset(t);
     true
 }
@@ -1868,30 +1876,55 @@ pub(crate) fn preview_curve(
             let apex = sk.add_point(hover, None).ok()?;
             sk.add_curve(CurveKind::Conic { a, b, apex, rho }, None).ok()?;
         }
-        ("sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5", points) if !points.is_empty() => {
+        ("sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5", points)
+            if !points.is_empty() =>
+        {
+            // A drag from the last fit point sets its visible tangent tip, not another point.
+            // The stored handle point at an open spline endpoint lies opposite that tip; when
+            // the cursor previews another fit point, the clicked point becomes interior and the
+            // visible tip is stored directly.
+            let quintic_tangent_tip = t.cmd == "sketch.spline.fit_point_5"
+                && (t.spline_drag
+                    || (t.spline_tips.len() == points.len()
+                        && t.spline_tips.last().is_some_and(|tip| tip.is_some_and(|tip| tip.dist(hover) <= 1e-9))));
             let periodic = t.cmd == "sketch.spline.fit_point" && points.len() >= 3 && points.first() == Some(&hover);
             let mut indices = points.iter().map(|p| sk.add_point(*p, None).ok()).collect::<Option<Vec<_>>>()?;
             if periodic {
                 indices.push(*indices.first()?);
-            } else if points.last() != Some(&hover) {
+            } else if points.last() != Some(&hover) && !quintic_tangent_tip {
                 indices.push(sk.add_point(hover, None).ok()?);
             }
-            sk.add_curve(
-                CurveKind::Spline {
-                    pts: indices,
-                    control: t.cmd != "sketch.spline.fit_point",
-                    degree: match t.cmd {
-                        "sketch.spline.control_point_5" => 5,
-                        "sketch.spline.control_point" => t.spline_degree,
-                        _ => 3,
+            let final_handle_is_endpoint = !periodic && indices.len() == points.len();
+            let curve = sk
+                .add_curve(
+                    CurveKind::Spline {
+                        pts: indices,
+                        control: !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5"),
+                        degree: match t.cmd {
+                            "sketch.spline.control_point" => t.spline_degree,
+                            "sketch.spline.control_point_5" | "sketch.spline.fit_point_5" => 5,
+                            _ => 3,
+                        },
+                        periodic,
+                        nurbs: None,
+                        handles: Vec::new(),
                     },
-                    periodic,
-                    nurbs: None,
-                    handles: Vec::new(),
-                },
-                None,
-            )
-            .ok()?;
+                    None,
+                )
+                .ok()?;
+            if t.cmd == "sketch.spline.fit_point_5" && t.spline_tips.iter().any(Option::is_some) {
+                let handles = match &sk.curves.get(curve)?.kind {
+                    CurveKind::Spline { handles, .. } => handles.clone(),
+                    _ => Vec::new(),
+                };
+                for (index, (handle, tip)) in handles.iter().filter_map(|row| row.first()).zip(&t.spline_tips).enumerate() {
+                    if let Some(tip) = tip
+                        && let Some(point) = sk.points.get_mut(*handle)
+                    {
+                        point.pos = if final_handle_is_endpoint && index + 1 == points.len() { points[index] * 2.0 - *tip } else { *tip };
+                    }
+                }
+            }
         }
         // The 3-Point Rectangle's second step previews the whole rectangle about to be made:
         // the corners a click at the shown point would commit (#29733).

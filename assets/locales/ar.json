@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "إضافة مضلع التحكم",
   "cmd.sketch_spline_fit_point": "منحنى شريحي بنقاط ملاءمة",
   "cmd.sketch_spline_handles": "إضافة مقابض المماس",
-  "cmd.sketch_spline_insert_point": "إضافة نقطة إلى المنحنى الشريحي",
+  "cmd.sketch_spline_insert_point": "إدراج نقطة ملاءمة",
   "cmd.sketch_spline_remove_point": "إزالة نقطة من المنحنى الشريحي",
   "cmd.sketch_spline_reset_handles": "إعادة تعيين مقابض المماس",
   "cmd.sketch_spline_reverse": "عكس اتجاه المنحنى الشريحي",

@@ -24,6 +24,9 @@ use crate::{SolveApp, icons};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport_egui::ViewportCallback;
 
+#[path = "spline_interval_drag.rs"]
+mod spline_interval_drag;
+
 #[cfg(test)]
 #[path = "viewport_appearance_tests.rs"]
 mod appearance_tests;
@@ -195,6 +198,8 @@ pub struct ViewportState {
     pub(crate) ink_move: Option<crate::brush_3d::Move>,
     pub(crate) ink_pick: std::sync::Mutex<crate::brush_3d::InkPickCache>,
     pub(crate) ink_selected_paths: crate::brush_3d::InkPickPaths,
+    /// Alt reveals selected fit-spline derivative guides for this frame.
+    pub(crate) alt_focus: bool,
     /// Touchscreen gesture ownership and contacts for the shared camera handler.
     pub(crate) touch: crate::navigation::TouchNavigation,
     pub(crate) pattern_skip_cache: Option<crate::pattern_skip::Cache>,
@@ -624,7 +629,10 @@ pub struct ViewportState {
     pub select_other: crate::select_other::State,
     /// A sketch point or curve being dragged (its id, the undo depth when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
-    pub point_drag: Option<(String, usize, Option<Vec2>, Vec2, bool)>,
+    pub point_drag: Option<(String, usize, Option<Vec2>, PointDragTransform)>,
+    /// An Alt drag that edits a fit spline while holding its fit points fixed.
+    alt_spline_drag: Option<AltSplineDrag>,
+    spline_interval_frame: Option<u64>,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -5038,7 +5046,7 @@ fn spline_handle_point_indices(
         .iter()
         .filter_map(|id| sk.curve_index(id).and_then(|index| sk.curves.get(index)))
         .flat_map(|curve| match &curve.kind {
-            CurveKind::Spline { handles, .. } => handles.to_vec(),
+            CurveKind::Spline { handles, .. } => handles.iter().flatten().copied().collect(),
             _ => Vec::new(),
         })
         .collect()
@@ -5074,7 +5082,7 @@ fn selected_spline_handles(
             Sel::SketchPoint { id } => {
                 let Some(point) = sk.resolve_point(id) else { continue };
                 for curve in &sk.curves {
-                    if matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.contains(&point)) {
+                    if matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.iter().any(|row| row.contains(&point))) {
                         selected.insert(curve.id.clone());
                     }
                 }
@@ -5103,7 +5111,7 @@ fn shown_spline_handles(
     let (mut selected, _) = selected_spline_handles(sk, selection);
     if let Some(tool) = tool.filter(|t| crate::tools::is_constraint_pick_tool(t)) {
         for curve in &sk.curves {
-            if matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if !handles.is_empty()) {
+            if matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.iter().any(|row| !row.is_empty())) {
                 selected.insert(curve.id.clone());
             }
         }
@@ -5117,7 +5125,7 @@ fn shown_spline_handles(
             }
         }
     }
-    let handles = spline_handle_point_indices(sk, &selected);
+    let handles = spline_tangent_handle_indices(sk, &selected);
     (selected, handles)
 }
 
@@ -5125,11 +5133,12 @@ fn spline_handle_mirrors(sk: &solidcraft_engine::sketch::Sketch, splines: &std::
     let mut mirrors = Vec::new();
     for id in splines {
         let Some(index) = sk.curve_index(id) else { continue };
-        let Some(curve) = sk.curves.get(index) else { continue };
-        let CurveKind::Spline { pts, handles, .. } = &curve.kind else { continue };
-        for (fit, handle) in pts.iter().zip(handles) {
-            let (Some(fit), Some(handle_pos)) = (sk.point(*fit), sk.point(*handle)) else { continue };
-            mirrors.push((*handle, fit * 2.0 - handle_pos));
+        for guide in solidcraft_engine::view::spline_tangent_guides(sk, index) {
+            if let Some(handle) = guide.point
+                && guide.mirror != guide.fit
+            {
+                mirrors.push((handle, guide.mirror));
+            }
         }
     }
     mirrors
@@ -5140,53 +5149,1000 @@ fn selected_spline_handle_mirrors(sk: &solidcraft_engine::sketch::Sketch, select
     spline_handle_mirrors(sk, &selected)
 }
 
-fn point_drag_mapping(sk: &solidcraft_engine::sketch::Sketch, id: &str, hit_at: Vec2, pointer_at: Vec2, selection: &[Sel]) -> (Vec2, bool) {
-    let Some(index) = sk.resolve_point(id) else { return (Vec2::ZERO, false) };
-    let Some(point) = sk.point(index) else { return (Vec2::ZERO, false) };
+fn visible_derivative_count(curve: &solidcraft_engine::sketch::Curve, row: usize) -> usize {
+    let CurveKind::Spline { control: false, degree, handles, .. } = &curve.kind else { return 0 };
+    let max_order = usize::from(degree.saturating_sub(1)) / 2;
+    let Some(row_handles) = handles.get(row) else { return 0 };
+    if row == 0 || row + 1 == handles.len() {
+        return row_handles.len().min(max_order);
+    }
+    let minimum = u8::try_from(max_order).unwrap_or(u8::MAX);
+    let hidden = usize::from(curve.spline_differentiability().saturating_sub(minimum)).min(max_order);
+    max_order.saturating_sub(hidden).min(row_handles.len())
+}
+
+fn selected_spline_tangent_handles(sk: &solidcraft_engine::sketch::Sketch, selection: &[Sel]) -> std::collections::HashSet<usize> {
+    let (selected, _) = selected_spline_handles(sk, selection);
+    spline_tangent_handle_indices(sk, &selected)
+}
+
+fn spline_tangent_handle_indices(
+    sk: &solidcraft_engine::sketch::Sketch,
+    splines: &std::collections::HashSet<String>,
+) -> std::collections::HashSet<usize> {
+    splines
+        .iter()
+        .filter_map(|id| sk.curve_index(id).and_then(|index| sk.curves.get(index)))
+        .flat_map(|curve| match &curve.kind {
+            CurveKind::Spline { handles, .. } => handles
+                .iter()
+                .enumerate()
+                .filter(|(row, _)| visible_derivative_count(curve, *row) > 0)
+                .filter_map(|(_, row)| row.first().copied())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+fn selected_spline_higher_derivative_handles(sk: &solidcraft_engine::sketch::Sketch, selection: &[Sel]) -> std::collections::HashSet<usize> {
+    let (selected, _) = selected_spline_handles(sk, selection);
+    selected
+        .iter()
+        .filter_map(|id| sk.curve_index(id).and_then(|index| sk.curves.get(index)))
+        .flat_map(|curve| match &curve.kind {
+            CurveKind::Spline { handles, .. } => handles
+                .iter()
+                .enumerate()
+                .flat_map(|(row, handles)| handles.iter().take(visible_derivative_count(curve, row)).skip(1).copied())
+                .collect(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
+/// Derivative handles use a long dash and two short ticks; higher orders shorten the pattern.
+/// This differs from construction's evenly spaced dashes and centerlines' dash-dot rhythm.
+const SPLINE_DERIVATIVE_DASH_LENGTHS: [f32; 3] = [6.0, 2.0, 2.0];
+const SPLINE_DERIVATIVE_GAP_LENGTHS: [f32; 3] = [2.0, 2.0, 6.0];
+const MAX_SPLINE_GUIDE_DASHES_PER_FRAME: usize = 4096;
+
+fn spline_screen_point(point: Pos2) -> [f64; 2] {
+    [f64::from(point.x), f64::from(point.y)]
+}
+
+fn spline_screen_clip(rect: Rect) -> [[f64; 2]; 2] {
+    [[f64::from(rect.left()), f64::from(rect.top())], [f64::from(rect.right()), f64::from(rect.bottom())]]
+}
+
+fn paint_spline_dash_segments(painter: &egui::Painter, color: Color32, dashes: &[[[f64; 2]; 2]]) {
+    for [[ax, ay], [bx, by]] in dashes.iter().copied() {
+        painter.line_segment([Pos2::new(ax as f32, ay as f32), Pos2::new(bx as f32, by as f32)], Stroke::new(1.5, color));
+    }
+}
+
+fn paint_spline_derivative_dash_pattern(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    color: Color32,
+    dash_lengths: &[f32; 3],
+    gap_lengths: &[f32; 3],
+    clip: Rect,
+    remaining: &mut usize,
+    dashes: &mut Vec<[[f64; 2]; 2]>,
+) {
+    if points.len() < 2 || *remaining == 0 {
+        return;
+    }
+    dashes.clear();
+    let pattern = [
+        (f64::from(dash_lengths[0]), f64::from(gap_lengths[0])),
+        (f64::from(dash_lengths[1]), f64::from(gap_lengths[1])),
+        (f64::from(dash_lengths[2]), f64::from(gap_lengths[2])),
+    ];
+    let segments = points.windows(2).map(|pair| Some([spline_screen_point(pair[0]), spline_screen_point(pair[1])]));
+    let appended = cad_geom::clipped_dashes::append_clipped_polyline_dashes(segments, spline_screen_clip(clip), &pattern, *remaining, dashes);
+    *remaining -= appended;
+    paint_spline_dash_segments(painter, color, dashes);
+}
+
+fn paint_spline_derivative_dash(
+    painter: &egui::Painter,
+    points: &[Option<Pos2>],
+    color: Color32,
+    clip: Rect,
+    remaining: &mut usize,
+    dashes: &mut Vec<[[f64; 2]; 2]>,
+) {
+    dashes.clear();
+    let pattern = [
+        (f64::from(SPLINE_DERIVATIVE_DASH_LENGTHS[0]), f64::from(SPLINE_DERIVATIVE_GAP_LENGTHS[0])),
+        (f64::from(SPLINE_DERIVATIVE_DASH_LENGTHS[1]), f64::from(SPLINE_DERIVATIVE_GAP_LENGTHS[1])),
+        (f64::from(SPLINE_DERIVATIVE_DASH_LENGTHS[2]), f64::from(SPLINE_DERIVATIVE_GAP_LENGTHS[2])),
+    ];
+    let segments = points.windows(2).map(|pair| match (pair[0], pair[1]) {
+        (Some(a), Some(b)) => Some([spline_screen_point(a), spline_screen_point(b)]),
+        _ => None,
+    });
+    let appended = cad_geom::clipped_dashes::append_clipped_polyline_dashes(segments, spline_screen_clip(clip), &pattern, *remaining, dashes);
+    *remaining -= appended;
+    paint_spline_dash_segments(painter, color, dashes);
+}
+
+fn paint_spline_derivative_handle_dash(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    color: Color32,
+    order: usize,
+    clip: Rect,
+    remaining: &mut usize,
+    dashes: &mut Vec<[[f64; 2]; 2]>,
+) {
+    let (dash_lengths, gap_lengths) = match order {
+        2 => ([6.0, 2.0, 2.0], [2.0, 2.0, 6.0]),
+        3 => ([4.0, 1.5, 1.5], [1.5, 1.5, 4.0]),
+        _ => ([2.5, 1.0, 1.0], [1.0, 1.0, 2.5]),
+    };
+    paint_spline_derivative_dash_pattern(painter, points, color, &dash_lengths, &gap_lengths, clip, remaining, dashes);
+}
+
+#[derive(Clone, Copy)]
+enum TangentAxisConstraint {
+    Horizontal,
+    Vertical,
+}
+
+/// Maps a sketch pointer position to the point's dragged position, including tangent mirroring.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PointDragTransform {
+    offset: Vec2,
+    scale: Vec2,
+}
+
+impl PointDragTransform {
+    pub(crate) fn identity() -> Self {
+        Self { offset: Vec2::ZERO, scale: Vec2::new(1.0, 1.0) }
+    }
+
+    fn apply(self, pointer: Vec2) -> Vec2 {
+        solidcraft_kernel::curves::fit_point_drag_apply(pointer, self.offset, self.scale).unwrap_or(pointer)
+    }
+
+    /// The scale components are always -1 or 1, so the inverse is the same reflection.
+    fn pointer_at(self, point: Vec2) -> Vec2 {
+        solidcraft_kernel::curves::fit_point_drag_pointer(point, self.offset, self.scale).unwrap_or(point)
+    }
+}
+
+fn tangent_handle_drag_scale(mirrored: bool, axis: Option<TangentAxisConstraint>) -> Vec2 {
+    match (mirrored, axis) {
+        (false, _) => Vec2::new(1.0, 1.0),
+        (true, None) => Vec2::new(-1.0, -1.0),
+        (true, Some(TangentAxisConstraint::Horizontal)) => Vec2::new(-1.0, 1.0),
+        (true, Some(TangentAxisConstraint::Vertical)) => Vec2::new(1.0, -1.0),
+    }
+}
+
+fn point_drag_mapping(sk: &solidcraft_engine::sketch::Sketch, id: &str, hit_at: Vec2, pointer_at: Vec2, selection: &[Sel]) -> PointDragTransform {
+    let Some(index) = sk.resolve_point(id) else { return PointDragTransform::identity() };
+    let Some(point) = sk.point(index) else { return PointDragTransform::identity() };
     let mirrored = selected_spline_handle_mirrors(sk, selection)
         .into_iter()
         .any(|(handle, mirror)| handle == index && mirror.dist(hit_at) <= 1e-9 && mirror.dist(point) > 1e-9);
-    (if mirrored { point + pointer_at } else { point - pointer_at }, mirrored)
+    let axis = mirrored.then(|| spline_tangent_axis_constraint(sk, index)).flatten();
+    let scale = tangent_handle_drag_scale(mirrored, axis);
+    let Some(offset) = solidcraft_kernel::curves::fit_point_drag_offset(point, pointer_at, scale) else {
+        return PointDragTransform::identity();
+    };
+    PointDragTransform { offset, scale }
 }
 
-/// A press at `at` on a tangent handle that a selected fit spline only shows (#6502): the
-/// spline, which of its fit points the handle belongs to, and whether the press was on the
-/// guide's mirrored end.
-fn preview_handle_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(String, usize, bool)> {
+fn spline_tangent_axis_constraint(sk: &solidcraft_engine::sketch::Sketch, handle: usize) -> Option<TangentAxisConstraint> {
+    let (fit, tangent_line) = sk.curves.iter().find_map(|curve| {
+        let CurveKind::Spline { pts, handles, .. } = &curve.kind else { return None };
+        let fit_index = handles.iter().position(|row| row.first() == Some(&handle))?;
+        let fit = *pts.get(fit_index)?;
+        let tangent_line = sk.curves.iter().enumerate().find_map(|(line_index, candidate)| {
+            if candidate.spline_handle_of.as_deref() != Some(curve.id.as_str()) {
+                return None;
+            }
+            matches!(&candidate.kind, CurveKind::Line { a, b } if (*a == fit && *b == handle) || (*a == handle && *b == fit)).then_some(line_index)
+        })?;
+        Some((fit, tangent_line))
+    })?;
+    sk.constraints.iter().find_map(|constraint| match &constraint.kind {
+        solidcraft_engine::sketch::ConstraintKind::Horizontal { l } if *l == tangent_line => Some(TangentAxisConstraint::Horizontal),
+        solidcraft_engine::sketch::ConstraintKind::Vertical { l } if *l == tangent_line => Some(TangentAxisConstraint::Vertical),
+        solidcraft_engine::sketch::ConstraintKind::HorizontalPoints { p, q } if (*p == fit && *q == handle) || (*p == handle && *q == fit) => {
+            Some(TangentAxisConstraint::Horizontal)
+        }
+        solidcraft_engine::sketch::ConstraintKind::VerticalPoints { p, q } if (*p == fit && *q == handle) || (*p == handle && *q == fit) => {
+            Some(TangentAxisConstraint::Vertical)
+        }
+        _ => None,
+    })
+}
+
+/// Which preview guide a drag begins on before its sketch points have been stored.
+enum PreviewSplineHandle {
+    Tangent { curve: String, point: usize, mirrored: bool },
+    Derivative { point: usize },
+}
+
+enum AltSplineDrag {
+    Tangent { curve: String, handle: String, fit: Vec2, start_pointer: Vec2, start_handle: Vec2, mirrored: bool, rotate_arm: bool, depth: usize },
+    Derivative { curve: String, handle: String, fit: Vec2, start_pointer: Vec2, start_handle: Vec2, rotate_arm: bool, depth: usize },
+    Curve { curve: String, span: usize, search: Box<spline_interval_drag::IntervalSearch>, depth: usize },
+    Circle { curve: String, fit_point: usize, acceleration: String, interval: f64, depth: usize },
+}
+
+enum AltSplineTarget {
+    Tangent { curve: String, fit_point: usize, mirrored: bool, rotate_arm: bool },
+    Derivative { curve: String, fit_point: usize, order: usize, rotate_arm: bool },
+    Circle { curve: String, fit_point: usize },
+    Curve { curve: String, at: Vec2 },
+}
+
+fn offer_alt_spline_handle(
+    best: &mut Option<(u8, f32, u8, AltSplineTarget)>,
+    hit_priority: u8,
+    distance: f32,
+    kind_priority: u8,
+    target: AltSplineTarget,
+) {
+    let replaces = best.as_ref().is_none_or(|(prior_hit, prior_distance, prior_kind, _)| {
+        hit_priority < *prior_hit
+            || (hit_priority == *prior_hit && (distance < *prior_distance || (distance == *prior_distance && kind_priority < *prior_kind)))
+    });
+    if replaces {
+        *best = Some((hit_priority, distance, kind_priority, target));
+    }
+}
+
+/// A dragged fit-point span may grow to this many times the median neighbouring parameter span.
+const MAX_ALT_SPLINE_SPAN_SCALE: f64 = 8.0;
+/// Keep candidate derivative controls within the view plus this fraction of its size on each side.
+const ALT_SPLINE_DRAG_VIEW_MARGIN: f32 = 0.75;
+/// Limit growth relative to the original span even when a zoomed-out view has ample room.
+const MAX_ALT_SPLINE_EXTRA_CHORDS: f64 = 2.0;
+
+fn alt_spline_drag_depth(drag: &AltSplineDrag) -> usize {
+    match drag {
+        AltSplineDrag::Tangent { depth, .. }
+        | AltSplineDrag::Derivative { depth, .. }
+        | AltSplineDrag::Curve { depth, .. }
+        | AltSplineDrag::Circle { depth, .. } => *depth,
+    }
+}
+
+fn should_update_alt_spline_drag(drag: &AltSplineDrag, released: bool) -> bool {
+    !(released && matches!(drag, AltSplineDrag::Curve { .. }))
+}
+
+/// Finish the live spline edit and discard any remaining interval-search work. Releasing accepts
+/// the curve already shown; refining to the pointer-up position after release could change it
+/// without another user gesture.
+fn finish_alt_spline_drag(app: &mut SolveApp, drag: AltSplineDrag) {
+    let depth = alt_spline_drag_depth(&drag);
+    let _ = app.session.execute("sketch.drag_end", &json!({}));
+    app.session.undo.truncate(depth + 1);
+}
+
+/// A press on a selected spline's preview tangent or an Alt derivative handle.
+fn preview_handle_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<PreviewSplineHandle> {
     let sid = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let ss = st.sketch(sid)?;
     let (selected, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
-    let mut best: Option<(f32, String, usize, bool)> = None;
-    for id in selected {
-        let Some(curve) = ss.sketch.curve_index(&id) else { continue };
-        for (k, guide) in solidcraft_engine::view::spline_tangent_guides(&ss.sketch, curve).into_iter().enumerate() {
+    let mut best: Option<(f32, PreviewSplineHandle)> = None;
+    for id in &selected {
+        let Some(curve) = ss.sketch.curve_index(id) else { continue };
+        let Some(curve_data) = ss.sketch.curves.get(curve) else { continue };
+        for guide in solidcraft_engine::view::spline_tangent_guides(&ss.sketch, curve) {
             if guide.point.is_some() {
                 continue;
             }
             for (end, mirrored) in [(guide.handle, false), (guide.mirror, true)] {
+                if mirrored && guide.mirror == guide.fit {
+                    continue;
+                }
                 let Some(screen) = proj.to_screen(ss.plane.to_world(end)) else { continue };
-                let distance = screen.distance(at);
+                let distance = screen_point_distance(screen, at);
                 if distance < 8.0 && best.as_ref().is_none_or(|b| distance < b.0) {
-                    best = Some((distance, id.clone(), k, mirrored));
+                    best = Some((distance, PreviewSplineHandle::Tangent { curve: id.clone(), point: guide.fit_index, mirrored }));
+                }
+            }
+        }
+        if app.viewport.alt_focus {
+            let CurveKind::Spline { degree, .. } = &curve_data.kind else { continue };
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            for order in 2..=max_order {
+                for guide in solidcraft_engine::view::spline_derivative_guides(&ss.sketch, curve, order) {
+                    let Some(point) = guide.point else { continue };
+                    let (Some(fit), Some(screen)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle)))
+                    else {
+                        continue;
+                    };
+                    let distance = screen_point_distance(screen, at).min(if screen_point_distance(fit, at) > 8.0 {
+                        screen_segment_distance(at, fit, screen)
+                    } else {
+                        f32::INFINITY
+                    });
+                    if distance < 8.0 && best.as_ref().is_none_or(|b| distance <= b.0) {
+                        best = Some((distance, PreviewSplineHandle::Derivative { point }));
+                    }
                 }
             }
         }
     }
-    best.map(|(_, id, k, mirrored)| (id, k, mirrored))
+    if app.viewport.alt_focus {
+        for (curve, item) in ss.sketch.curves.iter().enumerate() {
+            if selected.contains(&item.id) || !editable_fit_spline(&ss.sketch, curve) {
+                continue;
+            }
+            let CurveKind::Spline { degree, .. } = &item.kind else { continue };
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            for order in 2..=max_order {
+                for guide in solidcraft_engine::view::spline_derivative_guides(&ss.sketch, curve, order) {
+                    let Some(point) = guide.point else { continue };
+                    let (Some(fit), Some(tip)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle)))
+                    else {
+                        continue;
+                    };
+                    let distance = screen_point_distance(tip, at);
+                    if screen_point_distance(fit, tip) <= 0.5 && distance < 8.0 && best.as_ref().is_none_or(|prior| distance < prior.0) {
+                        best = Some((distance, PreviewSplineHandle::Derivative { point }));
+                    }
+                }
+            }
+        }
+    }
+    best.map(|(_, handle)| handle)
 }
 
-/// Store the tangent handles of `curve` (`sketch.spline.handles`) for a drag that starts on the
-/// one at fit point `k` (on its mirrored end with `mirrored`), and that handle point as the
+/// A visible derivative tip takes Alt+left drag ahead of a navigation preset's Alt binding.
+/// Store the tangent handle of `curve` for a drag that starts on its mirrored arm at fit point `k`, and that handle point as the
 /// drag's hit. `None`, leaving the sketch as it was, when they cannot be stored.
-fn store_preview_handle(app: &mut SolveApp, curve: &str, k: usize, mirrored: bool) -> Option<Hit> {
+fn store_preview_handle(app: &mut SolveApp, curve: &str, k: usize, mirrored: bool) -> Option<(Hit, bool)> {
     let sketch = crate::sketch_view::active_sketch(app)?;
-    let reply = app.session.execute("sketch.spline.handles", &json!({ "curve": curve })).ok()?;
-    let id = reply.get("handles")?.get(k)?.as_str()?.to_string();
+    let (existing, at) = {
+        let st = crate::open_meshing::shown_world(app);
+        let sk = &st.sketch(sketch)?.sketch;
+        let guide = solidcraft_engine::view::spline_tangent_guides(sk, sk.curve_index(curve)?).into_iter().find(|guide| guide.fit_index == k)?;
+        (guide.point.and_then(|point| sk.points.get(point).map(|p| p.id.clone())), if mirrored { guide.mirror } else { guide.handle })
+    };
+    let (id, created) = if let Some(id) = existing {
+        (id, false)
+    } else {
+        let reply = app.session.execute("sketch.spline.handles", &json!({ "curve": curve })).ok()?;
+        (reply.get("handles")?.get(k)?.as_str()?.to_string(), true)
+    };
+    Some((Hit::SketchPoint { sketch, id, at }, created))
+}
+
+fn derivative_hit(app: &SolveApp, point: usize) -> Option<(Hit, bool)> {
+    let sketch = crate::sketch_view::active_sketch(app)?;
     let st = crate::open_meshing::shown_world(app);
     let sk = &st.sketch(sketch)?.sketch;
-    let guide = solidcraft_engine::view::spline_tangent_guides(sk, sk.curve_index(curve)?).into_iter().nth(k)?;
-    Some(Hit::SketchPoint { sketch, id, at: if mirrored { guide.mirror } else { guide.handle } })
+    let point = sk.points.get(point)?;
+    Some((Hit::SketchPoint { sketch, id: point.id.clone(), at: point.pos }, false))
+}
+
+fn editable_fit_spline(sk: &solidcraft_engine::sketch::Sketch, curve: usize) -> bool {
+    sk.curves
+        .get(curve)
+        .is_some_and(|item| matches!(&item.kind, CurveKind::Spline { control: false, periodic: false, .. }) && item.is_polynomial_fit_point_spline())
+}
+
+fn screen_segment_distance(point: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let segment = solidcraft_kernel::api::Seg2::Line {
+        a: solidcraft_kernel::api::Vec2::new(f64::from(a.x), f64::from(a.y)),
+        b: solidcraft_kernel::api::Vec2::new(f64::from(b.x), f64::from(b.y)),
+    };
+    let point = solidcraft_kernel::api::Vec2::new(f64::from(point.x), f64::from(point.y));
+    solidcraft_kernel::affine::segment_distance(&segment, point).map_or(f32::INFINITY, |distance| distance as f32)
+}
+
+fn screen_point_distance(a: Pos2, b: Pos2) -> f32 {
+    let a = solidcraft_kernel::api::Vec2::new(f64::from(a.x), f64::from(a.y));
+    let b = solidcraft_kernel::api::Vec2::new(f64::from(b.x), f64::from(b.y));
+    solidcraft_kernel::curves::point_distance(a, b).map_or(f32::INFINITY, |distance| distance as f32)
+}
+
+fn alt_spline_target_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<AltSplineTarget> {
+    let sid = crate::sketch_view::active_sketch(app)?;
+    let st = crate::open_meshing::shown_world(app);
+    let ss = st.sketch(sid)?;
+    let (selected, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
+    let mut best_handle: Option<(u8, f32, u8, AltSplineTarget)> = None;
+    for id in &selected {
+        let Some(curve) = ss.sketch.curve_index(id) else { continue };
+        let Some(curve_data) = ss.sketch.curves.get(curve) else { continue };
+        if editable_fit_spline(&ss.sketch, curve)
+            && let CurveKind::Spline { degree, .. } = &curve_data.kind
+        {
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            for order in 2..=max_order {
+                for guide in solidcraft_engine::view::spline_derivative_guides(&ss.sketch, curve, order) {
+                    if guide.point.is_none() {
+                        continue;
+                    }
+                    let (Some(fit), Some(screen)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle)))
+                    else {
+                        continue;
+                    };
+                    let tip_distance = screen_point_distance(screen, at);
+                    let arm_distance = if screen_point_distance(fit, at) > 8.0 { screen_segment_distance(at, fit, screen) } else { f32::INFINITY };
+                    // The handle tip changes derivative magnitude freely. Only the rest of its
+                    // visible guide is the fixed-length rotation arm. Its point hit radius wins
+                    // over the arm, even though the pointer also lies on the guide segment.
+                    let rotate_arm = tip_distance >= 8.0 && arm_distance < 8.0;
+                    let distance = if rotate_arm { arm_distance } else { tip_distance };
+                    if distance < 8.0 {
+                        offer_alt_spline_handle(
+                            &mut best_handle,
+                            u8::from(rotate_arm),
+                            distance,
+                            0,
+                            AltSplineTarget::Derivative { curve: id.clone(), fit_point: guide.fit_index, order, rotate_arm },
+                        );
+                    }
+                }
+            }
+        }
+        for guide in solidcraft_engine::view::spline_tangent_guides(&ss.sketch, curve) {
+            if guide.point.is_none() {
+                continue;
+            }
+            let (Some(fit), Some(handle), Some(mirror)) = (
+                proj.to_screen(ss.plane.to_world(guide.fit)),
+                proj.to_screen(ss.plane.to_world(guide.handle)),
+                proj.to_screen(ss.plane.to_world(guide.mirror)),
+            ) else {
+                continue;
+            };
+            // The construction guide away from the fit point is the rotation affordance. If only
+            // its tips were recognized, a press on the line fell through to ordinary point
+            // dragging, which translates the fit point and handle together. Keep the fit point
+            // itself available to a coincident higher-derivative handle while Alt is held.
+            let handle_distance = screen_point_distance(handle, at);
+            let mirror_distance = if guide.mirror == guide.fit { f32::INFINITY } else { screen_point_distance(mirror, at) };
+            let tip_distance = handle_distance.min(mirror_distance);
+            let guide_distance = if screen_point_distance(at, fit) >= 8.0 { screen_segment_distance(at, mirror, handle) } else { f32::INFINITY };
+            let rotate_arm = tip_distance >= 8.0 && guide_distance < 8.0;
+            let distance = if rotate_arm { guide_distance } else { tip_distance };
+            let as_kernel_vector = |vector: egui::Vec2| solidcraft_kernel::api::Vec2::new(f64::from(vector.x), f64::from(vector.y));
+            let Some(mirrored) = solidcraft_kernel::curves::vectors_have_negative_dot(as_kernel_vector(at - fit), as_kernel_vector(handle - fit))
+            else {
+                continue;
+            };
+            if distance < 8.0 {
+                offer_alt_spline_handle(
+                    &mut best_handle,
+                    u8::from(rotate_arm),
+                    distance,
+                    1,
+                    AltSplineTarget::Tangent { curve: id.clone(), fit_point: guide.fit_index, mirrored, rotate_arm },
+                );
+            }
+        }
+    }
+    // A solver-computed higher derivative can sit exactly at its fit point, so its tip has no
+    // visible arm. Even when the spline is unselected, Alt-dragging that coincident point should
+    // take the derivative control before the general curve-reparameterization gesture.
+    for (curve, item) in ss.sketch.curves.iter().enumerate() {
+        if selected.contains(&item.id) || !editable_fit_spline(&ss.sketch, curve) {
+            continue;
+        }
+        let CurveKind::Spline { degree, .. } = &item.kind else { continue };
+        let max_order = usize::from(degree.saturating_sub(1)) / 2;
+        for order in 2..=max_order {
+            for guide in solidcraft_engine::view::spline_derivative_guides(&ss.sketch, curve, order) {
+                if guide.point.is_none() {
+                    continue;
+                }
+                let (Some(fit), Some(tip)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
+                    continue;
+                };
+                let distance = screen_point_distance(tip, at);
+                if screen_point_distance(fit, tip) <= 0.5 && distance < 8.0 {
+                    offer_alt_spline_handle(
+                        &mut best_handle,
+                        0,
+                        distance,
+                        0,
+                        AltSplineTarget::Derivative { curve: item.id.clone(), fit_point: guide.fit_index, order, rotate_arm: false },
+                    );
+                }
+            }
+        }
+    }
+    if let Some((_, _, _, handle)) = best_handle {
+        return Some(handle);
+    }
+
+    let mut closest_circle: Option<(f32, AltSplineTarget)> = None;
+    for id in &selected {
+        let Some(curve) = ss.sketch.curve_index(id) else { continue };
+        if !editable_fit_spline(&ss.sketch, curve) {
+            continue;
+        }
+        let Some(circles) = ss.sketch.spline_osculating_circles(curve) else { continue };
+        for (fit_point, circle) in circles.into_iter().enumerate() {
+            let Some((center, radius)) = circle else { continue };
+            let mut previous = None;
+            let mut distance = f32::INFINITY;
+            for step in 0..=96 {
+                let angle = std::f64::consts::TAU * step as f64 / 96.0;
+                let local = center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
+                let screen = proj.to_screen(ss.plane.to_world(local));
+                if let (Some(a), Some(b)) = (previous, screen) {
+                    distance = distance.min(screen_segment_distance(at, a, b));
+                }
+                previous = screen;
+            }
+            if distance < 6.0 && closest_circle.as_ref().is_none_or(|best| distance < best.0) {
+                let curve_data = ss.sketch.curves.get(curve)?;
+                if visible_derivative_count(curve_data, fit_point) >= 2 {
+                    closest_circle = Some((distance, AltSplineTarget::Circle { curve: id.clone(), fit_point }));
+                }
+            }
+        }
+    }
+    if let Some((_, target)) = closest_circle {
+        return Some(target);
+    }
+
+    // Alt-drag on a fit-point curve is an edit gesture, so resolve the spline directly instead
+    // of relying on the ordinary picker. Fit points, construction geometry and model edges can
+    // overlap the curve and otherwise steal the press (or open Select Other).
+    if let Some(pointer_local) = pointer_sketch_local(app, proj, at) {
+        let mut closest: Option<(f32, AltSplineTarget)> = None;
+        for (curve, curve_data) in ss.sketch.curves.iter().enumerate() {
+            if !editable_fit_spline(&ss.sketch, curve) {
+                continue;
+            }
+            let Some((span, point)) = nearest_spline_span(&ss.sketch, &curve_data.id, pointer_local) else { continue };
+            let Some(screen) = proj.to_screen(ss.plane.to_world(point)) else { continue };
+            let distance = screen_point_distance(screen, at);
+            if distance < 9.0 && closest.as_ref().is_none_or(|prior| distance < prior.0) {
+                let Some(parameters) = ss.sketch.fit_point_parameters(curve) else { continue };
+                let (Some(start), Some(end)) = (parameters.get(span), parameters.get(span + 1)) else { continue };
+                if end > start {
+                    closest = Some((distance, AltSplineTarget::Curve { curve: curve_data.id.clone(), at: point }));
+                }
+            }
+        }
+        if let Some((_, target)) = closest {
+            return Some(target);
+        }
+    }
+
+    for hit in pick(app, proj, at) {
+        if let Hit::SketchCurve { sketch, id, point, .. } = hit
+            && sketch == sid
+            && let Some(curve) = ss.sketch.curve_index(&id)
+            && editable_fit_spline(&ss.sketch, curve)
+        {
+            return Some(AltSplineTarget::Curve { curve: id, at: ss.plane.to_local(point) });
+        }
+    }
+    None
+}
+
+pub(crate) fn alt_spline_drag_at(app: &SolveApp, proj: &Proj, at: Pos2) -> bool {
+    app.tool.is_none() && app.dialog.is_none() && alt_spline_target_at(app, proj, at).is_some()
+}
+
+#[cfg(test)]
+pub(crate) fn alt_spline_drag_tangent_mode(app: &SolveApp) -> Option<bool> {
+    match &app.viewport.alt_spline_drag {
+        Some(AltSplineDrag::Tangent { rotate_arm, .. }) => Some(*rotate_arm),
+        _ => None,
+    }
+}
+
+fn spline_parameter_ids(app: &SolveApp, curve: &str) -> Option<(u64, Vec<usize>, Vec<Vec<String>>)> {
+    let sid = crate::sketch_view::active_sketch(app)?;
+    let st = crate::open_meshing::shown_world(app);
+    let sk = &st.sketch(sid)?.sketch;
+    let curve_index = sk.curve_index(curve)?;
+    let CurveKind::Spline { pts, handles, degree, control: false, periodic: false, .. } = &sk.curves.get(curve_index)?.kind else {
+        return None;
+    };
+    let handle_count = usize::from(degree.saturating_sub(1)) / 2;
+    if handles.len() != pts.len() || handles.iter().any(|row| row.len() != handle_count) {
+        return None;
+    }
+    let ids = handles
+        .iter()
+        .map(|row| row.iter().map(|point| sk.points.get(*point).map(|p| p.id.clone())).collect::<Option<Vec<_>>>())
+        .collect::<Option<Vec<_>>>()?;
+    Some((sid, pts.clone(), ids))
+}
+
+fn ensure_spline_parameters(app: &SolveApp, curve: &str) -> Option<(u64, Vec<usize>, Vec<Vec<String>>)> {
+    let (sid, fit, handles) = spline_parameter_ids(app, curve)?;
+    (!fit.is_empty() && handles.len() == fit.len()).then_some((sid, fit, handles))
+}
+
+fn spline_fixed_ids(sk: &solidcraft_engine::sketch::Sketch, curve: &str, moving: &[usize]) -> Vec<String> {
+    let Some(curve_index) = sk.curve_index(curve) else { return Vec::new() };
+    let Some(CurveKind::Spline { pts, handles, .. }) = sk.curves.get(curve_index).map(|item| &item.kind) else { return Vec::new() };
+    pts.iter()
+        .chain(handles.iter().flatten())
+        .filter(|point| !moving.contains(point))
+        .filter_map(|point| sk.points.get(*point).map(|p| p.id.clone()))
+        .collect()
+}
+
+fn nearest_spline_span(sk: &solidcraft_engine::sketch::Sketch, curve: &str, at: Vec2) -> Option<(usize, Vec2)> {
+    let curve_index = sk.curve_index(curve)?;
+    let mut best: Option<(f64, usize, Vec2)> = None;
+    for (span, segment) in sk.exact_segs(curve_index)?.into_iter().enumerate() {
+        let t = segment.closest_param(at);
+        if !t.is_finite() || !(0.0..=1.0).contains(&t) {
+            continue;
+        }
+        let point = segment.point_at(t);
+        let distance = point.dist(at);
+        if best.as_ref().is_none_or(|prior| distance < prior.0) {
+            best = Some((distance, span, point));
+        }
+    }
+    best.map(|(_, span, point)| (span, point))
+}
+
+fn pointer_sketch_local(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<Vec2> {
+    let sid = crate::sketch_view::active_sketch(app)?;
+    let st = crate::open_meshing::shown_world(app);
+    let ss = st.sketch(sid)?;
+    let (origin, direction) = proj.ray(at);
+    ss.plane.intersect_ray(origin, direction).map(|world| ss.plane.to_local(world))
+}
+
+fn begin_alt_spline_drag(app: &mut SolveApp, proj: &Proj, at: Pos2, depth: usize) -> Option<AltSplineDrag> {
+    match alt_spline_target_at(app, proj, at)? {
+        AltSplineTarget::Tangent { curve, fit_point, mirrored, rotate_arm } => {
+            let start_pointer = pointer_sketch_local(app, proj, at)?;
+            let (Hit::SketchPoint { id: handle, .. }, _) = store_preview_handle(app, &curve, fit_point, mirrored)? else { return None };
+            let sid = crate::sketch_view::active_sketch(app)?;
+            let st = crate::open_meshing::shown_world(app);
+            let sk = &st.sketch(sid)?.sketch;
+            let index = sk.curve_index(&curve)?;
+            let guide = solidcraft_engine::view::spline_tangent_guides(sk, index).into_iter().find(|guide| guide.fit_index == fit_point)?;
+            Some(AltSplineDrag::Tangent { curve, handle, fit: guide.fit, start_pointer, start_handle: guide.handle, mirrored, rotate_arm, depth })
+        }
+        AltSplineTarget::Derivative { curve, fit_point, order, rotate_arm } => {
+            let start_pointer = pointer_sketch_local(app, proj, at)?;
+            let (_, _, rows) = ensure_spline_parameters(app, &curve)?;
+            let handle = rows.get(fit_point)?.get(order - 1)?.clone();
+            let sid = crate::sketch_view::active_sketch(app)?;
+            let st = crate::open_meshing::shown_world(app);
+            let sk = &st.sketch(sid)?.sketch;
+            let start_handle = sk.resolve_point(&handle).and_then(|index| sk.point(index))?;
+            let curve_index = sk.curve_index(&curve)?;
+            let CurveKind::Spline { pts, .. } = &sk.curves.get(curve_index)?.kind else { return None };
+            let fit = sk.point(*pts.get(fit_point)?)?;
+            Some(AltSplineDrag::Derivative { curve, handle, fit, start_pointer, start_handle, rotate_arm, depth: app.session.undo.len().max(depth) })
+        }
+        AltSplineTarget::Circle { curve, fit_point } => {
+            let (_, _fit, rows) = ensure_spline_parameters(app, &curve)?;
+            let acceleration = rows.get(fit_point)?.get(1)?.clone();
+            let sid = crate::sketch_view::active_sketch(app)?;
+            let st = crate::open_meshing::shown_world(app);
+            let sk = &st.sketch(sid)?.sketch;
+            let curve_index = sk.curve_index(&curve)?;
+            let parameters = sk.fit_point_parameters(curve_index)?;
+            let is_last = fit_point.checked_add(1)? == parameters.len();
+            let span = if is_last { fit_point.checked_sub(1)? } else { fit_point };
+            let start = *parameters.get(span)?;
+            let end = *parameters.get(span.checked_add(1)?)?;
+            let interval = end - start;
+            if !interval.is_finite() || interval <= 1e-12 {
+                return None;
+            }
+            Some(AltSplineDrag::Circle { curve, fit_point, acceleration, interval, depth: app.session.undo.len().max(depth) })
+        }
+        AltSplineTarget::Curve { curve, at: hit } => {
+            let sid = crate::sketch_view::active_sketch(app)?;
+            let (span, search) = {
+                let world = crate::open_meshing::shown_world(app);
+                let ss = world.sketch(sid)?;
+                let sk = &ss.sketch;
+                let (span, _) = nearest_spline_span(sk, &curve, hit)?;
+                let curve_index = sk.curve_index(&curve)?;
+                let parameters = sk.fit_point_parameters(curve_index)?;
+                let span_start = *parameters.get(span)?;
+                let end = *parameters.get(span + 1)?;
+                if end <= span_start {
+                    return None;
+                }
+                let mut neighbouring_intervals: Vec<f64> = parameters
+                    .windows(2)
+                    .enumerate()
+                    .filter(|(index, _)| *index != span)
+                    .map(|(_, pair)| pair[1] - pair[0])
+                    .filter(|value| value.is_finite() && *value > 1e-12)
+                    .collect();
+                neighbouring_intervals.sort_by(f64::total_cmp);
+                let typical_interval = neighbouring_intervals.get(neighbouring_intervals.len() / 2).copied().unwrap_or(1.0).max(1e-6);
+                let start_interval = end - span_start;
+                let remaining = (solidcraft_engine::sketch::MAX_COORD - parameters.last()?).max(0.0);
+                let max_interval = (typical_interval * MAX_ALT_SPLINE_SPAN_SCALE)
+                    .max(start_interval)
+                    .min(start_interval + remaining)
+                    .min(solidcraft_engine::sketch::MAX_COORD);
+                let geometry = sk.fit_spline_interval_preview(curve_index, span)?;
+                let search = spline_interval_drag::IntervalSearch::new(geometry, *proj, ss.plane, span, start_interval, 1e-6, max_interval)?;
+                (span, search)
+            };
+            Some(AltSplineDrag::Curve { curve, span, search: Box::new(search), depth: app.session.undo.len().max(depth) })
+        }
+    }
+}
+
+fn drag_spline_point(app: &mut SolveApp, point_id: &str, target: Vec2, fixed: Vec<String>, depth: usize, repaint: &egui::Context) -> bool {
+    let from = {
+        let Some(sid) = crate::sketch_view::active_sketch(app) else { return false };
+        let st = crate::open_meshing::shown_world(app);
+        let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return false };
+        let Some(point) = sk.resolve_point(point_id).and_then(|i| sk.point(i)) else { return false };
+        point
+    };
+    let result = app
+        .session
+        .execute("sketch.drag", &json!({ "entity": point_id, "from": [from.x, from.y], "to": [target.x, target.y], "fixed": fixed, "live": true }));
+    if let Ok(result) = result {
+        app.session.undo.truncate(depth + 1);
+        if result.get("retry").and_then(serde_json::Value::as_bool) == Some(true) {
+            repaint.request_repaint();
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn spline_span_controls(segment: solidcraft_kernel::api::Seg2) -> Option<Vec<Vec2>> {
+    Some(match segment {
+        solidcraft_kernel::api::Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
+        solidcraft_kernel::api::Seg2::Bezier { n, p } => p.get(..=usize::from(n))?.to_vec(),
+        _ => return None,
+    })
+}
+
+fn span_control_points_within_drag_bounds(
+    segment: solidcraft_kernel::api::Seg2,
+    previous: solidcraft_kernel::api::Seg2,
+    proj: &Proj,
+    plane: &solidcraft_kernel::api::Plane,
+) -> bool {
+    if segment == previous {
+        return true;
+    }
+    let Some(controls) = spline_span_controls(segment) else { return false };
+    let Some(previous_controls) = spline_span_controls(previous) else { return false };
+    if controls.len() != previous_controls.len() {
+        return false;
+    }
+    // The control polygon length bounds the arc length. Use the drag-start chord as the normal
+    // allowance, with room to edit or shorten an already long span with nearly coincident ends.
+    let polygon_length = |points: &[Vec2]| {
+        points.windows(2).try_fold(0.0, |length, pair| {
+            let segment = solidcraft_kernel::curves::point_distance(pair[0], pair[1])?;
+            Some(length + segment)
+        })
+    };
+    let Some(original_length) = polygon_length(&previous_controls) else { return false };
+    let Some(chord_length) = solidcraft_kernel::curves::point_distance(previous.start(), previous.end()) else { return false };
+    let reference = chord_length.max(original_length * 0.25);
+    let Some(candidate_length) = polygon_length(&controls) else { return false };
+    if candidate_length > original_length + MAX_ALT_SPLINE_EXTRA_CHORDS * reference {
+        return false;
+    }
+    let margin_x = proj.rect.width().max(1.0) * ALT_SPLINE_DRAG_VIEW_MARGIN;
+    let margin_y = proj.rect.height().max(1.0) * ALT_SPLINE_DRAG_VIEW_MARGIN;
+    let (left, right) = (proj.rect.left() - margin_x, proj.rect.right() + margin_x);
+    let (top, bottom) = (proj.rect.top() - margin_y, proj.rect.bottom() + margin_y);
+    let excess = |screen: Pos2| {
+        let dx = if screen.x < left {
+            left - screen.x
+        } else if screen.x > right {
+            screen.x - right
+        } else {
+            0.0
+        };
+        let dy = if screen.y < top {
+            top - screen.y
+        } else if screen.y > bottom {
+            screen.y - bottom
+        } else {
+            0.0
+        };
+        match solidcraft_kernel::curves::point_distance(
+            solidcraft_kernel::api::Vec2::new(f64::from(dx), f64::from(dy)),
+            solidcraft_kernel::api::Vec2::ZERO,
+        ) {
+            Some(distance) => distance as f32,
+            None => f32::INFINITY,
+        }
+    };
+    controls.iter().zip(&previous_controls).skip(1).take(controls.len().saturating_sub(2)).all(|(point, previous)| {
+        let Some(screen) = proj.to_screen(plane.to_world(*point)) else { return false };
+        if !screen.x.is_finite() || !screen.y.is_finite() {
+            return false;
+        }
+        if excess(screen) == 0.0 {
+            return true;
+        }
+        let previous_excess = proj.to_screen(plane.to_world(*previous)).map_or(0.0, excess);
+        // An already oversized span may be dragged back into bounds, but a drag cannot
+        // enlarge its excursion from its current shape.
+        excess(screen) <= previous_excess + 1e-3
+    })
+}
+
+fn advance_spline_interval(app: &mut SolveApp, pointer: Pos2, local: Vec2, drag: &mut AltSplineDrag, repaint: &egui::Context) -> bool {
+    let AltSplineDrag::Curve { curve, span, search, depth } = drag else { return false };
+    // Egui has already collected pointer events for this frame. Take one work slice for the
+    // latest position even if it asks the viewport to run another layout pass.
+    let frame = repaint.cumulative_frame_nr();
+    if app.viewport.spline_interval_frame == Some(frame) {
+        repaint.request_repaint();
+        return true;
+    }
+    app.viewport.spline_interval_frame = Some(frame);
+    let current = (|| {
+        let sid = crate::sketch_view::active_sketch(app)?;
+        let world = crate::open_meshing::shown_world(app);
+        let ss = world.sketch(sid)?;
+        let parameters = ss.sketch.fit_point_parameters(ss.sketch.curve_index(curve)?)?;
+        Some(parameters.get(*span + 1)? - parameters.get(*span)?)
+    })();
+    let Some(current) = current.filter(|h| *h > 0.0 && h.is_finite()) else { return false };
+    // Only search while the pointer drag is active. On release the current live curve is
+    // accepted, and dropping the drag discards any unfinished search for a later pointer target.
+    let update = search.advance(pointer, local, current, false);
+    if let Some(interval) = update.interval
+        && (current - interval).abs() > current.max(interval) * 1e-9
+    {
+        repaint.request_repaint();
+        if app.session.execute("sketch.spline.parameter_interval", &json!({ "curve": curve, "span": span, "interval": interval })).is_ok() {
+            app.session.undo.truncate(*depth + 1);
+        } else {
+            search.reject(interval);
+            return true;
+        }
+    }
+    if update.more {
+        repaint.request_repaint();
+    }
+    update.more
+}
+
+fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: &mut AltSplineDrag, repaint: &egui::Context) {
+    let Some(at) = pointer_sketch_local(app, proj, pointer) else { return };
+    match drag {
+        AltSplineDrag::Tangent { curve, handle, fit: start_fit, start_pointer, start_handle, mirrored, rotate_arm, depth } => {
+            let (sid, _, _) = match spline_parameter_ids(app, curve) {
+                Some(ids) => ids,
+                None => return,
+            };
+            let (current_handle, handle_index, axis_constraint) = {
+                let st = crate::open_meshing::shown_world(app);
+                let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return };
+                let Some(index) = sk.resolve_point(handle) else { return };
+                let Some(current_handle) = sk.point(index) else { return };
+                (current_handle, index, spline_tangent_axis_constraint(sk, index))
+            };
+            // An H/V constraint already fixes the arm's direction. Rotating it would send an
+            // off-axis target to the solver, which can satisfy the constraint by shortening the
+            // arm and makes one side appear to drag backward. A constrained arm therefore stays
+            // put; its tip can still be dragged to change the handle length along the axis.
+            if *rotate_arm && axis_constraint.is_some() {
+                return;
+            }
+            let target = if *rotate_arm {
+                let original = *start_pointer - *start_fit;
+                let current = at - *start_fit;
+                let vector = *start_handle - *start_fit;
+                let Some(rotated) = solidcraft_kernel::curves::rotate_point_between(*start_fit, original, current, vector) else { return };
+                rotated
+            } else {
+                // A mirrored tip reverses the stored handle's movement, except perpendicular to
+                // an H/V constraint: there the solver translates the constrained tangent with
+                // the fit point, so the mirrored tip follows the handle's movement directly.
+                let scale = tangent_handle_drag_scale(*mirrored, axis_constraint);
+                let Some(target) = solidcraft_kernel::curves::fit_point_drag_delta(*start_handle, *start_pointer, at, scale) else { return };
+                target
+            };
+            let fixed = {
+                let st = crate::open_meshing::shown_world(app);
+                let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return };
+                spline_fixed_ids(sk, curve, &[handle_index])
+            };
+            if solidcraft_kernel::curves::point_distance(current_handle, target).is_some_and(|distance| distance > 1e-10) {
+                let _ = drag_spline_point(app, handle, target, fixed, *depth, repaint);
+            }
+        }
+        AltSplineDrag::Derivative { curve, handle, fit: start_fit, start_pointer, start_handle, rotate_arm, depth } => {
+            let sid = match crate::sketch_view::active_sketch(app) {
+                Some(sid) => sid,
+                None => return,
+            };
+            let index = {
+                let st = crate::open_meshing::shown_world(app);
+                let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return };
+                let Some(index) = sk.resolve_point(handle) else { return };
+                index
+            };
+            let fixed = {
+                let st = crate::open_meshing::shown_world(app);
+                let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return };
+                spline_fixed_ids(sk, curve, &[index])
+            };
+            let target = if *rotate_arm {
+                let original = *start_pointer - *start_fit;
+                let current = at - *start_fit;
+                let vector = *start_handle - *start_fit;
+                let Some(rotated) = solidcraft_kernel::curves::rotate_point_between(*start_fit, original, current, vector) else { return };
+                rotated
+            } else {
+                // The handle tip changes derivative magnitude and direction. The arm itself is
+                // the rotation affordance, which preserves the handle's length.
+                let Some(target) = solidcraft_kernel::curves::fit_point_drag_delta(*start_handle, *start_pointer, at, Vec2::new(1.0, 1.0)) else {
+                    return;
+                };
+                target
+            };
+            let _ = drag_spline_point(app, handle, target, fixed, *depth, repaint);
+        }
+        AltSplineDrag::Curve { .. } => {
+            advance_spline_interval(app, pointer, at, drag, repaint);
+        }
+        AltSplineDrag::Circle { curve, fit_point, acceleration, interval, depth } => {
+            let sid = match crate::sketch_view::active_sketch(app) {
+                Some(sid) => sid,
+                None => return,
+            };
+            let (at_end, acceleration_index, segment, fit) = {
+                let st = crate::open_meshing::shown_world(app);
+                let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return };
+                let Some(curve_index) = sk.curve_index(curve) else { return };
+                let Some(CurveKind::Spline { pts, handles, .. }) = sk.curves.get(curve_index).map(|item| &item.kind) else { return };
+                let span = if *fit_point + 1 == pts.len() { fit_point.saturating_sub(1) } else { *fit_point };
+                let at_end = *fit_point + 1 == pts.len();
+                let Some(segment) = sk.exact_segs(curve_index).and_then(|segments| segments.get(span).cloned()) else { return };
+                let Some(acceleration_index) = handles.get(*fit_point).and_then(|row| row.get(1)).copied() else { return };
+                let Some(fit) = pts.get(*fit_point).and_then(|point| sk.point(*point)) else { return };
+                (at_end, acceleration_index, segment, fit)
+            };
+            if !interval.is_finite() || *interval <= 1e-12 {
+                return;
+            }
+            let derivatives = match segment.derivatives(if at_end { 1.0 } else { 0.0 }, 2) {
+                Some(values) if values.len() >= 2 => values,
+                _ => return,
+            };
+            let Some(tangent) = derivatives.first().copied().map(|value| value / *interval) else { return };
+            let Some(acceleration_value) = derivatives.get(1).copied().map(|value| value / interval.det_powi(2)) else { return };
+            let Some(target_acceleration) = solidcraft_kernel::curves::osculating_circle_acceleration(fit, at, tangent, acceleration_value) else {
+                return;
+            };
+            let Ok(target) = solidcraft_kernel::curves::fit_point_derivative_tip(fit, target_acceleration, 2, at_end) else { return };
+            if !target.is_finite() || target.x.abs() >= solidcraft_engine::sketch::MAX_COORD || target.y.abs() >= solidcraft_engine::sketch::MAX_COORD
+            {
+                return;
+            }
+            let fixed = {
+                let st = crate::open_meshing::shown_world(app);
+                let Some(sk) = st.sketch(sid).map(|ss| &ss.sketch) else { return };
+                spline_fixed_ids(sk, curve, &[acceleration_index])
+            };
+            let _ = drag_spline_point(app, acceleration, target, fixed, *depth, repaint);
+        }
+    }
 }
 
 /// A preview tangent guide line (shown on a fit spline whose handles are not stored yet) under
@@ -5204,8 +6160,10 @@ pub(crate) fn preview_handle_line_at(
     let mut best: Option<(f32, String, usize, Vec2, Vec2)> = None;
     for id in shown {
         let Some(curve) = ss.sketch.curve_index(&id) else { continue };
-        for (k, guide) in solidcraft_engine::view::spline_tangent_guides(&ss.sketch, curve).into_iter().enumerate() {
-            if guide.point.is_some() {
+        for guide in solidcraft_engine::view::spline_tangent_guides(&ss.sketch, curve) {
+            // Dense derivative rows always contain tangent point IDs, but the tangent arm is
+            // still only a preview until its construction line has been materialized.
+            if stored_spline_tangent_guide_line(&ss.sketch, &id, guide.fit_index).is_some() {
                 continue;
             }
             let (Some(a), Some(b)) = (proj.to_screen(ss.plane.to_world(guide.mirror)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
@@ -5213,11 +6171,25 @@ pub(crate) fn preview_handle_line_at(
             };
             let dd = seg_dist(at, a, b) - 2.0;
             if dd < 6.0 && best.as_ref().is_none_or(|b| dd < b.0) {
-                best = Some((dd, id.clone(), k, guide.mirror, guide.handle));
+                best = Some((dd, id.clone(), guide.fit_index, guide.mirror, guide.handle));
             }
         }
     }
     best.map(|(_, id, k, a, b)| (id, k, a, b))
+}
+
+fn stored_spline_tangent_guide_line<'a>(sk: &'a solidcraft_engine::sketch::Sketch, curve: &str, fit_index: usize) -> Option<&'a str> {
+    let curve_index = sk.curve_index(curve)?;
+    let CurveKind::Spline { pts, handles, .. } = &sk.curves.get(curve_index)?.kind else { return None };
+    let fit = *pts.get(fit_index)?;
+    let handle = *handles.get(fit_index)?.first()?;
+    sk.curves
+        .iter()
+        .find(|candidate| {
+            candidate.spline_handle_of.as_deref() == Some(curve)
+                && matches!(candidate.kind, CurveKind::Line { a, b } if (a == fit && b == handle) || (a == handle && b == fit))
+        })
+        .map(|candidate| candidate.id.as_str())
 }
 
 /// Store the tangent handles of fit spline `curve` (`sketch.spline.handles`) and return the id
@@ -5227,15 +6199,7 @@ pub(crate) fn store_preview_handle_line(app: &mut SolveApp, curve: &str, k: usiz
     app.session.execute("sketch.spline.handles", &json!({ "curve": curve })).ok()?;
     let st = crate::open_meshing::session_world(&app.session);
     let sk = &st.sketch(sketch)?.sketch;
-    let CurveKind::Spline { pts, handles, .. } = &sk.curves.get(sk.curve_index(curve)?)?.kind else {
-        return None;
-    };
-    let (&fit, &handle) = (pts.get(k)?, handles.get(k)?);
-    sk.curves.iter().find_map(|c| {
-        (c.spline_handle_of.as_deref() == Some(curve)
-            && matches!(c.kind, CurveKind::Line { a, b } if (a == fit && b == handle) || (a == handle && b == fit)))
-        .then(|| c.id.clone())
-    })
+    stored_spline_tangent_guide_line(sk, curve, k).map(str::to_owned)
 }
 
 #[derive(Clone)]
@@ -6384,6 +7348,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     (app.session.sketching_view, crate::sketch_view::active_sketch(app)).hash(&mut h);
     app.tool.as_ref().map(|tool| (tool.cmd, &tool.spline_handles)).hash(&mut h);
     app.dialog.is_none().hash(&mut h);
+    app.viewport.alt_focus.hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
     app.preferences.sketch_picks_inside_only.hash(&mut h);
@@ -6867,13 +7832,19 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
         let active = crate::sketch_view::active_sketch(app) == Some(sid);
-        let (_, selected_handles) =
-            if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
+        let mut selected_handles = if active {
+            shown_spline_handles(active_tool, &ss.sketch, &s.selection).1
+        } else {
+            selected_spline_tangent_handles(&ss.sketch, &s.selection)
+        };
+        if app.viewport.alt_focus && app.tool.is_none() && app.dialog.is_none() {
+            selected_handles.extend(selected_spline_higher_derivative_handles(&ss.sketch, &s.selection));
+        }
         let locked_points = ss.sketch.locked_points();
-        for (index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
+        for (point_index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
             // A finished sketch does not draw its own origin point.
             if (move_points && p.id == "origin")
-                || (!visible.takes(p) && !selected_handles.contains(&index))
+                || (!visible.takes(p) && !selected_handles.contains(&point_index))
                 || shown.as_ref().is_some_and(|f| !f.takes(p))
             {
                 continue;
@@ -6958,6 +7929,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     for sid in sketches.clone().into_iter().filter(|_| !crate::render_workspace::active(app)) {
         let Some(ss) = st.sketch(sid) else { continue };
         let active = crate::sketch_view::active_sketch(app) == Some(sid);
+        let shown_splines = if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection).0 } else { std::collections::HashSet::new() };
         let bonus = if active { 2.0 } else { 0.0 };
         let tier = |own: bool| u8::from(!(active && own));
         // Trim / Extend / Break edit free curves; projected edges under the same click should
@@ -6976,12 +7948,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     | "sketch.constraint.collinear"
             )
         });
-        let (selected_splines, _) =
-            if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
+        let selected_splines = if active { shown_splines.clone() } else { selected_spline_handles(&ss.sketch, &s.selection).0 };
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
-            if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
+            let shown_tangent_guide = active && c.spline_handle_of.as_deref().is_some_and(|parent| shown_splines.contains(parent));
+            if !shown.get(i).copied().unwrap_or(false) && !selected_handle && !shown_tangent_guide {
                 continue;
             }
             let straight = matches!(c.kind, CurveKind::Line { .. });
@@ -6991,13 +7963,29 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             // still offers both.
             let helper = if c.construction || c.centerline { 0.5 } else { 0.0 };
             let linked_penalty = if trim_prefers_free && !own { 3.5 } else { 0.0 };
-            let parts = if selected_handle {
-                solidcraft_engine::view::spline_handle_display_line(&ss.sketch, i)
-                    .map(|(a, b)| vec![vec![ss.plane.to_world(a), ss.plane.to_world(b)]])
-                    .unwrap_or_default()
-            } else {
-                crate::sketch_display::curve_sample(app, sid, i, &ss.plane, proj).parts.clone()
-            };
+            if shown_tangent_guide {
+                let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, i) else { continue };
+                let (a, b) = (ss.plane.to_world(a), ss.plane.to_world(b));
+                let (Some(screen_a), Some(screen_b)) = (proj.to_screen(a), proj.to_screen(b)) else { continue };
+                let dd = seg_dist(pos, screen_a, screen_b) - bonus + helper + linked_penalty;
+                if dd < 6.0 {
+                    curve_near = curve_near.min(dd);
+                    let wants_c = bestc.wants((tier, dd));
+                    let wants_s = wants_straight_line && straight && best_straight.wants((tier, dd));
+                    if wants_c || wants_s {
+                        let point = ray_segment_closest(o, d, a, b);
+                        let hit = Hit::SketchCurve { sketch: sid, id: c.id.clone(), straight, point, ink_frame: None };
+                        if wants_c {
+                            bestc.offer((tier, dd), hit.clone());
+                        }
+                        if wants_s {
+                            best_straight.offer((tier, dd), hit);
+                        }
+                    }
+                }
+                continue;
+            }
+            let parts = crate::sketch_display::curve_sample(app, sid, i, &ss.plane, proj).parts.clone();
             for part in &parts {
                 let pts: Vec<(Pos2, Vec3)> = part.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
                 for w in pts.windows(2) {
@@ -11408,6 +12396,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The flat view turns nothing: a turn begun before it came up stops where it is.
         crate::occurrence_rotate::end(app);
     }
+    app.viewport.alt_focus = ui.input(|i| crate::prefs::spline_gesture_modifier(&app.preferences).is_held(i.modifiers));
     let input =
         if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
     // The face under a still pointer keeps its highlight while the view moves under it
@@ -11415,6 +12404,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
+    let spline_modifier = crate::prefs::spline_gesture_modifier(&app.preferences);
     // A drag that began on the canvas keeps following the pointer over a panel inside the view
     // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it. Anywhere
     // else (the flat pattern, cards, dialogs, outside the view) the drag reads `hover` as before.
@@ -11422,6 +12412,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let over_panel = !flat && pointer.is_some_and(|p| rect.contains(p) && crate::shell::over_panel(app, p));
     let canvas_drag = resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary);
     let drag_at = hover.or_else(|| pointer.filter(|_| over_panel && canvas_drag));
+    app.viewport.alt_focus = spline_modifier.is_held(mods);
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
@@ -11603,7 +12594,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    let spline_drag_from_press =
+        spline_modifier.is_held(mods) && primary_pressed && hover.is_some_and(|p| crate::viewport::alt_spline_drag_at(app, &proj, p));
+    let navigating_from_press =
+        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || spline_drag_from_press;
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -11916,6 +12910,25 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.draw_drag = Some(from);
     }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
+    if resp.dragged_by(egui::PointerButton::Primary) && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5" && t.spline_drag) {
+        let tip = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).and_then(|p| sketch_point_at(app, &proj, p).map(|v| v.0));
+        if let Some(tool) = app.tool.as_mut()
+            && let Some(last) = tool.spline_tips.last_mut()
+        {
+            *last = tip;
+        }
+    }
+    // Escape can stop egui dragging too; only a real primary-button release ends this handle drag.
+    if resp.drag_stopped_by(egui::PointerButton::Primary) && app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5" && t.spline_drag)
+    {
+        let tip = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p)).and_then(|p| sketch_point_at(app, &proj, p).map(|v| v.0));
+        if let Some(tool) = app.tool.as_mut() {
+            if let Some(last) = tool.spline_tips.last_mut() {
+                *last = tip;
+            }
+            tool.spline_drag = false;
+        }
+    }
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
         if !crate::dim_view::consumed_outside_press()
@@ -12150,7 +13163,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A finger touchscreen navigation has taken (with a pen in use, during a tool too) moves the
         // view: its press is not the tool's, even before the drag has picked Orbit or Pan.
         let finger_navigates = app.viewport.touch.owned();
-        if two_point_start
+        if app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.spline.fit_point_5")
+            && !pen_line_handled
+            && !held
+            && !finger_navigates
+            && primary_nav.is_none()
+            && mode.is_none()
+            && resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        {
+            let before = app.tool.as_ref().map_or(0, |tool| tool.pts.len());
+            crate::tools::on_click(app, &proj, a, mods.shift);
+            if let Some(tool) = app.tool.as_mut().filter(|tool| tool.pts.len() > before) {
+                tool.spline_tips.resize(tool.pts.len(), None);
+                tool.spline_drag = true;
+            }
+        } else if two_point_start
             && !pen_line_handled
             && !held
             && !finger_navigates
@@ -12551,6 +13579,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     }
     // Dragging a sketch point of the active sketch moves it; the solver keeps the constraints.
+    // Keep the drag's capture bit through the release frame, when the stored drag state is taken
+    // below, so box selection cannot consume that same release.
+    let mut alt_spline_drag_active_this_frame = app.viewport.alt_spline_drag.is_some();
     if app.tool.is_none()
         && app.dialog.is_none()
         && !ink_drag
@@ -12562,7 +13593,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let on_plane = |app: &SolveApp, p: Pos2| active_sketch_point(app, &proj, p);
         // What a drag starts on: a drawn 3D point, then a dimension's text, then sketch geometry
         // (before the dimension's lines, which end on the geometry they measure), as for clicks.
-        let grabbed = resp
+        let mut grabbed = resp
             .drag_started_by(egui::PointerButton::Primary)
             .then(|| ui.input(|i| i.pointer.press_origin()))
             .flatten()
@@ -12571,16 +13602,26 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A drag from a tangent handle a selected spline only shows stores its handles first,
         // in the drag's undo step (#6502).
         let undo_before = app.session.undo.len();
+        if spline_modifier.is_held(mods)
+            && let Some((at, _)) = &grabbed
+            && let Some(drag) = begin_alt_spline_drag(app, &proj, *at, undo_before)
+        {
+            app.viewport.alt_spline_drag = Some(drag);
+            alt_spline_drag_active_this_frame = true;
+            grabbed = None;
+        }
         let mut stored_handle = false;
-        let grabbed = grabbed.map(|(a, hit)| match preview_handle_at(app, &proj, a) {
-            Some((curve, k, mirrored)) => match store_preview_handle(app, &curve, k, mirrored) {
-                Some(handle) => {
-                    stored_handle = true;
-                    (a, Some(handle))
-                }
-                None => (a, hit),
-            },
-            None => (a, hit),
+        let grabbed = grabbed.map(|(a, hit)| {
+            let handle = match preview_handle_at(app, &proj, a) {
+                Some(PreviewSplineHandle::Tangent { curve, point, mirrored }) => store_preview_handle(app, &curve, point, mirrored),
+                Some(PreviewSplineHandle::Derivative { point, .. }) => derivative_hit(app, point),
+                None => None,
+            };
+            if let Some((handle, created)) = handle {
+                stored_handle = created;
+                return (a, Some(handle));
+            }
+            (a, hit)
         });
         if let Some((a, hit)) = &grabbed
             && !crate::sketch_text_handles::dragging(app)
@@ -12610,6 +13651,26 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             crate::dim_view::drag_to(app, q);
         }
+        let spline_drag_pointer = if resp.drag_stopped() && app.viewport.alt_spline_drag.is_some() {
+            ui.input(|i| {
+                i.events.iter().rev().find_map(|event| match event {
+                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                    _ => None,
+                })
+            })
+            .or(hover)
+        } else {
+            hover
+        };
+        if (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+            && let Some(pointer) = spline_drag_pointer
+            && let Some(mut drag) = app.viewport.alt_spline_drag.take()
+        {
+            if should_update_alt_spline_drag(&drag, resp.drag_stopped()) {
+                update_alt_spline_drag(app, &proj, pointer, &mut drag, ui.ctx());
+            }
+            app.viewport.alt_spline_drag = Some(drag);
+        }
         // A point or a curve of the sketch being edited follows a drag that starts on it.
         if let Some((a, hit)) = grabbed
             && !crate::dim_view::dragging()
@@ -12628,20 +13689,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     // was grabbed, rather than going to the cursor.
                     let pointer_at = on_plane(app, a).unwrap_or(at);
                     let grab = (!dragged_with(app, &id).is_empty()).then_some(pointer_at);
-                    // The mirrored end of a guide moves opposite to its stored handle point.
+                    // The transform accounts for the mirrored endpoint and any axis constraint.
                     // From the sketch as shown: projected geometry may have moved a fit point.
-                    let (offset, mirrored) = crate::open_meshing::shown_world(app)
+                    let mapping = crate::open_meshing::shown_world(app)
                         .sketch(sketch)
-                        .map_or((Vec2::ZERO, false), |ss| point_drag_mapping(&ss.sketch, &id, at, pointer_at, &app.session.selection));
+                        .map_or_else(PointDragTransform::identity, |ss| point_drag_mapping(&ss.sketch, &id, at, pointer_at, &app.session.selection));
                     let depth = if stored_handle { undo_before } else { app.session.undo.len() };
-                    app.viewport.point_drag = Some((id, depth, grab, offset, mirrored))
+                    app.viewport.point_drag = Some((id, depth, grab, mapping))
                 }
                 Some(Hit::SketchCurve { sketch, id, ink_frame: None, .. } | Hit::SketchMidpoint { sketch, id, .. }) if Some(sketch) == active => {
-                    app.viewport.point_drag = on_plane(app, a).map(|q| (id, app.session.undo.len(), Some(q), Vec2::ZERO, false));
+                    app.viewport.point_drag = on_plane(app, a).map(|q| (id, app.session.undo.len(), Some(q), PointDragTransform::identity()));
                 }
                 _ => {}
             }
-            if let Some((id, _, _, _, _)) = &app.viewport.point_drag {
+            if let Some((id, _, _, _)) = &app.viewport.point_drag {
                 app.viewport.hover = None;
                 crate::drag_snap::reset_drag();
                 let link = crate::sketch_view::active_sketch(app).and_then(|sid| app.session.doc.sketch(sid).ok()).and_then(|sk| {
@@ -12655,7 +13716,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 if let Some(link) = link
                     && let Some(q) = on_plane(app, a)
                 {
-                    if let Some((_, _, grab, _, _)) = &mut app.viewport.point_drag {
+                    if let Some((_, _, grab, _)) = &mut app.viewport.point_drag {
                         *grab = Some(q);
                     }
                     if let Ok(result) = app.session.execute("edit.checkpoint", &json!({}))
@@ -12666,12 +13727,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
         }
-        if let Some((id, depth, grab, offset, mirrored)) = app.viewport.point_drag.clone()
+        if let Some((id, depth, grab, mapping)) = app.viewport.point_drag.clone()
             && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
             && let Some(mut q) = drag_at.and_then(|p| on_plane(app, p))
         {
-            q = if mirrored { offset - q } else { q + offset };
-            let from = grab.map_or(q, |point| if mirrored { offset - point } else { point + offset });
+            q = mapping.apply(q);
+            let from = grab.map_or(q, |point| mapping.apply(point));
             let with = dragged_with(app, &id);
             let q_raw = q;
             // Snap the dragged point (or the line's ends / curve tangency) near the cursor.
@@ -12748,13 +13809,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // `grab` is where the pointer is, `at` where the point got to: back through the offset
             // (or the handle mirror) to the pointer.
             if grab.is_some() {
-                let pointer = if mirrored { offset - at } else { at - offset };
-                app.viewport.point_drag = Some((id, depth, Some(pointer), offset, mirrored));
+                let pointer = mapping.pointer_at(at);
+                app.viewport.point_drag = Some((id, depth, Some(pointer), mapping));
             }
         }
         if resp.drag_stopped() {
             crate::sketch_text_handles::drag_end(app);
-            if let Some((_, depth, _, _, _)) = app.viewport.point_drag.clone() {
+            if let Some(drag) = app.viewport.alt_spline_drag.take() {
+                finish_alt_spline_drag(app, drag);
+            }
+            if let Some((_, depth, _, _)) = app.viewport.point_drag.clone() {
                 // Letting go on a point, midpoint or curve adds the matching constraint, then the
                 // whole model follows the drag, all in the drag's undo step.
                 let _ = app.session.execute("sketch.drag_end", &json!({ "constraint": crate::drag_snap::release() }));
@@ -12807,6 +13871,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Space navigation) ends here, so it can't move that dimension on a later drag.
     if crate::dim_view::dragged_plane().is_some() && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::dim_view::drag_end();
+    }
+    if app.viewport.alt_spline_drag.is_some()
+        && !crate::ui_kit::input_blocked()
+        && !ui.input(|i| i.pointer.primary_down())
+        && let Some(drag) = app.viewport.alt_spline_drag.take()
+    {
+        finish_alt_spline_drag(app, drag);
     }
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
@@ -12938,6 +14009,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
+        && !alt_spline_drag_active_this_frame
         && !crate::joint_drag::active(app)
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
@@ -14180,8 +15252,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
 }
 
 /// Whether a marquee takes curve `i` of a sketch: a window takes it when it lies wholly inside,
-/// a crossing box when it touches it. A spline's selected tangent handle is the line it is drawn
-/// as (`selected_handle`).
+/// a crossing box when it touches it. A selected spline handle is picked along its displayed guide.
 fn box_takes_curve(app: &SolveApp, ss: &solidcraft_engine::doc::SolvedSketch, i: usize, proj: &Proj, bx: &BoxSel, selected_handle: bool) -> bool {
     let to2 = |pts: &[Vec3]| -> Vec<Pos2> { pts.iter().filter_map(|p| proj.to_screen(*p)).collect() };
     let (parts, complete): (Vec<Vec<Pos2>>, bool) = if selected_handle {
@@ -14989,6 +16060,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let st = crate::dim_view::preview_world(app).unwrap_or(st);
     let Some(ss) = st.sketch(sid) else { return };
     let sk = &ss.sketch;
+    let spline_guide_clip = painter.clip_rect().intersect(proj.rect);
+    let mut spline_dash_budget = MAX_SPLINE_GUIDE_DASHES_PER_FRAME;
+    let mut spline_dash_segments = Vec::with_capacity(MAX_SPLINE_GUIDE_DASHES_PER_FRAME);
     let locked = sk.locked_points();
     let conflict = Conflict::of(app, sk, &ss.report);
     let virtual_corners: Vec<usize> = sk.virtual_corners().into_iter().map(|(i, _)| i).collect();
@@ -15012,12 +16086,17 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             crate::sketch_modify_ui::point_id(&app.session, item).and_then(|id| sk.resolve_point(id))
         })
         .collect();
-    let (selected_splines, selected_handles) = shown_spline_handles(app.tool.as_ref(), sk, &app.session.selection);
+    let (selected_splines, mut selected_handles) = shown_spline_handles(app.tool.as_ref(), sk, &app.session.selection);
+    if app.viewport.alt_focus {
+        selected_handles.extend(selected_spline_higher_derivative_handles(sk, &app.session.selection));
+    }
     let handle_mirrors = spline_handle_mirrors(sk, &selected_splines);
     // A selected fit spline's tangent guides, stored or only shown (the first drag of a handle
     // stores them), under the points (#6502).
     let mut preview_ends = Vec::new();
+    let mut derivative_markers = Vec::new();
     for curve in selected_splines.iter().filter_map(|id| sk.curve_index(id)) {
+        let show_derivatives = app.viewport.alt_focus && editable_fit_spline(sk, curve);
         for guide in solidcraft_engine::view::spline_tangent_guides(sk, curve) {
             let (Some(a), Some(b)) = (proj.to_screen(ss.plane.to_world(guide.mirror)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
                 continue;
@@ -15025,6 +16104,41 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.line_segment([a, b], Stroke::new(1.5, t.sketch_construction));
             if guide.point.is_none() {
                 preview_ends.extend([a, b]);
+            }
+            if show_derivatives {
+                painter.text(b + vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, "1", egui::FontId::proportional(t.font_small), t.sketch_construction);
+            }
+        }
+        if show_derivatives {
+            let Some(curve_data) = sk.curves.get(curve) else { continue };
+            let CurveKind::Spline { degree, .. } = &curve_data.kind else { continue };
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            for order in 2..=max_order {
+                for guide in solidcraft_engine::view::spline_derivative_guides(sk, curve, order) {
+                    if guide.point.is_none() {
+                        continue;
+                    }
+                    let (Some(a), Some(b)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
+                        continue;
+                    };
+                    paint_spline_derivative_handle_dash(
+                        painter,
+                        &[a, b],
+                        t.sketch_construction,
+                        order,
+                        spline_guide_clip,
+                        &mut spline_dash_budget,
+                        &mut spline_dash_segments,
+                    );
+                    derivative_markers.push(b);
+                    painter.text(
+                        b + vec2(4.0, -4.0),
+                        egui::Align2::LEFT_BOTTOM,
+                        order.to_string(),
+                        egui::FontId::proportional(t.font_small),
+                        t.sketch_construction,
+                    );
+                }
             }
         }
     }
@@ -15078,6 +16192,79 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         };
         if let Some(sp) = proj.to_screen(ss.plane.to_world(mirror)).filter(|_| !sk.view.hide_points) {
             painter.rect_filled(Rect::from_center_size(sp, vec2(5.0, 5.0)), 0.0, c);
+        }
+    }
+    if !sk.view.hide_points {
+        for marker in derivative_markers {
+            painter.circle_stroke(marker, 6.0, Stroke::new(1.5, t.sketch_point_free));
+        }
+    }
+    // Osculating circles are an Alt-key aid and remain visible while a spline handle is edited.
+    let mut circles = Vec::new();
+    let dragged_derivative_curve = match &app.viewport.alt_spline_drag {
+        Some(AltSplineDrag::Derivative { curve, .. } | AltSplineDrag::Circle { curve, .. }) => Some(curve),
+        _ => None,
+    };
+    if app.viewport.alt_focus || dragged_derivative_curve.is_some() {
+        let mut curves: std::collections::HashSet<usize> = selected_splines.iter().filter_map(|id| sk.curve_index(id)).collect();
+        if let Some(index) = dragged_derivative_curve.and_then(|id| sk.curve_index(id)) {
+            curves.insert(index);
+        }
+        for index in curves {
+            if let Some(curve) = sk.curves.get(index)
+                && let CurveKind::Spline { pts, .. } = &curve.kind
+            {
+                match curve.kind {
+                    CurveKind::Spline { control: false, degree: 3, periodic: false, .. }
+                        if curve.is_polynomial_fit_point_spline() && curve.spline_differentiability() >= 2 =>
+                    {
+                        circles.extend((0..pts.len()).map(|fit_point| (index, fit_point)));
+                    }
+                    CurveKind::Spline { control: false, degree: 5 | 7 | 9, periodic: false, .. } => {
+                        circles.extend(
+                            (0..pts.len()).filter(|fit_point| visible_derivative_count(curve, *fit_point) >= 2).map(|fit_point| (index, fit_point)),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if let Some((dragged, ..)) = &app.viewport.point_drag {
+        for (index, curve) in sk.curves.iter().enumerate() {
+            let supports_circles = match curve.kind {
+                CurveKind::Spline { control: false, degree: 3, periodic: false, .. } => {
+                    curve.is_polynomial_fit_point_spline() && curve.spline_differentiability() >= 2
+                }
+                CurveKind::Spline { control: false, degree: 5 | 7 | 9, periodic: false, .. } => true,
+                _ => false,
+            };
+            if !supports_circles {
+                continue;
+            }
+            let CurveKind::Spline { handles, .. } = &curve.kind else { continue };
+            for (fit_point, row) in handles.iter().enumerate() {
+                if row.iter().any(|point| sk.points.get(*point).is_some_and(|p| p.id == *dragged)) && !circles.contains(&(index, fit_point)) {
+                    circles.push((index, fit_point));
+                }
+            }
+        }
+    }
+    if !circles.is_empty() && spline_dash_budget > 0 {
+        let mut by_curve = std::collections::HashMap::new();
+        for (index, fit_point) in circles {
+            if spline_dash_budget == 0 {
+                break;
+            }
+            let all = by_curve.entry(index).or_insert_with(|| sk.spline_osculating_circles(index).unwrap_or_default());
+            let Some((center, radius)) = all.get(fit_point).copied().flatten() else { continue };
+            let mut path = Vec::with_capacity(97);
+            for step in 0..=96 {
+                let angle = std::f64::consts::TAU * step as f64 / 96.0;
+                let point = center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
+                path.push(proj.to_screen(ss.plane.to_world(point)));
+            }
+            paint_spline_derivative_dash(painter, &path, t.comb_envelope, spline_guide_clip, &mut spline_dash_budget, &mut spline_dash_segments);
         }
     }
     // The markers are drawn straight onto the view: its side's colours (#4146). The sketch status
@@ -17431,34 +18618,35 @@ mod tests {
         let (selected, visible_points) = selected_spline_handles(&sketch, &selection);
         assert_eq!(selected, ["s1".to_string()].into_iter().collect());
         let CurveKind::Spline { handles, .. } = &sketch.curves[spline].kind else { panic!("expected a fit spline") };
-        assert_eq!(visible_points, handles.iter().copied().collect());
+        assert_eq!(visible_points, handles.iter().flatten().copied().collect());
         let mirrors = selected_spline_handle_mirrors(&sketch, &selection);
         assert_eq!(mirrors.len(), handles.len());
         let CurveKind::Spline { pts, .. } = &sketch.curves[spline].kind else { panic!("expected a fit spline") };
-        for ((handle_index, mirror), (fit, handle)) in mirrors.iter().zip(pts.iter().zip(handles)) {
+        for ((handle_index, mirror), (fit, row)) in mirrors.iter().zip(pts.iter().zip(handles)) {
+            let handle = row.first().unwrap();
             assert_eq!(*handle_index, *handle);
             assert_eq!(*mirror, sketch.point(*fit).unwrap() * 2.0 - sketch.point(*handle).unwrap());
             let id = &sketch.points[*handle].id;
             let handle_position = sketch.point(*handle).unwrap();
             let pointer_near_mirror = *mirror + Vec2::new(0.25, -0.5);
-            let (mirror_offset, mirrored) = point_drag_mapping(&sketch, id, *mirror, pointer_near_mirror, &selection);
-            assert!(mirrored);
-            assert!((mirror_offset - pointer_near_mirror).dist(handle_position) < 1e-9);
+            let mirror_mapping = point_drag_mapping(&sketch, id, *mirror, pointer_near_mirror, &selection);
+            assert_eq!(mirror_mapping.scale, Vec2::new(-1.0, -1.0));
+            assert!((mirror_mapping.apply(pointer_near_mirror) - handle_position).length() < 1e-9);
 
             let pointer_near_handle = handle_position + Vec2::new(-0.25, 0.5);
-            let (handle_offset, mirrored) = point_drag_mapping(&sketch, id, handle_position, pointer_near_handle, &selection);
-            assert!(!mirrored);
-            assert!((pointer_near_handle + handle_offset).dist(handle_position) < 1e-9);
+            let handle_mapping = point_drag_mapping(&sketch, id, handle_position, pointer_near_handle, &selection);
+            assert_eq!(handle_mapping.scale, Vec2::new(1.0, 1.0));
+            assert!((handle_mapping.apply(pointer_near_handle) - handle_position).length() < 1e-9);
             let motion = Vec2::new(2.0, -3.0);
-            assert!((pointer_near_handle + motion + handle_offset).dist(handle_position + motion) < 1e-9);
-            assert!((mirror_offset - (pointer_near_mirror + motion)).dist(handle_position - motion) < 1e-9);
+            assert!((handle_mapping.apply(pointer_near_handle + motion) - (handle_position + motion)).length() < 1e-9);
+            assert!((mirror_mapping.apply(pointer_near_mirror + motion) - (handle_position - motion)).length() < 1e-9);
         }
 
         // #25717: selecting a tangent handle line, its midpoint, or a handle point keeps its
         // parent spline's handles visible, and constraint pick tools show stored handles even
         // after selection is cleared.
         let handle_line = sketch.curves.iter().find(|c| c.spline_handle_of.as_deref() == Some("s1")).unwrap().id.clone();
-        let handle_point = sketch.points[handles[0]].id.clone();
+        let handle_point = sketch.points[handles[0][0]].id.clone();
         for sel in [
             vec![Sel::SketchCurve { id: handle_line.clone(), sketch: None }],
             vec![Sel::SketchMidpoint { id: handle_line }],
@@ -17466,12 +18654,171 @@ mod tests {
         ] {
             let (shown, pts) = selected_spline_handles(&sketch, &sel);
             assert_eq!(shown, ["s1".to_string()].into_iter().collect(), "{sel:?}");
-            assert_eq!(pts, handles.iter().copied().collect(), "{sel:?}");
+            assert_eq!(pts, handles.iter().flatten().copied().collect(), "{sel:?}");
         }
         let hv = crate::tools::Tool::for_command("sketch.constraint.horizontal_vertical").expect("hv tool");
         let (tool_shown, tool_pts) = shown_spline_handles(Some(&hv), &sketch, &[]);
         assert_eq!(tool_shown, ["s1".to_string()].into_iter().collect());
-        assert_eq!(tool_pts, handles.iter().copied().collect());
+        assert_eq!(tool_pts, handles.iter().flatten().copied().collect());
+    }
+
+    #[test]
+    fn higher_derivative_guides_cover_every_selected_fit_point() {
+        let mut sketch = solidcraft_engine::sketch::Sketch::new();
+        let pts =
+            [Vec2::new(0., 0.), Vec2::new(8., 6.), Vec2::new(17., 2.)].into_iter().map(|point| sketch.add_point(point, None).unwrap()).collect();
+        let curve = sketch
+            .add_curve(CurveKind::Spline { pts, control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
+            .unwrap();
+        let selection = [Sel::SketchCurve { id: "s1".into(), sketch: None }];
+        let preview = solidcraft_engine::view::spline_derivative_guides(&sketch, curve, 2);
+        assert_eq!(preview.len(), 3);
+        assert!(preview.iter().all(|guide| guide.point.is_some()));
+        let visible = selected_spline_higher_derivative_handles(&sketch, &selection);
+        assert_eq!(visible.len(), 3);
+        assert!(selected_spline_higher_derivative_handles(&sketch, &[]).is_empty());
+        let normal = solidcraft_engine::view::SketchPointVisibility::new(&sketch);
+        for index in visible {
+            assert!(!normal.takes(&sketch.points[index]));
+        }
+    }
+
+    #[test]
+    fn alt_drag_on_coincident_fit_point_takes_higher_derivative_handle() {
+        for fit_index in [0, 1] {
+            for selected in ["spline", "fit point", "nothing"] {
+                let mut session = solidcraft_engine::Session::default();
+                session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+                let drawn = session.execute("sketch.spline.fit_point_5", &json!({"points": [[-10., 0.], [0., 0.], [10., 0.]]})).unwrap();
+                let curve = drawn["curves"][0].as_str().unwrap().to_string();
+                let sid = session.active_sketch.unwrap();
+                let fit_id = {
+                    let sk = session.doc.sketch(sid).unwrap();
+                    let CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("fit spline") };
+                    sk.points[pts[fit_index]].id.clone()
+                };
+                let mut app = SolveApp::new(session, crate::Services::default());
+                app.preferences.nav = "maya".into();
+                app.set_origin_shown(false);
+                app.session.selection = match selected {
+                    "spline" => vec![Sel::SketchCurve { id: curve.clone(), sketch: None }],
+                    "fit point" => vec![Sel::SketchPoint { id: fit_id.clone() }],
+                    _ => Vec::new(),
+                };
+                let ctx = crate::fonts::test_context();
+                let control = egui::Modifiers::CTRL;
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control)]);
+                let fit_position = Vec2::new(if fit_index == 0 { -10. } else { 0. }, 0.);
+                let start = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::new(fit_position.x, 0., 0.)).unwrap();
+                let end = start + vec2(24., 20.);
+                let press = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: control };
+                let before = app.cam;
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control), egui::Event::PointerMoved(start), press(start, true)]);
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control), egui::Event::PointerMoved(end)]);
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control)]);
+                let sk = app.session.doc.sketch(sid).unwrap();
+                let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("fit spline") };
+                let derivative = handles.get(fit_index).and_then(|row| row.get(1)).expect("stored second derivative");
+                let handle = sk.points[*derivative].id.as_str();
+                assert!(
+                    matches!(app.viewport.alt_spline_drag.as_ref(), Some(AltSplineDrag::Derivative { handle: active, .. }) if active.as_str() == handle),
+                    "{selected}: Ctrl drag in Maya did not take the higher derivative handle"
+                );
+                assert_ne!(handle, fit_id);
+                assert_eq!(sk.point(pts[fit_index]), Some(fit_position), "{selected}: fit point moved");
+                assert!(sk.point(*derivative).is_some_and(|tip| tip.dist(fit_position) > 1e-3), "{selected}: handle did not move");
+                assert_eq!(app.cam, before, "{selected}: Ctrl spline drag changed the view");
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control), press(end, false)]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_selected_c1_cubic_remains_a_spline_drag_target_without_osculating_circles() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point", &json!({"points": [[0., 0.], [10., 12.], [20., -4.], [30., 8.]]})).unwrap();
+        let curve = drawn["curves"][0].as_str().unwrap().to_string();
+        session.execute("sketch.spline.convert_to_polynomial", &json!({"curve": curve.clone()})).unwrap();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve.clone()], "differentiability": 1})).unwrap();
+        let sid = session.active_sketch.unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.fit_view();
+        app.set_origin_shown(false);
+        app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let proj = projection(&app, rect);
+        let pointer = {
+            let sketch = app.session.doc.sketch(sid).unwrap();
+            let curve_index = sketch.curve_index(&curve).unwrap();
+            assert!(matches!(&sketch.curves[curve_index].kind, CurveKind::Spline { degree: 3, .. }));
+            assert!(sketch.curves[curve_index].is_polynomial_fit_point_spline());
+            assert_eq!(sketch.curves[curve_index].spline_differentiability(), 1);
+            assert!(sketch.spline_osculating_circles(curve_index).is_none(), "a C1 cubic has no osculating-circle picker data");
+            let span = sketch.exact_segs(curve_index).unwrap().into_iter().next().unwrap();
+            let point = span.point_at(0.5);
+            proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap()
+        };
+
+        assert!(
+            matches!(alt_spline_target_at(&app, &proj, pointer), Some(AltSplineTarget::Curve { curve: id, .. }) if id == curve),
+            "the selected cubic span remains directly pickable when its circle helper has no data"
+        );
+    }
+
+    #[test]
+    fn releasing_a_curve_drag_accepts_the_last_live_interval_as_one_undo_step() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point", &json!({"points": [[0., 0.], [10., 12.], [20., -4.], [30., 8.]]})).unwrap();
+        let curve = drawn["curves"][0].as_str().unwrap().to_string();
+        session.execute("sketch.spline.convert_to_polynomial", &json!({"curve": curve.clone()})).unwrap();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve.clone()], "differentiability": 1})).unwrap();
+        let sketch_id = session.active_sketch.unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.fit_view();
+        app.set_origin_shown(false);
+        app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let proj = projection(&app, rect);
+        let (pointer, initial_interval) = {
+            let sketch = app.session.doc.sketch(sketch_id).unwrap();
+            let curve_index = sketch.curve_index(&curve).unwrap();
+            let interval = sketch.fit_point_parameters(curve_index).unwrap()[1] - sketch.fit_point_parameters(curve_index).unwrap()[0];
+            let point = sketch.exact_segs(curve_index).unwrap()[0].point_at(0.5);
+            (proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap(), interval)
+        };
+        let depth = app.session.undo.len();
+        let drag = begin_alt_spline_drag(&mut app, &proj, pointer, depth).expect("the selected C1 spline span can be dragged");
+        assert!(matches!(&drag, AltSplineDrag::Curve { .. }));
+        assert!(!should_update_alt_spline_drag(&drag, true), "release accepts the curve already displayed");
+        assert!(should_update_alt_spline_drag(&drag, false), "live cursor movement still advances the search");
+
+        // Model the last accepted live result before release. The remaining search is intentionally
+        // discarded by finish_alt_spline_drag, so releasing cannot change the curve after it was shown.
+        let live_interval = initial_interval * 1.25;
+        app.session.execute("sketch.spline.parameter_interval", &json!({"curve": curve, "span": 0, "interval": live_interval})).unwrap();
+        finish_alt_spline_drag(&mut app, drag);
+
+        let sketch = app.session.doc.sketch(sketch_id).unwrap();
+        let parameters = sketch.fit_point_parameters(sketch.curve_index(&curve).unwrap()).unwrap();
+        assert!((parameters[1] - parameters[0] - live_interval).abs() < 1e-12, "release keeps the last displayed interval");
+        assert_eq!(app.session.undo.len(), depth + 1, "the whole drag remains one undo step");
+    }
+
+    #[test]
+    fn releasing_a_handle_drag_still_applies_its_final_pointer_position() {
+        let drag = AltSplineDrag::Tangent {
+            curve: "spline".into(),
+            handle: "handle".into(),
+            fit: Vec2::ZERO,
+            start_pointer: Vec2::ZERO,
+            start_handle: Vec2::X,
+            mirrored: false,
+            rotate_arm: false,
+            depth: 0,
+        };
+        assert!(should_update_alt_spline_drag(&drag, true));
     }
 
     #[test]
@@ -19105,7 +20452,7 @@ mod tests {
         };
 
         assert!(has_mid(&h.app), "idle hover over midpoint should show MID marker");
-        h.app.viewport.point_drag = Some(("p1".into(), 0, None, Vec2::ZERO, true));
+        h.app.viewport.point_drag = Some(("p1".into(), 0, None, PointDragTransform::identity()));
         assert!(!has_mid(&h.app), "dragging a point must suppress midpoint triangle and MID label");
         h.app.viewport.point_drag = None;
     }

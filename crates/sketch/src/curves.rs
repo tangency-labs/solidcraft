@@ -40,17 +40,11 @@ pub const MAX_SPLINE_POINTS: usize = 500;
 /// Chords per curved piece when [`point_along`] measures its length.
 const ALONG_SAMPLES: usize = 64;
 
-/// The point at share `at` (0 to 1) of the length of the pieces `segs`, measured along them from
-/// the first one's start. Lines and arcs are measured exactly; other pieces over
-/// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
-/// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+fn point_along_tables(segs: &[cad_values::Seg2]) -> Option<(Vec<Vec<f64>>, Vec<f64>)> {
     use cad_values::Seg2;
-    let first = segs.first()?;
-    if !at.is_finite() {
+    if segs.is_empty() {
         return None;
     }
-    // Per piece: its cumulative lengths at t = i / n.
     let tables: Vec<Vec<f64>> = segs
         .iter()
         .map(|s| match *s {
@@ -59,19 +53,45 @@ pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
             _ => {
                 let mut acc = 0.0;
                 let mut prev = s.point_at(0.0);
-                let mut t = Vec::with_capacity(ALONG_SAMPLES + 1);
-                t.push(0.0);
+                let mut table = Vec::with_capacity(ALONG_SAMPLES + 1);
+                table.push(0.0);
                 for i in 1..=ALONG_SAMPLES {
                     let q = s.point_at(i as f64 / ALONG_SAMPLES as f64);
                     acc += prev.dist(q);
                     prev = q;
-                    t.push(acc);
+                    table.push(acc);
                 }
-                t
+                table
             }
         })
         .collect();
-    let total: f64 = tables.iter().filter_map(|t| t.last()).sum();
+    let mut cumulative = Vec::with_capacity(tables.len() + 1);
+    cumulative.push(0.0);
+    for table in &tables {
+        let length = table.last().copied()?;
+        let total = cumulative.last().copied()? + length;
+        cumulative.push(total);
+    }
+    Some((tables, cumulative))
+}
+
+/// Cumulative piece lengths at each segment boundary, measured the same way as [`point_along`].
+/// Lines and arcs are exact; each other piece uses the same 64 chords as the solver.
+pub(crate) fn point_along_length_table(segs: &[cad_values::Seg2]) -> Option<Vec<f64>> {
+    point_along_tables(segs).map(|(_, cumulative)| cumulative)
+}
+
+/// The point at share `at` (0 to 1) of the length of the pieces `segs`, measured along them from
+/// the first one's start. Lines and arcs are measured exactly; other pieces over
+/// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
+/// `None` without pieces or for a share that is not a number.
+pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+    let first = segs.first()?;
+    if !at.is_finite() {
+        return None;
+    }
+    let (tables, cumulative) = point_along_tables(segs)?;
+    let total = cumulative.last().copied()?;
     if !(total.is_finite() && total > 1e-12) {
         return Some(first.start());
     }
@@ -582,6 +602,66 @@ pub fn fit_beziers_with_handles(p: &[Vec2], handles: &[Vec2], periodic: bool) ->
         pieces.push(piece);
     }
     Ok(pieces)
+}
+
+/// Default dense derivative tips, preserving the cubic fit's chord-based tangent convention.
+pub fn default_fit_point_spline_handle_tips(p: &[Vec2], degree: u8, periodic: bool) -> crate::model::Result<Vec<Vec<Vec2>>> {
+    if degree == 3 {
+        return fit_tangent_handles(p, periodic).map(|tangents| tangents.into_iter().map(|tip| vec![tip]).collect());
+    }
+    if periodic {
+        return Err(crate::model::SketchError::Invalid("periodic fit-point splines currently require degree three".into()));
+    }
+    solidcraft_kernel::curves::default_fit_point_spline_handle_tips(p, usize::from(degree))
+        .map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
+}
+
+/// Natural handle tips for the explicit polynomial representation, including cubic splines.
+pub(crate) fn default_polynomial_fit_point_spline_handle_tips(p: &[Vec2], degree: u8, periodic: bool) -> crate::model::Result<Vec<Vec<Vec2>>> {
+    if periodic {
+        return Err(crate::model::SketchError::Invalid("periodic fit-point splines currently require the chord-scaled cubic representation".into()));
+    }
+    solidcraft_kernel::curves::default_fit_point_spline_handle_tips(p, usize::from(degree))
+        .map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
+}
+
+/// Exact Bernstein spans from dense derivative tips. Cubic C1 keeps its established handle
+/// encoding; higher-degree spans and cubic C2 use the unit-interval Hermite solver.
+pub fn fit_point_spline_beziers(
+    p: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: u8,
+    periodic: bool,
+    continuity: u8,
+) -> crate::model::Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+    fit_point_spline_beziers_with_parameters(p, handle_tips, degree, periodic, continuity, &[])
+}
+
+/// Exact Bernstein spans using the stored fit-point parameter values; an empty slice means unit
+/// intervals.
+pub fn fit_point_spline_beziers_with_parameters(
+    p: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: u8,
+    periodic: bool,
+    continuity: u8,
+    fit_parameters: &[f64],
+) -> crate::model::Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>)> {
+    let tips = if handle_tips.is_empty() { default_fit_point_spline_handle_tips(p, degree, periodic)? } else { handle_tips.to_vec() };
+    if degree == 3 && continuity == 1 && fit_parameters.is_empty() {
+        let tangents: Vec<Vec2> = tips
+            .iter()
+            .map(|row| row.first().copied().ok_or_else(|| crate::model::SketchError::Invalid("cubic tangent handle is missing".into())))
+            .collect::<crate::model::Result<_>>()?;
+        let spans = fit_beziers_with_handles(p, &tangents, periodic)?;
+        let resolved = tangents.into_iter().map(|tip| vec![tip]).collect();
+        return Ok((spans.into_iter().map(|span| span.to_vec()).collect(), resolved));
+    }
+    if periodic {
+        return Err(crate::model::SketchError::Invalid("periodic fit-point splines currently require degree-three C1 continuity".into()));
+    }
+    solidcraft_kernel::curves::fit_point_spline_beziers_with_parameters(p, &tips, usize::from(degree), usize::from(continuity), fit_parameters)
+        .map_err(|e| crate::model::SketchError::Invalid(e.to_string()))
 }
 
 fn bezier_at(piece: [Vec2; 4], t: f64) -> Vec2 {

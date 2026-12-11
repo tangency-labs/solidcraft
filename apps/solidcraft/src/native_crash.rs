@@ -241,6 +241,7 @@ mod tests {
     #[test]
     fn child() {
         let Some(dir) = std::env::var_os("SOLIDCRAFT_NATIVE_CRASH_CHILD") else { return };
+        super::quiet_child();
         let build = solidcraft_engine::crash::Build { version: "9.9.9", commit: "abc1234", built: "2026-10-14" };
         let fresh = solidcraft_engine::crash::install(PathBuf::from(dir), build);
         println!("FRESH {}", serde_json::to_string(&fresh).unwrap_or_default());

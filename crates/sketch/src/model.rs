@@ -11,6 +11,33 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
 use crate::union_find::{find, union};
 
+mod derivative_handle_rows {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum WireRows {
+        CubicFlat(Vec<usize>),
+        Dense(Vec<Vec<usize>>),
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Vec<usize>>, D::Error> {
+        match WireRows::deserialize(deserializer)? {
+            WireRows::CubicFlat(handles) => Ok(handles.into_iter().map(|handle| vec![handle]).collect()),
+            WireRows::Dense(handles) => Ok(handles),
+        }
+    }
+
+    pub fn serialize<S: Serializer>(rows: &[Vec<usize>], serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        if rows.is_empty() || rows.iter().all(|row| row.len() == 1) {
+            let flat: Vec<usize> = rows.iter().filter_map(|row| row.first().copied()).collect();
+            flat.serialize(serializer)
+        } else {
+            rows.serialize(serializer)
+        }
+    }
+}
+
 /// The default caps on what a sketch builds; [`crate::limits`] says the caps in force, which the
 /// app may raise up to the ceilings below.
 pub const MAX_POINTS: usize = crate::limits::DEFAULT_POINTS;
@@ -120,6 +147,43 @@ impl SketchBatch<'_> {
     pub(crate) fn push_curve(&mut self, curve: Curve) {
         self.taken.insert(curve.id.clone());
         self.sketch.curves.push(curve);
+    }
+
+    /// Adds a curve projected from a link and gives fit-point splines their fixed derivative
+    /// handles. Handles are added through this batch so their ids remain reserved as the link is
+    /// built.
+    pub(crate) fn push_link_curve(&mut self, curve: Curve) -> Result<()> {
+        self.push_curve(curve);
+        let index = self.sketch.curves.len().saturating_sub(1);
+        if !matches!(self.sketch.curves.get(index).map(|curve| &curve.kind), Some(CurveKind::Spline { control: false, .. })) {
+            return Ok(());
+        }
+        let Some(tips) = self.sketch.spline_derivative_handle_tips(index)? else {
+            return Ok(());
+        };
+        let total = tips.iter().fold(0usize, |count, row| count.saturating_add(row.len()));
+        if self.sketch.points.len().saturating_add(total) > crate::limits::max_points() {
+            return Err(SketchError::TooLarge);
+        }
+        let mut rows = Vec::with_capacity(tips.len());
+        for row_tips in tips {
+            let mut row = Vec::with_capacity(row_tips.len());
+            for tip in row_tips {
+                row.push(self.add_point(tip, None)?);
+            }
+            rows.push(row);
+        }
+        for handle in rows.iter().flatten() {
+            if let Some(point) = self.sketch.points.get_mut(*handle) {
+                point.fixed = true;
+            }
+        }
+        if let Some(CurveKind::Spline { handles, .. }) = self.sketch.curves.get_mut(index).map(|curve| &mut curve.kind) {
+            *handles = rows;
+            Ok(())
+        } else {
+            Err(SketchError::Invalid("the linked fit-point spline disappeared".into()))
+        }
     }
 
     /// The sketch as the batch has left it so far.
@@ -274,10 +338,10 @@ pub enum CurveKind {
         /// curve it is); none: the clamped uniform B-spline over its points, all weights 1.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nurbs: Option<crate::Nurbs>,
-        /// Editable control points for fit-spline tangent handles. Empty retains legacy
-        /// natural interpolation.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        handles: Vec<usize>,
+        /// Dense derivative-handle rows, one row per fit point and one slot per derivative order.
+        /// Cubic rows serialize as a flat list of tangent point IDs.
+        #[serde(default, with = "derivative_handle_rows", skip_serializing_if = "Vec::is_empty")]
+        handles: Vec<Vec<usize>>,
     },
     /// Conic from `a` to `b` shaped by the `apex` point and `rho` in (0, 1) (0.5 parabola,
     /// less elliptical, more hyperbolic).
@@ -296,7 +360,7 @@ impl CurveKind {
             CurveKind::Circle { c, .. } => vec![*c],
             CurveKind::Arc { c, a, b } => vec![*c, *a, *b],
             CurveKind::Ellipse { c, m, .. } => vec![*c, *m],
-            CurveKind::Spline { pts, handles, .. } => pts.iter().chain(handles).copied().collect(),
+            CurveKind::Spline { pts, handles, .. } => pts.iter().chain(handles.iter().flatten()).copied().collect(),
             CurveKind::Conic { a, b, apex, .. } => vec![*a, *b, *apex],
         }
     }
@@ -324,7 +388,7 @@ impl CurveKind {
                 for q in pts.iter_mut() {
                     *q = f(*q);
                 }
-                for q in handles.iter_mut() {
+                for q in handles.iter_mut().flatten() {
                     *q = f(*q);
                 }
             }
@@ -383,6 +447,12 @@ pub struct Curve {
     /// The control spline owning this polygon side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_control_polygon_of: Option<String>,
+    /// The fit spline's minimum continuity, or the lowest continuity at a control spline knot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differentiability: Option<u8>,
+    /// Fit-point parameter values for explicit Hermite spans; absent selects the default parameterization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_parameters: Option<Vec<f64>>,
     /// The linked curve this sketch-owned piece was cut from (#8979). The piece is tied to it
     /// by constraints and follows it when the link rebuilds; the source is hidden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,13 +460,186 @@ pub struct Curve {
 }
 
 impl Curve {
+    /// Whether this open or periodic cubic fit spline uses the chord-scaled tangent representation.
+    pub fn is_chord_scaled_cubic_fit_point_spline(&self) -> bool {
+        matches!(self.kind, CurveKind::Spline { control: false, degree: 3, .. }) && self.fit_parameters.is_none()
+    }
+
+    /// Whether this fit spline uses explicit polynomial fit-point parameters and continuity.
+    pub fn is_polynomial_fit_point_spline(&self) -> bool {
+        matches!(self.kind, CurveKind::Spline { control: false, degree: 3 | 5 | 7 | 9, .. })
+            && self.fit_parameters.is_some()
+            && self.differentiability.is_some()
+    }
+
+    /// Differentiability used by spline evaluation. The chord-scaled cubic representation is C1.
+    pub fn spline_differentiability(&self) -> u8 {
+        self.differentiability.unwrap_or_else(|| match &self.kind {
+            CurveKind::Spline { control: true, degree, nurbs, .. } => control_spline_differentiability(*degree, nurbs.as_ref()),
+            CurveKind::Spline { degree, .. } => degree.saturating_sub(1) / 2,
+            _ => 0,
+        })
+    }
+
     /// The spline that owns this tangent guide or control polygon side.
     pub fn spline_guide_owner(&self) -> Option<&str> {
         self.spline_handle_of.as_deref().or(self.spline_control_polygon_of.as_deref())
     }
 }
 
-fn deserialize_sketch_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<SharedVec<Curve>, D::Error> {
+/// Geometry of one polynomial fit spline, captured before a parameter interval drag.
+/// Trial intervals use the same Hermite evaluator as committed sketch curves.
+pub struct FitSplineIntervalPreview {
+    points: Vec<Vec2>,
+    tips: Vec<Vec<Vec2>>,
+    parameters: Vec<f64>,
+    degree: u8,
+    continuity: u8,
+    span: usize,
+}
+
+/// One bounded refinement step for a fit-spline interval that should pass through the cursor.
+pub enum FitSplineCursorHit {
+    /// The span passes through the target within the spline solver's geometric tolerance.
+    Reached(Vec2),
+    /// A nearby interval and span parameter for the next refinement step.
+    Step { interval: f64, parameter: f64 },
+    /// The local solve cannot make a bounded, well-conditioned step.
+    Stop,
+}
+
+impl FitSplineIntervalPreview {
+    /// Start a bounded root search for intervals whose span contains `target`.
+    pub fn span_hits(&self, bounds: [f64; 2], target: Vec2) -> Option<Box<dyn solidcraft_kernel::curves::FitSplineSpanHits>> {
+        solidcraft_kernel::curves::fit_spline_span_hits(solidcraft_kernel::curves::FitSplineSpanQuery {
+            points: &self.points,
+            tips: &self.tips,
+            degree: usize::from(self.degree),
+            continuity: usize::from(self.continuity),
+            parameters: &self.parameters,
+            span: self.span,
+            bounds,
+            target,
+        })
+        .ok()?
+    }
+
+    /// Exact spans of the starting curve or of a trial interval. No sketch or solver state is changed.
+    pub fn segments(&self, interval: Option<f64>) -> Option<Vec<Seg2>> {
+        let mut parameters = self.parameters.clone();
+        if let Some(interval) = interval {
+            shift_spline_interval(&mut parameters, self.span, interval).ok()?;
+        }
+        let (spans, _) =
+            crate::curves::fit_point_spline_beziers_with_parameters(&self.points, &self.tips, self.degree, false, self.continuity, &parameters)
+                .ok()?;
+        spans.iter().map(|span| fit_spline_segment(span)).collect()
+    }
+
+    /// A common line for all fit points and prescribed derivatives is invariant under changes to
+    /// the intervals. Solver-owned derivative tips are deliberately excluded from this check.
+    pub fn stays_on_chord_line(&self) -> bool {
+        solidcraft_kernel::curves::fit_point_spline_stays_on_chord_line(
+            &self.points,
+            &self.tips,
+            usize::from(self.degree),
+            usize::from(self.continuity),
+            self.span,
+        )
+    }
+
+    /// Whether a span remains on its endpoint chord and travels forward along it.
+    pub fn segment_is_forward_on_chord(segment: Seg2) -> bool {
+        fn controls(segment: Seg2) -> Option<Vec<Vec2>> {
+            Some(match segment {
+                Seg2::Cubic { p0, p1, p2, p3 } => vec![p0, p1, p2, p3],
+                Seg2::Bezier { n, p } => p.get(..=usize::from(n))?.to_vec(),
+                _ => return None,
+            })
+        }
+        let Some(controls) = controls(segment) else { return false };
+        solidcraft_kernel::curves::bezier_is_forward_on_chord(&controls)
+    }
+
+    /// Refine the interval and span parameter together for a target in sketch coordinates.
+    pub fn refine_cursor_hit(&self, interval: f64, parameter: f64, target: Vec2, bounds: [f64; 2]) -> FitSplineCursorHit {
+        if !interval.is_finite() || interval <= 0.0 || !parameter.is_finite() || !target.x.is_finite() || !target.y.is_finite() {
+            return FitSplineCursorHit::Stop;
+        }
+        let Some(span) = self.segments(Some(interval)).and_then(|segments| segments.get(self.span).copied()) else {
+            return FitSplineCursorHit::Stop;
+        };
+        let point = span.point_at(parameter);
+        let (Some(error_distance), Some(chord_length)) =
+            (solidcraft_kernel::curves::point_distance(target, point), solidcraft_kernel::curves::point_distance(span.start(), span.end()))
+        else {
+            return FitSplineCursorHit::Stop;
+        };
+        if error_distance <= 1e-8 * (1.0 + chord_length) {
+            return FitSplineCursorHit::Reached(point);
+        }
+        if !bounds[0].is_finite() || bounds[0] <= 0.0 || !bounds[1].is_finite() || bounds[1] <= bounds[0] {
+            return FitSplineCursorHit::Stop;
+        }
+        let nearby =
+            if interval < bounds[1] * (1.0 - 1e-5) { (interval * (1.0 + 1e-5)).min(bounds[1]) } else { (interval * (1.0 - 1e-5)).max(bounds[0]) };
+        if nearby == interval {
+            return FitSplineCursorHit::Stop;
+        }
+        let Some(nearby_span) = self.segments(Some(nearby)).and_then(|segments| segments.get(self.span).copied()) else {
+            return FitSplineCursorHit::Stop;
+        };
+        let nearby_point = nearby_span.point_at(parameter);
+        let tangent = span.derivative(parameter);
+        let Some((next_interval, next_parameter)) = solidcraft_kernel::curves::fit_point_spline_cursor_refinement_step(
+            point,
+            nearby_point,
+            tangent,
+            interval,
+            nearby,
+            parameter,
+            target,
+            bounds,
+        ) else {
+            return FitSplineCursorHit::Stop;
+        };
+        FitSplineCursorHit::Step { interval: next_interval, parameter: next_parameter }
+    }
+}
+
+fn shift_spline_interval(parameters: &mut [f64], span: usize, interval: f64) -> Result<()> {
+    if !(1e-6..=crate::MAX_COORD).contains(&interval) {
+        return Err(SketchError::Invalid("spline parameter interval is outside the supported range".into()));
+    }
+    let start = parameters.get(span).copied().ok_or_else(|| SketchError::Invalid("unknown spline span".into()))?;
+    let next = span.checked_add(1).ok_or_else(|| SketchError::Invalid("unknown spline span".into()))?;
+    let tail = parameters.get_mut(next..).filter(|tail| !tail.is_empty()).ok_or_else(|| SketchError::Invalid("unknown spline span".into()))?;
+    let end = tail.first().copied().ok_or_else(|| SketchError::Invalid("unknown spline span".into()))?;
+    let shift = interval - (end - start);
+    for value in tail {
+        *value += shift;
+        if !value.is_finite() || value.abs() > crate::MAX_COORD {
+            return Err(SketchError::Invalid("spline parameter values are outside the supported range".into()));
+        }
+    }
+    Ok(())
+}
+
+fn fit_spline_segment(span: &[Vec2]) -> Option<Seg2> {
+    if let [p0, p1, p2, p3] = span { Some(Seg2::Cubic { p0: *p0, p1: *p1, p2: *p2, p3: *p3 }) } else { solidcraft_geom::bezier(span) }
+}
+
+fn spline_span_osculating_circle(segment: &Seg2, at_end: bool) -> Option<(Vec2, f64)> {
+    let parameter = if at_end { 1.0 } else { 0.0 };
+    let derivatives = segment.derivatives(parameter, 2)?;
+    let tangent = *derivatives.first()?;
+    let acceleration = *derivatives.get(1)?;
+    let point = segment.point_at(parameter);
+    let (center, radius) = solidcraft_kernel::curves::osculating_circle_from_derivatives(point, tangent, acceleration)?;
+    (in_range(center) && (1e-9..crate::MAX_COORD).contains(&radius)).then_some((center, radius))
+}
+
+fn deserialize_sketch_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Curve>, D::Error> {
     let mut curves = Vec::<Curve>::deserialize(deserializer)?;
     // Early builds of the control polygon used the tangent guide field for both kinds of guide.
     let control_splines: std::collections::BTreeSet<String> =
@@ -405,8 +648,41 @@ fn deserialize_sketch_curves<'de, D: serde::Deserializer<'de>>(deserializer: D) 
         if curve.spline_control_polygon_of.is_none() && curve.spline_handle_of.as_ref().is_some_and(|parent| control_splines.contains(parent)) {
             curve.spline_control_polygon_of = curve.spline_handle_of.take();
         }
+        if let CurveKind::Spline { control, degree, pts, nurbs, .. } = &curve.kind {
+            if *control {
+                curve.differentiability.get_or_insert_with(|| control_spline_differentiability(*degree, nurbs.as_ref()));
+            } else if *degree == 3 && curve.fit_parameters.is_none() {
+                // The unparameterized cubic representation keeps its established chord-scaled behavior.
+                curve.differentiability = None;
+            } else {
+                curve.differentiability.get_or_insert(degree.saturating_sub(1) / 2);
+                if curve.fit_parameters.is_none() {
+                    curve.fit_parameters = Some((0..pts.len()).map(|index| index as f64).collect());
+                }
+            }
+        }
     }
-    Ok(curves.into())
+    Ok(curves)
+}
+
+pub(crate) fn control_spline_differentiability(degree: u8, nurbs: Option<&crate::Nurbs>) -> u8 {
+    let Some(nurbs) = nurbs else { return degree.saturating_sub(1) };
+    let (Some(first), Some(last)) = (nurbs.knots.first(), nurbs.knots.last()) else { return degree.saturating_sub(1) };
+    let mut least = degree.saturating_sub(1);
+    let mut i = 0;
+    while i < nurbs.knots.len() {
+        let knot = nurbs.knots[i];
+        let mut end = i + 1;
+        while nurbs.knots.get(end).is_some_and(|next| *next == knot) {
+            end += 1;
+        }
+        if knot > *first && knot < *last {
+            let multiplicity = u8::try_from(end - i).unwrap_or(u8::MAX);
+            least = least.min(degree.saturating_sub(multiplicity));
+        }
+        i = end;
+    }
+    least
 }
 
 fn control_polygon_sides(points: &[usize], periodic: bool) -> impl Iterator<Item = (usize, usize)> + '_ {
@@ -1163,11 +1439,43 @@ impl<'a, T: Clone> IntoIterator for &'a mut SharedVec<T> {
     }
 }
 
+#[derive(Deserialize)]
+struct SketchWire {
+    points: Vec<SPoint>,
+    #[serde(deserialize_with = "deserialize_sketch_curves")]
+    curves: Vec<Curve>,
+    constraints: Vec<Constraint>,
+    #[serde(default)]
+    patterns: Vec<crate::pattern::SketchPattern>,
+    #[serde(default)]
+    groups: Vec<crate::group::SketchGroup>,
+    #[serde(default)]
+    links: Vec<crate::link::Link>,
+    #[serde(default)]
+    offsets: Vec<crate::offset::OffsetChain>,
+    #[serde(default)]
+    freeform_offsets: Vec<crate::freeform_offset::FreeformOffset>,
+    #[serde(default)]
+    freeform_chain_offsets: Vec<crate::freeform_offset::FreeformChainOffset>,
+    #[serde(default)]
+    wires: Vec<crate::wire::Wire>,
+    #[serde(default)]
+    wire_constraints: Vec<crate::wire_solve::WireConstraint>,
+    #[serde(default)]
+    wires_joined: bool,
+    #[serde(default, with = "crate::equation::saved_equations")]
+    equations: Vec<crate::equation::EquationCurve>,
+    #[serde(default)]
+    counters: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    view: SketchView,
+}
+
 /// A 2D sketch. Point 0 is always the fixed sketch origin (id `origin`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(try_from = "SketchWire")]
 pub struct Sketch {
     pub points: SharedVec<SPoint>,
-    #[serde(deserialize_with = "deserialize_sketch_curves")]
     pub curves: SharedVec<Curve>,
     pub constraints: Vec<Constraint>,
     /// Editable sketch patterns; their relations are ordinary solver constraints.
@@ -1213,6 +1521,44 @@ pub struct Sketch {
     /// Display options (Sketch Palette).
     #[serde(default, skip_serializing_if = "is_default_view")]
     pub view: SketchView,
+}
+
+impl TryFrom<SketchWire> for Sketch {
+    type Error = String;
+
+    fn try_from(wire: SketchWire) -> std::result::Result<Self, Self::Error> {
+        let mut sketch = Self {
+            points: wire.points.into(),
+            curves: wire.curves.into(),
+            constraints: wire.constraints,
+            patterns: wire.patterns,
+            groups: wire.groups,
+            links: wire.links,
+            offsets: wire.offsets,
+            freeform_offsets: wire.freeform_offsets,
+            freeform_chain_offsets: wire.freeform_chain_offsets,
+            wires: wire.wires,
+            wire_constraints: wire.wire_constraints,
+            wires_joined: wire.wires_joined,
+            frame: SketchFrame(None),
+            equations: wire.equations,
+            counters: wire.counters,
+            view: wire.view,
+        };
+        let missing_rows: Vec<usize> = sketch
+            .curves
+            .iter()
+            .enumerate()
+            .filter_map(|(index, curve)| match &curve.kind {
+                CurveKind::Spline { control: false, handles, .. } if handles.is_empty() && curve.is_polynomial_fit_point_spline() => Some(index),
+                _ => None,
+            })
+            .collect();
+        for curve in missing_rows {
+            sketch.add_spline_derivative_rows_in_place(curve, None).map_err(|error| error.to_string())?;
+        }
+        Ok(sketch)
+    }
 }
 
 impl Sketch {
@@ -1532,6 +1878,8 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            differentiability: None,
+            fit_parameters: None,
             cut_from: None,
         });
         Ok(self.curves.len() - 1)
@@ -1587,6 +1935,8 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            differentiability: None,
+            fit_parameters: None,
             cut_from: None,
         });
         Ok(self.curves.len() - 1)
@@ -1625,6 +1975,8 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            differentiability: None,
+            fit_parameters: None,
             cut_from: None,
         });
         Ok(self.curves.len() - 1)
@@ -2214,6 +2566,7 @@ impl Sketch {
             || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
             || self.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
+            || self.is_noneditable_derivative_point(i)
     }
 
     /// The points every solve keeps as they are: [`Sketch::fixed_points`], and while a group is
@@ -2251,7 +2604,140 @@ impl Sketch {
                 set(p);
             }
         }
+        for p in self.noneditable_derivative_points() {
+            set(p);
+        }
         out
+    }
+
+    /// Fit-point parameter values, using unit-spaced values when no custom parameterization is saved.
+    pub fn fit_point_parameters(&self, curve: usize) -> Option<Vec<f64>> {
+        let CurveKind::Spline { pts, control: false, periodic: false, .. } = &self.curves.get(curve)?.kind else { return None };
+        let values = self.curves.get(curve)?.fit_parameters.as_ref().cloned().unwrap_or_else(|| (0..pts.len()).map(|index| index as f64).collect());
+        (values.len() == pts.len()
+            && values.iter().all(|value| value.is_finite() && value.abs() <= crate::MAX_COORD)
+            && values.iter().zip(values.iter().skip(1)).all(|(a, b)| b - a > 1e-12))
+        .then_some(values)
+    }
+
+    /// Change one fit-point interval, shifting all following parameter values by the same amount.
+    pub fn set_fit_point_span_parameter_interval(&mut self, curve: usize, span: usize, interval: f64) -> Result<()> {
+        let mut next =
+            self.fit_point_parameters(curve).ok_or_else(|| SketchError::Invalid("the curve is not an editable open fit-point spline".into()))?;
+        shift_spline_interval(&mut next, span, interval)?;
+        let Some(target) = self.curves.get_mut(curve) else { return Err(SketchError::Invalid("unknown spline".into())) };
+        if !target.is_polynomial_fit_point_spline() || !matches!(&target.kind, CurveKind::Spline { periodic: false, .. }) {
+            return Err(SketchError::Invalid("parameter scaling requires an open polynomial fit-point spline".into()));
+        }
+        target.fit_parameters = Some(next);
+        self.refresh_pattern_shapes();
+        self.refresh_spline_derivative_cache()?;
+        self.validate_spline_handles()
+    }
+
+    /// Snapshot the inputs needed to compare trial intervals without cloning or editing a sketch.
+    pub fn fit_spline_interval_preview(&self, curve: usize, span: usize) -> Option<FitSplineIntervalPreview> {
+        let curve_data = self.curves.get(curve)?;
+        let CurveKind::Spline { pts, degree, handles, periodic: false, .. } = &curve_data.kind else { return None };
+        if !curve_data.is_polynomial_fit_point_spline() || span >= pts.len().saturating_sub(1) {
+            return None;
+        }
+        Some(FitSplineIntervalPreview {
+            points: pts.iter().map(|point| self.point(*point)).collect::<Option<_>>()?,
+            tips: handles.iter().map(|row| row.iter().map(|point| self.point(*point)).collect()).collect::<Option<_>>()?,
+            parameters: self.fit_point_parameters(curve)?,
+            degree: *degree,
+            continuity: curve_data.spline_differentiability(),
+            span,
+        })
+    }
+
+    /// Derivative-handle points whose positions the continuity solve owns. They remain concrete
+    /// sketch points for geometry and persistence, while the differentiability value determines
+    /// that they are cache values rather than independent solver variables.
+    pub fn solver_owned_derivative_points(&self) -> std::collections::BTreeSet<usize> {
+        let mut owned = std::collections::BTreeSet::new();
+        for curve in &self.curves {
+            let CurveKind::Spline { control: false, degree, handles, .. } = &curve.kind else { continue };
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            let hidden_count = usize::from(curve.spline_differentiability().saturating_sub(max_order as u8)).min(max_order);
+            if hidden_count == 0 || handles.len() < 3 {
+                continue;
+            }
+            let first_hidden_slot = max_order - hidden_count;
+            for row in handles.iter().skip(1).take(handles.len().saturating_sub(2)) {
+                for point in row.iter().skip(first_hidden_slot).take(hidden_count) {
+                    owned.insert(*point);
+                }
+            }
+        }
+        owned
+    }
+
+    /// Derivative points whose values are owned by the continuity solver.
+    pub fn noneditable_derivative_points(&self) -> std::collections::BTreeSet<usize> {
+        self.solver_owned_derivative_points()
+    }
+
+    /// Recompute and persist the cache points owned by fit-spline continuity. The curve's
+    /// differentiability and derivative order identify which rows the solver may update.
+    pub fn refresh_spline_derivative_cache(&mut self) -> Result<()> {
+        let splines: Vec<(Vec<usize>, Vec<Vec<usize>>, u8, bool, u8, Option<Vec<f64>>)> = self
+            .curves
+            .iter()
+            .filter_map(|curve| match &curve.kind {
+                CurveKind::Spline { pts, control: false, degree, periodic, handles, .. } => {
+                    Some((pts.clone(), handles.clone(), *degree, *periodic, curve.spline_differentiability(), curve.fit_parameters.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        for (points, rows, degree, periodic, differentiability, fit_parameters) in splines {
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            let hidden_count = usize::from(differentiability.saturating_sub(max_order as u8)).min(max_order);
+            if hidden_count == 0 {
+                continue;
+            }
+            let fit: Vec<Vec2> = points
+                .iter()
+                .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline fit point".into())))
+                .collect::<Result<_>>()?;
+            let tips: Vec<Vec<Vec2>> = rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline derivative handle".into())))
+                        .collect()
+                })
+                .collect::<Result<_>>()?;
+            let (_, resolved) = crate::curves::fit_point_spline_beziers_with_parameters(
+                &fit,
+                &tips,
+                degree,
+                periodic,
+                differentiability,
+                fit_parameters.as_deref().unwrap_or(&[]),
+            )?;
+            let first_hidden_slot = max_order - hidden_count;
+            for row_index in 1..rows.len().saturating_sub(1) {
+                for slot in first_hidden_slot..max_order {
+                    let (Some(point), Some(position)) =
+                        (rows.get(row_index).and_then(|row| row.get(slot)), resolved.get(row_index).and_then(|row| row.get(slot)))
+                    else {
+                        return Err(SketchError::Invalid("incomplete solver-owned spline derivative row".into()));
+                    };
+                    let Some(target) = self.points.get_mut(*point) else {
+                        return Err(SketchError::Invalid("missing solver-owned spline derivative point".into()));
+                    };
+                    target.pos = *position;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn is_noneditable_derivative_point(&self, point: usize) -> bool {
+        self.solver_owned_derivative_points().contains(&point)
     }
 
     /// The construction axes `sketch.ellipse` draws with an ellipse, or what is left of them when
@@ -2413,6 +2899,51 @@ impl Sketch {
         out
     }
 
+    /// Whether at least two open splines end at `fit`, including ends joined by Coincident
+    /// constraints. The viewport uses this to show one-sided tangent guides at a joint.
+    pub fn shared_spline_endpoint(&self, fit: usize) -> bool {
+        if fit >= self.points.len() {
+            return false;
+        }
+        let direct = self
+            .curves
+            .iter()
+            .filter(|curve| {
+                matches!(&curve.kind,
+                    CurveKind::Spline { pts, periodic: false, .. }
+                        if pts.first() == Some(&fit) || pts.last() == Some(&fit)
+                )
+            })
+            .take(2)
+            .count()
+            > 1;
+        if direct {
+            return true;
+        }
+        if !self.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { .. })) {
+            return false;
+        }
+        let mut root: Vec<usize> = (0..self.points.len()).collect();
+        for constraint in &self.constraints {
+            if let ConstraintKind::Coincident { p, q } = constraint.kind {
+                union(&mut root, p, q);
+            }
+        }
+        let group = find(&mut root, fit);
+        self.curves
+            .iter()
+            .filter(|curve| {
+                matches!(&curve.kind,
+                    CurveKind::Spline { pts, periodic: false, .. }
+                        if pts.first().is_some_and(|p| find(&mut root, *p) == group)
+                            || pts.last().is_some_and(|p| find(&mut root, *p) == group)
+                )
+            })
+            .take(2)
+            .count()
+            > 1
+    }
+
     /// Virtual sharp corners (what a fillet or chamfer leaves where dimensions measured to the
     /// corner): points used by no curve, held on two or more lines or arcs (their extensions).
     /// Each with the extension segments from the corner to the nearest end of those curves, for
@@ -2428,7 +2959,7 @@ impl Sketch {
                 CurveKind::Line { .. } | CurveKind::Ellipse { .. } => 2,
                 CurveKind::Circle { .. } => 1,
                 CurveKind::Arc { .. } | CurveKind::Conic { .. } => 3,
-                CurveKind::Spline { pts, handles, .. } => pts.len().saturating_add(handles.len()),
+                CurveKind::Spline { pts, handles, .. } => pts.len().saturating_add(handles.iter().map(Vec::len).sum::<usize>()),
             };
             let Some(left) = remaining.checked_sub(count) else { return Vec::new() };
             remaining = left;
@@ -2656,16 +3187,27 @@ impl Sketch {
                 )
             }
             CurveKind::Conic { a, b, apex, rho } => Some(vec![Seg2::Conic { a: pt(a)?, apex: pt(apex)?, b: pt(b)?, w: rho / (1.0 - rho).max(1e-9) }]),
-            CurveKind::Spline { pts, control: false, periodic, handles, .. } => {
+            CurveKind::Spline { pts, control: false, degree, periodic, handles, .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
-                let handles: Vec<Vec2> = handles.iter().map(pt).collect::<Option<_>>()?;
-                Some(
-                    crate::curves::fit_beziers_with_handles(&p, &handles, *periodic)
+                if *degree == 3 && cu.fit_parameters.is_none() {
+                    let tangents: Option<Vec<Vec2>> = handles.iter().map(|row| row.first().and_then(pt)).collect();
+                    crate::curves::fit_beziers_with_handles(&p, &tangents?, *periodic)
                         .ok()?
                         .into_iter()
-                        .map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 })
-                        .collect(),
-                )
+                        .map(|[p0, p1, p2, p3]| Some(Seg2::Cubic { p0, p1, p2, p3 }))
+                        .collect()
+                } else {
+                    let tips: Option<Vec<Vec<Vec2>>> = handles.iter().map(|row| row.iter().map(pt).collect()).collect();
+                    let tips = tips?;
+                    let differentiability = cu.spline_differentiability();
+                    let result = if let Some(parameters) = cu.fit_parameters.as_deref() {
+                        crate::curves::fit_point_spline_beziers_with_parameters(&p, &tips, *degree, *periodic, differentiability, parameters)
+                    } else {
+                        crate::curves::fit_point_spline_beziers(&p, &tips, *degree, *periodic, differentiability)
+                    };
+                    let (spans, _) = result.ok()?;
+                    spans.iter().map(|span| fit_spline_segment(span)).collect()
+                }
             }
             CurveKind::Spline { pts, control: true, degree, periodic: true, .. } => {
                 let p: Vec<Vec2> = pts.iter().map(pt).collect::<Option<_>>()?;
@@ -2706,11 +3248,16 @@ impl Sketch {
                 (Some(c), Some(m)) => crate::curves::ellipse_polyline(c, m, *r),
                 _ => Vec::new(),
             },
-            CurveKind::Spline { pts, control, degree, periodic, nurbs, handles } => {
+            CurveKind::Spline { control: false, degree, .. } if *degree > 3 || cu.fit_parameters.is_some() => {
+                self.exact_segs(ci).unwrap_or_default().into_iter().flat_map(|seg| seg.polyline(1e-3)).collect()
+            }
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, handles, .. } => {
                 let p: Option<Vec<Vec2>> = pts.iter().map(pt).collect();
-                let handles: Option<Vec<Vec2>> = handles.iter().map(pt).collect();
+                let handles: Option<Vec<Vec2>> = handles.iter().map(|row| row.first().and_then(pt)).collect();
                 match (p, handles) {
-                    (Some(p), Some(handles)) if !control => crate::curves::spline_polyline_with_handles(&p, &handles, *periodic),
+                    (Some(p), Some(handles)) if !control && cu.fit_parameters.is_none() => {
+                        crate::curves::spline_polyline_with_handles(&p, &handles, *periodic)
+                    }
                     (Some(p), Some(_)) | (Some(p), None) => crate::curves::spline_polyline_mode(&p, *control, *degree, *periodic, nurbs.as_ref()),
                     _ => Vec::new(),
                 }
@@ -2740,10 +3287,37 @@ impl Sketch {
 
     /// [`Sketch::add_curve`], with the ids a [`SketchBatch`] keeps when given.
     fn add_curve_with(&mut self, kind: CurveKind, id: Option<&str>, taken: Option<&HashSet<String>>) -> Result<usize> {
+        // Most curve kinds finish every fallible check before the push. Cloning a sketch for
+        // each one in a batch makes SharedVec copy every earlier curve on each push. Stage only
+        // polynomial splines whose derivative rows can still fail after their curve is added.
+        let adds_derivative_rows = matches!(
+            &kind,
+            CurveKind::Spline { control: false, degree: 5 | 7 | 9, handles, .. } if handles.is_empty()
+        );
+        if adds_derivative_rows {
+            let mut candidate = self.clone();
+            let index = candidate.add_curve_in_place(kind, id, taken)?;
+            *self = candidate;
+            Ok(index)
+        } else {
+            self.add_curve_in_place(kind, id, taken)
+        }
+    }
+
+    fn add_curve_in_place(&mut self, kind: CurveKind, id: Option<&str>, taken: Option<&HashSet<String>>) -> Result<usize> {
         let ids = kind.point_ids();
         if ids.iter().any(|p| *p >= self.points.len()) {
             return Err(SketchError::Invalid("curve point out of range".into()));
         }
+        let differentiability = match &kind {
+            CurveKind::Spline { control: true, degree, nurbs, .. } => Some(control_spline_differentiability(*degree, nurbs.as_ref())),
+            CurveKind::Spline { control: false, degree, .. } if *degree > 3 => Some(degree.saturating_sub(1) / 2),
+            _ => None,
+        };
+        let fit_parameters = match &kind {
+            CurveKind::Spline { pts, control: false, degree, .. } if *degree > 3 => Some((0..pts.len()).map(|index| index as f64).collect()),
+            _ => None,
+        };
         let prefix = match &kind {
             CurveKind::Line { .. } => "l",
             // As `add_circle`: a radius that is not a number would save and not open again.
@@ -2770,6 +3344,9 @@ impl Sketch {
                 if pts.len() < 2 || pts.len() > crate::curves::MAX_SPLINE_POINTS || !(1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(degree) {
                     return Err(SketchError::Invalid(format!("a spline needs 2 to 500 points and degree 1 to {}", cad_values::MAX_BEZIER_DEGREE)));
                 }
+                if !*control && !matches!(*degree, 3 | 5 | 7 | 9) {
+                    return Err(SketchError::Invalid("fit-point splines support degrees 3, 5, 7 and 9".into()));
+                }
                 if *periodic && *control {
                     crate::periodic::validate_closed_control(pts.len(), *degree)?;
                 } else if *periodic {
@@ -2784,23 +3361,17 @@ impl Sketch {
                 }
                 if !handles.is_empty() {
                     let expected = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
+                    let orders = if *control { 0 } else { usize::from(*degree).saturating_sub(1) / 2 };
+                    let handle_ids: Vec<usize> = handles.iter().flatten().copied().collect();
                     if *control
                         || handles.len() != expected
-                        || handles.iter().any(|point| *point >= self.points.len())
-                        || handles.iter().any(|point| pts.contains(point))
-                        || handles.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != handles.len()
+                        || handles.iter().any(|row| row.len() != orders)
+                        || handle_ids.iter().any(|point| *point >= self.points.len())
+                        || handle_ids.iter().any(|point| pts.contains(point))
+                        || handle_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != handle_ids.len()
                     {
-                        return Err(SketchError::Invalid("invalid spline tangent handles".into()));
+                        return Err(SketchError::Invalid("invalid spline derivative handles".into()));
                     }
-                    let fit: Vec<Vec2> = pts
-                        .iter()
-                        .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline point".into())))
-                        .collect::<Result<_>>()?;
-                    let tangent: Vec<Vec2> = handles
-                        .iter()
-                        .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline handle".into())))
-                        .collect::<Result<_>>()?;
-                    crate::curves::fit_beziers_with_handles(&fit, &tangent, *periodic)?;
                 }
                 "s"
             }
@@ -2824,9 +3395,78 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            differentiability,
+            fit_parameters,
             cut_from: None,
         });
-        Ok(self.curves.len() - 1)
+        let index = self.curves.len() - 1;
+        let needs_derivative_rows = self.curves.get(index).is_some_and(|curve| {
+            curve.is_polynomial_fit_point_spline() && matches!(&curve.kind, CurveKind::Spline { control: false, handles, .. } if handles.is_empty())
+        });
+        if needs_derivative_rows {
+            self.add_spline_derivative_rows_in_place(index, taken)?;
+        }
+        Ok(index)
+    }
+
+    fn spline_derivative_handle_tips(&self, curve: usize) -> Result<Option<Vec<Vec<Vec2>>>> {
+        let (points, degree, periodic, existing, polynomial) = match self.curves.get(curve) {
+            Some(spline @ Curve { kind: CurveKind::Spline { pts, control: false, degree, periodic, handles, .. }, .. }) => {
+                (pts.clone(), *degree, *periodic, handles.clone(), spline.is_polynomial_fit_point_spline())
+            }
+            Some(_) => return Err(SketchError::Invalid("derivative handles require a fit-point spline".into())),
+            None => return Err(SketchError::Invalid("unknown spline".into())),
+        };
+        if !existing.is_empty() {
+            return Ok(None);
+        }
+        let fit: Vec<Vec2> = points
+            .iter()
+            .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline fit point".into())))
+            .collect::<Result<_>>()?;
+        let tips = if polynomial {
+            crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, degree, periodic)?
+        } else {
+            crate::curves::default_fit_point_spline_handle_tips(&fit, degree, periodic)?
+        };
+        Ok(Some(tips))
+    }
+
+    pub(crate) fn add_spline_derivative_rows_in_place(&mut self, curve: usize, taken: Option<&HashSet<String>>) -> Result<()> {
+        let Some(tips) = self.spline_derivative_handle_tips(curve)? else {
+            return Ok(());
+        };
+        let total = tips.iter().fold(0usize, |count, row| count.saturating_add(row.len()));
+        if self.points.len().saturating_add(total) > crate::limits::max_points() {
+            return Err(SketchError::TooLarge);
+        }
+        let rows = tips
+            .into_iter()
+            .map(|row| row.into_iter().map(|tip| self.add_point_with(tip, None, taken)).collect::<Result<Vec<_>>>())
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(CurveKind::Spline { handles, .. }) = self.curves.get_mut(curve).map(|curve| &mut curve.kind) {
+            *handles = rows;
+            Ok(())
+        } else {
+            Err(SketchError::Invalid("the fit-point spline disappeared".into()))
+        }
+    }
+
+    /// Rebuild malformed saved derivative rows from the fit points during document loading.
+    /// Returns the old point IDs so the loader can remove any that became orphaned.
+    pub fn rebuild_spline_derivative_rows_on_load(&mut self, curve: usize) -> Result<Vec<usize>> {
+        let mut candidate = self.clone();
+        let old: Vec<usize> = match candidate.curves.get(curve).map(|curve| &curve.kind) {
+            Some(CurveKind::Spline { control: false, handles, .. }) => handles.iter().flatten().copied().collect(),
+            Some(_) => return Err(SketchError::Invalid("derivative rows can only be rebuilt on a fit-point spline".into())),
+            None => return Err(SketchError::Invalid("unknown spline".into())),
+        };
+        if let Some(CurveKind::Spline { handles, .. }) = candidate.curves.get_mut(curve).map(|curve| &mut curve.kind) {
+            *handles = Vec::new();
+        }
+        candidate.add_spline_derivative_rows_in_place(curve, None)?;
+        *self = candidate;
+        Ok(old)
     }
 
     /// Give a fit spline one editable tangent handle at each fit point. The handles begin at the
@@ -2837,6 +3477,48 @@ impl Sketch {
         candidate.validate_spline_handles()?;
         *self = candidate;
         Ok(())
+    }
+
+    /// Reset polynomial derivative handles while retaining their dense point IDs. Unparameterized
+    /// cubic fit splines discard their tangent rows instead.
+    pub fn reset_spline_derivative_handles(&mut self, curve: usize) -> Result<()> {
+        let (points, degree, periodic, differentiability, rows, polynomial) = match self.curves.get(curve) {
+            Some(curve @ Curve { kind: CurveKind::Spline { pts, control: false, degree, periodic, handles, .. }, .. }) => {
+                (pts.clone(), *degree, *periodic, curve.spline_differentiability(), handles.clone(), curve.is_polynomial_fit_point_spline())
+            }
+            Some(_) => return Err(SketchError::Invalid("derivative handles can only be reset on a fit-point spline".into())),
+            None => return Err(SketchError::Invalid("unknown spline".into())),
+        };
+        if !polynomial {
+            let Some(Curve { kind: CurveKind::Spline { handles, .. }, .. }) = self.curves.get_mut(curve) else {
+                return Err(SketchError::Invalid("unknown spline".into()));
+            };
+            handles.clear();
+            return Ok(());
+        }
+        let fit: Vec<Vec2> = points
+            .iter()
+            .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline fit point".into())))
+            .collect::<Result<_>>()?;
+        let defaults = crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, degree, periodic)?;
+        if rows.len() != defaults.len() {
+            return Err(SketchError::Invalid("spline derivative rows do not match its fit points".into()));
+        }
+        let max_order = usize::from(degree.saturating_sub(1)) / 2;
+        let hidden_count = usize::from(differentiability.saturating_sub(max_order as u8));
+        let first_hidden_slot = max_order.saturating_sub(hidden_count);
+        for (row_index, (ids, values)) in rows.iter().zip(defaults).enumerate() {
+            for (slot, (id, value)) in ids.iter().zip(values).enumerate() {
+                let solver_owned = row_index > 0 && row_index + 1 < rows.len() && (first_hidden_slot..max_order).contains(&slot);
+                if !solver_owned {
+                    let Some(point) = self.points.get_mut(*id) else {
+                        return Err(SketchError::Invalid("missing spline derivative point".into()));
+                    };
+                    point.pos = value;
+                }
+            }
+        }
+        self.refresh_spline_derivative_cache()
     }
 
     /// Whether this curve is an owned side of a control spline.
@@ -2874,8 +3556,8 @@ impl Sketch {
         Ok(created)
     }
 
-    /// The fit splines whose tangent handles all still lie where a fresh spline through their fit
-    /// points puts them: nobody has turned one, so the curve is the natural interpolant.
+    /// Fit splines whose visible derivative handles still match the defaults from their fit
+    /// points, so a fit-point drag can keep the natural interpolation policy.
     pub fn natural_handle_splines(&self) -> Vec<usize> {
         (0..self.curves.len())
             .filter(|&curve| {
@@ -2886,11 +3568,22 @@ impl Sketch {
             .collect()
     }
 
-    /// Put the handles of `curves` back where their fit points now put them, so that moving a fit
-    /// point of a spline whose handles nobody turned keeps it the natural interpolant (#6502).
+    /// Put visible derivative handles of `curves` back where their fit points put them. Hidden
+    /// continuity values remain solver-owned and are refreshed after the solve.
     pub fn renew_natural_handles(&mut self, curves: &[usize]) {
+        self.renew_natural_handles_with_fixed(curves, &[]);
+    }
+
+    /// [`Sketch::renew_natural_handles`], leaving explicitly held points where the caller put
+    /// them even when the spline's natural handles would otherwise move them.
+    pub fn renew_natural_handles_with_fixed(&mut self, curves: &[usize], fixed: &[usize]) {
         // A handle held in place (fixed, or by a Fix constraint) stays where it is.
-        let locked = self.locked_points();
+        let mut locked = self.locked_points();
+        for point in fixed {
+            if let Some(is_locked) = locked.get_mut(*point) {
+                *is_locked = true;
+            }
+        }
         for &curve in curves {
             let Some((ids, natural)) = self.natural_handles(curve) else { continue };
             for (id, at) in ids.iter().zip(natural) {
@@ -2903,33 +3596,55 @@ impl Sketch {
         }
     }
 
-    /// A fit spline's handle points, and where its fit points would put them.
+    /// Visible handle point IDs and their default positions, excluding solver-owned cache slots.
     fn natural_handles(&self, curve: usize) -> Option<(Vec<usize>, Vec<Vec2>)> {
-        let CurveKind::Spline { pts, control: false, periodic, handles, .. } = &self.curves.get(curve)?.kind else {
+        let curve = self.curves.get(curve)?;
+        let CurveKind::Spline { pts, control: false, periodic, degree, handles, .. } = &curve.kind else {
             return None;
         };
         if handles.is_empty() {
             return None;
         }
         let fit: Vec<Vec2> = pts.iter().map(|i| self.point(*i)).collect::<Option<_>>()?;
-        let natural = crate::curves::fit_tangent_handles(&fit, *periodic).ok()?;
-        (natural.len() == handles.len()).then(|| (handles.clone(), natural))
+        let defaults = if curve.is_polynomial_fit_point_spline() {
+            crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, *degree, *periodic).ok()?
+        } else {
+            crate::curves::default_fit_point_spline_handle_tips(&fit, *degree, *periodic).ok()?
+        };
+        let mut ids = Vec::new();
+        let mut natural = Vec::new();
+        let max_order = usize::from(degree.saturating_sub(1)) / 2;
+        let hidden_count = usize::from(curve.spline_differentiability().saturating_sub(max_order as u8));
+        let first_hidden_slot = max_order.saturating_sub(hidden_count);
+        let row_count = handles.len();
+        for (row_index, (row, defaults)) in handles.iter().zip(defaults).enumerate() {
+            for (slot, (handle, tip)) in row.iter().zip(defaults).enumerate() {
+                let solver_owned = row_index > 0 && row_index + 1 < row_count && (first_hidden_slot..max_order).contains(&slot);
+                if !solver_owned {
+                    ids.push(*handle);
+                    natural.push(tip);
+                }
+            }
+        }
+        (natural.len() == ids.len()).then_some((ids, natural))
     }
 
-    /// Add tangent handles to every fit spline that does not have them yet.
+    /// Add tangent guide lines to fit splines that have derivative rows but no guides.
     pub fn add_missing_spline_handles(&mut self) -> Result<()> {
         let missing: Vec<usize> = self
             .curves
             .iter()
             .enumerate()
             .filter_map(|(index, curve)| match curve.kind {
-                CurveKind::Spline { control: false, ref handles, .. }
-                    if handles.is_empty()
+                CurveKind::Spline { control: false, periodic, ref pts, .. }
+                    if curve.spline_handle_of.is_none()
+                        && !self.curves.iter().any(|helper| helper.spline_handle_of.as_deref() == Some(curve.id.as_str()))
                         && curve.link.is_none()
                         && !self.is_freeform_offset_output(&curve.id)
                         && !self.offsets.iter().any(|offset| offset.owns_output(&curve.id)) =>
                 {
-                    Some(index)
+                    let _ = periodic;
+                    (!pts.is_empty()).then_some(index)
                 }
                 _ => None,
             })
@@ -2972,45 +3687,78 @@ impl Sketch {
     /// point, projected, equation, patterned or offset spline). A selected spline shows these, and
     /// the first drag of one stores them (#6502).
     pub fn spline_handle_preview(&self, curve: usize) -> Option<Vec<Vec2>> {
-        let Curve { id, link: None, kind: CurveKind::Spline { pts, control: false, periodic, handles, .. }, .. } = self.curves.get(curve)? else {
+        let curve_data = self.curves.get(curve)?;
+        if curve_data.is_chord_scaled_cubic_fit_point_spline() && matches!(&curve_data.kind, CurveKind::Spline { handles, .. } if !handles.is_empty())
+        {
+            return None;
+        }
+        self.spline_derivative_preview(curve, 1)
+    }
+
+    /// Handle tips for a derivative order at each fit point, including handles the solver owns.
+    pub fn spline_derivative_preview(&self, curve: usize, order: usize) -> Option<Vec<Vec2>> {
+        let curve_data = self.curves.get(curve)?;
+        let Curve { id, link: None, kind: CurveKind::Spline { pts, control: false, periodic, degree, handles, .. }, .. } = curve_data else {
             return None;
         };
-        if !handles.is_empty() || self.spline_handles_allowed(id).is_err() {
+        if order == 0 || order > usize::from(degree.saturating_sub(1) / 2) || self.spline_handles_allowed(id).is_err() {
             return None;
         }
         let fit: Vec<Vec2> = pts.iter().map(|point| self.point(*point)).collect::<Option<_>>()?;
-        crate::curves::fit_tangent_handles(&fit, *periodic).ok()
+        let expected_count = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
+        if handles.len() == expected_count && handles.iter().all(|row| row.len() == usize::from(degree.saturating_sub(1) / 2)) {
+            return handles.iter().map(|row| self.point(*row.get(order - 1)?)).collect();
+        }
+        let defaults = if curve_data.is_polynomial_fit_point_spline() {
+            crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, *degree, *periodic)
+        } else {
+            crate::curves::default_fit_point_spline_handle_tips(&fit, *degree, *periodic)
+        };
+        defaults.ok()?.into_iter().map(|row| row.get(order - 1).copied()).collect()
+    }
+
+    /// Osculating circles at the fit points of an open degree-five, seven or nine fit spline, or a C2 polynomial cubic.
+    /// Interior points use the outgoing span; the final point uses the incoming span.
+    pub fn spline_osculating_circles(&self, curve: usize) -> Option<Vec<Option<(Vec2, f64)>>> {
+        let spline = self.curves.get(curve)?;
+        if !matches!(spline.kind, CurveKind::Spline { control: false, degree: 5 | 7 | 9, periodic: false, .. })
+            && !(matches!(spline.kind, CurveKind::Spline { control: false, degree: 3, periodic: false, .. })
+                && spline.is_polynomial_fit_point_spline()
+                && spline.spline_differentiability() >= 2)
+        {
+            return None;
+        }
+        let segs = self.exact_segs(curve)?;
+        let mut circles = Vec::with_capacity(segs.len() + 1);
+        for seg in &segs {
+            circles.push(spline_span_osculating_circle(seg, false));
+        }
+        circles.push(spline_span_osculating_circle(segs.last()?, true));
+        Some(circles)
     }
 
     fn add_spline_handles_in_place(&mut self, curve: usize) -> Result<()> {
-        let (points, periodic, existing, spline_id) = match self.curves.get(curve) {
-            Some(Curve { id, link: None, kind: CurveKind::Spline { pts, control: false, periodic, handles, .. }, .. }) => {
-                (pts.clone(), *periodic, handles.clone(), id.clone())
-            }
+        let (points, periodic, spline_id) = match self.curves.get(curve) {
+            Some(Curve { id, link: None, kind: CurveKind::Spline { pts, control: false, periodic, .. }, .. }) => (pts.clone(), *periodic, id.clone()),
             Some(_) => return Err(SketchError::Invalid("tangent handles require a fit spline".into())),
             None => return Err(SketchError::Invalid("unknown spline".into())),
         };
-        if !existing.is_empty() {
+        self.spline_handles_allowed(&spline_id)?;
+        self.add_spline_derivative_rows_in_place(curve, None)?;
+        let handles: Vec<usize> = match self.curves.get(curve).map(|curve| &curve.kind) {
+            Some(CurveKind::Spline { handles, .. }) => handles.iter().filter_map(|row| row.first().copied()).collect(),
+            _ => return Err(SketchError::Invalid("the fit-point spline disappeared".into())),
+        };
+        let count = if periodic { points.len().saturating_sub(1) } else { points.len() };
+        if handles.len() != count {
+            return Err(SketchError::Invalid("the spline's tangent rows are incomplete".into()));
+        }
+        let helper_count = self.curves.iter().filter(|candidate| candidate.spline_handle_of.as_deref() == Some(spline_id.as_str())).count();
+        if helper_count == count {
             return Ok(());
         }
-        self.spline_handles_allowed(&spline_id)?;
-        let count = if periodic { points.len().saturating_sub(1) } else { points.len() };
-        if self.points.len().saturating_add(count) > crate::limits::max_points()
-            || self.curves.len().saturating_add(count) > crate::limits::max_curves()
-        {
-            return Err(SketchError::TooLarge);
-        }
-        let fit_points: Vec<Vec2> = points
-            .iter()
-            .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline point".into())))
-            .collect::<Result<_>>()?;
-        let handle_positions = crate::curves::fit_tangent_handles(&fit_points, periodic)?;
-        let mut handles = Vec::with_capacity(count);
-        for position in handle_positions {
-            handles.push(self.add_point(position, None)?);
-        }
-        if let Some(CurveKind::Spline { handles: target, .. }) = self.curves.get_mut(curve).map(|curve| &mut curve.kind) {
-            *target = handles.clone();
+        if helper_count != 0 || self.curves.len().saturating_add(count) > crate::limits::max_curves() {
+            return Err(SketchError::Invalid("the spline's tangent guides are incomplete".into()));
         }
         for (index, (point, handle)) in points.iter().take(count).zip(handles).enumerate() {
             let (start, end) = if !periodic && index + 1 == points.len() { (handle, *point) } else { (*point, handle) };
@@ -3024,18 +3772,11 @@ impl Sketch {
         Ok(())
     }
 
-    /// Discard damaged tangent data on load while keeping points and remapping constraints.
+    /// Discard damaged tangent guide lines on load while retaining derivative rows and point IDs.
     pub fn discard_spline_handles_on_load(&mut self, id: &str) {
         let removed: Vec<_> =
             self.curves.iter().enumerate().filter(|(_, curve)| curve.spline_handle_of.as_deref() == Some(id)).map(|(index, _)| index).collect();
         self.drop_curves(&removed);
-        for curve in &mut self.curves {
-            if curve.id == id
-                && let CurveKind::Spline { handles, .. } = &mut curve.kind
-            {
-                handles.clear();
-            }
-        }
     }
 
     /// Refuse malformed persisted spline guides before they reach sketch evaluation.
@@ -3052,66 +3793,125 @@ impl Sketch {
             }
         }
         for spline in &self.curves {
-            let CurveKind::Spline { pts, control, periodic, handles, .. } = &spline.kind else { continue };
+            let CurveKind::Spline { pts, control, degree, periodic, handles, .. } = &spline.kind else {
+                if spline.fit_parameters.is_some() {
+                    return Err(SketchError::Invalid("only a fit-point spline can store parameter values".into()));
+                }
+                continue;
+            };
+            let fit_parameters = &spline.fit_parameters;
             let helper_lines = helper_lines_by_parent.get(spline.id.as_str()).map_or(&[][..], Vec::as_slice);
-            if *control && !helper_lines.is_empty() {
-                work = work.saturating_add(pts.len()).saturating_add(helper_lines.len());
-                if work > 1_000_000 || !handles.is_empty() {
-                    return Err(SketchError::Invalid("invalid spline control polygon".into()));
+            if *control {
+                if !handles.is_empty() || fit_parameters.is_some() {
+                    return Err(SketchError::Invalid("a control spline cannot have fit-point derivative handles".into()));
                 }
-                let undirected = |(a, b): (usize, usize)| (a.min(b), a.max(b));
-                let mut expected: Vec<_> = control_polygon_sides(pts, *periodic).map(undirected).collect();
-                let mut actual: Vec<_> = helper_lines
-                    .iter()
-                    .filter_map(|line| match line.kind {
-                        CurveKind::Line { a, b } if line.construction && !line.centerline && !line.infinite && a != b => Some(undirected((a, b))),
-                        _ => None,
-                    })
-                    .collect();
-                expected.sort_unstable();
-                actual.sort_unstable();
-                if actual != expected || actual.len() != helper_lines.len() {
-                    return Err(SketchError::Invalid("invalid spline control polygon segments".into()));
-                }
-                continue;
-            }
-            if handles.is_empty() {
                 if !helper_lines.is_empty() {
-                    return Err(SketchError::Invalid("spline has tangent lines without handle points".into()));
+                    work = work.saturating_add(pts.len()).saturating_add(helper_lines.len());
+                    if work > 1_000_000 {
+                        return Err(SketchError::Invalid("invalid spline control polygon".into()));
+                    }
+                    let undirected = |(a, b): (usize, usize)| (a.min(b), a.max(b));
+                    let mut expected: Vec<_> = control_polygon_sides(pts, *periodic).map(undirected).collect();
+                    let mut actual: Vec<_> = helper_lines
+                        .iter()
+                        .filter_map(|line| match line.kind {
+                            CurveKind::Line { a, b } if line.construction && !line.centerline && !line.infinite && a != b => Some(undirected((a, b))),
+                            _ => None,
+                        })
+                        .collect();
+                    expected.sort_unstable();
+                    actual.sort_unstable();
+                    if actual != expected || actual.len() != helper_lines.len() {
+                        return Err(SketchError::Invalid("invalid spline control polygon segments".into()));
+                    }
                 }
                 continue;
             }
-            let count = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
-            work = work.saturating_add(count).saturating_add(pts.len());
-            if work > 1_000_000 || *control || handles.len() != count || helper_lines.len() != count {
-                return Err(SketchError::Invalid("invalid spline tangent handle count".into()));
+
+            let order_count = usize::from(degree.saturating_sub(1)) / 2;
+            let expected_count = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
+            let handle_ids: Vec<usize> = handles.iter().flatten().copied().collect();
+            let legacy_cubic = *degree == 3 && fit_parameters.is_none();
+            if legacy_cubic && spline.differentiability.is_some() {
+                return Err(SketchError::Invalid("an unparameterized cubic fit spline cannot store differentiability".into()));
             }
-            let helper_points: std::collections::BTreeSet<(usize, usize)> = helper_lines
-                .iter()
-                .filter(|line| line.construction)
-                .filter_map(|line| match line.kind {
-                    CurveKind::Line { a, b } => Some((a.min(b), a.max(b))),
-                    _ => None,
+            if legacy_cubic && handles.is_empty() {
+                if !helper_lines.is_empty() {
+                    return Err(SketchError::Invalid("invalid spline tangent construction lines".into()));
+                }
+                continue;
+            }
+            work = work.saturating_add(pts.len()).saturating_add(handle_ids.len()).saturating_add(helper_lines.len());
+            if work > 1_000_000
+                || handles.len() != expected_count
+                || handles.iter().any(|row| row.len() != order_count)
+                || fit_parameters.as_ref().is_some_and(|values| {
+                    values.len() != pts.len()
+                        || values.iter().any(|value| !value.is_finite() || value.abs() > crate::MAX_COORD)
+                        || values.iter().zip(values.iter().skip(1)).any(|(a, b)| b - a <= 1e-12)
                 })
-                .collect();
-            let fit_indices: std::collections::BTreeSet<usize> = pts.iter().copied().collect();
-            let unique: std::collections::BTreeSet<usize> = handles.iter().copied().collect();
-            if unique.len() != handles.len() || handles.iter().any(|handle| fit_indices.contains(handle)) {
-                return Err(SketchError::Invalid("invalid spline tangent handle points".into()));
+                || handle_ids.iter().any(|point| *point >= self.points.len() || pts.contains(point))
+                || handle_ids.iter().copied().collect::<std::collections::BTreeSet<_>>().len() != handle_ids.len()
+            {
+                return Err(SketchError::Invalid("invalid spline derivative handles".into()));
+            }
+            if !legacy_cubic && (fit_parameters.is_none() || spline.differentiability.is_none()) {
+                return Err(SketchError::Invalid("a polynomial fit-point spline needs parameter values and differentiability".into()));
+            }
+            let differentiability = spline.spline_differentiability();
+            let min_continuity = degree.saturating_sub(1) / 2;
+            if differentiability < min_continuity || differentiability >= *degree {
+                return Err(SketchError::Invalid("fit-point spline differentiability is outside the supported range".into()));
             }
             let fit: Vec<Vec2> = pts
                 .iter()
                 .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline point".into())))
                 .collect::<Result<_>>()?;
-            let tangent: Vec<Vec2> = handles
+            let tips: Vec<Vec<Vec2>> = handles
                 .iter()
-                .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline handle".into())))
+                .map(|row| {
+                    row.iter()
+                        .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing spline derivative handle".into())))
+                        .collect()
+                })
                 .collect::<Result<_>>()?;
-            crate::curves::fit_beziers_with_handles(&fit, &tangent, *periodic)?;
-            for (point, handle) in pts.iter().take(count).zip(handles) {
-                if !helper_points.contains(&((*point).min(*handle), (*point).max(*handle))) {
-                    return Err(SketchError::Invalid("missing spline tangent construction line".into()));
+            crate::curves::fit_point_spline_beziers_with_parameters(
+                &fit,
+                &tips,
+                *degree,
+                *periodic,
+                differentiability,
+                fit_parameters.as_deref().unwrap_or(&[]),
+            )?;
+
+            if !helper_lines.is_empty() {
+                if helper_lines.len() != expected_count {
+                    return Err(SketchError::Invalid("invalid spline tangent guide count".into()));
                 }
+                let expected: std::collections::BTreeSet<(usize, usize)> = pts
+                    .iter()
+                    .take(expected_count)
+                    .zip(handles.iter())
+                    .filter_map(|(fit, row)| row.first().map(|handle| ((*fit).min(*handle), (*fit).max(*handle))))
+                    .collect();
+                let actual: std::collections::BTreeSet<(usize, usize)> = helper_lines
+                    .iter()
+                    .filter(|line| line.construction)
+                    .filter_map(|line| match line.kind {
+                        CurveKind::Line { a, b } if !line.centerline && !line.infinite && a != b => Some((a.min(b), a.max(b))),
+                        _ => None,
+                    })
+                    .collect();
+                if actual != expected || actual.len() != helper_lines.len() {
+                    return Err(SketchError::Invalid("invalid spline tangent construction lines".into()));
+                }
+            }
+        }
+        let noneditable = self.noneditable_derivative_points();
+        for constraint in &self.constraints {
+            let (points, _) = constraint.kind.indices();
+            if points.iter().any(|point| noneditable.contains(point)) {
+                return Err(SketchError::Invalid("non-editable spline derivative points cannot be constrained".into()));
             }
         }
         for curve in &self.curves {
@@ -3146,13 +3946,6 @@ impl Sketch {
         let removed_handles: std::collections::BTreeSet<String> =
             which.iter().filter_map(|index| self.curves.get(*index)).filter_map(|curve| curve.spline_guide_owner().map(str::to_owned)).collect();
         if !removed_handles.is_empty() {
-            for curve in &mut self.curves {
-                if removed_handles.contains(&curve.id)
-                    && let CurveKind::Spline { handles, .. } = &mut curve.kind
-                {
-                    handles.clear();
-                }
-            }
             for (index, curve) in self.curves.iter().enumerate() {
                 if curve.spline_guide_owner().is_some_and(|parent| removed_handles.contains(parent)) {
                     which.push(index);
@@ -3324,7 +4117,7 @@ impl Sketch {
             .filter_map(|i| self.curves.get(*i))
             .flat_map(|c| match &c.kind {
                 _ if self.is_freeform_offset_output(&c.id) => c.kind.point_ids(),
-                CurveKind::Spline { handles, .. } => handles.clone(),
+                CurveKind::Spline { handles, .. } => handles.iter().flatten().copied().collect(),
                 _ => Vec::new(),
             })
             .collect::<std::collections::BTreeSet<_>>();

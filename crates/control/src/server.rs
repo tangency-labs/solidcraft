@@ -2105,7 +2105,11 @@ mod tests {
         let request = rx.recv_timeout(timeout).unwrap();
         client.shutdown(std::net::Shutdown::Write).unwrap();
         let mut reader = BufReader::new(client);
-        assert_eq!(reader.read_line(&mut String::new()).unwrap(), 0, "the connection closes before the app replies");
+        match reader.read_line(&mut String::new()) {
+            Ok(0) => {}
+            Err(error) if cfg!(windows) && error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            result => panic!("the connection closes before the app replies: {result:?}"),
+        }
         assert!(!request.ticket.is_cancelled());
         request.reply.send(Value::Null).unwrap();
         stop.stop();

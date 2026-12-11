@@ -7,7 +7,9 @@ use solidcore_record::brep::{Curve, Curve2};
 use solidcore_record::curve_query::{Crossing, CubicPiece, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlaneSection};
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
-use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RimError, RimPiece};
+use solidcraft_kernel_api::curves::{
+    BezierChain, EllipseArc, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery, RationalCurveRef, RimError, RimPiece,
+};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 
 use super::Solidcore;
@@ -15,6 +17,18 @@ use super::Solidcore;
 /// solidcore's refusal, in its words.
 fn refused(e: solidcore_ops::Error) -> CurveRefused {
     CurveRefused(e.to_string())
+}
+
+struct SpanHits(fit_projection::SpanHitSearch);
+
+impl FitSplineSpanHits for SpanHits {
+    fn advance(&mut self) -> FitSplineSpanProgress {
+        match self.0.advance(1) {
+            fit_projection::SpanHitProgress::Pending => FitSplineSpanProgress::Pending,
+            fit_projection::SpanHitProgress::Complete(roots) => FitSplineSpanProgress::Complete(roots),
+            fit_projection::SpanHitProgress::Unresolved(roots) => FitSplineSpanProgress::Unresolved(roots),
+        }
+    }
 }
 
 fn rim_curve(source: RationalCurveRef<'_>) -> rational_rim::Curve<'_> {
@@ -225,6 +239,118 @@ impl Curves for Solidcore {
 
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused> {
         fit_projection::fit_beziers(p, periodic).map_err(refused)
+    }
+
+    fn fit_point_spline_beziers_with_parameters(
+        &self,
+        points: &[Vec2],
+        handle_tips: &[Vec<Vec2>],
+        degree: usize,
+        continuity: usize,
+        parameters: &[f64],
+    ) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused> {
+        fit_projection::fit_point_spline_beziers_with_parameters(points, handle_tips, degree, continuity, parameters).map_err(refused)
+    }
+
+    fn fit_spline_span_hits(&self, query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused> {
+        fit_projection::fit_spline_span_hits(
+            query.points,
+            query.tips,
+            query.degree,
+            query.continuity,
+            query.parameters,
+            query.span,
+            query.bounds,
+            query.target,
+        )
+        .map(|search| search.map(|search| Box::new(SpanHits(search)) as Box<dyn FitSplineSpanHits>))
+        .map_err(refused)
+    }
+
+    fn default_fit_point_spline_handle_tips(&self, points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
+        fit_projection::default_fit_point_spline_handle_tips(points, degree).map_err(refused)
+    }
+
+    fn elevate_bezier_control_points(&self, controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::elevate_bezier_control_points(controls, target_degree).map_err(refused)
+    }
+
+    fn bezier_endpoint_derivatives(&self, controls: &[Vec2], order_count: usize, at_end: bool) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::bezier_endpoint_derivatives(controls, order_count, at_end).map_err(refused)
+    }
+
+    fn bezier_derivatives_at(&self, controls: &[Vec2], order_count: usize, parameter: f64) -> Result<Vec<Vec2>, CurveRefused> {
+        fit_projection::bezier_derivatives_at(controls, order_count, parameter).map_err(refused)
+    }
+
+    fn set_bezier_endpoint_derivatives(&self, controls: &mut [Vec2], derivatives: &[Vec2], at_end: bool) -> Result<(), CurveRefused> {
+        fit_projection::set_bezier_endpoint_derivatives(controls, derivatives, at_end).map_err(refused)
+    }
+
+    fn fit_point_derivative_tip(&self, point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused> {
+        fit_projection::fit_point_derivative_tip(point, derivative, order, at_final).map_err(refused)
+    }
+
+    fn spans_share_fit_point_handles(&self, left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused> {
+        fit_projection::spans_share_fit_point_handles(left, right, degree).map_err(refused)
+    }
+
+    fn fit_point_spline_stays_on_chord_line(&self, points: &[Vec2], tips: &[Vec<Vec2>], degree: usize, continuity: usize, span: usize) -> bool {
+        fit_projection::fit_point_spline_stays_on_chord_line(points, tips, degree, continuity, span)
+    }
+
+    fn bezier_is_forward_on_chord(&self, controls: &[Vec2]) -> bool {
+        fit_projection::bezier_is_forward_on_chord(controls)
+    }
+
+    fn fit_point_spline_cursor_refinement_step(
+        &self,
+        point: Vec2,
+        nearby_point: Vec2,
+        tangent: Vec2,
+        interval: f64,
+        nearby_interval: f64,
+        parameter: f64,
+        target: Vec2,
+        bounds: [f64; 2],
+    ) -> Option<(f64, f64)> {
+        fit_projection::fit_point_spline_cursor_refinement_step(point, nearby_point, tangent, interval, nearby_interval, parameter, target, bounds)
+    }
+
+    fn point_distance(&self, a: Vec2, b: Vec2) -> Option<f64> {
+        fit_projection::point_distance(a, b)
+    }
+
+    fn vectors_have_negative_dot(&self, a: Vec2, b: Vec2) -> Option<bool> {
+        fit_projection::vectors_have_negative_dot(a, b)
+    }
+
+    fn rotate_point_between(&self, center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+        fit_projection::rotate_point_between(center, from, to, vector)
+    }
+
+    fn fit_point_drag_apply(&self, pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_apply(pointer, offset, scale)
+    }
+
+    fn fit_point_drag_pointer(&self, point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_pointer(point, offset, scale)
+    }
+
+    fn fit_point_drag_offset(&self, point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_offset(point, pointer, scale)
+    }
+
+    fn fit_point_drag_delta(&self, handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2> {
+        fit_projection::fit_point_drag_delta(handle, pointer_start, pointer_now, scale)
+    }
+
+    fn osculating_circle_from_derivatives(&self, point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)> {
+        fit_projection::osculating_circle_from_derivatives(point, tangent, acceleration)
+    }
+
+    fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2> {
+        fit_projection::osculating_circle_acceleration(fit, pointer, tangent, current_acceleration)
     }
 
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused> {

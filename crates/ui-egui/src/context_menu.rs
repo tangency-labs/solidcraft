@@ -2663,7 +2663,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             .is_some_and(|c| matches!(c.kind, CurveKind::Spline { control: false, .. }))
         && let Some(at) = menu_sketch_point(app, &ss.plane)
     {
-        v.push(cmd(app, "sketch.spline.insert_point", "Add Spline Point").with(json!({"curve": curve, "at": [at.x, at.y]})));
+        v.push(cmd(app, "sketch.spline.insert_point", "Insert Fit Point").with(json!({"curve": curve, "at": [at.x, at.y]})));
     }
     // #8224: any spline of the sketch's own runs the other way.
     if let [curve] = curves.as_slice()
@@ -2674,6 +2674,127 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             .is_some_and(|c| matches!(c.kind, CurveKind::Spline { .. }) && c.link.is_none())
     {
         v.push(cmd(app, "sketch.spline.reverse", "Reverse Spline Direction").with(json!({ "curve": curve })));
+    }
+    // Any unlinked open spline with exact polynomial spans can be materialized as independent
+    // degree-five fit spans without changing its shape.
+    if let [curve] = curves.as_slice()
+        && let Some(index) = ss.sketch.curve_index(curve)
+        && let Some(source) = ss.sketch.curves.get(index)
+        && source.link.is_none()
+        && ss.sketch.offset_distance(curve).is_none()
+        && matches!(&source.kind, CurveKind::Spline { periodic: false, .. })
+        && !matches!(&source.kind, CurveKind::Spline { control: false, .. })
+        && ss.sketch.exact_segs(index).is_some_and(|segments| {
+            !segments.is_empty()
+                && segments.iter().all(|segment| match segment {
+                    solidcraft_kernel::api::Seg2::Line { .. } => true,
+                    solidcraft_kernel::api::Seg2::Cubic { .. } => true,
+                    solidcraft_kernel::api::Seg2::Bezier { n, .. } => *n <= solidcraft_kernel::api::MAX_BEZIER_DEGREE as u8,
+                    _ => false,
+                })
+        })
+    {
+        v.push(cmd(app, "sketch.spline.convert_to_fit_point", tr!(app, "cmd.sketch.spline.convert_to_fit_point")).with(json!({ "curve": curve })));
+    }
+    if let [curve] = curves.as_slice()
+        && let Some(index) = ss.sketch.curve_index(curve)
+        && let Some(source) = ss.sketch.curves.get(index)
+        && source.is_chord_scaled_cubic_fit_point_spline()
+        && source.link.is_none()
+        && !source.fixed
+        && ss.sketch.offset_distance(curve).is_none()
+        && !ss.sketch.freeform_offsets.iter().any(|offset| offset.source == curve.as_str() || offset.output == curve.as_str())
+        && !ss.sketch.offsets.iter().any(|offset| offset.owns_output(curve))
+        && !ss.sketch.patterns.iter().any(|pattern| pattern.contains(curve))
+        && matches!(&source.kind, CurveKind::Spline { periodic: false, .. })
+    {
+        v.push(cmd(app, "sketch.spline.convert_to_polynomial", tr!(app, "cmd.sketch.spline.convert_to_polynomial")).with(json!({ "curve": curve })));
+    }
+    let degree_change_selection: Option<Vec<(String, u8)>> = (!curves.is_empty())
+        .then(|| {
+            curves
+                .iter()
+                .map(|id| {
+                    let curve = ss.sketch.curve_index(id).and_then(|index| ss.sketch.curves.get(index))?;
+                    if curve.link.is_some()
+                        || ss.sketch.offset_distance(id).is_some()
+                        || ss.sketch.patterns.iter().any(|pattern| pattern.contains(id))
+                    {
+                        return None;
+                    }
+                    match &curve.kind {
+                        CurveKind::Spline { control: false, periodic: false, degree, .. }
+                            if matches!(*degree, 3 | 5 | 7 | 9) && curve.is_polynomial_fit_point_spline() =>
+                        {
+                            Some((id.clone(), *degree))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    if let Some(selected) = degree_change_selection.clone() {
+        let mut options = Vec::new();
+        for (degree, lossy_key) in [
+            (3u8, "ui.sketch_spline_degree_3_lossy"),
+            (5, "ui.sketch_spline_degree_5_lossy"),
+            (7, "ui.sketch_spline_degree_7_lossy"),
+            (9, "ui.sketch_spline_degree_9_lossy"),
+        ] {
+            if selected.iter().all(|(_, current)| *current == degree) {
+                continue;
+            }
+            let label = app.tr_by_id(lossy_key);
+            options.push(
+                cmd(app, "sketch.spline.change_degree", label)
+                    .with(json!({ "curves": selected.iter().map(|(id, _)| id).collect::<Vec<_>>(), "degree": degree })),
+            );
+        }
+        v.push(group(tr!(app, "ui.sketch_spline_change_degree"), "spline", options));
+    }
+    let differentiability_selection: Option<Vec<(String, u8, u8)>> = (!curves.is_empty())
+        .then(|| {
+            curves
+                .iter()
+                .map(|id| {
+                    let curve = ss.sketch.curve_index(id).and_then(|index| ss.sketch.curves.get(index))?;
+                    if curve.link.is_some()
+                        || ss.sketch.offset_distance(id).is_some()
+                        || ss.sketch.patterns.iter().any(|pattern| pattern.contains(id))
+                    {
+                        return None;
+                    }
+                    match &curve.kind {
+                        CurveKind::Spline { control: false, periodic: false, degree, .. }
+                            if matches!(*degree, 3 | 5 | 7 | 9) && curve.is_polynomial_fit_point_spline() =>
+                        {
+                            Some((id.clone(), *degree, curve.spline_differentiability()))
+                        }
+                        _ => None,
+                    }
+                })
+                .collect::<Option<Vec<_>>>()
+        })
+        .flatten();
+    if let Some(selected) = differentiability_selection {
+        let mut options = Vec::new();
+        for differentiability in 1u8..=8 {
+            let valid_for_all =
+                selected.iter().all(|(_, degree, _)| differentiability >= degree.saturating_sub(1) / 2 && differentiability < *degree);
+            if !valid_for_all || selected.iter().all(|(_, _, current)| *current == differentiability) {
+                continue;
+            }
+            let key = format!("ui.sketch_spline_differentiability_{differentiability}");
+            let label = app.tr_by_id(&key);
+            options.push(cmd(app, "sketch.spline.change_differentiability", label).with(json!({
+                "curves": selected.iter().map(|(id, _, _)| id).collect::<Vec<_>>(),
+                "differentiability": differentiability
+            })));
+        }
+        if !options.is_empty() {
+            v.push(group(tr!(app, "ui.sketch_spline_change_differentiability"), "spline", options));
+        }
     }
     if let [curve] = curves.as_slice()
         && ss
@@ -2690,11 +2811,42 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let [curve] = curves.as_slice()
         && let Some(c) = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i))
         && let Some(spline) = match &c.kind {
-            CurveKind::Spline { handles, .. } if !handles.is_empty() => Some(c.id.clone()),
+            CurveKind::Spline { .. } if ss.sketch.curves.iter().any(|guide| guide.spline_handle_of.as_deref() == Some(c.id.as_str())) => {
+                Some(c.id.clone())
+            }
             _ => c.spline_handle_of.clone(),
         }
     {
         v.push(cmd(app, "sketch.spline.reset_handles", "Reset Tangent Handles").with(json!({ "curve": spline })));
+    }
+    // An interior fit point cuts its spline into two independently editable halves.
+    if let ([], [point]) = (curves.as_slice(), points.as_slice())
+        && let Some(fit) = ss.sketch.resolve_point(point)
+        && let [spline] = ss
+            .sketch
+            .curves
+            .iter()
+            .filter(|c| {
+                c.link.is_none()
+                    && matches!(&c.kind,
+                CurveKind::Spline { pts, control: false, degree: 3 | 5 | 7 | 9, periodic: false, .. }
+                    if pts.iter().position(|p| *p == fit).is_some_and(|i| i > 0 && i + 1 < pts.len()))
+            })
+            .collect::<Vec<_>>()
+            .as_slice()
+    {
+        v.push(cmd(app, "sketch.spline.split", tr!(app, "cmd.sketch.spline.split")).with(json!({ "curve": spline.id, "point": point })));
+    }
+    // Join the two selected splines at their shared endpoint, or find the unique pair meeting at
+    // a selected endpoint. In either case the cursor must be over that one shared endpoint.
+    if let [a, b] = curves.as_slice()
+        && let Some(point) = menu_shared_spline_endpoint(app, &ss.sketch, &ss.plane, a, b)
+    {
+        v.push(cmd(app, "sketch.spline.join", tr!(app, "cmd.sketch.spline.join")).with(json!({ "a": a, "b": b, "point": point })));
+    } else if let ([], [selected_point]) = (curves.as_slice(), points.as_slice())
+        && let Some((a, b, point)) = menu_splines_at_selected_endpoint(app, &ss.sketch, &ss.plane, selected_point)
+    {
+        v.push(cmd(app, "sketch.spline.join", tr!(app, "cmd.sketch.spline.join")).with(json!({ "a": a, "b": b, "point": point })));
     }
     // #10783: a point of one spline of the sketch's own, alone, comes out of that spline.
     if let ([], [point]) = (curves.as_slice(), points.as_slice())
@@ -2867,6 +3019,76 @@ fn menu_sketch_point(app: &SolveApp, plane: &cad_values::Plane) -> Option<cad_va
     let proj = crate::viewport::projection(app, app.viewport.rect?);
     let (o, d) = proj.ray(at);
     Some(plane.to_local(plane.intersect_ray(o, d)?))
+}
+
+fn menu_shared_spline_endpoint(
+    app: &SolveApp,
+    sketch: &solidcraft_engine::sketch::Sketch,
+    plane: &solidcraft_kernel::api::Plane,
+    a: &str,
+    b: &str,
+) -> Option<String> {
+    let (cursor, _) = app.menu.opened?;
+    let projection = crate::viewport::projection(app, app.viewport.rect?);
+    let a = sketch.curve_index(a).and_then(|index| sketch.curves.get(index))?;
+    let b = sketch.curve_index(b).and_then(|index| sketch.curves.get(index))?;
+    if a.link.is_some()
+        || b.link.is_some()
+        || sketch.offset_distance(&a.id).is_some()
+        || sketch.offset_distance(&b.id).is_some()
+        || a.construction != b.construction
+        || !matches!(&a.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. })
+        || !matches!(&b.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. })
+    {
+        return None;
+    }
+    let (a0, a1) = a.kind.ends()?;
+    let (b0, b1) = b.kind.ends()?;
+    let mut shared = Vec::new();
+    for first in [a0, a1] {
+        for second in [b0, b1] {
+            let (Some(first_at), Some(second_at)) = (sketch.point(first), sketch.point(second)) else { continue };
+            if !solidcraft_kernel::curves::ordered_nearby_points(&[first_at], &[second_at], 1e-6, 4).unwrap_or(false) {
+                continue;
+            }
+            shared.push((first, first_at));
+        }
+    }
+    let [(point, at)] = shared.as_slice() else { return None };
+    let screen = projection.to_screen(plane.to_world(*at))?;
+    let screen = solidcraft_kernel::api::Vec2::new(f64::from(screen.x), f64::from(screen.y));
+    let cursor = solidcraft_kernel::api::Vec2::new(f64::from(cursor.x), f64::from(cursor.y));
+    solidcraft_kernel::curves::point_distance(screen, cursor)
+        .is_some_and(|distance| distance <= 8.0)
+        .then(|| sketch.points.get(*point).map(|point| point.id.clone()))
+        .flatten()
+}
+
+/// The unique pair of open splines meeting at a selected point, when the cursor is over their
+/// single shared endpoint. Any third spline endpoint at that point makes the choice ambiguous.
+fn menu_splines_at_selected_endpoint(
+    app: &SolveApp,
+    sketch: &solidcraft_engine::sketch::Sketch,
+    plane: &solidcraft_kernel::api::Plane,
+    selected_point: &str,
+) -> Option<(String, String, String)> {
+    let selected = sketch.resolve_point(selected_point)?;
+    let at = sketch.point(selected)?;
+    let mut candidates = Vec::new();
+    for curve in &sketch.curves {
+        if !matches!(&curve.kind, solidcraft_engine::sketch::CurveKind::Spline { periodic: false, .. }) {
+            continue;
+        }
+        let Some((start, end)) = curve.kind.ends() else { continue };
+        if [start, end].into_iter().any(|point| {
+            sketch.point(point).is_some_and(|position| solidcraft_kernel::curves::ordered_nearby_points(&[position], &[at], 1e-6, 4).unwrap_or(false))
+        }) {
+            candidates.push(curve.id.as_str());
+        }
+    }
+    let [a, b] = candidates.as_slice() else { return None };
+    let point = menu_shared_spline_endpoint(app, sketch, plane, a, b)?;
+    Some((a.to_string(), b.to_string(), point))
 }
 
 /// Insert Design's list (#8570): each design open in another tab, inserted with one click (its
@@ -4803,7 +5025,7 @@ mod tests {
         h.app.run("sketch.trim", json!({"curve":edge,"at":[cut.x,cut.y]})).unwrap();
     }
 
-    /// #6533: a right-click on a fit point spline offers Add Spline Point at the clicked spot, and
+    /// #6533: a right-click on a fit point spline offers Insert Fit Point at the clicked spot, and
     /// the item puts a fit point there. A control point spline is not offered it. Every spline is
     /// offered Reverse Spline Direction (#8224), which runs it the other way.
     #[test]
@@ -4860,8 +5082,8 @@ mod tests {
         h.step(&json!({"click":{"world":[at.x,at.y,0]},"button":"right"})).unwrap();
         assert_eq!(h.app.session.selection, vec![Sel::SketchCurve { id: fit.clone(), sketch: None }]);
         let menu = items(&h.app, &Target::Viewport);
-        let item = menu.iter().find(|item| item.id == "sketch.spline.insert_point").expect("a fit spline offers Add Spline Point");
-        assert_eq!(item.label, "Add Spline Point");
+        let item = menu.iter().find(|item| item.id == "sketch.spline.insert_point").expect("a fit spline offers Insert Fit Point");
+        assert_eq!(item.label, "Insert Fit Point");
         assert!(item.enabled);
         let p = item.params.clone().unwrap();
         assert_eq!(p["curve"], json!(fit));

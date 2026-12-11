@@ -12,7 +12,9 @@ use solidcraft_kernel_api::record::brep::{Curve, Curve2};
 use solidcraft_kernel_api::record::projection::PlanarSpline;
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2};
 
-pub use solidcraft_kernel_api::curves::{BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, RimError};
+pub use solidcraft_kernel_api::curves::{
+    BezierChain, CurveAt, CurveOrder, CurveRefused, CurveSample, EllipseArc, FitSplineSpanHits, FitSplineSpanProgress, FitSplineSpanQuery, RimError,
+};
 pub use solidcraft_kernel_api::record::curve_query::{
     Crossing, CubicPiece, CubicStanding, CurvePoint, CurveRayPoint, FitSplineBounds, PlanarBsplineClosest, PlanePart, PlaneSection,
 };
@@ -22,6 +24,16 @@ use crate::stub::NO_KERNEL;
 use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
+
+/// Isolate the parameter intervals of a fit spline span that can pass through a point.
+pub fn fit_spline_span_hits(query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_spline_span_hits(query),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
 
 /// A certified upper bound on the gap between two complete fitted rims, each its pieces in order:
 /// a rational restriction and the interval of the rim it covers. Each flag reverses the
@@ -336,6 +348,216 @@ pub fn fit_beziers(p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRe
         Which::Solidcore => Solidcore.fit_beziers(p, periodic),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn fit_point_spline_beziers_with_parameters(
+    points: &[Vec2],
+    handle_tips: &[Vec<Vec2>],
+    degree: usize,
+    continuity: usize,
+    parameters: &[f64],
+) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_spline_beziers_with_parameters(points, handle_tips, degree, continuity, parameters),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn default_fit_point_spline_handle_tips(points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.default_fit_point_spline_handle_tips(points, degree),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn elevate_bezier_control_points(controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.elevate_bezier_control_points(controls, target_degree),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn bezier_endpoint_derivatives(controls: &[Vec2], order_count: usize, at_end: bool) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.bezier_endpoint_derivatives(controls, order_count, at_end),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn bezier_derivatives_at(controls: &[Vec2], order_count: usize, parameter: f64) -> Result<Vec<Vec2>, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.bezier_derivatives_at(controls, order_count, parameter),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn set_bezier_endpoint_derivatives(controls: &mut [Vec2], derivatives: &[Vec2], at_end: bool) -> Result<(), CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.set_bezier_endpoint_derivatives(controls, derivatives, at_end),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+pub fn fit_point_derivative_tip(point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_derivative_tip(point, derivative, order, at_final),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Whether adjacent Bezier spans can share one fit-point derivative handle row.
+pub fn spans_share_fit_point_handles(left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.spans_share_fit_point_handles(left, right, degree),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(CurveRefused(NO_KERNEL.into())),
+    }
+}
+
+/// Whether a fit spline's points and visible derivative tips lie on one span's endpoint chord.
+pub fn fit_point_spline_stays_on_chord_line(points: &[Vec2], tips: &[Vec<Vec2>], degree: usize, continuity: usize, span: usize) -> bool {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_spline_stays_on_chord_line(points, tips, degree, continuity, span),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => false,
+    }
+}
+
+/// Whether polynomial Bezier controls stay on their endpoint chord and travel forward.
+pub fn bezier_is_forward_on_chord(controls: &[Vec2]) -> bool {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.bezier_is_forward_on_chord(controls),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => false,
+    }
+}
+
+/// One bounded Newton refinement for a fit-spline interval and local Bezier parameter.
+pub fn fit_point_spline_cursor_refinement_step(
+    point: Vec2,
+    nearby_point: Vec2,
+    tangent: Vec2,
+    interval: f64,
+    nearby_interval: f64,
+    parameter: f64,
+    target: Vec2,
+    bounds: [f64; 2],
+) -> Option<(f64, f64)> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            Solidcore.fit_point_spline_cursor_refinement_step(point, nearby_point, tangent, interval, nearby_interval, parameter, target, bounds)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Distance between two finite planar points.
+pub fn point_distance(a: Vec2, b: Vec2) -> Option<f64> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.point_distance(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Whether two finite vectors point to opposite sides of a line through their origin.
+pub fn vectors_have_negative_dot(a: Vec2, b: Vec2) -> Option<bool> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.vectors_have_negative_dot(a, b),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Rotate `vector` from `from` toward `to` around `center`, preserving its length.
+pub fn rotate_point_between(center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.rotate_point_between(center, from, to, vector),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Map a sketch pointer to the dragged point under the mirrored tangent scale and offset.
+pub fn fit_point_drag_apply(pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_drag_apply(pointer, offset, scale),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Map a dragged point back to the sketch pointer under the mirrored tangent scale and offset.
+pub fn fit_point_drag_pointer(point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_drag_pointer(point, offset, scale),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Offset that maps a pointer to an existing point under an axis-aligned mirror scale.
+pub fn fit_point_drag_offset(point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_drag_offset(point, pointer, scale),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Move a dragged handle by a scaled pointer delta.
+pub fn fit_point_drag_delta(handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.fit_point_drag_delta(handle, pointer_start, pointer_now, scale),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// The centre and radius of the osculating circle from a point and its first two derivatives.
+pub fn osculating_circle_from_derivatives(point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.osculating_circle_from_derivatives(point, tangent, acceleration),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
+    }
+}
+
+/// Acceleration at `fit` for the osculating circle through `pointer`.
+pub fn osculating_circle_acceleration(fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2> {
+    match which(OpKind::Curves) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.osculating_circle_acceleration(fit, pointer, tangent, current_acceleration),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => None,
     }
 }
 

@@ -1351,7 +1351,7 @@ type BezierDefinition = (u8, Vec<(u64, u64)>);
 /// modes can depend on knots, weights or handles; multi-span conversion can round differently
 /// on reversal. Keep those unchanged, and never infer duplicates from sampled chords.
 fn bezier_definition(sk: &Sketch, kind: &CurveKind) -> Option<BezierDefinition> {
-    let CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles } = kind else { return None };
+    let CurveKind::Spline { pts, control: true, degree, periodic: false, nurbs: None, handles, .. } = kind else { return None };
     if !handles.is_empty() || !(1..=MAX_BEZIER_DEGREE).contains(&usize::from(*degree)) || pts.len() != usize::from(*degree) + 1 {
         return None;
     }

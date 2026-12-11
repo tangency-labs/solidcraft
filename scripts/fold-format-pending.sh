@@ -10,6 +10,8 @@
 set -euo pipefail
 
 root=$(git rev-parse --show-toplevel)
+# Git for Windows reports a Windows path; the Unix tools below need its POSIX form.
+if command -v cygpath >/dev/null 2>&1; then root=$(cygpath -u "$root"); fi
 families=$(grep -o 'Family { folder: "[^"]*", base: [0-9]*' "$root/crates/doc/build.rs" | sed 's/.*folder: "\([^"]*\)", base: \([0-9]*\)/\1 \2/' || true)
 [ -n "$families" ] || { echo "FAMILIES not found in crates/doc/build.rs" >&2; exit 1; }
 

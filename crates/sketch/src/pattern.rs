@@ -357,6 +357,7 @@ impl Sketch {
         if center_id.is_some() && center.is_none() {
             return Err(SketchError::Invalid("the center belongs to an instance removed by this edit".into()));
         }
+        let noneditable_derivatives = self.noneditable_derivative_points();
         for (index, angle, offset) in slots {
             let (base_offset, directions) = linear_displacement(self, &kind, index, offset);
             let c = center.and_then(|i| self.point(i)).unwrap_or(Vec2::ZERO);
@@ -412,6 +413,9 @@ impl Sketch {
                 let (made, map) = copy_through(self, &cs, &ps, &transform)?;
                 let mut cons = Vec::new();
                 for (p, q) in &map {
+                    if noneditable_derivatives.contains(p) {
+                        continue;
+                    }
                     cons.push(
                         self.add_constraint(ConstraintKind::PatternPoint { p: *p, q: *q, center, angle, offset: base_offset, directions }, None)?,
                     );
@@ -528,10 +532,22 @@ impl Sketch {
         });
     }
 
-    /// Conic rho is an authored shape parameter rather than a solver unknown. Like its
-    /// defining points, the copies follow the seed's shape when that parameter is edited.
+    /// Authored spline parameters and conic/arc shapes follow the seed geometry. These values
+    /// are not solver unknowns, so their copies must be synchronized before each solve.
     pub(crate) fn refresh_pattern_shapes(&mut self) {
-        if self.patterns.is_empty() || !self.curves.iter().any(|c| matches!(c.kind, CurveKind::Conic { .. } | CurveKind::Arc { .. })) {
+        if self.patterns.is_empty() {
+            return;
+        }
+        let pattern_entities: std::collections::HashSet<&str> =
+            self.patterns.iter().flat_map(|pattern| pattern.entities.iter().map(String::as_str)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let follows_spline_parameters = self.curves.iter().any(|curve| {
+            seen.insert(curve.id.as_str())
+                && pattern_entities.contains(curve.id.as_str())
+                && matches!(curve.kind, CurveKind::Spline { control: false, .. })
+                && curve.fit_parameters.is_some()
+        });
+        if !(follows_spline_parameters || self.curves.iter().any(|curve| matches!(curve.kind, CurveKind::Conic { .. } | CurveKind::Arc { .. }))) {
             return;
         }
         // This runs before every solve, drag frames included. Ids resolve through maps built
@@ -563,6 +579,13 @@ impl Sketch {
                         }
                     }
                     let Some(source) = self.curves.get(*seed).cloned() else { continue };
+                    if matches!(source.kind, CurveKind::Spline { control: false, .. })
+                        && let Some(copy) = *copy
+                        && let Some(target) = self.curves.get_mut(copy)
+                        && matches!(target.kind, CurveKind::Spline { control: false, .. })
+                    {
+                        target.fit_parameters.clone_from(&source.fit_parameters);
+                    }
                     if let CurveKind::Arc { c, a, b } = source.kind {
                         let mapped = |p: usize| {
                             self.points
@@ -808,6 +831,8 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
             infinite,
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
+            differentiability: cu.differentiability,
+            fit_parameters: cu.fit_parameters.clone(),
             cut_from: None,
         });
     }
@@ -1103,5 +1128,99 @@ impl Sketch {
         let slot = if second { [0, 1] } else { [1, 0] };
         let (seed, copy) = pattern.instances.iter().find(|i| i.index == slot)?.points.first()?;
         Some((self.point(self.resolve_point(seed)?)?, self.point(self.resolve_point(copy)?)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fit_spline(sketch: &mut Sketch, differentiability: u8) -> usize {
+        let points =
+            [(0.0, 0.0), (10.0, 4.0), (20.0, -3.0), (30.0, 0.0)].into_iter().map(|(x, y)| sketch.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let curve = sketch
+            .add_curve(CurveKind::Spline { pts: points, control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        sketch.curves[curve].differentiability = Some(differentiability);
+        sketch.refresh_spline_derivative_cache().unwrap();
+        sketch.validate_spline_handles().unwrap();
+        curve
+    }
+
+    fn rectangular(count: usize) -> SketchPatternKind {
+        SketchPatternKind::Rectangular {
+            dir: Vec2::X,
+            dir2: None,
+            direction: None,
+            direction2: None,
+            count,
+            spacing: 40.0,
+            count2: 1,
+            spacing2: 0.0,
+            alignment: PatternAlignment::Right,
+            alignment2: PatternAlignment::Right,
+            reversed: false,
+            reversed2: false,
+            row: Box::new(SketchPatternRow::default()),
+            row2: Box::new(SketchPatternRow::default()),
+        }
+    }
+
+    fn add_pattern(sketch: &mut Sketch, curve: usize, kind: SketchPatternKind) {
+        let id = sketch.fresh("pat").unwrap();
+        let entity = sketch.curves[curve].id.clone();
+        sketch.patterns.push(SketchPattern {
+            id,
+            entities: vec![entity],
+            kind: kind.clone(),
+            count_expression: None,
+            instances: Vec::new(),
+            expressions: Default::default(),
+        });
+        sketch.update_pattern(0, kind).unwrap();
+    }
+
+    #[test]
+    fn pattern_copies_keep_solver_owned_derivatives_without_relations() {
+        let mut sketch = Sketch::new();
+        let seed = fit_spline(&mut sketch, 3);
+        add_pattern(&mut sketch, seed, rectangular(2));
+
+        let noneditable = sketch.noneditable_derivative_points();
+        assert!(!noneditable.is_empty(), "the C3 quintic has solver-owned middle second derivatives");
+        assert!(sketch.patterns[0].instances[0].curves.iter().any(|id| {
+            sketch.curve_index(id).is_some_and(|index| matches!(&sketch.curves[index].kind, CurveKind::Spline { handles, .. } if !handles.is_empty()))
+        }));
+        for constraint in &sketch.constraints {
+            if matches!(constraint.kind, ConstraintKind::PatternPoint { .. }) {
+                let (points, _) = constraint.kind.indices();
+                assert!(points.iter().all(|point| !noneditable.contains(point)), "{constraint:?} constrains a solver-owned derivative");
+            }
+        }
+        sketch.validate_spline_handles().unwrap();
+        sketch.validate_patterns().unwrap();
+    }
+
+    #[test]
+    fn fit_parameter_edits_update_existing_and_new_pattern_copies() {
+        let mut sketch = Sketch::new();
+        let seed = fit_spline(&mut sketch, 2);
+        add_pattern(&mut sketch, seed, rectangular(2));
+        let seed_id = sketch.curves[seed].id.clone();
+
+        sketch.set_fit_point_span_parameter_interval(seed, 0, 2.0).unwrap();
+        let expected = sketch.curves[seed].fit_parameters.clone().expect("the spline parameters");
+        assert_eq!(expected.as_slice(), &[0.0, 2.0, 3.0, 4.0]);
+        let first_copy = sketch.patterns[0].instances[0].curves[0].clone();
+        let first = sketch.curve_index(&first_copy).expect("the existing pattern copy");
+        assert_eq!(sketch.curves[first].fit_parameters.as_ref(), Some(&expected));
+
+        sketch.update_pattern(0, rectangular(3)).unwrap();
+        for instance in &sketch.patterns[0].instances {
+            let copy_id = instance.curves.first().expect("a copied spline");
+            let copy = sketch.curve_index(copy_id).expect("the copied spline still exists");
+            assert_eq!(sketch.curves[copy].fit_parameters.as_ref(), Some(&expected));
+        }
+        assert_eq!(sketch.curve_index(&seed_id), Some(seed));
     }
 }

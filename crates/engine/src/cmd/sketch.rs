@@ -448,7 +448,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DRAG_CONTRACT)
         .output(output_schema_for::<DragResult>)
         .params(
-        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
+        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). `fixed?`: [point ids] adds sketch points to the points held in place during each drag frame. Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
     ),
     CommandSpec::new("sketch.drag_end", "End Sketch Drag", crate::checked!("sketch.drag_end", drag_end))
         .icon("sketch_move")
@@ -1462,6 +1462,17 @@ fn curve_or_axis(sk: &mut Sketch, id: &str) -> Result<Option<usize>> {
 pub(super) fn point_ref(sk: &Sketch, v: Option<&Value>, cmd: &str, what: &str) -> Result<usize> {
     let id = v.and_then(Value::as_str).ok_or_else(|| bad(cmd, format!("`{what}` must be a point reference")))?;
     sk.resolve_point(id).ok_or_else(|| bad(cmd, format!("unknown sketch point `{id}`")))
+}
+
+fn fixed_points(sk: &Sketch, params: &Value, cmd: &str) -> Result<Vec<usize>> {
+    let Some(value) = params.get("fixed") else { return Ok(Vec::new()) };
+    let ids = match value {
+        Value::Null => return Ok(Vec::new()),
+        Value::Array(ids) if ids.len() <= sk.points.len() => ids,
+        Value::Array(_) => return Err(bad(cmd, "`fixed` lists more points than the sketch has")),
+        _ => return Err(bad(cmd, "`fixed` must be a list of sketch point ids")),
+    };
+    ids.iter().map(|id| point_ref(sk, Some(id), cmd, "fixed")).collect()
 }
 
 pub(super) fn ids_of(sk: &Sketch, curves: &[usize]) -> Vec<String> {
@@ -6914,7 +6925,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
         // shared sheet receiver publishes one drawing-local undo step.
         let (_, report) = edit(s, p, cmd, false, |sk, _| {
             let q = point_ref(sk, p.get("point"), cmd, "point")?;
-            let _ = drag_entity(sk, Ent::Point(q), &[], to, to, false, None);
+            let _ = drag_entity(sk, Ent::Point(q), &[], &[], to, to, false, None);
             Ok(())
         })?;
         return Ok(json!({"sketch": report}));
@@ -6924,7 +6935,7 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let last = state.as_ref().and_then(|state| state.sketch(id));
     let (_, rep) = edit_solved(s, id, false, Analysis::Freedom, |sk, _| {
         let q = point_ref(sk, p.get("point"), cmd, "point")?;
-        Ok(((), drag_entity(sk, Ent::Point(q), &[], to, to, false, last).1.solve_again()))
+        Ok(((), drag_entity(sk, Ent::Point(q), &[], &[], to, to, false, last).1.solve_again()))
     })?;
     reply(cmd, MovePointResult { sketch: rep.as_ref().map(solve_info), param_warnings: Vec::new() })
 }
@@ -6990,7 +7001,7 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut left = Left::Unsolved;
         for (q, to) in &picked {
-            left = drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1.solve_again();
+            left = drag_entity(sk, Ent::Point(*q), &[], &[], *to, *to, false, last).1.solve_again();
         }
         Ok((picked, left))
     })?;
@@ -7043,7 +7054,8 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
                     .collect::<Result<Vec<_>>>()?,
                 _ => return Err(bad(cmd, "with must be a bounded list of sketch point or curve ids")),
             };
-            let (out, _) = drag_entity(sk, entity, &companions, from, to, false, None);
+            let fixed = fixed_points(sk, p, cmd)?;
+            let (out, _) = drag_entity(sk, entity, &companions, &fixed, from, to, false, None);
             Ok(out)
         })?;
         let owner = s.drawing(cmd)?;
@@ -7075,6 +7087,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
                     .collect::<Result<Vec<_>>>()?
             }
         };
+        let fixed = fixed_points(sk, p, cmd)?;
         if let Some(link) = super::sketch_create::text_link(sk, r).map(str::to_owned) {
             let moving = sk.link_points(&link).into_iter().filter_map(|i| sk.point(i).map(|p| (i, p))).collect();
             super::sketch_create::move_text(sk, &link, to - from, 0.0, Vec2::ZERO, false)?;
@@ -7082,7 +7095,7 @@ fn drag_frame(s: &mut Session, p: &Value, live: bool) -> Result<(Value, Option<c
         }
         // The held solves work on the dimensions' current values (a solved step applies them).
         doc.apply_dimension_values(&doc.param_values().0, sk)?;
-        let (d, left) = drag_entity(sk, e, &with, from, to, live, last);
+        let (d, left) = drag_entity(sk, e, &with, &fixed, from, to, live, last);
         // A live frame's held solve is its only one; otherwise the sketch's own solve reports
         // its degrees of freedom.
         Ok((d, if live && last.is_some() { left } else { left.solve_again() }))

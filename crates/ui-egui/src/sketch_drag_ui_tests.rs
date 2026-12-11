@@ -1,6 +1,7 @@
 //! Dragging sketch geometry in the viewport: live frames re-solve the sketch only, letting go
 //! brings the model up to date in the drag's one undo step, and the grab stays on the geometry.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -180,7 +181,7 @@ fn a_four_bar_edge_follows_a_stationary_pointer_and_keeps_the_grab() {
     let b = screen(&mut h, -7.0, 11.2);
     let undo = h.app.session.undo.len();
     press_and_move(&mut h, &[a, b]);
-    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _, _)| id.as_str()), Some("crank"), "grabbed the edge, not an endpoint");
+    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _)| id.as_str()), Some("crank"), "grabbed the edge, not an endpoint");
     h.frames(8);
     let nearest = Vec2::new(-10.0, 16.0).normalized().unwrap() * 10.0;
     assert!(point(&h, "crank.end").dist(nearest) < 0.05, "{:?}", point(&h, "crank.end"));
@@ -199,7 +200,7 @@ fn a_four_bar_release_uses_the_final_pointer_position() {
     let end = screen(&mut h, -10.0, 16.0);
     press_and_move(&mut h, &[a, b]);
     h.frames(8);
-    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _, _)| id.as_str()), Some("crank.end"));
+    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _)| id.as_str()), Some("crank.end"));
     release(&mut h, end);
     let nearest = Vec2::new(-10.0, 16.0).normalized().unwrap() * 10.0;
     assert!(point(&h, "crank.end").dist(nearest) < 0.05, "release left {:?}", point(&h, "crank.end"));
@@ -212,7 +213,7 @@ fn a_four_bar_edge_grab_keeps_its_pick_offset_when_rotating() {
     let a = screen(&mut h, -7.0, 0.25);
     let b = screen(&mut h, -7.0, 11.2);
     press_and_move(&mut h, &[a, b]);
-    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _, _)| id.as_str()), Some("crank"));
+    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _)| id.as_str()), Some("crank"));
     h.frames(8);
     release(&mut h, b);
     let local = Vec2::new(0.7, -0.025);
@@ -490,7 +491,7 @@ fn a_centre_rectangles_centre_held_on_the_origin_keeps_the_rectangle_when_dragge
     let mut path = vec![a];
     path.extend(steps(a, b, 6));
     press_and_move(&mut h, &path);
-    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _, _)| id.as_str()), Some("p5"), "grabbed the centre, not the diagonal");
+    assert_eq!(h.app.viewport.point_drag.as_ref().map(|(id, _, _, _)| id.as_str()), Some("p5"), "grabbed the centre, not the diagonal");
     h.frames(4);
     release(&mut h, b);
     assert!(point(&h, "p5").len() < 1e-6, "the centre left the origin: {:?}", point(&h, "p5"));
@@ -556,7 +557,9 @@ fn a_shown_tangent_handle_is_stored_and_turned_by_a_drag() {
     let stored = |h: &Harness| {
         let sk = h.app.session.doc.sketch(sid).expect("the sketch");
         match &sk.curves[sk.curve_index("s1").unwrap()].kind {
-            solidcraft_engine::sketch::CurveKind::Spline { handles, .. } => handles.iter().map(|i| sk.points[*i].id.clone()).collect::<Vec<_>>(),
+            solidcraft_engine::sketch::CurveKind::Spline { handles, .. } => {
+                handles.iter().filter_map(|row| row.first()).map(|i| sk.points[*i].id.clone()).collect::<Vec<_>>()
+            }
             _ => panic!("a fit spline"),
         }
     };
@@ -693,7 +696,7 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
         let sk = h.app.session.doc.sketch(sid).expect("sketch");
         let spline = sk.curve_index("s1").expect("spline");
         let CurveKind::Spline { pts, handles, .. } = &sk.curves[spline].kind else { panic!("fit spline") };
-        let (fit, handle) = (pts[0], handles[0]);
+        let (fit, handle) = (pts[0], handles[0][0]);
         let line = sk
             .curves
             .iter()
@@ -709,7 +712,7 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
     let handle_pt_id = {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         let CurveKind::Spline { handles, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!() };
-        sk.points[handles[0]].id.clone()
+        sk.points[handles[0][0]].id.clone()
     };
     run(&mut h, "sketch.move_points", json!({"moves": [{"point": handle_pt_id, "to": [tilted.x, tilted.y]}]}));
     h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
@@ -800,5 +803,207 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
     {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         assert!(sk.curves.iter().all(|c| c.spline_handle_of.is_none()), "undo restores preview-only spline");
+    }
+}
+
+/// The two displayed halves of a fit-point tangent represent one stored derivative handle. Drag
+/// each half through normal and modifier-assisted target types, both free and axis-constrained, and verify that
+/// the clicked arm or tip never follows the pointer in reverse.
+#[test]
+fn mirrored_spline_tangent_drag_directions_are_consistent() {
+    use solidcraft_engine::sketch::CurveKind;
+
+    #[derive(Clone, Copy)]
+    enum Target {
+        Arm,
+        Tip,
+    }
+
+    fn fixture(mode: Option<&str>) -> (Harness, String, String, Vec2, Vec2, Vec2) {
+        let vertical = mode == Some("vertical");
+        let (points, axis) =
+            if vertical { ([[20.0, 0.0], [40.0, 20.0], [60.0, -20.0]], Vec2::Y) } else { ([[-30.0, 0.0], [0.0, 10.0], [30.0, 0.0]], Vec2::X) };
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.nav = "maya".into();
+        h.app.set_origin_shown(false);
+        run(&mut h, "sketch.create", json!({"plane":"XY"}));
+        run(&mut h, "sketch.spline.fit_point", json!({"points": points}));
+        run(&mut h, "sketch.spline.handles", json!({"curve":"s1"}));
+        let sid = h.app.session.active_sketch.expect("sketch mode");
+        let (fit_id, handle_id, guide_id) = {
+            let sk = h.app.session.doc.sketch(sid).expect("sketch");
+            let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index("s1").expect("spline")].kind else { panic!("fit spline") };
+            let fit = pts[0];
+            let handle = handles[0][0];
+            let guide = sk
+                .curves
+                .iter()
+                .find(|curve| {
+                    curve.spline_handle_of.as_deref() == Some("s1")
+                        && matches!(curve.kind, CurveKind::Line { a, b } if (a == fit && b == handle) || (a == handle && b == fit))
+                })
+                .expect("internal tangent guide");
+            (sk.points[fit].id.clone(), sk.points[handle].id.clone(), guide.id.clone())
+        };
+        let fit = if vertical { Vec2::new(20.0, 0.0) } else { Vec2::new(-30.0, 0.0) };
+        let handle = fit + axis * 10.0;
+        run(&mut h, "sketch.move_points", json!({"moves":[{"point":handle_id,"to":[handle.x,handle.y]}]}));
+        if let Some(mode) = mode {
+            run(&mut h, "sketch.constraint.horizontal_vertical", json!({"line":guide_id,"mode":mode}));
+        }
+        run(&mut h, "sketch.options", json!({"snap":false,"show_dimensions":false,"show_constraints":false}));
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.app.session.selection = vec![Sel::SketchCurve { id: "s1".into(), sketch: None }];
+        h.settle();
+        let (fit, handle) = tangent(&h, &fit_id, &handle_id);
+        (h, fit_id, handle_id, fit, handle, axis)
+    }
+
+    fn drag(h: &mut Harness, from: Vec2, to: Vec2, spline_modifier: bool, mirrored: bool) -> (Option<bool>, bool, String) {
+        let modifiers = if spline_modifier {
+            match crate::prefs::spline_gesture_modifier(&h.app.preferences) {
+                crate::prefs::SplineGestureModifier::Alt => egui::Modifiers::ALT,
+                crate::prefs::SplineGestureModifier::Ctrl => egui::Modifiers::CTRL,
+            }
+        } else {
+            egui::Modifiers::NONE
+        };
+        let start = screen(h, from.x, from.y);
+        let end = screen(h, to.x, to.y);
+        let rect = h.app.viewport.rect.unwrap_or_else(|| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
+        assert!(rect.contains(start), "drag start must be inside the viewport: start={start:?}, viewport={rect:?}");
+        let proj = crate::viewport::projection(&h.app, rect);
+        let start_hits = format!("{:?}", crate::viewport::pick(&h.app, &proj, start));
+        let camera = h.app.cam;
+        h.frame_with_modifiers(
+            vec![
+                egui::Event::PointerMoved(start),
+                egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers },
+            ],
+            modifiers,
+        );
+        for at in steps(start, end, 8) {
+            h.frame_with_modifiers(vec![egui::Event::PointerMoved(at)], modifiers);
+        }
+        let tangent_mode = crate::viewport::alt_spline_drag_tangent_mode(&h.app);
+        let point_drag_captured = h.app.viewport.point_drag.is_some();
+        assert_eq!(
+            tangent_mode.is_some(),
+            spline_modifier,
+            "spline target capture should match the modifier for drag from {from:?} to {to:?}, mirrored={mirrored}"
+        );
+        assert_eq!(h.app.cam, camera, "a tangent drag must not navigate the view");
+        h.frame_with_modifiers(
+            vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers }],
+            modifiers,
+        );
+        h.frames(2);
+        (tangent_mode, point_drag_captured, start_hits)
+    }
+
+    fn tangent(h: &Harness, fit_id: &str, handle_id: &str) -> (Vec2, Vec2) {
+        let sid = h.app.session.active_sketch.expect("sketch mode");
+        let sk = h.app.session.doc.sketch(sid).expect("sketch");
+        (
+            sk.resolve_point(fit_id).and_then(|index| sk.point(index)).expect("fit point"),
+            sk.resolve_point(handle_id).and_then(|index| sk.point(index)).expect("tangent handle"),
+        )
+    }
+
+    fn clicked_tip(fit: Vec2, handle: Vec2, mirrored: bool) -> Vec2 {
+        if mirrored { fit * 2.0 - handle } else { handle }
+    }
+
+    fn signed_angle(from: Vec2, to: Vec2) -> f64 {
+        from.x.mul_add(to.y, -from.y * to.x).det_atan2(from.dot(to))
+    }
+
+    for mode in [None, Some("horizontal"), Some("vertical")] {
+        for spline_modifier in [false, true] {
+            for target in [Target::Arm, Target::Tip] {
+                for mirrored in [false, true] {
+                    let (mut h, fit_id, handle_id, initial_fit, initial_handle, axis) = fixture(mode);
+                    let initial_tip = clicked_tip(initial_fit, initial_handle, mirrored);
+                    match target {
+                        Target::Tip => {
+                            let mut tip = initial_tip;
+                            for (component, delta) in
+                                [("constraint axis", axis * 1.5), ("perpendicular to constraint", Vec2::new(-axis.y, axis.x) * 1.5)]
+                            {
+                                let (tangent_mode, point_drag_captured, start_hits) = drag(&mut h, tip, tip + delta, spline_modifier, mirrored);
+                                if spline_modifier {
+                                    assert_eq!(
+                                        tangent_mode,
+                                        Some(false),
+                                        "modifier tip was not classified as a direct handle drag: mode={mode:?}, mirrored={mirrored}"
+                                    );
+                                }
+                                let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);
+                                let tip_after = clicked_tip(fit_after, handle_after, mirrored);
+                                let movement = tip_after - tip;
+                                assert!(
+                                    movement.dot(delta) > 0.1,
+                                    "tip reversed or failed to move {component}: mode={mode:?}, spline_modifier={spline_modifier}, mirrored={mirrored}, captured={point_drag_captured}, moved={movement:?}, mouse={delta:?}, hits={start_hits}"
+                                );
+                                tip = tip_after;
+                            }
+                        }
+                        Target::Arm if spline_modifier && mode.is_some() => {
+                            let start = initial_fit + (initial_tip - initial_fit) * 0.55;
+                            let (fit_before, handle_before) = tangent(&h, &fit_id, &handle_id);
+                            let end = start + Vec2::new(-axis.y, axis.x) * 2.0;
+                            let (tangent_mode, _, _) = drag(&mut h, start, end, true, mirrored);
+                            assert_eq!(
+                                tangent_mode,
+                                Some(true),
+                                "constrained arm was not classified as a rotation drag: {mode:?}, mirrored={mirrored}"
+                            );
+                            let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);
+                            assert_eq!(fit_after, fit_before, "constrained arm drag moved its fit point: mode={mode:?}, mirrored={mirrored}");
+                            assert_eq!(handle_after, handle_before, "constrained arm drag changed its handle: mode={mode:?}, mirrored={mirrored}");
+                        }
+                        Target::Arm if spline_modifier => {
+                            let start = initial_fit + (initial_tip - initial_fit) * 0.55;
+                            let theta: f64 = 0.12;
+                            let vector = start - initial_fit;
+                            let end = initial_fit
+                                + Vec2::new(
+                                    vector.x * theta.det_cos() - vector.y * theta.det_sin(),
+                                    vector.x * theta.det_sin() + vector.y * theta.det_cos(),
+                                );
+                            let (tangent_mode, _, _) = drag(&mut h, start, end, true, mirrored);
+                            assert_eq!(tangent_mode, Some(true), "arm was not classified as a rotation drag: {mode:?}, mirrored={mirrored}");
+                            let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);
+                            let tip_after = clicked_tip(fit_after, handle_after, mirrored);
+                            let before_vector = initial_tip - initial_fit;
+                            let after_vector = tip_after - fit_after;
+                            assert!(
+                                (after_vector.len() - before_vector.len()).abs() < 1e-3,
+                                "modifier arm drag changed length: {mode:?}, mirrored={mirrored}"
+                            );
+                            let angle = signed_angle(before_vector, after_vector);
+                            assert!(
+                                angle * theta > 0.0 && (angle - theta).abs() < 0.02,
+                                "arm rotated backward or by the wrong amount: {mode:?}, mirrored={mirrored}, angle={angle}"
+                            );
+                        }
+                        Target::Arm => {
+                            let start = initial_fit + (initial_tip - initial_fit) * 0.65;
+                            let delta = axis * 1.5;
+                            let _ = drag(&mut h, start, start + delta, false, mirrored);
+                            let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);
+                            let tip_after = clicked_tip(fit_after, handle_after, mirrored);
+                            let movement = tip_after - initial_tip;
+                            assert!(
+                                movement.dot(delta) > 0.1 || movement.length() < 1e-3,
+                                "unmodified arm drag reversed instead of moving with the pointer or staying inert: mode={mode:?}, mirrored={mirrored}, moved={movement:?}, mouse={delta:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

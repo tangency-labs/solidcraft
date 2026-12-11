@@ -148,6 +148,7 @@ pub(super) fn drag_entity(
     sk: &mut Sketch,
     e: Ent,
     with: &[Ent],
+    fixed: &[usize],
     from: Vec2,
     to: Vec2,
     live: bool,
@@ -168,7 +169,7 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
-    let Some((path, hold, n, short)) = prepare(sk, e, with, from, to) else {
+    let Some((path, hold, n, short)) = prepare(sk, e, with, fixed, from, to) else {
         return (Dragged::default(), Left::Unsolved);
     };
     // Splines whose tangent handles nobody turned stay the natural curve through their moved fit
@@ -177,7 +178,7 @@ pub(super) fn drag_entity(
         let moved: Vec<usize> = path.points().collect();
         sk.natural_handle_splines()
             .into_iter()
-            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().any(|h| moved.contains(h))))
+            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().flatten().any(|h| moved.contains(h))))
             .collect()
     };
     // A point dragged alone that ends tangent lines: each step first tries with their other ends
@@ -205,7 +206,7 @@ pub(super) fn drag_entity(
     // Whether the sketch follows step `t` (with the tangent lines' far ends held, else free).
     let held = |sk: &mut Sketch, last: &Geometry, t: f64, budget: &mut Budget| {
         path.apply(sk, t);
-        sk.renew_natural_handles(&natural);
+        sk.renew_natural_handles_with_fixed(&natural, fixed);
         let kept = keep.as_ref().is_some_and(|keep| {
             let ok = counted_solve(sk, keep, Some(&last.pos), Analysis::StatusOnly, Some(&mut *budget)).ok()
                 && !last.sweep_wrapped(sk)
@@ -213,7 +214,7 @@ pub(super) fn drag_entity(
             if !ok {
                 last.restore(sk);
                 path.apply(sk, t);
-                sk.renew_natural_handles(&natural);
+                sk.renew_natural_handles_with_fixed(&natural, fixed);
             }
             ok
         });
@@ -725,7 +726,7 @@ impl Geometry {
 /// `drag_entity` runs, for tests.
 #[cfg(test)]
 pub(super) fn drag_steps(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> usize {
-    prepare(sk, e, &[], from, to).map_or(0, |(_, _, n, _)| n)
+    prepare(sk, e, &[], &[], from, to).map_or(0, |(_, _, n, _)| n)
 }
 
 /// A drag's path, what its solves hold and its number of steps (and of short steps, see
@@ -762,11 +763,14 @@ fn keep_line_ends(sk: &Sketch, e: Ent, with: &[Ent], hold: &Hold) -> Option<Hold
     (keep.points.len() > hold.points.len()).then_some(keep)
 }
 
-fn prepare(sk: &Sketch, e: Ent, with: &[Ent], from: Vec2, to: Vec2) -> Option<(Path, Hold, usize, usize)> {
+fn prepare(sk: &Sketch, e: Ent, with: &[Ent], fixed: &[usize], from: Vec2, to: Vec2) -> Option<(Path, Hold, usize, usize)> {
     if !(from.is_finite() && to.is_finite()) {
         return None;
     }
-    let (path, hold) = if with.is_empty() { plan(sk, e, from, to)? } else { plan_group(sk, e, with, to - from)? };
+    let (path, mut hold) = if with.is_empty() { plan(sk, e, from, to)? } else { plan_group(sk, e, with, to - from)? };
+    hold.points.extend_from_slice(fixed);
+    hold.points.sort_unstable();
+    hold.points.dedup();
     let n = step_count(sk, &hold, path.length(), STEP_FRACTION);
     let short = step_count(sk, &hold, path.length(), SHORT_STEP_FRACTION);
     Some((path, hold, n, short))

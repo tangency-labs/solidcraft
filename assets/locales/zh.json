@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "添加控制多边形",
   "cmd.sketch_spline_fit_point": "拟合点样条曲线",
   "cmd.sketch_spline_handles": "添加切线控制柄",
-  "cmd.sketch_spline_insert_point": "添加样条曲线点",
+  "cmd.sketch_spline_insert_point": "插入拟合点",
   "cmd.sketch_spline_remove_point": "删除样条曲线点",
   "cmd.sketch_spline_reset_handles": "重置切线控制柄",
   "cmd.sketch_spline_reverse": "反向样条曲线方向",

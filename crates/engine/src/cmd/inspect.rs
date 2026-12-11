@@ -534,7 +534,7 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                 CurveKind::Ellipse { c: cc, m, r } => {
                     CurveShape::Ellipse { center: pid(cc), major: pid(m), center_at: at(cc), major_at: at(m), minor_radius: r }
                 }
-                CurveKind::Spline { ref pts, control, degree, periodic, ref nurbs, ref handles } => CurveShape::Spline {
+                CurveKind::Spline { ref pts, control, degree, periodic, ref nurbs, ref handles, .. } => CurveShape::Spline {
                     points: pts.iter().map(|q| pid(*q)).collect(),
                     points_at: pts.iter().map(|q| at(*q)).collect(),
                     control,
@@ -542,7 +542,8 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                     periodic,
                     tangent_handles: handles
                         .iter()
-                        .map(|&point| SplineTangentHandle {
+                        .filter_map(|row| row.first().copied())
+                        .map(|point| SplineTangentHandle {
                             point: pid(point),
                             at: at(point),
                             curve: sk

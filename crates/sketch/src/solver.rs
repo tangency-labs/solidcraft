@@ -496,7 +496,7 @@ impl State<'_> {
         }
         let bits = pts
             .iter()
-            .chain(handles)
+            .chain(handles.iter().flatten())
             .flat_map(|i| {
                 let q = self.p(*i);
                 [q.x.to_bits(), q.y.to_bits()]
@@ -517,12 +517,16 @@ impl State<'_> {
                 };
                 crate::curves::ellipse_polyline(self.p(*ci), self.p(*m), r)
             }
-            Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles }) => {
+            Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
-                if handles.is_empty() || *control {
+                let Some(curve) = self.sk.curves.get(c) else { return Vec::new() };
+                let differentiability = curve.spline_differentiability();
+                if !*control && (*degree > 3 || differentiability > 1 || curve.fit_parameters.is_some()) {
+                    self.segs(c).into_iter().flat_map(|seg| seg.polyline(1e-3)).collect()
+                } else if *control {
                     crate::curves::spline_polyline_mode(&p, *control, *degree, *periodic, nurbs.as_ref())
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Vec2> = handles.iter().filter_map(|row| row.first()).map(|point| self.p(*point)).collect();
                     crate::curves::spline_polyline_with_handles(&p, &handles, *periodic)
                 }
             }
@@ -661,7 +665,7 @@ impl State<'_> {
                     })
                     .collect()
             }
-            Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles }) => {
+            Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles, .. }) => {
                 let p = self.spline_points(pts, *periodic && !*control);
                 if p.len() < 2 {
                     return Vec::new();
@@ -674,19 +678,28 @@ impl State<'_> {
                 } else if *control {
                     let k = (*degree as usize).min(cad_values::MAX_BEZIER_DEGREE).min(p.len().saturating_sub(1)).max(1);
                     crate::curves::bspline_beziers(&p, k).iter().filter_map(|span| solidcraft_geom::bezier(span)).collect()
-                } else if !handles.is_empty() {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
-                    crate::curves::fit_beziers_with_handles(&p, &handles, *periodic)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 })
-                        .collect()
                 } else {
-                    crate::curves::fit_beziers_mode(&p, *periodic)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|[p0, p1, p2, p3]| Seg2::Cubic { p0, p1, p2, p3 })
-                        .collect()
+                    let Some(curve) = self.sk.curves.get(c) else { return Vec::new() };
+                    let tips: Vec<Vec<Vec2>> = handles.iter().map(|row| row.iter().map(|point| self.p(*point)).collect()).collect();
+                    crate::curves::fit_point_spline_beziers_with_parameters(
+                        &p,
+                        &tips,
+                        *degree,
+                        *periodic,
+                        curve.spline_differentiability(),
+                        curve.fit_parameters.as_deref().unwrap_or(&[]),
+                    )
+                    .unwrap_or_default()
+                    .0
+                    .iter()
+                    .filter_map(|span| {
+                        if let [p0, p1, p2, p3] = span.as_slice() {
+                            Some(Seg2::Cubic { p0: *p0, p1: *p1, p2: *p2, p3: *p3 })
+                        } else {
+                            solidcraft_geom::bezier(span)
+                        }
+                    })
+                    .collect()
                 }
             }
             Some(CurveKind::Conic { a, b, apex, rho }) => {
@@ -778,13 +791,18 @@ impl State<'_> {
                 let (cc, r) = self.round(c);
                 (cc - self.p(p)) / (r * r).max(1e-24)
             }
-            CurveKind::Spline { pts, control, degree, periodic, nurbs, handles } => {
+            CurveKind::Spline { pts, control, degree, periodic, nurbs, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
-                if handles.is_empty() || *control {
+                let differentiability = self.sk.curves.get(c).map_or(0, |curve| curve.spline_differentiability());
+                if !*control && (*degree > 3 || differentiability > 1 || self.sk.curves.get(c).is_some_and(|curve| curve.fit_parameters.is_some())) {
+                    let pieces = self.segs(c);
+                    let seg = if at_end { pieces.last() } else { pieces.first() };
+                    seg.map_or(Vec2::ZERO, |seg| crate::curves::end_curvature(&|t| seg.point_at(t), at_end))
+                } else if *control {
                     crate::curves::end_curvature(&|t| crate::curves::spline_point_mode(&q, *control, *degree, *periodic, nurbs.as_ref(), t), at_end)
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Vec2> = handles.iter().filter_map(|row| row.first()).map(|point| self.p(*point)).collect();
                     crate::curves::end_curvature(&|t| crate::curves::spline_point_with_handles(&q, &handles, *periodic, t), at_end)
                 }
             }
@@ -825,32 +843,52 @@ impl State<'_> {
     /// joined to it by Coincident).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind)? {
-            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(self.p(*a), self.p(*b)),
-            CurveKind::Circle { .. } | CurveKind::Arc { .. } => (self.p(p) - self.round(c).0).perp().normalized(),
+            CurveKind::Line { a, b } => kernel_unit_between(self.p(*a), self.p(*b)),
+            CurveKind::Circle { .. } | CurveKind::Arc { .. } => kernel_left_normal_between(self.round(c).0, self.p(p)),
             // Not at its own end: a point held on the curve, or another curve's end joined to it.
             // An ellipse has no end.
             kind @ (CurveKind::Spline { .. } | CurveKind::Conic { .. }) if kind.ends().is_none_or(|(s, e)| p != s && p != e) => {
                 self.direction_nearest(c, self.p(p))?.normalized()
             }
             CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
-            CurveKind::Spline { pts, control, periodic, handles, .. } => {
+            CurveKind::Spline { pts, control, degree, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
-                if handles.is_empty() {
+                let differentiability = self.sk.curves.get(c).map_or(0, |curve| curve.spline_differentiability());
+                if !*control && (*degree > 3 || differentiability > 1 || self.sk.curves.get(c).is_some_and(|curve| curve.fit_parameters.is_some())) {
+                    let pieces = self.segs(c);
+                    let at_end = pts.last() == Some(&p) && pts.first() != Some(&p);
+                    let seg = if at_end { pieces.last()? } else { pieces.first()? };
+                    kernel_unit_direction(if at_end { seg.end_tangent() } else { seg.start_tangent() })
+                } else if *control {
                     crate::curves::spline_end_tangent_mode(&q, *control, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 } else {
-                    let handles: Vec<Vec2> = handles.iter().map(|point| self.p(*point)).collect();
+                    let handles: Vec<Vec2> = handles.iter().filter_map(|row| row.first()).map(|point| self.p(*point)).collect();
                     crate::curves::spline_end_tangent_with_handles(&q, &handles, *periodic, pts.last() == Some(&p) && pts.first() != Some(&p))
                 }
             }
             CurveKind::Conic { a, b, apex, .. } => {
                 if p == *a {
-                    (self.p(*apex) - self.p(*a)).normalized()
+                    kernel_unit_between(self.p(*a), self.p(*apex))
+                } else if p == *b {
+                    kernel_unit_between(self.p(*apex), self.p(*b))
                 } else {
                     (self.p(*b) - self.p(*apex)).normalized()
                 }
             }
         }
     }
+}
+
+fn kernel_unit_between(from: Vec2, to: Vec2) -> Option<Vec2> {
+    solidcraft_kernel::planar::unit_between([from.x, from.y], [to.x, to.y]).map(|[x, y]| Vec2::new(x, y))
+}
+
+fn kernel_unit_direction(vector: Vec2) -> Option<Vec2> {
+    kernel_unit_between(Vec2::ZERO, vector)
+}
+
+fn kernel_left_normal_between(from: Vec2, to: Vec2) -> Option<Vec2> {
+    solidcraft_kernel::planar::left_normal_between([from.x, from.y], [to.x, to.y]).map(|[x, y]| Vec2::new(x, y))
 }
 
 fn wrap_angle(a: f64) -> f64 {
@@ -2987,7 +3025,14 @@ pub enum Analysis {
 /// `None`.
 pub fn solve_with(sk: &mut Sketch, hold: &Hold, reference: Option<&[Vec2]>, analysis: Analysis, budget: Option<&mut Budget>) -> SolveReport {
     let mut own = Budget::full();
-    solve_from(sk, hold, reference, analysis, None, budget.unwrap_or(&mut own))
+    let before = sk.clone();
+    let mut report = solve_from(sk, hold, reference, analysis, None, budget.unwrap_or(&mut own));
+    if report.ok() && sk.refresh_spline_derivative_cache().is_err() {
+        *sk = before;
+        report.status = SolveStatus::Failed;
+        report.failing.push("fit-point spline derivative continuity could not be resolved".into());
+    }
+    report
 }
 
 /// Driving values by constraint id (see [`Sketch::driving_values`]).
@@ -3033,6 +3078,7 @@ pub(crate) fn solve_after_value_edit_both(sk: &Sketch, old: &DrivingValues) -> (
 }
 
 fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[Vec2]>, analysis: Analysis) -> SolveReport {
+    let initial_state = sk.clone();
     let drawn: Vec<Vec2> = stored.map_or_else(|| sk.points.iter().map(|p| p.pos).collect(), <[Vec2]>::to_vec);
     // A constraint added since `old` has no value there. Measure what it reads on the drawn
     // geometry and use that as the value it was edited from: otherwise neither the value's
@@ -3056,7 +3102,7 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
     let before = stored.is_none().then(|| sk.clone());
     let mut budget = Budget::full().for_edit(edit_work());
     let report = solve_from(sk, &Hold::default(), stored, analysis, Some(&old_values), &mut budget);
-    let report = if report.keeps_orientation() {
+    let mut report = if report.keeps_orientation() {
         report
     } else {
         match before.and_then(|before| solve_in_steps(&before, &old, analysis, &mut budget)) {
@@ -3068,6 +3114,11 @@ fn solve_after_edit_now(sk: &mut Sketch, old: &DrivingValues, stored: Option<&[V
         }
     };
     keep_sides_at_zero(sk, &drawn);
+    if report.ok() && sk.refresh_spline_derivative_cache().is_err() {
+        *sk = initial_state;
+        report.status = SolveStatus::Failed;
+        report.failing.push("fit-point spline derivative continuity could not be resolved".into());
+    }
     report
 }
 

@@ -68,6 +68,52 @@ pub enum GroundShadowStyle {
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+
+/// The modifier used for spline editing gestures, selected in one place so a future menu can
+/// replace this navigation-preset rule without changing each gesture separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplineGestureModifier {
+    Alt,
+    Ctrl,
+}
+
+impl SplineGestureModifier {
+    pub(crate) fn is_held(self, modifiers: Modifiers) -> bool {
+        match self {
+            Self::Alt => modifiers.alt,
+            Self::Ctrl => modifiers.ctrl,
+        }
+    }
+}
+
+pub(crate) fn spline_gesture_modifier(prefs: &Prefs) -> SplineGestureModifier {
+    if prefs.nav == "maya" { SplineGestureModifier::Ctrl } else { SplineGestureModifier::Alt }
+}
+
+#[cfg(test)]
+mod spline_gesture_modifier_tests {
+    use super::{Prefs, SplineGestureModifier, spline_gesture_modifier};
+    use egui::Modifiers;
+
+    #[test]
+    fn maya_uses_ctrl_for_spline_gestures_and_leaves_alt_for_orbit() {
+        let prefs = Prefs { nav: "maya".into(), ..Prefs::default() };
+        let modifier = spline_gesture_modifier(&prefs);
+        assert_eq!(modifier, SplineGestureModifier::Ctrl);
+        assert!(modifier.is_held(Modifiers::CTRL));
+        assert!(!modifier.is_held(Modifiers::ALT));
+    }
+
+    #[test]
+    fn other_navigation_presets_keep_alt_for_spline_gestures() {
+        let prefs = Prefs::default();
+        let modifier = spline_gesture_modifier(&prefs);
+        assert_eq!(modifier, SplineGestureModifier::Alt);
+        assert!(modifier.is_held(Modifiers::ALT));
+        assert!(!modifier.is_held(Modifiers::CTRL));
+    }
+}
+
 /// A mouse button that can drag the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavButton {

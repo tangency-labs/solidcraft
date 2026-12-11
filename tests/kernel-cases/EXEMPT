@@ -696,14 +696,22 @@ sketch.slot.arc_three_point       2D sketch only (the sketch solver and engine t
 sketch.slot.center_point          2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.snap                       2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.solve                      2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.spline.change_degree      2D polynomial sketch edit: crates/engine/src/cmd/sketch_create.rs::blend_tests::spline_degree_differentiability_and_parameter_commands_update_the_spline
+sketch.spline.change_differentiability 2D polynomial sketch edit: crates/engine/src/cmd/sketch_create.rs::blend_tests::spline_degree_differentiability_and_parameter_commands_update_the_spline
 sketch.spline.control_knots       2D sketch only (crates/engine/tests/unit/cmd/sketch_knots_tests.rs: the 33-point non-uniform example draws as exact Bezier spans and extrudes to a closed body); no new kernel operation
 sketch.spline.control_polygon     2D sketch only (crates/engine/src/cmd/sketch_create.rs: blend_tests::spline_control_polygon_constraints_move_the_real_control_points); no kernel operation
+sketch.spline.convert_to_fit_point 2D polynomial sketch conversion: crates/engine/src/cmd/sketch_create.rs::blend_tests::spline_conversion_commands_preserve_exact_shape
+sketch.spline.convert_to_polynomial 2D polynomial sketch conversion: crates/engine/src/cmd/sketch_create.rs::blend_tests::spline_conversion_commands_preserve_exact_shape
+sketch.spline.fit_point_5         2D polynomial sketch creation: crates/engine/src/cmd/sketch_create.rs::blend_tests::degree_five_fit_clicks_preserve_cubic_shape_and_drag_sets_tangent
 sketch.spline.fit_tolerance       2D sketch only (crates/engine/tests/unit/cmd/sketch_fit_tolerance_tests.rs: the 800-point contour fits within the tolerance and a closed contour extrudes to its body); no new kernel operation
 sketch.spline.handles             2D sketch only (crates/engine/src/cmd/sketch_create.rs: fit_spline_handles_are_visible_lines_and_accept_existing_constraints); no kernel operation
 sketch.spline.insert_point        2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.spline.join                2D polynomial sketch edit: crates/engine/src/cmd/sketch_create.rs::blend_tests::spline_join_command_keeps_adjacent_straight_spans
+sketch.spline.parameter_interval 2D polynomial sketch edit: crates/engine/src/cmd/sketch_create.rs::blend_tests::spline_degree_differentiability_and_parameter_commands_update_the_spline
 sketch.spline.remove_point        2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.spline.reset_handles       2D sketch only (crates/engine/src/cmd/sketch_create.rs: blend_tests::reset_tangent_handles_gives_back_the_spline_through_its_fit_points); no kernel operation
 sketch.spline.reverse             2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.spline.split               2D polynomial sketch edit: crates/engine/src/cmd/sketch_create.rs::blend_tests::degree_five_split_command_keeps_shared_fit_point_and_exact_shape
 sketch.spline3d.control_point     a 3D sketch curve: its tests in crates/engine/src/cmd/sketch_3d_frame_tests.rs
 sketch.toggle_diameter            2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.toggle_driven              2D sketch only (the sketch solver and engine tests); no kernel operation

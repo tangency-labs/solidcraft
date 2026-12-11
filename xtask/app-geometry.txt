@@ -723,7 +723,6 @@ crates/engine/src/cmd/sketch_corner_freeform.rs:meet cross=2
 crates/engine/src/cmd/sketch_corner_freeform.rs:round_freeform_corner cross=1
 crates/engine/src/cmd/sketch_create.rs:centre_paths normalized=1
 crates/engine/src/cmd/sketch_create.rs:ellipse cross=1,dot=1,normalized=1
-crates/engine/src/cmd/sketch_create.rs:leaving_dir normalized=5
 crates/engine/src/cmd/sketch_create.rs:move_text components=2
 crates/engine/src/cmd/sketch_create.rs:tangent_arc_centre dot=1
 crates/engine/src/cmd/sketch_create.rs:transform_text components=2
@@ -2113,7 +2112,6 @@ crates/sketch/src/shape.rs:point_on_segment_within dot=1,normalized=1
 crates/sketch/src/shape.rs:unit_direction normalized=1
 crates/sketch/src/solver.rs:State::built_segs normalized=1
 crates/sketch/src/solver.rs:State::freeform_dist cross=3,dot=1,hypot=1
-crates/sketch/src/solver.rs:State::tangent_at normalized=5
 crates/sketch/src/solver.rs:best_direction dot=1,normalized=1
 crates/sketch/src/solver.rs:block_residuals cross=2,dot=1
 crates/sketch/src/solver.rs:chord_arcs cross=2,dot=1,normalized=1
@@ -2625,7 +2623,6 @@ crates/ui-egui/src/viewport.rs:origin_hidden_by_body dot=1,triangles=1
 crates/ui-egui/src/viewport.rs:paint_lost_sources distance=1
 crates/ui-egui/src/viewport.rs:pick_hits distance=11,dot=7,triangles=1
 crates/ui-egui/src/viewport.rs:plane_face_covers triangles=1
-crates/ui-egui/src/viewport.rs:preview_handle_at distance=1
 crates/ui-egui/src/viewport.rs:ray_segment_closest components=1,dot=5
 crates/ui-egui/src/viewport.rs:reindex_block triangles=1
 crates/ui-egui/src/viewport.rs:rigid_moves_all_points components=33,sqrt=2

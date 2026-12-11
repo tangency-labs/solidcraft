@@ -734,6 +734,47 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
     use std::collections::{BTreeMap, BTreeSet};
     let splines: BTreeSet<_> = sketch.curves.iter().filter(|c| matches!(c.kind, CurveKind::Spline { .. })).map(|c| c.id.clone()).collect();
     let mut orphaned = 0;
+    let mut row_repairs = Vec::new();
+    let mut row_work = 0usize;
+    let mut malformed_rows = Vec::new();
+    for curve in &sketch.curves {
+        let CurveKind::Spline { pts, control: false, degree, periodic, handles, .. } = &curve.kind else { continue };
+        if curve.is_chord_scaled_cubic_fit_point_spline() && handles.is_empty() {
+            continue;
+        }
+        row_work = row_work.saturating_add(pts.len()).saturating_add(handles.iter().fold(0usize, |count, row| count.saturating_add(row.len())));
+        if row_work > 1_000_000 {
+            return Err(DocError::Invalid("spline derivative-row repair exceeds the 1000000 work budget".into()));
+        }
+        let expected_count = if *periodic { pts.len().saturating_sub(1) } else { pts.len() };
+        let order_count = usize::from(degree.saturating_sub(1)) / 2;
+        let mut unique = BTreeSet::new();
+        let valid = handles.len() == expected_count
+            && handles.iter().all(|row| row.len() == order_count)
+            && handles.iter().flatten().all(|point| *point < sketch.points.len() && !pts.contains(point) && unique.insert(*point));
+        if !valid {
+            malformed_rows.push(curve.id.clone());
+        }
+    }
+    let mut obsolete_points = Vec::new();
+    for id in malformed_rows {
+        sketch.discard_spline_handles_on_load(&id);
+        let index = sketch.curve_index(&id).ok_or_else(|| DocError::Invalid(format!("spline {id} disappeared during derivative-row repair")))?;
+        obsolete_points.extend(sketch.rebuild_spline_derivative_rows_on_load(index).map_err(|error| DocError::Invalid(error.to_string()))?);
+        row_repairs.push(format!("spline {id} had invalid tangent handles; its natural derivative rows were rebuilt"));
+    }
+    obsolete_points.sort_unstable();
+    obsolete_points.dedup();
+    if !obsolete_points.is_empty() {
+        let used_points: BTreeSet<usize> = sketch
+            .curves
+            .iter()
+            .flat_map(|curve| curve.kind.point_ids())
+            .chain(sketch.constraints.iter().flat_map(|constraint| constraint.kind.indices().0))
+            .collect();
+        obsolete_points.retain(|point| *point != 0 && !used_points.contains(point));
+        sketch.remove_points(&obsolete_points);
+    }
     for curve in &mut sketch.curves {
         let mut orphan = false;
         for owner in [&mut curve.spline_handle_of, &mut curve.spline_control_polygon_of] {
@@ -758,6 +799,7 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         }
     }
     let mut notes = Vec::new();
+    notes.extend(row_repairs);
     if orphaned > 0 {
         let noun = if orphaned == 1 { "line belonged to no spline; it was" } else { "lines belonged to no spline; they were" };
         notes.push(format!("{orphaned} tangent {noun} kept as a construction line"));
@@ -771,11 +813,12 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
     for spline in &mut sketch.curves {
         let CurveKind::Spline { pts, handles, control, .. } = &spline.kind else { continue };
         let indices = guides.get(&spline.id).map_or(&[][..], Vec::as_slice);
-        if *control || (handles.is_empty() && indices.is_empty()) {
+        if *control || indices.is_empty() {
             continue;
         }
         // Only splines the repair works on count, so a large design that loads today still loads.
-        work = work.saturating_add(pts.len()).saturating_add(handles.len()).saturating_add(indices.len());
+        let handle_count = handles.iter().fold(0usize, |count, row| count.saturating_add(row.len()));
+        work = work.saturating_add(pts.len()).saturating_add(handle_count).saturating_add(indices.len());
         if work > 1_000_000 {
             return Err(DocError::Invalid("spline handle repair exceeds the 1000000 work budget".into()));
         }
@@ -783,7 +826,7 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         // invalid references as out-of-range indices for the ordinary validator to reject.
         let mut candidate = Sketch::new();
         let mut local = BTreeMap::new();
-        for point in pts.iter().chain(handles) {
+        for point in pts.iter().chain(handles.iter().flatten()) {
             if let Some(p) = sketch.points.get(*point) {
                 let next = local.len();
                 if let std::collections::btree_map::Entry::Vacant(entry) = local.entry(*point) {
@@ -811,7 +854,9 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         line_template.centerline = false;
         line_template.fixed = false;
         line_template.infinite = false;
-        for (&a, &b) in pts.iter().zip(handles) {
+        line_template.differentiability = None;
+        for (&a, row) in pts.iter().zip(handles) {
+            let Some(&b) = row.first() else { continue };
             if !pairs.get(&spline.id).is_some_and(|pairs| pairs.contains(&(a.min(b), a.max(b)))) {
                 let mut line = line_template.clone();
                 line.kind = CurveKind::Line { a, b };
@@ -834,11 +879,8 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
         } else {
             added.truncate(start);
             removed.extend(indices.iter().copied());
-            if let CurveKind::Spline { handles, .. } = &mut spline.kind {
-                handles.clear();
-            }
             notes.push(format!(
-                "spline {} had invalid tangent handles; its handles and tangent lines were removed, leaving a fit-point spline",
+                "spline {} had invalid tangent guide lines; its tangent guide lines were removed, keeping its derivative points",
                 spline.id
             ));
         }
@@ -1376,7 +1418,7 @@ mod tests {
             .add_curve(
                 CurveKind::Spline {
                     pts: vec![9, 8, 3, 4, 5, 6],
-                    handles: vec![10, 11, 15, 12, 13, 14],
+                    handles: vec![vec![10], vec![11], vec![15], vec![12], vec![13], vec![14]],
                     degree: 3,
                     control: false,
                     periodic: false,
@@ -1415,7 +1457,7 @@ mod tests {
         let sample = |sketch: &solidcraft_sketch::Sketch, t| {
             let CurveKind::Spline { pts, handles, .. } = &sketch.curves[0].kind else { panic!("spline") };
             let pts: Vec<_> = pts.iter().map(|p| sketch.point(*p).unwrap()).collect();
-            let handles: Vec<_> = handles.iter().map(|p| sketch.point(*p).unwrap()).collect();
+            let handles: Vec<_> = handles.iter().map(|row| sketch.point(row[0]).unwrap()).collect();
             solidcraft_sketch::spline_point_with_handles(&pts, &handles, false, t)
         };
         for n in 0..=100 {
@@ -1430,7 +1472,20 @@ mod tests {
         let mut second = sketch.curves[0].clone();
         second.id = "s2".into();
         sketch.curves.push(second);
-        sketch.curves.retain(|c| c.id != "h1" && c.id != "h3");
+        let second_guides: Vec<_> = sketch
+            .curves
+            .iter()
+            .filter(|curve| curve.spline_handle_of.as_deref() == Some("s1"))
+            .enumerate()
+            .map(|(index, curve)| {
+                let mut guide = curve.clone();
+                guide.id = format!("h{}", index + 7);
+                guide.spline_handle_of = Some("s2".into());
+                guide
+            })
+            .collect();
+        sketch.curves.extend(second_guides);
+        sketch.curves.retain(|c| !matches!(c.id.as_str(), "h1" | "h3" | "h7" | "h9"));
         let surviving = sketch.curves.iter().find(|c| c.id == "h2").unwrap().clone();
         let constraint = sketch.add_constraint(solidcraft_sketch::ConstraintKind::Horizontal { l: 1 }, None).unwrap();
         let notes = repair_spline_handles(&mut sketch).unwrap();
@@ -1534,9 +1589,33 @@ mod tests {
             assert!(loaded.load_warnings[0].starts_with("Sketch3: spline s1 had invalid tangent handles"));
             let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
             sketch.validate_spline_handles().unwrap();
-            assert!(matches!(&sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { handles, .. } if handles.is_empty()));
+            assert!(
+                matches!(&sketch.curves[0].kind, solidcraft_sketch::CurveKind::Spline { pts, handles, .. } if handles.len() == pts.len() && handles.iter().all(|row| row.len() == 1))
+            );
             assert!(sketch.curves.iter().all(|c| c.spline_handle_of.is_none()));
         }
+    }
+
+    #[test]
+    fn loading_keeps_a_constraint_on_a_replaced_spline_handle() {
+        use solidcraft_sketch::ConstraintKind;
+
+        let (mut doc, mut sketch) = tangent_line_fixture();
+        let handle = sketch.point(10).unwrap();
+        let origin = sketch.point(0).unwrap();
+        let constraint_id = sketch.add_constraint(ConstraintKind::Distance { p: 0, q: 10, value: origin.dist(handle) }, None).unwrap();
+        let crate::FeatureKind::Sketch { sketch: saved, .. } = &mut doc.features[0].kind else { panic!("sketch") };
+        *saved = sketch;
+        let mut json = serde_json::to_value(doc).unwrap();
+        json["features"][0]["sketch"]["curves"][0]["handles"] = serde_json::json!([10, 11, 10, 12, 13, 14]);
+
+        let loaded = read(&json.to_string()).unwrap();
+        let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+        let constraint = sketch.constraints.iter().find(|constraint| constraint.id == constraint_id).unwrap();
+        let ConstraintKind::Distance { p, q, .. } = constraint.kind else { panic!("distance constraint") };
+        assert_eq!(p, 0);
+        assert_eq!(q, 10);
+        assert_eq!(sketch.point(q), Some(handle));
     }
 
     #[test]

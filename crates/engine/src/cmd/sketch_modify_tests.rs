@@ -3598,7 +3598,7 @@ fn a_reversed_spline_runs_the_other_way_along_the_same_path() {
         assert_eq!(r["curve"], json!(id), "{r}");
         let after = sketch(&s);
         let fit_points = |k: &CurveKind| match k {
-            CurveKind::Spline { pts, handles, .. } => (pts.clone(), handles.clone()),
+            CurveKind::Spline { pts, handles, .. } => (pts.clone(), handles.iter().flatten().copied().collect::<Vec<_>>()),
             _ => (Vec::new(), Vec::new()),
         };
         let (mut reversed, handles) = fit_points(&before.curves[ci].kind);
@@ -9230,6 +9230,8 @@ fn copy_through_reference(
             infinite,
             spline_handle_of: cu.spline_handle_of,
             spline_control_polygon_of: cu.spline_control_polygon_of,
+            differentiability: cu.differentiability,
+            fit_parameters: cu.fit_parameters.clone(),
             cut_from: None,
         };
         curve_map.insert(cu.id, clone.id.clone());

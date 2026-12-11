@@ -76,6 +76,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.slot.arc_three_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.slot.arc_center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.fit_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.spline.fit_point_5", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.control_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.spline.control_point_5", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.text", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -1624,7 +1625,7 @@ fn mode(id: &str) -> Option<Mode> {
         "sketch.arc.tangent" => Mode::Points(2),
         "sketch.ellipse" | "sketch.conic" | "sketch.slot.center_point" => Mode::Points(3),
         "sketch.slot.arc_three_point" | "sketch.slot.arc_center" => Mode::Points(4),
-        "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5" => Mode::Points(0),
+        "sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5" => Mode::Points(0),
         "sketch.text" => Mode::Points(1),
         "sketch.edit_text" => Mode::Entities(1),
         "sketch.blend_curve" => Mode::Points(2),
@@ -1650,6 +1651,8 @@ pub fn tool_for(id: &str) -> Option<Tool> {
         cmd: spec.id,
         kind: Kind::Ext,
         pts: Vec::new(),
+        spline_tips: Vec::new(),
+        spline_drag: false,
         hover: None,
         picks: Vec::new(),
         picks_dropped: false,
@@ -1714,6 +1717,7 @@ pub fn hint(id: &str) -> Option<String> {
             "sketch.spline.fit_point" => {
                 "Spline: click fit points; click the start to close smoothly, or right-click to finish; then select the spline to drag its tangent handles"
             }
+            "sketch.spline.fit_point_5" => tr!("sketch.hint.spline.fit_point_5"),
             "sketch.spline.control_point" | "sketch.spline.control_point_5" => "Control point spline: click control points; right-click to finish",
             "sketch.text" => "Text: click where the text starts",
             "sketch.edit_text" => "Edit Text: click a letter interior or outline",
@@ -2388,7 +2392,7 @@ pub(crate) fn place_point(app: &mut SolveApp, tool: &mut Tool, p: (Vec2, Option<
     }
     // A spline's neighbouring points must differ: a second click on the same spot (an accidental
     // double click) is dropped, where it used to lose the whole spline on finishing (#26644).
-    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+    if matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
         && !crate::sketch3d::drawing(app)
         && tool.pts.last().is_some_and(|last| last.0.dist(p.0) < 1e-9)
     {
@@ -2436,7 +2440,38 @@ fn run_points(app: &mut SolveApp, t: &Tool) -> bool {
             let r = c.0.dist(a.0);
             json!({"center": xy(c.0), "start": xy(a.0), "end": xy(b.0), "width": slot_width(2.0 * (w.0.dist(c.0) - r).abs())})
         }
-        // A degree other than the cubic comes from the palette's Degree row (#12323).
+        ("sketch.spline.fit_point_5", pts) if pts.len() >= 2 => {
+            let mut params = json!({"points": pts.iter().map(arg).collect::<Vec<_>>()});
+            if t.spline_tips.iter().any(Option::is_some) {
+                // Use the same dense derivative rows as the creation command. The preview has
+                // already applied the user-entered tangents while retaining the natural
+                // acceleration handles, including the endpoint handle direction convention.
+                let mut preview_tool = t.clone();
+                preview_tool.spline_drag = true;
+                let Some(preview) = crate::tools::preview_curve(&preview_tool, pts.last().map_or(Vec2::ZERO, |p| p.0), None, None, None) else {
+                    return false;
+                };
+                let Some(curve) = preview
+                    .curves
+                    .iter()
+                    .find(|curve| matches!(&curve.kind, solidcraft_engine::sketch::CurveKind::Spline { control: false, degree: 5, .. }))
+                else {
+                    return false;
+                };
+                let solidcraft_engine::sketch::CurveKind::Spline { handles, .. } = &curve.kind else { return false };
+                let Some(rows) = handles
+                    .iter()
+                    .map(|row| {
+                        row.iter().map(|handle| preview.points.get(*handle).map(|point| [point.pos.x, point.pos.y])).collect::<Option<Vec<_>>>()
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                params["derivative_handles"] = json!(rows);
+            }
+            params
+        }
         ("sketch.spline.control_point", pts) if pts.len() >= 2 && t.spline_degree != 3 => {
             json!({"points": pts.iter().map(arg).collect::<Vec<_>>(), "degree": t.spline_degree})
         }
@@ -2586,9 +2621,9 @@ fn run_entities(app: &mut SolveApp, t: &Tool) -> bool {
 /// corrected. A spline with fewer than two points makes no curve and is left as it was.
 /// Cancel Sketch never comes here.
 pub(crate) fn commit_pending_spline(app: &mut SolveApp) -> bool {
-    let Some(mut tool) =
-        app.tool.take_if(|tool| matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5"))
-    else {
+    let Some(mut tool) = app.tool.take_if(|tool| {
+        matches!(tool.cmd, "sketch.spline.fit_point" | "sketch.spline.fit_point_5" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+    }) else {
         return true;
     };
     if tool.pts.len() < 2 {
@@ -2617,6 +2652,8 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
         Mode::Points(0) if tool.pts.len() >= 2 => {
             run_points(app, tool);
             tool.pts.clear();
+            tool.spline_tips.clear();
+            tool.spline_drag = false;
             true
         }
         Mode::Entities(0) if !tool.picks.is_empty() => {
@@ -2636,11 +2673,66 @@ pub fn finish(app: &mut SolveApp, tool: &mut Tool) -> bool {
             true
         }
         _ if !tool.pts.is_empty() || !tool.picks.is_empty() => {
+            if tool.cmd.starts_with("sketch.spline.") {
+                tool.spline_tips.clear();
+                tool.spline_drag = false;
+            }
             tool.pts.clear();
             tool.picks.clear();
             true
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod pending_spline_finish_tests {
+    use super::{commit_pending_spline, finish, place_point, tool_for};
+
+    #[test]
+    fn fit_point_5_drops_repeated_consecutive_clicks() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &serde_json::json!({"plane": "XY"})).unwrap();
+        let mut app = crate::SolveApp::new(session, crate::Services::default());
+        let mut tool = tool_for("sketch.spline.fit_point_5").expect("the quintic fit-point spline tool");
+        let point = cad_values::Vec2::new(1.0, 2.0);
+
+        place_point(&mut app, &mut tool, (point, None));
+        assert_eq!(tool.pts.len(), 1);
+        place_point(&mut app, &mut tool, (point, None));
+        assert_eq!(tool.pts.len(), 1, "a duplicate click must not become a rejected consecutive spline point");
+    }
+
+    #[test]
+    fn finish_sketch_commits_a_pending_fit_point_5_spline() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &serde_json::json!({"plane": "XY"})).unwrap();
+        let sketch_id = session.active_sketch.expect("the active sketch");
+        let mut app = crate::SolveApp::new(session, crate::Services::default());
+        let mut tool = tool_for("sketch.spline.fit_point_5").expect("the quintic fit-point spline tool");
+        tool.pts = vec![(cad_values::Vec2::new(0.0, 0.0), None), (cad_values::Vec2::new(10.0, 5.0), None), (cad_values::Vec2::new(20.0, 0.0), None)];
+        app.tool = Some(tool);
+
+        assert!(commit_pending_spline(&mut app), "Finish Sketch should commit this valid pending spline");
+        let active_tool = app.tool.as_ref().expect("the drawing tool remains available");
+        assert_eq!(active_tool.cmd, "sketch.spline.fit_point_5");
+        assert!(active_tool.pts.is_empty());
+        let sketch = app.session.doc.sketch(sketch_id).expect("the active sketch");
+        assert!(sketch.curves.iter().any(|curve| matches!(&curve.kind, solidcraft_engine::sketch::CurveKind::Spline { degree: 5, .. })));
+    }
+
+    #[test]
+    fn discarding_a_one_point_spline_clears_its_tangent_tip() {
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let mut tool = tool_for("sketch.spline.fit_point_5").expect("the quintic fit-point spline tool");
+        tool.pts.push((cad_values::Vec2::new(1.0, 2.0), None));
+        tool.spline_tips.push(Some(cad_values::Vec2::new(5.0, 6.0)));
+        tool.spline_drag = true;
+
+        assert!(finish(&mut app, &mut tool), "the spline tool remains active for a new spline");
+        assert!(tool.pts.is_empty());
+        assert!(tool.spline_tips.is_empty());
+        assert!(!tool.spline_drag);
     }
 }
 

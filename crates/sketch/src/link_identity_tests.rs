@@ -87,6 +87,34 @@ fn named_projection_kind_changes_keep_ids_and_offset_direction_only_for_the_same
     }
 }
 
+#[test]
+fn linked_legacy_cubic_handles_follow_a_translated_source_without_rebuilding_ids() {
+    let spline =
+        |y: f64| vec![LinkGeom::Spline { pts: vec![Vec2::new(0.0, y), Vec2::new(10.0, y)], control: false, degree: 3, periodic: false, nurbs: None }];
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, LinkSource::Edge { body: "Source".into(), at: Vec3::ZERO }, &spline(0.0)).unwrap();
+    let curve_index = sk.link_curves(&link)[0];
+    let curve_id = sk.curves[curve_index].id.clone();
+    // Older saved links can contain materialized tangent tips. Updating fit points alone then
+    // leaves the tips behind, unlike a handle-free legacy cubic whose tips are recomputed.
+    let natural = crate::curves::default_fit_point_spline_handle_tips(&[Vec2::ZERO, Vec2::new(10.0, 0.0)], 3, false).unwrap();
+    let handles = natural.into_iter().map(|row| row.into_iter().map(|tip| sk.add_point(tip, None).unwrap()).collect()).collect();
+    if let CurveKind::Spline { handles: stored, .. } = &mut sk.curves[curve_index].kind {
+        *stored = handles;
+    }
+
+    let update = sk.update_link_detail(&link, &spline(5.0)).unwrap();
+    assert!(!update.rebuilt, "a translated source keeps its curve identity");
+    let curve = sk.curve_index(&curve_id).expect("the saved linked curve id");
+    let spans = sk.exact_segs(curve).expect("the linked cubic span");
+    assert_eq!(spans.len(), 1);
+    for step in 0..=8 {
+        let t = step as f64 / 8.0;
+        let expected = Vec2::new(10.0 * t, 5.0);
+        assert!(spans[0].point_at(t).dist(expected) < 1e-8, "t={t}: {:?} != {expected:?}", spans[0].point_at(t));
+    }
+}
+
 fn ring(outer_first: bool, outer: f64, inner: f64) -> Vec<LinkGeom> {
     let (first, second) = if outer_first { (outer, inner) } else { (inner, outer) };
     square(first).into_iter().chain(square(second)).collect()
@@ -1859,6 +1887,15 @@ fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Resul
                 (CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, "s")
             }
         };
+        let differentiability = match &kind {
+            CurveKind::Spline { control: true, degree, nurbs, .. } => Some(crate::model::control_spline_differentiability(*degree, nurbs.as_ref())),
+            CurveKind::Spline { control: false, degree, .. } if *degree > 3 => Some(degree.saturating_sub(1) / 2),
+            _ => None,
+        };
+        let fit_parameters = match &kind {
+            CurveKind::Spline { pts, control: false, degree, .. } if *degree > 3 => Some((0..pts.len()).map(|index| index as f64).collect()),
+            _ => None,
+        };
         let cid = sk.fresh(prefix)?;
         sk.curves.push(Curve {
             id: cid,
@@ -1871,8 +1908,21 @@ fn build_link_one_id_at_a_time(sk: &mut Sketch, id: &str, lay: &Layout) -> Resul
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            differentiability,
+            fit_parameters,
             cut_from: None,
         });
+        let curve_index = sk.curves.len().saturating_sub(1);
+        if matches!(sk.curves.get(curve_index).map(|curve| &curve.kind), Some(CurveKind::Spline { control: false, .. })) {
+            sk.add_spline_derivative_rows_in_place(curve_index, None)?;
+            if let Some(CurveKind::Spline { handles, .. }) = sk.curves.get(curve_index).map(|curve| &curve.kind) {
+                for handle in handles.iter().flatten() {
+                    if let Some(point) = sk.points.get_mut(*handle) {
+                        point.fixed = true;
+                    }
+                }
+            }
+        }
     }
     for li in &lay.lone {
         point(sk, *li)?;

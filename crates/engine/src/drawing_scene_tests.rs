@@ -8471,7 +8471,11 @@ fn sheet_spline_handles_are_retained_and_bounded() {
     let mut solved = s.doc.solve_sheet_sketch(owner, id).unwrap();
     let mut geometry = Sketch::new();
     let pts = [(10.0, 10.0), (20.0, 20.0), (30.0, 10.0)].into_iter().map(|(x, y)| geometry.add_point(Vec2::new(x, y), None).unwrap()).collect();
-    let handles = [(12.0, 10.0), (22.0, 20.0), (32.0, 10.0)].into_iter().map(|(x, y)| geometry.add_point(Vec2::new(x, y), None).unwrap()).collect();
+    let handles = [(12.0, 10.0), (22.0, 20.0), (32.0, 10.0)]
+        .into_iter()
+        .map(|(x, y)| geometry.add_point(Vec2::new(x, y), None).unwrap())
+        .map(|point| vec![point])
+        .collect();
     geometry.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles }, None).unwrap();
     solved.sketch = geometry;
     let group = sketch::paper_group(&solved, 0.5).unwrap();
@@ -8480,7 +8484,7 @@ fn sheet_spline_handles_are_retained_and_bounded() {
     let Seg2::Cubic { p0, p1, .. } = path[0] else { panic!("expected cubic") };
     assert!(p1.x > p0.x && (p1.y - p0.y).abs() < 1e-9, "authored horizontal tangent retained");
     if let CurveKind::Spline { handles, .. } = &mut solved.sketch.curves[0].kind {
-        *handles = vec![usize::MAX; 501];
+        *handles = vec![vec![usize::MAX]; 501];
     }
     assert!(sketch::paper_group(&solved, 0.5).unwrap_err().to_string().contains("tangent handles"));
 }

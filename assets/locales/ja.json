@@ -2100,7 +2100,7 @@
   "cmd.sketch_spline_control_polygon": "制御多角形を追加",
   "cmd.sketch_spline_fit_point": "通過点スプライン",
   "cmd.sketch_spline_handles": "接線ハンドルを追加",
-  "cmd.sketch_spline_insert_point": "スプライン点を追加",
+  "cmd.sketch_spline_insert_point": "フィット点を挿入",
   "cmd.sketch_spline_remove_point": "スプライン点を削除",
   "cmd.sketch_spline_reset_handles": "接線ハンドルをリセット",
   "cmd.sketch_spline_reverse": "スプラインの方向を反転",

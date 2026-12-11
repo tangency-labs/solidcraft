@@ -123,6 +123,29 @@ impl CurveAt {
     }
 }
 
+/// Geometry for a search over the parameter interval of one fit spline span.
+pub struct FitSplineSpanQuery<'a> {
+    pub points: &'a [Vec2],
+    pub tips: &'a [Vec<Vec2>],
+    pub degree: usize,
+    pub continuity: usize,
+    pub parameters: &'a [f64],
+    pub span: usize,
+    pub bounds: [f64; 2],
+    pub target: Vec2,
+}
+
+/// Progress through the subdivision search for interval values that can hit a point.
+pub enum FitSplineSpanProgress {
+    Pending,
+    Complete(Vec<[f64; 2]>),
+    Unresolved(Vec<[f64; 2]>),
+}
+
+pub trait FitSplineSpanHits: Send {
+    fn advance(&mut self) -> FitSplineSpanProgress;
+}
+
 /// The curves and fitting of one kernel ([`crate::OpKind::Curves`]).
 pub trait Curves: Backend {
     /// Certify the maximum gap across both complete fitted rims. Each flag reverses the
@@ -243,6 +266,67 @@ pub trait Curves: Backend {
     fn check_periodic(&self, p: &[Vec2]) -> Result<(), CurveRefused>;
     /// The cubic Bézier pieces of the spline through `p` (closed when `periodic`).
     fn fit_beziers(&self, p: &[Vec2], periodic: bool) -> Result<Vec<[Vec2; 4]>, CurveRefused>;
+    /// Fit-point Hermite spans over stored fit parameters; an empty slice means unit intervals.
+    fn fit_point_spline_beziers_with_parameters(
+        &self,
+        points: &[Vec2],
+        handle_tips: &[Vec<Vec2>],
+        degree: usize,
+        continuity: usize,
+        parameters: &[f64],
+    ) -> Result<(Vec<Vec<Vec2>>, Vec<Vec<Vec2>>), CurveRefused>;
+    /// Prepare an incremental interval search. A singular or non-isolated case may be unresolved.
+    fn fit_spline_span_hits(&self, query: FitSplineSpanQuery<'_>) -> Result<Option<Box<dyn FitSplineSpanHits>>, CurveRefused>;
+    /// Natural derivative-handle tips for an odd-degree fit-point spline.
+    fn default_fit_point_spline_handle_tips(&self, points: &[Vec2], degree: usize) -> Result<Vec<Vec<Vec2>>, CurveRefused>;
+    /// Degree-elevate a Bezier span without changing its represented curve.
+    fn elevate_bezier_control_points(&self, controls: &[Vec2], target_degree: usize) -> Result<Vec<Vec2>, CurveRefused>;
+    /// Derivatives of a Bezier span at one endpoint, measured in its unit parameter interval.
+    fn bezier_endpoint_derivatives(&self, controls: &[Vec2], order_count: usize, at_end: bool) -> Result<Vec<Vec2>, CurveRefused>;
+    /// Derivatives of polynomial Bezier controls at a local parameter in `[0, 1]`.
+    fn bezier_derivatives_at(&self, controls: &[Vec2], order_count: usize, parameter: f64) -> Result<Vec<Vec2>, CurveRefused>;
+    /// Set a Bezier span's derivatives at one endpoint while preserving its other endpoint.
+    fn set_bezier_endpoint_derivatives(&self, controls: &mut [Vec2], derivatives: &[Vec2], at_end: bool) -> Result<(), CurveRefused>;
+    /// A fit-point derivative handle tip with offset `derivative / 3^order`, including the final
+    /// endpoint's outward convention for odd derivative orders.
+    fn fit_point_derivative_tip(&self, point: Vec2, derivative: Vec2, order: usize, at_final: bool) -> Result<Vec2, CurveRefused>;
+    /// Whether adjacent Bezier spans can share one fit-point derivative handle row at `degree`.
+    fn spans_share_fit_point_handles(&self, left: &[Vec2], right: &[Vec2], degree: usize) -> Result<bool, CurveRefused>;
+    /// Whether a fit spline's points and visible derivative tips lie on one span's endpoint chord.
+    fn fit_point_spline_stays_on_chord_line(&self, points: &[Vec2], tips: &[Vec<Vec2>], degree: usize, continuity: usize, span: usize) -> bool;
+    /// Whether polynomial Bezier controls stay on their endpoint chord and travel forward.
+    fn bezier_is_forward_on_chord(&self, controls: &[Vec2]) -> bool;
+    /// One bounded Newton refinement for a fit-spline interval and local Bezier parameter.
+    fn fit_point_spline_cursor_refinement_step(
+        &self,
+        point: Vec2,
+        nearby_point: Vec2,
+        tangent: Vec2,
+        interval: f64,
+        nearby_interval: f64,
+        parameter: f64,
+        target: Vec2,
+        bounds: [f64; 2],
+    ) -> Option<(f64, f64)>;
+    /// Distance between two finite planar points.
+    fn point_distance(&self, a: Vec2, b: Vec2) -> Option<f64>;
+    /// Whether two finite vectors point to opposite sides of a line through their origin.
+    fn vectors_have_negative_dot(&self, a: Vec2, b: Vec2) -> Option<bool>;
+    /// Rotate `vector` from `from` toward `to` around `center`, preserving its length.
+    fn rotate_point_between(&self, center: Vec2, from: Vec2, to: Vec2, vector: Vec2) -> Option<Vec2>;
+    /// Map a sketch pointer to the dragged point under the mirrored tangent scale and offset.
+    fn fit_point_drag_apply(&self, pointer: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// Map a dragged point back to the sketch pointer under the mirrored tangent scale and offset.
+    fn fit_point_drag_pointer(&self, point: Vec2, offset: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// Offset that maps a pointer to an existing point under an axis-aligned mirror scale.
+    fn fit_point_drag_offset(&self, point: Vec2, pointer: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// Move a dragged handle by a scaled pointer delta.
+    fn fit_point_drag_delta(&self, handle: Vec2, pointer_start: Vec2, pointer_now: Vec2, scale: Vec2) -> Option<Vec2>;
+    /// The centre and radius of the osculating circle from a point and its first two derivatives.
+    fn osculating_circle_from_derivatives(&self, point: Vec2, tangent: Vec2, acceleration: Vec2) -> Option<(Vec2, f64)>;
+    /// Acceleration at `fit` for the osculating circle through `pointer`, keeping its tangential
+    /// component from `current_acceleration`.
+    fn osculating_circle_acceleration(&self, fit: Vec2, pointer: Vec2, tangent: Vec2, current_acceleration: Vec2) -> Option<Vec2>;
     /// The natural fit's Hermite pieces through `p`, keeping its chord-length parameters.
     fn natural_spans(&self, p: &[Vec2]) -> Result<Vec<(Vec2, Vec2, Vec2, Vec2)>, CurveRefused>;
     /// Exact closest point on a non-rational planar B-spline, including active basis weights and

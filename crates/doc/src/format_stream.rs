@@ -1608,14 +1608,16 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
                     pts_info = Some(info);
                 }
                 "handles" => {
-                    let (is_arr, len) = map.next_value_seed(CountArraySeed { depth: 6, error: self.error })?;
+                    let (is_arr, entries, references, oversized_row) = map.next_value_seed(SplineHandlesSeed { depth: 6, error: self.error })?;
                     if !is_arr {
                         if self.summary.size_err.is_none() {
                             self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
                         }
                     } else {
-                        *self.point_references = self.point_references.saturating_add(len);
-                        if (len > solidcraft_sketch::MAX_SPLINE_POINTS || *self.point_references > 1_000_000) && self.summary.size_err.is_none() {
+                        *self.point_references = self.point_references.saturating_add(references);
+                        if (entries > solidcraft_sketch::MAX_SPLINE_POINTS || oversized_row || *self.point_references > 1_000_000)
+                            && self.summary.size_err.is_none()
+                        {
                             self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
                         }
                     }
@@ -1688,6 +1690,117 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
             }
         }
         Ok(())
+    }
+}
+
+/// Counts point IDs in either a legacy flat tangent-handle list or nested derivative-handle rows.
+struct SplineHandlesSeed<'a> {
+    depth: usize,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SplineHandlesSeed<'_> {
+    type Value = (bool, usize, usize, bool);
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SplineHandlesSeed<'_> {
+    type Value = (bool, usize, usize, bool);
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("spline handle indices or rows")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok((false, 0, 0, false))
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok((false, 0, 0, false))
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok((false, 0, 0, false))
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<Self::Value, E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok((false, 0, 0, false))
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Ok((false, 0, 0, false))
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok((false, 0, 0, false))
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok((false, 0, 0, false))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        NumberDepthSeed { noun: "design", depth: self.depth, error: self.error }.visit_map(map)?;
+        Ok((false, 0, 0, false))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error> {
+        let mut entries = 0usize;
+        let mut references = 0usize;
+        let mut oversized_row = false;
+        while let Some((row_references, row_too_large)) = seq.next_element_seed(SplineHandleEntrySeed { depth: self.depth + 1, error: self.error })? {
+            entries = entries.saturating_add(1);
+            references = references.saturating_add(row_references);
+            oversized_row |= row_too_large;
+        }
+        Ok((true, entries, references, oversized_row))
+    }
+}
+
+/// A legacy handle slot counts once; a nested row contributes each of its entries.
+struct SplineHandleEntrySeed<'a> {
+    depth: usize,
+    error: &'a mut Option<DocError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SplineHandleEntrySeed<'_> {
+    type Value = (usize, bool);
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> std::result::Result<Self::Value, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SplineHandleEntrySeed<'_> {
+    type Value = (usize, bool);
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a spline handle point index or derivative row")
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+        Ok((1, false))
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+        Ok((1, false))
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+        Ok((1, false))
+    }
+    fn visit_f64<E: de::Error>(self, x: f64) -> std::result::Result<Self::Value, E> {
+        if !(x.is_finite() && x.abs() <= MAX_REAL) {
+            return Err(fail(self.error, DocError::Invalid(format!("damaged design: the number {x} is out of range"))));
+        }
+        Ok((1, false))
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+        Ok((1, false))
+    }
+    fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok((1, false))
+    }
+    fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
+        Ok((1, false))
+    }
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> std::result::Result<Self::Value, A::Error> {
+        NumberDepthSeed { noun: "design", depth: self.depth, error: self.error }.visit_map(map)?;
+        Ok((1, false))
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> std::result::Result<Self::Value, A::Error> {
+        let (_, len, _, _) = IndexArraySeed { depth: self.depth, error: self.error }.visit_seq(seq)?;
+        Ok((len, len > solidcraft_sketch::MAX_SPLINE_POINTS))
     }
 }
 

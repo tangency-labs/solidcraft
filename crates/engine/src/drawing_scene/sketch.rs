@@ -215,14 +215,20 @@ fn check(solved: &SolvedSheetSketch) -> Result<Vec<(usize, usize)>> {
 
 fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut usize) -> Result<usize> {
     let fail = |why| error(solved, Some(&curve.id), why);
-    if let CurveKind::Spline { pts, degree, control, periodic, nurbs, handles } = &curve.kind {
-        if !(2..=MAX_SPLINE_POINTS).contains(&pts.len()) || !(1..=5).contains(degree) || (*control && pts.len() <= usize::from(*degree)) {
+    if let CurveKind::Spline { pts, degree, control, periodic, nurbs, handles, .. } = &curve.kind {
+        if !(2..=MAX_SPLINE_POINTS).contains(&pts.len())
+            || !(1..=solidcraft_kernel::api::MAX_BEZIER_DEGREE as u8).contains(degree)
+            || (*control && pts.len() <= usize::from(*degree))
+        {
             return Err(fail("invalid sheet spline size or degree"));
         }
         if *periodic && (*control || *degree != 3 || pts.len() < 4) {
             return Err(fail("periodic sheet spline must be a cubic fit spline"));
         }
-        if !handles.is_empty() && (*control || handles.len() != if *periodic { pts.len() - 1 } else { pts.len() }) {
+        let handle_order_count = if *control { 0 } else { usize::from(degree.saturating_sub(1)) / 2 };
+        if (!handles.is_empty() && (*control || handles.len() != if *periodic { pts.len() - 1 } else { pts.len() }))
+            || handles.iter().any(|row| row.len() != handle_order_count)
+        {
             return Err(fail("invalid sheet spline tangent handles"));
         }
         if let Some(nurbs) = nurbs {
@@ -231,7 +237,7 @@ fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut
             }
             nurbs.check(pts.len(), *degree).map_err(|_| fail("invalid sheet spline knots or weights"))?;
         }
-        *entities = entities.saturating_add(pts.len()).saturating_add(handles.len());
+        *entities = entities.saturating_add(pts.len()).saturating_add(handles.iter().map(Vec::len).sum::<usize>());
     }
     if curve.kind.point_ids().iter().any(|&index| sk.points.get(index).is_none()) {
         return Err(fail("curve references an unknown point"));

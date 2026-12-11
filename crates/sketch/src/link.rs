@@ -1680,8 +1680,19 @@ impl Sketch {
                     (CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, "s")
                 }
             };
+            let differentiability = match &kind {
+                CurveKind::Spline { control: true, degree, nurbs, .. } => {
+                    Some(super::model::control_spline_differentiability(*degree, nurbs.as_ref()))
+                }
+                CurveKind::Spline { control: false, degree, .. } if *degree > 3 => Some(degree.saturating_sub(1) / 2),
+                _ => None,
+            };
+            let fit_parameters = match &kind {
+                CurveKind::Spline { pts, control: false, degree, .. } if *degree > 3 => Some((0..pts.len()).map(|index| index as f64).collect()),
+                _ => None,
+            };
             let cid = sk.fresh(prefix)?;
-            sk.push_curve(Curve {
+            sk.push_link_curve(Curve {
                 id: cid,
                 kind,
                 construction: false,
@@ -1692,8 +1703,10 @@ impl Sketch {
                 infinite: false,
                 spline_handle_of: None,
                 spline_control_polygon_of: None,
+                differentiability,
+                fit_parameters,
                 cut_from: None,
-            });
+            })?;
         }
         for li in &lay.lone {
             point(&mut sk, *li)?;
@@ -1899,6 +1912,53 @@ impl Sketch {
     /// [`Sketch::update_link`], also reporting constraints removed by a rebuild.
     pub fn update_link_detail(&mut self, id: &str, geom: &[LinkGeom]) -> Result<LinkUpdate> {
         self.update_link_read(id, geom, false, &[], None, false).map(|(update, _)| update)
+    }
+
+    /// Move generated visible derivative handles with the fit points of a linked spline. Link
+    /// points are refreshed in place to preserve their ids; leaving these fixed tips behind would
+    /// make a translated legacy cubic bow instead of following its straight source.
+    fn refresh_link_natural_handles(&mut self, id: &str) -> Result<()> {
+        for curve_index in self.link_curves(id) {
+            let Some(curve) = self.curves.get(curve_index).cloned() else { continue };
+            let CurveKind::Spline { pts, control: false, periodic, degree, handles, .. } = &curve.kind else {
+                continue;
+            };
+            if handles.is_empty() {
+                continue;
+            }
+            let fit: Vec<Vec2> = pts
+                .iter()
+                .map(|point| self.point(*point).ok_or_else(|| SketchError::Invalid("missing linked spline fit point".into())))
+                .collect::<Result<_>>()?;
+            let natural = if curve.is_polynomial_fit_point_spline() {
+                crate::curves::default_polynomial_fit_point_spline_handle_tips(&fit, *degree, *periodic)?
+            } else {
+                crate::curves::default_fit_point_spline_handle_tips(&fit, *degree, *periodic)?
+            };
+            if natural.len() != handles.len() {
+                return Err(SketchError::Invalid("linked spline derivative rows do not match its fit points".into()));
+            }
+            let max_order = usize::from(degree.saturating_sub(1)) / 2;
+            let hidden_count = usize::from(curve.spline_differentiability().saturating_sub(max_order as u8)).min(max_order);
+            let first_hidden_slot = max_order - hidden_count;
+            let row_count = handles.len();
+            for (row_index, (row, tips)) in handles.iter().zip(natural).enumerate() {
+                if row.len() != tips.len() {
+                    return Err(SketchError::Invalid("linked spline derivative row has an invalid order".into()));
+                }
+                for (slot, (handle, tip)) in row.iter().zip(tips).enumerate() {
+                    let solver_owned = row_index > 0 && row_index + 1 < row_count && (first_hidden_slot..max_order).contains(&slot);
+                    if solver_owned {
+                        continue;
+                    }
+                    let Some(point) = self.points.get_mut(*handle) else {
+                        return Err(SketchError::Invalid("missing linked spline derivative point".into()));
+                    };
+                    point.pos = tip;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Record which model edge each curve of link `id` stands for: `names[i]` is the persistent
@@ -2339,7 +2399,7 @@ impl Sketch {
                 Some(CurveKind::Arc { c, a, b }) => Some(LCurve::Arc(local(*c)?, local(*a)?, local(*b)?)),
                 Some(CurveKind::Conic { a, b, apex, rho }) => Some(LCurve::Conic(local(*a)?, local(*b)?, local(*apex)?, *rho)),
                 Some(CurveKind::Ellipse { c, m, r }) => Some(LCurve::Ellipse(local(*c)?, local(*m)?, *r)),
-                Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, handles }) if handles.is_empty() => {
+                Some(CurveKind::Spline { pts, control, degree, periodic, nurbs, .. }) => {
                     let (a, b) = (local(*pts.first()?)?, local(*pts.last()?)?);
                     let inner: Vec<usize> =
                         pts.get(1..pts.len().saturating_sub(1)).unwrap_or_default().iter().map(|q| local(*q)).collect::<Option<_>>()?;
@@ -2466,6 +2526,7 @@ impl Sketch {
                         }
                     }
                 }
+                self.refresh_link_natural_handles(id)?;
                 return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, if same { in_order() } else { geometric.clone().and_then(read) }));
             }
         }
@@ -2564,6 +2625,7 @@ impl Sketch {
                         nurbs.clone_from(value);
                     }
                 }
+                self.refresh_link_natural_handles(id)?;
                 return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, in_order()));
             } else if !ambiguous {
                 let (a, b) = match &loop_roles {
@@ -2692,6 +2754,7 @@ impl Sketch {
                             nurbs.clone_from(value);
                         }
                     }
+                    self.refresh_link_natural_handles(id)?;
                     return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, read(kept)));
                 }
                 // A face resized by more than the match above allows (#9001: an angle's wall made
@@ -2755,6 +2818,7 @@ impl Sketch {
                     nurbs.clone_from(k);
                 }
             }
+            self.refresh_link_natural_handles(id)?;
             return Ok((LinkUpdate { rebuilt: false, dropped: Vec::new() }, in_order()));
         }
         // A face seen edge-on was once saved as two lines on the same two points, one each way;

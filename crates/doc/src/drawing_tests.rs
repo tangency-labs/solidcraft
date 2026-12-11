@@ -1323,7 +1323,10 @@ fn sheet_sketch_load_restores_a_missing_spline_tangent_line() {
         sketch.add_point(cad_values::Vec2::new(x, y), None).unwrap();
     }
     sketch
-        .add_curve(CurveKind::Spline { pts: vec![1, 2], handles: vec![3, 4], degree: 3, control: false, periodic: false, nurbs: None }, Some("s1"))
+        .add_curve(
+            CurveKind::Spline { pts: vec![1, 2], handles: vec![vec![3], vec![4]], degree: 3, control: false, periodic: false, nurbs: None },
+            Some("s1"),
+        )
         .unwrap();
     let line = sketch.add_line_pts(1, 3, Some("h1")).unwrap();
     sketch.curves[line].construction = true;

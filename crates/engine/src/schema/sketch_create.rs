@@ -155,6 +155,186 @@ pub struct SplineRemovePointResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Cut an open fit-point spline at one of its interior fit points. Both halves retain the exact
+/// original spans and get independent derivative handles at their shared point.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineSplitParams {
+    #[serde(deserialize_with = "spline_id")]
+    pub curve: String,
+    #[serde(deserialize_with = "point_ref")]
+    pub point: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SplineSplitResult {
+    /// Original curve id and the new curve id, in curve order.
+    pub curves: [String; 2],
+    /// The shared fit point id.
+    pub point: String,
+    pub sketch: Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// Convert a spline into an editable fit-point spline.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineConvertToFitPointParams {
+    #[serde(deserialize_with = "spline_id")]
+    pub curve: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+/// Convert a chord-scaled cubic fit-point spline to the explicit polynomial representation.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineConvertToPolynomialParams {
+    #[serde(deserialize_with = "spline_id")]
+    pub curve: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+/// Change the degree of one or more fit-point splines.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineChangeDegreeParams {
+    /// The fit-point spline ids.
+    #[serde(deserialize_with = "spline_ids")]
+    pub curves: Vec<String>,
+    /// The target odd degree.
+    pub degree: FitPointSplineDegree,
+    /// The sketch (default: the one being edited).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+/// Change the minimum continuity of one or more open fit-point splines.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineChangeDifferentiabilityParams {
+    /// The fit-point spline ids.
+    #[serde(deserialize_with = "spline_ids")]
+    pub curves: Vec<String>,
+    /// The target minimum continuity, validated against each selected spline's degree.
+    pub differentiability: EditableSplineDifferentiability,
+    /// The sketch (default: the one being edited).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+/// Change one open fit-point spline span's parameter interval.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineParameterIntervalParams {
+    #[serde(deserialize_with = "spline_id")]
+    pub curve: String,
+    /// Zero-based span index.
+    pub span: usize,
+    /// Positive interval length.
+    pub interval: f64,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
+/// A list of spline ids, with the handler's message for anything else.
+fn spline_ids<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Array(ids) if !ids.is_empty() && ids.iter().all(Value::is_string) => {
+            Ok(ids.into_iter().filter_map(|id| id.as_str().map(str::to_owned)).collect())
+        }
+        _ => Err(serde::de::Error::custom("must be a non-empty list of spline ids")),
+    }
+}
+
+/// A supported fit-point spline degree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FitPointSplineDegree(pub u8);
+
+impl<'de> Deserialize<'de> for FitPointSplineDegree {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_u64()
+            .and_then(|degree| u8::try_from(degree).ok())
+            .filter(|degree| matches!(degree, 3 | 5 | 7 | 9))
+            .map(FitPointSplineDegree)
+            .ok_or_else(|| serde::de::Error::custom("must be a fit-point spline degree of 3, 5, 7 or 9"))
+    }
+}
+
+/// A requested fit-point spline differentiability value, validated against the selected degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditableSplineDifferentiability(pub u8);
+
+impl<'de> Deserialize<'de> for EditableSplineDifferentiability {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|value| (1..=8).contains(value))
+            .map(EditableSplineDifferentiability)
+            .ok_or_else(|| serde::de::Error::custom("must be a whole number from 1 to 8"))
+    }
+}
+
+impl JsonSchema for EditableSplineDifferentiability {
+    fn schema_name() -> Cow<'static, str> {
+        "EditableSplineDifferentiability".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The minimum continuity at interior fit points. Valid range depends on the selected spline degree: degree 3 allows 1–2, degree 5 allows 2–4, degree 7 allows 3–6, and degree 9 allows 4–8.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8
+        })
+    }
+}
+
+impl JsonSchema for FitPointSplineDegree {
+    fn schema_name() -> Cow<'static, str> {
+        "FitPointSplineDegree".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The target fit-point spline degree.",
+            "type": "integer",
+            "enum": [3, 5, 7, 9]
+        })
+    }
+}
+
+/// Join two open splines at their shared endpoint into fit-point spans of a supported degree.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SplineJoinParams {
+    #[serde(deserialize_with = "spline_id")]
+    pub a: String,
+    #[serde(deserialize_with = "spline_id")]
+    pub b: String,
+    #[serde(deserialize_with = "point_ref")]
+    pub point: String,
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
 /// A point reference, with the handler's message for anything else.
 fn point_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     match Value::deserialize(d)? {
@@ -204,6 +384,9 @@ pub struct SplineHandlesResult {
     pub curve: String,
     /// The handle point ids, in fit point order.
     pub handles: Vec<String>,
+    /// Every derivative handle id, grouped by fit point and ordered by derivative.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derivative_handles: Vec<Vec<String>>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -230,7 +413,7 @@ pub struct SplineResetHandlesParams {
 pub struct SplineResetHandlesResult {
     /// The spline's curve id (unchanged).
     pub curve: String,
-    /// The removed handle point ids, in fit point order.
+    /// Empty: dense derivative handle point ids stay attached to the spline.
     pub removed: Vec<String>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
@@ -567,6 +750,34 @@ impl<'de> Deserialize<'de> for SplineDegree {
             .filter(|d| (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(d))
             .map(SplineDegree)
             .ok_or_else(|| D::Error::custom(whole("`degree` must be a whole number from 1 to 9")))
+    }
+}
+
+/// Minimum continuity of an odd-degree fit-point spline, validated against its degree by the
+/// command handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SplineDifferentiability(pub u8);
+
+impl<'de> Deserialize<'de> for SplineDifferentiability {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Value::deserialize(d)?
+            .as_u64()
+            .and_then(|value| u8::try_from(value).ok())
+            .filter(|value| (2..=4).contains(value))
+            .map(SplineDifferentiability)
+            .ok_or_else(|| D::Error::custom(whole("`differentiability` must be a whole number from 2 to 4")))
+    }
+}
+
+impl JsonSchema for SplineDifferentiability {
+    fn schema_name() -> Cow<'static, str> {
+        "SplineDifferentiability".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "Minimum continuity enforced at interior fit points of a degree-five spline. 2 keeps its tangent and acceleration handles editable; 3 solves for accelerations; 4 solves for both derivatives.",
+            "type": "integer", "minimum": 2, "maximum": 4
+        })
     }
 }
 
@@ -1178,6 +1389,29 @@ pub struct FitPointSplineParams {
     #[serde(default)]
     pub construction: Option<bool>,
     /// The sketch (default: the one being edited).
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+}
+
+/// Draw an open degree-five fit spline through the points.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = points_required)]
+pub struct FitPointQuinticParams {
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SplinePoints")]
+    pub points: Option<SplinePoints>,
+    /// Minimum continuity enforced at each interior fit point. Default: 2.
+    #[serde(default)]
+    #[schemars(with = "SplineDifferentiability")]
+    pub differentiability: Option<SplineDifferentiability>,
+    /// Optional visible derivative-handle rows, one row per fit point, in derivative order.
+    /// Each [x, y] is a handle tip. Endpoint rows include every derivative. At an interior point,
+    /// include only the visible low-order derivatives; differentiability determines how many the
+    /// solver computes and caches. Omit the field to use natural defaults.
+    #[serde(default)]
+    pub derivative_handles: Option<Vec<Vec<[f64; 2]>>>,
+    #[serde(default)]
+    pub construction: Option<bool>,
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
 }

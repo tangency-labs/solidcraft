@@ -1188,7 +1188,7 @@
   "cmd.sketch_spline_control_point": "ສະປລາຍນ໌ຈາກຈຸດຄວບຄຸມ",
   "cmd.sketch_spline_control_point_5": "ສະປລາຍນ໌ຈາກຈຸດຄວບຄຸມ (ລະດັບ 5)",
   "cmd.sketch_spline_fit_point": "ສະປລາຍນ໌ແບບຜ່ານຈຸດ",
-  "cmd.sketch_spline_insert_point": "ເພີ່ມຈຸດເທິງສະປລາຍນ໌",
+  "cmd.sketch_spline_insert_point": "ແຊກຈຸດປັບເສັ້ນ",
   "cmd.sketch_spline_reverse": "ກັບທິດທາງສະປລາຍນ໌",
   "cmd.sketch_spun_profile": "ໂປຣໄຟລ໌ໝຸນວຽນ",
   "cmd.sketch_toggle_diameter": "ສະຫຼັບລັດສະໝີ / ເສັ້ນຜ່າກາງ",

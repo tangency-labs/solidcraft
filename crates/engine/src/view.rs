@@ -1021,30 +1021,52 @@ fn curve_visible_with(sk: &Sketch, i: usize, cut_source: impl FnOnce() -> bool) 
     !(c.construction && sk.view.hide_construction)
 }
 
-/// One tangent guide of a selected fit spline: the guide runs from `mirror` through `fit` to
-/// `handle`. `point` is the stored handle point, `None` while the spline only shows where its
-/// handles start (they are stored by the first drag of one, #6502).
+/// One derivative guide of a selected fit spline: the guide runs from `mirror` through `fit` to
+/// `handle`. `point` is the stored derivative-handle point when one is available.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SplineGuide {
+    /// Index in the fit-point list, even when earlier guides are hidden by continuity.
+    pub fit_index: usize,
     pub fit: Vec2,
     pub handle: Vec2,
     pub mirror: Vec2,
     pub point: Option<usize>,
 }
 
-/// The tangent guides spline `curve` shows while it is selected: one per fit point, from its
-/// stored handles, or else from where [`Sketch::spline_handle_preview`] would start them. Empty
-/// for a curve that is not a fit spline or cannot take handles.
+fn shared_spline_end(sk: &Sketch, fit: usize) -> bool {
+    sk.shared_spline_endpoint(fit)
+}
+
+/// The tangent guides spline `curve` shows while it is selected. Empty for a curve that is not a
+/// fit spline or cannot take handles.
 pub fn spline_tangent_guides(sk: &Sketch, curve: usize) -> Vec<SplineGuide> {
+    spline_derivative_guides(sk, curve, 1)
+}
+
+/// Derivative handles of a selected fit spline, one per visible fit-point/order pair. The model
+/// owns hidden continuity handles as cached geometry; they do not become editable UI handles.
+pub fn spline_derivative_guides(sk: &Sketch, curve: usize, order: usize) -> Vec<SplineGuide> {
     let Some(CurveKind::Spline { pts, control: false, handles, .. }) = sk.curves.get(curve).map(|c| &c.kind) else {
         return Vec::new();
     };
-    let guide = |fit: Vec2, handle: Vec2, point| SplineGuide { fit, handle, mirror: fit * 2.0 - handle, point };
-    if !handles.is_empty() {
-        return pts.iter().zip(handles).filter_map(|(fit, handle)| Some(guide(sk.point(*fit)?, sk.point(*handle)?, Some(*handle)))).collect();
-    }
-    let Some(preview) = sk.spline_handle_preview(curve) else { return Vec::new() };
-    pts.iter().zip(preview).filter_map(|(fit, handle)| Some(guide(sk.point(*fit)?, handle, None))).collect()
+    let Some(tips) = sk.spline_derivative_preview(curve, order) else { return Vec::new() };
+    let solver_owned = sk.solver_owned_derivative_points();
+    let shared_start = pts.first().is_some_and(|fit| shared_spline_end(sk, *fit));
+    let shared_end = pts.last().is_some_and(|fit| shared_spline_end(sk, *fit));
+    pts.iter()
+        .zip(tips)
+        .enumerate()
+        .filter_map(|(index, (fit_id, tip))| {
+            let fit = sk.point(*fit_id)?;
+            let point = handles.get(index).and_then(|row| row.get(order.checked_sub(1)?)).copied();
+            if point.is_some_and(|point| solver_owned.contains(&point)) {
+                return None;
+            }
+            let shared = (index == 0 && shared_start) || (index + 1 == pts.len() && shared_end);
+            let mirror = if order % 2 == 1 && !shared { fit * 2.0 - tip } else { fit };
+            Some(SplineGuide { fit_index: index, fit, handle: tip, mirror, point })
+        })
+        .collect()
 }
 
 /// The full, two-sided display segment for a spline's tangent construction line.
@@ -1059,12 +1081,13 @@ pub fn spline_handle_display_line(sk: &Sketch, i: usize) -> Option<(Vec2, Vec2)>
     };
     let (fit_point, handle_point) = pts
         .iter()
-        .zip(handles)
+        .zip(handles.iter().filter_map(|row| row.first()))
         .find_map(|(fit, handle)| ((*fit == *a && *handle == *b) || (*fit == *b && *handle == *a)).then_some((*fit, *handle)))?;
     let origin = sk.point(fit_point)?;
     let handle = sk.point(handle_point)?;
     let direction = handle - origin;
-    Some((origin - direction, handle))
+    let shared = (pts.first() == Some(&fit_point) || pts.last() == Some(&fit_point)) && shared_spline_end(sk, fit_point);
+    Some((if shared { origin } else { origin - direction }, handle))
 }
 
 /// Point roles shown and picked individually. Associated offsets keep their generated
@@ -1133,12 +1156,13 @@ impl<'a> SketchPointVisibility<'a> {
                     .map(|(_, p)| p.id.as_str()),
             );
         }
-        for handle in sk.curves.iter().flat_map(|curve| match &curve.kind {
-            CurveKind::Spline { handles, .. } => handles.as_slice(),
-            _ => &[],
-        }) {
-            if let Some(point) = sk.points.get(*handle) {
-                hidden.insert(point.id.as_str());
+        for curve in &sk.curves {
+            if let CurveKind::Spline { handles, .. } = &curve.kind {
+                for handle in handles.iter().flatten() {
+                    if let Some(point) = sk.points.get(*handle) {
+                        hidden.insert(point.id.as_str());
+                    }
+                }
             }
         }
         Self { hidden }
