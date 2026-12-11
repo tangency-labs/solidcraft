@@ -382,7 +382,11 @@ impl<'a> TargetTopologyChanges<'a> {
             return true;
         }
         rails.into_iter().flatten().any(on)
-            || geom.other_rails1.iter().chain(&geom.other_rails2).any(|&e| on(e))
+            || geom
+                .other_rails1
+                .iter()
+                .chain(&geom.other_rails2)
+                .any(|&e| on(e))
             || geom.side_eus.iter().any(|&feu| {
                 self.pseudo.brep().edgeuse(feu).map_or(true, |u| {
                     u.edge
