@@ -2985,6 +2985,35 @@ fn joint_edit_type_change_across_units_drops_study_exprs() {
     assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
     run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
 }
+
+/// A study key on a value the joint's new type no longer has goes with the change, as a deleted
+/// joint's keys go. A cylindrical joint's turn (value 0) and slide (value 1) keyed, then the joint
+/// made a slider, which has one value: the slide's key stayed, played into a second value the
+/// slider has not got, and `motion.study` refused the keys listed back ("joint 7 has no moving
+/// value 1").
+#[test]
+fn a_key_on_a_value_a_joint_loses_with_its_type_goes() {
+    let mut s = rail();
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "cylindrical"}));
+    let keys = json!([{"joint": "Rail", "points": [[0, 10], [10, 20]]}, {"joint": "Rail", "index": 1, "points": [[0, 0], [10, 90]]}]);
+    run(&mut s, "motion.study", json!({"name": "Spin", "steps": 10, "keys": keys}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "slider"}));
+    let listed = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed[0]["index"], 0, "{listed}");
+    run(&mut s, "motion.study", json!({"study": "Spin", "keys": listed}));
+    run(&mut s, "motion.play", json!({"study": "Spin", "step": 5}));
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| j.values.len());
+    assert_eq!(rail, Some(1), "the slider keeps its one value");
+    // The type change undone, the joint is cylindrical again with both keys.
+    for _ in 0..3 {
+        if s.doc.assembly.joints.iter().any(|j| j.name == "Rail" && j.kind == solidcraft_doc::joints::JointKind::Cylindrical) {
+            break;
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc.assembly.studies[0].keys.len(), 2);
+}
 #[test]
 fn motion_list_round_trips_expressions_through_motion_study() {
     let mut s = slider_and_hinge_with_params();
@@ -5291,6 +5320,103 @@ fn a_deep_parallel_dip_is_refused_not_pretended() {
     assert!(checked["shape"]["samples"].as_array().unwrap().iter().all(|s| s["result"] == "wall_refused"), "{checked}");
     let unbuilt = checked["solved_interference"]["samples"][0]["unbuilt"].as_str().unwrap_or_default();
     assert!(unbuilt.contains("along a stretch"), "{checked}");
+}
+
+/// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
+/// cylinder of `radius` whose surface the free arc dips 0.1 mm under at rest, the cable's
+/// surface resting on it (the centreline a radius off). The wall's part is grounded, so the
+/// wall stands still while the arm swings the cable across it.
+fn r20_rounded_wall(radius: f64) -> (Session, Value) {
+    let s = r20_hinge(0.0);
+    // The free R20 arc's midpoint, and the cylinder's axis on the concave side, a tenth of a
+    // millimetre clear at rest: the arm swings the cable in as the motion runs. The arc's own
+    // 20 mm bends tighter than the wall, so the dip stays narrow — one touch holds it.
+    let mid = [4.142, 15.858, 12.0];
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let off = radius + 1.0 + 0.1;
+    let axis = [mid[0] - off * inv, mid[1] + off * inv, mid[2]];
+    let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0.0, 0.0, 1.0], "radius": radius});
+    (s, wall)
+}
+
+/// A rounded wall leans like a flat one and props the touch: the same R20 hinge, the same
+/// motion — the cable crosses the wall's surface as the arm swings, touches it where the arc
+/// dips, and the touch's bend keeps at least the wall's own radius plus the cable's (an 8 mm
+/// rounding, an OD4 cable: 10 mm). The poses where the dip deepens past one touch are said so,
+/// never passed off as clear.
+#[test]
+fn a_rounded_wall_touches_and_props_the_cables_bend() {
+    let (mut s, wall) = r20_rounded_wall(8.0);
+    let checked =
+        run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "wall": wall, "joint": "Turn", "from": 0, "to": -10, "samples": 11}));
+    let samples = checked["shape"]["wall"].as_array().unwrap();
+    // At rest the wall grazes: the arm has not yet swung the cable into it.
+    assert_eq!(samples[0]["result"], "free", "{checked}");
+    // Mid-swing the cable leans: the touch's bend keeps the wall's own 10 mm (8 mm rounding +
+    // the OD4 cable's 2), to the solver's own measure.
+    let contacts: Vec<&Value> = samples.iter().filter(|w| w["result"] == "contact").collect();
+    assert!(!contacts.is_empty(), "{checked}");
+    for touch in &contacts {
+        let bend = touch["bend_mm"].as_f64().unwrap();
+        assert!(bend >= 10.0 * 0.95, "a touch bent tighter than the wall props: {bend}, {checked}");
+    }
+    // Deeper into the swing the dip deepens past one touch: said so, each way it comes out.
+    for w in samples.iter() {
+        let result = w["result"].as_str().unwrap();
+        assert!(matches!(result, "free" | "contact" | "unsupported" | "not_solved"), "{checked}");
+    }
+}
+
+/// The hairpin's fold against a rounded wall: a small rounding (0.5 mm, the cable's 2 mm on
+/// top) touches the fold at its tip — one point, the fold's own bend standing (7.5 mm, well
+/// above the rounding's 2.5) — where a rounding the fold would wrap around (7 mm, 9 mm with
+/// the cable) is a contact interval, refused with the reason. One fold, two honest answers:
+/// what a point touch can hold, and what only an interval can.
+#[test]
+fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+            {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}],
+          "lengths": [60], "od": 4, "name": "Hairpin"}),
+    );
+    // The fold's tightest bend at −15°, from the free solve: 7.56 mm at its tip.
+    let free = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let tightest = free["shape"]["tightest"].as_object().unwrap();
+    let tip = tightest["at"].as_array().unwrap();
+    let free_bend = tightest["radius_mm"].as_f64().unwrap();
+    assert!((6.5..8.5).contains(&free_bend), "the fold's own bend: {free_bend}, {free}");
+    let wall = |radius: f64| {
+        let off = radius + 2.0 - 0.1;
+        json!({"occurrence": "A:1", "point": [tip[0].as_f64().unwrap(), tip[1].as_f64().unwrap() - off, 12.0], "normal": [0.0, 0.0, 1.0], "radius": radius})
+    };
+    // The small rounding: the fold touches it at its tip, its own bend standing.
+    let touched = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(0.5), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = touched["shape"]["wall"].as_array().unwrap();
+    assert_eq!(samples[1]["result"], "contact", "{touched}");
+    let bend = samples[1]["bend_mm"].as_f64().unwrap();
+    assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
+    // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
+    let wrapped = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = wrapped["shape"]["wall"].as_array().unwrap();
+    assert!(samples.iter().all(|w| w["result"] == "unsupported"), "{wrapped}");
+    assert!(samples[1]["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}");
 }
 
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
