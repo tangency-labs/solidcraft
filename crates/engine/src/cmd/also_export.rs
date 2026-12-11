@@ -66,7 +66,7 @@ pub fn export_beside(s: &mut Session, design: &str, formats: &[&str], writer: Op
 }
 
 /// One export beside the design: written in a private folder beside `path`, then moved over
-/// `path` in one atomic write.
+/// `path` in one atomic write. The error leaves out `path`, which the caller reports with it.
 fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: Option<&str>) -> std::result::Result<(), String> {
     if cfg!(target_arch = "wasm32") {
         return Err("the browser keeps only the design file".into());
@@ -76,12 +76,12 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
         return Err("exports beside a design are written only on this computer, not to a network location".into());
     }
     // The same folders the save itself may write to.
-    solidcraft_io::vfs::check(path).map_err(|e| format!("{path}: {e}"))?;
+    solidcraft_io::vfs::check(path).map_err(|e| e.to_string())?;
     let target = std::path::Path::new(path);
     if target.is_dir() {
-        return Err(format!("{path} is a folder"));
+        return Err("a folder has that name".into());
     }
-    let staging = Staging::new(target).map_err(|e| format!("{path}: {e}"))?;
+    let staging = Staging::new(target).map_err(|e| e.to_string())?;
     let staged = staging.dir.join(target.file_name().unwrap_or_default());
     let staged = staged.to_string_lossy().into_owned();
     let mut params = json!({"path": staged});
@@ -91,8 +91,8 @@ fn export_one(s: &mut Session, design: &str, path: &str, format: &str, writer: O
         params["writer"] = json!(writer);
     }
     super::file::export(s, &params).map_err(|e| e.to_string())?;
-    let bytes = std::fs::read(&staged).map_err(|e| format!("{staged}: {e}"))?;
-    solidcraft_io::write_atomic(target, &bytes, false).map_err(|e| format!("{path}: {e}"))
+    let bytes = std::fs::read(&staged).map_err(|e| e.to_string())?;
+    solidcraft_io::write_atomic(target, &bytes, false).map_err(|e| e.to_string())
 }
 
 /// The private folder an export is written in before it replaces the file beside the design;
