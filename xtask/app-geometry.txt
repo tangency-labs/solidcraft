@@ -391,7 +391,6 @@ crates/doc/src/sheet_surface_convert.rs:face_chart components=4
 crates/doc/src/sheet_surface_convert.rs:flat_anchors normalized=1
 crates/doc/src/sheet_surface_convert.rs:fold_onto components=2
 crates/doc/src/sheet_surface_convert.rs:in_space normalized=2
-crates/doc/src/sheet_surface_convert.rs:junction_slits dot=5,normalized=1
 crates/doc/src/sheet_surface_convert.rs:level_of cross=2,dot=6
 crates/doc/src/sheet_surface_convert.rs:on_material normalized=1
 crates/doc/src/sheet_surface_convert.rs:outline_ends dot=2,hypot=6
