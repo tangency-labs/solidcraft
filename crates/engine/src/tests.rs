@@ -2056,6 +2056,7 @@ fn hostile_params_never_panic() {
         "curves",
         "damping",
         "datum",
+        "definition",
         "delete",
         "density",
         "depth",
@@ -2075,6 +2076,7 @@ fn hostile_params_never_panic() {
         "end",
         "entities",
         "entity",
+        "entry",
         "expression",
         "extend",
         "face",
@@ -2105,6 +2107,7 @@ fn hostile_params_never_panic() {
         "keep_with",
         "kind",
         "length",
+        "library",
         "line",
         "line_group",
         "lines",
@@ -2137,6 +2140,7 @@ fn hostile_params_never_panic() {
         "pairs",
         "parallel_to",
         "path",
+        "place",
         "plane",
         "point",
         "points",
@@ -2148,7 +2152,9 @@ fn hostile_params_never_panic() {
         "profile",
         "profiles",
         "project_edges",
+        "provenance",
         "radius",
+        "read_only",
         "reference_hides_model",
         "reference_shown_percent",
         "reference_style",
@@ -2156,6 +2162,7 @@ fn hostile_params_never_panic() {
         "refs",
         "remove",
         "reverse",
+        "revision",
         "rho",
         "scale",
         "seam",
@@ -2230,6 +2237,10 @@ fn hostile_params_never_panic() {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
+                    // `file.gpg_keys` must not run this computer's GnuPG on the user's keys for every
+                    // hostile value: GnuPG can leave a background process holding the test's output
+                    // open (#25939). The switch holds for this thread only.
+                    crate::gpg::tests_without_gpg::set(true);
                     let mut internal = Vec::new();
                     while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let id = *id;
@@ -4310,6 +4321,35 @@ fn press_pull_pushes_in_by_a_formula() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 18.0) < 1e-6);
 }
 
+/// Press Pull picks cut or join from the distance as the extrude reads it. In an inch design
+/// `=1-w` with `w` = 10 mm is 15.4 mm out; it was read as 9 mm in and cut.
+#[test]
+fn press_pull_reads_a_formula_in_the_designs_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "40 mm", "width": "30 mm", "height": "20 mm"}));
+    run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": "=1-w"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 35.4) < 1e-6);
+}
+
+/// Press Pull on a blend keeps the stored radius in millimetres when the distance is a formula
+/// without a unit. After a switch to inches a stored `4` became 4 in.
+#[test]
+fn press_pull_on_a_blend_keeps_its_stored_radius_in_millimetres() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 300, "height": 200}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 100]], "radius": 4}))["feature"].as_u64().unwrap();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let off = 4.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let out = run(&mut s, "solid.press_pull", json!({"face": [off, off, 100], "distance": "=w"}));
+    let radius = out["radius"].as_str().unwrap();
+    let mm = Document::eval_as_features(&s.doc.evaluation_values(), radius, solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((mm - 29.4).abs() < 1e-9, "{radius} = {mm}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None);
+}
+
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
 #[test]
 fn extrude_a_body_face() {
@@ -5257,8 +5297,7 @@ fn material_and_appearance_colours_export_to_step() {
     run(&mut s, "appearance.assign", json!({"bodies": ["RedAbs"], "color": "#d01c1c"}));
     assert!(s.execute("appearance.assign", &json!({"bodies": ["RedAbs"], "color": "#12"})).is_err());
     let rgb = |c: [u8; 3]| c.map(|x| x as f32 / 255.0);
-    let want =
-        [("BrassBox", Some(rgb(solidcraft_doc::material_color("Brass").unwrap()))), ("RedAbs", Some(rgb([0xd0, 0x1c, 0x1c]))), ("Plain", None)];
+    let want = [("BrassBox", Some(rgb([208, 172, 88]))), ("RedAbs", Some(rgb([0xd0, 0x1c, 0x1c]))), ("Plain", None)];
     let same = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| match (a, b) {
         (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3),
         (None, None) => true,
@@ -9295,6 +9334,37 @@ fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
     assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
 }
 
+/// Refs #1865: a quarter annulus shares both cylindrical walls with a tube.
+/// The union keeps 20 mm of the full annulus and 10 mm of the quarter:
+/// V = π (20² − 15²) (20 + 10/4), with no faceted approximation.
+#[test]
+fn combine_tube_and_overlapping_quarter_sector() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "profiles": [{"point": [17.5, 0]}], "distance": 20, "body_name": "Tube"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [20, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 15]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [15, 0], "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "profiles": [{"point": [12.374, 12.374]}], "distance": 20, "operation": "new_body", "body_name": "Sector"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Sector"], "operation": "join"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let want = PI * (20.0 * 20.0 - 15.0 * 15.0) * (20.0 + 10.0 / 4.0);
+    let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume, want) < 1e-9, "{volume} vs {want}");
+}
+
 /// Combine keeps its tools on request and can put its result in a new component.
 #[test]
 fn combine_keep_tools_and_new_component() {
@@ -11765,6 +11835,36 @@ fn extrude_taper_sign_sets_far_face_size() {
         let area = far["area"].as_f64().unwrap();
         assert!((area - width * width).abs() < 1e-6, "{angle} deg: {far}");
         assert_eq!(area > 100.0, angle > 0.0);
+    }
+}
+
+/// #29562: a circle of radius 10 on a plane through the origin tilted `t` about x (its y axis
+/// (0, cos t, sin t), its normal n = (0, -sin t, cos t)), extruded 30 with a taper of -3 deg, is
+/// a cone's frustum about n from radius 10 to r = 10 - 30 tan 3°: one cone side, its volume
+/// π h (R² + R r + r²) / 3 and its centre of mass on n at h (R² + 2 R r + 3 r²) / (4 (R² + R r +
+/// r²)) from the base. Below about 11.5° of tilt the taper rose straight up, its side some other
+/// surface and its centre over the sketch's.
+#[test]
+fn a_tapered_extrude_on_a_tilted_plane_rises_along_its_normal() {
+    let (big, h) = (10.0_f64, 30.0_f64);
+    let small = big - h * 3f64.to_radians().det_tan();
+    let sum = big * big + big * small + small * small;
+    let volume_exact = PI * h * sum / 3.0;
+    let along = h * (big * big + 2.0 * big * small + 3.0 * small * small) / (4.0 * sum);
+    for tilt in [8.0_f64, 3.0, 11.0, 20.0] {
+        let (sin, cos) = tilt.to_radians().det_sin_cos();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, cos, sin]}}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": big}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": h, "taper": "-3 deg", "body_name": "Frustum"}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let body = &m["bodies"][0];
+        assert_eq!(body["face_types"]["cone"], json!(1), "{tilt} deg: {body}");
+        assert!(rel(body["volume_mm3"].as_f64().unwrap(), volume_exact) < 1e-6, "{tilt} deg: {body}");
+        let c: Vec<f64> = body["center_of_mass"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        let expect = [0.0, -sin * along, cos * along];
+        assert!(c.iter().zip(expect).all(|(a, b)| (a - b).abs() < 1e-6), "{tilt} deg: {c:?} against {expect:?}");
     }
 }
 
