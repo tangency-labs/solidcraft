@@ -36,7 +36,7 @@
 use crate::blend::fillet_section::certificate::{
     curve_derivs_over, curve_derivs_over_about, NurbsCurve,
 };
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{box3, round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::curve::curve::CurveKind;
 use crate::error::offset::OffsetFailure;
@@ -657,25 +657,75 @@ pub(super) fn plane_cylinder_apart_near_edge(
         return Ok(false);
     };
     let centre = b.vertex(vertex)?.point;
-    let distance = |point| {
-        let measure = certified::distance(point, centre);
-        round_up(measure.value + measure.bound)
+    let Some(reach) = edge_hull_radius(k, b, edge, centre)? else {
+        return Ok(false);
     };
-    Ok(
-        edge_maximum(b, edge, &distance, tolerance)?.is_some_and(|reach| {
-            quadric::plane_cylinder_apart_in_ball(
-                plane.point,
-                plane.raw,
-                &cylinder,
-                centre,
-                (Ivl::from(reach)
-                    + Ivl::from(tolerance)
-                    + Ivl::from(offset_distance)
-                    + Ivl::from(margin))
-                .hi,
-            )
-        }),
-    )
+    let radius =
+        (Ivl::from(reach) + Ivl::from(tolerance) + Ivl::from(offset_distance) + Ivl::from(margin))
+            .hi;
+    Ok(quadric::plane_cylinder_apart_in_ball(
+        plane.point,
+        plane.raw,
+        &cylinder,
+        centre,
+        radius,
+    ))
+}
+
+/// Bound the edge by the whole native spline's positive-weight control hull. Use
+/// `X - w * centre` in one rounding before dividing by `w`, so a translation
+/// does not inflate the rounding bound of the relative control points.
+fn edge_hull_radius(
+    k: &Kernel,
+    b: &Brep,
+    id: crate::topology::EdgeId,
+    centre: Vec3,
+) -> Result<Option<f64>> {
+    let Some(curve) = edge::curve(b, id)? else {
+        return Ok(None);
+    };
+    let line;
+    let base = if let CurveKind::Line(c) = curve.kind() {
+        line = c.base_with_nurb()?;
+        Some(&*line)
+    } else {
+        curve.b_spline_base()
+    };
+    let Some(nurb) = base.and_then(|c| c.gw_nurb()) else {
+        return Ok(None);
+    };
+    let (Some(&lo), Some(&hi)) = (
+        nurb.knots().get(nurb.degree()),
+        nurb.knots().get(nurb.cpts().len()),
+    ) else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, id)?;
+    if nurb.cpts().is_empty() || !(lo <= interval.min() && interval.max() <= hi) {
+        return Ok(None);
+    }
+    let mut radius = 0.0_f64;
+    for cp in nurb.cpts() {
+        k.check_cancelled(LOCAL_OP)?;
+        let w = if cp.w == NOW { 1.0 } else { cp.w };
+        if !w.is_finite() || w <= 0.0 || cp.z == NOZ {
+            return Ok(None);
+        }
+        let delta = |x: f64, anchor: f64| {
+            let shifted = (-anchor).mul_add(w, x);
+            Ivl::outward_ulp(shifted, shifted).div_ulp(Ivl::from(w))
+        };
+        let length = box3::norm([
+            delta(cp.x, centre.x),
+            delta(cp.y, centre.y),
+            delta(cp.z, centre.z),
+        ]);
+        if !length.is_finite() {
+            return Ok(None);
+        }
+        radius = radius.max(length.hi);
+    }
+    Ok(Some(radius))
 }
 
 /// A certified upper bound on the distance from `x` to the surface of class `c` at a point
