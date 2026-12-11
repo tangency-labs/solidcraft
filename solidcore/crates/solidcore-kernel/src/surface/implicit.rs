@@ -419,7 +419,12 @@ impl PatchEquation for ConicSection {
                 let [f0, f1, f2] = forms;
                 let [o0, o1, o2] = offsets;
                 let (t0, t1, t2) = (t(f0, o0), t(f1, o1), t(f2, o2));
-                (t1.mul(&t1).combine(Scalar::exact(1.0), &t0.mul(&t2), k.neg()), 0.0, 2)
+                (
+                    t1.mul(&t1)
+                        .combine(Scalar::exact(1.0), &t0.mul(&t2), k.neg()),
+                    0.0,
+                    2,
+                )
             }
             Self::Turn { axis, forms, .. } => {
                 let m = power_of_two_near(
@@ -464,7 +469,11 @@ impl PatchEquation for ConicSection {
                     let slack = 2.0 * ss * (2.0 * ss * hz.magnitude() + s * wmax * hw.magnitude());
                     (g, slack * (1.0 + gamma(8)), 2)
                 } else {
-                    (g.mul(&g).combine(one, &rho2.mul(&h.mul(&h)), one.neg()), 0.0, 4)
+                    (
+                        g.mul(&g).combine(one, &rho2.mul(&h.mul(&h)), one.neg()),
+                        0.0,
+                        4,
+                    )
                 }
             }
         };
@@ -521,7 +530,10 @@ impl Scalar {
     }
 
     fn neg(self) -> Self {
-        Self { v: -self.v, r: self.r }
+        Self {
+            v: -self.v,
+            r: self.r,
+        }
     }
 
     fn mul(self, o: Self) -> Self {
@@ -586,7 +598,10 @@ impl Bounded {
         let v = self.v.mul(&o.v);
         let (a, b) = (self.v.abs(), o.v.abs());
         let (ra, rb) = (self.radii(), o.radii());
-        let carried = a.mul(&rb).combine(1.0, &ra.mul(&b), 1.0).combine(1.0, &ra.mul(&rb), 1.0);
+        let carried = a
+            .mul(&rb)
+            .combine(1.0, &ra.mul(&b), 1.0)
+            .combine(1.0, &ra.mul(&rb), 1.0);
         let size = a.mul(&b);
         let n = (self.v.p + 1) * (self.v.q + 1) * (o.v.p + 1) * (o.v.q + 1) + 64;
         let g = gamma(n);
@@ -610,7 +625,8 @@ impl Bounded {
             .zip(o.v.c.iter().zip(&o.r))
             .map(|((x, rx), (y, ry))| {
                 let size = (a.v * x).abs() + (b.v * y).abs();
-                let carried = a.v.abs() * rx + a.r * (x.abs() + rx) + b.v.abs() * ry + b.r * (y.abs() + ry);
+                let carried =
+                    a.v.abs() * rx + a.r * (x.abs() + rx) + b.v.abs() * ry + b.r * (y.abs() + ry);
                 (carried + gamma(3) * size) * (1.0 + gamma(4))
             })
             .collect();
@@ -714,9 +730,10 @@ fn moved<'a>(
         let wi = if c.w == NOW { 1.0 } else { c.w };
         let hm = c.x.abs().max(c.y.abs()).max(c.z.abs());
         absolute = absolute.max(hm + om * wi.abs());
-        for (a, (h, o)) in absolutes
-            .iter_mut()
-            .zip([(c.x, origin.x), (c.y, origin.y), (c.z, origin.z)])
+        for (a, (h, o)) in
+            absolutes
+                .iter_mut()
+                .zip([(c.x, origin.x), (c.y, origin.y), (c.z, origin.z)])
         {
             *a = a.max(h.abs() + o.abs() * wi.abs());
         }
@@ -733,7 +750,6 @@ fn moved<'a>(
     let sizes = xs.each_ref().map(BPoly::max_abs);
     let size = sizes.iter().copied().fold(0.0_f64, f64::max);
     let absolute = absolute.max(size);
-    let mut absolutes = absolutes;
     for (a, s) in absolutes.iter_mut().zip(sizes) {
         *a = a.max(s);
     }
