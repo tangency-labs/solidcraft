@@ -1441,7 +1441,6 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -1451,16 +1450,13 @@ pub fn local_operation(
             },
         ));
     }
-    // (not upstream) a refusal or a failure leaves `b` as it came in, the caches its
-    // surfaces had included (the operation runs on its copy), and the caller's
-    // notification stores as they were; a panic puts them back too before it goes on, as
-    // `with_rollback_untouched` puts the body back.
-    //
     // Try the input's own cone/cylinder seam parameterisations first, as `shell_brep_simple_reporting`
     // tries `Clearance::Features` only after the unturned attempt is refused: a seam turned clear
     // of a feature can meet another of the offset's limits where the input's seam did not, so
     // every operation that already builds keeps its parameterisation and result unchanged.
-    let retry_surfaces = b
+    // For the same reason trims off their seam are taken last (#27457), and only where a seam
+    // is what the first attempt was refused for.
+    let again = b
         .face_list()
         .iter()
         .any(|&f| {
@@ -1470,73 +1466,81 @@ pub fn local_operation(
                 .is_some_and(|s| matches!(s.kind(), SurfaceKind::Cone(_)))
         })
         .then(|| surfaces.clone());
-    let records = notifications.records.clone();
-    let attributes = notifications.attributes.clone();
-    let done = catch_unwind(AssertUnwindSafe(|| {
-        b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications, false),
-            |r| matches!(r, Ok(Some(()))),
-        )
-    }));
-    let refused = match done {
-        Ok(Ok(Some(()))) => return Ok(()),
-        Ok(Ok(None)) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
+    let refused = match attempted(k, b, faces, surfaces, notifications, Attempt::AsGiven) {
+        Ok(Some(())) => return Ok(()),
+        Ok(None) => {
             return Err(broken(
                 "unturned local_operation_on returned None without cone-seam clearing",
             ));
         }
-        Ok(Err(e)) if e.is_unported_or_cancelled() => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            return Err(e);
-        }
-        Ok(Err(e)) => {
-            *notifications.records = records.clone();
-            *notifications.attributes = attributes.clone();
-            e
-        }
-        Err(panic) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            resume_unwind(panic)
-        }
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(e) => e,
     };
-    let Some(retry_surfaces) = retry_surfaces else {
-        return Err(refused);
-    };
-    let retry = catch_unwind(AssertUnwindSafe(|| {
+    let seam_opened = matches!(
+        refused.failure().map(|f| &f.reason),
+        Some(crate::error::Reason::Offset(
+            OffsetFailure::SeamOpened { .. }
+        ))
+    );
+    let off_the_seam = again.clone().filter(|_| seam_opened);
+    for (surfaces, attempt) in [
+        (again, Attempt::SeamsTurnedClear),
+        (off_the_seam, Attempt::TrimsOffTheirSeam),
+    ] {
+        let Some(surfaces) = surfaces else { continue };
+        match attempted(k, b, faces, surfaces, notifications, attempt) {
+            Ok(Some(())) => return Ok(()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => {}
+        }
+    }
+    Err(refused)
+}
+
+/// How [`local_operation`] tries to build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// The faces' surfaces and seams as they came in.
+    AsGiven,
+    /// Periodic cone and cylinder seams turned clear of features first ([`clear_cone_seams`]).
+    SeamsTurnedClear,
+    /// As given, a cone's or cylinder's trims taken off their seam by up to the seam edge's
+    /// tolerance ([`seams_kept`]).
+    TrimsOffTheirSeam,
+}
+
+/// One `attempt` of [`local_operation`]. (not upstream) A refusal or a failure leaves `b` as it
+/// came in, the caches its surfaces had included (the operation runs on its copy), and the
+/// caller's notification stores as they were; a panic puts them back too before it goes on, as
+/// `with_rollback_untouched` puts the body back.
+fn attempted(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    attempt: Attempt,
+) -> Result<Option<()>> {
+    use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+    let records = notifications.records.clone();
+    let attributes = notifications.attributes.clone();
+    let done = catch_unwind(AssertUnwindSafe(|| {
         b.with_rollback_untouched(
-            |b| local_operation_on(k, b, faces, retry_surfaces, &mut *notifications, true),
+            |b| local_operation_on(k, b, faces, surfaces, &mut *notifications, attempt),
             |r| matches!(r, Ok(Some(()))),
         )
     }));
-    match retry {
-        Ok(Ok(Some(()))) => Ok(()),
-        Ok(Ok(None)) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            Err(refused)
-        }
-        Ok(Err(e)) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            if e.is_unported_or_cancelled() {
-                Err(e)
-            } else {
-                Err(refused)
-            }
-        }
-        Err(panic) => {
-            *notifications.records = records;
-            *notifications.attributes = attributes;
-            resume_unwind(panic)
-        }
+    if !matches!(done, Ok(Ok(Some(())))) {
+        *notifications.records = records;
+        *notifications.attributes = attributes;
+    }
+    match done {
+        Ok(done) => done,
+        Err(panic) => resume_unwind(panic),
     }
 }
 
-/// [`local_operation`] on the copy of `b` it edits. When `clear_cones` is `true`, turns
+/// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone/cylinder seams clear first and returns `Ok(None)` without running the
 /// executive if no seam was turned.
 fn local_operation_on(
@@ -1545,7 +1549,7 @@ fn local_operation_on(
     faces: &[FaceId],
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
-    clear_cones: bool,
+    attempt: Attempt,
 ) -> Result<Option<()>> {
     // (not upstream) the input's standing, measured once before anything changes: the
     // final gate (`refuse_unsound`) holds the operation to what it adds
@@ -1572,7 +1576,9 @@ fn local_operation_on(
         }
     }
     clear_torus_tube_seams(k, b, &all_faces, &moving)?;
-    if clear_cones && !clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)? {
+    if attempt == Attempt::SeamsTurnedClear
+        && !clear_cone_seams(k, b, &all_faces, &moving, faces, &mut given)?
+    {
         return Ok(None);
     }
     clear_sphere_poles(k, b, &all_faces, &moving, (faces, &given))?;
@@ -1654,7 +1660,12 @@ fn local_operation_on(
             // (not upstream) a face that meets itself across seams keeps its UV loops on
             // the surface it takes (turned as it will be): each seam's two lines must lift
             // to one curve there, or it has no edge: refused before anything is changed
-            if !keeps_seams(k, b, face, &new)? {
+            let kept = if attempt == Attempt::TrimsOffTheirSeam {
+                seams_kept(k, b, face, &new, true)?
+            } else {
+                keeps_seams(k, b, face, &new)?
+            };
+            if !kept {
                 return Err(Failure::new(OP, OffsetFailure::SeamOpened { face }).into_error());
             }
             new
@@ -3532,12 +3543,6 @@ fn sum(
 ///    certified bound ([`seam_gap`], or [`offset_seam_within`] for an offset of a bare
 ///    B-spline net; no certificate refuses).
 ///
-/// On a cone or cylinder the lines may lie off their ends and cover uneven intervals by more
-/// than rounding (#27457: a cut ends a trim where it found the intersection, 3.5e-11 off the
-/// seam, and the body is valid). How far each lifts off the boundary iso ([`rulings_apart`])
-/// and past the other ([`cone_points_apart`]) is then added to the gap of 3: by the triangle
-/// inequality the lines lift within the edge's tolerance of each other.
-///
 /// A use without a UV trim curve has one made on a scratch copy of `b` (as
 /// `NormalizedEvaluate` makes it), so `b` is not changed. An edge whose uses all share one
 /// UV line (a slit) lifts to one curve on any surface and is not a seam.
@@ -3547,10 +3552,30 @@ fn sum(
 /// Those of the topology queries, of the scratch copy and the UV trim curves, and of the
 /// surface's NURB form and evaluations.
 fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Result<bool> {
+    seams_kept(k, b, face, surface, false)
+}
+
+/// [`keeps_seams`], and with `off_the_seam`, on a cone or cylinder, the lines may lie off their
+/// ends and cover uneven intervals by more than rounding (#27457: a cut ends a trim where it
+/// found the intersection, 3.5e-11 off the seam, and the body is valid). How far each lifts off
+/// the boundary iso ([`rulings_apart`]) and past the other ([`cone_points_apart`]) is then
+/// added to the gap of 3: by the triangle inequality the lines lift within the edge's tolerance
+/// of each other.
+///
+/// # Errors
+///
+/// Those of [`keeps_seams`].
+fn seams_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    surface: &Surface,
+    off_the_seam: bool,
+) -> Result<bool> {
     use crate::topology::edgeuse::{get_or_create_uv_trim_curve, p1 as eu1};
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let cone = match surface.kind_with_nurb(k)? {
-        SurfaceKind::Cone(c) => Some(c),
+        SurfaceKind::Cone(c) if off_the_seam => Some(c),
         _ => None,
     };
     let mut scratch: Option<Brep> = None;
@@ -3641,7 +3666,7 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             let uneven = extents
                 .iter()
                 .flat_map(|&(a, c)| [(lo, a), (hi, c)])
-                .filter(|&(x, y)| !((x - y).abs() <= r));
+                .filter(|&(x, y)| (x - y).abs() > r);
             let mut apart = Vec::new();
             if let Some(c) = cone {
                 for (end, reach) in [(low, from_low), (high, from_high)] {
@@ -6089,7 +6114,12 @@ mod tests {
             let s = Surface::from(
                 ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), radius, 4.0).unwrap(),
             );
-            assert_eq!(keeps_seams(&k, &mut b, face, &s).unwrap(), kept, "{share}");
+            assert!(!keeps_seams(&k, &mut b, face, &s).unwrap(), "{share}");
+            assert_eq!(
+                seams_kept(&k, &mut b, face, &s, true).unwrap(),
+                kept,
+                "{share}"
+            );
         }
     }
 
