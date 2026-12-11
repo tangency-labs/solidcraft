@@ -775,9 +775,14 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   boss whose seam lies just short of a pocket's side wall, leaving a short piece of the
   pocket floor's edge along it), the two faces are given their surface turned into the
   widest gap they leave round the axis and joined across the split, as the shell joins them
-  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). Where the seam of a cone or
-  cylinder only touches the chain at a vertex, running on through it (a hole's opening a hair
-  off a cylinder's seam, which the cut leaves touching it within tolerance), the seam's two
+  (`topology/brep/seam_turn.rs`, `offset/shell_seams.rs`). A piece longer than the blend is
+  joined too where it lies within the reach of the chain's corner at its other end: two chain
+  edges meeting at an angle a under a right angle put the ball against both walls r cot(a / 2)
+  along each, and a seam inside that reach has the corner's blend run on past it (the boss's
+  floor edge meets the pocket wall's at 48.19 degrees, 2.236 r; SolidCraft #30374). Where the
+  seam of a cone or cylinder only touches the chain at a vertex, running on through it (a
+  hole's opening a hair off a cylinder's seam, which the cut leaves touching it within
+  tolerance), the seam's two
   edges lie between the two pieces' blends at the Join whatever the size: the seam is moved off
   the chain whatever the pieces' length (`seam_pieces::seam_touch`; solidcore-ops'
   `tests/blend_seam_band.rs`). Pieces asked at different sizes,
