@@ -5,7 +5,9 @@
 //! dimensions, constraints, projected geometry, construction geometry, 3D sketch); the sketch's
 //! degrees of freedom. Finish Sketch sits at the bottom unless a pen has been detected; then
 //! Done leaves the running tool, and Finish Sketch stays on the ribbon. Toggles run `sketch.options`, line types
-//! `sketch.construction` / `sketch.centerline`.
+//! `sketch.construction` / `sketch.centerline`. Under Snap, in a design with a point cloud,
+//! Snap to point clouds is a drawing mode kept as a preference (`sketch_snap_to_point_clouds`,
+//! #14352), not with the sketch.
 //!
 //! The line type is also a drawing mode: with nothing selected, Construction (or X) makes what
 //! is drawn next construction geometry until it is switched back.
@@ -175,6 +177,19 @@ fn takes_drawing_line_type(id: &str) -> bool {
                 | "sketch.isoparametric_curve"
                 | "sketch.fit_curves_to_section"
         )
+}
+
+/// Offset and Blend Curve make curves from curves already there. In Construction mode they make
+/// construction curves, as the drawing tools do (#29333): the command is asked for them, so they
+/// are made in its own undo step. Centerline and Infinite are line types for lines drawn, so they
+/// leave these commands alone. A caller's own `construction` is kept.
+pub fn construction_policy(app: &SolveApp, id: &str, params: &mut Value) {
+    if matches!(id, "sketch.offset" | "sketch.blend_curve")
+        && mode(app) == 1
+        && let Some(params) = params.as_object_mut()
+    {
+        params.entry("construction").or_insert(json!(true));
+    }
 }
 
 /// Curves a drawing command just made take the drawing line type.
@@ -584,8 +599,17 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut set: Option<(String, bool)> = None;
     let hide_design_unit = app.ui.dimension_hide_design_unit;
     let mut toggle_hide_design_unit = false;
+    // Snap to point-cloud samples (#14352): a drawing mode, so it sits under Snap here and not in
+    // Preferences; kept for the next sketch. Only a design with a point cloud shows it, so the
+    // palette is as tall as before for every other design.
+    let has_clouds = !app.session.doc.point_clouds.is_empty();
+    let cloud_snap = app.preferences.sketch_snap_to_point_clouds;
+    let mut cloud_snap_clicked = false;
     let selected_only = app.ui.constraint_glyphs_selected_only;
     let mut toggle_selected_only = false;
+    // Pick only this sketch (#29459): kept for the next sketch, like the snap modes above.
+    let picks_inside = app.preferences.sketch_picks_inside_only;
+    let mut picks_inside_clicked = false;
     let open_view = app.ui.sketch_open_view;
     let mut chosen_open_view = None;
     let mut linetype = None;
@@ -781,6 +805,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             {
                 set = Some((key.to_string(), !shown(key)));
             }
+            if key == "snap" && has_clouds {
+                cloud_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_point_clouds", tr!("ui.palette_snap_to_point_clouds"), cloud_snap);
+            }
             if key == "show_dimensions" {
                 toggle_hide_design_unit = crate::ui_kit::checkbox_row(
                     ui,
@@ -803,6 +830,13 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Keep the normal palette height and canvas click area unchanged.
             toggle_selected_only =
                 crate::ui_kit::checkbox_row(ui, "constraint_glyphs_selected_only", tr!("ui.palette_constraint_glyphs_selected_only"), selected_only);
+            picks_inside_clicked = crate::ui_kit::checkbox_row_with_help(
+                ui,
+                "picks_inside_sketch",
+                tr!("ui.palette_picks_inside_sketch"),
+                picks_inside,
+                tr!("ui.palette_picks_inside_sketch_tip"),
+            );
             for &(key, label) in TOGGLES {
                 if !["show_constraints", "show_dimensions", "show_points", "snap"].contains(&key)
                     && crate::ui_kit::checkbox_row(ui, key, option_label(label), shown(key))
@@ -877,18 +911,22 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::ui_kit::Panel::pinned_footer(ui, "shared_sketch_palette_footer", 2, draw_footer).response.rect.height()
         };
         let top = ui.cursor().top();
-        let t = Tokens::get();
-        let body_inset = egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8);
+        let body_inset = body_inset();
         let options = egui::ScrollArea::vertical()
             .id_salt("sc_palette_options")
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| egui::Frame::NONE.inner_margin(body_inset).show(ui, draw_body));
         crate::scenario::publish_rect("sketch_palette:options", options.inner_rect);
+        crate::scenario::publish_count("sketch_palette:options:scroll_y", f64::from(options.state.clamped_offset().y));
+        crate::scenario::publish_count("sketch_palette:options:content_height", f64::from(options.content_size.y));
         crate::panel_runtime::report_content_extent(ui, top, options.content_size.y + footer_height, false);
     });
     if set.is_none() && slice_changed {
         set = Some(("slice".into(), !opts.slice));
+    }
+    if cloud_snap_clicked {
+        app.preferences.sketch_snap_to_point_clouds = !cloud_snap;
     }
     if toggle_hide_design_unit {
         // A view-only palette choice; never modify the sketch or its undo history.
@@ -939,6 +977,9 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if arc_snap_clicked {
         app.preferences.sketch_arc_tangent_snap = !arc_snap;
     }
+    if picks_inside_clicked {
+        app.preferences.sketch_picks_inside_only = !picks_inside;
+    }
     if listed_clicked {
         app.preferences.shortcut_starts_listed_tool = !listed;
     }
@@ -986,9 +1027,16 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
+/// The inner margin of the options panel's body, between the panel's edge and its rows: the
+/// sketch palette's and Assemble mode's snap bar's.
+pub(crate) fn body_inset() -> egui::Margin {
+    let t = Tokens::get();
+    egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn sketch_palette_controls_dimension_unit_suffix_without_a_saved_preference() {
@@ -1048,24 +1096,83 @@ mod tests {
         for &(key, _) in TOGGLES {
             let before = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
-            let at = crate::scenario::handle_at(&format!("sketch_palette:toggle:{key}")).unwrap();
+            let states: Vec<bool> = TOGGLES.iter().map(|&(k, _)| option_on(&h, k)).collect();
+            // Test change: below the navigator the column is shorter and the last option sits
+            // under the pinned footer; scroll each option into view first, as a person would, and
+            // check that this option (and no other) flipped, so a click on a neighbour can't pass.
+            let at = scroll_into_options(&mut h, &format!("sketch_palette:toggle:{key}"));
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
             assert_ne!(h.app.session.doc.to_json(), before, "{key}");
+            for (&(other, _), was) in TOGGLES.iter().zip(&states) {
+                assert_eq!(option_on(&h, other), *was != (other == key), "clicking {key}: {other}");
+            }
             assert_eq!(h.app.session.undo.len(), undo + 1, "{key}");
             assert_eq!(h.app.session.active_sketch, Some(active));
             h.app.run("edit.undo", json!({})).unwrap();
             h.settle();
             assert_eq!(h.app.session.doc.to_json(), before, "{key}");
         }
-        let construction = crate::scenario::handle_at("sketch_palette:toggle:construction_mode").unwrap();
+        let construction = scroll_into_options(&mut h, "sketch_palette:toggle:construction_mode");
         h.call("ui.click", json!({"x":construction.x,"y":construction.y}));
         assert_eq!(mode(&h.app), 1);
         h.call("ui.click", json!({"x":construction.x,"y":construction.y}));
         assert_eq!(mode(&h.app), 0);
-        let infinite = crate::scenario::handle_at("dialog:Line Type:infinite").expect("the Infinite segment is drawn");
+        assert!(crate::scenario::handle_at("dialog:Line Type:infinite").is_some(), "the Infinite segment is drawn");
+        let infinite = scroll_into_options(&mut h, "dialog:Line Type:infinite");
         h.call("ui.click", json!({"x":infinite.x,"y":infinite.y}));
         assert_eq!(mode(&h.app), 3);
         set_mode(&mut h.app, 0);
+    }
+
+    /// Scrolls the palette's options area until the named handle is inside it, as a person
+    /// would, and returns where to click. Fails if the handle never comes into view.
+    fn scroll_into_options(h: &mut crate::scenario::Harness, handle: &str) -> egui::Pos2 {
+        for _ in 0..8 {
+            let at = crate::scenario::handle_at(handle).unwrap();
+            let options = crate::scenario::rect_of("sketch_palette:options").unwrap().shrink(8.0);
+            if options.contains(at) {
+                break;
+            }
+            let delta = if at.y > options.bottom() { -120 } else { 120 };
+            h.call("ui.scroll", json!({"x":options.center().x,"y":options.center().y,"delta":delta}));
+            settle_scroll(h);
+        }
+        assert!(!h.ctx.input(|input| input.is_scrolling()), "{handle}: the options area is still scrolling");
+        let at = crate::scenario::handle_at(handle).unwrap();
+        let options = crate::scenario::rect_of("sketch_palette:options").unwrap();
+        assert!(options.contains(at), "{handle} scrolls into view: {at:?} outside {options:?}");
+        at
+    }
+
+    /// Follows the wheel's actual smoothing, rather than clicking the palette's moving content.
+    fn settle_scroll(h: &mut crate::scenario::Harness) {
+        h.settle();
+        for _ in 0..120 {
+            if h.ctx.input(|input| !input.is_scrolling()) {
+                break;
+            }
+            h.frame();
+        }
+    }
+
+    /// Whether the active sketch's palette option `key` is on, read from the sketch itself.
+    fn option_on(h: &crate::scenario::Harness, key: &str) -> bool {
+        let world = h.app.session.world_state().unwrap();
+        let view = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch.view;
+        match key {
+            "grid" => !view.hide_grid,
+            "snap" => !view.no_snap,
+            "slice" => view.slice,
+            "show_profile" => !view.hide_profile,
+            "show_points" => !view.hide_points,
+            "show_dimensions" => !view.hide_dimensions,
+            "show_constraints" => !view.hide_constraints,
+            "show_projected" => !view.hide_projected,
+            "show_construction" => !view.hide_construction,
+            "show_control_polygons" => !view.hide_control_polygons,
+            "sketch_3d" => view.three_d,
+            _ => panic!("unknown palette option {key}"),
+        }
     }
 
     #[test]
@@ -1275,6 +1382,7 @@ mod tests {
 
     #[test]
     fn reference_curve_commands_keep_the_drawing_line_type_policy() {
+        solidcraft_engine_app::install();
         for id in [
             "sketch.project",
             "sketch.intersect",
@@ -1345,7 +1453,23 @@ mod tests {
             h.call("ui.resize", json!({"width":1400,"height":height}));
             h.call("ui.prefs", json!({"ui_scale":scale}));
             h.settle();
+            // Below the navigator the column is shorter: scroll the fold out from under the pinned
+            // footer first, as a person would.
+            for _ in 0..8 {
+                let fold = crate::scenario::handle_at("sketch_palette:options_fold").unwrap();
+                let footer_top = crate::scenario::rect_of("sketch_palette:finish").unwrap().top();
+                if fold.y < footer_top - 4.0 {
+                    break;
+                }
+                h.call("ui.scroll", json!({"x":fold.x,"y":fold.y.min(footer_top - 20.0),"delta":-120}));
+                settle_scroll(&mut h);
+            }
+            assert!(!h.ctx.input(|input| input.is_scrolling()), "scale{scale} height{height}: the options area is still scrolling");
             let at = crate::scenario::handle_at("sketch_palette:options_fold").unwrap();
+            assert!(
+                at.y < crate::scenario::rect_of("sketch_palette:finish").unwrap().top(),
+                "scale{scale} height{height}: the fold scrolls into view"
+            );
             h.call("ui.click", json!({"x":at.x,"y":at.y}));
             let baseline = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
@@ -1355,7 +1479,8 @@ mod tests {
             let options = crate::scenario::rect_of("sketch_palette:options").unwrap();
             assert!(vp.contains_rect(options));
             h.call("ui.scroll", json!({"x":options.center().x,"y":options.center().y,"delta":-1000}));
-            h.settle();
+            settle_scroll(&mut h);
+            assert!(!h.ctx.input(|input| input.is_scrolling()), "scale{scale} height{height}: the options area is still scrolling");
             assert_eq!(h.app.session.doc.to_json(), baseline);
             assert_eq!(h.app.session.undo.len(), undo);
             let [x, y] = h.widget("3D Sketch").unwrap();
@@ -1470,7 +1595,7 @@ mod tests {
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         // A half disc of radius 10: the arc over the top, a U of lines under it. The arc's left end
         // is 0.002 mm above the horizontal, the left line's top end 0.002 mm below it.
-        let left = -(100.0_f64 - 0.002_f64.powi(2)).sqrt();
+        let left = -(100.0_f64 - 0.002_f64.det_powi(2)).sqrt();
         h.app.run("sketch.arc.center_point", json!({"center":[0,0],"start":[10,0],"end":[left,0.002]})).unwrap();
         h.app.run("sketch.line", json!({"points":[[left,-0.002],[left,-10],[10,-10],[10,0]],"infer":false,"connect":false})).unwrap();
         h.app.run("sketch.constraint.coincident", json!({"a":"l3.end","b":"a1.start"})).unwrap();
@@ -1566,7 +1691,7 @@ mod tests {
             .iter()
             .copied()
             .filter(|id| {
-                let label = solidcraft_engine::find_command(id).unwrap().label;
+                let label = solidcraft_engine_app::find_command(id).unwrap().label;
                 tree.nodes.iter().any(|(_, n)| n.label() == Some(label) && n.toggled() == Some(egui::accesskit::Toggled::True))
             })
             .collect()
@@ -1657,6 +1782,39 @@ mod tests {
         assert_eq!(h.app.ui.blend_curve_continuity, 3, "kept for the next blend curve");
     }
 
+    /// #29333: in Construction mode, Offset and Blend Curve make construction curves, in the
+    /// command's own undo step; in Normal mode they make normal ones. Centerline mode leaves them
+    /// alone: it is a line type for lines drawn.
+    #[test]
+    fn offset_and_blend_curve_follow_construction_mode() {
+        for (mode_now, construction) in [(1, true), (0, false), (2, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,0],[60,0]],"ids":["base"]})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[0,30],[60,30]],"ids":["keep"]})).unwrap();
+            set_mode(&mut h.app, mode_now);
+            let sid = h.app.session.active_sketch.unwrap();
+            for (command, params) in [
+                ("sketch.offset", json!({"curves":["base"],"distance":5,"chain":false})),
+                ("sketch.blend_curve", json!({"a":"base.end","b":"keep.end"})),
+            ] {
+                let history = h.app.session.undo.len();
+                let made = h.app.run(command, params).unwrap()["curves"].clone();
+                let made: Vec<String> = made.as_array().unwrap().iter().filter_map(|c| c.as_str().map(str::to_string)).collect();
+                assert!(!made.is_empty(), "{command}");
+                let state = h.app.session.model.state();
+                let sketch = &state.sketch(sid).unwrap().sketch;
+                for id in &made {
+                    let curve = &sketch.curves[sketch.curve_index(id).unwrap()];
+                    assert_eq!(curve.construction, construction, "mode {mode_now}, {command}: {id}");
+                    assert!(!curve.centerline, "mode {mode_now}, {command}: {id}");
+                }
+                assert_eq!(h.app.session.undo.len(), history + 1, "mode {mode_now}, {command}: one undo step");
+            }
+            set_mode(&mut h.app, 0);
+        }
+    }
+
     /// #12323: while Control Point Spline runs, Feature Options has a Degree row. The tool draws
     /// the cubic until a degree is set there; the canvas takes every click as before (no box sits
     /// on it); a degree set mid-spline changes the spline being drawn and stays for the next one;
@@ -1734,7 +1892,7 @@ mod tests {
         let ring: Vec<[f64; 2]> = (0..7)
             .map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / 7.0;
-                [(15.0 * a.cos()).round(), (15.0 * a.sin()).round()]
+                [(15.0 * a.det_cos()).round(), (15.0 * a.det_sin()).round()]
             })
             .collect();
         for p in &ring {

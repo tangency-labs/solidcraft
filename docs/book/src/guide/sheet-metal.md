@@ -526,6 +526,15 @@ body's thickness and of the inside radius most of its modeled bends have, its K-
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
 
+A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
+thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
+R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
+flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
+option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
+`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
+`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
+`new_rule` does not count.
+
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}
 {"command":"solid.shell","params":{"faces":[[50,30,30]],"thickness":2}}

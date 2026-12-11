@@ -2329,6 +2329,27 @@ impl ProtoVertex {
         }
     }
 
+    /// Not upstream: the largest distance from `centre` to any point in
+    /// [`ProtoVertex::absorbed_points`], or `0.0` when none are recorded, the set is
+    /// incomplete ([`ProtoVertex::absorbed_unbounded`]), or any distance is non-finite.
+    #[must_use]
+    pub fn absorbed_reach(&self, centre: Point3) -> f64 {
+        if self.absorbed_points.is_empty() || self.absorbed_unbounded {
+            return 0.0;
+        }
+        let mut reach = 0.0_f64;
+        for &at in &self.absorbed_points {
+            let d = centre.distance(at);
+            if !d.is_finite() {
+                return 0.0;
+            }
+            if d > reach {
+                reach = d;
+            }
+        }
+        reach
+    }
+
     /// Marks a degenerate proto edge of this proto vertex as dropped (the fork's
     /// `SetAbsorbedProtoEdge`, WR-306).
     pub fn set_absorbed_proto_edge(&mut self) {
@@ -2698,6 +2719,9 @@ pub struct ProtoTopologyManager<O> {
     ti: O,
     /// `m_dTol`.
     tol: f64,
+    /// Not upstream: tighter of the two operand B-reps' tolerances, for bounding the
+    /// vertex tolerance that `same_contact` combining may introduce (`Test #82`).
+    min_brep_tol: f64,
     /// `m_dCaptureDistance`.
     capture_distance: f64,
     /// `m_sPVs`.
@@ -2961,6 +2985,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             brep2,
             ti,
             tol,
+            min_brep_tol: min2(b1.tolerance(), b2.tolerance()),
             capture_distance,
             pvs: Vec::new(),
             pes: Vec::new(),
@@ -4491,6 +4516,89 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         Ok(())
     }
 
+    /// Not upstream: the unconditional `Test #82` vertex tolerance limit on a result of
+    /// these two operand B-reps (`LARGE_SMALL_SIZE_RATIO * min(tol1, tol2)`).
+    #[must_use]
+    pub(crate) fn wide_vertex_limit(&self) -> f64 {
+        crate::geom::tol::LARGE_SMALL_SIZE_RATIO * self.min_brep_tol
+    }
+
+    /// Not upstream: whether `pv` has any self-loop proto edge (`start == end == pv`),
+    /// whose distinct endpoint vertex definitions `resolve_proto_edge` (`WR-579`) needs
+    /// preserved so it can split the self-loop at captured definitions.
+    pub(crate) fn proto_vertex_has_self_loop(&self, pv: ProtoVertexId) -> bool {
+        self.proto_vertex(pv).is_some_and(|p| {
+            p.proto_edges().iter().any(|&pe| {
+                self.proto_edge(pe).is_some_and(|e| {
+                    e.start_proto_vertex() == Some(pv) && e.end_proto_vertex() == Some(pv)
+                })
+            })
+        })
+    }
+
+    /// Not upstream: whether two points on the same proto vertex `pv` are connected by
+    /// `pv`'s noted uncertainty regions (`self.regions`) or held by one [`DeclaredContact`]
+    /// (`self.declared_contacts`), so [`ProtoTopologyManager::find_proto_vertex_within`] /
+    /// [`ProtoTopologyManager::combine_proto_vertices_not_proved_apart`] did not prove them
+    /// apart even though their point distance exceeds `VD_TOL_FACTOR * (t1 + t2)`.
+    pub(crate) fn points_not_proved_apart_at(
+        &self,
+        k: &Kernel,
+        pv: ProtoVertexId,
+        p1: Point3,
+        t1: f64,
+        p2: Point3,
+        t2: f64,
+    ) -> bool {
+        if self
+            .declared_contacts
+            .iter()
+            .any(|c| c.holds(p1) && c.holds(p2))
+        {
+            return true;
+        }
+        let regs: Vec<DeclaredContact> = self
+            .regions
+            .iter()
+            .filter_map(|&(of, r)| (of == pv).then_some(r))
+            .collect();
+        if regs.is_empty() {
+            return false;
+        }
+        let b1 = DeclaredContact::of_point(p1, t1);
+        let b2 = DeclaredContact::of_point(p2, t2);
+        let mut visited = vec![false; regs.len()];
+        let mut stack = Vec::new();
+        for (i, r) in regs.iter().enumerate() {
+            if r.overlaps(k, &b1) {
+                if r.overlaps(k, &b2) {
+                    return true;
+                }
+                if let Some(slot) = visited.get_mut(i) {
+                    *slot = true;
+                }
+                stack.push(*r);
+            }
+        }
+        while let Some(cur) = stack.pop() {
+            for (i, r) in regs.iter().enumerate() {
+                if visited.get(i).copied().unwrap_or(true) {
+                    continue;
+                }
+                if cur.overlaps(k, r) {
+                    if r.overlaps(k, &b2) {
+                        return true;
+                    }
+                    if let Some(slot) = visited.get_mut(i) {
+                        *slot = true;
+                    }
+                    stack.push(*r);
+                }
+            }
+        }
+        false
+    }
+
     /// Not upstream: a listed proto vertex other than `of` that `region` is not proved
     /// apart from, looked for as [`ProtoTopologyManager::find_proto_vertex_within`] does
     /// (within the capture distance of the region's point; its own ball, or a region of a
@@ -5322,5 +5430,35 @@ mod tests {
             minor: 1.0,
         };
         assert_eq!(implicits_tangent_within(&flat, &torus, near, 2.2e-4), None);
+    }
+
+    #[test]
+    fn absorbed_reach_handles_empty_unbounded_nonfinite_and_finite_points() {
+        let k = Kernel::default();
+        let mut m = manager(&k);
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let pv = m.new_proto_vertex(o, 1e-5).unwrap();
+        m.add_proto_vertex(pv);
+
+        assert_eq!(m.proto_vertex(pv).unwrap().absorbed_reach(o), 0.0);
+
+        m.proto_vertex_mut(pv)
+            .unwrap()
+            .absorb(&[Point3::new(7e-5, 0.0, 0.0)], true);
+        assert!((m.proto_vertex(pv).unwrap().absorbed_reach(o) - 7e-5).abs() < 1e-18);
+
+        let pv_unbounded = m.new_proto_vertex(o, 1e-5).unwrap();
+        m.add_proto_vertex(pv_unbounded);
+        m.proto_vertex_mut(pv_unbounded)
+            .unwrap()
+            .absorb(&[Point3::new(7e-5, 0.0, 0.0)], false);
+        assert_eq!(m.proto_vertex(pv_unbounded).unwrap().absorbed_reach(o), 0.0);
+
+        let pv_nan = m.new_proto_vertex(o, 1e-5).unwrap();
+        m.add_proto_vertex(pv_nan);
+        m.proto_vertex_mut(pv_nan)
+            .unwrap()
+            .absorb(&[Point3::new(f64::NAN, 0.0, 0.0)], true);
+        assert_eq!(m.proto_vertex(pv_nan).unwrap().absorbed_reach(o), 0.0);
     }
 }

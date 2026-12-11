@@ -13,7 +13,8 @@
   {
    "command": "config.activate",
    "params": {
-    "row": "Zero"
+    "row": "Zero",
+    "refuse_failures": true
    }
   }
  ]

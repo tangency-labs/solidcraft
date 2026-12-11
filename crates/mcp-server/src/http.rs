@@ -62,6 +62,10 @@ pub struct HttpConfig {
     pub shutdown: Arc<AtomicBool>,
     /// Optional generator for `Mcp-Session-Id` values.
     pub session_id_generator: Option<SessionIdGenerator>,
+    /// Tests: while set, every thread the server asks for is refused, as at the operating
+    /// system's thread limit.
+    #[cfg(test)]
+    refuse_threads: Arc<AtomicBool>,
 }
 
 impl fmt::Debug for HttpConfig {
@@ -86,6 +90,8 @@ impl HttpConfig {
             max_sessions: DEFAULT_MAX_SESSIONS,
             shutdown: Arc::new(AtomicBool::new(false)),
             session_id_generator: None,
+            #[cfg(test)]
+            refuse_threads: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -303,13 +309,16 @@ impl SessionStore {
         Self { sessions: HashMap::new(), max_sessions, generator }
     }
 
+    /// A new session's id; `None` only when no id could be generated. A full store first drops
+    /// the sessions unused for [`SESSION_IDLE_TTL`]. When none is that old, the session unused
+    /// the longest gives its seat: its client, if it is still there, reads `404` on its next
+    /// request and initializes again, as it does for any session the server has ended. Turning
+    /// the new client away instead kept every client out for up to a day once `max_sessions`
+    /// clients had come and gone without a `DELETE`.
     fn create(&mut self) -> Option<String> {
         if self.sessions.len() >= self.max_sessions {
             let now = Instant::now();
             self.sessions.retain(|_, last_used| now.saturating_duration_since(*last_used) < SESSION_IDLE_TTL);
-            if self.sessions.len() >= self.max_sessions {
-                return None;
-            }
         }
         for _ in 0..8 {
             let candidate = match &self.generator {
@@ -320,6 +329,12 @@ impl SessionStore {
                 continue;
             }
             if !self.sessions.contains_key(&candidate) {
+                if self.sessions.len() >= self.max_sessions {
+                    let longest_unused = self.sessions.iter().min_by_key(|(_, last_used)| **last_used).map(|(id, _)| id.clone());
+                    if let Some(id) = longest_unused {
+                        self.sessions.remove(&id);
+                    }
+                }
                 self.sessions.insert(candidate.clone(), Instant::now());
                 return Some(candidate);
             }
@@ -391,6 +406,8 @@ struct HttpShared {
     sessions: Mutex<SessionStore>,
     open_connections: AtomicUsize,
     active_streams: ActiveStreams,
+    #[cfg(test)]
+    refuse_threads: Arc<AtomicBool>,
 }
 
 impl HttpShared {
@@ -438,24 +455,43 @@ impl<T: Tools> Server<T> {
             sessions: Mutex::new(SessionStore::new(config.max_sessions, config.session_id_generator)),
             open_connections: AtomicUsize::new(0),
             active_streams: ActiveStreams::default(),
+            #[cfg(test)]
+            refuse_threads: config.refuse_threads,
         });
         let (work_tx, work_rx) = mpsc::channel::<DispatchJob>();
 
         std::thread::scope(|scope| {
             let accept_shared = Arc::clone(&shared);
             let accept_tx = work_tx;
-            scope.spawn(move || {
+            // With no thread to accept on there is nothing to serve: an error, not a panic (#26214).
+            start_thread(&shared, "mcp http accept", scope, move || {
                 accept_loop(listener, scope, &accept_shared, accept_tx);
-            });
+            })?;
 
             for job in work_rx {
                 let reply = self.handle_value(job.value);
                 let _ = job.reply_tx.send(reply);
             }
-        });
-
-        Ok(())
+            Ok(())
+        })
     }
+}
+
+/// Start `work` on a thread of `scope`. An error when the operating system gives no thread (its
+/// thread limit is reached), where `Scope::spawn` would panic and end the server (#26214).
+fn start_thread<'scope>(
+    shared: &HttpShared,
+    name: &str,
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: impl FnOnce() + Send + 'scope,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if shared.refuse_threads.load(Ordering::SeqCst) {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, "failed to spawn thread"));
+    }
+    #[cfg(not(test))]
+    let _ = shared;
+    std::thread::Builder::new().name(name.into()).spawn_scoped(scope, work).map(drop)
 }
 
 fn accept_loop<'scope>(
@@ -502,10 +538,29 @@ fn accept_loop<'scope>(
 
         let conn_shared = Arc::clone(shared);
         let conn_tx = work_tx.clone();
-        scope.spawn(move || {
+        // The stream moves into its thread; a copy stays here to answer on if there is none.
+        let reply_on = stream.try_clone().ok();
+        let started = start_thread(shared, "mcp http connection", scope, move || {
             let _guard = ConnectionGuard { shared: &conn_shared, stream_id };
             handle_connection(stream, &conn_shared, &conn_tx);
         });
+        if started.is_err() {
+            // No thread for it: its seat goes back, and the client reads why instead of the
+            // server ending (#26214).
+            shared.open_connections.fetch_sub(1, Ordering::Relaxed);
+            shared.active_streams.remove(stream_id);
+            if let Some(mut stream) = reply_on {
+                let _ = write_json_response(
+                    &mut stream,
+                    503,
+                    "Service Unavailable",
+                    None,
+                    &json!({"error": "no thread to serve this connection"}),
+                    false,
+                );
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
     }
     drop(listener);
     shared.active_streams.close_all();
@@ -1141,8 +1196,15 @@ fn handle_post(
     let response_session_id = if initializing {
         if reply.as_ref().is_some_and(|r| r.get("result").is_some()) {
             let Some(sid) = shared.sessions().create() else {
-                return write_json_response(writer, 503, "Service Unavailable", None, &json!({"error": "too many active MCP sessions"}), keep_alive)
-                    .is_ok();
+                return write_json_response(
+                    writer,
+                    503,
+                    "Service Unavailable",
+                    None,
+                    &json!({"error": "could not create an MCP session ID"}),
+                    keep_alive,
+                )
+                .is_ok();
             };
             Some(sid)
         } else {
@@ -1546,6 +1608,33 @@ mod tests {
         handle.join().unwrap().unwrap();
     }
 
+    /// A client that never sends `DELETE` leaves its session behind. When the store is full, a
+    /// new client takes the seat of the session unused the longest; it was turned away with 503
+    /// until the others had been idle for a day.
+    #[test]
+    fn a_full_session_store_gives_the_seat_unused_the_longest_to_a_new_client() {
+        let token = "session-seats-token-0123456789abcdef";
+        let (addr, stop, handle) = start_test_server_with_config(HttpConfig::new(token).with_max_sessions(2));
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping"});
+        let open = || {
+            let r = post_json(addr, Some(token), None, &init);
+            assert_eq!(r.status, 200, "{}", r.body);
+            r.header("mcp-session-id").unwrap().to_string()
+        };
+        let status = |session: &str| post_json(addr, Some(token), Some(session), &ping).status;
+
+        let (first, second) = (open(), open());
+        // `first` is used again, so `second` is now the one unused the longest.
+        assert_eq!(status(&first), 200);
+        let third = open();
+        assert_eq!(status(&second), 404, "the session unused the longest gave its seat");
+        assert_eq!((status(&first), status(&third)), (200, 200), "the other sessions go on");
+
+        stop.stop();
+        handle.join().unwrap().unwrap();
+    }
+
     #[test]
     fn get_and_delete_consume_framed_bodies_before_reusing_connection() {
         let token = "keep-alive-token-0123456789abcdef";
@@ -1659,5 +1748,47 @@ mod tests {
 
         stop.stop();
         handle.join().unwrap().unwrap();
+    }
+
+    /// At the operating system's thread limit a connection gets a 503 and gives its seat back, and
+    /// the server goes on: it used to panic and end (#26214).
+    #[test]
+    fn a_connection_the_system_gives_no_thread_is_answered_and_the_server_goes_on() {
+        let token = "no-thread-token-0123456789abcdef";
+        let config = HttpConfig::new(token).with_max_connections(1);
+        let refuse = Arc::clone(&config.refuse_threads);
+        let (addr, stop, handle) = start_test_server_with_config(config);
+        // Served first, so the server is listening before threads run out.
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        assert_eq!(post_json(addr, Some(token), None, &init).status, 200);
+        refuse.store(true, Ordering::SeqCst);
+        // Nothing is sent, so the answer is read whole, not cut off by a reset. The first
+        // connection's thread may still hold the only seat for a moment.
+        let mut answer = None;
+        for _ in 0..200 {
+            let refused = TcpStream::connect(addr).unwrap();
+            refused.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let read = read_raw_response(&mut BufReader::new(refused));
+            if read.json()["error"] != "too many concurrent connections" {
+                answer = Some(read);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let answer = answer.unwrap();
+        assert_eq!(answer.status, 503);
+        assert_eq!(answer.json()["error"], "no thread to serve this connection");
+        refuse.store(false, Ordering::SeqCst);
+        // The only seat is free again, so this is served, not turned away as one too many.
+        assert_eq!(post_json(addr, Some(token), None, &init).status, 200);
+        stop.stop();
+        handle.join().unwrap().unwrap();
+
+        // With no thread to accept on, serving fails with the reason instead of panicking.
+        let config = HttpConfig::new(token);
+        config.refuse_threads.store(true, Ordering::SeqCst);
+        let (_, _, handle) = start_test_server_with_config(config);
+        let served = handle.join().unwrap();
+        assert_eq!(served.map_err(|e| e.kind()), Err(io::ErrorKind::WouldBlock));
     }
 }
