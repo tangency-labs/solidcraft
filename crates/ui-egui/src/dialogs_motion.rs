@@ -2240,17 +2240,18 @@ mod tests {
         assert!(h.app.session.doc.assembly.studies.is_empty(), "exporting saves no study");
     }
 
-    /// Export Animation cuts as the viewport does (#30192): a section's `hatch: false` keeps the
-    /// cut faces plain in every frame, and a slice stays a slab of two cuts.
+    /// Export Animation takes the viewport's section planes, its slices and its hatch setting
+    /// (#30192): with `hatch: false` the cut faces stay plain in every frame, and a slice stays a
+    /// slab of two cuts.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
-    fn export_animation_cuts_as_the_viewport_section_does() {
+    fn export_animation_takes_the_viewport_sections_slices_and_hatch_setting() {
         use std::sync::{Arc, Mutex};
         // Drawn as the CLI draws (the headless device); each scene's cut count and plain cut faces
         // are kept, from this test's thread only (the renderer is the process's).
         let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
         let me = std::thread::current().id();
-        solidcraft_engine::capture::install(Arc::new({
+        let mine: Arc<solidcraft_engine::capture::Renderer> = Arc::new({
             let seen = Arc::clone(&seen);
             move |scene, cam, w, h| {
                 if std::thread::current().id() == me {
@@ -2259,7 +2260,7 @@ mod tests {
                 let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
                 Ok(solidcraft_engine::capture::Picture { rgba, renderer })
             }
-        }));
+        });
         let mut h = crate::scenario::Harness::new();
         for (name, x) in [("A", 0), ("B", 30)] {
             h.app.run("component.activate", json!({"component": "root"})).unwrap();
@@ -2287,10 +2288,20 @@ mod tests {
         let dir = h.dir.clone();
         h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("cut.gif").to_string_lossy().into_owned())))));
         h.frames(2);
-        h.step(&json!({"widget": "Export Animation…"})).unwrap();
-        h.frames(3);
-        assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
-        let drawn = std::mem::take(&mut *seen.lock().unwrap());
+        // Other tests install their renderers for the whole process without a lock
+        // (`test_picture_renderer`), so one may replace this one during the export; then the
+        // export runs again. A frame this renderer saw is still the export's own scene.
+        let mut drawn = Vec::new();
+        for _ in 0..5 {
+            solidcraft_engine::capture::install(Arc::clone(&mine));
+            h.step(&json!({"widget": "Export Animation…"})).unwrap();
+            h.frames(3);
+            assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
+            drawn = std::mem::take(&mut *seen.lock().unwrap());
+            if !drawn.is_empty() && solidcraft_engine::capture::installed().is_some_and(|r| Arc::ptr_eq(&r, &mine)) {
+                break;
+            }
+        }
         assert!(!drawn.is_empty(), "no frame drawn");
         assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
     }
