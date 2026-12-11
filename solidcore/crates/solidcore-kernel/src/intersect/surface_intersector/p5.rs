@@ -147,11 +147,16 @@ fn prioritize_grazing_cylinder_starts(
     }
 
     // The march pops from the end. Preserve discovery order within each group.
-    let mut starts = Vec::with_capacity(intersector.start_points.len());
+    let memory = |_| SolidError::invalid_input(OP_DI, "cannot allocate the cylinder start order");
+    let mut starts = Vec::new();
+    starts
+        .try_reserve_exact(intersector.start_points.len())
+        .map_err(memory)?;
     let mut grazing = Vec::new();
     for &id in &intersector.start_points {
         k.check_cancelled(OP_DI)?;
         if grazes_multiple_sides(intersector.point(id)?) {
+            grazing.try_reserve(1).map_err(memory)?;
             grazing.push(id);
         } else {
             starts.push(id);
