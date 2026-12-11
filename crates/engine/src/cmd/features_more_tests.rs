@@ -6563,7 +6563,7 @@ fn a_draft_past_where_a_short_walls_sides_meet_ends_the_wall_in_a_point() {
 /// which built before.
 #[test]
 fn a_draft_whose_sides_meet_in_a_point_at_the_top_makes_a_pyramid() {
-    let angle = format!("{} deg", 0.8_f64.atan().to_degrees());
+    let angle = format!("{} deg", cad_geom::det::atan(0.8).to_degrees());
     for (length, want, counts) in
         [(40.0, 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 8, 5]), (60.0, 40.0 * 20.0 * 25.0 / 2.0 + 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 9, 6])]
     {
