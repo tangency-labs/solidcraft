@@ -1594,7 +1594,9 @@ fn with_every_row_off_the_keys_pass_over_folders_as_before() {
     h.frames(2);
     key(&mut h, "ArrowUp");
     assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "Up from the first body: the part");
-    assert!(h.app.tree.picked_components.is_empty(), "no component row is an item: none is picked");
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "nothing above the part is an item");
+    assert!(h.app.tree.picked_components.is_empty(), "the design's row is no item: it is not picked");
 }
 
 /// An arrow key with Cmd/Ctrl held lands on a row as a plain key does: back on the design's row,

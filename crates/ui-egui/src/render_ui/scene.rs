@@ -271,7 +271,11 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             }
             if row.clicked || row.radio {
                 select(app, "shot", Some(&name));
-                super::switch_shot(app, name.clone());
+                // An arrow key only selects the shot: switching to it restores its camera and may
+                // ask about the current shot's changes, which a click or the radio does.
+                if !row.keyed {
+                    super::switch_shot(app, name.clone());
+                }
             }
             if let Some(response) = row.resp {
                 let items: Vec<_> = [

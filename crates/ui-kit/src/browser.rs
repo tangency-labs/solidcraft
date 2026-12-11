@@ -851,7 +851,7 @@ impl Rows<'_> {
             self.state.order.push((id, class));
         }
         self.key_row_out_of_view(id, depth, select);
-        if self.state.scroll_to == Some(id) {
+        if self.every_row && self.state.scroll_to == Some(id) {
             self.ui.scroll_to_rect(rect, None);
             self.state.scroll_to = None;
         }
@@ -911,13 +911,14 @@ impl Rows<'_> {
         let widget = self.base.with(id);
         let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
         let visible = out.resp.is_some();
-        // A row that is no item the keys put the keyboard on is not selected, so it gets an
-        // outline to show where the keys act.
+        // A row the keys put the keyboard on that is not drawn selected (a folder, or an item its
+        // host shows no selection for) gets an outline to show where the keys act.
         if self.keyboard
+            && self.every_row
             && self.state.focused
             && self.state.keyed
             && self.state.cursor == Some(id)
-            && matches!(select, Selectable::No)
+            && (matches!(select, Selectable::No) || !selected)
             && visible
             && let Some(rect) = out.rect
         {
