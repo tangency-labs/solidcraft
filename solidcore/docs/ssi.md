@@ -356,8 +356,9 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    the intersection: it is no start point (`BoundaryPointClass::beside_seam`, `p2.rs`). The trace
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
-   For two cylinder surfaces, a crossing at a domain corner that grazes one side and crosses the
-   other is traced first (`prioritize_grazing_cylinder_corners`, `p5.rs`). At the rim of a round
+   For two cylinder surfaces, a start point that grazes one domain side and crosses another is
+   traced first (`prioritize_grazing_cylinder_starts`, `p5.rs`). The sides can belong to different
+   domains. At the rim of a round
    groove, the cut's intersection approaches the cap with a fourth-order gap. Tracing towards the
    rim can stop inside the domain and leave a separate point on the edge. Tracing from the solved
    corner carries that point on the curve.

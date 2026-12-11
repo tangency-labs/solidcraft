@@ -56,8 +56,8 @@
 //! - **Bounded loops.** The start point loop pops one start point per pass; no pass
 //!   adds start points (`TraceCurve` adds none), so it ends after at most as many
 //!   passes as `FindBoundaryStartPoints` made points.
-//! - **Cylinder boundary corners.** For a cylinder pair, a crossing at a domain corner that grazes
-//!   one side gets traced first ([`prioritize_grazing_cylinder_corners`]). Starting at the other
+//! - **Grazing cylinder boundaries.** For a cylinder pair, a crossing that grazes one domain side
+//!   and crosses another gets traced first ([`prioritize_grazing_cylinder_starts`]). Starting at the other
 //!   end can make the corrector stop short of the grazing boundary and leave two separate results.
 //! - **Touching points left for a start point** (not upstream). After the interior
 //!   curves and the removal of degenerate curves that lie on other curves, a touching
@@ -130,11 +130,11 @@ use super::p2::{BoundaryPlaneTestResult, TsectCurves};
 const OP_DI: &str = "intersect::surface_intersector::p5::AdvSurfaceIntersector::do_intersection";
 const OP_CACHES: &str = "intersect::surface_intersector::p5::intersection_surface_caches";
 
-/// A crossing can reach a cylinder's domain corner across one side while
-/// grazing the other. The boundary corrector converges poorly in the grazing
-/// coordinate. Start at the already solved corner so the trace leaves that
+/// A cylinder crossing can reach one domain side while grazing another, even
+/// when those sides belong to different surfaces. The boundary corrector is
+/// poorly conditioned in the grazing coordinate. Start at the solved point so the trace leaves that
 /// boundary instead of asking the corrector to find the corner again.
-fn prioritize_grazing_cylinder_corners(intersector: &mut SurfaceIntersector<'_>) {
+fn prioritize_grazing_cylinder_starts(intersector: &mut SurfaceIntersector<'_>) {
     let first = intersector.surface(SrfIndex::First);
     let second = intersector.surface(SrfIndex::Second);
     if !matches!((first.kind(), second.kind()), (SurfaceKind::Cone(a), SurfaceKind::Cone(b))
@@ -160,12 +160,22 @@ fn prioritize_grazing_cylinder_corners(intersector: &mut SurfaceIntersector<'_>)
             {
                 return false;
             }
-            [SrfIndex::First, SrfIndex::Second].into_iter().any(|side| {
+            let mut grazes = false;
+            let mut crosses = false;
+            for side in [SrfIndex::First, SrfIndex::Second] {
                 let tangent = point.uv_deriv(side);
-                boundary(point.u_param_type(side))
-                    && boundary(point.v_param_type(side))
-                    && (is_zero_to_tol(tangent.x, EFF_ZERO) != is_zero_to_tol(tangent.y, EFF_ZERO))
-            })
+                for (kind, rate) in [
+                    (point.u_param_type(side), tangent.x),
+                    (point.v_param_type(side), tangent.y),
+                ] {
+                    if boundary(kind) {
+                        let along = is_zero_to_tol(rate, EFF_ZERO);
+                        grazes |= along;
+                        crosses |= !along;
+                    }
+                }
+            }
+            grazes && crosses
         })
     });
     intersector.start_points = starts;
@@ -963,7 +973,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         // while there are boundaryCurve/Surface xsect startPoints, use them to trace
         // out intersection curves (each pass pops one; none adds any)
         // (not upstream: one bound on the trace steps of all the start points, HANG-52)
-        prioritize_grazing_cylinder_corners(&mut self.base);
+        prioritize_grazing_cylinder_starts(&mut self.base);
         self.base.set_trace_budget(true);
         while let Some(&start) = self.base.start_points.last() {
             k.check_cancelled(OP_DI)?;
