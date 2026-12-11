@@ -56,9 +56,9 @@
 //! - **Bounded loops.** The start point loop pops one start point per pass; no pass
 //!   adds start points (`TraceCurve` adds none), so it ends after at most as many
 //!   passes as `FindBoundaryStartPoints` made points.
-//! - **Grazing cylinder boundaries.** For a cylinder pair, a crossing that grazes one domain side
-//!   and crosses another gets traced first ([`prioritize_grazing_cylinder_starts`]). Starting at the other
-//!   end can make the corrector stop short of the grazing boundary and leave two separate results.
+//! - **Grazing cylinder boundaries.** For a cylinder pair, trace crossings that graze
+//!   multiple domain sides first ([`prioritize_grazing_cylinder_starts`]).
+//!   Starting at the other end can leave the curve short of the grazing boundaries.
 //! - **Touching points left for a start point** (not upstream). After the interior
 //!   curves and the removal of degenerate curves that lie on other curves, a touching
 //!   point `FindBoundaryStartPoints` dropped because a start point lies on it is
@@ -130,10 +130,10 @@ use super::p2::{BoundaryPlaneTestResult, TsectCurves};
 const OP_DI: &str = "intersect::surface_intersector::p5::AdvSurfaceIntersector::do_intersection";
 const OP_CACHES: &str = "intersect::surface_intersector::p5::intersection_surface_caches";
 
-/// A cylinder crossing can reach one domain side while grazing another, even
-/// when those sides belong to different surfaces. The boundary corrector is
-/// poorly conditioned in the grazing coordinate. Start at the solved point so the
-/// trace leaves that boundary instead of asking the corrector to find it again.
+/// A cylinder crossing can reach one domain side while grazing others, even
+/// when those sides belong to different surfaces. A corner that grazes two sides
+/// needs a correction in two grazing coordinates when approached from the far
+/// end. Trace the starts with multiple grazing sides first.
 fn prioritize_grazing_cylinder_starts(
     k: &Kernel,
     intersector: &mut SurfaceIntersector<'_>,
@@ -151,7 +151,7 @@ fn prioritize_grazing_cylinder_starts(
     let mut grazing = Vec::new();
     for &id in &intersector.start_points {
         k.check_cancelled(OP_DI)?;
-        if grazing_boundary_crossing(intersector.point(id)?) {
+        if grazes_multiple_sides(intersector.point(id)?) {
             grazing.push(id);
         } else {
             starts.push(id);
@@ -164,7 +164,7 @@ fn prioritize_grazing_cylinder_starts(
     Ok(())
 }
 
-fn grazing_boundary_crossing(point: &TsectPnt) -> bool {
+fn grazes_multiple_sides(point: &TsectPnt) -> bool {
     if point.point_type != IntersectionPointType::Crossing {
         return false;
     }
@@ -179,7 +179,7 @@ fn grazing_boundary_crossing(point: &TsectPnt) -> bool {
     let Ok(tangent) = point.crv_deriv().unitize() else {
         return false;
     };
-    let mut grazes = false;
+    let mut grazes = 0;
     let mut crosses = false;
     for side in [SrfIndex::First, SrfIndex::Second] {
         for (kind, direction) in [
@@ -197,12 +197,12 @@ fn grazing_boundary_crossing(point: &TsectPnt) -> bool {
                 // Compare unit directions in model space. The two normalizations,
                 // cross product and norm can round a zero sine by at most gamma(32).
                 let along = sine <= gamma(32);
-                grazes |= along;
+                grazes += usize::from(along);
                 crosses |= !along;
             }
         }
     }
-    grazes && crosses
+    grazes >= 2 && crosses
 }
 
 /// The point intersection [`SurfaceIntersector::grazing_box_process`] found: a
