@@ -31,8 +31,8 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_engine::Session;
-use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::progress::Progress;
+use solidcraft_engine::doc::{IDENTITY, ModelBody, ModelState};
 use solidcraft_engine::geom::{Aabb3, Mesh, Ring};
 use solidcraft_engine::kernel::history::Change;
 
@@ -182,6 +182,9 @@ pub struct Built {
     /// The plate bodies an Endplate Connector's report names, with their preview meshes: hovering
     /// a Member Ends row lights its end's plate.
     pub plates: Vec<(String, Arc<Mesh>)>,
+    /// The bodies of a previewed Frame Member, with their member ids and meshes
+    /// ([`crate::dialogs_frame::member_bodies`]): a Path row and its member light together.
+    pub members: Vec<(String, String, Arc<Mesh>)>,
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
@@ -377,6 +380,11 @@ pub struct PreviewState {
     pub hovered_corner: Option<usize>,
     /// The plates of an Endplate Connector's preview (see [`Built::plates`]).
     pub plates: Vec<(String, Arc<Mesh>)>,
+    /// The members of a Frame Member's preview (see [`Built::members`]).
+    pub members: Vec<(String, String, Arc<Mesh>)>,
+    /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
+    /// body's mesh under the pointer only where the ray meets its box.
+    row_boxes: Vec<(String, Aabb3)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -450,12 +458,22 @@ impl PreviewState {
         self.flange_faces.get(self.hovered_corner?)
     }
 
-    /// The preview mesh of the plate body `name`, while the preview shows without an error.
-    pub(crate) fn plate(&self, name: &str) -> Option<&Arc<Mesh>> {
-        if !self.active || self.rolled_back || self.error.is_some() {
-            return None;
-        }
-        self.plates.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+    /// The bodies a dialog's rows stand for (an Endplate Connector's plates, a Frame Member's
+    /// members) with their preview meshes, while the preview shows without an error.
+    pub(crate) fn row_bodies(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>)> {
+        let shown = self.active && !self.rolled_back && self.error.is_none();
+        let plates = self.plates.iter().map(|(n, m)| (n.as_str(), m));
+        plates.chain(self.members.iter().map(|(_, n, m)| (n.as_str(), m))).filter(move |_| shown)
+    }
+
+    /// [`PreviewState::row_bodies`] with their boxes: a body whose box is missing is left out.
+    pub(crate) fn row_bodies_boxed(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
+        self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)))
+    }
+
+    /// The preview mesh of the plate or member body `name` ([`PreviewState::row_bodies`]).
+    pub(crate) fn body_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
+        self.row_bodies().find(|(n, _)| *n == name).map(|(_, m)| m)
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -527,6 +545,8 @@ impl PreviewState {
         self.flange_faces.clear();
         self.hovered_corner = None;
         self.plates.clear();
+        self.members.clear();
+        self.row_boxes.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -666,6 +686,9 @@ impl PreviewState {
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
                 self.plates = b.plates;
+                self.members = b.members;
+                let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
+                self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -1500,6 +1523,7 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     b.report = report(cmds, &p.replies);
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
+    b.members = crate::dialogs_frame::member_bodies(&p);
     Ok(b)
 }
 
@@ -1674,7 +1698,8 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
     let fill = sc.color(c.mirrored);
     let edge = sc.color([c.mirrored[0], c.mirrored[1], c.mirrored[2], 255]);
     let kept: Vec<SurfaceIndex> = sources.iter().filter_map(|n| before.body(n)).filter_map(|b| SurfaceIndex::new(&b.mesh())).collect();
-    for a in after.bodies.iter().filter(|a| before.body(&a.name).is_none()) {
+    let was = by_name(before);
+    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
         let m = a.mesh();
         ghost_mesh(&mut sc, &m, fill, edge, |corners| !kept.iter().any(|k| on_surface(k, corners)));
     }
@@ -1697,6 +1722,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -1732,8 +1758,16 @@ fn ghost_mesh(sc: &mut GpuScene, m: &Mesh, fill: crate::gpu::PaletteIndex, edge:
     }
 }
 
-fn state_bounds(st: &ModelState) -> Aabb3 {
-    st.bodies.iter().fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh().bounds()))
+/// The box around the bodies of `st`, from the boxes they keep ([`ModelBody::mesh_bounds`]): a
+/// placed copy's mesh, its part's every triangle moved, is not made for it.
+pub(crate) fn state_bounds(st: &ModelState) -> Aabb3 {
+    st.bodies.iter().fold(Aabb3::EMPTY, |b, x| b.union(&x.mesh_bounds()))
+}
+
+/// The bodies of `st` by name, each the one [`ModelState::body`] finds, for a reader that asks
+/// after every body of the design.
+pub(crate) fn by_name(st: &ModelState) -> HashMap<&str, &ModelBody> {
+    st.bodies.iter().rev().map(|b| (b.name.as_str(), b)).collect()
 }
 
 /// The tool bodies a join/cut/intersect adds: opaque and tinted for join, see-through for cut
@@ -1744,7 +1778,8 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
     let intersect = sc.color([c.added[0], c.added[1], c.added[2], c.removed[3]]);
     let added = sc.color(c.added);
     let edge = if op == "cut" { sc.color([c.removed[0], c.removed[1], c.removed[2], 255]) } else { sc.color(c.edge) };
-    for a in after.bodies.iter().filter(|a| before.body(&a.name).is_none()) {
+    let was = by_name(before);
+    for a in after.bodies.iter().filter(|a| !was.contains_key(a.name.as_str())) {
         let m = a.mesh();
         for t in &m.triangles {
             for k in t {
@@ -1786,6 +1821,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -1984,6 +2020,7 @@ fn build_scene(
     // Bodies a feature took material off: drawn with their cut faces red (or, for a fillet or
     // chamfer, as they are), never with a ghost of the old shape.
     let mut shrunk = Vec::new();
+    let mut changed = std::collections::HashSet::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
     for construct in &after.construct {
@@ -2006,12 +2043,20 @@ fn build_scene(
             }
         }
     }
+    let (was, now) = (by_name(before), by_name(after));
     for a in &after.bodies {
-        let am = a.mesh();
-        let old_body = before.body(&a.name);
+        let old_body = was.get(a.name.as_str()).copied();
         // A placement changes no surface: compare the shared source geometry before asking
         // which faces differ in world coordinates (or reading the source's old history).
-        let moved = old_body.is_some_and(|b| a.display_moved_from(b).is_some());
+        let place = old_body.and_then(|b| a.display_moved_from(b));
+        // The same solid where it stood has the same mesh, which is not made to see that: this
+        // asks about every body of the design, and a placed copy's is its part's every triangle
+        // moved.
+        if place == Some(IDENTITY) {
+            continue;
+        }
+        let moved = place.is_some();
+        let am = a.mesh();
         let old = old_body.map(|b| b.mesh());
         if old.as_ref().is_some_and(|bm| same(bm, &am)) {
             continue;
@@ -2104,6 +2149,7 @@ fn build_scene(
         }
         if old.is_some() {
             replaced.push(a.name.clone());
+            changed.insert(a.name.as_str());
         }
     }
     // The surface of a combine's result (its target and the pieces split off it), which a tool's
@@ -2114,17 +2160,17 @@ fn build_scene(
         Some(k) if k.op != "join" => after
             .bodies
             .iter()
-            .filter(|a| a.name == k.target || before.body(&a.name).is_none())
+            .filter(|a| a.name == k.target || !was.contains_key(a.name.as_str()))
             .filter_map(|a| SurfaceIndex::new(&a.mesh()))
             .collect(),
         _ => Vec::new(),
     };
     for b in &before.bodies {
-        let gone = after.body(&b.name).is_none();
+        let gone = !now.contains_key(b.name.as_str());
         let tool = combine.is_some_and(|k| k.tools.contains(&b.name));
         // A cut's tool is shown as a ghost even when the cut keeps it, the preview standing in.
         let kept_cutter = !gone && tool && combine.is_some_and(|k| k.op == "cut");
-        if !gone && !replaced.contains(&b.name) && !kept_cutter {
+        if !gone && !changed.contains(b.name.as_str()) && !kept_cutter {
             continue;
         }
         let m = match combine.and_then(|k| k.placed.as_ref()) {
@@ -2158,7 +2204,7 @@ fn build_scene(
             // lies on the new body's face, and where that face is curved and meshed anew (its
             // boundary moved) the two triangulations cross by up to their chord error, far past the
             // ghost's depth bias, so the ghost showed through the new face in slivers.
-            let own = if motion || gone || combine.is_some() { None } else { after.body(&b.name).and_then(|a| SurfaceIndex::new(&a.mesh())) };
+            let own = if motion || gone || combine.is_some() { None } else { now.get(b.name.as_str()).and_then(|a| SurfaceIndex::new(&a.mesh())) };
             for t in &m.triangles {
                 let Some(corners) = m.tri(t) else { continue };
                 if own.iter().chain(&result).any(|k| on_surface(k, corners)) {
@@ -2210,6 +2256,7 @@ fn build_scene(
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -2813,6 +2860,7 @@ mod tests {
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
             plates: Vec::new(),
+            members: Vec::new(),
             report: None,
             layer: None,
             joints: Vec::new(),

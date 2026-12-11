@@ -305,11 +305,90 @@ fn a_step_assemblys_placements_keep_the_names_the_file_gives_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #30206: Open CASCADE's name for a part it has no name for is not taken as the body's name:
+/// with no named product it is the file's name, flattened or not.
+#[test]
+fn a_translators_made_up_name_gives_way_to_the_files() {
+    let dir = temp_dir("translator-name");
+    let path = bracket_step(&dir, StepHeader::default());
+    let text = std::fs::read_to_string(&path).unwrap();
+    let made_up = "'Open CASCADE STEP translator 7.8 1'";
+    let text = text.replace("'Bracket'", made_up).replace("'Wspornik'", "''");
+    std::fs::write(&path, text).unwrap();
+    for flatten in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+        assert_eq!(body_names(&s), ["bracket"], "flatten: {flatten}");
+        assert!(s.doc.components.iter().all(|c| !c.name.contains("translator")), "{:?}", s.doc.components);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The import's bodies by name, sorted.
 fn body_names(s: &Session) -> Vec<String> {
     let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     names.sort();
     names
+}
+
+/// A placement the file names as SolidCraft names placements (`resistor:1`, which its export
+/// writes for a design whose placements keep their usual names) comes back with that name, not
+/// `resistor:1 (2)`: the name the import gave it first is its own, not another placement's. A name
+/// a placement gave up for the file's is free for a later placement.
+#[test]
+fn placements_named_as_solidcraft_names_them_keep_those_names() {
+    let dir = temp_dir("usual-names");
+    let text = std::fs::read_to_string(board_file(&dir)).unwrap();
+    let named = |names: [&str; 3]| {
+        let mut t = text.clone();
+        for (old, new) in ["R1", "R2", "C7"].iter().zip(names) {
+            t = t.replace(&format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{old}','{old}',"), &format!("NEXT_ASSEMBLY_USAGE_OCCURRENCE('{new}','{new}',"));
+        }
+        t
+    };
+    for names in [["resistor:1", "resistor:2", "resistor:3"], ["R1", "resistor:1", "resistor:2"]] {
+        let path = dir.join("named.step");
+        std::fs::write(&path, named(names)).unwrap();
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+        assert_eq!(placement_names(&mut s, "resistor"), names);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two sub-assemblies alike in everything but the names of their placements (each footprint of
+/// a board its own product, all named `Module`, placing the same part as `R1` in one and `R2` in
+/// the other) are two components, so each keeps its placement's name.
+#[test]
+fn alike_subassemblies_keep_the_names_of_their_own_placements() {
+    let dir = temp_dir("alike-modules");
+    let res = box_solid(Vec3::ZERO, Vec3::new(2.0, 1.0, 1.0)).unwrap();
+    let module = |name: &str, placement: &str| ExportProduct {
+        name: name.into(),
+        bodies: Vec::new(),
+        children: vec![(3, at(0.0, 0.0, 0.0), placement.into())],
+    };
+    let products = vec![
+        ExportProduct {
+            name: "Board".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0, 0.0, 0.0), "Module-1".into()), (2, at(10.0, 0.0, 0.0), "Module-2".into())],
+        },
+        module("Module", "R1"),
+        // Written under another name, then renamed in the text: the writer keeps one product per
+        // name.
+        module("Twin", "R2"),
+        ExportProduct { name: "resistor".into(), bodies: vec![ExportBody { name: "Res".into(), body: &res, color: None }], children: Vec::new() },
+    ];
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap().replace("'Twin'", "'Module'");
+    assert!(!text.contains("Twin"), "{text}");
+    let path = dir.join("modules.step");
+    std::fs::write(&path, text).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    assert_eq!(placement_names(&mut s, "resistor"), ["R1", "R2"]);
+    assert_eq!(shown_boxes(&s), file_boxes(&path.to_string_lossy()));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `flatten` brings an assembly in as bodies of the import's one component: no subcomponents,
@@ -395,7 +474,7 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     std::fs::write(&board, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
     let mut s = Session::default();
     let plain = run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy()}));
-    assert!(plain["bodies"].to_string().contains("translator"), "nested, the reader's name stays: {plain}");
+    assert_eq!(plain["bodies"], json!(["U1"]), "nested, the part's name too (#30206): {plain}");
     let mut s = Session::default();
     run(&mut s, "file.insert_step", json!({"path": board.to_string_lossy(), "flatten": true}));
     assert_eq!(body_names(&s), ["U1", "U1 (2)"]);

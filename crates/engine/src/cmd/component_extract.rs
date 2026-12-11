@@ -3518,6 +3518,35 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Split into Part Files whose second part file can't be written: the design is as it was, and
+    /// so is its folder. The first part file written goes too, so trying again is not refused as
+    /// "already there". A folder holding the second part file's name makes its write fail.
+    #[test]
+    fn split_all_that_fails_part_way_leaves_no_part_files() {
+        let dir = folder("split-fails");
+        let mut s = slider_design();
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let taken = dir.join("B.scprt");
+        std::fs::create_dir(&taken).unwrap();
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        for _ in 0..2 {
+            let e = s.execute("component.split_all", &json!({"overwrite": true})).unwrap_err().to_string();
+            // Only the design, and the folder that was there before the split.
+            assert_eq!(names(), ["B.scprt", "rig.sc"], "{e}");
+            assert!(!e.contains("already there"), "{e}");
+            assert!(e.contains("A.scprt"), "the reply names the file taken back: {e}");
+            assert!(s.doc.links.is_empty());
+        }
+        std::fs::remove_dir(&taken).unwrap();
+        run(&mut s, "component.split_all", json!({}));
+        assert_eq!(names(), ["A.scprt", "B.scprt", "rig.sc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Save as Part File: the part file goes beside the design, named after the component, and is
     /// a link at the same placement; a design with no file gives it nowhere to go, and says so.
     #[test]

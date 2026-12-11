@@ -406,7 +406,9 @@ pub(crate) fn rollback_after(written: &Written, err: EngineError) -> EngineError
     with_rollback(&written.created, &[], err)
 }
 
-fn with_rollback(created: &[PathBuf], replaced: &[PathBuf], err: EngineError) -> EngineError {
+/// Remove the files a run created, and say in `err` what was removed, what could not be, and which
+/// files the run replaced (overwrite) and kept as written.
+pub(crate) fn with_rollback(created: &[PathBuf], replaced: &[PathBuf], err: EngineError) -> EngineError {
     let failures = rollback_created(created);
     let note = cleanup_note(created, replaced, &failures);
     if note.is_empty() { err } else { annotate_cleanup(err, note) }

@@ -482,6 +482,39 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
+## Plane at an angle
+
+**Construct › Plane at Angle** makes a construction plane that is turned from another plane about
+an axis. Use it to sketch on a slope, for example the angled flange of a bracket.
+
+1. Choose **Construct › Plane at Angle**.
+2. For **Plane**, click the plane or flat face to turn from.
+3. For **Axis**, click the line to turn about: a straight edge, a sketch line or a construction
+   axis. A round edge or a cylinder face gives its own axis.
+4. Type the **Angle** (it starts at 45 deg). A negative angle turns the plane the other way. When
+   **Plane** is an origin or construction plane and the option below is **Default**, you can also
+   drag the handle in the view.
+5. Click **OK**. Then start a sketch on the new plane.
+
+The **Axis** option under the angle says how the axis is used:
+
+| Option | What turns |
+|---|---|
+| Default | The picked plane turns about the axis where the axis is. If the axis is off the plane, the new plane need not touch the picked one there. |
+| Through the axis | The picked plane is first brought onto the axis, so the new plane contains the whole axis. |
+| Use axis direction only | Only the direction of the axis counts. The plane turns about a line in that direction through **Pivot** (a vertex, sketch point or construction point) projected onto the picked plane, or through the plane's origin if you pick none. |
+
+You can leave **Plane** empty and pick only a straight edge or a sketch line as the **Axis**. The
+new plane goes through it. At 0° it lies on a flat face along the edge, or stands square to the
+line's sketch. So the edge needs a flat face along it, and the line must belong to a 2D sketch,
+not a 3D one. **Use axis direction only** needs a **Plane**.
+
+From a script, the command is `construct.plane.at_angle`:
+
+```json
+[{"command": "construct.plane.at_angle", "params": {"base": "XY", "axis": "Y", "angle": "30 deg"}}]
+```
+
 ## Cell Grid
 
 `solid.cell_grid` fills the closed profiles of a sketch with cells and cuts them out of the bodies
