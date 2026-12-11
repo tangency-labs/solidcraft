@@ -108,6 +108,10 @@ SolidCraft compares the answer with its own version on your computer.
   again an hour later (or at the next start, whichever comes first).
 - GitHub's rate limit for anonymous requests (60 an hour per address) is respected: when GitHub
   says to wait, SolidCraft waits that long, Check now and the check at start included.
+- Update checks and downloads use environment proxies such as `HTTPS_PROXY` and `NO_PROXY` first.
+  Windows also reads the HKCU system proxy, and macOS reads the system HTTP/HTTPS proxy; the proxy
+  address is never logged. Linux users, and anyone using SOCKS or a PAC/WPAD script, should set
+  the proxy in the environment.
 - An administrator can set the hours between checks while SolidCraft stays open with the policy
   `UpdateCheckInterval`, 1 to 168 ([Managed deployment](managed-deployment.md)). The check at
   start stays. SolidCraft 0.54 or later.
@@ -175,7 +179,9 @@ standalone `.exe` of SolidCraft 0.53 or older looks only for that file, so its D
 opens the release page: download the `.msi` or the portable zip once by hand, and later versions
 update themselves.
 
-The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button. The
+The window shows the command for Snap, `.deb` and `.rpm` installations, with a Copy button.
+With SolidCraft's [apt repository](getting-started.md#linux-apt-repository) added, a `.deb`
+installation also updates with `sudo apt update && sudo apt upgrade`. The
 Flatpak has no network permission and Flatpak itself (or your software center) offers its
 updates, so it never checks. Release builds compare versions as [semver](https://semver.org): a nightly build counts
 as the release it was built after, so it's offered only a newer stable release, and release

@@ -518,7 +518,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&SPLIT_BODY_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(concat!(
-            "body: name; ",
+            "body: name; keep_name_at?: [x,y,z] world point on or inside the piece that should keep the original body's name; ",
             "plane: XY|XZ|YZ|plane name|{origin, normal} — or tool: {body, point} (a face of a body, its surface extended), tool_plane?: bool (default false; true uses only that face's infinite plane and follows the face) — or sketch: id, line?: curve id, curves?: [curve ids] (sketch curves joined end to end into one chain, swept along the sketch's normal through the body, open ends continued along their tangents past it; one straight line splits as its plane), extend?: bool (default true; false cuts with the curves as drawn, refused where they do not cut through), whole_curves?: bool (default true: each run of spans of one spline or ellipse cuts as one face; false: a face per span, as splits saved before it keep)",
         )),
     CommandSpec::new("solid.press_pull", "Press Pull", crate::checked!("solid.press_pull", press_pull)).begins_edit()
@@ -3595,7 +3595,10 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         return fillet(s, &q);
     }
     let face = p.get("face").ok_or_else(|| bad(cmd, "needs `face` or `edges`"))?;
-    let d = s.doc.eval(&distance, Kind::Length).map_err(|e| bad(cmd, format!("distance: {e}")))?;
+    // Read as the extrude below reads it: a unit-less number in a formula is in the design's
+    // units, so `=1-w` pulls out in an inch design with `w` = 10 mm.
+    let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &distance, Kind::Length)
+        .map_err(|e| bad(cmd, format!("distance: {e}")))?;
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
@@ -3621,6 +3624,13 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
             };
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
+            // The stored one says so here: beside a unit-less formula `length_operands` writes no
+            // unit, and an inch design would read a stored 4 as 4 in.
+            let old = if solidcraft_doc::expr::is_bare_number(&old) && typed_length_unit(s) != "mm" {
+                Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(&old).trim()))
+            } else {
+                old
+            };
             let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
             let new = format!("({old}) + ({more})");
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
@@ -6502,6 +6512,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
     if s.model.state().body(&body).is_none() {
         return Err(bad(cmd, format!("no body `{body}`")));
     }
+    let keep_name_at = opt_vec3(cmd, p, "keep_name_at")?.map(Position);
     // More surface bodies cut only with a face tool's whole surface body (#13303): a plane or a
     // sketch line would drop them.
     let face_tool = p.get("tool").is_some_and(|t| !t.is_null());
@@ -6562,6 +6573,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                keep_name_at,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: SplitSheet::Extended,
@@ -6663,6 +6675,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Split {
                 body: BodyName(body),
                 plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
+                keep_name_at,
                 tool: Some(solidcraft_doc::FaceAt { body: BodyName(tb), point: Position(point) }),
                 tool_plane,
                 tool_sheet,
@@ -6683,6 +6696,7 @@ fn split_body(s: &mut Session, p: &Value) -> Result<Value> {
         FeatureKind::Split {
             body: BodyName(body),
             plane,
+            keep_name_at,
             tool: None,
             tool_plane: false,
             tool_sheet: SplitSheet::Extended,
