@@ -634,9 +634,14 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
     }
     let whole = numbered_edge_whole_faces(name)?;
     let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    // The edge is verified by the recovered name and contains the saved pick.
+    // Only a face whose piece number was removed must be whole. An unchanged qualified
+    // cap can share its stem with another cap: its neighbour context still names it exactly
+    // (#11196). Counting that cap by stem discards the very context that distinguishes it.
+    let saved = split_top_level_bars(name);
+    let whole_numbered = saved.iter().zip(&whole).all(|(saved, face)| saved == face || faces_with_stem(b, face).len() == 1);
+    let on_curve = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b));
+    (whole_numbered && on_curve).then_some(hit)
 }
 
 pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
@@ -893,7 +898,13 @@ fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> O
         return None;
     }
     let hit = locate_vertex(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    // Only a face whose piece number was removed must be whole. An unchanged qualified
+    // cap can share its stem with another cap: its neighbour context still names it exactly
+    // (#11196). Counting that cap by stem discards the very context that distinguishes it.
+    let saved = split_top_level_bars(name);
+    let whole_numbered = saved.iter().zip(&whole).all(|(saved, face)| saved == face || faces_with_stem(b, face).len() == 1);
+    let on_curve = solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d <= pick_reach(b));
+    (whole_numbered && on_curve).then_some(hit)
 }
 
 fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
