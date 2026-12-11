@@ -1162,6 +1162,78 @@ fn alt_click_on_the_sketches_folders_eye_shows_or_hides_every_sketch() {
     assert!(h.app.session.folder_hidden("c0/sketches") && h.app.session.visibility.hidden_sketches.is_empty());
 }
 
+/// Alt-click on the Bodies folder's eye shows every body in it, grouped or not, and hides them
+/// all when all of them show; the folder's menu names the same action (#29120).
+#[test]
+fn alt_click_on_the_bodies_folders_eye_shows_or_hides_every_body() {
+    let mut h = Harness::new();
+    three_bodies(&mut h);
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point":[1,1]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let group =
+        h.app.run("browser.group", json!({"component":0,"folder":"bodies","items":["One"],"name":"Frame"})).unwrap()["group"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":["Two"],"visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"items":[sketch],"visible":false})).unwrap();
+    h.settle();
+    let item = |h: &Harness| folder_items(&h.app, 0, "bodies", "c0").into_iter().find(|i| i.id == "ui.bodiesFolderVisible").unwrap();
+    let all = |h: &Harness| ["One", "Two", "Three"].map(|name| !body_hidden(h, name));
+    assert_eq!((item(&h).label.to_string(), all(&h)), ("Show All Bodies".to_string(), [true, false, true]));
+    assert!(item(&h).tip.as_deref().is_some_and(|t| t.contains("Alt-click")));
+
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click":{"handle":"eye:Bodies"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!((item(&h).label.to_string(), all(&h)), ("Hide All Bodies".to_string(), [true, true, true]));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+
+    h.step(&json!({"click":{"handle":"eye:Bodies"},"alt":true})).unwrap();
+    h.settle();
+    assert_eq!(all(&h), [false, false, false], "all shows, so the same click hides them all");
+    assert!(h.app.session.folder_hidden("c0/bodies") && h.app.session.folder_hidden(&format!("c0/g{group}")));
+    assert!(!sketch_visible(&h.app, sketch), "sketches keep their state");
+
+    // The menu entry shows them again, the hidden folder and group included.
+    let show = item(&h);
+    crate::context_menu::run_item(&mut h.app, &show, egui::Pos2::ZERO);
+    assert_eq!(all(&h), [true, true, true]);
+    assert!(!h.app.session.folder_hidden("c0/bodies") && !h.app.session.folder_hidden(&format!("c0/g{group}")));
+
+    // A plain click still hides the folder alone.
+    h.step(&json!({"click":{"handle":"eye:Bodies"}})).unwrap();
+    h.settle();
+    assert!(h.app.session.folder_hidden("c0/bodies") && h.app.session.visibility.hidden_bodies.is_empty());
+}
+
+/// In a placed copy of a component, Alt-click on the Bodies folder's eye (and its menu entry)
+/// goes by that copy's bodies (`KB (K:2)`): hiding or showing the copy's Bodies folder leaves the
+/// first placement's bodies alone (#29120).
+#[test]
+fn bodies_folder_in_a_placed_copy_goes_by_that_copys_bodies() {
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name":"K"})).unwrap();
+    let (k, first) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10})).unwrap();
+    h.app.run("solid.box", json!({"body_name":"KL","corner":[20,0,0],"length":10,"width":10,"height":10})).unwrap();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first})).unwrap()["occurrence"].as_u64().unwrap();
+    let copy_kb = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KB", k, &[second]);
+    let copy_kl = h.app.session.doc.world_body_name(&h.app.session.model.state(), "KL", k, &[second]);
+    h.app.run("browser.visibility", json!({"items":[copy_kb.clone()],"visible":false})).unwrap();
+    h.settle();
+    let (first_scope, copy_scope) = (format!("o:{first}"), format!("o:{second}"));
+    let label = |h: &Harness, scope: &str| {
+        folder_items(&h.app, k, "bodies", scope).into_iter().find(|i| i.id == "ui.bodiesFolderVisible").unwrap().label.to_string()
+    };
+    assert_eq!(label(&h, &first_scope), "Hide All Bodies", "the first placement's bodies all show");
+    assert_eq!(label(&h, &copy_scope), "Show All Bodies", "the copy has a hidden body");
+
+    crate::browser::toggle_bodies_folder(&mut h.app, k, &copy_scope);
+    assert!(h.app.body_visible(&copy_kb) && h.app.body_visible(&copy_kl) && h.app.body_visible("KB") && h.app.body_visible("KL"));
+    crate::browser::toggle_bodies_folder(&mut h.app, k, &copy_scope);
+    assert!(!h.app.body_visible(&copy_kb) && !h.app.body_visible(&copy_kl), "copy bodies hidden");
+    assert!(h.app.body_visible("KB") && h.app.body_visible("KL"), "first placement keeps its state");
+}
+
 /// In a placed copy of a component, Alt-click on a group's eye goes by that copy's bodies
 /// (`KB (K:2)`): with the copy's body hidden, the first click shows it, even while the first
 /// placement's body shows; the first placement's body keeps its state.

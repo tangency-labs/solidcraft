@@ -1111,8 +1111,8 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "TreeFolderKeys")]
     pub tree_folders: Option<TreeFolderKeys>,
-    /// With `tree_folders` of groups or Sketches folders only: also the groups inside them and
-    /// every item in them, in one step. Default: false.
+    /// With `tree_folders` of groups, Bodies folders or Sketches folders only: also the groups
+    /// inside them and every item in them, in one step. Default: false.
     #[serde(default)]
     pub contents: Option<bool>,
     /// Exact placements and their descendants, each by its occurrence ids.
