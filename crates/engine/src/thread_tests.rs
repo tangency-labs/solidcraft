@@ -5875,3 +5875,34 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
         assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
     }
 }
+
+/// Refs #3311: tap-drill sizing, several full-length modelled threads in one body,
+/// and retention of the other bores as cylinders rather than planar facets.
+#[test]
+fn three_m5_tapped_holes_keep_their_bores_after_full_length_threads() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[30,15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":20}));
+    for x in [-20, 0, 20] {
+        run(&mut s, "solid.hole", json!({"position":[x,0,20],"thread":"M5","depth":8}));
+    }
+    let drilled = run(&mut s, "inspect.measure", json!({}));
+    let expected = 60.0 * 30.0 * 20.0 - 3.0 * PI * cad_geom::det::powi(2.1_f64, 2) * 8.0;
+    assert!((drilled["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{drilled}");
+    for x in [-20.0, 0.0, 20.0] {
+        // Omit length: the reported failure included the default full bore length.
+        run(&mut s, "solid.thread", json!({"face":[x+2.1,0,18],"designation":"M5","modeled":true}));
+    }
+    let threaded = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(threaded["body_count"], 1);
+    let body = &threaded["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert!(body["face_types"]["cylinder"].as_u64().unwrap_or(0) >= 3, "{threaded}");
+    assert!(body["faces"].as_u64().unwrap() < 100, "the stock must not become planar facets: {threaded}");
+    // A groove removes material, but cannot remove more than three whole major-diameter bores.
+    let v = body["volume_mm3"].as_f64().unwrap();
+    let lower = 36000.0 - 3.0 * PI * cad_geom::det::powi(2.5_f64, 2) * 8.0;
+    assert!(v > lower && v < expected, "{threaded}");
+}
