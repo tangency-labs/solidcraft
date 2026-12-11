@@ -869,6 +869,26 @@ pub(super) fn read_left_out_bodies(
     read_left_out_bodies_with_repairs(doc, from, validation, which, &mut Vec::new())
 }
 
+#[cfg(test)]
+thread_local! {
+    // A one-shot fault between reading a valid source and evaluating its host Import. This
+    // tests refusal reporting independently of whichever geometry bug caused a bad record.
+    static LEFT_OUT_RECORD_EDIT: std::cell::RefCell<Option<(PathBuf, fn(&mut solidcraft_io::StepFeature))>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn with_left_out_record_edit<T>(file: &Path, edit: fn(&mut solidcraft_io::StepFeature), run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            LEFT_OUT_RECORD_EDIT.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+    LEFT_OUT_RECORD_EDIT.with(|slot| assert!(slot.replace(Some((file.to_path_buf(), edit))).is_none()));
+    let _reset = Reset;
+    run()
+}
+
 /// Read omitted bodies, retaining source repairs separately from other open warnings.
 pub(super) fn read_left_out_bodies_with_repairs(
     doc: &mut Document,
@@ -1189,6 +1209,19 @@ pub(super) fn read_left_out_bodies_with_repairs(
                 warnings.push(format!("{name} has no bodies: {e}"));
                 continue;
             }
+        };
+        #[cfg(test)]
+        let feature = {
+            let mut feature = feature;
+            LEFT_OUT_RECORD_EDIT.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.as_ref().is_some_and(|(file, _)| *file == resolve(from, &link.path))
+                    && let Some((_, edit)) = slot.take()
+                {
+                    edit(&mut feature);
+                }
+            });
+            feature
         };
         let step_file = link.step_names.is_some();
         // Repairs affect the bodies on every open; ordinary read warnings only repeat
@@ -2885,6 +2918,10 @@ fn evaluate_parsed_design(
         }
         return Err(reason.to_error(&shown));
     }
+    // These bodies were refused during this evaluation, not merely mentioned in historical
+    // reader warnings. Keep their reasons with recurring source notes even for an unchanged
+    // file: packaging only the surviving bodies cannot carry the missing ones' import issues.
+    load_warnings.extend(super::file::lost_imported_bodies(&part, part.doc.features.iter().map(|f| f.id)));
     let ((name, feature, faces, metadata, properties, meshes, _), source_tree) = session_bodies(&part, &shown, structure, joints)?;
     // A design saved without its own linked bodies reads nested files on open, so its bodies do
     // not depend on `bytes` alone and must not short-circuit future `update_links` via `READS`.
