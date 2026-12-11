@@ -3854,6 +3854,18 @@ mod native {
         m["runtime"]["limits"] = json!({"fuel":10_000_000_000_000_u64,"memory_mib":64,"deadline_ms":5000});
         let reply = check(&mut s, &zip(&m, &component));
         assert_eq!((reply["ok"].as_bool(), fields(&reply)), (Some(true), vec![("warning".to_string(), "runtime.limits.fuel".to_string())]));
+        // An entry with no host UI is reported as declared; naming a slot as well is refused.
+        let mut m = manifest();
+        m["runtime"]["entries"] = json!([{"name":"make","effect":"edit","host_ui":false}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!((reply["ok"].as_bool(), reply["entries"][0]["host_ui"].as_bool()), (Some(true), Some(false)), "{reply}");
+        m["runtime"]["entries"][0]["slots"] = json!([{"kind":"menu","name":"File"}]);
+        let reply = check(&mut s, &zip(&m, &component));
+        assert_eq!(
+            (reply["ok"].as_bool(), fields(&reply).first()),
+            (Some(false), Some(&("error".to_string(), "runtime.entries.make.host_ui".to_string()))),
+            "{reply}"
+        );
         // A core module, and a command component declared as an importer, do not link.
         let core = wat::parse_str("(module)").unwrap();
         let reply = check(&mut s, &zip(&manifest(), &core));

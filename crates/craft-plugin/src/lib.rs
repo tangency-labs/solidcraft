@@ -797,6 +797,11 @@ pub struct Entry {
     /// Whether this entry appears in the Model tab's default Plugins group. None follows slot placement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_group: Option<bool>,
+    /// `Some(false)`: the entry has no item in the Model tab's Plugins group or the Plugins menu, and
+    /// declares no slots. It stays a `<plugin>.<entry>` command for MCP, scripts and panels. None
+    /// and `Some(true)` follow slot placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_ui: Option<bool>,
 }
 
 impl Entry {
@@ -861,6 +866,8 @@ struct DeclaredEntry {
     job: bool,
     #[serde(default)]
     model_group: Option<bool>,
+    #[serde(default)]
+    host_ui: Option<bool>,
 }
 impl From<EntryDeclaration> for Entry {
     fn from(value: EntryDeclaration) -> Self {
@@ -880,6 +887,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: Vec::new(),
                 job: false,
                 model_group: None,
+                host_ui: None,
             },
             EntryDeclaration::Declared(value) => Self {
                 name: value.name,
@@ -908,6 +916,7 @@ impl From<EntryDeclaration> for Entry {
                 slots: value.slots,
                 job: value.job,
                 model_group: value.model_group,
+                host_ui: value.host_ui,
             },
         }
     }
@@ -1136,6 +1145,12 @@ impl RuntimeManifest {
             {
                 return Err(invalid("runtime.entries.slots", "requires at most 16 named menu or ribbon slots"));
             }
+            if entry.host_ui == Some(false) && !entry.slots.is_empty() {
+                return Err(invalid(
+                    format!("runtime.entries.{}.host_ui", entry.name),
+                    "an entry with \"host_ui\": false has no menu or ribbon item, so it declares no slots",
+                ));
+            }
         }
         self.validate_ribbon_groups()?;
         if self.listeners.len() > 16 {
@@ -1215,6 +1230,12 @@ impl RuntimeManifest {
             for name in &group.entries {
                 if !self.entries.iter().any(|entry| entry.name == *name) {
                     return Err(invalid(format!("{field}.entries"), format!("unknown entry `{name}`; name an entry from runtime.entries")));
+                }
+                if self.entries.iter().any(|entry| entry.name == *name && entry.host_ui == Some(false)) {
+                    return Err(invalid(
+                        format!("{field}.entries"),
+                        format!("entry `{name}` has \"host_ui\": false, so it cannot be in a ribbon group"),
+                    ));
                 }
                 if !grouped.insert(name) {
                     return Err(invalid(
