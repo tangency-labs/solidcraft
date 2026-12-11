@@ -7,6 +7,7 @@
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::Measures;
 use solidcraft_kernel_api::OpKind;
+use solidcraft_kernel_api::pull_side::{FaceFacts, Pull};
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
 pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
@@ -158,5 +159,33 @@ pub fn reach_past(b: &Body, end: Vec3, toward: Vec3) -> Result<f64> {
         Which::Solidcore => Solidcore.reach_past(b, end, toward),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("reach_past")),
+    }
+}
+
+/// The facts about each face of `b` against `pull`, in the body's face order: how it lies
+/// against the pull, its normals' proved angles to it, what keeps it from pulling free and the
+/// faces it is tangent to ([`FaceFacts`]).
+///
+/// # Errors
+/// A body the kernel cannot read exactly (a mesh body), a pull with no direction.
+pub fn pull_side_facts(b: &Body, pull: &Pull) -> Result<Vec<FaceFacts>> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.pull_side_facts(b, pull),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("pull_side_facts")),
+    }
+}
+
+/// How many faces of `b` are planes lying in the plane `pull` starts from.
+///
+/// # Errors
+/// A build without a kernel.
+pub fn faces_on_pull_plane(b: &Body, pull: &Pull) -> Result<usize> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.faces_on_pull_plane(b, pull),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("faces_on_pull_plane")),
     }
 }

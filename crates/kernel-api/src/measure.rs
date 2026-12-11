@@ -76,4 +76,11 @@ pub trait Measures: Backend {
     fn reaches_past_plane(&self, body: &Self::Form, plane: &Plane, tol: f64) -> Result<bool, Self::Error>;
     /// How far `body` runs past `end` along `toward` (mm); 0 when none of it lies past.
     fn reach_past(&self, body: &Self::Form, end: Vec3, toward: Vec3) -> Result<f64, Self::Error>;
+    /// The facts about each face of `body` against `pull`, in the body's face order: how it
+    /// lies against the pull, its normals' proved angles to it, what keeps it from pulling free
+    /// and the faces it is tangent to ([`crate::pull_side::FaceFacts`]). Exact, from the faces'
+    /// surfaces; never a mesh.
+    fn pull_side_facts(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<Vec<crate::pull_side::FaceFacts>, Self::Error>;
+    /// How many faces of `body` are planes lying in the plane `pull` starts from.
+    fn faces_on_pull_plane(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<usize, Self::Error>;
 }
