@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_kernel::PointClass;
@@ -21,7 +22,7 @@ fn on_dome(t: f64, turn: f64) -> Vec3 {
     let (a, b) = (1.0 - t, t);
     let w = [a * a * a, 3.0 * a * a * b, 3.0 * a * b * b, b * b * b];
     let (r, z) = [[20.0, 0.0], [20.0, 20.0], [10.0, 30.0], [0.0, 30.0]].iter().zip(w).fold((0.0, 0.0), |(r, z), (p, w)| (r + w * p[0], z + w * p[1]));
-    Vec3::new(r * turn.cos(), r * turn.sin(), z)
+    Vec3::new(r * turn.det_cos(), r * turn.det_sin(), z)
 }
 
 /// The point of `body`'s faces nearest `near`.
@@ -100,7 +101,7 @@ fn marks_either_side_of_a_dome_s_pole_are_built() {
 #[test]
 fn an_emboss_on_a_lofted_side_is_built() {
     let mut s = Session::default();
-    let ring = |r: f64| (0..8).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4).map(|t| [r * t.cos(), 0.75 * r * t.sin()]).collect::<Vec<_>>();
+    let ring = |r: f64| (0..8).map(|i| f64::from(i) * std::f64::consts::FRAC_PI_4).map(|t| [r * t.det_cos(), 0.75 * r * t.det_sin()]).collect::<Vec<_>>();
     for (name, x, r) in [("Low", -30, 20.0), ("High", 30, 15.0)] {
         run(&mut s, "sketch.create", json!({"plane": {"origin": [x, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name}));
         run(&mut s, "sketch.spline.fit_point", json!({"points": ring(r), "periodic": true}));
