@@ -6175,6 +6175,11 @@ fn recover(s: &mut Session, p: &Value) -> Result<Value> {
     // is read now by the same rule as when the design opens.
     let (opened, warnings) = Session::opened_at_reading(doc, None, entry.path.as_deref(), s.validation(), which);
     let mut recovered = crate::recovery::restore_draft(opened, draft.as_deref())?;
+    // The file as the app that made the copy knew it, not as it is now: Save asks before it
+    // replaces work written since, and a design opened read-only stays so.
+    let saving = crate::recovery::saving(&dir, id);
+    recovered.disk = saving.disk;
+    recovered.read_only = saving.read_only;
     // Where each drawing kept in a file of its own is, so a save writes it there again.
     recovered.drawing_files = crate::recovery::drawing_files(&dir, id, &recovered.doc);
     if bool_(p, "discard").unwrap_or(false) {

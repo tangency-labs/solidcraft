@@ -761,9 +761,12 @@ impl NetSurface {
         b1: f64,
         lk: usize,
         centre: bool,
+        about: Option<[f64; 3]>,
     ) -> Result<Partials<Ivl>> {
         let n = &self.net;
-        let shift = if centre && !(a0 == a1 && b0 == b1) {
+        let shift = if let Some(o) = about {
+            Shift::ControlAbout(o)
+        } else if centre && !(a0 == a1 && b0 == b1) {
             Shift::Middle
         } else {
             Shift::None
@@ -786,7 +789,17 @@ impl NetSurface {
         };
         let (q, s) =
             offset_and_base_partials_over_piece_shifted(n, d, ku, kv, a0, a1, b0, b1, lk, shift)?;
-        let p = s.at(0, 0);
+        let p = match about {
+            Some(o) => {
+                let rel = s.at(0, 0);
+                V3 {
+                    x: rel.x + Ivl::from(o[0]),
+                    y: rel.y + Ivl::from(o[1]),
+                    z: rel.z + Ivl::from(o[2]),
+                }
+            }
+            None => s.at(0, 0),
+        };
         let size = Ivl::from(p.x.mag().max(p.y.mag()).max(p.z.mag()));
         let pole = (Ivl::from(1.0) + size) * Ivl::from(10.0 * crate::math::EFF_ZERO * 1.0e3);
         let clear = |v: V3<Ivl>| norm_lower(v).is_some_and(|l| l > pole.hi);
@@ -827,6 +840,19 @@ impl NetSurface {
         self.partials_with(w, lk, continuity, false)
     }
 
+    /// [`NetSurface::partials`] of `S − about`, shifting the net's control points before
+    /// summing the basis products so a point enclosure far from the origin does not incur
+    /// `O(|P| * eps)` rounding bloat.
+    pub(crate) fn partials_about(
+        &self,
+        w: &[V3<Ivl>],
+        lk: usize,
+        continuity: usize,
+        about: [f64; 3],
+    ) -> Result<(Partials<Ivl>, f64)> {
+        self.partials_across(w, lk, continuity, false, false, Some(about))
+    }
+
     fn partials_with(
         &self,
         w: &[V3<Ivl>],
@@ -834,7 +860,7 @@ impl NetSurface {
         continuity: usize,
         centre: bool,
     ) -> Result<(Partials<Ivl>, f64)> {
-        self.partials_across(w, lk, continuity, centre, false)
+        self.partials_across(w, lk, continuity, centre, false, None)
     }
 
     /// [`NetSurface::partials`] to the second order of a plain net (not an offset) over a
@@ -865,7 +891,7 @@ impl NetSurface {
                 reason: "an offset's box across a knot line is enclosed as it stands",
             });
         }
-        self.partials_across(w, 2, 1, centre, true)
+        self.partials_across(w, 2, 1, centre, true, None)
     }
 
     /// [`NetSurface::partials`]; with `along`, a plain net's box may cross one knot line
@@ -877,6 +903,7 @@ impl NetSurface {
         continuity: usize,
         centre: bool,
         along: bool,
+        about: Option<[f64; 3]>,
     ) -> Result<(Partials<Ivl>, f64)> {
         let refused = |reason| SolidError::Unsupported {
             operation: OP,
@@ -988,7 +1015,7 @@ impl NetSurface {
         let mut out: Option<Partials<Ivl>> = None;
         for &(a0, a1, ku) in &us {
             for &(b0, b1, kv) in &vs {
-                let p = self.piece_partials(ku, kv, a0, a1, b0, b1, lk, centre)?;
+                let p = self.piece_partials(ku, kv, a0, a1, b0, b1, lk, centre, about)?;
                 out = Some(match out {
                     None => p,
                     Some(h) => partials_hull(h, &p, lk),
@@ -1039,13 +1066,13 @@ impl NetSurface {
                 let mid = |lo: f64, hi: f64| (lo + 0.5 * (hi - lo)).max(lo).min(hi);
                 let (mu, mv) = (mid(a[0], a[1]), mid(a[2], a[3]));
                 let own_m = self
-                    .piece_partials(tu, tv, mu, mu, mv, mv, 0, false)?
+                    .piece_partials(tu, tv, mu, mu, mv, mv, 0, false, about)?
                     .at(0, 0);
                 let cont_m = self
-                    .piece_partials(ku, kv, mu, mu, mv, mv, 0, false)?
+                    .piece_partials(ku, kv, mu, mu, mv, mv, 0, false, about)?
                     .at(0, 0);
-                let own = self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 1, centre)?;
-                let cont = self.piece_partials(ku, kv, a[0], a[1], a[2], a[3], 1, centre)?;
+                let own = self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 1, centre, about)?;
+                let cont = self.piece_partials(ku, kv, a[0], a[1], a[2], a[3], 1, centre, about)?;
                 let du = Ivl::new(a[0], a[1]) - Ivl::from(mu);
                 let dv = Ivl::new(a[2], a[3]) - Ivl::from(mv);
                 let (ou, ov, cu, cv) = (own.at(1, 0), own.at(0, 1), cont.at(1, 0), cont.at(0, 1));
@@ -1215,7 +1242,7 @@ impl NetSurface {
         let (tu, tv) = if across_u { (kt, kv) } else { (ku, kt) };
         // (an offset's own side is its formula's only away from a pole: refused there as
         // the two sides enclosed apart are)
-        self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 0, false)?;
+        self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 0, false, None)?;
         let own = nurbs_partials_over_piece(n, tu, tv, a[0], a[1], a[2], a[3], 2)?;
         let cont = nurbs_partials_over_piece(n, ku, kv, a[0], a[1], a[2], a[3], 2)?;
         // (a partial of order `i` along the line and `j` across it)
@@ -1317,8 +1344,8 @@ impl NetSurface {
             return Ok(None);
         }
         let (tu, tv) = if across_u { (kt, kv) } else { (ku, kt) };
-        let own = self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 1, centre)?;
-        let cont = self.piece_partials(ku, kv, a[0], a[1], a[2], a[3], 1, centre)?;
+        let own = self.piece_partials(tu, tv, a[0], a[1], a[2], a[3], 1, centre, None)?;
+        let cont = self.piece_partials(ku, kv, a[0], a[1], a[2], a[3], 1, centre, None)?;
         let (own_t, cont_t) = if across_u {
             (own.at(1, 0), cont.at(1, 0))
         } else {
@@ -3209,7 +3236,7 @@ pub fn point_face_gap_bound(
         y: Ivl::from(uv.y),
         z: Ivl::from(0.0),
     }];
-    let (partials, slack) = match net.partials(&box_uv, lk, 0) {
+    let (partials, slack) = match net.partials_about(&box_uv, lk, 0, [point.x, point.y, point.z]) {
         Ok(res) => res,
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(None),
@@ -3217,12 +3244,7 @@ pub fn point_face_gap_bound(
     if !slack.is_finite() {
         return Ok(None);
     }
-    let s = partials.at(0, 0);
-    let diff = V3 {
-        x: s.x - Ivl::from(point.x),
-        y: s.y - Ivl::from(point.y),
-        z: s.z - Ivl::from(point.z),
-    };
+    let diff = partials.at(0, 0);
     let Some(dist) = norm_upper(diff) else {
         return Ok(None);
     };
@@ -3427,11 +3449,14 @@ pub fn curve_face_gap_bound_within_counted(
 /// against a surface held by no face, `surface` with its nearest points dropped in `domain`
 /// (a face's surface as extended past its boundary, which no B-rep face carries yet): the
 /// same plane bound first, then the same bisection, with the same meaning of `floor`,
-/// `enough` and `over`. `None` where the gap is not enclosed, as there.
+/// `enough` and `over`. `None` where the gap is not enclosed, as there. With `exact_offset`
+/// (tangency-labs/solidcraft#29124), an offset of a surface with an exact net, which
+/// [`NetSurface::of`] does not take, is bounded through that net ([`NetSurface::of_exact`]).
 ///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
+#[allow(clippy::too_many_arguments)]
 pub fn curve_surface_gap_bound_within(
     k: &Kernel,
     surface: &Surface,
@@ -3440,6 +3465,7 @@ pub fn curve_surface_gap_bound_within(
     range: [f64; 2],
     floor: f64,
     [enough, over]: [f64; 2],
+    exact_offset: bool,
 ) -> Result<Option<f64>> {
     let [lo, hi] = range;
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
@@ -3473,6 +3499,7 @@ pub fn curve_surface_gap_bound_within(
         floor,
         [enough, over],
         &pieces,
+        exact_offset,
     )
 }
 
@@ -5774,11 +5801,13 @@ fn bisected_face_gap_bound(
         floor,
         [enough, over],
         pieces,
+        false,
     )
 }
 
 /// The bisection of [`bisected_face_gap_bound`] against `surface` (a copy for evaluation)
-/// with its nearest points dropped in `domain`.
+/// with its nearest points dropped in `domain`; with `exact_offset`, through
+/// [`NetSurface::of_exact`] where [`NetSurface::of`] gives no net.
 ///
 /// # Errors
 ///
@@ -5793,6 +5822,7 @@ fn bisected_surface_gap_bound(
     floor: f64,
     [enough, over]: [f64; 2],
     pieces: &Cell<usize>,
+    exact_offset: bool,
 ) -> Result<Option<f64>> {
     use crate::error::ignored;
     use crate::surface::surface::p4::NoObject;
@@ -5875,7 +5905,14 @@ fn bisected_surface_gap_bound(
     }
     let feet: Vec<Point2> = feet.into_iter().flatten().collect();
     let feet_box = uv_window(&feet);
-    let Some(net) = NetSurface::of(k, surface, &feet)? else {
+    // (tangency-labs/solidcraft#29124) an offset of a surface with an exact net is bounded
+    // through that net, as [`point_face_gap_bound`] bounds a point against it
+    let net = match NetSurface::of(k, surface, &feet)? {
+        Some(net) => Some(net),
+        None if exact_offset => NetSurface::of_exact(k, surface, &feet)?,
+        None => None,
+    };
+    let Some(net) = net else {
         return Ok(None);
     };
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
@@ -15080,6 +15117,7 @@ mod tests {
                 1e-9,
                 [1e-5, f64::INFINITY],
                 &pieces,
+                false,
             )
             .unwrap()
             .unwrap();
@@ -15400,6 +15438,78 @@ mod tests {
             b_lifted >= dz && b_lifted <= dz * 1.05,
             "lifted plane {b_lifted:e} vs {dz:e}"
         );
+    }
+
+    #[test]
+    fn point_face_gap_bound_stays_sub_nanometre_far_from_origin() {
+        let mut k = Kernel::default();
+        let origin = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let box_b = crate::primitive::api_primitives::create_box(
+            &mut k, origin, 20_000.0, 20_000.0, 30_000.0,
+        )
+        .unwrap();
+        let top_face = crate::query::api_queries::get_faces(&box_b)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let rec = box_b.face(f).unwrap();
+                let s = rec.surface.as_ref().unwrap();
+                let uv = Point2::new(
+                    0.5 * (rec.uv_domain.min().x + rec.uv_domain.max().x),
+                    0.5 * (rec.uv_domain.min().y + rec.uv_domain.max().y),
+                );
+                (s.evaluate_point(&k, uv).unwrap().z - (origin.z + 30_000.0)).abs() < 1.0
+            })
+            .unwrap();
+        let mut bs_brep = box_b;
+        let s_bs = bs_brep
+            .face(top_face)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone();
+        let bs = as_b_spline(&k, &s_bs).unwrap().unwrap().into_owned();
+        let bs_domain = bs.natural_uv_domain();
+        {
+            let f = bs_brep.face_mut(top_face).unwrap();
+            f.surface = Some(Surface::from(bs));
+            f.uv_domain = bs_domain;
+        }
+        let u0 = bs_domain.min().x;
+        let u1 = bs_domain.max().x;
+        let v0 = bs_domain.min().y;
+        let v1 = bs_domain.max().y;
+        for uv in [
+            Point2::new(u0, v0),
+            Point2::new(u0 + 0.37 * (u1 - u0), v0 + 0.61 * (v1 - v0)),
+        ] {
+            let pt = bs_brep
+                .face(top_face)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .evaluate_point(&k, uv)
+                .unwrap();
+            let on_surf = point_face_gap_bound(&k, &bs_brep, top_face, pt, uv)
+                .unwrap()
+                .unwrap();
+            assert!(
+                on_surf < 1e-10,
+                "far-from-origin on-surface bound too loose at {uv:?}: {on_surf:e}"
+            );
+            let lift = 1e-8;
+            let lifted_pt = Point3::new(pt.x, pt.y, pt.z + lift);
+            let actual_lift = lifted_pt.z - pt.z;
+            let lifted = point_face_gap_bound(&k, &bs_brep, top_face, lifted_pt, uv)
+                .unwrap()
+                .unwrap();
+            assert!(
+                lifted >= actual_lift && lifted <= actual_lift * 1.05,
+                "far-from-origin lifted bound at {uv:?}: {lifted:e} vs {actual_lift:e}"
+            );
+        }
     }
 
     #[test]

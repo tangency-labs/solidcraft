@@ -3967,6 +3967,19 @@ fn a_second_sketch_cannot_take_an_existing_sketch_name() {
     assert!(doc.add_feature(plane("XY"), Some("Angled X")).is_err());
 }
 
+/// An automatic name skips a name taken in another letter case: two sketches clash in any case,
+/// so the `Sketch1` a new sketch got beside a `sketch1` was refused, and no sketch could be made.
+#[test]
+fn an_automatic_name_skips_a_name_taken_in_another_letter_case() {
+    let sketch = || FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: Sketch::new() };
+    let mut doc = Document::new("names");
+    doc.add_feature(sketch(), Some("sketch1")).unwrap();
+    let auto = doc.add_feature(sketch(), None).unwrap();
+    assert_eq!(doc.feature(auto).unwrap().name, "Sketch2");
+    doc.add_feature(sketch(), Some("SKETCH3")).unwrap();
+    assert_eq!(doc.unique_name("Sketch"), "Sketch4");
+}
+
 /// #11258: a feature name belongs to the component that holds the feature. Two components may
 /// hold features with the same name, and a name the same component holds is refused.
 #[test]
