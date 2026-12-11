@@ -8022,6 +8022,7 @@ dependencies = [
  "rustls-platform-verifier",
  "ureq-proto",
  "utf8-zero",
+ "winreg",
 ]
 
 [[package]]
