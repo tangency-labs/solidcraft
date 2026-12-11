@@ -501,7 +501,7 @@ mod tests {
                 self.paths.push(path.clone());
                 match field.element {
                     Element::Section { children, .. } => self.walk(&path, children),
-                    Element::ReferenceCard { children, .. } => {
+                    Element::Reference { children, .. } => {
                         self.cards.push(path.clone());
                         self.walk(&path, children);
                     }
