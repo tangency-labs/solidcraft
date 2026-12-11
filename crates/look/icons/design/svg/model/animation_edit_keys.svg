@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Edit animation keyframes</title>
+  <path d="M12 43C21 43 23 23 32 23C41 23 43 43 52 43" fill="none" stroke="#6f879c" stroke-width="4.25" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M12 36L19 43L12 50L5 43ZM52 36L59 43L52 50L45 43Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M32 13L42 23L32 33L22 23Z" fill="#b9ddf8" stroke="#236ead" stroke-width="2.55" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

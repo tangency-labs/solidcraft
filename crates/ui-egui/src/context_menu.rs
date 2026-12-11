@@ -844,12 +844,11 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             // Design, then Drawing (the owner's order), then Render: the workspaces there are. Ones still
             // to come aren't listed.
             let plugin = crate::plugin_workspaces::active_id(app).is_some();
+            let animation = crate::animation_workspace::active(app);
             let mut items = vec![
-                act("ui.workspace.design", "Design", "ws_design").with(json!({"workspace":"design"})).key(if rendering || drawing || plugin {
-                    ""
-                } else {
-                    "current"
-                }),
+                act("ui.workspace.design", "Design", "ws_design")
+                    .with(json!({"workspace":"design"}))
+                    .key(if rendering || drawing || animation || plugin { "" } else { "current" }),
                 act("ui.workspace.drawing", "Drawing", "ws_drawing")
                     .with(json!({"workspace":"drawing"}))
                     .key(if drawing { "current" } else { "" })
@@ -866,6 +865,14 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
                     },
                 ),
             ];
+            if crate::animation_workspace::available(app) {
+                items.push(
+                    act("ui.workspace.animation", "Animation", "ws_animate")
+                        .with(json!({"workspace":"animation"}))
+                        .key(if animation { "current" } else { "" })
+                        .on(crate::workspace::switcher_available(app)),
+                );
+            }
             items.extend(crate::plugin_workspaces::switcher_items(app));
             items
         }
@@ -3088,7 +3095,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(e, true);
             }
         }
-        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing")
+        id if matches!(id, "ui.workspace" | "ui.workspace.design" | "ui.workspace.render" | "ui.workspace.drawing" | "ui.workspace.animation")
             || id.starts_with("ui.workspace.plugin:") =>
         {
             let result = p.get("workspace").and_then(Value::as_str).map_or(Ok(()), |workspace| crate::workspace::enter(app, workspace));
@@ -4038,32 +4045,51 @@ pub fn finish_rename(app: &mut SolveApp, text: Option<&str>, commit: bool) -> Re
     Ok(())
 }
 
-/// How the workspace menu shows one of SolidCraft's workspaces ([`Target::Workspace`]): the slug of
-/// its handle (`workspace:menu:<slug>`), the message ids of its description and of its tab list,
-/// and its accent ramp (`None`: the main accent).
+/// How the workspace picker renders a row: a stable handle, two localized lines, and
+/// an accent ramp (`None` uses the main accent).
 struct WorkspaceStyle {
     slug: &'static str,
     description: &'static str,
-    tabs: &'static str,
+    features: WorkspaceFeatures,
     ramp: Option<solidcraft_theme::AccentRamp>,
 }
 
+enum WorkspaceFeatures {
+    RibbonTabs(&'static str),
+    Tools(&'static [&'static str]),
+}
+
+impl WorkspaceFeatures {
+    fn localized(&self) -> String {
+        match self {
+            // Translate each tab even when the composed message falls back to English.
+            Self::RibbonTabs(id) => {
+                solidcraft_ui_text::tr_by_id(id).split('·').map(|label| solidcraft_ui_text::tr_label(label.trim())).collect::<Vec<_>>().join(" · ")
+            }
+            Self::Tools(ids) => ids.iter().map(|id| solidcraft_ui_text::tr_by_id(id).to_string()).collect::<Vec<_>>().join(" · "),
+        }
+    }
+}
+
 fn workspace_style(item: &Item) -> Option<WorkspaceStyle> {
-    if item.params.as_ref().and_then(|params| params.get("workspace")).and_then(Value::as_str).is_some_and(|id| id.starts_with("plugin:")) {
+    let workspace = item.params.as_ref()?.get("workspace")?.as_str()?;
+    if workspace.starts_with("plugin:") {
         return Some(WorkspaceStyle {
             slug: "plugin",
             description: if item.enabled { "ui.plugin_workspace.description" } else { "ui.plugin_workspace.unavailable" },
-            tabs: "ui.plugin_workspace.tabs",
+            features: WorkspaceFeatures::RibbonTabs("ui.plugin_workspace.tabs"),
             ramp: None,
         });
     }
-    let (slug, description, tabs, ramp) = match item.label.as_str() {
-        "Design" => ("design", "ui.workspace_design_description", "ui.workspace_design_tabs", None),
-        "Render" => ("render", "ui.workspace_render_description", "ui.workspace_render_tabs", Some(solidcraft_theme::AccentRamp::Render)),
-        "Drawing" => ("drawing", "ui.workspace_drawing_description", "ui.workspace_drawing_tabs", None),
+    use WorkspaceFeatures::{RibbonTabs, Tools};
+    let (slug, description, features, ramp) = match workspace {
+        "design" => ("design", "ui.workspace_design_description", RibbonTabs("ui.workspace_design_tabs"), None),
+        "render" => ("render", "ui.workspace_render_description", RibbonTabs("ui.workspace_render_tabs"), Some(solidcraft_theme::AccentRamp::Render)),
+        "drawing" => ("drawing", "ui.workspace_drawing_description", RibbonTabs("ui.workspace_drawing_tabs"), None),
+        "animation" => ("animation", "ui.workspace_animation_description", Tools(&["cmd.motion_study", "cmd.explode_create"]), None),
         _ => return None,
     };
-    Some(WorkspaceStyle { slug, description, tabs, ramp })
+    Some(WorkspaceStyle { slug, description, features, ramp })
 }
 
 /// The workspace menu's rows: its heading, then each workspace as a large row with its
@@ -4073,15 +4099,9 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
     rows.extend(list.into_iter().map(|mut item| {
         let Some(style) = workspace_style(&item) else { return item };
         item.aliases.push(format!("workspace:menu:{}", style.slug));
-        // Translate each tab even when this composed message falls back to English.
-        let tabs = solidcraft_ui_text::tr_by_id(style.tabs)
-            .split('·')
-            .map(|label| solidcraft_ui_text::tr_label(label.trim()))
-            .collect::<Vec<_>>()
-            .join(" · ");
         let badge = (item.shortcut == "current").then(|| tr!("ui.workspace_current").to_string());
         item.detail(crate::ui_kit::ItemDetail {
-            lines: vec![solidcraft_ui_text::tr_by_id(style.description).to_string(), tabs],
+            lines: vec![solidcraft_ui_text::tr_by_id(style.description).to_string(), style.features.localized()],
             badge,
             ramp: style.ramp,
         })
@@ -5982,6 +6002,19 @@ mod workspace_menu_tests {
             .collect();
         assert_eq!(titles.len(), 1, "workspace titles must never be drawn twice");
         assert_eq!(titles[0].galley.job.sections[0].format.font_id, egui::FontId::proportional(solidcraft_theme::Tokens::get().font_label));
+    }
+
+    #[test]
+    fn animation_uses_a_native_workspace_card_even_with_a_localized_title() {
+        let item = act("ui.workspace.animation", "Animación", "ws_animate").with(json!({"workspace":"animation"})).key("current").on(false);
+        let rows = workspace_rows(vec![item]);
+        let card = &rows[1];
+        assert!(!card.enabled);
+        assert!(card.aliases.iter().any(|alias| alias == "workspace:menu:animation"));
+        let detail = card.detail.as_ref().expect("Animation must use the shared large row");
+        assert_eq!(detail.lines.len(), 2);
+        assert!(detail.lines.iter().all(|line| !line.is_empty()));
+        assert!(detail.badge.is_some());
     }
 
     #[test]

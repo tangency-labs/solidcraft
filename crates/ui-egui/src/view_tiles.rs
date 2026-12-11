@@ -91,6 +91,7 @@ fn draw_canvas(app: &mut SolveApp, ui: &mut egui::Ui, kind: ViewKind) {
             let id = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
             crate::drawing_sheet_page::show_view(app, ui, id);
         }
+        ViewKind::Animation if crate::animation_workspace::active(app) => crate::animation_workspace::show(app, ui),
         _ => crate::viewport::show(app, ui),
     }
 }

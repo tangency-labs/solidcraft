@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Next animation keyframe</title>
+  <path d="M45 20L33 32L45 44L57 32Z" fill="currentColor"/>
+  <path d="M8 32L24 32M17 25L24 32L17 39" fill="none" stroke="currentColor" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

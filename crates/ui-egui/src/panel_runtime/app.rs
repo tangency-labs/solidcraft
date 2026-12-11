@@ -1485,6 +1485,7 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
     // The Browser's search field takes its title's place while it is open (#1634).
     let browser_header = crate::browser_search::bar_shown(app).then(crate::browser_search::header_min_width);
     let history_row = app.panel_runtime.as_ref().map_or((false, false), super::production::history_row);
+    let show_history_transport = !crate::animation_workspace::active(app);
     if let Some(integration) = &mut app.panel_runtime {
         let frame = ctx.cumulative_frame_nr();
         if integration.last_tick_frame == Some(frame) {
@@ -1495,7 +1496,12 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
         if integration.production.is_some()
             && let Some(host) = &mut integration.host
         {
-            host.set_header_action_visible(InstanceId("history".into()), ControlId("play".into()), app.preferences.history_play_button);
+            // The static header geometry also owns these buttons when the panel draws
+            // in a single row. Keep its visibility in sync with the live presentation.
+            for control in crate::ui_kit::HistoryTransport::WITH_PLAY {
+                let shown = show_history_transport && (control != crate::ui_kit::HistoryTransport::Play || app.preferences.history_play_button);
+                host.set_header_action_visible(InstanceId("history".into()), ControlId(control.id().into()), shown);
+            }
             // The chevron raises the bottom row to the 2D Timeline and lowers it again; a History in a side column has neither.
             let history = InstanceId("history".into());
             for (action, shown) in [
