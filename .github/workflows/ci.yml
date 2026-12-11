@@ -921,7 +921,8 @@ jobs:
           kinds=(--lib --bins --tests)
           if [ "$FULL" != true ]; then
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
-            flags=$(python3 -I scripts/ci/affected.py --test-targets $PACKAGES); read -ra kinds <<< "$flags"
+            read -ra pkgs <<< "$PACKAGES"
+            flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
           fi
           cargo nextest archive "${scope[@]}" "${kinds[@]}" --cargo-profile ci --locked --archive-file tests.tar.zst
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1083,7 +1084,8 @@ jobs:
             base="($base) & ($picked)"
           elif [ "$FULL" != true ]; then
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
-            flags=$(python3 -I scripts/ci/affected.py --test-targets $PACKAGES); read -ra kinds <<< "$flags"
+            read -ra pkgs <<< "$PACKAGES"
+            flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
           fi
           # The GPU path tracer's tests run in their own job (GPU path tests): one at a time, they
           # took about 36 of this job's 45 minutes.
