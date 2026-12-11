@@ -40,6 +40,8 @@ use crate::naming::NamingOrigin;
 pub struct Names {
     pub faces: Arc<Vec<String>>,
     pub(crate) info: Vec<FaceInfo>,
+    /// The features whose names the faces answer to ([`Names::answers_to`]), in order.
+    makers: OnceLock<Vec<u64>>,
 }
 
 /// What a face answers to besides its name, and how sure its name is.
@@ -64,6 +66,26 @@ pub(crate) struct FaceInfo {
 }
 
 impl Names {
+    /// The faces' names, and what each answers to besides.
+    pub(crate) fn new(faces: Vec<String>, info: Vec<FaceInfo>) -> Names {
+        Names { faces: Arc::new(faces), info, makers: OnceLock::new() }
+    }
+
+    /// Whether some face may answer to a name feature `maker` made (`F<maker>:…`), at any level
+    /// of [`matches`]: none does when no face has a name of that feature, or a synonym, an alias
+    /// or a former name. Every way a name matches keeps the feature it starts with: a piece's
+    /// name starts with its face's, and a blend's with the same blend's, in either text form. So a
+    /// name is compared with the faces of the few bodies it can be on, not with every face of a
+    /// large design.
+    pub(crate) fn answers_to(&self, maker: u64) -> bool {
+        let makers = self.makers.get_or_init(|| {
+            let others = self.info.iter().flat_map(|i| i.synonyms.iter().chain(&i.aliases).chain(&i.former));
+            let made: BTreeSet<u64> = self.faces.iter().chain(others).filter_map(|name| crate::persistent_name::made_by(name)).collect();
+            made.into_iter().collect()
+        });
+        makers.binary_search(&maker).is_ok()
+    }
+
     /// Names worked out from geometry: the same names, none of them verified, pieces told apart
     /// by the faces around them (`adjacent`: pairs of faces sharing an edge), then numbered by
     /// place (`centres`, see [`qualify_at`]).
@@ -78,7 +100,7 @@ impl Names {
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
-        Names { faces: names, info }
+        Names { faces: names, info, makers: OnceLock::new() }
     }
 
     /// Whether face `index`'s name follows exact history.
@@ -1008,7 +1030,7 @@ fn qualify_at(named: Vec<Named>, adjacent: &[(usize, usize)], centres: Option<&d
         .zip(verified)
         .map(|((x, bounds), verified)| FaceInfo { aliases: x.aliases, synonyms: x.synonyms, bounds, verified, former: x.former })
         .collect();
-    Names { faces: Arc::new(names), info }
+    Names::new(names, info)
 }
 
 /// A kernel index can move to another face on the next evaluation. Such a face cannot
@@ -1108,6 +1130,12 @@ pub(crate) enum Match {
     Exact,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many faces a name was compared with.
+    pub(crate) static COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// How the stored name `name` matches face `index` (`None`: not at all).
 pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> {
     let wanted = crate::persistent_name::FaceName::parse(name).ok();
@@ -1117,6 +1145,8 @@ pub(crate) fn matches(names: &Names, index: usize, name: &str) -> Option<Match> 
 /// [`matches`], with the wanted name already read: a name of many faces is compared with each of
 /// them, and reading it once keeps that cheap.
 pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Option<&crate::persistent_name::FaceName>) -> Option<Match> {
+    #[cfg(test)]
+    COMPARED.with(|n| n.set(n.get() + 1));
     let face = names.faces.get(index)?;
     let info = names.info.get(index);
     if face == name || wanted.is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
