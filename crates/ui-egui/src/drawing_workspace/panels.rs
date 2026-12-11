@@ -5,7 +5,6 @@ use solidcraft_engine::doc::drawing::{
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
-    table::{Kind, MassFormat, PartsList},
 };
 use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
 use solidcraft_engine::drawing_view::Filter;
@@ -15,7 +14,6 @@ use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
     drawing_view::{NamedView, Scale},
-    table::Heading,
     title_block::{self, TitleBlock},
 };
 use solidcraft_engine::render::VisualStyle;
@@ -48,7 +46,7 @@ impl Tool {
     /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
     pub(super) fn carded(self) -> bool {
-        matches!(self, Self::Detail(_))
+        matches!(self, Self::PartsList(_) | Self::Detail(_))
     }
 
     /// The placed object whose options these are, if they are one's.
@@ -156,7 +154,7 @@ pub(super) fn footer(ui: &mut egui::Ui, tool: Tool) -> bool {
 
 /// The tool's panel. A control that already works returns its command, which the caller runs
 /// (the panel only reads the app).
-pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option<(&'static str, serde_json::Value)> {
+pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
     let drawing = app.session.drawing("drawing.inspect").ok().map(|drawing| drawing.as_ref());
     let sheet = active_sheet(app);
     caption(ui, "ui.drawing_panel.planned");
@@ -165,10 +163,8 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) -> Option
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::Export | Tool::Detail(_) | Tool::Break => {}
-        Tool::PartsList(table) => return parts_list(ui, drawing, sheet, table, &app.session.doc.name),
+        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail(_) | Tool::Break => {}
     }
-    None
 }
 
 fn base_view(ui: &mut egui::Ui, source: &str, projected: bool) {
@@ -780,81 +776,6 @@ fn dimension(ui: &mut egui::Ui, drawing: Option<&Drawing>, sheet: Option<u64>, s
             }
         }
     }
-}
-
-/// A saved list's Press-in hardware box works now: ticking it returns `drawing.table.edit`.
-fn parts_list(
-    ui: &mut egui::Ui,
-    drawing: Option<&Drawing>,
-    sheet: Option<u64>,
-    selected: Option<u64>,
-    source: &str,
-) -> Option<(&'static str, serde_json::Value)> {
-    let stored = drawing.and_then(|drawing| {
-        drawing
-            .tables
-            .iter()
-            .find(|table| matches!(table.kind, Kind::PartsList(_)) && selected.map_or_else(|| Some(table.sheet) == sheet, |id| table.id == id))
-    });
-    let fallback = drawing.and_then(|drawing| {
-        let of =
-            drawing.sheets.iter().find(|candidate| Some(candidate.id) == sheet).and_then(|sheet| sheet.documents).or_else(|| {
-                drawing.sources.first().map(|source| solidcraft_engine::doc::drawing::SheetComponent { source: source.id, component: 0 })
-            })?;
-        Some(
-            Kind::PartsList(PartsList {
-                of,
-                view: Default::default(),
-                group: Default::default(),
-                fold: false,
-                purchased_contents: false,
-                mass: MassFormat::default(),
-                hardware: true,
-            })
-            .default_table(),
-        )
-    });
-    let table = stored.map(|stored| &stored.table).or(fallback.as_ref());
-    // A list not drawn yet starts with its hardware rows; one saved says what it has.
-    let was = stored.is_none_or(|stored| matches!(&stored.kind, Kind::PartsList(list) if list.hardware));
-    let mut hardware = was;
-    let mut command = None;
-    ui.add_enabled_ui(false, |ui| {
-        choice(ui, tr!("ui.drawing_panel.model"), 0, &[source]);
-        segments(
-            ui,
-            tr!("ui.drawing_panel.heading"),
-            usize::from(table.is_some_and(|table| table.heading == Heading::Bottom)),
-            &[tr!("ui.top"), tr!("ui.bottom")],
-        );
-        text(ui, tr!("ui.drawing_panel.row_height"), &format!("{} mm", table.map_or(7.0, |table| table.row_height_mm)));
-        ui_kit::section_heading(ui, tr!("ui.drawing_panel.columns"));
-        if let Some(table) = table {
-            for column in &table.columns {
-                let mut width = column.width_mm.map_or_else(|| tr!("ui.drawing_panel.auto").to_owned(), |value| format!("{value} mm"));
-                ui_kit::row(ui, &column.heading, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut printed = column.printed;
-                        ui_kit::checkbox(ui, "", &mut printed);
-                        ui_kit::text_field(ui, &mut width, "");
-                    });
-                });
-            }
-        }
-    });
-    // Only a list that is drawn has a record to change; a new one starts with the rows.
-    ui.add_enabled_ui(stored.is_some(), |ui| {
-        ui_kit::checkbox(ui, tr!("ui.drawing_panel.press_in_hardware"), &mut hardware);
-    });
-    if let Some(stored) = stored.filter(|_| hardware != was) {
-        command = Some((
-            "drawing.table.edit",
-            serde_json::json!({"table": solidcraft_engine::doc::ids::encode(stored.id), "set": {"list": {"press_in_hardware": hardware}}}),
-        ));
-    }
-    ui_kit::section_heading(ui, tr!("ui.drawing_panel.items"));
-    pending(ui, tr!("ui.drawing_panel.renumber"));
-    command
 }
 
 #[derive(Clone)]
