@@ -6467,8 +6467,15 @@ fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     };
     let planes = fill_planes(&app.session, &tools);
     let found = fill_cells(&st, &names, &planes);
-    let kept: Vec<String> = cells.iter().filter(|c| c.2).map(|c| c.1.clone()).collect();
-    *cells = found.into_iter().map(|(p, label)| (p, label.clone(), kept.is_empty() || kept.contains(&label))).collect();
+    // A cell still there keeps its tick or untick. A new one is ticked while none was.
+    let fresh = !cells.iter().any(|c| c.2);
+    *cells = found
+        .into_iter()
+        .map(|(p, label)| {
+            let ticked = cells.iter().find(|c| c.1 == label).map_or(fresh, |c| c.2);
+            (p, label, ticked)
+        })
+        .collect();
     *of = tools;
 }
 

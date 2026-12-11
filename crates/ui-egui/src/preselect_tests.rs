@@ -8011,3 +8011,27 @@ fn restored_face_fillet_keeps_faces_when_tangent_chain_changes() {
         assert!(d.inputs[0].items.iter().any(|s| matches!(s, Sel::Face { .. })));
     }
 }
+
+/// Every cell unticked, then the tools change: the cells found again stay unticked.
+#[test]
+fn boundary_fill_keeps_every_cell_unticked_when_the_tools_change() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new"}}
+    ]));
+    let mut d = start(&mut app, vec![], "solid.boundary_fill");
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    if let Some(Kind::BoundaryFill { cells, .. }) = app.dialog.as_mut().map(|d| &mut d.kind) {
+        cells.iter_mut().for_each(|c| c.2 = false);
+    }
+    app.run("solid.move", json!({"bodies": ["Body2"], "translate": [1, 0, 0]})).unwrap();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    let ticks: Vec<bool> = match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::BoundaryFill { cells, .. }) => cells.iter().map(|c| c.2).collect(),
+        _ => panic!("open"),
+    };
+    assert_eq!(ticks, [false; 3]);
+}
