@@ -1007,7 +1007,16 @@ impl<'a> Panel<'a> {
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
-            let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
+            // Measure the translated labels before laying out the body so a footer whose buttons
+            // do not fit in one row (German "Abbrechen" beside "Anwenden" and "Fertig") always
+            // gets its stacked height, as `Window::wrap_actions` does for system windows (#20290).
+            // A card with its own left footer slot keeps the single-row footer.
+            let stacked_height = if top.is_none() && left.is_none() {
+                super::actions::stacked_footer_height(ui, self.ok, self.cancel, heading.apply_label.filter(|_| !pinned), valid)
+            } else {
+                None
+            };
+            let footer_height = if top.is_some() { 0.0 } else { stacked_height.unwrap_or(t.form_footer_height) };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
             let fields_height = (bottom - ui.cursor().top() - footer_height - diagram_height - gaps * ui.spacing().item_spacing.y).max(0.0);
@@ -1098,7 +1107,7 @@ impl<'a> Panel<'a> {
             let corners = self.positioned_frame(ui.ctx()).corner_radius;
             // The spinner sits in the footer's own row, at its side inset and on the buttons' centre
             // line, in the slot the status text leaves for it.
-            let action = super::actions::footer_with_left(
+            let action = super::actions::draw_footer(
                 ui,
                 self.ok,
                 self.cancel,
@@ -1111,6 +1120,7 @@ impl<'a> Panel<'a> {
                     nothing_to_apply: pinned && (!valid || state.applying),
                     ..Default::default()
                 },
+                stacked_height,
                 |ui| {
                     if let Some(left) = left {
                         left(ui);
