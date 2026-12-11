@@ -299,7 +299,7 @@ fn too_short_steps_move_with_their_side() {
     let start = cut.runs[0].first().unwrap().start();
     let end = cut.runs[1].last().unwrap().end();
     assert!((start - at(0.0, 5.0)).length() < 1e-12, "{start:?}");
-    assert!((end - (at(200.0 + 1e-9, 5.0) - Vec2::new(75.0, 0.0))).length() < 1e-9, "{end:?}");
+    assert!((end - (at(200.0 + 1e-9, 5.0) - Vec2::new(75.0, 0.0))).length() < 1e-12, "{end:?}");
     // Each of the seven steps and each of the eight pieces kept (the long step leaves one each
     // side) took work.
     let before = left;
