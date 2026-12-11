@@ -248,10 +248,13 @@ fix and repeat until all pass. Report each result and say plainly what still fai
 The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
 Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
-wrong. Give the cause in one line and fix the cause.\n\n\
+wrong. Give the cause in one line and fix the cause before building anything on top of it: never continue past an \
+unexpected result.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
-`save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
+pick). Then build in small steps: one feature, or a sketch and the feature made from it, per call (a `batch` is \
+all-or-nothing and its reply names the failing step; `save`, `measure` and `set_parameter` can be steps). Group several \
+edits in one `batch` only when they are independent and easy to predict, such as parameter changes, and check the result \
+before going on. Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
 gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
 `solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
@@ -272,8 +275,8 @@ then set them back the same way before saving.\n\n\
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
-drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
-separate calls. It needs an installed SolidCraft or downloads its CLI once.\n\n\
+drives these same commands and tools as typed methods. Use a script to rebuild a design already built and checked step by \
+step (other sizes, a proven layout repeated in loops), not for a first build. It needs an installed SolidCraft or downloads its CLI once.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
 A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.";
 
@@ -294,10 +297,13 @@ fix and repeat until all pass. Report each result and say plainly what still fai
 The command for each check: `skill_reference {\"skill\":\"solidcraft-checking\",\"file\":\"reference/check-loop.md\"}`.\n\n\
 Each step: before a command, say what it should change; read what it did (`delta: true` on a call, `report: true` on a \
 `batch`, or step mode) and compare. Then judge that step: a refusal, a failing feature, or a result that succeeded but is \
-wrong. Give the cause in one line and fix the cause.\n\n\
+wrong. Give the cause in one line and fix the cause before building anything on top of it: never continue past an \
+unexpected result.\n\n\
 Plan: work the numbers out first (the parameters and the checks above, the world point you will use for each edge or face \
-pick). Then build in a few `batch` calls (all-or-nothing; the reply names the failing step; \
-`save`, `measure` and `set_parameter` can be steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
+pick). Then build in small steps: one feature, or a sketch and the feature made from it, per call (a `batch` is \
+all-or-nothing and its reply names the failing step; `save`, `measure` and `set_parameter` can be steps). Group several \
+edits in one `batch` only when they are independent and easy to predict, such as parameter changes, and check the result \
+before going on. Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
 gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
 Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
 `solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
@@ -316,8 +322,8 @@ whenever the user asks to see the part. To check that the design follows its par
 Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
-drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
-separate calls. It needs an installed SolidCraft or downloads its CLI once.\n\n\
+drives these same commands and tools as typed methods. Use a script to rebuild a design already built and checked step by \
+step (other sizes, a proven layout repeated in loops), not for a first build. It needs an installed SolidCraft or downloads its CLI once.\n\n\
 The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it.\n\n\
 A call whose error starts `still running:` was not cancelled: don't send it again; `pending` waits for its result.\n\n\
 These are the core tools: every other SolidCraft action is a command, found with `find_commands` and run with `call_command` or \
