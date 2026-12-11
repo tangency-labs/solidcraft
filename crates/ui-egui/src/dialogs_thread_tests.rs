@@ -1952,25 +1952,25 @@ fn editing_a_thread_made_with_the_fix_asks_again() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"radius":5,"height":10})).unwrap();
-    // The pick as it was made, on the shaft before the thread turned it down.
-    let pick = thread_face(&h.app, "Body1");
     h.app.run("solid.thread", json!({"face":[5,0,5],"designation":"M8","modeled":true,"fit_face":true})).unwrap();
     let id = h.app.session.doc.features.last().unwrap().id;
-    let saved = h.app.session.doc.features.last().unwrap().clone();
+    // The real edit path: the timeline goes back to before the thread, so its pick is on the drawn shaft.
+    h.app.edit_feature(id);
+    h.settle();
+    h.frames(30);
     for size in ["M12", "M8"] {
-        let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.thread").unwrap();
-        crate::dialogs_thread::reopen(&mut d, &h.app.session, &saved);
-        d.editing = Some((id, None));
-        d.inputs[0].items = vec![pick.clone()];
+        let d = h.app.dialog.as_mut().expect("the thread's editor opens");
+        assert!(d.inputs[0].items.len() == 1, "the saved pick is back");
         if let Kind::Thread { designation, suggested, .. } = &mut d.kind {
             *designation = size.into();
             *suggested = None;
         }
-        let (command, args) = apply_commands(&h.app, &d).unwrap().remove(0);
+        let d = h.app.dialog.as_ref().unwrap();
+        let (command, args) = apply_commands(&h.app, d).unwrap().remove(0);
         assert_eq!(command, "timeline.redefine");
         assert_eq!(args["params"].get("fit_face"), None, "{args}");
         let e = h.app.session.execute(&command, &args).unwrap_err().to_string();
-        assert!(matches!(crate::dialogs_thread::refusal_fix(&d, &e), Some(solidcraft_engine::doc::ThreadFix::Resize { .. })), "{size}: {e}");
+        assert!(matches!(crate::dialogs_thread::refusal_fix(d, &e), Some(solidcraft_engine::doc::ThreadFix::Resize { .. })), "{size}: {e}");
     }
 }
 

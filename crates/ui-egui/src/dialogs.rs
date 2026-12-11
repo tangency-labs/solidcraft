@@ -6278,6 +6278,8 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
             let several = d.inputs.first().is_some_and(|input| input.items.len() > 1);
+            // The end is worked out from the first face only, so with several faces it is not offered.
+            let thread_fix = thread_fix.filter(|fix| !(several && matches!(fix, solidcraft_engine::doc::ThreadFix::NearerEnd)));
             let resize_label = thread_fix.map(|fix| match fix {
                 // Several faces may each be set to a size of their own: no size is promised.
                 solidcraft_engine::doc::ThreadFix::Resize { .. } if several => tr!("thread.resize_faces").to_string(),
