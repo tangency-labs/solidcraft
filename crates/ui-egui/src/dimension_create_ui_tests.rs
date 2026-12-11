@@ -2617,6 +2617,21 @@ fn edit_dimensions_hide_on_a_click_on_empty_space_or_a_command() {
     assert!(h.app.session.visibility.shown_dimensions.is_empty());
 }
 
+/// Add mode keeps the selection on a click on empty space, but the click still hides the
+/// dimensions Edit Dimensions showed (review of #29725). Before, Add mode's add skipped the
+/// dismissal and they stayed shown.
+#[test]
+fn in_add_mode_a_click_on_empty_space_still_hides_edit_dimensions() {
+    let (mut h, extrude) = plate_without_dimensions();
+    h.app.preferences.selection_click_adds = true;
+    let items = crate::timeline::feature_items(&h.app, extrude);
+    edit_dimensions(&mut h, &items);
+    assert_eq!(crate::dim_view::model_drawn().len(), 2);
+    h.step(&json!({"click":{"world":[-15.0, 25.0, 0.0]}})).unwrap();
+    h.settle();
+    assert!(crate::dim_view::model_drawn().is_empty(), "a click on empty space hides them in Add mode too");
+}
+
 /// A sketch seen nearly edge-on, with one of its directions pointing at the eye, keeps its
 /// dimensions near the sketch: shown on a finished sketch (Show Dimensions) and on the sketch
 /// being edited. The text sizes in millimetres came from that foreshortened direction alone, so

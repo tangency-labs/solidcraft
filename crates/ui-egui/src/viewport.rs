@@ -12208,8 +12208,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             // Clicking empty space clears the selection, and the woken centre
                             // sleeps with it (#16346): the cross in the ring must not outlive
                             // the circle or arc it belongs to. A click on the centre itself
-                            // takes it, so it stays awake.
-                            if !add && !took_the_woken_centre(app, cand.as_ref()) {
+                            // takes it, so it stays awake. (The keys as held: in Add mode a
+                            // plain click on empty space still dismisses.)
+                            if !key_add && !took_the_woken_centre(app, cand.as_ref()) {
                                 app.viewport.woken_centre = None;
                             }
                             // A pen's tap picks where it lifted: Safari's touch end clears the
@@ -12223,8 +12224,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                             };
                             // A pen tap on geometry toggles it. A tap on empty space clears.
                             let (add, allow_toggle) = if pen_select { (picked.is_some(), true) } else { (add, allow_toggle) };
-                            // Not the first click of a double-click on a shown dimension's value.
-                            if picked.is_none() && !add && !crate::dim_view::model_text_at(p) {
+                            // Not the first click of a double-click on a shown dimension's value,
+                            // nor one with the add key held (Add mode alone still dismisses).
+                            let held_add = if pen_select { add } else { key_add };
+                            if picked.is_none() && !held_add && !crate::dim_view::model_text_at(p) {
                                 app.viewport.edit_dimensions = None;
                             }
                             let sel = picked.as_ref().map(|(_, sel)| sel.clone());
