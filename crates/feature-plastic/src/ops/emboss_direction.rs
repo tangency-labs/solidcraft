@@ -83,10 +83,13 @@ pub enum FaceKind {
 /// How an emboss onto one face is built, decided by [`route`] before anything is built.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
-    /// Normal to sketch without the stop: the emboss as it has always been built.
-    AsBefore,
-    /// Normal to sketch, stopped at a cylinder wall's edge: the wrap where the sketch touches the
-    /// wall, else the prisms along the sketch's normal on the side of the wall picked.
+    /// Normal to sketch on a cylinder wall: the profiles' prisms along the sketch's normal, on
+    /// the side of the wall picked, each lying wholly over the wall.
+    SketchOnWall,
+    /// Normal to sketch on any other face: the profiles projected along the sketch's normal.
+    SketchProjected,
+    /// Normal to sketch, stopped at a cylinder wall's edge: the prisms along the sketch's normal
+    /// on the side of the wall picked, trimmed at its edge.
     SketchToWallEdge,
     /// Normal to sketch, stopped at a sphere's edge: the prisms on the side of it picked.
     SketchToSphereEdge,
@@ -109,7 +112,8 @@ pub enum Route {
 #[must_use]
 pub fn route(direction: Direction, stop: bool, kind: &FaceKind) -> Route {
     match (direction, stop, kind) {
-        (Direction::Sketch, false, _) => Route::AsBefore,
+        (Direction::Sketch, false, FaceKind::Cylinder { .. }) => Route::SketchOnWall,
+        (Direction::Sketch, false, _) => Route::SketchProjected,
         (Direction::Sketch, true, FaceKind::Cylinder { .. }) => Route::SketchToWallEdge,
         (Direction::Sketch, true, FaceKind::Sphere { .. }) => Route::SketchToSphereEdge,
         (Direction::Sketch, true, _) => Route::SketchToFaceEdge,
@@ -547,7 +551,8 @@ mod tests {
     fn the_route_is_decided_by_the_face_kind_the_direction_and_the_stop() {
         let plane = FaceKind::Plane { normal: Vec3 { x: 0.0, y: 0.0, z: 1.0 }, offset: 0.0 };
         let ball = FaceKind::Sphere { centre: Vec3::ZERO, radius: 1.0, convex: true };
-        assert_eq!(route(Direction::Sketch, false, &POST), Route::AsBefore);
+        assert_eq!(route(Direction::Sketch, false, &POST), Route::SketchOnWall);
+        assert_eq!(route(Direction::Sketch, false, &plane), Route::SketchProjected);
         assert_eq!(route(Direction::Sketch, true, &POST), Route::SketchToWallEdge);
         assert_eq!(route(Direction::Sketch, true, &ball), Route::SketchToSphereEdge);
         assert_eq!(route(Direction::Sketch, true, &plane), Route::SketchToFaceEdge);

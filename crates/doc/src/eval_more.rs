@@ -58,10 +58,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 let signed = if *deboss { -d } else { d };
                 let way = match direction {
-                    crate::EmbossDirection::NormalToSketch => solidcraft_feature_plastic::emboss::EmbossDirection::Sketch,
-                    crate::EmbossDirection::NormalToFace => solidcraft_feature_plastic::emboss::EmbossDirection::Face,
+                    Some(crate::EmbossDirection::NormalToFace) => solidcraft_feature_plastic::emboss::EmbossDirection::Face,
+                    Some(crate::EmbossDirection::NormalToSketch) | None => solidcraft_feature_plastic::emboss::EmbossDirection::Sketch,
                 };
-                let traced = if way == solidcraft_feature_plastic::emboss::EmbossDirection::Sketch && !*stop_at_edge && hits.len() == 1 {
+                // An Emboss saved before Direction (#21423) builds as it always did.
+                let traced = if direction.is_none() && !*stop_at_edge && hits.len() == 1 {
                     let (face_index, point) = hits[0];
                     // A sketch tangent to a cylinder wall, outside or a bore, takes the wrap (whose
                     // refusals stand): a complete wall, or any other wall face bounded by two arcs and
@@ -79,7 +80,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         }
                     }
                 } else {
-                    // Normal to face, Stop at face edge or several target faces (#21423).
+                    // A Direction, Stop at face edge or several target faces (#21423).
                     let result = solidcraft_feature_plastic::emboss::emboss_on_faces(&mb.body, &hits, &plane, &regions, signed, way, *stop_at_edge)?;
                     Traced::step(result, &[&mb.traced()])
                 };
@@ -91,7 +92,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !more_faces.is_empty() {
                 return Err(DocError::Invalid("more target faces need the first target face".into()));
             }
-            if !direction.is_normal_to_sketch() || *stop_at_edge {
+            if direction.is_some_and(|d| !d.is_normal_to_sketch()) || *stop_at_edge {
                 return Err(DocError::Invalid("Normal to face and Stop at face edge need a Target Face: pick the face to emboss".into()));
             }
             let (a, b) = if *deboss { (-d, 0.0) } else { (0.0, d) };

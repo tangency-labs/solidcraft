@@ -1418,10 +1418,10 @@ fn emboss_stopped_at_the_edge_of_a_picked_round_trims_at_that_round_not_the_top_
 #[test]
 fn emboss_stopped_at_the_edge_of_a_picked_round_raises_only_the_part_of_a_profile_on_that_round() {
     // #21423: a profile running from the flat top over its edge onto the round, with the round
-    // picked and Stop at face edge on, is wrapped from the sketch (which touches the round along
-    // the edge at y = 18) and trimmed at the round's edges: only the 1.5 mm of it past y = 18 is
-    // raised, round the round. On a round of radius 2 that is 0.75 rad of the ring from radius 2
-    // to 3, 10 mm long: 0.5 · 0.75 · (3² − 2²) · 10 = 18.75 mm³. The 3 mm on the top is not raised.
+    // picked, Stop at face edge on and no Direction, is pushed straight down the sketch's normal
+    // (nothing is wrapped, #25634) and trimmed at the round's edges: only the 1.5 mm of it past
+    // y = 18 is raised, between the round (radius 2 about y = 18, z = 8) and its offset at radius
+    // 3, 10 mm long. The 3 mm on the top is not raised.
     let round = [0.0, 18.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0, 8.0 + std::f64::consts::FRAC_1_SQRT_2 * 2.0];
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Plate"}));
@@ -1444,7 +1444,10 @@ fn emboss_stopped_at_the_edge_of_a_picked_round_raises_only_the_part_of_a_profil
     assert!(body.validity().is_empty(), "{:?}", body.validity());
     drop(state);
     let added = volume(&mut s) - before;
-    assert!(rel(added, 18.75) < 1e-6, "{added}");
+    // The area under a circle of radius r from u = 0 to 1.5 off its axis, along the sketch's normal.
+    let under = |r: f64| 0.75 * (r * r - 2.25).sqrt() + r * r / 2.0 * cad_geom::det::asin(1.5 / r);
+    let want = 10.0 * (under(3.0) - under(2.0));
+    assert!(rel(added, want) < 1e-6, "{added} vs {want}");
 }
 
 #[test]
@@ -1787,8 +1790,9 @@ fn cylinder_emboss_accepts_a_pick_on_either_half_of_the_wall() {
 }
 
 /// #21423: Normal to face wraps a sketch drawn off the wall, a width becoming the same arc; Stop
-/// at face edge trims a profile running past the wall's end. Each is saved only when set and
-/// replays, and both need a face.
+/// at face edge trims a profile running past the wall's end, pushed straight along its sketch's
+/// normal when no Direction is given. Each is saved only when set and replays, and both need a
+/// face.
 #[test]
 fn emboss_normal_to_face_and_the_stop_at_the_edge_build_save_and_replay() {
     let mut s = cylinder_badge();
@@ -1815,13 +1819,42 @@ fn emboss_normal_to_face_and_the_stop_at_the_edge_build_save_and_replay() {
     // of its 10 on the wall, 0.4 rad wide.
     let wrapped = 0.5 * 1.5 * 21. * 5.;
     assert!((exact_cylinder_volume(&s) - before - wrapped).abs() < 0.05, "{}", exact_cylinder_volume(&s) - before);
-    run(&mut s, "solid.emboss", json!({"sketch":"Tall Badge","face":[10,0,3],"depth":1,"stop_at_edge":true,"targets":["Sleeve"],"name":"Stopped"}));
-    let stopped = 0.5 * 0.4 * 21. * 5.;
+    run(&mut s, "solid.emboss", json!({"sketch":"Tall Badge","face":[0,10,3],"depth":1,"stop_at_edge":true,"targets":["Sleeve"],"name":"Stopped"}));
+    // 4 wide along x and the 5 of its 10 on the wall, between radius 10 and 11 along +y.
+    let under = |r: f64| 2. * (r * r - 4.).sqrt() + r * r * cad_geom::det::asin(2. / r);
+    let stopped = 5. * (under(11.) - under(10.));
     assert!((exact_cylinder_volume(&s) - before - wrapped - stopped).abs() < 0.05, "{}", exact_cylinder_volume(&s) - before);
     let kind = |s: &Session, name: &str| serde_json::to_string(&s.doc.find_feature(name).unwrap().kind).unwrap();
     let (w, t) = (kind(&s, "Wrapped"), kind(&s, "Stopped"));
     assert!(w.contains("\"direction\":\"normal_to_face\"") && !w.contains("stop_at_edge"), "{w}");
     assert!(t.contains("\"stop_at_edge\":true") && !t.contains("direction"), "{t}");
+    let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
+    loaded.refresh();
+    assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{:?}", loaded.model.results);
+    assert!((exact_cylinder_volume(&loaded) - exact_cylinder_volume(&s)).abs() < 1e-6);
+}
+
+/// #25634: Normal to sketch from a sketch off a cylinder pushes the profile straight along the
+/// sketch's normal onto the wall (a 15 mm width stays 15 mm square to the sketch, not 15 mm of
+/// arc), is saved as set and replays to the same solid.
+#[test]
+fn emboss_normal_to_sketch_on_a_cylinder_is_pushed_along_the_sketch_normal_and_saved() {
+    let mut s = cylinder_badge();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,30,0],"x_dir":[-1,0,0],"y_dir":[0,0,1]},"name":"Far Badge"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-7.5,5],"p1":[7.5,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = exact_cylinder_volume(&s);
+    run(
+        &mut s,
+        "solid.emboss",
+        json!({"sketch":"Far Badge","face":[0,10,7.5],"depth":1,"direction":"normal_to_sketch","targets":["Sleeve"],"name":"Pushed"}),
+    );
+    // |x| <= 7.5 of the ring from radius 10 to 11 on the +y side, 5 tall.
+    let under = |r: f64| 7.5 * (r * r - 56.25).sqrt() + r * r * cad_geom::det::asin(7.5 / r);
+    let want = 5. * (under(11.) - under(10.));
+    assert!((exact_cylinder_volume(&s) - before - want).abs() < 0.05, "{} vs {want}", exact_cylinder_volume(&s) - before);
+    let kind = serde_json::to_string(&s.doc.find_feature("Pushed").unwrap().kind).unwrap();
+    assert!(kind.contains("\"direction\":\"normal_to_sketch\""), "{kind}");
     let mut loaded = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Default::default() };
     loaded.refresh();
     assert!(loaded.model.results.iter().all(|f| f.error.is_none()), "{:?}", loaded.model.results);

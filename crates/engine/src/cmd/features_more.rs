@@ -62,7 +62,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("emboss")
         .contract(&EMBOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch, profiles?; depth; mode?: emboss|deboss; targets?; face?: world point [x,y,z] on the face to emboss: planar, a cylinder wall (on a partial outside wall, a profile running past the wall's edge carries on onto the face there when that face is a rectangle tangent to the wall; the profile must lie within the wall and those faces) or another curved face (inferred when exactly one supported tangent cylinder matches the selected profiles); a point on a ring of faces tangent to each other (a side of flats and rounds) stands for the ring: when the profiles lie on another face of it, that face is taken; direction?: normal_to_sketch|normal_to_face (normal_to_face lays the profiles on the target face keeping their size, exactly on a plane or cylinder and within 10% on a sphere, cone, torus or freeform face (else refused), and raises them along its normal; needs `face`); stop_at_edge?: bool (trim at the edge of the target face instead of running on; needs `face`); faces?: [[x,y,z], ...] (more target faces of `face`'s body; each profile goes on the target face its middle lies over along the sketch's normal); offset_x?, offset_y?: length expr (a shift of the profiles along the sketch's x and y before they are laid on the face; the sketch is not changed); angle?: angle expr (a turn of the profiles, counter-clockwise in the sketch, about the middle of their bounds; the offsets are not turned with them)"),
+        .params("sketch, profiles?; depth; mode?: emboss|deboss; targets?; face?: world point [x,y,z] on the face to emboss: planar, a cylinder wall (on a partial outside wall, a profile running past the wall's edge carries on onto the face there when that face is a rectangle tangent to the wall; the profile must lie within the wall and those faces) or another curved face (inferred when exactly one supported tangent cylinder matches the selected profiles); a point on a ring of faces tangent to each other (a side of flats and rounds) stands for the ring: when the profiles lie on another face of it, that face is taken; direction?: normal_to_sketch|normal_to_face (normal_to_sketch pushes each profile straight along the sketch's normal onto the target face, its walls along that normal on any face, a cylinder wall included; normal_to_face lays the profiles on the target face keeping their size, exactly on a plane or cylinder (wrapped, walls radial) and within 10% on a sphere, cone, torus or freeform face (else refused), and raises them along its normal, needing `face`; left out, the emboss as built before Direction: a sketch touching a cylinder wall wraps round it); stop_at_edge?: bool (trim at the edge of the target face instead of running on; needs `face`); faces?: [[x,y,z], ...] (more target faces of `face`'s body; each profile goes on the target face its middle lies over along the sketch's normal); offset_x?, offset_y?: length expr (a shift of the profiles along the sketch's x and y before they are laid on the face; the sketch is not changed); angle?: angle expr (a turn of the profiles, counter-clockwise in the sketch, about the middle of their bounds; the offsets are not turned with them)"),
     CommandSpec::new("solid.dome", "Dome", crate::checked!("solid.dome", dome)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("dome")
@@ -325,9 +325,11 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         Some("deboss") => true,
         Some(m) => return Err(bad(cmd, format!("unknown mode `{m}` (emboss or deboss)"))),
     };
+    // Left out, the Emboss builds as it did before Direction (#21423).
     let direction = match str_(p, "direction").map(str::to_ascii_lowercase).as_deref() {
-        None | Some("normal_to_sketch") => EmbossDirection::NormalToSketch,
-        Some("normal_to_face") => EmbossDirection::NormalToFace,
+        None => None,
+        Some("normal_to_sketch") => Some(EmbossDirection::NormalToSketch),
+        Some("normal_to_face") => Some(EmbossDirection::NormalToFace),
         Some(d) => return Err(bad(cmd, format!("unknown direction `{d}` (normal_to_sketch or normal_to_face)"))),
     };
     let stop_at_edge = bool_(p, "stop_at_edge").unwrap_or(false);
@@ -413,7 +415,7 @@ fn emboss(s: &mut Session, p: &Value) -> Result<Value> {
         picked_body = Some((selected.name.clone(), index));
         Some(face)
     } else {
-        let needs_face = direction == EmbossDirection::NormalToFace || stop_at_edge;
+        let needs_face = direction == Some(EmbossDirection::NormalToFace) || stop_at_edge;
         let need = "Normal to face and Stop at face edge need a target face: give `face`";
         let inferred = match infer_emboss_selection(s, sketch, &profiles, &placement, &depth, deboss, &targets) {
             Err(e) if needs_face => return Err(bad(cmd, format!("{need} ({e})"))),

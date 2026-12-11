@@ -1,6 +1,9 @@
-//! Emboss Direction (#21423): Normal to sketch, the emboss as it has always been built, or Normal
-//! to face, where the profiles are laid on the face keeping their size and raised along its
-//! normal; and Stop at face edge, which trims either at the edge of the picked face.
+//! Emboss Direction (#21423): Normal to sketch, where each profile is pushed straight along the
+//! sketch's normal onto the face, its walls along that normal on every kind of face (a cylinder
+//! wall included: nothing is wrapped), or Normal to face, where the profiles are laid on the face
+//! keeping their size and raised along its normal (on a cylinder, wrapped with radial walls); and
+//! Stop at face edge, which trims either at the edge of the picked face. An Emboss saved before
+//! Direction keeps the emboss it always built, outside this module.
 //!
 //! This sequences the calls. How an emboss onto a face is built is decided before anything is
 //! built ([`ops::route`], from the face's kind, the direction and the stop), every point, length
@@ -19,7 +22,7 @@
 
 use super::{
     apply_pieces, cylinder_emboss_anchor, emboss_anchor, emboss_cylinder, emboss_cylinder_at, emboss_project_face, face_axial_bounds,
-    infer_cylinder_emboss, record, wall_angles,
+    patch_separates_ends, record, wall_angles,
 };
 use crate::ops::emboss_direction::{self as ops, EmbossRefusal, FaceKind, Route, TangentWall, WallFrame};
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -72,14 +75,12 @@ pub fn emboss_on_face(
     direction: EmbossDirection,
     stop_at_edge: bool,
 ) -> Result<Body> {
-    if direction == EmbossDirection::Sketch && !stop_at_edge {
-        return as_before(body, face, at, plane, regions, depth);
-    }
     body.require_brep("emboss")?;
     ops::checked(depth, regions.len())?;
     let kind = guard("emboss onto a face", || kind_of(&record(body)?, face))?;
     match ops::route(direction, stop_at_edge, &kind) {
-        Route::AsBefore => as_before(body, face, at, plane, regions, depth),
+        Route::SketchOnWall => sketch_on_wall(body, face, at, plane, regions, depth, kind),
+        Route::SketchProjected => emboss_project_face(body, face, emboss_anchor(body, face, at)?, plane, regions, depth),
         Route::SketchToWallEdge => sketch_to_wall_edge(body, face, at, plane, regions, depth, kind),
         Route::SketchToSphereEdge => {
             let FaceKind::Sphere { centre, .. } = kind else { return Err(EmbossRefusal::NoSuchFace.into()) };
@@ -171,33 +172,50 @@ fn under(body: &Body, rec: &Brep, face: usize, at: Vec3, plane: &Plane, (mid, p)
     Ok(held.then(|| ops::distance(on, p)))
 }
 
-/// Normal to sketch without the stop, the emboss as it has always been built: a sketch tangent to
-/// a cylinder wall, outside or a bore, takes the wrap (whose refusals stand); a sketch off the
-/// wall and every other face are projected.
-fn as_before(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64) -> Result<Body> {
-    match cylinder_emboss_anchor(body, face, at) {
-        Ok(on) if infer_cylinder_emboss(body, plane, regions, depth)?.is_some() => emboss_cylinder_at(body, on, plane, regions, depth),
-        _ => emboss_project_face(body, face, emboss_anchor(body, face, at)?, plane, regions, depth),
-    }
+/// The side of the wall face `face` of `body` (a cylinder about `axis` through `origin`) that a
+/// line along `plane`'s normal crosses at the pick `at`: a line crosses a wall twice, once each
+/// side of the plane through the axis square to it.
+fn picked_half(body: &Body, face: usize, at: Vec3, plane: &Plane, origin: Vec3, axis: Vec3) -> Result<Vec3> {
+    Ok(ops::wall_half(origin, axis, ops::sketch_normal(plane)?, emboss_anchor(body, face, at)?)?)
 }
 
-/// Normal to sketch, stopped at a cylinder wall's edge: a sketch touching the wall wraps as
-/// without the stop, trimmed at the wall; one touching an outside wall from inside is refused, as
-/// the wrap is; any other sketch's prisms run along its normal and are kept on the half of the
-/// wall the pick is on.
+/// Normal to sketch on a cylinder wall: each profile's prism runs along the sketch's normal
+/// through the body and is kept over the wall, between its offsets, on the side of it picked. The
+/// emboss's walls are the prism's, along the sketch's normal however the wall curves under them;
+/// its top is the wall's offset at the depth. Nothing is wrapped. A profile the kept part does not
+/// cross whole (one running past the wall's ends, or round past its side as seen from the
+/// sketch) is refused by number.
+#[allow(clippy::too_many_arguments)]
+fn sketch_on_wall(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, kind: FaceKind) -> Result<Body> {
+    let FaceKind::Cylinder { origin, axis, .. } = kind else { return Err(EmbossRefusal::NoSuchFace.into()) };
+    let side = picked_half(body, face, at, plane, origin, axis)?;
+    guard("emboss normal to sketch", || {
+        let rec = record(body)?;
+        let b = body.exact_bounds()?;
+        let (start, end) = ops::through_body(b.min, b.max, plane, depth)?;
+        let prisms = solidcraft_kernel::extrude(plane, regions, start, end)?;
+        let over = over_face(body, &rec, face, depth, false, &[(origin, side)])?;
+        let mut pieces = Vec::new();
+        let mut off = Vec::new();
+        for (i, prism) in prisms.iter().enumerate() {
+            match solidcraft_kernel::boolean(prism, &over, BoolOp::Intersect)? {
+                Some(piece) if patch_separates_ends(prism, &piece, plane, start, end)? => pieces.push(piece),
+                _ => off.push(i + 1),
+            }
+        }
+        if !off.is_empty() {
+            return Err(EmbossRefusal::RunsOffFace { profiles: off, of: regions.len() }.into());
+        }
+        apply_pieces(body, pieces, depth)
+    })
+}
+
+/// Normal to sketch, stopped at a cylinder wall's edge: the profiles' prisms along the sketch's
+/// normal, kept over the wall on the side of it picked, trimmed where the wall ends.
 #[allow(clippy::too_many_arguments)]
 fn sketch_to_wall_edge(body: &Body, face: usize, at: Vec3, plane: &Plane, regions: &[Region2], depth: f64, kind: FaceKind) -> Result<Body> {
-    let FaceKind::Cylinder { origin, axis, radius, convex } = kind else { return Err(EmbossRefusal::NoSuchFace.into()) };
-    let wall = (origin, axis, radius, convex);
-    if let Some(frame) = ops::touches(plane, wall, touch_tol(body)) {
-        return wrap_to_edge(body, face, plane, regions, depth, wall, &frame);
-    }
-    if ops::touches(plane, (origin, axis, radius, false), touch_tol(body)).is_some() {
-        return Err(EmbossRefusal::SketchFacesIntoWall.into());
-    }
-    // A line along the sketch's normal crosses a wall twice, once each side of the plane through
-    // the axis square to it: the side the pick is on is kept.
-    let side = ops::wall_half(origin, axis, ops::sketch_normal(plane)?, emboss_anchor(body, face, at)?)?;
+    let FaceKind::Cylinder { origin, axis, .. } = kind else { return Err(EmbossRefusal::NoSuchFace.into()) };
+    let side = picked_half(body, face, at, plane, origin, axis)?;
     prisms_to_edge(body, face, plane, regions, depth, &[(origin, side)])
 }
 
@@ -447,11 +465,7 @@ fn ring(base: Vec3, axis: Vec3, r_in: f64, r_out: f64, length: f64) -> Result<Bo
 /// the side kept), joined to (`depth > 0`) or cut from the body.
 #[allow(clippy::too_many_arguments)]
 fn keep_over(body: &Body, rec: &Brep, face: usize, tools: Vec<Body>, depth: f64, exact: bool, sides: &[(Vec3, Vec3)]) -> Result<Body> {
-    let mut over = cell(body, rec, face, ops::slab_reach(depth, exact))?;
-    for &(o, s) in sides {
-        let half = half_space(body, o, s)?;
-        over = solidcraft_kernel::boolean(&over, &half, BoolOp::Intersect)?.ok_or(EmbossRefusal::NothingOnFace)?;
-    }
+    let over = over_face(body, rec, face, depth, exact, sides)?;
     let mut pieces = Vec::new();
     for tool in &tools {
         if let Some(piece) = solidcraft_kernel::boolean(tool, &over, BoolOp::Intersect)? {
@@ -462,6 +476,17 @@ fn keep_over(body: &Body, rec: &Brep, face: usize, tools: Vec<Body>, depth: f64,
         return Err(EmbossRefusal::NothingOnFace.into());
     }
     apply_pieces(body, pieces, depth)
+}
+
+/// The slab over face `face` ([`cell`]) reaching to `depth`, kept on the side of each of `sides`
+/// (a point on a plane and the side kept).
+fn over_face(body: &Body, rec: &Brep, face: usize, depth: f64, exact: bool, sides: &[(Vec3, Vec3)]) -> Result<Body> {
+    let mut over = cell(body, rec, face, ops::slab_reach(depth, exact))?;
+    for &(o, s) in sides {
+        let half = half_space(body, o, s)?;
+        over = solidcraft_kernel::boolean(&over, &half, BoolOp::Intersect)?.ok_or(EmbossRefusal::NothingOnFace)?;
+    }
+    Ok(over)
 }
 
 /// A box past the body on the side of the plane through `o` that `s` points to.
@@ -557,10 +582,8 @@ mod tests {
     /// outward normal there is (0, 1, 2) / √5.
     fn wedge() -> Body {
         let side = Plane::new(Vec3::ZERO, Vec3::Y, Vec3::Z).unwrap();
-        let profile = Region2 {
-            outer: Loop2::polygon(&[Vec2::new(0., 0.), Vec2::new(20., 0.), Vec2::new(20., 5.), Vec2::new(0., 15.)]),
-            holes: vec![],
-        };
+        let profile =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(0., 0.), Vec2::new(20., 0.), Vec2::new(20., 5.), Vec2::new(0., 15.)]), holes: vec![] };
         solidcraft_kernel::extrude(&side, &[profile], 0., 20.).unwrap().remove(0)
     }
     /// Each edge of the raised part `raised` that runs from the face up to its top (its ends'
@@ -617,8 +640,7 @@ mod tests {
         let level = Plane::new(Vec3::new(10., 10., 30.), Vec3::X, Vec3::Y).unwrap();
         let above = |p: Vec3| (p - Vec3::new(10., 10., 10.)).dot(n);
         for (direction, want) in [(EmbossDirection::Sketch, Vec3::Z), (EmbossDirection::Face, n)] {
-            let result =
-                emboss_on_face(&wedge, slope, Vec3::new(10., 10., 10.), &level, &[rect(-2., -2., 2., 2.)], 1., direction, false).unwrap();
+            let result = emboss_on_face(&wedge, slope, Vec3::new(10., 10., 10.), &level, &[rect(-2., -2., 2., 2.)], 1., direction, false).unwrap();
             let raised = solidcraft_kernel::boolean(&result, &wedge, BoolOp::Cut).unwrap().unwrap();
             for (mid, along) in rising_edges(&raised, above, 1.) {
                 assert!(parallel(along, want), "{direction:?} on the slope: the wall edge at {mid:?} runs along {along:?}, not {want:?}");
@@ -655,26 +677,6 @@ mod tests {
     }
 
     #[test]
-    fn normal_to_sketch_is_the_emboss_as_before() {
-        let body = post();
-        let w = wall(&body);
-        let profile = rect(-3., 7.5, 3., 12.5);
-        let at = Vec3::new(0., 10., 10.);
-        for plane in [facing_y(30.), facing_y(10.)] {
-            let new = emboss_on_face(&body, w, at, &plane, std::slice::from_ref(&profile), 1., EmbossDirection::Sketch, false).unwrap();
-            let old = match cylinder_emboss_anchor(&body, w, at) {
-                Ok(on) if infer_cylinder_emboss(&body, &plane, std::slice::from_ref(&profile), 1.).unwrap().is_some() => {
-                    emboss_cylinder_at(&body, on, &plane, std::slice::from_ref(&profile), 1.)
-                }
-                _ => emboss_project_face(&body, w, emboss_anchor(&body, w, at).unwrap(), &plane, std::slice::from_ref(&profile), 1.),
-            }
-            .unwrap();
-            assert_eq!(volume(&new), volume(&old));
-            assert_eq!(new.face_count(), old.face_count());
-        }
-    }
-
-    #[test]
     fn the_stop_at_the_edge_trims_a_wrap_running_off_the_wall() {
         let body = post();
         let before = volume(&body);
@@ -682,13 +684,20 @@ mod tests {
         // From z = 15 to 25 on a wall 20 tall: half of it lies on the wall.
         let profile = rect(-7.5, 15., 7.5, 25.);
         let at = Vec3::new(0., 10., 10.);
+        // Normal to face wraps it, 1.5 rad of arc; Normal to sketch pushes it along +y, 15 wide
+        // square to the sketch, so it takes the part of the ring over |x| <= 7.5.
+        let area = |r: f64| 7.5 * (r * r - 56.25).sqrt() + r * r * cad_geom::det::asin(7.5 / r);
         for direction in [EmbossDirection::Face, EmbossDirection::Sketch] {
             let e = emboss_on_face(&body, w, at, &facing_y(10.), std::slice::from_ref(&profile), 1., direction, false).map(|_| ()).unwrap_err();
-            assert!(e.to_string().contains("endcap"), "{direction:?}: {e}");
+            let why = if direction == EmbossDirection::Face { "endcap" } else { "profile 1 of 1 runs off the target face" };
+            assert!(e.to_string().contains(why), "{direction:?}: {e}");
             for depth in [1., -1.] {
                 let result = emboss_on_face(&body, w, at, &facing_y(10.), std::slice::from_ref(&profile), depth, direction, true).unwrap();
                 let rr: f64 = 10. + depth;
-                let want = 0.5 * 1.5 * (rr * rr - 100.) * 5.;
+                let want = match direction {
+                    EmbossDirection::Face => 0.5 * 1.5 * (rr * rr - 100.) * 5.,
+                    EmbossDirection::Sketch => 5. * (area(rr) - area(10.)),
+                };
                 assert!((volume(&result) - before - want).abs() < 1e-6, "{direction:?} {depth}: {} vs {want}", volume(&result) - before);
             }
         }
@@ -818,15 +827,20 @@ mod tests {
     }
 
     #[test]
-    fn the_stop_refuses_a_sketch_facing_into_an_outside_wall_as_the_wrap_does() {
+    fn normal_to_sketch_pushes_the_same_profile_from_either_side_of_its_sketch() {
+        // The plane y = 10 touching the wall, seen from +y and from -y: the profile is pushed
+        // along that line onto the side of the wall picked either way, nothing wrapped.
         let body = post();
+        let w = wall(&body);
+        let at = Vec3::new(0., 10., 10.);
+        let outward = facing_y(10.);
         let inward = Plane::new(Vec3::Y * 10., Vec3::X, Vec3::Z).unwrap();
         for stop in [false, true] {
-            let e =
-                emboss_on_face(&body, wall(&body), Vec3::new(0., 10., 10.), &inward, &[rect(-2., 8., 2., 12.)], 1., EmbossDirection::Sketch, stop)
-                    .map(|_| ())
-                    .unwrap_err();
-            assert!(e.to_string().contains("outwards"), "stop {stop}: {e}");
+            let out = emboss_on_face(&body, w, at, &outward, &[rect(-2., 8., 2., 12.)], 1., EmbossDirection::Sketch, stop).unwrap();
+            let into = emboss_on_face(&body, w, at, &inward, &[rect(-2., 8., 2., 12.)], 1., EmbossDirection::Sketch, stop).unwrap();
+            assert!((volume(&out) - volume(&into)).abs() < 1e-6, "stop {stop}: {} vs {}", volume(&out), volume(&into));
+            let b = out.exact_bounds().unwrap();
+            assert!((b.max.y - 11.).abs() < 1e-6 && (b.min.y + 10.).abs() < 1e-6, "stop {stop}: {b:?}");
         }
     }
 }

@@ -960,8 +960,9 @@ impl DomeShape {
     }
 }
 
-/// Which way an Emboss raises its profiles (#21423): along the sketch's normal, as before, or
-/// along the target face's normal, the profiles keeping their size on the face.
+/// Which way an Emboss raises its profiles (#21423): straight along the sketch's normal, or along
+/// the target face's normal, the profiles keeping their size on the face. An Emboss saved before
+/// Direction has none ([`FeatureKind::Emboss`]'s `direction`) and keeps the emboss it always built.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EmbossDirection {
@@ -2541,8 +2542,11 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle")]
         angle: Option<Expr>,
-        #[serde(default, skip_serializing_if = "EmbossDirection::is_normal_to_sketch")]
-        direction: EmbossDirection,
+        /// `None`: saved before Direction (#21423), built as it always was (a sketch touching a
+        /// cylinder wall wraps round it, any other is projected and laid on a wall at its
+        /// middle's arc length).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        direction: Option<EmbossDirection>,
         /// Trim the emboss at the edge of the target face (#21423) instead of running on.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stop_at_edge: bool,
