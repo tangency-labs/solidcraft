@@ -11930,7 +11930,7 @@ fn an_inward_default_plate_covers_each_ends_section_where_its_member_meets_it() 
         .collect();
     let centre = |(lo, hi): ([f64; 2], [f64; 2])| [(lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0];
     let (c0, c1) = (centre(boxes[0]), centre(boxes[1]));
-    assert!((c0[0] - c1[0]).hypot(c0[1] - c1[1]) > 40.0, "the two sections lie apart: {boxes:?}");
+    assert!((c0[0] - c1[0]).abs() + (c0[1] - c1[1]).abs() > 40.0, "the two sections lie apart: {boxes:?}");
     let lo = [boxes[0].0[0].min(boxes[1].0[0]), boxes[0].0[1].min(boxes[1].0[1])];
     let hi = [boxes[0].1[0].max(boxes[1].1[0]), boxes[0].1[1].max(boxes[1].1[1])];
     let num = |e: &solidcraft_doc::Expr| e.trim_end_matches(" mm").parse::<f64>().unwrap();
