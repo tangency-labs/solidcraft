@@ -101,11 +101,6 @@ pub enum PanelAction {
     Approve(u64, bool),
     /// Allow a held request and its kind from now on.
     ApproveAlways(u64),
-    /// What the agent (none: every agent without its own choice) may do without asking.
-    SetPermission {
-        agent: Option<String>,
-        mode: agents::Mode,
-    },
     /// Attach a picture pasted into the text box (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
     AttachPicture(super::paste::Picture),
@@ -185,10 +180,6 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::AnswerPermission(n, option) => answer_permission(app, n, option.as_deref()),
         PanelAction::Approve(id, allow) => approve(app, id, allow),
         PanelAction::ApproveAlways(id) => approve_always(app, id),
-        PanelAction::SetPermission { agent: Some(id), mode } => {
-            app.preferences.agent_permissions.insert(id, mode);
-        }
-        PanelAction::SetPermission { agent: None, mode } => app.preferences.ai_permissions = mode,
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::AttachPicture(p) => {
             if let Err(e) = attach_rgba(app, p.width, p.height, &p.rgba) {
@@ -254,10 +245,6 @@ pub struct PanelView {
     /// The agents to choose from, and the one this conversation uses.
     pub agents: Vec<agents::Entry>,
     pub current: Option<agents::Entry>,
-    /// The agent the permissions picker sets (the running one, else the chosen one; none: the
-    /// default), and what it may do.
-    pub permission_agent: Option<String>,
-    pub permission: agents::Mode,
     /// How many things are selected in the model.
     pub selected: usize,
     /// A tool or dialog is open (picking context waits for it).
@@ -294,9 +281,6 @@ impl PanelView {
     /// The view of SolidCraft's state the panel draws from now.
     pub fn of(app: &mut SolveApp, ctx: &egui::Context) -> Self {
         let current = agents::current(app);
-        let permission_agent =
-            if app.agent_chat.state().running() { Some(app.agent_chat.running_id.clone()) } else { current.as_ref().map(|e| e.id.clone()) };
-        let permission = permission_agent.as_deref().map_or(app.preferences.ai_permissions, |id| agents::mode_in_force(app, id));
         let entity_index = super::entity_links::cached_index(app);
         PanelView {
             shown: shown(app),
@@ -310,8 +294,6 @@ impl PanelView {
             decimals: app.preferences.length_decimals,
             agents: agents::entries(app),
             current,
-            permission_agent,
-            permission,
             selected: selected_count(app),
             dialog_open: app.dialog.is_some(),
             turn_limit: app.preferences.agent_chat_turn_limit,
@@ -1596,30 +1578,6 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
                     solidcraft_ui_registry::publish_handle("agent_chat:pick_context", picker.rect.center());
                     pick_clicked = input_enabled && picker.clicked();
-                    let mode = view.permission;
-                    let permissions = ui
-                        .allocate_ui(vec2(Tokens::get().space_24 * 4.0, Tokens::get().control_height), |ui| {
-                            ui_kit::dropdown_menu(
-                                ui,
-                                "sc_agent_permissions",
-                                tr_by_id(match mode {
-                                    agents::Mode::Ask => "ui.agent_chat_mode_ask",
-                                    agents::Mode::Edits => "ui.agent_chat_mode_edits",
-                                    agents::Mode::All => "ui.agent_chat_mode_all",
-                                }),
-                                |ui| {
-                                    for choice in agents::Mode::ALL {
-                                        if ui_kit::list_picker(ui, choice.id(), choice.label(), mode == choice).clicked() {
-                                            chat.actions.push(PanelAction::SetPermission { agent: view.permission_agent.clone(), mode: choice });
-                                        }
-                                    }
-                                },
-                            )
-                        })
-                        .inner;
-                    let permissions = permissions.backing_on_hover_text(mode.label());
-                    solidcraft_ui_registry::publish_rect("agent_chat:permissions", permissions.rect);
-                    solidcraft_ui_registry::publish_handle("agent_chat:permissions", permissions.rect.center());
                     if let Some(turn) = &chat.turn {
                         let n = turn.changes.to_string();
                         let count = match view.turn_limit {
@@ -4296,8 +4254,6 @@ mod tests {
             decimals: 2,
             agents: Vec::new(),
             current: None,
-            permission_agent: None,
-            permission: agents::Mode::default(),
             selected: 0,
             dialog_open: false,
             turn_limit: 0,
@@ -4425,7 +4381,7 @@ mod tests {
                     });
                     output.textures_delta.clear();
                 }
-                let controls: Vec<_> = ["close", "newchat", "dock", "permissions", "send"]
+                let controls: Vec<_> = ["close", "newchat", "dock", "send"]
                     .into_iter()
                     .map(|name| {
                         let key = format!("agent_chat:{name}");
@@ -4434,6 +4390,14 @@ mod tests {
                         rect
                     })
                     .collect();
+                assert!(
+                    solidcraft_ui_registry::rect_of("agent_chat:permissions").is_none(),
+                    "redundant composer footer permissions dropdown should not be drawn"
+                );
+                assert!(
+                    solidcraft_ui_registry::handle_at("agent_chat:permissions").is_none(),
+                    "redundant composer footer permissions handle should not be published"
+                );
                 for (i, a) in controls.iter().enumerate() {
                     for b in controls.iter().skip(i + 1) {
                         assert!(!a.shrink(0.5).intersects(b.shrink(0.5)), "overlapping Assistant controls at {width}: {a:?} {b:?}");
