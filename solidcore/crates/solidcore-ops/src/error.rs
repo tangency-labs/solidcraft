@@ -799,6 +799,7 @@ impl Error {
             // what this kernel does not build: its own words say so
             Error::WallsTouch
             | Error::Unsupported(..)
+            | Error::SectionOpen { .. }
             | Error::CornerUnsupported { .. }
             | Error::Dome(DomeRefusal::ReverseNotSupported)
             | Error::TurnRefused { room: false, .. }
@@ -943,7 +944,6 @@ impl Error {
             | Error::SeamMismatch { .. }
             | Error::EdgeLeftBehind { .. }
             | Error::Datum(..)
-            | Error::SectionOpen { .. }
             | Error::Develop(..) => None,
         }
     }

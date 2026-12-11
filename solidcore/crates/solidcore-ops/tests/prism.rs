@@ -10,6 +10,7 @@
     clippy::float_cmp
 )]
 
+mod common;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
@@ -20,7 +21,9 @@ use solidcore_ops::prism::{
     prism_section, region_area, region_place, regions_overlap, segment_crossings, Contour,
     FillFailure, FillOptions, FillSide, PrismSection, RegionPlace,
 };
-use solidcore_ops::{make_box, make_cylinder, session, Body, BooleanOp, CheckLevel, Error};
+use solidcore_ops::{
+    blend, make_box, make_cylinder, session, Blend, Body, BooleanOp, CheckLevel, Corners, Error,
+};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 fn all_fixes() {
@@ -3592,6 +3595,56 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
     assert!(plane_section_regions(&body, &at(5.5), 1e-6)
         .unwrap()
         .is_empty());
+}
+
+/// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
+/// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
+/// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
+/// (x - 2)^2 + (y - 2)^2 = 4 gives y = 0, so the body's points there are the whole square
+/// 0 <= y <= 10, 0 <= z <= 10: one region of 10 x 10 = 100. The seam lies on that plane and is
+/// an edge of both the round and the face y = 0, so the section gives it from each.
+#[test]
+fn a_plane_through_a_rounds_tangent_seam_sections_the_body_once() {
+    all_fixes();
+    let body = make_box([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
+    let edge = common::edge_at(&body, [0.0, 0.0, 5.0]);
+    blend(&body, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(2.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+    assert_eq!(cut.len(), 1);
+    assert!((cut.iter().map(area).sum::<f64>() - 100.0).abs() < 1e-9);
+}
+
+/// #25109: a section that stays open is refused as an open section, sited where it stays open.
+/// The sheet of the one face [0, 4] x [0, 3] of z = 0 has, on the plane x = 1, the points of
+/// the line from (1, 0, 0) to (1, 3, 0) only: a curve that bounds no area and ends at those two
+/// points, so the loop stays open at one of them.
+#[test]
+fn a_section_that_stays_open_is_refused_where_it_stays_open() {
+    all_fixes();
+    let sheet = solidcore_ops::sweep::planar_faces(&rectangle_curves(0.0, 0.0, 4.0, 3.0)).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(1.0, 0.0, 0.0),
+        ..Plane::YZ
+    };
+    let refused = plane_section_regions(&sheet, &plane, 1e-6).unwrap_err();
+    let Error::SectionOpen {
+        at: [x, y, z],
+        joint,
+    } = refused
+    else {
+        panic!("{refused:?}");
+    };
+    assert!((x - 1.0).abs() < 1e-9 && z.abs() < 1e-9, "{x} {y} {z}");
+    assert!(y.abs() < 1e-9 || (y - 3.0).abs() < 1e-9, "{y}");
+    assert_eq!(joint, None);
+    assert_eq!(
+        refused.remedy(),
+        Some(solidcore_ops::error::Remedy::Unsupported)
+    );
 }
 
 /// A box's top face is the one planar face on the plane through its top, facing up with the

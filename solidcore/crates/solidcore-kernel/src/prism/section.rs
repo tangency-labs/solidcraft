@@ -110,9 +110,10 @@ pub fn plane_section_regions(
     .regions;
     let on_face_edge = |seg: &Seg2| {
         let q = seg.point_at(0.5);
-        in_plane
-            .iter()
-            .any(|r| r.loops().any(|lp| lp.segs.iter().any(|s| on_seg(s, q, tol))))
+        in_plane.iter().any(|r| {
+            r.loops()
+                .any(|lp| lp.segs.iter().any(|s| on_seg(s, q, tol)))
+        })
     };
     runs.retain(|r| !r.iter().all(on_face_edge));
     let near = |a: Point2, b: Point2| det::hypot(a.x - b.x, a.y - b.y) <= tol;
