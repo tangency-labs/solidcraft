@@ -171,7 +171,7 @@ use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
 };
 use super::curved_strip::drop_strip_crossings;
-use super::duplicate_edge_run::drop_duplicate_edge_runs;
+use super::duplicate_edge_run::{drop_duplicate_edge_runs, merge_runs_read_on_neighbour_edges};
 use super::edge_along_face::merge_runs_beside_edges;
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
@@ -1974,6 +1974,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the error of its own construction takes the curves that face cuts beside it
         // (module docs of `edge_along_face`).
         merge_runs_beside_edges(k, brep, &mut intersections)?;
+
+        // Not upstream (tangency-labs/solidcraft#29265): a run along an edge that the
+        // classification splits where it enters a neighbour edge's zone is one run along
+        // that edge (module docs of `duplicate_edge_run`).
+        merge_runs_read_on_neighbour_edges(k, &*brep, &mut intersections)?;
 
         // Not upstream (WR-647): a curve's run along part of an edge that another curve of
         // the same pair is from end to end is a second copy of that edge, no event
