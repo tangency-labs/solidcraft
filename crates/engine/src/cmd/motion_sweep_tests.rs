@@ -527,10 +527,10 @@ fn find_limits_of_a_slider_leaves_a_free_side_open() {
 }
 
 /// A bolt whose head rests on a block, its shank in the block's hole, on a cylindrical joint.
-fn bolt_on_block() -> Session {
+fn bolt_on_block(side: f64) -> Session {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Base"}));
-    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5]}));
+    run(&mut s, "solid.box", json!({"length": side, "width": side, "height": 10, "center": [0, 0, 5]}));
     run(&mut s, "solid.hole", json!({"faces": [[0, 0, 10]], "position": [0, 0, 10], "diameter": 10, "extent": "all"}));
     run(&mut s, "component.activate.parent", json!({}));
     run(&mut s, "component.create", json!({"name": "Bolt"}));
@@ -542,28 +542,46 @@ fn bolt_on_block() -> Session {
     s
 }
 
+/// The bolt turned as a screw of `pitch` mm: how far it goes into the block before it stops (mm),
+/// and what ends the other side.
+fn screwed_in(side: f64, pitch: f64) -> (f64, Value) {
+    let mut s = bolt_on_block(side);
+    run(&mut s, "joint.screw", json!({"joint": "J", "pitch": pitch}));
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "J"}));
+    let (lo, hi, lo_by, hi_by) = limits(&r);
+    let (stop, by, other) = if lo_by.is_object() { (lo, lo_by, hi_by) } else { (hi, hi_by, lo_by) };
+    assert!(by_parts(&by, "Bolt:1", "Base:1"), "{side} mm block, {pitch} mm screw: {r}");
+    (stop.abs() / 360.0 * pitch, other)
+}
+
 /// A part already resting on another stops at once on the side that goes into it (#30205): the
 /// bolt's curved faces made the meshes' allowance about 0.11 mm, and the head went that far into
 /// the block, 41° of a 1 mm screw, before contact was reported.
 #[test]
 fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
-    // Slid along its axis: down into the block it stops where it is.
-    let mut s = bolt_on_block();
+    // Slid along its axis: down into the block it stops where it is; up it is free.
+    let mut s = bolt_on_block(40.0);
     let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
     assert!(num(&r["gap_tolerance_mm"]) > 0.02, "curved faces: the meshes have an allowance: {r}");
     let v = &r["values"][0];
-    let down = if v["min_by"].is_object() { "min" } else { "max" };
+    let (down, up) = if v["min_by"].is_object() { ("min", "max") } else { ("max", "min") };
     let at = num(&v[down]);
     assert!(at.abs() <= 0.011, "stops within `refine` of where it rests, not {at} mm: {r}");
     assert!(by_parts(&v[format!("{down}_by")], "Bolt:1", "Base:1"), "{r}");
-    // As a 1 mm screw, turned down into the block: it stops within a degree.
-    run(&mut s, "joint.screw", json!({"joint": "J", "pitch": 1}));
-    let r = run(&mut s, "joint.find_limits", json!({"joint": "J"}));
-    let (lo, hi, lo_by, hi_by) = limits(&r);
-    let (stop, by) = if lo_by.is_object() { (lo, lo_by) } else { (hi, hi_by) };
-    assert!(stop.abs() < 1.0, "stops within a degree of where it rests, not {stop}°: {r}");
-    assert!(by_parts(&by, "Bolt:1", "Base:1"), "{r}");
+    assert_eq!(v[format!("{up}_by")], "range", "{r}");
+    // As a 1 mm screw, turned down into the block: it stops within `refine` of where it rests
+    // (it went 0.115 mm, 41°), and turns freely the other way.
+    let (into, other) = screwed_in(40.0, 1.0);
+    assert!(into <= 0.011, "a 1 mm screw goes {into} mm into the block");
+    assert_eq!(other, "turn");
+    // On a wider block the allowance spans more samples than the sweep keeps: still at once.
+    let (into, _) = screwed_in(70.0, 1.0);
+    assert!(into <= 0.011, "on a 70 mm block it goes {into} mm in");
+    // A screw so fine that a whole turn goes in less than the allowance: the meshes find no
+    // stop, the exact volume where the turn ends does.
+    let (into, _) = screwed_in(40.0, 0.1);
+    assert!(into <= 0.011, "a 0.1 mm screw goes {into} mm in");
 }
 
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
