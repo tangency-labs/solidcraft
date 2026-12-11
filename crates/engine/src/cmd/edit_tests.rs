@@ -5247,3 +5247,35 @@ fn going_back_to_a_checkpoint_never_gives_an_id_twice() {
         assert!(id != plane && id != component, "id {id} was given before: plane {plane}, component {component}");
     }
 }
+
+/// #5228: old shell picks numbered the cylindrical wall inside the inner-face name.
+/// Today that wall is whole; rolling must not lose the round saved on its foot.
+#[test]
+fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-25, -25], "p1": [25, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 2.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 8, "direction": "negative", "operation": "cut"}));
+    run(&mut s, "solid.shell", json!({"faces": [[15, 15, 10]], "thickness": 0.5}));
+    let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+    assert!(edges["edges"].as_array().unwrap().iter().any(|e| e["name"] == "F5:inner(F4:bottom)|F5:inner(F4:side:c1)"), "{edges}");
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 1.5]], "radius": 0.2, "name": "Round"}));
+    let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    // Emulate the old naming shape, without keeping any reporter document bytes.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    saved["features"].as_array_mut().unwrap().last_mut().unwrap()["edge_names"] = json!(["F5:inner:F4:bottom|F5:inner:F4:side:c1#2"]);
+    let mut s = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    for position in [5, 0, 5] {
+        run(&mut s, "timeline.roll_to", json!({"position": position}));
+        run(&mut s, "timeline.roll_to_end", json!({}));
+        let round = s.doc.find_feature("Round").unwrap();
+        assert_eq!(s.model.result(round.id).unwrap().error, None);
+        let after = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((after - before).abs() < 1e-6, "{after} != {before}");
+    }
+}

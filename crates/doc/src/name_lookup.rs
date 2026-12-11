@@ -250,10 +250,12 @@ fn named_now<'a>(faces: &'a Names, part: &'a str) -> &'a str {
 /// name (`F2:side:l1|F2:top#1` is `F2:side:l1|F2:top`): `None` when none of its faces has one, or
 /// it does not read as an edge name.
 fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
-    use crate::persistent_name::{EdgeName, Suffix};
-    let mut e = EdgeName::parse(name).ok()?;
-    let mut tied = false;
-    for f in &mut e.faces {
+    use crate::persistent_name::{Base, EdgeName, FaceName, Suffix};
+    fn untie(f: &mut FaceName) -> bool {
+        let mut tied = false;
+        if let Base::Inner { offsets, .. } = &mut f.base {
+            tied |= untie(offsets);
+        }
         match f.suffixes.last_mut() {
             Some(Suffix::Numbered(_)) => {
                 f.suffixes.pop();
@@ -265,7 +267,10 @@ fn without_face_ties(name: &str) -> Option<crate::persistent_name::EdgeName> {
             }
             _ => {}
         }
+        tied
     }
+    let mut e = EdgeName::parse(name).ok()?;
+    let tied = e.faces.iter_mut().fold(false, |tied, f| untie(f) || tied);
     tied.then_some(e)
 }
 
@@ -288,7 +293,11 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     }
     let wanted = without_face_ties(name)?;
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
-    (without_face_ties(naming::edge_name_index(b).names.get(j)?)? == wanted).then_some(j)
+    let names = naming::edge_name_index(b);
+    let current = names.names.get(j)?;
+    let current = without_face_ties(current).or_else(|| crate::persistent_name::EdgeName::parse(current).ok())?;
+    let faces = naming::names(b);
+    (current == wanted && m.edge_faces.get(j)?.iter().all(|f| faces.verified(*f as usize))).then_some(j)
 }
 
 /// The edge a blend's stored edge name `name` meant when it names two faces of body `b` by their
@@ -3414,6 +3423,16 @@ mod tests {
         for p in [Some(Vec3::new(10., 3., 4.)), Some(Vec3::new(-10., 0., 0.)), None] {
             assert!(locate("F1:side", p).is_none(), "no piece or two pieces still ask: {p:?}");
         }
+    }
+
+    #[test]
+    fn inner_face_piece_numbers_are_normalized_without_changing_roles_or_edge_ties() {
+        let saved = "F5:inner:F4:bottom|F5:inner:F4:side:c1#2";
+        let whole = crate::persistent_name::EdgeName::parse("F5:inner(F4:bottom)|F5:inner(F4:side:c1)").unwrap();
+        assert_eq!(without_face_ties(saved), Some(whole.clone()));
+        assert_eq!(without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#1"), Some(whole));
+        assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:top|F5:inner:F4:side:c1#2"));
+        assert_ne!(without_face_ties(saved), without_face_ties("F5:inner:F4:bottom|F5:inner:F4:side:c1#2~1"));
     }
 
     #[test]
