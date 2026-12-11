@@ -38,6 +38,7 @@ use crate::blend::fillet_geom::p1::{
 use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_standard_solver::p1::VariableRadiusFs;
 use crate::blend::fillet_tangent_rollover::planar_section;
+use crate::curve::curve::CurveKind;
 use crate::error::blend::CornerShape;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::intersect::point_class::PointClassType;
@@ -78,17 +79,41 @@ fn tangent_end_extension_sides(
     let Some(trim) = eu1::uv_trim_curve_pointer(target, use_)? else {
         return Ok(&BoxSide::ALL);
     };
-    let Some(bounds) = trim.certified_bounding_box(k, &trim.natural_interval())? else {
-        return Ok(&BoxSide::ALL);
+    // A coordinate is constant only when its affine coefficient vanishes or
+    // both poles of a polynomial segment store that same coordinate.
+    let (constant_u, constant_v) = match trim.kind() {
+        CurveKind::Line(line) => {
+            let p = line.line_point();
+            let d = line.line_vector();
+            let scale = line.line_scale();
+            if ![p.x, p.y, d.x, d.y, scale].into_iter().all(f64::is_finite) || scale == 0.0 {
+                return Ok(&BoxSide::ALL);
+            }
+            ((d.x == 0.0).then_some(p.x), (d.y == 0.0).then_some(p.y))
+        }
+        CurveKind::BSpline(curve) if curve.degree()? == 1 => {
+            let [a, b] = curve.control_points()? else {
+                return Ok(&BoxSide::ALL);
+            };
+            if a.w != crate::nurbs::math::NOW
+                || b.w != crate::nurbs::math::NOW
+                || ![a.x, a.y, b.x, b.y].into_iter().all(f64::is_finite)
+            {
+                return Ok(&BoxSide::ALL);
+            }
+            ((a.x == b.x).then_some(a.x), (a.y == b.y).then_some(a.y))
+        }
+        _ => return Ok(&BoxSide::ALL),
     };
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let (lo, hi) = (bounds.min(), bounds.max());
-    if lo.x < hi.x && lo.y == hi.y && (lo.y == domain.min().y || lo.y == domain.max().y) {
-        Ok(&[BoxSide::UMin, BoxSide::UMax])
-    } else if lo.y < hi.y && lo.x == hi.x && (lo.x == domain.min().x || lo.x == domain.max().x) {
-        Ok(&[BoxSide::VMin, BoxSide::VMax])
-    } else {
-        Ok(&BoxSide::ALL)
+    match (constant_u, constant_v) {
+        (None, Some(v)) if v == domain.min().y || v == domain.max().y => {
+            Ok(&[BoxSide::UMin, BoxSide::UMax])
+        }
+        (Some(u), None) if u == domain.min().x || u == domain.max().x => {
+            Ok(&[BoxSide::VMin, BoxSide::VMax])
+        }
+        _ => Ok(&BoxSide::ALL),
     }
 }
 
