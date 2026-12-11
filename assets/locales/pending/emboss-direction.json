@@ -7,7 +7,7 @@
     "ui.emboss_direction_help": "Which way each profile is raised: pushed straight along the sketch's normal, or laid on the face and raised along its normal.",
     "ui.emboss_normal_to_sketch_help": "Each profile is pushed straight down the sketch's normal onto the face. Its walls stay parallel to that normal, on a cylinder too.",
     "ui.emboss_normal_to_face_help": "Each profile is laid on the face, keeping its size, and raised along the face's normal. On a cylinder it wraps round, its walls radial.",
-    "ui.emboss_direction_unset": "Made before Direction existed, this emboss is built as it always was. Choose a card to change it."
+    "ui.emboss_direction_unset": "No card chosen: built as before Direction (a sketch touching a cylinder wraps round it). Choose a card to set the direction."
   },
   "ar": {
     "ui.emboss_direction": "الاتجاه",
@@ -17,7 +17,7 @@
     "ui.emboss_direction_help": "اتجاه رفع كل مقطع: يُدفع مباشرة على طول عمودي الرسم، أو يُوضع على الوجه ويُرفع على طول عموديه.",
     "ui.emboss_normal_to_sketch_help": "يُدفع كل مقطع مباشرة على طول عمودي الرسم نحو الوجه. تبقى جدرانه موازية لذلك العمودي، حتى على الأسطوانة.",
     "ui.emboss_normal_to_face_help": "يُوضع كل مقطع على الوجه محتفظًا بحجمه ويُرفع على طول عمودي الوجه. على الأسطوانة يلتف حولها وجدرانه نصف قطرية.",
-    "ui.emboss_direction_unset": "صُنع هذا النقش قبل وجود «الاتجاه»، فيُبنى كما كان دائمًا. اختر بطاقة لتغييره."
+    "ui.emboss_direction_unset": "لم تُختر بطاقة: يُبنى كما قبل «الاتجاه» (الرسم الملامس لأسطوانة يلتف حولها). اختر بطاقة لتحديد الاتجاه."
   },
   "de": {
     "ui.emboss_direction": "Richtung",
@@ -27,7 +27,7 @@
     "ui.emboss_direction_help": "Wie jedes Profil angehoben wird: gerade entlang der Skizzennormalen geschoben oder auf die Fläche gelegt und entlang ihrer Normalen angehoben.",
     "ui.emboss_normal_to_sketch_help": "Jedes Profil wird gerade entlang der Skizzennormalen auf die Fläche geschoben. Seine Wände bleiben parallel zu dieser Normalen, auch auf einem Zylinder.",
     "ui.emboss_normal_to_face_help": "Jedes Profil wird in seiner Größe auf die Fläche gelegt und entlang der Flächennormalen angehoben. Auf einem Zylinder wickelt es sich herum, die Wände radial.",
-    "ui.emboss_direction_unset": "Diese Prägung entstand vor der Richtung und wird wie immer gebaut. Wählen Sie eine Karte, um sie zu ändern."
+    "ui.emboss_direction_unset": "Keine Karte gewählt: gebaut wie vor der Richtung (eine Skizze, die einen Zylinder berührt, wird herumgewickelt). Wählen Sie eine Karte, um die Richtung festzulegen."
   },
   "he": {
     "ui.emboss_direction": "כיוון",
@@ -37,7 +37,7 @@
     "ui.emboss_direction_help": "כיצד כל פרופיל מורם: נדחף ישר לאורך הנורמל של הסקיצה, או מונח על הפאה ומורם לאורך הנורמל שלה.",
     "ui.emboss_normal_to_sketch_help": "כל פרופיל נדחף ישר לאורך הנורמל של הסקיצה אל הפאה. דפנותיו נשארות מקבילות לנורמל, גם על גליל.",
     "ui.emboss_normal_to_face_help": "כל פרופיל מונח על הפאה בגודלו ומורם לאורך הנורמל של הפאה. על גליל הוא נכרך סביבו, ודפנותיו רדיאליות.",
-    "ui.emboss_direction_unset": "הבלטה זו נוצרה לפני שהיה כיוון, והיא נבנית כפי שנבנתה תמיד. בחרו כרטיס כדי לשנות."
+    "ui.emboss_direction_unset": "לא נבחר כרטיס: נבנה כמו לפני הכיוון (סקיצה הנוגעת בגליל נכרכת סביבו). בחרו כרטיס כדי לקבוע את הכיוון."
   },
   "ja": {
     "ui.emboss_direction": "方向",
@@ -47,7 +47,7 @@
     "ui.emboss_direction_help": "各プロファイルの持ち上げ方: スケッチの法線に沿ってまっすぐ押し出すか、面に置いて面の法線に沿って持ち上げます。",
     "ui.emboss_normal_to_sketch_help": "各プロファイルをスケッチの法線に沿ってまっすぐ面へ押し出します。側壁は円柱上でもその法線と平行です。",
     "ui.emboss_normal_to_face_help": "各プロファイルを大きさを保って面に置き、面の法線に沿って持ち上げます。円柱では巻き付き、側壁は放射状になります。",
-    "ui.emboss_direction_unset": "このエンボスは方向の設定ができる前に作られたため、従来どおりに作成されます。変更するにはカードを選んでください。"
+    "ui.emboss_direction_unset": "カード未選択: 方向の設定ができる前と同じように作成されます（円柱に接するスケッチは巻き付きます）。方向を決めるにはカードを選んでください。"
   },
   "ko": {
     "ui.emboss_direction": "방향",
@@ -57,7 +57,7 @@
     "ui.emboss_direction_help": "각 프로파일을 올리는 방향: 스케치 법선을 따라 곧게 밀거나, 면에 얹어 면의 법선을 따라 올립니다.",
     "ui.emboss_normal_to_sketch_help": "각 프로파일을 스케치 법선을 따라 곧게 면으로 밉니다. 원통에서도 벽은 그 법선과 평행합니다.",
     "ui.emboss_normal_to_face_help": "각 프로파일을 크기를 유지한 채 면에 얹고 면의 법선을 따라 올립니다. 원통에서는 감기며 벽은 방사형입니다.",
-    "ui.emboss_direction_unset": "이 엠보싱은 방향 설정이 생기기 전에 만들어져 예전 방식대로 만들어집니다. 바꾸려면 카드를 고르세요."
+    "ui.emboss_direction_unset": "카드를 고르지 않음: 방향 설정 이전과 같이 만들어집니다(원통에 닿는 스케치는 감깁니다). 방향을 정하려면 카드를 고르세요."
   },
   "vi": {
     "ui.emboss_direction": "Hướng",
@@ -67,7 +67,7 @@
     "ui.emboss_direction_help": "Cách nâng mỗi biên dạng: đẩy thẳng theo pháp tuyến của phác thảo, hoặc đặt lên mặt và nâng theo pháp tuyến của mặt.",
     "ui.emboss_normal_to_sketch_help": "Mỗi biên dạng được đẩy thẳng theo pháp tuyến của phác thảo lên mặt. Các thành của nó song song với pháp tuyến đó, kể cả trên hình trụ.",
     "ui.emboss_normal_to_face_help": "Mỗi biên dạng được đặt lên mặt, giữ nguyên kích thước, và nâng theo pháp tuyến của mặt. Trên hình trụ nó quấn quanh, các thành hướng tâm.",
-    "ui.emboss_direction_unset": "Nổi này được tạo trước khi có Hướng nên được dựng như trước. Chọn một thẻ để thay đổi."
+    "ui.emboss_direction_unset": "Chưa chọn thẻ: dựng như trước khi có Hướng (phác thảo chạm hình trụ sẽ quấn quanh nó). Chọn một thẻ để đặt hướng."
   },
   "zh": {
     "ui.emboss_direction": "方向",
@@ -77,6 +77,6 @@
     "ui.emboss_direction_help": "每个轮廓的抬升方式：沿草图法向直接推出，或贴在面上并沿面的法向抬升。",
     "ui.emboss_normal_to_sketch_help": "每个轮廓沿草图法向直接推到面上。其侧壁与该法向平行，在圆柱上也是如此。",
     "ui.emboss_normal_to_face_help": "每个轮廓保持尺寸贴在面上，并沿面的法向抬升。在圆柱上会包裹，侧壁呈径向。",
-    "ui.emboss_direction_unset": "此浮雕创建于“方向”出现之前，按原来的方式构建。选择一张卡片即可更改。"
+    "ui.emboss_direction_unset": "未选择卡片：按“方向”出现之前的方式构建（与圆柱相切的草图会包裹圆柱）。选择一张卡片以设置方向。"
   }
 }

@@ -324,9 +324,9 @@ crate::dialog_descriptor::dialog_descriptors! {
             offset_x: String = String::new() => offset_x.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             offset_y: String = String::new() => offset_y.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             angle: String = String::new() => angle.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
-            // #21423: 0 Normal to sketch, 1 Normal to face, 2 none (saved before Direction: built
-            // as it always was, until a card is chosen).
-            direction: usize = 0 => match direction {
+            // #21423: 0 Normal to sketch, 1 Normal to face, 2 none: no card chosen (a new Emboss,
+            // or one saved before Direction), built as the Emboss always was until a card is chosen.
+            direction: usize = 2 => match direction {
                 Some(solidcraft_engine::doc::EmbossDirection::NormalToSketch) => 0,
                 Some(solidcraft_engine::doc::EmbossDirection::NormalToFace) => 1,
                 None => 2,

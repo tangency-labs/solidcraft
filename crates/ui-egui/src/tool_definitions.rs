@@ -52,7 +52,8 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             ]
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge } => {
-            // An Emboss saved before Direction (#21423) shows neither card until one is chosen.
+            // Until a card is chosen (a new Emboss, or one saved before Direction, #21423) neither
+            // is selected and the Emboss builds as it always did.
             let help = if *direction > 1 { tr!("ui.emboss_direction_unset") } else { tr!("ui.emboss_direction_help") };
             // The wrap the note tells of is Normal to face's, or that of an Emboss from before Direction.
             let wraps = *direction != 0;
