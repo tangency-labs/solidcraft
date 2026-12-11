@@ -301,8 +301,12 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
     assert_shallow_boss_fillet_refusal(&error);
 }
 
-// ---- the default fit's edge-contact round: a concave round taller than its wall ends on the
-// wall's top edge, tangent to the floor only (what `fit: keep_edge`, since removed, built) ----
+// ---- a concave round taller than its wall: alone in its fillet it carries the wall's plane on
+// and grows the top face to meet the round, as 0.54.0 built it; with other edges, under a top not
+// square to the wall, over an opening in the floor, and where the wall can't be carried on, it
+// ends on the wall's top edge, tangent to the floor only (the edge-contact round, what
+// `fit: keep_edge`, since removed, built); alone in its fillet, with a warning that names its
+// edge ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -330,11 +334,17 @@ fn edge_contact_section(r: f64, h: f64) -> f64 {
     r * c - (c * (r - h) + r * r * (c / r).det_asin()) / 2.0
 }
 
-/// What the ordinary round adds (the wall's plane carried on, the top face grown to meet it) per
+/// What the carried-on round adds (the wall's plane carried on, the top face grown to meet it) per
 /// edge and mm: the same region and the strip between the wall and the circle's top, (r - c) h.
 fn carried_on_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     edge_contact_section(r, h) + (r - c) * h
+}
+
+/// The last fillet's warning names the edge whose round rolls onto the wall's top edge.
+fn assert_rolled_warning(s: &Session) {
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("rolls onto the top edge of the wall beside it") && warning.contains("can't be carried on"), "{warning}");
 }
 
 /// A constant fillet of `edges` with the default fit, the picked edges only.
@@ -348,18 +358,45 @@ fn edge_contact_section_matches_the_issue_figures() {
     assert!((carried_on_section(1.25, 1.0) - 0.3332194).abs() < 1e-7);
 }
 
-/// A single wall, the radius just over its height and well over it.
+/// A single wall, the radius just over its height and well over it: the round is tangent to the
+/// floor and to the wall's plane carried on past its top, and the top face grows to meet it.
 #[test]
-fn edge_contact_round_on_a_single_wall_adds_the_circle_section() {
+fn the_default_round_on_a_single_wall_carries_the_wall_on() {
     for r in [1.02, 1.25, 2.0, 5.0] {
         let mut s = rib_on_plate(1.0);
         run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
-        let want = 840.0 + 20.0 * edge_contact_section(r, 1.0);
+        let want = 840.0 + 20.0 * carried_on_section(r, 1.0);
         let got = volume(&mut s);
         assert!((got - want).abs() < 1e-6, "R {r}: {got} vs {want}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "R {r}");
         let state = s.model.state();
         assert!(state.body("Main").unwrap().body.validity().is_empty());
     }
+}
+
+/// `fillet-low-wall-0.54.0.sc`, saved by 0.54.0: a 40 x 24 x 5 plate with a step 15 long and 1
+/// high across it, the concave edge at the step's foot rounded 2. 0.54.0 carried the wall on:
+/// the round's axis at x = 17, z = 7, the step's top grown to x = 17 - a, a = sqrt(2r - 1). Its
+/// section (r - a) + r a - (a (r - 1) + r^2 asin(a / r)) / 2 along 24 adds 18.5191 to the
+/// part's 5,160 mm3. It opens with that shape.
+#[test]
+fn a_round_past_a_low_wall_saved_by_0_54_0_opens_with_its_shape() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-0.54.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+    let (r, a) = (2.0_f64, 3.0_f64.sqrt());
+    let want = 5160.0 + 24.0 * ((r - a) + r * a - (a * (r - 1.0) + r * r * (a / r).det_asin()) / 2.0);
+    assert!((want - 5178.5191).abs() < 1e-4, "{want}");
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    let faces = faces["faces"].as_array().unwrap();
+    let axis = faces.iter().filter(|f| f["surface_type"] == "cylinder").map(|f| &f["cylinder"]["origin"]).collect::<Vec<_>>();
+    assert!(axis.iter().any(|o| (o[0].as_f64().unwrap() - 17.0).abs() < 1e-9 && (o[2].as_f64().unwrap() - 7.0).abs() < 1e-9), "{axis:?}");
+    let z = |v: &serde_json::Value, want: f64| v[2].as_f64().is_some_and(|z| (z - want).abs() < 1e-9);
+    let top = faces.iter().filter(|f| z(&f["plane_normal"], 1.0) && z(&f["centroid"], 6.0)).map(|f| f["area"].as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(matches!(top.as_slice(), [area] if (area - 24.0 * (17.0 - a)).abs() < 1e-6), "{top:?}");
 }
 
 /// Both edges of a rib in one fillet are
@@ -468,7 +505,9 @@ fn edge_contact_round_under_a_curved_top_face() {
 /// walls, its ends on the ring's own cylinders. The round on one wall is cut by those cylinders:
 /// at a distance x from the wall's plane, which passes through the ring's axis, the ring is
 /// sqrt(14^2 - x^2) - sqrt(13^2 - x^2) long, so the round adds the integral over its section
-/// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length.
+/// (x from 0 to c - sqrt(r^2 - (r - z)^2) at height z) of that length. The wall can't be carried
+/// on past ends that are not flat, so the round stays rolled onto its top edge, and the fillet's
+/// warning names the edge.
 #[test]
 fn edge_contact_round_between_curved_ends() {
     let (r, h) = (1.02_f64, 1.0_f64);
@@ -504,6 +543,7 @@ fn edge_contact_round_between_curved_ends() {
         / n as f64;
     let got = volume(&mut s) - joined;
     assert!((got - added).abs() < 1e-5, "{got} vs {added}");
+    assert_rolled_warning(&s);
     let state = s.model.state();
     assert!(state.body("Main").unwrap().body.validity().is_empty());
 }
@@ -557,6 +597,7 @@ fn edge_contact_round_is_cut_by_a_hole_in_the_floor() {
         let want = 20.0 * edge_contact_section(r, h) - lost;
         assert!((added - want).abs() < 2e-3, "R {r}: {added} vs {want}");
         assert!(added < 20.0 * edge_contact_section(r, h) - 1e-3, "R {r}: the hole is bridged");
+        assert_rolled_warning(&s);
     }
 }
 
@@ -574,6 +615,7 @@ fn edge_contact_round_is_cut_by_a_slot_and_a_partial_hole() {
     run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
     let want = 20.0 * edge_contact_section(r, h) - 2.0 * section_between(r, h, 0.2, c);
     assert!((volume(&mut s) - before - want).abs() < 2e-3, "{} vs {want}", volume(&mut s) - before);
+    assert_rolled_warning(&s);
     // A slot from x = 1.5 (0.5 from the wall) takes the section beyond 0.5 over its 2 mm.
     let mut s = rib_on_plate(h);
     cut_through(&mut s, |s| {
@@ -648,7 +690,8 @@ fn leaning_edge_contact_section(r: f64, h: f64, theta: f64) -> f64 {
 }
 
 /// just below the threshold on a wall leaning back, part of the edge-contact round stands over
-/// the wall's foot, beyond the floor's outline; the wall bounds it, not the floor.
+/// the wall's foot, beyond the floor's outline; the wall bounds it, not the floor. The wall can't
+/// be carried on past a top that is not square to it, so the fillet's warning names the edge.
 #[test]
 fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
     let r = 2.0_f64;
@@ -659,6 +702,7 @@ fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
         let want = 20.0 * leaning_edge_contact_section(r, h, theta);
         let got = volume(&mut s) - before;
         assert!((got - want).abs() < 2e-3, "{theta} deg: {got} vs {want}");
+        assert_rolled_warning(&s);
     }
 }
 

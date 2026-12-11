@@ -355,6 +355,95 @@ pub fn carry_on<O: CarryOnOps>(
     first.map_or(Ok(None), Err)
 }
 
+/// A round of one straight concave edge whose contact line runs past the far edge of `wall`, a
+/// flat face of the edge lower than that line, with the faces beyond that edge square to it:
+/// the round tangent to both faces, as if the wall went on. `blend` of the edge on `body` with
+/// the wall carried on past its top as a slab (between the slab's ends, from `top`, the far
+/// edge's line, `reach` further across and `reach` deep behind the wall's plane), and of that,
+/// what lies between the slab's ends from `top` to `reach` past the edge's line and within
+/// `reach` of the wall's plane: `body` there and what the round adds. The slab lies past the
+/// top, so none of it is kept. `reach` is past the round's contact lines, so what the round adds
+/// lies within it; `body` is any part of the body the application asked for that holds all the
+/// round reaches (or all of it): joined to that body, this adds the round, as far as the wall's
+/// top. `Ok(None)` where the blend fails on the body with the wall carried on, or rolls off the
+/// other face.
+///
+/// # Errors
+/// A `top` not finite or not on the wall's side of the edge's line, a `reach` not finite and
+/// positive; the step that failed after the blend built.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "region bounds `reach` past the top and the edge: bounds ops chooses, not geometry"
+)]
+pub fn carried_wall_fill<O: CarryOnOps>(
+    ops: &O,
+    body: &O::Body,
+    wall: &CarriedFace,
+    top: f64,
+    reach: f64,
+    blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
+) -> Result<Option<O::Body>, StepFailure<O::Error>> {
+    let on_the_wall = (top < 0.0 && wall.other_side > 0.0) || (top > 0.0 && wall.other_side < 0.0);
+    if !(top.is_finite() && on_the_wall && reach.is_finite() && reach > 0.0) {
+        return Err(StepFailure {
+            what: "measuring the wall's top",
+            cause: StepCause::Kernel(crate::Error::Argument),
+        });
+    }
+    let plane = Plane {
+        origin: v(wall.origin),
+        x: v(wall.along),
+        y: v(wall.across),
+    };
+    let prism = |what: &'static str,
+                 across: [f64; 2],
+                 from: f64,
+                 to: f64|
+     -> Result<O::Body, StepFailure<O::Error>> {
+        let [a, b] = across;
+        let region = Region2 {
+            outer: polygon(&wall.band(a.min(b), a.max(b))),
+            holes: vec![],
+        };
+        ops.extrude(&plane, &[region], from, to)
+            .map_err(failed(what))?
+            .into_iter()
+            .next()
+            .ok_or_else(nothing(what))
+    };
+    let slab = prism(
+        "building the slab that carries the wall on",
+        [top, top - wall.other_side * reach],
+        -reach,
+        0.0,
+    )?;
+    let what = "joining the slab to the body";
+    let carried = ops
+        .boolean(body, &slab, CarryOnBool::Union)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))?;
+    let Ok(rounded) = blend(&carried) else {
+        return Ok(None);
+    };
+    if ops
+        .rolled_off_other_face(wall, &carried, &rounded)
+        .map_err(failed("checking the rolled face"))?
+    {
+        return Ok(None);
+    }
+    let keep = prism(
+        "building the region below the wall's top",
+        [wall.other_side * reach, top],
+        -reach,
+        reach,
+    )?;
+    let what = "keeping the blended body below the wall's top";
+    ops.boolean(&rounded, &keep, CarryOnBool::Intersect)
+        .map_err(failed(what))?
+        .ok_or_else(nothing(what))
+        .map(Some)
+}
+
 /// A concave chamfer whose leg along the walls would stand proud of the outside surface past
 /// the walls' rims, built with the walls carried on (`plan`, as
 /// [`super::fill_past_rim_ordered`] measures it): the groove filled, the box past the outside

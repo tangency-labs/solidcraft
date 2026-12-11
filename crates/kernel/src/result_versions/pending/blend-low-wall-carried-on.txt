@@ -1,0 +1,1 @@
+blend: a round past a wall lower than its contact line carries the wall on and grows its top to meet the round, as 0.54.0 built it (#27370)

@@ -107,7 +107,8 @@ mod exact_round;
 mod rim_cone;
 mod room;
 pub use carry_on::{
-    carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause, StepFailure,
+    carried_wall_fill, carry_on, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
+    StepFailure,
 };
 pub use rim_cone::chamfer_end_by_cone;
 pub use room::{band_room, BandRoom, EndRoom, Room};
@@ -6022,6 +6023,15 @@ impl CarriedFace {
         )
         .map_err(|_| Error::Argument)
     }
+
+    /// The outline between the slab's two ends from `from` to `to` across the edge, in
+    /// (`along`, `across`) from `origin`, listed as [`Self::outline`] is: each end along the
+    /// trace of the face that ends the round there (the kernel's
+    /// [`solidcore::blend::carried_face::band`]).
+    #[must_use]
+    pub fn band(&self, from: f64, to: f64) -> [[f64; 2]; 4] {
+        solidcore::blend::carried_face::band(self.length, self.ends, from, to)
+    }
 }
 
 /// The flat faces of `body`'s edge at index `edge` that a round of radius `radius` can be
@@ -6093,23 +6103,245 @@ fn carried_face_indices(
     let face_order = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
     let mut out = Vec::new();
     for c in found {
-        let Some(face) = face_order.iter().position(|&g| g == c.face) else {
+        let Some(c) = carried_face_of(&c, face_order) else {
             return Ok(Err(Error::Exception));
         };
-        out.push(CarriedFace {
-            face,
-            origin: [c.origin.x, c.origin.y, c.origin.z],
-            along: [c.along.x, c.along.y, c.along.z],
-            across: [c.across.x, c.across.y, c.across.z],
-            outline: c.outline,
-            length: c.length,
-            ends: c.ends,
-            depth: c.depth,
-            reach: c.reach,
-            other_side: c.other_side,
-        });
+        out.push(c);
     }
     Ok(Ok(out))
+}
+
+/// The kernel's carried face `c` with its face by index in `faces`; `None` for a face not in
+/// the list.
+fn carried_face_of(
+    c: &solidcore::blend::carried_face::CarriedFace,
+    faces: &[FaceId],
+) -> Option<CarriedFace> {
+    Some(CarriedFace {
+        face: faces.iter().position(|&g| g == c.face)?,
+        origin: xyz(c.origin),
+        along: xyz(c.along),
+        across: xyz(c.across),
+        outline: c.outline,
+        length: c.length,
+        ends: c.ends,
+        depth: c.depth,
+        reach: c.reach,
+        other_side: c.other_side,
+    })
+}
+
+fn xyz(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+fn vector([x, y, z]: [f64; 3]) -> Vec3 {
+    Vec3::new(x, y, z)
+}
+
+/// A flat face of a straight concave edge lower than the contact line of a round of the edge
+/// on it, decided before any round is built (the kernel's
+/// [`solidcore::blend::carried_face::short_wall`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShortWall {
+    /// The wall, by index in the body's faces.
+    pub wall: usize,
+    /// The wall's outward unit normal.
+    pub normal: [f64; 3],
+    /// The ends of the wall's far edge.
+    pub far: [[f64; 3]; 2],
+    /// How far from the edge the round's contact lines lie.
+    pub contact: f64,
+    /// Whether the round can be carried on past the wall.
+    pub carry: bool,
+    /// The body's length tolerance.
+    pub tol: f64,
+    /// The box that holds all the round reaches: the prism of `outline` in the frame
+    /// (`origin`, `x`, `y`) from `depth[0]` to `depth[1]` along `x` × `y`.
+    pub near: NearBox,
+}
+
+/// A box about a short wall's edge ([`ShortWall::near`], the kernel's
+/// [`solidcore::blend::carried_face::NearBox`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NearBox {
+    /// The frame's origin, the edge's start.
+    pub origin: [f64; 3],
+    /// The edge's unit direction.
+    pub x: [f64; 3],
+    /// The unit direction into the wall, square to the edge.
+    pub y: [f64; 3],
+    /// The box's outline in (`x`, `y`) from `origin`.
+    pub outline: [[f64; 2]; 4],
+    /// The box's extent along `x` × `y`.
+    pub depth: [f64; 2],
+    /// How far the box reaches from the edge.
+    pub reach: f64,
+    /// How far a fill carried on within the box reaches ([`carried_wall_fill`]'s `reach`).
+    pub fill_reach: f64,
+}
+
+/// The wall beside `body`'s edge at index `edge` that a round of radius `radius` would roll off
+/// onto its far edge (the kernel's [`solidcore::blend::carried_face::short_wall`]); `None`
+/// where there is none.
+///
+/// # Errors
+/// [`Error::Argument`] for a radius out of range or an edge index past the list; the kernel's
+/// errors.
+pub fn short_wall(body: &Body, edge: usize, radius: f64) -> Result<Option<ShortWall>> {
+    short_wall_impl(body, None, edge, radius)
+}
+
+/// [`short_wall`] with the edge and the wall indexed by `order`.
+///
+/// # Errors
+/// As [`short_wall`] and [`Body::copy_with_order`].
+pub fn short_wall_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+) -> Result<Option<ShortWall>> {
+    short_wall_impl(body, Some(order), edge, radius)
+}
+
+fn short_wall_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    radius: f64,
+) -> Result<Option<ShortWall>> {
+    if !size_ok(radius) {
+        return Err(Error::Argument);
+    }
+    let found = |k: &mut Kernel,
+                 b: &mut Brep,
+                 order: Option<&crate::Order>|
+     -> solidcore::Result<Result<Option<ShortWall>>> {
+        let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let Some(&e) = edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        if !b.edge_list().contains(&e) {
+            return Ok(Err(Error::Argument));
+        }
+        let Some(w) = solidcore::blend::carried_face::short_wall(k, b, e, radius)? else {
+            return Ok(Ok(None));
+        };
+        let faces = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
+        let Some(wall) = faces.iter().position(|&g| g == w.wall) else {
+            return Ok(Err(Error::Exception));
+        };
+        let n = w.near;
+        Ok(Ok(Some(ShortWall {
+            wall,
+            normal: xyz(w.normal),
+            far: [xyz(w.far[0]), xyz(w.far[1])],
+            contact: w.contact,
+            carry: w.carry,
+            tol: w.tol,
+            near: NearBox {
+                origin: xyz(n.origin),
+                x: xyz(n.x),
+                y: xyz(n.y),
+                outline: n.outline,
+                depth: n.depth,
+                reach: n.reach,
+                fill_reach: n.fill_reach,
+            },
+        })))
+    };
+    if let Some(order) = order {
+        let (copy, mapped) = body.copy_with_order(order)?;
+        return with_body("short_wall", &copy, |k, b| found(k, b, Some(&mapped)))?;
+    }
+    measure_body("short_wall", body, |k, b| found(k, b, None))?
+}
+
+/// The carried face of `body`'s edge at index `edge` that is `wall`'s, found on a part of the
+/// body that holds the wall whole, with the wall's top: how far across the edge its far edge
+/// lies (the kernel's [`solidcore::blend::carried_face::wall_carried_face`]). `None` where
+/// there is none, or the wall's far edge does not end on the slab's ends.
+///
+/// # Errors
+/// As [`carried_faces`].
+pub fn wall_carried_face(
+    body: &Body,
+    edge: usize,
+    radius: f64,
+    wall: &ShortWall,
+) -> Result<Option<(CarriedFace, f64)>> {
+    wall_carried_face_impl(body, None, edge, radius, wall)
+}
+
+/// [`wall_carried_face`] with the edge and the face indexed by `order`.
+///
+/// # Errors
+/// As [`carried_faces_ordered`].
+pub fn wall_carried_face_ordered(
+    body: &Body,
+    order: &crate::Order,
+    edge: usize,
+    radius: f64,
+    wall: &ShortWall,
+) -> Result<Option<(CarriedFace, f64)>> {
+    wall_carried_face_impl(body, Some(order), edge, radius, wall)
+}
+
+fn wall_carried_face_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edge: usize,
+    radius: f64,
+    wall: &ShortWall,
+) -> Result<Option<(CarriedFace, f64)>> {
+    if !size_ok(radius) {
+        return Err(Error::Argument);
+    }
+    let found = |k: &mut Kernel,
+                 b: &mut Brep,
+                 order: Option<&crate::Order>|
+     -> solidcore::Result<Result<Option<(CarriedFace, f64)>>> {
+        let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
+        let Some(&e) = edges.get(edge) else {
+            return Ok(Err(Error::Argument));
+        };
+        if !b.edge_list().contains(&e) {
+            return Ok(Err(Error::Argument));
+        }
+        let of_wall = (
+            vector(wall.normal),
+            [vector(wall.far[0]), vector(wall.far[1])],
+            wall.tol,
+        );
+        let Some((c, top)) =
+            solidcore::blend::carried_face::wall_carried_face(k, b, e, radius, of_wall)?
+        else {
+            return Ok(Ok(None));
+        };
+        let faces = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
+        Ok(carried_face_of(&c, faces)
+            .map(|c| Some((c, top)))
+            .ok_or(Error::Exception))
+    };
+    if let Some(order) = order {
+        let (copy, mapped) = body.copy_with_order(order)?;
+        return with_body("wall_carried_face", &copy, |k, b| {
+            found(k, b, Some(&mapped))
+        })?;
+    }
+    measure_body("wall_carried_face", body, |k, b| found(k, b, None))?
+}
+
+/// Whether a straight edge of `body` lies along the segment between `ends` (the kernel's
+/// [`solidcore::blend::carried_face::edge_along`]).
+///
+/// # Errors
+/// The kernel's errors.
+pub fn edge_along(body: &Body, ends: [[f64; 3]; 2]) -> Result<bool> {
+    measure_body("edge_along", body, |k, b| {
+        solidcore::blend::carried_face::edge_along(k, b, [vector(ends[0]), vector(ends[1])]).map(Ok)
+    })?
 }
 
 /// The solid inside the outside surface a concave chamfer fills up to, within a box (the

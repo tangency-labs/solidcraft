@@ -6022,14 +6022,86 @@ fn l_cut_by_a_slope(height: f64, [x0, z0]: [f64; 2], [x1, z1]: [f64; 2]) -> Body
     .unwrap()
 }
 
+/// A 40 x 24 x 5 plate with a step 15 long and 1 high across it (x from 0 to 15, z from 5 to
+/// 6). A round of 2 at the step's foot (x = 15, z = 5) has its contact lines 2 from the edge,
+/// past the step's top 1 up the wall: the wall is short, its far edge the step's top edge, and
+/// it can be carried on (the step's top is square to it, the floor clear to x = 40). The box
+/// about the edge reaches a quarter more than 2. The wall's slab ends where the wall does, and
+/// its top lies 1 across the edge on the wall's side. A round of 1, or 0.9, reaches no further
+/// than the wall's top: no short wall. A slot through the floor from x = 16 to 17 lies within
+/// the round's reach: the wall is short but can't be carried on. The step's top edge is an edge
+/// of the body; a line along the wall half way up is not.
+#[test]
+fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
+    all_fixes();
+    let bx = |k: &mut Kernel, lo: [f64; 3], size: [f64; 3]| {
+        create_box(k, Vec3::new(lo[0], lo[1], lo[2]), size[0], size[1], size[2])
+    };
+    let step = |slot: bool| {
+        built(|k| {
+            let plate = bx(k, [0.0; 3], [40.0, 24.0, 5.0])?;
+            let raised = bx(k, [0.0, 0.0, 5.0], [15.0, 24.0, 1.0])?;
+            let b = boolean_union(k, plate, raised)?;
+            if !slot {
+                return Ok(b);
+            }
+            let cut = bx(k, [16.0, 10.0, -1.0], [1.0, 4.0, 7.0])?;
+            boolean_difference(k, b, cut)
+        })
+    };
+    let b = step(false);
+    let foot = nearest_edge(&b, [15.0, 12.0, 5.0]);
+    let w = solidcore_ops::short_wall(&b, foot, 2.0).unwrap().unwrap();
+    assert!((w.contact - 2.0).abs() < 1e-9 && w.carry, "{w:?}");
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    assert!(
+        (v(w.normal) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-9,
+        "{w:?}"
+    );
+    let ends = [Vec3::new(15.0, 0.0, 6.0), Vec3::new(15.0, 24.0, 6.0)];
+    for p in ends {
+        assert!(w.far.iter().any(|q| (v(*q) - p).length() < 1e-9), "{w:?}");
+    }
+    let near = w.near;
+    assert!((near.reach - 2.5).abs() < 1e-3 && near.fill_reach == 2.0 * near.reach);
+    assert_eq!(near.depth, [-near.reach, near.reach]);
+    let past = near.reach * 3f64.sqrt();
+    assert!((near.outline[1][0] - near.outline[0][0] - (24.0 + 2.0 * past)).abs() < 1e-9);
+    let (c, top) = solidcore_ops::wall_carried_face(&b, foot, 2.0, &w)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c.face, w.wall);
+    assert!(
+        (top.abs() - 1.0).abs() < 1e-9 && top * c.other_side < 0.0,
+        "{top}"
+    );
+    assert!(solidcore_ops::edge_along(&b, w.far).unwrap());
+    let half_way = [[15.0, 0.0, 5.5], [15.0, 24.0, 5.5]];
+    assert!(!solidcore_ops::edge_along(&b, half_way).unwrap());
+    for r in [1.0, 0.9] {
+        assert_eq!(
+            solidcore_ops::short_wall(&b, foot, r).unwrap(),
+            None,
+            "r {r}"
+        );
+    }
+    let slotted = step(true);
+    let foot = nearest_edge(&slotted, [15.0, 12.0, 5.0]);
+    let w = solidcore_ops::short_wall(&slotted, foot, 2.0)
+        .unwrap()
+        .unwrap();
+    assert!(!w.carry, "{w:?}");
+}
+
 /// The L above, 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge
 /// at (20, 20) now runs from the flat bottom to that plane, 20 up. The plane holds the normal
 /// of the edge's face y = 20 and not that of its face x = 20, so a round is carried on past
 /// the first only. Its slab's outline lies in y = 20 with two corners on the bottom and two
 /// on the sloped plane. The traces of the bottom and the plane cross at x = -60, 80 from the
 /// edge, on the side x falls: a round of 6 has its slab reach (6 + 80) / 2 = 43 that way, to
-/// x = -23 where the plane is 9.25 up, and the full reach the other way. A round of 81 has
-/// its contact line past the crossing and nothing to carry on.
+/// x = -23 where the plane is 9.25 up, and the full reach the other way. The band between
+/// those ends past the edge's line is the region past it. A round of 81 has its contact line
+/// past the crossing and nothing to carry on.
 ///
 /// Cut off instead by a plane that rises 2 for 1 (z = 2 x - 10, from x = 10 on), 63.4
 /// degrees from square to the edge, past the 60 the kernel takes, the edge carries nothing.
@@ -6070,6 +6142,12 @@ fn a_round_is_carried_on_between_a_flat_end_and_a_sloped_one() {
         );
     }
     assert!(matches!(c.past_edge(f64::NAN), Err(Error::Argument)));
+    // the band from the edge's line to 5 out on that side, between the same ends, is that region
+    let out = 5.0 * c.other_side;
+    assert_eq!(
+        c.band(out.min(0.0), out.max(0.0)),
+        c.past_edge(5.0).unwrap()
+    );
     assert_eq!(
         solidcore_ops::carried_faces(&b, inner, 79.0).unwrap().len(),
         1

@@ -7,9 +7,10 @@
 //! [`extrude`], [`extrude_whole_sides`], [`extrude_planar_regions`], [`extrude_tapered`],
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
-//! [`fillet`], [`fillet_removing`], [`fillet_each`], [`fillet_setback`], [`chamfer`],
-//! [`chamfer_sides`], [`chamfer_carrying_face`], [`chamfer_sides_carrying_face`]. Shells and
-//! face moves: [`shell`], [`thicken`], [`offset_faces`], [`transform_face`], [`draft`]. Splits
+//! [`fillet`], [`fillet_removing`], [`fillet_removing_rolled`], [`fillet_each`],
+//! [`fillet_setback`], [`chamfer`], [`chamfer_sides`], [`chamfer_carrying_face`],
+//! [`chamfer_sides_carrying_face`]. Shells and face moves: [`shell`], [`thicken`],
+//! [`offset_faces`], [`transform_face`], [`draft`]. Splits
 //! and trims: [`split_faces_with_map`], [`split_faces_where_crossed`], [`split_faces`],
 //! [`split_body`], [`split_body_by_faces`], [`split_body_by_sheet_where_it_cuts`], [`trim_keep`].
 //! Sweeps and lofts: [`sweep`], [`sweep_with`], [`sweep_whole_sides`], [`sweep_point_path_with`],
@@ -364,15 +365,28 @@ pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// # Errors
 /// As [`fillet`].
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    fillet_removing_rolled(body, edges, radius, turn).map(|(b, gone, _)| (b, gone))
+}
+
+/// [`fillet_removing`] with the picks whose rounds stay rolled onto the top edge of a wall lower
+/// than their contact line, tangent to the other face only, where carrying the wall on does not
+/// build (solidcore's [`solidcraft_kernel_solidcore::fillet_removing_rolled`]); a registered or a
+/// foreign kernel names none.
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
-        return made;
+        return made.map(|(b, gone)| (b, gone, Vec::new()));
     }
     #[cfg(feature = "backend-occt")]
     if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::fillet_removing(body, edges, radius, turn)) {
-        return made;
+        return made.map(|(b, gone)| (b, gone, Vec::new()));
     }
     match which(OpKind::Fillet) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Fillet.name(), || Solidcore.fillet_removing(body, edges, radius, turn)),
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Fillet.name(), || solidcraft_kernel_solidcore::fillet_removing_rolled(body, edges, radius, turn))
+        }
     }
 }
 
