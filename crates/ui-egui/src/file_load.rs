@@ -3362,6 +3362,70 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// A zip entry's size for the picker: bytes, KB or MB, one decimal past bytes.
+fn zip_entry_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < KB * KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (KB * KB) as f64)
+    }
+}
+
+fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(rx) = app.file_load.zip_read.take() {
+        match rx.try_recv() {
+            Ok(Ok((mut request, entries))) => {
+                if entries.len() == 1 {
+                    if let Some(entry) = entries.first() {
+                        request.options.insert("entry".into(), json!(entry.name));
+                        if let Err(e) = begin_request(app, request) {
+                            app.set_status(e, true);
+                        }
+                    }
+                } else {
+                    app.file_load.zip_pick = Some((request, entries, 0));
+                }
+            }
+            Ok(Err(e)) => app.set_status(e, true),
+            Err(TryRecvError::Empty) => {
+                app.file_load.zip_read = Some(rx);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => app.set_status(app.tr("ui.open_zip.stopped"), true),
+        }
+    }
+    let Some((mut request, entries, mut selected)) = app.file_load.zip_pick.take() else {
+        return;
+    };
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("open_zip"), "import", app.tr("ui.open_zip.title"))
+        .actions(app.tr("ui.open"), app.tr("ui.cancel"), None)
+        .show(ctx, entries.get(selected).is_some(), |ui| {
+            for (index, entry) in entries.iter().enumerate() {
+                let label = format!("{} · {} · {}", entry.name, zip_entry_size(entry.size), entry.format.to_uppercase());
+                let response = ui_kit::list_picker(ui, &format!("open_zip:{index}"), &label, selected == index);
+                crate::scenario::publish_handle(&format!("open_zip:{index}"), response.rect.center());
+                if response.clicked() {
+                    selected = index;
+                }
+            }
+        });
+    match action {
+        ui_kit::Action::Ok => {
+            if let Some(entry) = entries.get(selected) {
+                request.options.insert("entry".into(), json!(entry.name));
+                if let Err(e) = begin_request(app, request) {
+                    app.set_status(e, true);
+                }
+            }
+        }
+        ui_kit::Action::None if !closed => app.file_load.zip_pick = Some((request, entries, selected)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -5604,69 +5668,5 @@ M30
 
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
-/// A zip entry's size for the picker: bytes, KB or MB, one decimal past bytes.
-fn zip_entry_size(bytes: u64) -> String {
-    const KB: u64 = 1024;
-    if bytes < KB {
-        format!("{bytes} B")
-    } else if bytes < KB * KB {
-        format!("{:.1} KB", bytes as f64 / KB as f64)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (KB * KB) as f64)
-    }
-}
-
-fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(rx) = app.file_load.zip_read.take() {
-        match rx.try_recv() {
-            Ok(Ok((mut request, entries))) => {
-                if entries.len() == 1 {
-                    if let Some(entry) = entries.first() {
-                        request.options.insert("entry".into(), json!(entry.name));
-                        if let Err(e) = begin_request(app, request) {
-                            app.set_status(e, true);
-                        }
-                    }
-                } else {
-                    app.file_load.zip_pick = Some((request, entries, 0));
-                }
-            }
-            Ok(Err(e)) => app.set_status(e, true),
-            Err(TryRecvError::Empty) => {
-                app.file_load.zip_read = Some(rx);
-                ctx.request_repaint();
-            }
-            Err(TryRecvError::Disconnected) => app.set_status(app.tr("ui.open_zip.stopped"), true),
-        }
-    }
-    let Some((mut request, entries, mut selected)) = app.file_load.zip_pick.take() else {
-        return;
-    };
-    let (closed, action) = ui_kit::Window::new(egui::Id::unique("open_zip"), "import", app.tr("ui.open_zip.title"))
-        .actions(app.tr("ui.open"), app.tr("ui.cancel"), None)
-        .show(ctx, entries.get(selected).is_some(), |ui| {
-            for (index, entry) in entries.iter().enumerate() {
-                let label = format!("{} · {} · {}", entry.name, zip_entry_size(entry.size), entry.format.to_uppercase());
-                let response = ui_kit::list_picker(ui, &format!("open_zip:{index}"), &label, selected == index);
-                crate::scenario::publish_handle(&format!("open_zip:{index}"), response.rect.center());
-                if response.clicked() {
-                    selected = index;
-                }
-            }
-        });
-    match action {
-        ui_kit::Action::Ok => {
-            if let Some(entry) = entries.get(selected) {
-                request.options.insert("entry".into(), json!(entry.name));
-                if let Err(e) = begin_request(app, request) {
-                    app.set_status(e, true);
-                }
-            }
-        }
-        ui_kit::Action::None if !closed => app.file_load.zip_pick = Some((request, entries, selected)),
-        _ => {}
     }
 }
