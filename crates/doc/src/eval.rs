@@ -27527,6 +27527,20 @@ fn hole_threads(
         if pipe && walls.is_empty() {
             return Err(DocError::Invalid("no cylindrical pipe-thread wall remains".into()));
         }
+        // No wall of the drill's radius on the hole's axis: the thread is tried at a point
+        // where the wall would be, and where no cylinder is there either, the refusal says
+        // that the hole left no wall, not only that no cylinder is at a point nobody picked
+        // (#3130: an M5 hole in a part narrower than its drill).
+        let guessed = walls.is_empty();
+        let on_wall = |st: &ModelState, wall: Vec3, ask: &thread::ThreadAsk| {
+            thread_on(st, id, wall, ask).map_err(|e| match e {
+                DocError::Invalid(why) if guessed && why == thread::NO_CYLINDER => DocError::Invalid(format!(
+                    "the hole leaves no wall to thread: no Ø{} mm cylindrical wall is left around it, as when the part is narrower than the drill there",
+                    show_mm(2.0 * r)
+                )),
+                other => other,
+            })
+        };
         // A pipe thread is one taper from the entry: its first wall only.
         let walls: Vec<(f64, f64, Vec3)> = match walls.first() {
             None => vec![(0.0, f64::INFINITY, p + dir.any_perp() * r + dir * (r * 0.5))],
@@ -27563,7 +27577,7 @@ fn hole_threads(
                 // A piece past the first starts at its end nearest the entry.
                 let from = if on.is_empty() { p } else { p + dir * *lo };
                 let ask = thread::ThreadAsk { modeled: true, extent, from: Some(from), ease_out: ease, ..ask };
-                on.push(thread_on(st, id, *wall, &ask)?);
+                on.push(on_wall(st, *wall, &ask)?);
             }
             return Ok(Tapped::Cut(on));
         }
@@ -27572,7 +27586,7 @@ fn hole_threads(
             if stop.is_some_and(|s| s <= *lo) {
                 break;
             }
-            threads.push(thread_on(st, id, *wall, &ask)?.info);
+            threads.push(on_wall(st, *wall, &ask)?.info);
         }
         if let Some(depth) = thread_depth {
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));

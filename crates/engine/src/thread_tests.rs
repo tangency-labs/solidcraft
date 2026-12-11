@@ -6187,3 +6187,33 @@ fn m8_thread_below_a_screw_head_keeps_the_head_whole() {
         assert!((exact_volume(&s, "Screw") - want).abs() < 1e-6, "the head must remain whole: {length:?}");
     }
 }
+
+/// #3130: an M5 tapped hole (its Ø4.2 drill) in the middle of the top of a 1 or 2 mm cube, whose
+/// corners lie 0.71 and 1.41 from the hole's axis, inside the drill's radius 2.1, would remove the
+/// whole block and leave no wall to thread. It is
+/// refused with that, not with "no cylindrical face there to thread" at a point nobody picked,
+/// for a modelled and a cosmetic thread alike, and the block is left as it was. In a block wide
+/// enough for the drill the same hole is threaded.
+#[test]
+fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
+    for modeled in [true, false] {
+        for (side, fits) in [(1.0_f64, false), (2.0, false), (10.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": side, "width": side, "height": side, "base": [0, 0, 0], "body_name": "Body1"}));
+            let hole =
+                json!({"diameter": "4.2 mm", "position": [side / 2.0, side / 2.0, side], "thread": "M5", "type": "drilled", "modeled": modeled});
+            let result = s.execute("solid.hole", &hole);
+            let what = format!("a {side} mm block, modelled {modeled}");
+            if fits {
+                assert!(result.is_ok(), "{what}: {result:?}");
+                continue;
+            }
+            let error = result.expect_err(&what).to_string();
+            assert!(error.contains("the hole leaves no wall to thread: no Ø4.2 mm cylindrical wall is left around it"), "{what}: {error}");
+            let block = s.model.state().body("Body1").map(|b| b.body.validity().is_empty());
+            assert_eq!(block, Some(true), "{what}: the block is kept");
+            let cube = side * side * side;
+            assert!((volume(&mut s, "Body1") - cube).abs() < 1e-6 * cube, "{what}");
+        }
+    }
+}
