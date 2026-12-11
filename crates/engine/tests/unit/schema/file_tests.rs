@@ -592,6 +592,16 @@ fn export_replies_match_the_output_schema() {
             "skipped": ["BrokenBody"]
         });
         assert!(conforms(schema, schema, &reply_with_skipped));
+        // #24613: a STEP export with modelled threads says how many it modelled, and the schema
+        // declares that key (it accepts undeclared keys, so conforming alone would not show it).
+        let reply_with_threads = json!({
+            "path": at("n.step"),
+            "bytes": 2048,
+            "format": "Step",
+            "modelled_threads": 2
+        });
+        assert!(conforms(schema, schema, &reply_with_threads), "{reply_with_threads} doesn't match {schema}");
+        assert!(schema.to_string().contains("\"modelled_threads\""), "the export reply declares modelled_threads: {schema}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
