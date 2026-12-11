@@ -106,6 +106,7 @@
 use crate::error::boolean::BooleanStage;
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
+use crate::geom::tol::are_parallel;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{
     ClassGeometry, ClassObject, PointClassType, PointClassification,
@@ -114,14 +115,16 @@ use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::query::api_queries::curve_closest_point;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, FaceId, VertexId};
 use crate::EntityRef;
 
 use super::coincident_strip::FacePairIntersection;
+use super::p1::can_imprint;
 
 const OP: &str = "boolean::topology_intersector::duplicate_edge_run::drop_duplicate_edge_runs";
 const OP_MERGE: &str =
     "boolean::topology_intersector::duplicate_edge_run::merge_runs_read_on_neighbour_edges";
+const OP_SPUR: &str = "boolean::topology_intersector::duplicate_edge_run::drop_grazing_edge_spurs";
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
 pub(super) fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
@@ -580,4 +583,286 @@ pub(super) fn merge_runs_read_on_neighbour_edges<O: ClassObject>(
         }
     }
     Ok(merged)
+}
+
+/// The face a classification object names, with its B-rep.
+fn face_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, FaceId)> {
+    match g.topology_entity(o)? {
+        (b, EntityRef::Face(f)) => Some((b, f)),
+        _ => None,
+    }
+}
+
+/// Whether `c` (at parameter `t_c`) is tangent to edge `e` of `b` at vertex `v` (`are_parallel`).
+fn tangent_to_edge_at_vertex(
+    k: &Kernel,
+    c: &crate::curve::curve::Curve,
+    t_c: f64,
+    b: &Brep,
+    e: EdgeId,
+    v: VertexId,
+) -> Result<bool> {
+    let Ok(rec) = b.edge(e) else {
+        return Ok(false);
+    };
+    let Some(e_curve) = rec.curve.as_ref() else {
+        return Ok(false);
+    };
+    let v_pt = match b.vertex(v) {
+        Ok(vr) => vr.point,
+        Err(_) => return Ok(false),
+    };
+    let p_min = e_curve.evaluate_point(k, rec.interval.min())?;
+    let p_max = e_curve.evaluate_point(k, rec.interval.max())?;
+    let t_e = if p_min.distance(v_pt) <= p_max.distance(v_pt) {
+        rec.interval.min()
+    } else {
+        rec.interval.max()
+    };
+    let dc = c.evaluate(k, t_c, 1, true, true)?;
+    let de = e_curve.evaluate(k, t_e, 1, true, true)?;
+    let (Some(&tc), Some(&te)) = (dc.get(1), de.get(1)) else {
+        return Ok(false);
+    };
+    Ok(are_parallel(tc, te, None))
+}
+
+/// Drops, in each non-coincident face pair `(F1, F2)`, a tangential grazing stub along a
+/// boundary edge `E` of one face (`F_e`) that enters `E`'s zone tolerance from outside `F_e`
+/// (`Unknown`) right before an end vertex `V` of `E`, when `E`'s other faces `Z` have no
+/// curve along `E` against the opposite face `F_f` and no other curve interval in the
+/// intersection meets the stub's free interior end `P`.
+///
+/// The exact contact at `V` is preserved by adding `V`'s 3D point to the pair's single-point
+/// intersections (if not already covered).
+///
+/// # Errors
+///
+/// Cancellation; mismatched classification lengths; curve evaluation and topology errors.
+pub(super) fn drop_grazing_edge_spurs<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    intersections: &mut [FacePairIntersection<O>],
+) -> Result<usize> {
+    // Collect drops as (pair_idx, curve_idx, ivl_idx, v_pt_to_keep).
+    let mut drops: Vec<(usize, usize, usize, Point3)> = Vec::new();
+    for (pi, (f1, f2, are_coincident, fi, _)) in intersections.iter().enumerate() {
+        if *are_coincident {
+            continue;
+        }
+        for (ci, (c1, c2)) in fi.cc1.iter().zip(fi.cc2.iter()).enumerate() {
+            if c1.size() != c2.size() {
+                return Err(SolidError::boolean_defect(
+                    OP_SPUR,
+                    BooleanStage::Intersect,
+                    "the two classifications of one curve differ in length, though the \
+                     intersection homogenizes them first",
+                ));
+            }
+            for ll in 0..c1.size() {
+                k.check_cancelled(OP_SPUR)?;
+                let mut found_v_pt: Option<Point3> = None;
+                for (e_is_1, (on_e, on_f), (fe_handle, ff_handle)) in
+                    [(true, (c1, c2), (*f1, *f2)), (false, (c2, c1), (*f2, *f1))]
+                {
+                    let ivl_e = on_e.at(ll)?;
+                    let ivl_f = on_f.at(ll)?;
+                    if !can_imprint(ivl_f.mid.point_class()) {
+                        continue;
+                    }
+                    let Some(ends) = partial_edge_run(g, ivl_e) else {
+                        continue;
+                    };
+                    let (b_e, eid, v1, v2) = ends;
+                    let start_v = (ivl_e.start.point_class() == PointClassType::Vertex)
+                        .then(|| ivl_e.start.object().and_then(|o| vertex_of(g, b_e, o)))
+                        .flatten()
+                        .filter(|&v| v == v1 || v == v2);
+                    let end_v = (ivl_e.end.point_class() == PointClassType::Vertex)
+                        .then(|| ivl_e.end.object().and_then(|o| vertex_of(g, b_e, o)))
+                        .flatten()
+                        .filter(|&v| v == v1 || v == v2);
+                    let (vertex, p_is_start, v_t, p_t) = match (start_v, end_v) {
+                        (Some(v), None)
+                            if ivl_e.end.point_class() == PointClassType::Edge
+                                && end_on_edge(
+                                    g,
+                                    ends,
+                                    ivl_e.end.point_class(),
+                                    ivl_e.end.object(),
+                                ) =>
+                        {
+                            (v, false, ivl_e.interval.min(), ivl_e.interval.max())
+                        }
+                        (None, Some(v))
+                            if ivl_e.start.point_class() == PointClassType::Edge
+                                && end_on_edge(
+                                    g,
+                                    ends,
+                                    ivl_e.start.point_class(),
+                                    ivl_e.start.object(),
+                                ) =>
+                        {
+                            (v, true, ivl_e.interval.max(), ivl_e.interval.min())
+                        }
+                        _ => continue,
+                    };
+                    // Adjacent interval across the free end `p_end` must leave `fe` outside.
+                    let adj_ll = if p_is_start {
+                        ll.checked_sub(1)
+                    } else {
+                        (ll + 1 < on_e.size()).then_some(ll + 1)
+                    };
+                    let Some(adj_ll) = adj_ll else {
+                        continue;
+                    };
+                    if on_e.at(adj_ll)?.mid.point_class() != PointClassType::Unknown {
+                        continue;
+                    }
+                    // The curve must meet `E` tangentially at `vertex`.
+                    let Some(curve) = on_e.curve().and_then(|h| g.curve(h)) else {
+                        continue;
+                    };
+                    if !tangent_to_edge_at_vertex(k, curve, v_t, b_e, eid, vertex)? {
+                        continue;
+                    }
+                    // `E` must be a non-seam manifold edge of `fe` with at least one other face `Z`.
+                    let Some((fe_brep, fe_id)) = face_of(g, fe_handle) else {
+                        continue;
+                    };
+                    if !core::ptr::eq(fe_brep, b_e) {
+                        continue;
+                    }
+                    let e_faces = edge::faces(b_e, eid, None)?;
+                    if e_faces.iter().filter(|&&f| f == fe_id).count() != 1 {
+                        continue;
+                    }
+                    let zs: Vec<FaceId> = e_faces.into_iter().filter(|&f| f != fe_id).collect();
+                    if zs.is_empty() {
+                        continue;
+                    }
+                    // Check that no `(ff, z)` pair in `intersections` runs along `E`.
+                    let Some((ff_brep, ff_id)) = face_of(g, ff_handle) else {
+                        continue;
+                    };
+                    let mut supported_by_z = false;
+                    for (of1, of2, _, ofi, _) in intersections.iter() {
+                        let (z_handle, f_handle, z_is_1) = if e_is_1 {
+                            (*of1, *of2, true)
+                        } else {
+                            (*of2, *of1, false)
+                        };
+                        let Some((ob_f, of_id)) = face_of(g, f_handle) else {
+                            continue;
+                        };
+                        let Some((ob_z, oz_id)) = face_of(g, z_handle) else {
+                            continue;
+                        };
+                        if !core::ptr::eq(ob_f, ff_brep)
+                            || of_id != ff_id
+                            || !core::ptr::eq(ob_z, b_e)
+                            || !zs.contains(&oz_id)
+                        {
+                            continue;
+                        }
+                        let ccs = if z_is_1 { &ofi.cc1 } else { &ofi.cc2 };
+                        for occ in ccs {
+                            for oll in 0..occ.size() {
+                                if let Some((ob, oe)) =
+                                    occ.at(oll)?.mid.object().and_then(|o| edge_of(g, o))
+                                {
+                                    if core::ptr::eq(ob, b_e) && oe == eid {
+                                        supported_by_z = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if supported_by_z {
+                                break;
+                            }
+                        }
+                        if supported_by_z {
+                            break;
+                        }
+                    }
+                    if supported_by_z {
+                        continue;
+                    }
+                    // Check that no other interval anywhere in `intersections` has an end near `p_pt`.
+                    let Some(p_pt) = point_of(k, g, on_e, p_t)? else {
+                        continue;
+                    };
+                    let Some(v_pt) = point_of(k, g, on_e, v_t)? else {
+                        continue;
+                    };
+                    let e_tol = ivl_e.mid.obj_zone_tol_3d(k, g)?;
+                    let mut other_event_at_p = false;
+                    'scan: for (opi, (_, _, _, ofi, _)) in intersections.iter().enumerate() {
+                        for (oci, (oc1, oc2)) in ofi.cc1.iter().zip(ofi.cc2.iter()).enumerate() {
+                            if oc1.size() != oc2.size() {
+                                continue;
+                            }
+                            for oll in 0..oc1.size() {
+                                if opi == pi && oci == ci && (oll == ll || oll == adj_ll) {
+                                    continue;
+                                }
+                                let (oi1, oi2) = (oc1.at(oll)?, oc2.at(oll)?);
+                                if !can_imprint(oi1.mid.point_class())
+                                    || !can_imprint(oi2.mid.point_class())
+                                {
+                                    continue;
+                                }
+                                for (t_end, pc1, pc2) in [
+                                    (oi1.interval.min(), &oi1.start, &oi2.start),
+                                    (oi1.interval.max(), &oi1.end, &oi2.end),
+                                ] {
+                                    if !can_imprint(pc1.point_class())
+                                        || !can_imprint(pc2.point_class())
+                                    {
+                                        continue;
+                                    }
+                                    let Some(q) = point_of(k, g, oc1, t_end)? else {
+                                        continue;
+                                    };
+                                    let q_tol = e_tol
+                                        .max(pc1.obj_zone_tol_3d(k, g)?)
+                                        .max(pc2.obj_zone_tol_3d(k, g)?);
+                                    if q.distance(p_pt) <= q_tol {
+                                        other_event_at_p = true;
+                                        break 'scan;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if other_event_at_p {
+                        continue;
+                    }
+                    found_v_pt = Some(v_pt);
+                    break;
+                }
+                if let Some(v_pt) = found_v_pt {
+                    drops.push((pi, ci, ll, v_pt));
+                }
+            }
+        }
+    }
+    // Remove in reverse index order so earlier indices stay valid.
+    let mut dropped = 0;
+    for (pi, ci, ll, v_pt) in drops.into_iter().rev() {
+        let Some((_, _, _, fi, int_pts)) = intersections.get_mut(pi) else {
+            continue;
+        };
+        let (Some(c1), Some(c2)) = (fi.cc1.get_mut(ci), fi.cc2.get_mut(ci)) else {
+            continue;
+        };
+        c1.remove_at(ll)?;
+        c2.remove_at(ll)?;
+        let tol = crate::geom::tol::zone_tol3d(k, crate::geom::tol::USE_DEFAULT);
+        if !int_pts.iter().any(|p| p.distance(v_pt) <= tol) {
+            int_pts.push(v_pt);
+        }
+        dropped += 1;
+    }
+    Ok(dropped)
 }
