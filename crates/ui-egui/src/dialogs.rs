@@ -2808,8 +2808,9 @@ impl Dialog {
         if matches!(self.kind, Kind::SketchModify(_)) {
             return crate::sketch_modify_ui::pick_candidate(self, s, h);
         }
-        // Plane, Axis and Point take whatever a method of theirs builds from.
-        if self.auto.is_some() {
+        // Plane, Axis and Point take whatever a method of theirs builds from. An Edit Feature
+        // form's rows take their own picks: only its Type row is the tool's (#30164).
+        if self.auto.is_some() && self.editing.is_none() {
             return auto::candidate(s, h);
         }
         // A sweep's path is never a curve of the profile's own sketch: the command refuses such
@@ -3158,8 +3159,11 @@ impl Dialog {
             self.error = Some(why);
             return;
         }
-        // Plane, Axis and Point: the pick is the tool's, which chooses the method again.
-        if let Some(a) = &mut self.auto {
+        // Plane, Axis and Point: the pick is the tool's, which chooses the method again. In an
+        // Edit Feature form it goes to the row, as before the Type row (#30164).
+        if self.editing.is_none()
+            && let Some(a) = &mut self.auto
+        {
             a.toggle(sel);
             self.error = None;
             self.focus = true;
@@ -14792,6 +14796,9 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;
+    if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) {
+        auto::for_edit(&mut d);
+    }
     Some(d)
 }
 
