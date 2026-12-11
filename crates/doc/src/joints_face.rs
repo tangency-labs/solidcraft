@@ -4,6 +4,7 @@
 //! A round origin's end is kept by the name of the face across the rim at that end, so it is the
 //! same end after the design changes; an x reference keeps the origin's turn about its axis.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
 use std::collections::BTreeMap;
@@ -228,7 +229,7 @@ impl RoundFace {
 
     fn radius_at(&self, at: f64) -> f64 {
         match self.cone_half_angle {
-            Some(h) => (at * h.tan()).abs(),
+            Some(h) => (at * h.det_tan()).abs(),
             None => self.cyl.radius,
         }
     }
@@ -246,7 +247,7 @@ impl RoundFace {
             return ends(&self.cyl).to_vec();
         };
         let tol = (body_size * 1e-6).max(1e-6);
-        let tan_h = h.tan();
+        let tan_h = h.det_tan();
         let mut out = Vec::new();
         if self.cyl.start * tan_h > tol && (self.cyl.end - self.cyl.start).abs() > tol {
             out.push((self.cyl.start, -1.0));
@@ -582,7 +583,7 @@ pub(super) fn cone_round_at(doc: &Document, st: &ModelState, component: u64, pic
                 continue;
             }
             let Some(q) = surf.nearest(p) else { continue };
-            let sq = q.dist(cyl.axis_point) * half_angle.cos();
+            let sq = q.dist(cyl.axis_point) * half_angle.det_cos();
             let off = if sq >= cyl.start && sq <= cyl.end {
                 q.dist(p)
             } else {
@@ -854,7 +855,7 @@ pub fn face_name_at(doc: &Document, st: &ModelState, component: u64, pick: Vec3,
                                     q.dist(p)
                                 } else {
                                     let clamped = sq.clamp(c.start, c.end);
-                                    let dr = radial - clamped * half_angle.tan();
+                                    let dr = radial - clamped * half_angle.det_tan();
                                     let ds = along - clamped;
                                     (dr * dr + ds * ds).sqrt()
                                 }
@@ -887,6 +888,46 @@ pub fn face_is_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3
             Some(solidcraft_kernel::FaceSurface::Cylinder { .. } | solidcraft_kernel::FaceSurface::Cone { .. })
         )
     })
+}
+
+/// The axis two between-faces walls `a` and `b` of `component` share when they are the flat ends
+/// of one round part (#29653): a circle-centre snap at the first wall's end (in the order the
+/// frame is built from, so either pick order saves the same snap) of the widest round face it
+/// borders, so the origin between them sits on the part's axis wherever the walls were picked.
+/// `None` (the picks' midpoint stays) when the walls are on different bodies, or the walls and
+/// the faces they border are not all about one axis ([`solidcraft_kernel::common_axis`]: round
+/// faces on it, planes square to it): a slot's walls, a plate's faces around a hole.
+pub fn between_round_axis(doc: &Document, st: &ModelState, component: u64, a: &FacePick, b: &FacePick) -> Option<Snap> {
+    let (a, b) = super::walls_in_order(a, b);
+    let fa = between_face(doc, st, component, a).ok()?;
+    let fb = between_face(doc, st, component, b).ok()?;
+    if !std::ptr::eq(fa.body, fb.body) || fa.face == fb.face {
+        return None;
+    }
+    fa.wall_plane(&a.face).ok()?;
+    fb.wall_plane(&b.face).ok()?;
+    let body = fa.body;
+    let mut faces = vec![(&body.body, fa.face), (&body.body, fb.face)];
+    let mut widest: Option<(f64, usize)> = None;
+    for wall in [fa.face, fb.face] {
+        for (f, _) in adjacent_faces(body, wall) {
+            let radius = match solidcraft_kernel::face_surface(&body.body, f)? {
+                solidcraft_kernel::FaceSurface::Cylinder { radius, .. } => radius,
+                solidcraft_kernel::FaceSurface::Cone { .. } => 0.0,
+                _ => return None,
+            };
+            if wall == fa.face && widest.is_none_or(|(w, _)| radius > w) {
+                widest = Some((radius, f));
+            }
+            faces.push((&body.body, f));
+        }
+    }
+    let (_, f) = widest?;
+    let solidcraft_kernel::CommonAxis::About { .. } = solidcraft_kernel::common_axis(&faces).ok()? else {
+        return None;
+    };
+    let face = crate::naming::face_names(body).get(f).filter(|n| !n.is_empty()).cloned()?;
+    Some(Snap::CircleCenter { pick: a.pick, face: Some(face), end: Some(a.face.clone()), x: None })
 }
 
 /// A circle-centre snap for the round end of a component's cylindrical or conical face centred at

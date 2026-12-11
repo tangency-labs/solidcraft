@@ -1,6 +1,7 @@
 //! Sketch modify tools: trim, extend, break, fillet, chamfer, offset, mirror, circular and
 //! rectangular patterns, move/copy and scale.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -134,7 +135,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "curve: id, at: [x,y] (split at the nearest crossing or constrained point on each side, keeping all pieces. ",
             "At a shared end, the selected curve gets its own end there.) ",
-            "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged). ",
+            "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged; a position on a point already held on the curve, ",
+            "such as a Divide Curve point, ends both pieces on that point; on a line or arc this includes a point held at another line's middle, ",
+            "such as a center rectangle's centre). ",
             "A circle needs two distinct boundaries or projected points. ",
             "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
             "the new pieces are in created.wires",
@@ -726,7 +729,6 @@ struct TrimCuts {
 
 fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
     let Some(sh) = sk.shape(ci) else { return Ok(TrimCuts::default()) };
-    let (t0, t1) = sh.range();
     let full = sh.is_full();
     let mut cuts: Vec<_> = cut_points(sk, ci, cmd)?
         .into_iter()
@@ -737,14 +739,20 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
             Boundary::add_point(&mut cuts, parameter, position, point);
         }
     }
-    // Near-coincident ends are already split and must not leave a zero-length piece.
-    if !full {
-        let margin = 1e-9 * (t1 - t0);
-        let ends = [sh.point(t0), sh.point(t1)];
-        cuts.retain(|cut| cut.parameter > t0 + margin && cut.parameter < t1 - margin && ends.iter().all(|p| p.dist(cut.position) >= TOL * 10.0));
-    }
+    drop_end_cuts(&sh, &mut cuts);
     cuts.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
     Ok(TrimCuts { cuts, full })
+}
+
+/// Near-coincident ends are already split and must not leave a zero-length piece.
+fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
+    if sh.is_full() {
+        return;
+    }
+    let (t0, t1) = sh.range();
+    let margin = 1e-9 * (t1 - t0);
+    let ends = [sh.point(t0), sh.point(t1)];
+    cuts.retain(|cut| cut.parameter > t0 + margin && cut.parameter < t1 - margin && ends.iter().all(|p| p.dist(cut.position) >= TOL * 10.0));
 }
 
 impl TrimCuts {
@@ -1098,6 +1106,14 @@ fn held_midpoints(sk: &Sketch, ci: usize) -> Vec<usize> {
 fn held_middle(sk: &Sketch, at: Vec2, on: impl Fn(usize) -> bool) -> Option<usize> {
     sk.constraints.iter().find_map(|k| match k.kind {
         ConstraintKind::Midpoint { p, l } if on(l) && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(p),
+        _ => None,
+    })
+}
+
+/// A line other than `ci` that holds a point at `at` at its middle.
+fn middle_holder(sk: &Sketch, at: Vec2, ci: usize) -> Option<usize> {
+    sk.constraints.iter().find_map(|k| match k.kind {
+        ConstraintKind::Midpoint { p, l } if l != ci && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(l),
         _ => None,
     })
 }
@@ -1540,11 +1556,64 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         refuse_offset_ends(sk, ci, "break", cmd)?;
         let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
         let (ts, cutters): (Vec<f64>, Vec<Option<Boundary>>) = if let Some(list) = &points {
-            let mut v: Vec<f64> = list.iter().map(|q| sh.param(sh.project(*q))).collect();
-            v.sort_by(|a, b| a.total_cmp(b));
-            v.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-            let n = v.len();
-            (v, vec![None; n])
+            // A cut on a point already there (a point held on the curve, or one held at the
+            // middle of any line through the cut, as a center rectangle's centre) keeps that
+            // point, as the same cut given `at` does (#30180). A plain crossing still gets a free
+            // new point. The crossings only serve that reuse: when they cannot be found (a
+            // free-form curve the search refuses), the points held on the curve still count and
+            // the break goes on.
+            let (known, searched) = match trim_cuts(sk, ci, cmd) {
+                Ok(cuts) => (cuts.cuts, true),
+                Err(_) => {
+                    let mut cuts = Vec::new();
+                    for (point, position) in boundary_points(sk, ci) {
+                        if let Some(parameter) = on_bounded(&sh, position) {
+                            Boundary::add_point(&mut cuts, parameter, position, point);
+                        }
+                    }
+                    drop_end_cuts(&sh, &mut cuts);
+                    (cuts, false)
+                }
+            };
+            let mut v: Vec<(f64, Option<Boundary>)> = list
+                .iter()
+                .map(|q| {
+                    let t = sh.param(sh.project(*q));
+                    let at = sh.point(t);
+                    let held = known.iter().find(|c| c.position.dist(at) < TOL * 10.0).and_then(|c| {
+                        if c.point.is_some() {
+                            return Some(*c);
+                        }
+                        // The line that holds the point at its middle is the cutter here, whichever
+                        // curve the crossing search kept for this place.
+                        middle_holder(sk, c.position, ci).map(|l| Boundary { cutter: Some(l), ..*c })
+                    });
+                    // With no crossings found, a point held at the middle of a line through this
+                    // place (a center rectangle's centre) is still found by that line.
+                    let held = held.or_else(|| {
+                        (!searched).then(|| middle_holder(sk, at, ci)).flatten().map(|l| Boundary {
+                            parameter: t,
+                            position: at,
+                            cutter: Some(l),
+                            point: None,
+                        })
+                    });
+                    // Every entry on one held point cuts at that point: one cut, not one each
+                    // side of it.
+                    (held.map_or(t, |c| c.parameter), held)
+                })
+                .collect();
+            // Entries on a point already there go first, so a free entry a hair from one (within
+            // 1e-9 of the parameter, a micrometre on a long line) gives way to it.
+            v.sort_by_key(|e| e.1.is_none());
+            let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
+            for e in v {
+                if !kept.iter().any(|k| (k.0 - e.0).abs() <= 1e-9) {
+                    kept.push(e);
+                }
+            }
+            kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+            kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
             let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
@@ -1557,13 +1626,16 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         // A cut on (or a hair from) an end or another cut would make a piece of no length, and
         // its ties: where a curve ends, or touches a tangent arc, it is already broken.
         let ends = if sh.is_full() { Vec::new() } else { vec![sh.point(t0), sh.point(t1)] };
+        // A cut on a point already there goes first: a free cut a hair from it gives way.
         let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
-        for (t, c) in ts.iter().zip(&cutters) {
+        let (on_points, free): (Vec<_>, Vec<_>) = ts.iter().zip(&cutters).partition(|(_, c)| c.is_some());
+        for (t, c) in on_points.into_iter().chain(free) {
             let q = sh.point(*t);
             if !ends.iter().chain(kept.iter().map(|k| sh.point(k.0)).collect::<Vec<_>>().iter()).any(|e| e.dist(q) < BREAK_GAP) {
                 kept.push((*t, *c));
             }
         }
+        kept.sort_by(|a, b| a.0.total_cmp(&b.0));
         if kept.is_empty() {
             return Err(bad(cmd, "the curve is already broken there"));
         }
@@ -3790,7 +3862,7 @@ fn kept_json(kept: Vec<CornerKept>) -> (Vec<String>, Vec<String>) {
 }
 
 /// Whole millimetres print without a decimal (`40 mm`); any other value drops trailing zeros.
-fn plain_millimetres(v: f64) -> String {
+pub(super) fn plain_millimetres(v: f64) -> String {
     let whole = v.round();
     if whole.is_finite() && whole.abs() < 1e15 && (v - whole).abs() <= 1e-6 {
         return format!("{}", whole as i64);
@@ -3920,17 +3992,17 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
     let (pc, pa, pb) = (sk.point(c).unwrap_or_default(), sk.point(fa).unwrap_or_default(), sk.point(fb).unwrap_or_default());
     let u = (pa - pc).normalized().ok_or_else(|| bad(cmd, "degenerate line"))?;
     let v = (pb - pc).normalized().ok_or_else(|| bad(cmd, "degenerate line"))?;
-    let half = 0.5 * u.cross(v).atan2(u.dot(v)).abs();
+    let half = 0.5 * u.cross(v).det_atan2(u.dot(v)).abs();
     if !(1e-6..=std::f64::consts::FRAC_PI_2 - 1e-9).contains(&half) {
         return Err(bad(cmd, "the lines are parallel"));
     }
-    let d = r / half.tan();
+    let d = r / half.det_tan();
     let (len_a, len_b) = (pa.dist(pc), pb.dist(pc));
     // The tangent point lands on a line's far end within the sketch's own end-join tolerance:
     // that line leaves the profile. Any further and the radius does not fit.
     let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
     if d > len_a + tol || d > len_b + tol {
-        let largest = len_a.min(len_b) * half.tan();
+        let largest = len_a.min(len_b) * half.det_tan();
         return Err(bad(
             cmd,
             format!(
@@ -3960,7 +4032,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
         }
     }
     let bis = (u + v).normalized().ok_or_else(|| bad(cmd, "the lines are parallel"))?;
-    let center = pc + bis * (r / half.sin());
+    let center = pc + bis * (r / half.det_sin());
     let (da, db) = (if spent_a { short(len_a) } else { d }, if spent_b { short(len_b) } else { d });
     let (ta, tb, _, mut kept) = cut_corner(sk, la, lb, c, fa, fb, da, db, false, cmd)?;
     kept.moved.extend(split_moved);
@@ -4209,7 +4281,7 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
     let (la, lb, c, fa, fb) = corner(sk, p, cmd)?;
     let (pc, pa, pb) = (sk.point(c).unwrap_or_default(), sk.point(fa).unwrap_or_default(), sk.point(fb).unwrap_or_default());
     let (u, v) = ((pa - pc).normalized().unwrap_or(Vec2::X), (pb - pc).normalized().unwrap_or(Vec2::Y));
-    let corner_angle = u.cross(v).atan2(u.dot(v)).abs();
+    let corner_angle = u.cross(v).det_atan2(u.dot(v)).abs();
     // Lines in line with each other, or lying on each other, have no corner to cut, as a
     // fillet refuses them: on two lines lying on each other the chamfer was a line of no
     // length between their cut-back ends.
@@ -4226,7 +4298,7 @@ fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: 
             if !(angle > 1e-6 && opposite > 1e-6) {
                 return Err(bad(cmd, "that angle does not meet the other line"));
             }
-            distance * angle.sin() / opposite.sin()
+            distance * angle.det_sin() / opposite.det_sin()
         }
     };
     // Keep the sharp corner even when no existing dimension measures to it. Its index stays
@@ -4706,7 +4778,7 @@ fn chain_side(sk: &Sketch, order: &[(usize, bool)], closed: bool, q: Vec2) -> Op
             (Walked::Arc { ccw, .. }, Some((c, r, a, sweep))) => {
                 let way = if ccw { 1.0 } else { -1.0 };
                 // The region between the arc and its chord, its own way round.
-                area2 += way * r * r * (sweep - sweep.sin());
+                area2 += way * r * r * (sweep - sweep.det_sin());
                 // Split at the top and bottom of the circle, where it stops rising or falling;
                 // the arc's own ends stay its points, so they meet the next pieces exactly.
                 let start = (a - c).angle();
@@ -4714,7 +4786,7 @@ fn chain_side(sk: &Sketch, order: &[(usize, bool)], closed: bool, q: Vec2) -> Op
                 let mut turn = ((start - FRAC_PI_2) / PI).floor() + 1.0;
                 while FRAC_PI_2 + turn * PI < start + sweep {
                     let t = FRAC_PI_2 + turn * PI;
-                    cuts.push((t, c + Vec2::new(r * t.cos(), r * t.sin())));
+                    cuts.push((t, c + Vec2::new(r * t.det_cos(), r * t.det_sin())));
                     turn += 1.0;
                 }
                 let end = if ccw { to } else { from };
@@ -4726,7 +4798,7 @@ fn chain_side(sk: &Sketch, order: &[(usize, bool)], closed: bool, q: Vec2) -> Op
                         continue;
                     }
                     // Right or left half of the circle, by the stretch's middle.
-                    let half = if ((t0 + t1) * 0.5).cos() >= 0.0 { 1.0 } else { -1.0 };
+                    let half = if ((t0 + t1) * 0.5).det_cos() >= 0.0 { 1.0 } else { -1.0 };
                     let x = c.x + half * (r * r - (q.y - c.y) * (q.y - c.y)).max(0.0).sqrt();
                     if x > q.x {
                         // Rising anticlockwise, walked the arc's own way.
@@ -5289,7 +5361,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
     }
     let (value, expression) = offset_length(s, p, "distance", false)?;
-    let expression = if value > 0.0 { expression } else { format!("-({expression})") };
+    let expression = if value > 0.0 { expression } else { format!("-({})", solidcraft_doc::expr::without_formula_marker(&expression)) };
     let d0 = if bool_(p, "flip").unwrap_or(false) { -value } else { value };
     let side = p.get("side").and_then(vec2);
     let use_chain = bool_(p, "chain").unwrap_or(true);
@@ -5865,7 +5937,7 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
                     link
                 }
             };
-            sk.link_curves(&link).first().copied().ok_or_else(|| bad(cmd, "the origin axis does not resolve to a straight line"))?
+            sk.link_curves(&link).first().copied().ok_or_else(|| bad(cmd, "the axis does not resolve to a straight line"))?
         } else {
             line_or_axis_ref(sk, p.get("line"), cmd, "line")?
         };
@@ -5917,7 +5989,7 @@ fn point_or_ref(sk: &Sketch, p: &Value, k: &str, cmd: &str) -> Result<Vec2> {
 fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
     move |q: Vec2| {
         let d = q - c;
-        let (s, co) = ang.sin_cos();
+        let (s, co) = ang.det_sin_cos();
         c + Vec2::new(d.x * co - d.y * s, d.x * s + d.y * co)
     }
 }
@@ -6041,7 +6113,7 @@ fn rotate_axis_constraints(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, 
         let expr = if solidcraft_doc::expr::references(&param.expr).is_empty() {
             format!("{} deg", (turned.to_degrees() * 1e6).round() / 1e6)
         } else {
-            format!("({}) + {degrees} deg", param.expr)
+            format!("({}) + {degrees} deg", solidcraft_doc::expr::without_formula_marker(&param.expr))
         };
         doc.set_param(&name, &expr, None, None)?;
     }
@@ -6561,8 +6633,7 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
             let expression = if solidcraft_doc::expr::references(&param.expr).is_empty() {
                 format!("{} mm", doc.eval(name, solidcraft_doc::expr::Kind::Length)? * factor)
             } else {
-                let formula = param.expr.trim().strip_prefix('=').unwrap_or(&param.expr);
-                format!("({formula}) * {factor}")
+                format!("({}) * {factor}", solidcraft_doc::expr::without_formula_marker(&param.expr))
             };
             expressions.insert(name.clone(), expression);
         }

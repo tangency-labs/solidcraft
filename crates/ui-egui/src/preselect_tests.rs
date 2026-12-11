@@ -2,6 +2,7 @@
 //! type, whether the command starts from a shortcut, the toolbar or a menu.
 
 use crate::test_support::app_with_script as app_with;
+use cad_geom::det::DetMath;
 use cad_values::{Vec2, Vec3};
 use serde_json::json;
 use solidcraft_engine::Sel;
@@ -2972,6 +2973,29 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
+/// found again, so OK never fills a cell of the tools as they were.
+#[test]
+fn boundary_fill_finds_the_cells_again_when_the_tools_change() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new"}}
+    ]));
+    let mut d = start(&mut app, vec![], "solid.boundary_fill");
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    let count = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::BoundaryFill { cells, .. }) => cells.len(),
+        _ => panic!("open"),
+    };
+    assert_eq!(count(&app), 3);
+    app.run("solid.move", json!({"bodies": ["Body2"], "translate": [100, 0, 0]})).unwrap();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    assert_eq!(count(&app), 2, "apart, the tools make two cells: no overlap is left to fill");
+}
+
 #[test]
 fn align_snaps_to_centres_and_edge_middles() {
     let mut app = boxed();
@@ -4129,7 +4153,7 @@ fn patch_dialog_fills_a_loop_of_edges_that_is_not_planar() {
     assert!(fill.body.is_surface() && fill.body.face_count() == 1);
     // One smooth face over the rim: its area is close to the cylinder's inside the rim.
     let area = fill.mesh().measure().area;
-    let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).asin();
+    let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).det_asin();
     assert!((area - want).abs() < want * 1e-2, "{area} vs {want}");
 }
 
@@ -5778,6 +5802,111 @@ fn every_axis_kind_reopens_its_form_and_ok_keeps_its_references() {
     }
 }
 
+/// Edit Feature of a construction point opens its form, as of an axis, for every kind of point.
+#[test]
+fn every_point_kind_reopens_its_form_and_ok_keeps_its_references() {
+    let cases = [
+        ("construct.point.vertex", json!({"point": {"vertex": [40, 30, 20]}})),
+        ("construct.point.two_edges", json!({"a": {"edge": [20, 0, 0]}, "b": {"edge": [40, 15, 0]}})),
+        ("construct.point.three_planes", json!({"a": {"face": [40, 15, 10]}, "b": {"face": [20, 30, 10]}, "c": {"face": [20, 15, 20]}})),
+        ("construct.point.center", json!({"of": {"edge": [65, 0, 10]}})),
+        ("construct.point.edge_plane", json!({"edge": {"edge": [20, 0, 0]}, "plane": "YZ"})),
+        ("construct.point.average", json!({"points": [{"vertex": [0, 0, 0]}, {"point": [40, 30, 20]}, {"vertex": [40, 0, 0]}]})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.app.run("solid.cylinder", json!({"base": [60, 0, 0], "radius": 5, "height": 10})).unwrap();
+        let id = h.app.run(command, params.clone()).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+        let before = h.app.session.doc.to_json();
+        h.app.edit_feature(id);
+        h.frames(2);
+        assert!(!h.app.ui.palette_open, "{command} {params}: no command box");
+        let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} {params}: the point's form"));
+        assert!(matches!(&d.kind, crate::dialogs::Kind::Construct { command: c, .. } if *c == command), "{command}: {:?}", d.kind);
+        let shown = if command == "construct.point.average" { 3 } else { 1 };
+        assert!(d.inputs.iter().all(|i| i.items.len() == shown), "{command} {params}: every pick shown: {:?}", d.inputs);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{command} {params}: {:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+        assert_eq!(h.app.session.doc.to_json(), before, "{command} {params}: OK unchanged keeps the saved references");
+    }
+}
+
+/// A point taken out of a reopened Point at Average of Points leaves the average.
+#[test]
+fn point_average_edit_drops_a_removed_point() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    let points = json!([{"vertex": [0, 0, 0]}, {"vertex": [40, 0, 0]}, {"vertex": [40, 30, 0]}]);
+    let made = h.app.run("construct.point.average", json!({"points": points, "name": "Mid"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    {
+        let d = h.app.dialog.as_mut().expect("the point's form");
+        let last = d.inputs[0].items.last().cloned().expect("the saved points are shown");
+        d.remove_listed(&h.app.session, 0, 2, &last);
+        assert_eq!(d.inputs[0].items.len(), 2, "{:?}", d.inputs[0].items);
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let points = solidcraft_engine::view::construction_points(&h.app.session);
+    let mid = points.iter().find(|(_, name, _)| name == "Mid").map(|(_, _, at)| *at);
+    assert!(mid.is_some_and(|at| at.dist(Vec3::new(20., 0., 0.)) < 1e-6), "the average of the two points left: {mid:?}");
+}
+
+/// The rows left in a reopened Point at Average of Points keep their saved references: a fixed
+/// point stays a fixed point, not the vertex nearest it, and a component origin stays in the list.
+#[test]
+fn point_average_edit_keeps_the_references_of_the_rows_left() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    let origin = format!("o:{}/origin/O", part["occurrence"].as_u64().unwrap());
+    h.app.run("solid.box", json!({"length": 100, "width": 100, "height": 100})).unwrap();
+    let points = json!([origin, {"point": [10, 10, 10]}, {"point": [20, 10, 10]}, {"point": [30, 10, 10]}]);
+    let made = h.app.run("construct.point.average", json!({"points": points, "name": "Mid"})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    {
+        let d = h.app.dialog.as_mut().expect("the point's form");
+        assert_eq!(d.inputs[0].items.len(), 4, "every saved point is a row, the origin too: {:?}", d.inputs[0].items);
+        let last = d.inputs[0].items[3].clone();
+        d.remove_listed(&h.app.session, 0, 3, &last);
+    }
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let definition = h.app.run("timeline.inspect", json!({"feature": "Mid"})).unwrap();
+    let kept: Vec<_> = definition["definition"]["def"]["points"].as_array().unwrap().iter().map(|p| p["type"].clone()).collect();
+    assert_eq!(kept, [json!("datum"), json!("point"), json!("point")], "{definition}");
+    let points = solidcraft_engine::view::construction_points(&h.app.session);
+    let mid = points.iter().find(|(_, name, _)| name == "Mid").map(|(_, _, at)| *at);
+    assert!(
+        mid.is_some_and(|at| at.dist(Vec3::new(10., 20. / 3., 20. / 3.)) < 1e-6),
+        "(0+10+20, 0+10+10, 0+10+10) / 3: the average of the origin and the two points left: {mid:?}"
+    );
+}
+
+/// In a moved component, an unchanged edit of a point at an average maps its saved references
+/// through the world and back once, as an axis's are.
+#[test]
+fn point_average_edit_in_a_moved_component_keeps_its_points() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 20, 0]})).unwrap();
+    let made = h.app.run("construct.point.average", json!({"points": [{"point": [50, 20, 0]}, {"point": [60, 20, 10]}], "name": "Mid"})).unwrap();
+    let before = h.app.session.doc.to_json();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    h.frames(1);
+    assert!(h.app.dialog.is_some(), "the point's form");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    assert_eq!(h.app.session.doc.to_json(), before, "editing maps saved local references through world and back once");
+}
+
 /// #28024: a new pick in a reopened Axis Through Two Points replaces only its own point.
 #[test]
 fn axis_through_two_points_edit_replaces_only_the_picked_point() {
@@ -6373,7 +6502,7 @@ fn hovering_a_large_body_does_not_wait_for_its_pick_index() {
     let (rings, segments) = (500usize, 300usize);
     let at = |i: usize, j: usize| {
         let (theta, phi) = (std::f64::consts::PI * i as f64 / rings as f64, std::f64::consts::TAU * j as f64 / segments as f64);
-        [20.0 * theta.sin() * phi.cos(), 20.0 * theta.sin() * phi.sin(), 20.0 * theta.cos()]
+        [20.0 * theta.det_sin() * phi.det_cos(), 20.0 * theta.det_sin() * phi.det_sin(), 20.0 * theta.det_cos()]
     };
     let mut stl = vec![0u8; 80];
     let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
@@ -6692,6 +6821,76 @@ fn extrude_takes_every_profile_of_a_sketch_clicked_in_the_browser() {
         vec![Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }],
         "both rectangles of the clicked sketch, not the last sketch's circle"
     );
+}
+
+fn first_input_after_selecting_a_sketch_in_the_browser(command: &str, drawn: &[(&str, serde_json::Value)]) -> (Vec<Sel>, u64) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    for (cmd, params) in drawn {
+        h.app.run(cmd, params.clone()).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 40], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection.clear();
+    h.frames(2);
+    h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+    h.frames(2);
+    let first =
+        h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })).map(|f| f.id).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: first }], "the Browser click selects Sketch1");
+    h.app.start(command);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} opens a panel"));
+    (d.inputs[0].items.clone(), first)
+}
+
+fn two_rectangles() -> [(&'static str, serde_json::Value); 2] {
+    [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})), ("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]}))]
+}
+
+#[test]
+fn extrude_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_starts() {
+    let (items, first) = first_input_after_selecting_a_sketch_in_the_browser("solid.extrude", &two_rectangles());
+    assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
+}
+
+/// #22624
+#[test]
+fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_starts() {
+    let (items, first) = first_input_after_selecting_a_sketch_in_the_browser("solid.press_pull", &two_rectangles());
+    assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
+}
+
+/// A selected sketch with one profile gives that one; one with no closed profile gives none, not
+/// the last sketch's circle.
+#[test]
+fn a_selected_sketch_with_one_or_no_profile_is_what_press_pull_takes() {
+    for command in ["solid.extrude", "solid.press_pull"] {
+        let rectangle = [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}))];
+        let (items, first) = first_input_after_selecting_a_sketch_in_the_browser(command, &rectangle);
+        assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }], "{command}: one rectangle");
+        let open = [("sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10]]}))];
+        let (items, _) = first_input_after_selecting_a_sketch_in_the_browser(command, &open);
+        assert_eq!(items, Vec::<Sel>::new(), "{command}: an open line");
+    }
+}
+
+#[test]
+fn loft_and_sweep_do_not_take_a_selected_sketch_as_its_profiles() {
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY"}},
+        {"command":"sketch.circle.center","params":{"center":[0,0],"radius":10}},
+        {"command":"sketch.circle.center","params":{"center":[0,0],"radius":5}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.features[0].id;
+    for command in ["solid.loft", "solid.sweep"] {
+        let d = start(&mut app, vec![Sel::Feature { id: sketch }], command);
+        assert_eq!(d.inputs[0].items, Vec::<Sel>::new(), "{command}");
+        app.dialog = None;
+    }
 }
 
 /// #15521: a sketch on a face has the face's edges projected into it; clicked in the Browser with
@@ -7246,6 +7445,46 @@ fn shell_lists_the_faces_its_chip_counts() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![back]);
     assert!(h.widget("1 selected").is_some());
+}
+
+/// The list of picked items shows ten rows before it scrolls, in every dialog (it is the one
+/// pick list): Fillet's ten edges are all in view, and of twelve the last two are below.
+#[test]
+fn the_picked_list_shows_ten_rows_before_it_scrolls() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.frames(2);
+    let mids = [
+        [20., 0., 0.],
+        [20., 30., 0.],
+        [20., 0., 20.],
+        [20., 30., 20.],
+        [0., 15., 0.],
+        [40., 15., 0.],
+        [0., 15., 20.],
+        [40., 15., 20.],
+        [0., 0., 10.],
+        [40., 0., 10.],
+        [0., 30., 10.],
+        [40., 30., 10.],
+    ];
+    let edges: Vec<Sel> = mids.iter().map(|&[x, y, z]| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, z)).unwrap()).collect();
+    for n in [10, 12] {
+        h.app.dialog = None;
+        h.frames(2);
+        h.app.session.selection = edges[..n].to_vec();
+        h.app.start("solid.fillet");
+        h.frames(3);
+        let label = open_list(&mut h, 0);
+        let view = crate::scenario::rect_of(&format!("dialog:list_view:{label}")).expect("the list's view");
+        let shown = (0..n)
+            .filter_map(|i| crate::scenario::rect_of(&format!("dialog:list:{label}:{i}")))
+            .filter(|r| r.top() >= view.top() - 0.5 && r.bottom() <= view.bottom() + 0.5)
+            .count();
+        assert_eq!(shown, 10, "{n} picks: rows wholly in view");
+    }
 }
 
 /// A selected point and circle go to Coincident from the toolbar at once, as before the quick

@@ -1820,6 +1820,58 @@ fn a_wrapping_footer_keeps_the_native_actions_at_wide_and_narrow_widths() {
     }
 }
 
+/// A tool card whose translated Cancel, Apply and Done are wider than the card asks its host for
+/// the width their one row needs, and at that width none starts outside the card (#29323);
+/// labels that fit leave the card at its design width. The busy spinner keeps its place beside them.
+#[test]
+fn a_tool_card_asks_for_the_width_its_row_of_footer_actions_needs() {
+    for (ok, apply, cancel, wider) in
+        [("Done", "Apply", "Cancel", false), ("Finish this operation", "Apply and keep the tool open", "Cancel without applying", true)]
+    {
+        let ctx = crate::test_support::context();
+        let vp = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let design = Tokens::get().form_card_width;
+        let grow_key = egui::Id::unique("row_of_actions_grow");
+        let asked = || ctx.data(|d| d.get_temp::<f32>(Panel::actions_width_key(grow_key))).unwrap_or(0.0);
+        for _ in 0..3 {
+            registry::clear_handles();
+            let width = design.max(asked());
+            crate::test_support::raw_frame(&ctx, egui::RawInput { screen_rect: Some(vp), ..Default::default() }, |_| {
+                let side = crate::frame::Side::Right;
+                let anchor = egui::pos2(vp.right() - crate::SHELL_GAP, vp.top());
+                let frame = Panel::feature_frame(&ctx, crate::LayoutMode::Floating, side);
+                let panel = Panel::new("Fillet", egui::Id::unique("row_of_actions"), anchor, vp, side, frame)
+                    .actions(ok, cancel)
+                    .width(width)
+                    .grow_label(grow_key);
+                panel.window(&ctx).show(&ctx, |ui| {
+                    let heading = FeatureOptions {
+                        icon: "fillet",
+                        title: "Fillet",
+                        drag_key: "row_of_actions",
+                        moved: egui::Vec2::ZERO,
+                        docked: anchor,
+                        apply_label: Some(apply),
+                    };
+                    panel.feature(ui, heading, true, true, |ui| {
+                        text(ui, "Input", Text::Note("row"));
+                        ComputeStatus { text: None, busy: true, applying: false }
+                    });
+                });
+            });
+        }
+        assert_eq!(asked() > design, wider, "{ok}: asked for {} of {design}", asked());
+        let footer = registry::rect_of("dialog:footer").unwrap();
+        let targets = ["dialog:ok", "dialog:apply", "dialog:cancel"].map(|id| registry::rect_of(id).unwrap());
+        assert_eq!(footer.height(), Tokens::get().form_footer_height);
+        assert!(vp.contains_rect(footer), "{ok}: {footer:?}");
+        assert!(targets.iter().all(|target| footer.contains_rect(*target)), "{ok}: {targets:?} in {footer:?}");
+        assert!(targets.windows(2).all(|pair| pair[0].left() >= pair[1].right()), "{ok}: {targets:?}");
+        let spinner = registry::rect_of("dialog:footer:spinner").unwrap();
+        assert!(spinner.left() >= footer.left() && spinner.right() <= targets[2].left(), "{ok}: {spinner:?} beside {targets:?}");
+    }
+}
+
 #[test]
 fn adjoining_compact_frames_share_one_stroke_and_only_exposed_corners_round() {
     use crate::DockEdges;

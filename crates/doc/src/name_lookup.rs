@@ -1785,9 +1785,13 @@ fn numbered_face_name(name: &str) -> Option<&str> {
 /// `F3:far:F2:side:l1`), and numbers none, so the stored name names nothing. The stored point
 /// still lies on the face it was: that face, when it is the one face of a sheet body that the same
 /// feature made and the point lies on. A point on no face of that feature, or on two, finds
-/// nothing, as before; so does a name of a feature that still numbers a face of the body.
+/// nothing, as before; so does a name of a feature that still numbers a face of the body. A name
+/// saved with the faces around it (`F2:face:0#[F4:face:4,F4:face:5]`, as builds up to 0.44.1 saved
+/// a hole on a face that earlier holes had cut, #18807) is read the same way: its neighbours are
+/// named by numbers no face has now, so only the saved point decides.
 fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
-    let stem = numbered_face_name(name)?;
+    let whole = name.split_once('#').map_or(name, |(whole, _)| whole);
+    let stem = numbered_face_name(whole)?;
     if !p.is_finite() {
         return None;
     }
@@ -2992,12 +2996,21 @@ fn recover_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize
 const MAX_PROJECTION_RECOVERY_FACES: usize = 1024;
 
 /// A numbered piece of a face its feature now builds whole: that face, when the feature's new body
-/// is as it made it ([`built_whole_by_its_maker`]) and the old pick lies on the face. The face's
-/// name need not follow exact history: a loft reports none, so its walls are named from their
-/// geometry, and the pick on the one face of the stem is what finds it.
+/// is as it made it ([`built_whole_by_its_maker`]), or only moved rigidly since (#30454), and the
+/// old pick lies on the face. The face's name need not follow exact history: a loft reports none,
+/// so its walls are named from their geometry, and the pick on the one face of the stem is what
+/// finds it.
 fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
     let (face, stem) = numbered_whole_face(body, name, pick)?;
-    if !built_whole_by_its_maker(body, stem) {
+    let mut source = body;
+    // A non-copy rigid move preserves the constructed face. Follow only certified
+    // one-to-one history, never a boolean, shell, copy, or an unproven cached body.
+    // Bound the walk just as naming bounds its ancestry walks.
+    for _ in 0..naming::MAX_DEPTH {
+        let Some(before) = naming::rigid_predecessor(source) else { break };
+        source = before;
+    }
+    if !built_whole_by_its_maker(source, stem) {
         return None;
     }
     on_face(body, face, pick)
@@ -3222,6 +3235,7 @@ mod tests {
     use super::*;
     use crate::Operation;
     use crate::naming::{NameCell, edge_name_index, vertex_name_index};
+    use cad_geom::det::DetMath;
 
     #[test]
     fn old_sphere_numbers_require_their_saved_face_edge_or_vertex_picks() {
@@ -3261,7 +3275,7 @@ mod tests {
 
             let edge = "F1:+x|F2:face:4";
             // Intersect x = 375 and z = 260 with the sphere, on the near side of the box.
-            let edge_pick = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2)).sqrt(), 260.);
+            let edge_pick = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2)).sqrt(), 260.);
             let hit = locate_edge(body, edge, edge_pick).unwrap();
             assert_eq!(edge_name_index(body).names[hit.edge], "F1:+x|F2:side");
             assert!(hit.on_point && !hit.verified);
@@ -3272,7 +3286,7 @@ mod tests {
             assert!(locate_projected_edge(body, "F1:-x|F2:face:4~1", shared).is_err());
 
             let vertex = "F1:+x|F1:+z|F2:face:4";
-            let corner = Vec3::new(375., 1400. - (1428_f64.powi(2) - 165_f64.powi(2) - 140_f64.powi(2)).sqrt(), 400.);
+            let corner = Vec3::new(375., 1400. - (1428_f64.det_powi(2) - 165_f64.det_powi(2) - 140_f64.det_powi(2)).sqrt(), 400.);
             let hit = locate_projected_vertex(body, vertex, corner).unwrap();
             assert_eq!(vertex_name_index(body).names[hit.vertex], "F1:+x|F1:+z|F2:side");
             assert!(hit.on_point && !hit.verified);

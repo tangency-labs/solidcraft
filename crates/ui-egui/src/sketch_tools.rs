@@ -6,6 +6,7 @@
 use crate::i18n::tr_engine_error;
 use crate::icons::markers::{glyph_icon, snap_icon};
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::{Cell, RefCell};
 
@@ -122,10 +123,11 @@ thread_local! {
     static SURFACE_ALONG_CURVES: Cell<bool> = const { Cell::new(false) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
-    /// The drawing tool's points so far, whether it is the Line tool, and whether it is the
-    /// 3-Point Arc waiting for its third point, from the last hover: a click takes the tool out of
-    /// the app while it runs, and must place what the hover showed.
-    static TOOL: RefCell<(Vec<Vec2>, bool, bool)> = const { RefCell::new((Vec::new(), true, false)) };
+    /// The points so far of the tool whose click is running, whether it is the Line tool, and
+    /// whether it is the 3-Point Arc waiting for its third point: a click takes the tool out of
+    /// the app while it runs, and must place what the hover showed. None outside a click, so a
+    /// paste or a pick after the tool has ended takes no inference from its points (#29526).
+    static TOOL: RefCell<Option<(Vec<Vec2>, bool, bool)>> = const { RefCell::new(None) };
     /// The image file a Canvas or Decal tool places.
     static IMAGE: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The link the Repair Link tool gives a new source.
@@ -213,6 +215,17 @@ pub fn trim_drag_to(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
         })
         .unwrap_or_default();
     TRIM_REMOVED.with(|r| *r.borrow_mut() = removed);
+}
+
+/// The Trim drag is let go at `pos`: the path takes it as its last point even when it is
+/// closer than a step to the one before, once the path has left the press (a press that never
+/// moved a step away stays a click).
+pub fn trim_drag_release_at(app: &mut SolveApp, proj: &Proj, pos: Pos2) {
+    let left_press = app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim" && t.pts.len() >= 2);
+    if left_press && TRIM_LAST.with(Cell::get) != Some(pos) {
+        TRIM_LAST.with(|c| c.set(None));
+    }
+    trim_drag_to(app, proj, pos);
 }
 
 /// Most points a Trim drag's path keeps (the command's limit).
@@ -871,6 +884,21 @@ pub(crate) fn is_entity_constraint_tool(cmd: &str) -> bool {
     matches!(cmd, "sketch.constraint.curvature" | "sketch.constrainer" | "sketch.constraint.polygon")
 }
 
+/// A tool's points, whether it is the Line tool, and whether it is the 3-Point Arc, as
+/// [`refine_snap`] reads them.
+fn tool_state(t: &Tool) -> (Vec<Vec2>, bool, bool) {
+    (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point")
+}
+
+/// Run a tool's click: while it runs the tool is out of the app, and [`refine_snap`] takes the
+/// clicked tool's points from here. Outside it, no tool means no points (#29526).
+pub(crate) fn with_clicked_tool<R>(app: &mut SolveApp, f: impl FnOnce(&mut SolveApp) -> R) -> R {
+    let before = TOOL.with(|c| c.replace(app.tool.as_ref().map(tool_state)));
+    let out = f(app);
+    TOOL.with(|c| *c.borrow_mut() = before);
+    out
+}
+
 /// Snap a cursor point on the sketch plane to what is inferred while drawing: a crossing of
 /// two curves, a line's midpoint, or alignment (horizontal/vertical) with the previous point
 /// of the tool. None: nothing near, use the grid.
@@ -888,15 +916,12 @@ pub fn refine_snap(
     let (a, b) = (proj.to_screen(plane.to_world(lp))?, proj.to_screen(plane.to_world(lp + Vec2::X))?);
     let px = 1.0 / (a.distance(b) as f64).max(1e-9);
     let tol = 7.0 * px;
-    // The tool's points and kind (a click takes the tool out of the app while it runs, so the
-    // last hover's are kept: a rectangle's click takes no Line tool inference its hover didn't).
+    // The tool's points and kind (a click takes the tool out of the app while it runs, so it is
+    // the clicked tool's: a rectangle's click takes no Line tool inference its hover didn't). With
+    // no tool, none: a tool that has ended leaves nothing for a later paste or pick (#29526).
     let (own, line_tool, arc_tool) = match app.tool.as_ref() {
-        Some(t) => {
-            let own: (Vec<Vec2>, bool, bool) = (t.pts.iter().map(|p| p.0).collect(), t.cmd == "sketch.line", t.cmd == "sketch.arc.three_point");
-            TOOL.with(|c| *c.borrow_mut() = own.clone());
-            own
-        }
-        None => TOOL.with(|c| c.borrow().clone()),
+        Some(t) => tool_state(t),
+        None => TOOL.with(|c| c.borrow().clone()).unwrap_or_default(),
     };
     // The 3-Point Arc takes none of them, on hover or on click, when its tangent snap is on (#20719).
     let arc_snap = arc_tool && app.preferences.sketch_arc_tangent_snap;
@@ -1839,8 +1864,10 @@ pub(crate) fn model_ref(app: &SolveApp, h: &Hit) -> Option<Value> {
             ss.sketch.wire_index(wire).and_then(|i| ss.sketch.wires.get(i)).filter(|w| w.pts.len() == 1)?;
             json!({"sketch": sketch, "point": wire})
         }
-        Hit::Axis { name, .. } => json!({"axis": name}),
-        Hit::Plane { name, .. } => json!({"plane": name}),
+        // A construction axis or plane by its id when the pick carries one: another can share its
+        // name (#28984); an origin axis or plane by its name.
+        Hit::Axis { name, feature } => json!({"axis": solidcraft_engine::Sel::pick_key(name, *feature)}),
+        Hit::Plane { name, feature, .. } => json!({"plane": solidcraft_engine::Sel::pick_key(name, *feature)}),
         _ => return None,
     })
 }
@@ -1931,7 +1958,7 @@ fn round_nice(x: f64) -> f64 {
     if !(x.is_finite() && x > 0.0) {
         return 1.0;
     }
-    let p = 10f64.powf(x.log10().floor());
+    let p = 10f64.det_powf(x.det_log10().floor());
     let m = x / p;
     let n = if m < 1.5 {
         1.0
@@ -2054,7 +2081,10 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
             // A plane the view shows edge-on can't show the image: at the origin its square is
             // under the cursor too, and the image went onto it out of sight (#4717).
             let (_, ray) = proj.ray(pos);
-            let seen = |name: &str| crate::dialogs::plane_by_name(&app.session, name).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len());
+            // The picked plane by its id when it carries one (#28984), else by name.
+            let seen = |name: &str, feature: Option<u64>| {
+                crate::dialogs::plane_of_pick(&app.session, name, feature).is_some_and(|pl| pl.normal().dot(ray).abs() > 0.2 * ray.len())
+            };
             let target = hits.iter().find_map(|h| match h {
                 // The picked body and face, as Create Sketch sends them: a point alone makes the
                 // engine search every face of every body, which gives up on a large design.
@@ -2065,7 +2095,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                         *point,
                     ))
                 }
-                Hit::Plane { name, point, .. } if !decal && seen(name) => Some((json!(name), *point)),
+                Hit::Plane { name, point, feature } if !decal && seen(name, *feature) => {
+                    Some((json!(solidcraft_engine::Sel::pick_key(name, *feature)), *point))
+                }
                 _ => None,
             });
             // Empty space while sketching: the sketch plane.
@@ -2513,7 +2545,7 @@ pub(crate) fn keep_on_right_click(app: &mut SolveApp) -> bool {
 }
 
 /// Where on the active sketch the hit for entity `id` is, in sketch coordinates.
-fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
+pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
     let sid = active_sketch(app)?;
     let st = crate::open_meshing::session_world(&app.session);
     let plane = st.sketch(sid)?.plane;
@@ -2856,6 +2888,18 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
             crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
         } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
             crate::tools::highlight_point(painter, sp);
+        } else if let Ok(pick) = serde_json::from_str::<Value>(id)
+            && let Some(ext) = pick.get("sketch").and_then(Value::as_u64).and_then(|s| st.sketch(s))
+            && let Some(curve) = pick.get("curve").and_then(Value::as_str)
+        {
+            // A curve of another sketch (Project to Surface, Intersection Curve) is lit in that
+            // sketch's own plane (#15083).
+            if let Some(ci) = ext.sketch.curve_index(curve) {
+                crate::tools::highlight_curve(&ext.sketch, ci, &ext.plane, painter, proj, &mut display_budget);
+            } else if let Some(w) = ext.sketch.wire_index(curve).and_then(|wi| ext.sketch.wires.get(wi)) {
+                let sel = Stroke::new(3.5, solidcraft_theme::Tokens::view().sel_edge);
+                crate::tools::paint_sketch_path(&w.pts, 0, 0.0, painter, proj, sel);
+            }
         }
     }
 }
@@ -4340,6 +4384,7 @@ mod trim_drag_ui_tests;
 
 #[cfg(test)]
 mod project_surface_tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     /// Project to Surface's Direction choice (#6994): with a top sketch open, a rectangle drawn on a
@@ -4381,7 +4426,7 @@ mod project_surface_tests {
         let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         assert_eq!(sketch.wires.len(), 4, "the four sides on the cylinder");
         for w in &sketch.wires {
-            assert!(w.pts.iter().all(|p| (p.x.hypot(p.y) - 20.0).abs() < 1e-3 && p.z > 10.0 - 1e-3 && p.z < 30.0 + 1e-3), "{}", w.id);
+            assert!(w.pts.iter().all(|p| (p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && p.z > 10.0 - 1e-3 && p.z < 30.0 + 1e-3), "{}", w.id);
         }
         drop(state);
 

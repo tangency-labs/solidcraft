@@ -13,12 +13,14 @@
 //! The cases taken: a screw sweep (live, or its label) of at least a whole turn with no radial
 //! law (a law moves the profile off its radius as it turns), a cylinder whose axis is the
 //! screw's within a thousandth of `tolerance` over the wall's reach, whose face and surface go
-//! round the whole turn, and a profile of straight spans that crosses the radius inside them.
-//! Anything else is `None`, and the general intersection runs as before.
+//! round the whole turn, and a profile of straight spans that either crosses the radius inside
+//! them or stays strictly away from it (certified on the net's own control grid, not on the
+//! label's profile). Anything else is `None`, and the general intersection runs as before.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
 //! closed form per profile span, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
-//! the seam's samples and bisections per crossing.
+//! the seam's samples and bisections per crossing; a miss reads each control point of the net
+//! once (rows times spans), with a cancellation check per span.
 
 use super::section_order::{Affine, Flank};
 use super::{Motion, ProceduralSweep};
@@ -139,9 +141,25 @@ pub(crate) fn intersect(
         return Ok(None);
     };
     let roots: Vec<f64> = ws.iter().map(|&w| (w - a[0]) / b[0]).collect();
-    // No crossing found: leave the pair to the general intersection rather than answer that
-    // there is none.
+    // No crossing found: certify directly on the NURBS net's control grid that every point of the
+    // wall over `p_ivl` stays strictly away from the cylinder's radius, and return empty without
+    // invoking general SSI.
     if roots.is_empty() {
+        let h_abs = h_lo.abs().max(h_hi.abs());
+        let off_len = off.length();
+        let origin_shift = (o - c_origin).length();
+        if net_strictly_off_cylinder(
+            k,
+            net,
+            sweep,
+            o,
+            k_axis,
+            radius,
+            (p_ivl.min(), p_ivl.max()),
+            (tolerance, off_len, tilt, origin_shift, h_abs),
+        )? {
+            return Ok(Some(SurfaceIntersection::default()));
+        }
         return Ok(None);
     }
     // The side the cylinder's natural normal faces: out of the axis (+1) or into it (-1).
@@ -860,4 +878,214 @@ fn seam_cuts(
         previous = current;
     }
     Ok(Some(cuts))
+}
+
+/// Certifies directly on `net`'s control grid (without trusting the stored profile between knots)
+/// that `net` is a degree-1 (profile) by degree-2 (turn) rational quadratic screw net whose rows
+/// share uniform arc weights per span and sweep rigidly by `sweep.turn_at` about `(origin, axis)`,
+/// and that every active span of the net's own radial polyline over `[p_lo, p_hi]` stays strictly
+/// away from `radius` by a margin covering `tolerance`, axis offset/tilt, arc slack and rounding.
+#[allow(clippy::too_many_arguments)]
+fn net_strictly_off_cylinder(
+    k: &Kernel,
+    net: &BSplineSurface,
+    sweep: &ProceduralSweep,
+    origin: Point3,
+    axis: Vec3,
+    radius: f64,
+    p_bounds: (f64, f64),
+    err_terms: (f64, f64, f64, f64, f64),
+) -> Result<bool> {
+    use crate::math::det;
+    use crate::nurbs::math::{CPoint, NOW, NOZ};
+
+    let (p_lo, p_hi) = p_bounds;
+    let (tol, off_len, tilt, origin_shift, h_abs) = err_terms;
+    if !(p_lo < p_hi
+        && [radius, tol, off_len, tilt, origin_shift, h_abs]
+            .into_iter()
+            .all(f64::is_finite))
+    {
+        return Ok(false);
+    }
+    let Some(nurb) = net.gw_nurb() else {
+        return Ok(false);
+    };
+    let (a_map, b_map, swapped) = sweep.definition_map();
+    let (p_deg, q_deg, n_prof, n_turn, prof_knots, turn_knots) = if swapped {
+        (
+            nurb.q(),
+            nurb.p(),
+            nurb.m(),
+            nurb.n(),
+            nurb.v_knots(),
+            nurb.u_knots(),
+        )
+    } else {
+        (
+            nurb.p(),
+            nurb.q(),
+            nurb.n(),
+            nurb.m(),
+            nurb.u_knots(),
+            nurb.v_knots(),
+        )
+    };
+    let (n_prof_pts, n_turn_pts) = (n_prof + 1, n_turn + 1);
+    if p_deg != 1
+        || q_deg != 2
+        || n_prof_pts < 2
+        || n_turn_pts < 3
+        || n_turn_pts % 2 == 0
+        || turn_knots.len() != n_turn_pts + 3
+        || prof_knots.len() != n_prof_pts + 2
+        || turn_knots.first() != turn_knots.get(2)
+        || turn_knots.get(n_turn_pts) != turn_knots.get(n_turn_pts + 2)
+        || prof_knots.first() != prof_knots.get(1)
+        || prof_knots.get(n_prof_pts) != prof_knots.get(n_prof_pts + 1)
+    {
+        return Ok(false);
+    }
+    let n_spans = (n_turn_pts - 1) / 2;
+    if (1..n_spans).any(|s| turn_knots.get(2 * s + 1) != turn_knots.get(2 * s + 2)) {
+        return Ok(false);
+    }
+
+    let get = |i: usize, j: usize| -> Result<Option<(Point3, f64)>> {
+        let cp: CPoint = if swapped {
+            nurb.cpt(j, i)?
+        } else {
+            nurb.cpt(i, j)?
+        };
+        if cp.z == NOZ {
+            return Ok(None);
+        }
+        Ok(if cp.w == NOW {
+            Some((Point3::new(cp.x, cp.y, cp.z), 1.0))
+        } else if cp.w > 0.0 && cp.w.is_finite() {
+            Some((Point3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w), cp.w))
+        } else {
+            None
+        })
+    };
+    let radial = |pt: Point3| -> Vec3 {
+        let q = pt - origin;
+        q - axis * q.dot(axis)
+    };
+    let safe_len = |v: Vec3| -> f64 {
+        let s = v.x.abs().max(v.y.abs()).max(v.z.abs());
+        if s == 0.0 || !s.is_finite() {
+            s
+        } else {
+            s * (v * (1.0 / s)).length()
+        }
+    };
+
+    let Some(&k_start) = turn_knots.get(2) else {
+        return Ok(false);
+    };
+    let th0 = sweep.turn_at(a_map[1] + b_map[1] * k_start).0;
+    let mut base_radials = Vec::new();
+    for i in 0..n_prof_pts {
+        let Some((p0, _)) = get(i, 0)? else {
+            return Ok(false);
+        };
+        let r0 = radial(p0);
+        if !safe_len(r0).is_finite() {
+            return Ok(false);
+        }
+        base_radials.push(r0);
+    }
+
+    // 1. Check active spans of the net's own piecewise-linear radial polyline over `[p_lo, p_hi]`.
+    let mut active_span = false;
+    for (i, pair) in base_radials.windows(2).enumerate() {
+        k.check_cancelled("cylinder_section")?;
+        let [ra, rb] = *pair else { continue };
+        let (Some(&k0), Some(&k1)) = (prof_knots.get(i + 1), prof_knots.get(i + 2)) else {
+            return Ok(false);
+        };
+        if !(k1 > k0) || k1 < p_lo || k0 > p_hi {
+            continue;
+        }
+        let s_lo = ((p_lo.max(k0) - k0) / (k1 - k0)).clamp(0.0, 1.0);
+        let s_hi = ((p_hi.min(k1) - k0) / (k1 - k0)).clamp(0.0, 1.0);
+        if !(s_lo < s_hi) {
+            continue;
+        }
+        active_span = true;
+        let d = rb - ra;
+        let (r_a, r_b) = (safe_len(ra + d * s_lo), safe_len(ra + d * s_hi));
+        let (mut r_min, r_max) = (r_a.min(r_b), r_a.max(r_b));
+        let scale = r_max.max(safe_len(d));
+        if !scale.is_finite() {
+            return Ok(false);
+        }
+        if scale > 0.0 {
+            let (a_s, d_s) = (ra * (1.0 / scale), d * (1.0 / scale));
+            let dd = d_s.dot(d_s);
+            if dd > 0.0 {
+                let sf = -a_s.dot(d_s) / dd;
+                if sf > s_lo && sf < s_hi {
+                    r_min = r_min.min(safe_len(ra + d * sf));
+                }
+            }
+        }
+        let margin = tol
+            + off_len
+            + tilt * (r_max + origin_shift + h_abs)
+            + 2.0 * ARC_SLACK * r_max.max(1.0)
+            + 128.0 * f64::EPSILON * (r_max + radius + h_abs + 1.0);
+        if !(margin.is_finite() && (r_max < radius - margin || r_min > radius + margin)) {
+            return Ok(false);
+        }
+    }
+    if !active_span {
+        return Ok(false);
+    }
+
+    // 2. Certify every turn span rotates every profile row rigidly with uniform row weights.
+    let rot = |v: Vec3, sin: f64, cos: f64| v * cos + axis.cross(v) * sin;
+    for s in 0..n_spans {
+        k.check_cancelled("cylinder_section")?;
+        let (Some(&ka), Some(&kb)) = (turn_knots.get(2 * s + 2), turn_knots.get(2 * s + 3)) else {
+            return Ok(false);
+        };
+        let th_a = sweep.turn_at(a_map[1] + b_map[1] * ka).0;
+        let th_b = sweep.turn_at(a_map[1] + b_map[1] * kb).0;
+        let h = 0.5 * (th_b - th_a);
+        let cos_h = det::cos(h);
+        if !(h.abs() > 0.0 && h.abs() <= super::MAX_HALF_ANGLE && cos_h > 0.0) {
+            return Ok(false);
+        }
+        let (da, db, inv_cos_h) = (th_a - th0, th_b - th0, 1.0 / cos_h);
+        let ((sa, ca), (sb, cb), (sm, cm)) = (
+            det::sin_cos(da),
+            det::sin_cos(db),
+            det::sin_cos(0.5 * (da + db)),
+        );
+        let mut ref_w0: Option<f64> = None;
+        for (i, &r0) in base_radials.iter().enumerate() {
+            let (Some((p0, w0)), Some((p1, w1)), Some((p2, w2))) =
+                (get(i, 2 * s)?, get(i, 2 * s + 1)?, get(i, 2 * s + 2)?)
+            else {
+                return Ok(false);
+            };
+            if !(w0 > 0.0 && w1 > 0.0 && w2 > 0.0) {
+                return Ok(false);
+            }
+            let w_base = *ref_w0.get_or_insert(w0);
+            let slack = ARC_SLACK * safe_len(r0).max(1.0);
+            let geom_ok = safe_len(radial(p0) - rot(r0, sa, ca)) <= slack
+                && safe_len(radial(p1) - rot(r0, sm, cm) * inv_cos_h) <= slack
+                && safe_len(radial(p2) - rot(r0, sb, cb)) <= slack;
+            let weights_ok = (w0 - w_base).abs() <= ARC_SLACK * w_base
+                && (w1 / (w0 * cos_h) - 1.0).abs() <= ARC_SLACK
+                && (w2 / w0 - 1.0).abs() <= ARC_SLACK;
+            if !(geom_ok && weights_ok) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }

@@ -54,6 +54,9 @@ const METHODS: &[&str] = &[
     "document.selection",
     // Read only: the design's id and revision, which the agent's tools poll to see changes.
     "document.revision",
+    // Read only: the same id and revision, then a line each time the design changes, so the
+    // agent's tools need not poll (#29607).
+    "control.subscribe",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -219,6 +222,7 @@ fn reads_only(id: &str) -> bool {
                 | "render.backends"
                 | "render.settings.get"
                 | "file.slicers"
+                | "file.apps"
                 | "engine.describe"
                 | "plugin.check"
                 | "plugin.tools"
@@ -411,12 +415,29 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
     // Files, and commands that replace, reload, or close the active design.
     let file_command = id.starts_with("file.") || id.starts_with("doc.") || matches!(id, "render.export" | "render.start" | "document.close");
     // The question says which program a send to a slicer would start.
-    let with_slicer =
-        |question: String| match params.get("slicer").and_then(Value::as_str).filter(|_| id.ends_with("save_mesh") || id.ends_with("send_to_slicer"))
-        {
-            Some(slicer) => format!("{question}, send to {}", slicer.chars().take(200).collect::<String>()),
-            None => question,
+    // An app is named by its `target`: the user added it, and the question says which one starts.
+    let with_slicer = |question: String| {
+        let program = if id.ends_with("send_to_app") {
+            params.get("target")
+        } else if id.ends_with("save_mesh") || id.ends_with("send_to_slicer") {
+            params.get("slicer")
+        } else {
+            None
         };
+        match program.and_then(Value::as_str) {
+            // An app: the command it would start, as its template says, so the user can see what runs.
+            Some(program) if id.ends_with("send_to_app") => match solidcraft_engine::apps::describe(program) {
+                Some(command) => format!(
+                    "{question}, send to {} (starts: {})",
+                    program.chars().take(200).collect::<String>(),
+                    command.chars().take(400).collect::<String>()
+                ),
+                None => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+            },
+            Some(program) => format!("{question}, send to {}", program.chars().take(200).collect::<String>()),
+            None => question,
+        }
+    };
     // The model leaves the machine: the user is asked, whatever the agent says about consent.
     if id == "file.open_in_easyprint" {
         return Verdict::Ask(format!("{id}, upload the model to Printables' servers (EasyPrint)"));
@@ -647,6 +668,26 @@ mod tests {
             matches!(exec("file.open_in_easyprint", json!({"bodies": ["Part"], "consent": true})), Verdict::Ask(a) if a.contains("upload the model"))
         );
         assert!(matches!(exec("file.send_to_slicer", json!({})), Verdict::Ask(_)));
+        // An app the user added is named in the question, and listing the apps asks nothing.
+        assert!(matches!(exec("file.send_to_app", json!({"target": "Viewer", "format": "sc"})), Verdict::Ask(a) if a.ends_with("send to Viewer")));
+        assert!(matches!(exec("file.send_to_app", json!({})), Verdict::Ask(_)));
+        // With the app known, the question shows the command it would start.
+        let known = solidcraft_engine::apps::AppTarget {
+            id: "gatetest".into(),
+            name: "Gate Test".into(),
+            program: "/opt/gatetest".into(),
+            args: vec!["--title={name}".into(), "{file}".into()],
+            ..Default::default()
+        };
+        // The app list is process-wide and every command run sets it, so another test may reset it
+        // between the two lines: try again until the question is seen with it set.
+        let asked = (0..500).any(|_| {
+            solidcraft_engine::apps::set_targets(std::slice::from_ref(&known));
+            matches!(exec("file.send_to_app", json!({"target": "gatetest"})), Verdict::Ask(a) if a.contains("starts: /opt/gatetest --title={name} {file}"))
+        });
+        solidcraft_engine::apps::set_targets(&[]);
+        assert!(asked, "the question shows the command the app would start");
+        assert!(runs(&exec("file.apps", json!({}))));
     }
 
     /// `path`, `source` and friends are also geometry (curve ids, edges, occurrence ids): those
@@ -987,6 +1028,18 @@ mod tests {
         }
     }
 
+    /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with
+    /// either reach, and its params are named fields like every other request's.
+    #[test]
+    fn the_agents_tools_may_subscribe_to_design_changes() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for params in [json!({}), json!({"changes": true}), Value::Null] {
+                assert_eq!(request_as("control.subscribe", &params, 0, reach), Verdict::Run { change: false }, "{params}");
+            }
+            assert!(matches!(request_as("control.subscribe", &json!([true]), 0, reach), Verdict::Refuse(_)));
+        }
+    }
+
     /// The Assistant bridge (#23624) is for an external harness only: the chat's own agent can
     /// never list, read, send to or stop an Assistant, its own or another tab's, so it cannot
     /// prompt itself or another conversation. None is in `METHODS`, and none of the approval
@@ -1072,6 +1125,7 @@ mod tests {
             ("doc.open", json!({"path": "other.sc"})),
             ("file.export", json!({"path": "x.stl"})),
             ("file.send_to_slicer", json!({"slicer": "prusa"})),
+            ("file.send_to_app", json!({"target": "viewer"})),
             ("render.export", json!({})),
         ];
         let same = |a: &Verdict, b: &Verdict| std::mem::discriminant(a) == std::mem::discriminant(b);

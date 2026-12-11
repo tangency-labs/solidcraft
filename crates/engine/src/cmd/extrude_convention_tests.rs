@@ -596,3 +596,136 @@ fn symmetric_offset_with_second_distance_is_rejected() {
         .to_string();
     assert!(err_from.contains("symmetric offset with From Object"), "unexpected error: {err_from}");
 }
+
+/// A body's exact volume.
+fn volume_of(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume
+}
+
+/// A sketch on the plane parallel to XY at height `z`, holding `rect`'s rectangle.
+fn rect_at(s: &mut Session, name: &str, z: f64, rect: [[f64; 2]; 2]) {
+    run(s, "sketch.create", json!({"plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":name}));
+    run(s, "sketch.rectangle.two_point", json!({"p0":rect[0],"p1":rect[1]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+#[test]
+fn extrude_to_next_ends_at_the_first_face_in_its_way() {
+    let mut s = Session::default();
+    // A 20 x 20 slab from z = 20 to 22.
+    rect_at(&mut s, "Under", 20.0, [[-5.0, -5.0], [15.0, 15.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Under","distance":2,"operation":"new","body_name":"Slab"}));
+    // A 10 x 10 post up from z = 0 runs to the slab's underside: 10 x 10 x 20.
+    rect_at(&mut s, "Base", 0.0, [[0.0, 0.0], [10.0, 10.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Base","to_next":true,"operation":"new","name":"Up","body_name":"Post"}));
+    assert!((volume_of(&s, "Post") - 2000.0).abs() < 1e-6, "{}", volume_of(&s, "Post"));
+    let FeatureKind::Extrude { extent, .. } = &s.doc.find_feature("Up").unwrap().kind else { panic!("extrude") };
+    assert!(extent.to_next && !extent.through_all);
+    // It saves `to_next`, and a design read back builds the same post.
+    let saved = serde_json::to_value(&*s.doc).unwrap();
+    let text = saved.to_string();
+    assert!(text.contains("\"to_next\":true"));
+    let read: Document = serde_json::from_value(saved).unwrap();
+    assert_eq!(read, *s.doc);
+    // `extent: to_next` says the same; started inside the slab, a cut runs on to where it leaves:
+    // 4 x 4 x 1 out of the slab's 800.
+    rect_at(&mut s, "Inside", 21.0, [[0.0, 0.0], [4.0, 4.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Inside","extent":"to_next","operation":"cut","targets":["Slab"]}));
+    assert!((volume_of(&s, "Slab") - 784.0).abs() < 1e-6, "{}", volume_of(&s, "Slab"));
+    // Refused: a cut that starts in air (it would end on the first face and cut nothing), a
+    // profile beside every body, and To Next with an extent it does not go with.
+    let refused = |s: &mut Session, p: Value| s.execute("solid.extrude", &p).unwrap_err().to_string();
+    rect_at(&mut s, "Air", 10.0, [[-4.0, -4.0], [-1.0, -1.0]]);
+    let e = refused(&mut s, json!({"sketch":"Air","to_next":true,"operation":"cut","targets":["Slab"]}));
+    assert!(e.contains("cuts nothing"), "{e}");
+    rect_at(&mut s, "Aside", 0.0, [[30.0, 0.0], [40.0, 10.0]]);
+    let e = refused(&mut s, json!({"sketch":"Aside","to_next":true,"operation":"new"}));
+    assert!(e.contains("meets no body"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"through_all":true,"operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"direction":"symmetric","operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+    let e = refused(&mut s, json!({"sketch":"Base","to_next":true,"extent":"through_all","operation":"new"}));
+    assert!(e.contains("does not go with `to_next`"), "{e}");
+}
+
+/// A post up to the next body, and its copy, follow that body when it moves: their results are not
+/// taken from the cache, though the slab is none of the bodies they operate on.
+#[test]
+fn extrude_to_next_follows_the_body_it_ends_on() {
+    let built = |z: f64| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"Z","expression":format!("{z} mm"),"unit":"mm"}));
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,"Z"],"operation":"new","body_name":"Slab"}));
+        rect_at(&mut s, "Base", 0.0, [[10.0, 10.0], [20.0, 20.0]]);
+        run(&mut s, "solid.extrude", json!({"sketch":"Base","to_next":true,"operation":"new","name":"Up","body_name":"Post"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Up"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+        s
+    };
+    let posts = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().filter(|b| b.name != "Slab").map(|b| volume_of(s, &b.name)).collect() };
+    let mut s = built(50.0);
+    for (z, undone) in [(50.0, false), (60.0, false), (70.0, false), (60.0, true)] {
+        if undone {
+            run(&mut s, "edit.undo", json!({}));
+        } else if z != 50.0 {
+            run(&mut s, "parameters.change", json!({"name":"Z","expression":format!("{z} mm")}));
+        }
+        let (now, afresh) = (posts(&s), posts(&built(z)));
+        assert!((volume_of(&s, "Post") - 100.0 * z).abs() < 1e-6, "slab at {z}: {now:?}");
+        assert!(now.len() == 2 && now.iter().zip(&afresh).all(|(a, b)| (a - b).abs() < 1e-6), "slab at {z}: {now:?}, built afresh {afresh:?}");
+    }
+}
+
+/// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
+/// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
+/// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.
+/// A Join takes the body it ends on, as To Object does, so the near lid (800) joins Base: 5120.
+#[test]
+fn extrude_to_next_from_its_own_body_ends_at_the_nearest_lid() {
+    let mut s = Session::default();
+    let block = |s: &mut Session, name: &str, corner: [f64; 3], size: [f64; 3]| {
+        run(s, "solid.box", json!({"length":size[0],"width":size[1],"height":size[2],"corner":corner,"body_name":name}));
+    };
+    block(&mut s, "Base", [0.0, 0.0, 0.0], [20.0, 20.0, 10.0]);
+    block(&mut s, "Below", [0.0, 0.0, -20.0], [20.0, 20.0, 5.0]);
+    block(&mut s, "Near", [0.0, 0.0, 30.0], [20.0, 20.0, 2.0]);
+    block(&mut s, "Far", [0.0, 0.0, 40.0], [20.0, 20.0, 2.0]);
+    rect_at(&mut s, "Boss", 10.0, [[8.0, 8.0], [12.0, 12.0]]);
+    run(&mut s, "solid.extrude", json!({"sketch":"Boss","to_next":true,"operation":"join","targets":["Base"]}));
+    let base = volume_of(&s, "Base");
+    assert!((base - 5120.0).abs() < 1e-6, "{base}");
+    assert!(s.model.state().body("Near").is_none(), "the near lid joined Base");
+    for (name, v) in [("Below", 2000.0), ("Far", 800.0)] {
+        assert!((volume_of(&s, name) - v).abs() < 1e-6, "{name} {}", volume_of(&s, name));
+    }
+}
+
+/// Two profile regions run down onto a body stepped from one cone to another, each ending on its
+/// own cone. The revolve's profile, (r, z): (0, 0), (20, 0), (20, 5), (10, 10), (0, 20), so the
+/// lower cone's surface is z = 15 - r / 2 and the upper one's z = 20 - r; its volume is 3500 pi.
+/// Down from z = 30, the disc r <= 4 adds the integral of (10 + r) 2 pi r dr, 608 pi / 3, and
+/// the ring 13 <= r <= 17 that of (15 + r / 2) 2 pi r dr, 8116 pi / 3.
+#[test]
+fn extrude_to_next_ends_each_region_on_its_own_cone() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"Profile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[20,5],[10,10],[0,20],[0,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"y","angle":"360 deg","operation":"new","body_name":"Steps"}));
+    assert!((volume_of(&s, "Steps") - 3500.0 * PI).abs() < 1e-6 * 3500.0 * PI);
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,30],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"Rings"}));
+    for r in [4, 13, 17] {
+        run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":r}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch":"Rings","profiles":[{"point":[0,0]},{"point":[15,0]}],"to_next":true,"direction":"negative","operation":"join","targets":["Steps"]}),
+    );
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let want = (3500.0 + 608.0 / 3.0 + 8116.0 / 3.0) * PI;
+    assert!((volume_of(&s, "Steps") - want).abs() < 1e-6 * want, "{} {want}", volume_of(&s, "Steps"));
+}

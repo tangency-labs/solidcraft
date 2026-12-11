@@ -10,6 +10,7 @@
 //! canvases must call `navigation::handle` rather than reading drags or the wheel themselves;
 //! `hand_rolled_camera_input_is_rejected` fails when they do.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::json;
@@ -18,9 +19,9 @@ use solidcraft_kernel::points::{centroid_and_mean_radius, point_displacement, po
 use solidcraft_viewport::Camera;
 
 use crate::SolveApp;
-use crate::prefs::{OrbitAround, pivot_under};
+use crate::prefs::{OrbitAround, model_point_under, pivot_under};
 use crate::space_mouse::Motion;
-use crate::viewport::{Hit, NavMode, axis_rect, nearest_quarter_turn, pick, pick_cached, projection};
+use crate::viewport::{Hit, NavMode, axis_rect, boxes_in_view, nearest_quarter_turn, pick, pick_cached, projection};
 
 #[cfg(test)]
 #[path = "navigation_motion_tests.rs"]
@@ -406,7 +407,7 @@ pub(crate) fn pinch_factor(input: &egui::InputState, options: egui::InputOptions
                 if modifiers.matches_any(options.zoom_modifier) && !claims_scroll(*modifiers, zoom_modifier) =>
             {
                 let points = wheel_points(*unit, *delta, options, page_height);
-                let f = (options.scroll_zoom_speed * (points.x + points.y)).exp();
+                let f = (options.scroll_zoom_speed * (points.x + points.y)).det_exp();
                 if f.is_finite() && f > 0.0 {
                     factor *= f;
                 }
@@ -516,6 +517,14 @@ fn with_fov(cam: &mut Camera, fov: f64, f: impl FnOnce(&mut Camera)) {
 fn zoom_in_view(app: &mut SolveApp, factor: f64, anchor: Option<Vec3>) {
     let fov = app.view_fov();
     with_fov(&mut app.cam, fov, |cam| cam.zoom_at(factor, anchor));
+}
+
+/// `Camera::pan` on the app's camera at the drawn angle: the model at the view's centre moves
+/// with the pointer. The stored angle (0 unless a saved view set one) would pan a perspective view
+/// faster than the pointer, as the touchpad's and the 3D mouse's pans never did.
+fn pan_in_view(app: &mut SolveApp, dx: f64, dy: f64, height: f64) {
+    let fov = crate::viewport::drawn_camera(app).fov;
+    with_fov(&mut app.cam, fov, |cam| cam.pan(dx, dy, height));
 }
 
 /// Zoom anchor: the model point under the cursor, else the target's depth.
@@ -750,6 +759,14 @@ pub(crate) fn view_key(app: &mut SolveApp, ctx: &egui::Context, key: egui::Key, 
         let _ = app.run("view.navigate", json!({"camera": from, "action": action, "degrees": degrees}));
     }
     ctrl || !result
+}
+
+/// Level View (#29141): turn a rolled view about its line of sight until up is up, gliding as
+/// the other view changes do. The direction, target, zoom and projection stay.
+pub(crate) fn level(app: &mut SolveApp) {
+    // From where a glide in flight is going, as the arrow steps turn.
+    let from = app.cam_anim.map_or(app.cam, |a| a.to);
+    let _ = app.run("view.navigate", json!({"camera": from, "action": "level"}));
 }
 
 /// Each frame an arrow turning the view is held past a tap: turn at a steady rate by the frame's
@@ -1151,7 +1168,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     if wheel_inside && pinch != 1.0 {
         app.viewport.orbit_free = None;
         // Spread zooms in: the camera distance shrinks by the pinch factor.
-        let f = f64::from(pinch).powf(-crate::prefs::zoom_sign(app));
+        let f = f64::from(pinch).det_powf(-crate::prefs::zoom_sign(app));
         let anchor = zoom_anchor(app, rect, hover, caps.orbit);
         if app.preferences.nav == crate::prefs::TOUCHPAD_NAV {
             let mut params = json!({"motion":"zoom", "factor":f.clamp(0.05,20.0)});
@@ -1166,7 +1183,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     }
     if wheel_inside && scroll.is_finite() && scroll != 0.0 {
         app.viewport.orbit_free = None;
-        let f = (-scroll as f64 * 0.0015 * f64::from(app.preferences.wheel_zoom_speed) * crate::prefs::zoom_sign(app)).exp();
+        let f = (-scroll as f64 * 0.0015 * f64::from(app.preferences.wheel_zoom_speed) * crate::prefs::zoom_sign(app)).det_exp();
         let anchor = zoom_anchor(app, rect, hover, caps.orbit);
         if app.preferences.nav == crate::prefs::TOUCHPAD_NAV {
             let mut params = json!({"motion":"zoom", "factor":f.clamp(0.05,20.0)});
@@ -1186,7 +1203,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             camera_motion(app, rect, json!({"motion":"pan","delta":[pan.x,pan.y]}));
         } else {
             app.cancel_view_animation();
-            app.cam.pan(f64::from(pan.x), f64::from(pan.y), h);
+            pan_in_view(app, f64::from(pan.x), f64::from(pan.y), h);
         }
     }
     if wheel_inside && caps.orbit && trackpad_orbit && orbit_points != egui::Vec2::ZERO {
@@ -1321,8 +1338,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // longer be a click: a Magic Mouse moves the pointer a fraction of a point as it is clicked (#5517).
     // On that frame the drag catches up with the whole way from the press, so none of it is lost.
     let (right_drag, travel) = ui.input(|i| {
-        // A press on a free part turns the part instead (`occurrence_rotate`).
-        let drag = secondary_down && !i.pointer.could_any_button_be_click() && !crate::occurrence_rotate::holds(app);
+        let drag = secondary_down && !i.pointer.could_any_button_be_click();
         (drag, i.pointer.press_origin().zip(i.pointer.latest_pos()).map(|(from, to)| to - from))
     });
     // A side button the user mapped to a drag in Preferences works the same way: it navigates once
@@ -1478,11 +1494,11 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if touch.mode == Some(NavMode::Orbit) && caps.orbit && touch.delta != egui::Vec2::ZERO {
             orbit(app, rect, f64::from(touch.delta.x), f64::from(touch.delta.y), touch.centre);
         } else if touch.mode == Some(NavMode::Pan) && touch.delta != egui::Vec2::ZERO {
-            app.cam.pan(f64::from(touch.delta.x), f64::from(touch.delta.y), h);
+            pan_in_view(app, f64::from(touch.delta.x), f64::from(touch.delta.y), h);
         }
         if touch.zoom.is_finite() && touch.zoom > 0.0 && touch.zoom != 1.0 {
             let anchor = zoom_anchor(app, rect, touch.centre, caps.orbit);
-            zoom_in_view(app, f64::from(touch.zoom).powf(-crate::prefs::zoom_sign(app)), anchor);
+            zoom_in_view(app, f64::from(touch.zoom).det_powf(-crate::prefs::zoom_sign(app)), anchor);
         }
         if caps.orbit && app.preferences.touch_twist_turns && touch.settle_twist && touch_flat {
             touch_twist_finish(app, rect, touch.centre);
@@ -1503,12 +1519,13 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 app.viewport.orbit_free = None;
                 let anchor = model_zoom_anchor(app, rect, app.viewport.nav_toggle_at.or(hover), caps.orbit);
                 let sign = if crate::prefs::nav_preset(&app.preferences.nav).reverse_drag_zoom { -1.0 } else { 1.0 };
-                zoom_in_view(app, (f64::from(delta.y) * 0.01 * sign * crate::prefs::zoom_sign(app)).exp(), anchor);
+                zoom_in_view(app, (f64::from(delta.y) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp(), anchor);
             }
         } else if delta != egui::Vec2::ZERO {
             let mut params = json!({"motion":if mode == NavMode::Pan {"pan"} else {"orbit"},"delta":[delta.x,delta.y]});
             if mode == NavMode::Orbit {
                 let at = hover.unwrap_or(rect.center()) - delta;
+                find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
                 let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), at);
                 (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
                 app.viewport.orbit_mark = orbit_mark(app, pivot);
@@ -1568,7 +1585,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 app.cancel_view_animation();
             }
             match mode {
-                Some(NavMode::Pan) => app.cam.pan(f64::from(delta.x), f64::from(delta.y), h),
+                Some(NavMode::Pan) => pan_in_view(app, f64::from(delta.x), f64::from(delta.y), h),
                 // Opt-in drag-zoom holds the press point (#7435). Following the moving pointer
                 // would slide the zoom away from what was pressed on.
                 Some(NavMode::Zoom) => {
@@ -1580,7 +1597,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                         && button == Some(crate::prefs::NavButton::Right)
                         && mods.alt;
                     let movement = if horizontal { -delta.x } else { delta.y };
-                    let f = (f64::from(movement) * 0.01 * sign * crate::prefs::zoom_sign(app)).exp();
+                    let f = (f64::from(movement) * 0.01 * sign * crate::prefs::zoom_sign(app)).det_exp();
                     zoom_in_view(app, f, anchor);
                 }
                 _ => {}
@@ -1614,6 +1631,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         if pressed || key || dragging || motion.is_some() || !caps.orbit {
             app.viewport.spin = false;
         } else {
+            find_lost_view_centre(app, rect, app.viewport.spin_pivot_at);
             let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.spin_pivot, app.viewport.spin_pivot_at), rect.center());
             (app.viewport.spin_pivot, app.viewport.spin_pivot_at) = kept;
             app.viewport.orbit_mark = orbit_mark(app, pivot);
@@ -1742,7 +1760,7 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
             let normal = plane.normal();
             let mut initial = app.cam.looking_from(normal);
             if normal.z.abs() > 0.999 {
-                initial.yaw = if normal.z > 0.0 { (-plane.x.y).atan2(plane.x.x) } else { plane.x.y.atan2(plane.x.x) };
+                initial.yaw = if normal.z > 0.0 { (-plane.x.y).det_atan2(plane.x.x) } else { plane.x.y.det_atan2(plane.x.x) };
             }
             let (right, up, back) = app.cam.basis();
             let (initial_right, initial_up, initial_back) = initial.basis();
@@ -1754,29 +1772,42 @@ pub(crate) fn device(app: &mut SolveApp, rect: Rect, caps: NavCaps) {
     // Off by default: the cap (and a device app, read as one) can pass through the model, as before. The wheel and
     // pinch keep their separate "Zoom to the cursor" preference.
     let anchor = model_zoom_anchor(app, rect, Some(rect.center()), caps.orbit);
-    // The view turns around the model in the middle of the view, else the middle of the bodies in
-    // view, so what the user is looking at stays put. Off: around the view's centre, as before.
-    // The cap keeps the point it started turning around until it is back at rest (and the view
-    // shows it there).
-    // With Orbit around the selection on and something selected, it turns about the middle of
-    // the selection instead, whichever of the two is chosen.
-    let pivot = if turn && (app.preferences.space_mouse_model_pivot || selection_orbits(app)) {
-        let cap = app.viewport.device_motion.is_some_and(|m| m.motion.rotation != [0.0; 3]);
-        match app.viewport.device_pivot.filter(|_| cap) {
-            Some(p) => Some(p),
-            None => {
-                let p = selection_pivot(app).or_else(|| {
-                    app.preferences.space_mouse_model_pivot.then(|| crate::prefs::pivot_under(app, &projection(app, rect), rect.center()))
-                });
-                if cap {
-                    app.viewport.device_pivot = p;
-                }
-                p
-            }
-        }
-    } else {
+    // The point the view turns around, held still on screen and marked with the faint ball
+    // (`viewport::paint_device_pivot`). With Orbit around the selection on and something selected,
+    // the middle of the selection. Else Traced (`space_mouse_model_pivot`) turns around the model
+    // in the middle of the view, else the middle of the bodies in view, so what the user is
+    // looking at stays put (#7435). Else (Classic) Preferences' Orbit around decides, as it does
+    // for a drag: the world origin, the model point under the pointer, or the view's centre, which
+    // is no point and unmarked, as before (#10452). The cap keeps the point it started turning
+    // around until it is back at rest (and the view shows it there).
+    let cap = app.viewport.device_motion.is_some_and(|m| m.motion.rotation != [0.0; 3]);
+    let pivot = if !turn {
         None
+    } else if let Some(p) = app.viewport.device_pivot.filter(|_| cap) {
+        Some(p)
+    } else {
+        let p = selection_pivot(app).or_else(|| {
+            if app.preferences.space_mouse_model_pivot {
+                return Some(pivot_under(app, &projection(app, rect), rect.center()));
+            }
+            match app.preferences.orbit_around {
+                OrbitAround::ViewCentre => None,
+                OrbitAround::Origin => Some(Vec3::ZERO),
+                OrbitAround::Cursor => {
+                    let at = app.viewport.mouse.filter(|p| rect.contains(*p)).unwrap_or(rect.center());
+                    Some(pivot_under(app, &projection(app, rect), at))
+                }
+            }
+        });
+        if cap {
+            app.viewport.device_pivot = p;
+        }
+        p
     };
+    // Around the view's centre the cap turns about the camera's target, wherever zooms and pans left it.
+    if turn && cap && pivot.is_none() {
+        find_lost_target(app, rect);
+    }
     if let Some(queued) = app.viewport.device_motion.take() {
         let before = app.cam;
         let lock = app.preferences.space_mouse_horizon_lock;
@@ -1811,7 +1842,7 @@ fn level_horizon(cam: &mut Camera, seconds: f64, over_poles: bool) {
     }
     let level = if over_poles { (cam.roll / PI).round() * PI } else { 0.0 };
     let off = (cam.roll - level + PI).rem_euclid(TAU) - PI;
-    let eased = off * (-HORIZON_LEVEL_RATE * seconds).exp();
+    let eased = off * (-HORIZON_LEVEL_RATE * seconds).det_exp();
     cam.roll = level + if eased.abs() < 1e-4 { 0.0 } else { eased };
 }
 
@@ -1844,7 +1875,7 @@ pub(crate) fn device_camera(
     // profile can swap the physical forward/back and up/down axes before they reach here.
     let pan = height * CAP_PAN_PER_SECOND * seconds;
     cam.pan(x * pan, z * pan, height);
-    cam.zoom_at((-y * CAP_ZOOM_PER_SECOND * seconds).exp(), anchor);
+    cam.zoom_at((-y * CAP_ZOOM_PER_SECOND * seconds).det_exp(), anchor);
     if turn {
         // These are logical 3DxWare coordinates after the profile mapping: Rx is Tilt, Ry is
         // Roll and Rz is Spin. The KMJ profile swaps physical Ry/Rz for the selected navigation
@@ -1881,7 +1912,7 @@ pub(crate) fn device_camera(
 /// or on its side, the cap still turns the view the way it is pushed on screen, not the way the
 /// world's axes lie. Unrolled, this is [`Camera::orbit`] exactly.
 fn orbit_on_screen(cam: &mut Camera, dx: f64, dy: f64) {
-    let (sin, cos) = cam.roll.sin_cos();
+    let (sin, cos) = cam.roll.det_sin_cos();
     cam.orbit(dx * cos + dy * sin, dy * cos - dx * sin);
 }
 
@@ -1932,6 +1963,11 @@ pub(crate) fn orbit_drag(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press
 /// [`orbit_drag`] in the orbit style `free` names, which a mouse drag takes from
 /// [`mouse_free_orbit`].
 fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Option<Pos2>, snap: bool, around_cursor: bool, free_style: bool) {
+    if around_cursor {
+        find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
+    } else if app.viewport.orbit_free.is_none() {
+        find_lost_target(app, rect);
+    }
     let displayed = app.cam;
     let previous_free = app.viewport.orbit_free.take();
     if let Some(free) = previous_free {
@@ -1961,6 +1997,9 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
 /// about the model's visible center (`kept_view_middle`) so the object turns in place (#26176).
 pub(crate) fn orbit_custom_gizmo(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, snap: bool) {
     let free_style = app.preferences.free_orbit;
+    if app.preferences.orbit_around != OrbitAround::Origin {
+        find_lost_view_middle(app, rect, app.viewport.orbit_pivot_at);
+    }
     let displayed = app.cam;
     let previous_free = app.viewport.orbit_free.take();
     if let Some(free) = previous_free {
@@ -2127,6 +2166,7 @@ pub(crate) fn middle_double_click(app: &mut SolveApp, ui: &egui::Ui, rect: Rect,
 /// it stays under the middle of the view (see [`kept_view_middle`]).
 pub fn orbit(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: Option<Pos2>) {
     let free = app.preferences.free_orbit;
+    find_lost_view_centre(app, rect, app.viewport.orbit_pivot_at);
     orbit_styled(app, rect, dx, dy, press, free);
 }
 
@@ -2180,8 +2220,8 @@ fn apply_orbit_with_pivot(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64
     // and takes the roll a step nearer upright at a steady rate, so short strokes add up as one
     // long drag does.
     let roll = (app.cam.roll + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-    let (sin, cos) = roll.sin_cos();
-    let unroll = (dx.hypot(dy) * std::f64::consts::PI / UNROLL_TRAVEL).min(roll.abs());
+    let (sin, cos) = roll.det_sin_cos();
+    let unroll = (dx.det_hypot(dy) * std::f64::consts::PI / UNROLL_TRAVEL).min(roll.abs());
     let (dx, dy) = (from.dx + dx * cos + dy * sin, from.dy + dy * cos - dx * sin);
     app.cam = from.start;
     let keep = pivot.map(|p| (p, app.cam.frame_coords(p)));
@@ -2353,15 +2393,8 @@ pub(crate) fn view_middle(app: &SolveApp, rect: Rect) -> Option<Vec3> {
     if crate::render_workspace::active(app) {
         return None;
     }
-    // The middle of the model the view shows: the turn keeps it still on screen, so the model
-    // turns in place. It is only a pivot while the view shows it.
-    let bounds = crate::viewport::view_bounds(app);
-    if !bounds.is_empty() && bounds.min.is_finite() && bounds.max.is_finite() {
-        let middle = bounds.center();
-        let shown = projection(app, rect).to_screen(middle);
-        if shown.is_some_and(|at| rect.contains(at)) {
-            return Some(middle);
-        }
+    if let Some(middle) = model_middle_in_view(app, rect) {
+        return Some(middle);
     }
     let middle = home_centre(app)?;
     if !middle.is_finite() || middle.distance(rect.center()) < 0.5 {
@@ -2376,6 +2409,90 @@ pub(crate) fn view_middle(app: &SolveApp, rect: Rect) -> Option<Vec3> {
     }
     let p = origin + dir * ((proj.cam.target - origin).dot(back) / along);
     p.is_finite().then_some(p)
+}
+
+/// The middle of the model, while the view shows it: a turn about it keeps it still on screen, so the
+/// model turns in place.
+fn model_middle_in_view(app: &SolveApp, rect: Rect) -> Option<Vec3> {
+    let bounds = crate::viewport::view_bounds(app);
+    if bounds.is_empty() || !bounds.min.is_finite() || !bounds.max.is_finite() {
+        return None;
+    }
+    let middle = bounds.center();
+    projection(app, rect).to_screen(middle).is_some_and(|at| rect.contains(at)).then_some(middle)
+}
+
+/// [`find_lost_view_middle`] for an orbit by Orbit around: only around the view's centre, with no
+/// chosen or selected point to turn about.
+fn find_lost_view_centre(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
+    if app.preferences.orbit_around == OrbitAround::ViewCentre && centred_pivot(app).is_none() && selection_pivot(app).is_none() {
+        find_lost_view_middle(app, rect, kept_at);
+    }
+}
+
+/// [`find_lost_target`] as an orbit about [`view_middle`] begins (`kept_at`, where its pivot was chosen,
+/// is still `None`), only where that turns about the camera's target or a point as deep: while the
+/// view shows the middle of the model, the orbit turns about that and the camera is left alone. The Render
+/// preview follows the same rule, so its camera goes on moving as the modelling viewport's does.
+fn find_lost_view_middle(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
+    if kept_at.is_none() && model_middle_in_view(app, rect).is_none() {
+        find_lost_target(app, rect);
+    }
+}
+
+/// Bring a camera target that has lost the model back to it, along the line of sight, so the picture
+/// stays as it is. A pan moves the target across the view and a parallel zoom leaves its depth alone, so
+/// turning a far-off view with the model off to one side leaves the target far in front of the model or
+/// behind it, with nothing on screen to show it. Back at the model, a small turn about the view's
+/// centre then threw the model out of the view (#20257).
+fn find_lost_target(app: &mut SolveApp, rect: Rect) {
+    if let Some(found) = found_target(app, rect) {
+        app.cam.target = found.target;
+        app.cam.distance = found.distance;
+    }
+}
+
+/// The drawn camera with its target back at the model, or `None` while the target is not lost. It is
+/// lost when it is farther from everything in view than the view is large, so that a turn can take all
+/// of it out of the view; or when the model is in the middle of the view and the target is outside the
+/// box of what is in view. A target beside a model that is off to one side is where the user put it,
+/// and stays.
+fn found_target(app: &SolveApp, rect: Rect) -> Option<Camera> {
+    let proj = projection(app, rect);
+    let cam = proj.cam;
+    let boxes = boxes_in_view(app, &proj);
+    let nearest = boxes.iter().min_by(|a, b| a.distance_to(cam.target).total_cmp(&b.distance_to(cam.target)))?;
+    let seen = boxes.iter().fold(solidcraft_engine::geom::Aabb3::EMPTY, |a, b| a.union(b));
+    let aspect = f64::from(proj.rect.width()) / f64::from(proj.rect.height().max(1.0));
+    let near = nearest.distance_to(cam.target) <= cam.half_height_at(nearest.center()) * (1.0 + aspect);
+    // A target on the side of the box is in it: the slack is under a point on screen.
+    if near && seen.inflated(cam.half_height() * 1e-3).contains(cam.target) {
+        return None;
+    }
+    let under = model_point_under(app, &proj, proj.rect.center());
+    if near && under.is_none() {
+        return None;
+    }
+    // The point of the line of sight as deep as `p`.
+    let beside = |p: Vec3| {
+        let at = cam.frame_coords(p);
+        let mut there = cam;
+        there.place(p, Vec3::new(at.x, at.y, 0.0));
+        there.target
+    };
+    let depth = |p: Vec3| cam.frame_coords(p).z;
+    let target = match under.map(beside) {
+        // The depth of the middle of what is in view, as after a Fit; the surface itself in a close
+        // view, where that middle is far behind it.
+        Some(surface) => {
+            let middle = beside(seen.center());
+            if seen.contains(middle) && (depth(middle) - depth(surface)).abs() <= cam.half_height_at(surface) { middle } else { surface }
+        }
+        None => beside(nearest.center()),
+    };
+    // In perspective the eye stays where it is, so the target has to be in front of it.
+    let distance = if cam.fov > 0.0 { cam.distance - depth(target) } else { cam.distance };
+    (target.is_finite() && distance.is_finite() && distance > 0.0).then_some(Camera { target, distance, ..cam })
 }
 
 /// An orbit drag so far: the camera it began with, its total turn since (the pointer's motion,
@@ -2942,6 +3059,7 @@ fn orbit_camera_styled(app: &mut SolveApp, dx: f64, dy: f64, free_style: bool) {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     #[test]
     fn canvas_trace_modifier_wheel_normalises_notches_and_keeps_other_events() {
         use egui::vec2;
@@ -3425,7 +3543,7 @@ mod tests {
                 // Screen right is the camera's right, screen down is against its up.
                 let moved = app.cam.frame_coords(near);
                 let (mx, my) = (moved.x, -moved.y);
-                let along = (mx * dx + my * dy) / (mx.hypot(my) * dx.hypot(dy));
+                let along = (mx * dx + my * dy) / (mx.det_hypot(my) * dx.det_hypot(dy));
                 // A turn about the up axis moves the near side less than a tilt does (by the cosine of
                 // the elevation), so a slanted drag is followed closely, not exactly.
                 assert!(along > 0.95, "roll {roll}, drag ({dx}, {dy}): the near side went ({mx}, {my})");
@@ -3446,6 +3564,19 @@ mod tests {
             orbit(&mut app, rect, 5.0, -3.0, None);
             assert_eq!((app.cam.yaw, app.cam.pitch, app.cam.roll), (expected.yaw, expected.pitch, expected.roll), "roll {roll}");
         }
+    }
+
+    /// #29141: Level View glides a rolled view upright, from where a glide in flight is going,
+    /// and leaves its direction, target and zoom.
+    #[test]
+    fn level_view_glides_a_rolled_view_upright() {
+        use super::*;
+        let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
+        let cam = Camera { yaw: 0.4, pitch: 0.5, roll: 1.1, distance: 80.0, ..Default::default() };
+        app.cam = cam;
+        app.run("view.level", json!({})).unwrap();
+        let to = app.cam_anim.map_or(app.cam, |a| a.to);
+        assert_eq!((to.roll, to.yaw, to.pitch, to.distance, to.target), (0.0, cam.yaw, cam.pitch, cam.distance, cam.target));
     }
 
     /// The upright orbit on a rolled view (#12458): the model turns the way the pointer goes on
@@ -3472,7 +3603,7 @@ mod tests {
             }
         };
         let (upright, rolled) = (first_step(0.0), first_step(std::f64::consts::PI));
-        let dot = (upright.0 * rolled.0 + upright.1 * rolled.1) / (upright.0.hypot(upright.1) * rolled.0.hypot(rolled.1));
+        let dot = (upright.0 * rolled.0 + upright.1 * rolled.1) / (upright.0.det_hypot(upright.1) * rolled.0.det_hypot(rolled.1));
         assert!(dot > 0.99, "a rolled view turns against the pointer: {upright:?} vs {rolled:?}");
         // One long drag, or many short strokes (each a new drag), stand it up within 240 points.
         for strokes in [false, true] {
@@ -3504,7 +3635,7 @@ mod tests {
         // and a little sideways stands it upright, and dragging down then looks from above.
         let mut app = crate::SolveApp::new(Default::default(), crate::Services::default());
         app.preferences.orbit_around = OrbitAround::ViewCentre;
-        let (sin, cos) = (-130f64).to_radians().sin_cos();
+        let (sin, cos) = (-130f64).to_radians().det_sin_cos();
         let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, cos, sin));
         app.cam = crate::dialogs::square_sketch_axes(app.cam.looking_from(x.cross(y)), x, y);
         assert!(app.cam.roll.abs() > 3.0, "the sketch view is not upside down: roll {}", app.cam.roll);
@@ -3558,11 +3689,11 @@ mod tests {
             assert!(app.cam.target.dist(start.target) < 1e-9);
             app.preferences.free_orbit = true;
             orbit(&mut app, rect, 0.0, 80.0, None);
-            assert!((app.cam.back().dot(start.back()) - 0.64_f64.cos()).abs() < 1e-9);
+            assert!((app.cam.back().dot(start.back()) - 0.64_f64.det_cos()).abs() < 1e-9);
             // Free orbit left the view rolled: the upright drag that follows turns the way the
             // pointer goes on screen, through that roll.
             let mut next = app.cam;
-            let (sin, cos) = app.cam.roll.sin_cos();
+            let (sin, cos) = app.cam.roll.det_sin_cos();
             next.orbit_about(10.0 * cos + 20.0 * sin, 20.0 * cos - 10.0 * sin, Vec3::ZERO);
             app.preferences.free_orbit = false;
             orbit(&mut app, rect, 10.0, 20.0, None);
@@ -3599,6 +3730,34 @@ mod tests {
         assert!(after.distance(before) < 0.5, "the model swung from {before:?} to {after:?}");
     }
 
+    /// A middle-button drag moves the model at the view's centre with the pointer, in perspective
+    /// as in a parallel view. The stored camera keeps its own angle (0) while the view is drawn at
+    /// the perspective preference's; the pan took the stored one, and in perspective the model ran
+    /// ahead of the pointer by 0.4 / tan(0.3), about 1.29 times.
+    #[test]
+    fn a_middle_drag_pan_moves_the_model_with_the_pointer_in_both_projections() {
+        use super::*;
+        for perspective in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
+            h.settle();
+            h.app.animate_view("home");
+            h.settle();
+            h.app.ui.auto_ortho_faces = false;
+            h.app.ui.perspective = perspective;
+            assert_eq!(h.app.view_fov() > 0.0, perspective);
+            assert_eq!(h.app.cam.fov, 0.0, "the stored camera keeps its own angle");
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let centre = h.app.cam.target;
+            let before = projection(&h.app, rect).to_screen(centre).expect("the centre is on screen");
+            h.call("ui.drag", json!({"x0": rect.left() + 300.0, "y0": rect.top() + 300.0, "x1": rect.left() + 360.0, "y1": rect.top() + 340.0, "button": "middle", "steps": 6}));
+            h.settle();
+            let after = projection(&h.app, rect).to_screen(centre).expect("the centre is on screen");
+            let moved = after - before;
+            assert!((moved - egui::vec2(60.0, 40.0)).length() < 0.5, "perspective {perspective}: moved {moved:?} for a drag of (60, 40)");
+        }
+    }
+
     fn touchpad_frame(app: &mut crate::SolveApp, ctx: &egui::Context, caps: super::NavCaps, at: egui::Pos2, mods: egui::Modifiers, time: &mut f64) {
         *time += 1.0 / 60.0;
         let raw = egui::RawInput {
@@ -3615,6 +3774,38 @@ mod tests {
             super::handle(app, ui, rect, &response, caps);
         });
         out.textures_delta.clear();
+    }
+
+    /// The touchpad's orbit (Alt and plain pointer motion) brings a lost target back as a mouse drag does: close to
+    /// one part of a larger design, the part turns in place instead of leaving the view (#20257).
+    #[test]
+    fn a_touchpad_orbit_turns_a_close_part_in_place_after_a_far_off_turn() {
+        use super::*;
+        for free in [false, true] {
+            let ctx = egui::Context::default();
+            let mut s = solidcraft_engine_app::session();
+            for x in [0, 2000] {
+                s.execute("solid.box", &json!({"corner": [x, 0, 0], "length": 40, "width": 40, "height": 40, "operation": "new"})).unwrap();
+            }
+            let mut app = crate::SolveApp::new(s, crate::Services::default());
+            app.preferences.nav = crate::prefs::TOUCHPAD_NAV.into();
+            app.preferences.free_orbit = free;
+            app.ui.perspective = false;
+            assert_eq!(app.preferences.orbit_around, OrbitAround::ViewCentre, "the default");
+            let part = Vec3::new(20.0, 20.0, 20.0);
+            app.cam = Camera { distance: 150.0, ..Camera::default() };
+            app.cam.target = part - app.cam.back() * 3000.0;
+            let start = app.cam;
+            let mut time = 0.0;
+            touchpad_frame(&mut app, &ctx, NavCaps::MODEL, pos2(400.0, 300.0), egui::Modifiers::NONE, &mut time);
+            touchpad_frame(&mut app, &ctx, NavCaps::MODEL, pos2(400.0, 300.0), egui::Modifiers::ALT, &mut time);
+            let rect = app.viewport.rect.expect("the viewport");
+            let before = projection(&app, rect).to_screen(part).expect("the part on screen");
+            touchpad_frame(&mut app, &ctx, NavCaps::MODEL, pos2(440.0, 320.0), egui::Modifiers::ALT, &mut time);
+            assert!(app.cam.back().dist(start.back()) > 0.1, "free={free}: the touchpad turned the view");
+            let after = projection(&app, rect).to_screen(part).expect("the part on screen");
+            assert!(after.distance(before) < 2.0, "free={free}: the part moved from {before:?} to {after:?}");
+        }
     }
 
     #[test]
@@ -3638,7 +3829,7 @@ mod tests {
                     if !caps.orbit {
                         assert_eq!(app.cam, before);
                     } else if free {
-                        let expected = before.back() * 0.64_f64.cos() + before.basis().1 * 0.64_f64.sin();
+                        let expected = before.back() * 0.64_f64.det_cos() + before.basis().1 * 0.64_f64.det_sin();
                         assert!(app.cam.back().dist(expected) < 1e-8, "{caps:?} {up:?}: {:?}", app.cam);
                     } else {
                         assert!(app.cam.pitch > before.pitch && app.cam.pitch < std::f64::consts::FRAC_PI_2);
@@ -3838,7 +4029,7 @@ mod tests {
                 h.app.cam = initial;
                 orbit_drag(&mut h.app, rect, 0.0, 80.0, None, !enabled, false);
                 if enabled {
-                    assert!((h.app.cam.back().dot(initial.back()) - 0.64_f64.cos()).abs() < 1e-9);
+                    assert!((h.app.cam.back().dot(initial.back()) - 0.64_f64.det_cos()).abs() < 1e-9);
                     assert!(h.app.viewport.orbit_free.is_none());
                 } else {
                     assert!(h.app.cam.pitch < std::f64::consts::FRAC_PI_2);
@@ -3849,7 +4040,7 @@ mod tests {
                     Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [1.0, 0.0, 0.0] }, seconds: 0.32 });
                 device(&mut h.app, rect, NavCaps::MODEL);
                 if enabled {
-                    assert!((h.app.cam.back().dot(initial.back()) - 0.64_f64.cos()).abs() < 1e-9);
+                    assert!((h.app.cam.back().dot(initial.back()) - 0.64_f64.det_cos()).abs() < 1e-9);
                 } else {
                     assert!(h.app.cam.pitch > initial.pitch && h.app.cam.pitch < std::f64::consts::FRAC_PI_2);
                 }
@@ -3883,7 +4074,7 @@ mod tests {
                 orbit_drag(&mut h.app, rect, 0.0, 2.5, None, false, false);
             }
             let past = h.app.cam;
-            assert!((height(&past) - 2.6_f64.sin()).abs() < 1e-9, "{up:?}: {past:?}");
+            assert!((height(&past) - 2.6_f64.det_sin()).abs() < 1e-9, "{up:?}: {past:?}");
             assert!(past.basis().1.dot(past.up_dir()) < 0.0, "{up:?}: upside down past the pole");
             orbit_drag(&mut h.app, rect, 10.0, 0.0, None, false, false);
             assert!((height(&h.app.cam) - height(&past)).abs() < 1e-9);
@@ -3899,7 +4090,7 @@ mod tests {
         h.app.preferences.free_orbit = true;
         h.app.cam = Camera { yaw: 0.0, pitch: 0.6, ..Default::default() };
         orbit_drag(&mut h.app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), 50.0, 0.0, None, false, false);
-        assert!((h.app.cam.back().z - 0.6_f64.sin()).abs() > 1e-3);
+        assert!((h.app.cam.back().z - 0.6_f64.det_sin()).abs() > 1e-3);
     }
 
     /// The 3D mouse horizon lock: whatever the six axes do, the view never rolls and the world's
@@ -3914,8 +4105,8 @@ mod tests {
                 for i in 0..600 {
                     let t = f64::from(i) * 0.37;
                     let motion = Motion {
-                        translation: [t.sin(), (t * 1.3).cos(), (t * 0.7).sin()],
-                        rotation: [(t * 0.9).sin(), (t * 1.7).cos(), (t * 0.5).sin()],
+                        translation: [t.det_sin(), (t * 1.3).det_cos(), (t * 0.7).det_sin()],
+                        rotation: [(t * 0.9).det_sin(), (t * 1.7).det_cos(), (t * 0.5).det_sin()],
                     };
                     device_camera(&mut cam, motion, 0.016, 600.0, true, free_orbit, true, None, None);
                     assert!(cam.basis().0.dot(cam.up_dir()).abs() < 1e-9, "{up:?} free_orbit {free_orbit}: frame {i}: the horizon stays level");
@@ -3944,7 +4135,7 @@ mod tests {
                     let before = cam;
                     let rotation = [1.0, if i % 2 == 0 { 0.4 } else { -0.4 }, 0.0];
                     device_camera(&mut cam, Motion { translation: [0.0; 3], rotation }, seconds, 600.0, true, true, true, None, None);
-                    let moved = before.back().dot(cam.back()).clamp(-1.0, 1.0).acos();
+                    let moved = before.back().dot(cam.back()).clamp(-1.0, 1.0).det_acos();
                     assert!(moved <= 2.0 * step + 1e-6, "{up:?} frame {i}: the view jumped by {moved}");
                     if i > 200 {
                         assert!(cam.basis().0.dot(cam.up_dir()).abs() < 1e-6, "{up:?} frame {i}: the horizon stays level: {cam:?}");
@@ -3986,7 +4177,7 @@ mod tests {
                 device_camera(&mut cam, Motion { translation: [0.0; 3], rotation: [0.0; 3] }, 0.016, 600.0, true, false, true, None, None);
                 let now = cam.roll;
                 assert!(now.abs() < last.abs(), "start {start_roll}: roll {now} after {last}");
-                assert!(last.abs() - now.abs() <= last.abs() * (1.0 - (-8.0_f64 * 0.016).exp()) + 1e-4, "start {start_roll}: no jump");
+                assert!(last.abs() - now.abs() <= last.abs() * (1.0 - (-8.0_f64 * 0.016).det_exp()) + 1e-4, "start {start_roll}: no jump");
                 last = now;
                 frames += 1;
                 assert!(frames < 600, "start {start_roll}: levelled within ten seconds");
@@ -4010,7 +4201,7 @@ mod tests {
                 device_camera(&mut cam, Motion { translation: [0.0; 3], rotation }, seconds, 600.0, true, false, true, None, None);
                 assert!(cam.pitch.abs() < std::f64::consts::FRAC_PI_2, "frame {i}: {cam:?}");
                 assert!(cam.basis().1.dot(cam.up_dir()) >= 0.0, "frame {i}: never upside down");
-                let moved = before.back().dot(cam.back()).clamp(-1.0, 1.0).acos();
+                let moved = before.back().dot(cam.back()).clamp(-1.0, 1.0).det_acos();
                 assert!(moved <= 2.0 * step + 1e-9, "frame {i}: the view jumped by {moved}");
             }
             assert!(cam.pitch.abs() > std::f64::consts::FRAC_PI_2 - 1e-3, "tilt {tilt}: it reached the pole");
@@ -4030,7 +4221,7 @@ mod tests {
                 h.app.cam = solidcraft_viewport::Camera { yaw: 0.0, pitch: 1.4, up, ..Default::default() };
                 let before = h.app.cam;
                 h.call("ui.drag", json!({"x0":800,"y0":400,"x1":800,"y1":480,"button":button,"steps":40}));
-                assert!((h.app.cam.back().dot(before.back()) - 0.64_f64.cos()).abs() < 1e-6, "{up:?} {button}: {:?}", h.app.cam);
+                assert!((h.app.cam.back().dot(before.back()) - 0.64_f64.det_cos()).abs() < 1e-6, "{up:?} {button}: {:?}", h.app.cam);
                 assert!(h.app.viewport.orbit_free.is_none());
                 h.call("ui.drag", json!({"x0":800,"y0":400,"x1":850,"y1":400,"button":"right","shift":true,"steps":20}));
                 let snapped = super::snapped_axis_camera(h.app.cam);
@@ -4252,7 +4443,7 @@ mod tests {
         let centre = before.1;
         let on_arc = |i: usize| {
             let a = std::f32::consts::FRAC_PI_2 * i as f32 / 16.0;
-            centre + vec2(a.cos(), a.sin()) * 120.0
+            centre + vec2(a.det_cos(), a.det_sin()) * 120.0
         };
         let press = |pressed, pos, modifiers| Event::PointerButton { pos, button, pressed, modifiers };
         h.frame_with(vec![Event::ModifiersChanged(mods), Event::PointerMoved(on_arc(0))]);
@@ -4557,7 +4748,7 @@ mod tests {
                     let before = h.app.cam;
                     h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation }, seconds });
                     device(&mut h.app, rect, caps);
-                    assert!((before.back().dot(h.app.cam.back()) - (seconds * 2.0).cos()).abs() < 1e-9);
+                    assert!((before.back().dot(h.app.cam.back()) - (seconds * 2.0).det_cos()).abs() < 1e-9);
                     let device_cam = h.app.cam;
                     h.app.cam = mouse;
                     // Compare continuous rotation; Shift snapping is exercised separately.
@@ -4589,7 +4780,7 @@ mod tests {
             let (right, up, _) = cam.basis();
             let moved = after.back() - cam.back();
             let (x, y) = (moved.dot(right), moved.dot(up));
-            let length = x.hypot(y);
+            let length = x.det_hypot(y);
             assert!(length > 1e-6, "{cam:?}: the view turns");
             (x / length, y / length)
         };
@@ -4603,7 +4794,7 @@ mod tests {
                 let (want, got) = (on_screen(upright, &cap), on_screen(rolled, &cap));
                 let tolerance = if pitch == 0.0 || roll == PI { 1e-3 } else { 0.1 };
                 assert!(
-                    (want.0 - got.0).hypot(want.1 - got.1) < tolerance,
+                    (want.0 - got.0).det_hypot(want.1 - got.1) < tolerance,
                     "pitch {pitch}, roll {roll}, {rotation:?}: {want:?} upright, {got:?} rolled"
                 );
             }
@@ -4852,7 +5043,7 @@ mod tests {
                         modifiers: Modifiers::NONE,
                         phase: TouchPhase::Move,
                     }]);
-                    let expected = (-40.0_f64 * 0.0015 * speed.unwrap_or(1.0) * if reverse { -1.0 } else { 1.0 }).exp();
+                    let expected = (-40.0_f64 * 0.0015 * speed.unwrap_or(1.0) * if reverse { -1.0 } else { 1.0 }).det_exp();
                     let default_distance = super::Camera::default().distance;
                     assert!((app.cam.distance / default_distance - expected).abs() < 1e-6, "{caps:?}, {speed:?}, reverse={reverse}");
                 }
@@ -5126,7 +5317,7 @@ mod tests {
             ],
         );
         let pinched = before.distance / app.cam.distance;
-        let expected = (0.005f64 * 50.0).exp();
+        let expected = (0.005f64 * 50.0).det_exp();
         assert!((pinched / expected - 1.0).abs() < 0.02, "the pinch factor is exp(scroll_zoom_speed * delta) = {expected:.3}x, got {pinched:.3}x");
         let wheeled = plain_before.distance / plain.cam.distance;
         assert!(wheeled > 1.0, "the bare wheel still zooms in on its own path: {wheeled:.3}x");
@@ -5153,7 +5344,7 @@ mod tests {
                     h.step(&json!({"shot":"pinch-result"})).unwrap();
                 }
                 let after = h.app.cam;
-                let expected = before.distance * (-0.4f64).exp();
+                let expected = before.distance * (-0.4f64).det_exp();
                 assert!(
                     (after.distance - expected).abs() < 1e-5,
                     "{preset}, smooth={smooth}: {} -> {}, expected {expected}",
@@ -5271,15 +5462,15 @@ mod tests {
             |unit, delta, modifiers| Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit, delta, modifiers, phase: TouchPhase::Move };
         let close = |a: f32, b: f32| (a - b).abs() < 1e-4;
         let point = factor(vec![wheel(MouseWheelUnit::Point, vec2(0.0, 40.0), Modifiers::CTRL)]);
-        assert!(close(point, (options.scroll_zoom_speed * 40.0).exp()), "point pinch {point}");
+        assert!(close(point, (options.scroll_zoom_speed * 40.0).det_exp()), "point pinch {point}");
         let line = factor(vec![wheel(MouseWheelUnit::Line, vec2(0.0, 1.0), Modifiers::CTRL)]);
-        assert!(close(line, (options.scroll_zoom_speed * options.line_scroll_speed).exp()), "line pinch {line}");
+        assert!(close(line, (options.scroll_zoom_speed * options.line_scroll_speed).det_exp()), "line pinch {line}");
         let page = factor(vec![wheel(MouseWheelUnit::Page, vec2(0.0, 0.5), Modifiers::CTRL)]);
-        assert!(close(page, (options.scroll_zoom_speed * 300.0).exp()), "page pinch {page}");
+        assert!(close(page, (options.scroll_zoom_speed * 300.0).det_exp()), "page pinch {page}");
         assert_eq!(factor(vec![wheel(MouseWheelUnit::Point, vec2(0.0, 40.0), Modifiers::NONE)]), 1.0, "a bare wheel belongs to the scroll path");
         assert_eq!(factor(vec![Event::Zoom(1.25)]), 1.25);
         let both = factor(vec![Event::Zoom(1.25), wheel(MouseWheelUnit::Point, vec2(0.0, 40.0), Modifiers::CTRL)]);
-        assert!(close(both, 1.25 * (options.scroll_zoom_speed * 40.0).exp()), "zoom events and pinch wheel combine {both}");
+        assert!(close(both, 1.25 * (options.scroll_zoom_speed * 40.0).det_exp()), "zoom events and pinch wheel combine {both}");
     }
 
     /// The 3D mouse pans and zooms a flat page with the cap and never turns it, as the mouse
@@ -6039,6 +6230,227 @@ mod tests {
         }
     }
 
+    /// With Orbit Classic, the cap turns the view around what Preferences' Orbit around names, as a
+    /// drag does: the world origin, or the model point under the pointer when the turn began. That
+    /// point stays on screen and is marked; the view's centre, the default, stays unmarked (#10452).
+    #[test]
+    fn the_3d_mouse_turns_around_the_orbit_around_point() {
+        use super::*;
+        use crate::prefs::OrbitAround;
+        use crate::space_mouse::{DeviceMotion, Motion};
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        for free in [false, true] {
+            for around in [OrbitAround::Origin, OrbitAround::Cursor] {
+                let mut h = crate::scenario::Harness::new();
+                h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+                h.app.preferences.orbit_around = around;
+                h.app.preferences.free_orbit = free;
+                h.settle();
+                // The view's centre is off the origin and off the pointer, so a turn around either
+                // would swing the other away.
+                h.app.cam = Camera { target: Vec3::new(5.0, -7.0, 3.0), distance: 400.0, yaw: 0.4, pitch: 0.3, ..Camera::default() };
+                let corner = Vec3::new(-20.0, -20.0, 20.0);
+                let at = projection(&h.app, rect).to_screen(corner).expect("the corner on screen");
+                h.app.viewport.mouse = Some(at);
+                let held = if around == OrbitAround::Origin { Vec3::ZERO } else { crate::prefs::pivot_under(&h.app, &projection(&h.app, rect), at) };
+                assert_ne!(held, h.app.cam.target, "the point is off the view's centre");
+                let was = projection(&h.app, rect).to_screen(held).expect("the held point on screen");
+                for _ in 0..10 {
+                    h.app.viewport.device_motion =
+                        Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+                    device(&mut h.app, rect, NavCaps::MODEL);
+                }
+                let now = projection(&h.app, rect).to_screen(held).expect("the held point on screen");
+                assert!((now - was).length() < 0.5, "{around:?} free={free}: the held point moved from {was:?} to {now:?}");
+                assert_eq!(h.app.viewport.device_pivot, Some(held), "{around:?} free={free}: the held point is marked");
+                // Panning while it turns brings other parts of the view under it; the turn keeps
+                // the point it began with.
+                for _ in 0..10 {
+                    h.app.viewport.device_motion =
+                        Some(DeviceMotion { motion: Motion { translation: [0.5, 0.0, 0.0], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+                    device(&mut h.app, rect, NavCaps::MODEL);
+                }
+                assert_eq!(h.app.viewport.device_pivot, Some(held), "{around:?} free={free}: the turn kept its point");
+            }
+        }
+        // The view's centre is what Classic turned around before: unmarked, and the view turns.
+        let mut h = crate::scenario::Harness::new();
+        h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+        h.settle();
+        h.app.cam = Camera { target: Vec3::new(5.0, -7.0, 3.0), distance: 400.0, yaw: 0.4, pitch: 0.3, ..Camera::default() };
+        let before = h.app.cam;
+        for _ in 0..10 {
+            h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+            device(&mut h.app, rect, NavCaps::MODEL);
+        }
+        assert_ne!(h.app.cam, before, "the cap still turns the view");
+        assert_eq!(h.app.viewport.device_pivot, None, "the view's centre is unmarked");
+    }
+
+    /// Turn the 3D mouse's cap for half a second, with Orbit Classic.
+    fn turn_cap(h: &mut crate::scenario::Harness, rect: egui::Rect) {
+        use crate::space_mouse::{DeviceMotion, Motion};
+        for _ in 0..10 {
+            h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0; 3], rotation: [0.5, 0.5, 0.0] }, seconds: 0.05 });
+            super::device(&mut h.app, rect, super::NavCaps::MODEL);
+        }
+    }
+
+    /// A far-off view turned with the part off to one side leaves the camera's target beside the part
+    /// in depth, where no pan or zoom brings it back. With the part in the middle of the view again and
+    /// the view close, the 3D mouse turns the part in place instead of throwing it out of the view
+    /// (#20257). These are the issue's steps.
+    #[test]
+    fn the_3d_mouse_turns_the_part_in_place_after_a_far_off_turn() {
+        use super::*;
+        use crate::space_mouse::{DeviceMotion, Motion};
+        for perspective in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.session.execute("solid.box", &json!({"length": 40, "width": 40, "height": 40, "corner": [-20, -20, -20]})).unwrap();
+            h.app.ui.perspective = perspective;
+            h.settle();
+            let rect = h.app.viewport.rect.expect("the viewport");
+            // Far off, with the part a third of the view to the side of the middle: the side whose turn
+            // brings the part nearer than the target, so that a perspective view can come close to it.
+            let far = Camera { distance: 8000.0, ..Camera::default() };
+            let to = [1.0, -1.0].into_iter().find_map(|side| {
+                h.app.cam = far;
+                h.app.cam.target = far.basis().0 * (far.half_height() * 0.66 * side);
+                let off = h.app.cam.target;
+                turn_cap(&mut h, rect);
+                assert_eq!(h.app.cam.target, off, "perspective={perspective}: with the part off to one side the view turns about its middle");
+                let to = h.app.cam.frame_coords(Vec3::ZERO);
+                (to.z > 0.0).then_some(to)
+            });
+            let to = to.expect("one side comes nearer");
+            assert!(to.z > 300.0, "perspective={perspective}: the turn left the target {} behind the part", to.z);
+            // The part comes back to the middle of the view, and the view close to it.
+            let (right, up, _) = h.app.cam.basis();
+            h.app.cam.target += right * to.x + up * to.y;
+            h.app.cam.distance = if perspective { to.z + 150.0 } else { 150.0 };
+            let before = projection(&h.app, rect).to_screen(Vec3::ZERO).expect("the part on screen");
+            assert!(before.distance(rect.center()) < 1.0, "perspective={perspective}: the part is in the middle of the view");
+            // A cap that only zooms leaves the target alone.
+            let lost = h.app.cam.target;
+            h.app.viewport.device_motion = Some(DeviceMotion { motion: Motion { translation: [0.0, 0.1, 0.0], rotation: [0.0; 3] }, seconds: 0.001 });
+            device(&mut h.app, rect, NavCaps::MODEL);
+            assert_eq!(h.app.cam.target, lost, "perspective={perspective}");
+            let start = h.app.cam.back();
+            turn_cap(&mut h, rect);
+            assert!(h.app.cam.back().dist(start) > 0.2, "perspective={perspective}: the cap turned the view");
+            let after = projection(&h.app, rect).to_screen(Vec3::ZERO).expect("the part is still on screen");
+            assert!(after.distance(before) < 2.0, "perspective={perspective}: the part moved from {before:?} to {after:?}");
+            assert_eq!(h.app.viewport.device_pivot, None, "perspective={perspective}: the view's centre stays unmarked");
+        }
+    }
+
+    /// Finding a lost target moves nothing on screen: the same picture before and after, in parallel and
+    /// perspective views, and a second look finds nothing more to do.
+    #[test]
+    fn finding_a_lost_target_leaves_the_picture_as_it_is() {
+        use super::*;
+        for perspective in [false, true] {
+            for shift in if perspective { [-3000.0_f64, -400.0, -60.0] } else { [-3000.0, -400.0, 60.0] } {
+                let mut h = crate::scenario::Harness::new();
+                h.app.session.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10]})).unwrap();
+                h.app.ui.perspective = perspective;
+                h.settle();
+                let rect = h.app.viewport.rect.expect("the viewport");
+                // The target slides along the line of sight, behind the part or in front of it.
+                let back = h.app.cam.back();
+                h.app.cam.target = back * shift;
+                h.app.cam.distance = if perspective { 150.0 + shift.abs() } else { 150.0 };
+                let corners = [Vec3::new(20.0, 15.0, 10.0), Vec3::new(-20.0, 15.0, -10.0), Vec3::new(20.0, -15.0, -10.0)];
+                let at = |h: &crate::scenario::Harness| corners.map(|c| projection(&h.app, rect).to_screen(c).expect("on screen"));
+                let before = at(&h);
+                find_lost_target(&mut h.app, rect);
+                assert!(h.app.cam.target.dist(Vec3::ZERO) < 20.0, "perspective={perspective} shift={shift}: target {:?}", h.app.cam.target);
+                for (a, b) in before.iter().zip(at(&h)) {
+                    assert!(a.distance(b) < 0.1, "perspective={perspective} shift={shift}: {a:?} moved to {b:?}");
+                }
+                let found = h.app.cam;
+                find_lost_target(&mut h.app, rect);
+                assert_eq!(h.app.cam, found, "perspective={perspective} shift={shift}: nothing more to find");
+            }
+        }
+    }
+
+    /// Ordinary mouse orbits are as they were before #20257: the camera is left alone, to the bit, while the
+    /// view shows the middle of the model (however deep the target), while the target is at the model, and
+    /// with the model off to one side of a far-off view.
+    #[test]
+    fn an_ordinary_view_centre_orbit_leaves_the_camera_target_alone() {
+        use super::*;
+        let mut h = crate::scenario::Harness::new();
+        for x in [0, 200] {
+            h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 40, "width": 40, "height": 40, "operation": "new"})).unwrap();
+        }
+        h.app.ui.perspective = false;
+        h.app.animate_view("home");
+        h.settle();
+        let rect = h.app.viewport.rect.expect("the viewport");
+        let home = h.app.cam;
+        let (right, _, back) = home.basis();
+        let middle = crate::viewport::view_bounds(&h.app).center();
+        let close = Camera { distance: 60.0, ..home };
+        for (name, cam) in [
+            ("home", home),
+            ("the middle in view, the target far behind", Camera { target: middle - back * 5000.0, ..home }),
+            ("close to one box", Camera { target: Vec3::new(20.0, 20.0, 20.0), ..close }),
+            ("close to one box's face", Camera { target: Vec3::new(20.0, 0.0, 20.0), ..close }),
+            ("far off, the model to one side", Camera { target: middle + right * 3000.0, distance: 9000.0, ..home }),
+            ("nothing in view", Camera { target: middle + right * 90000.0, ..home }),
+        ] {
+            h.app.cam = cam;
+            find_lost_view_centre(&mut h.app, rect, None);
+            assert_eq!(h.app.cam, cam, "{name}");
+        }
+        // Between two boxes that are both out of view there is nothing to go back to.
+        let between = Camera { target: middle - back * 5000.0, distance: 20.0, ..home };
+        h.app.cam = between;
+        find_lost_target(&mut h.app, rect);
+        assert_eq!(h.app.cam, between, "between two boxes out of view");
+        // Other points to turn about never look at the target.
+        h.app.cam = Camera { target: Vec3::new(20.0, 20.0, 20.0) - back * 5000.0, ..close };
+        for around in [OrbitAround::Origin, OrbitAround::Cursor] {
+            h.app.preferences.orbit_around = around;
+            let cam = h.app.cam;
+            find_lost_view_centre(&mut h.app, rect, None);
+            assert_eq!(h.app.cam, cam, "{around:?}");
+        }
+    }
+
+    /// The same loss without a 3D mouse: close to one part of a larger design, with the design's middle out
+    /// of view and the target far behind, a drag about the view's centre keeps the part in view (#20257).
+    #[test]
+    fn a_view_centre_drag_keeps_a_close_part_in_view_after_a_far_off_turn() {
+        use super::*;
+        for snap in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            for x in [0, 2000] {
+                h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 40, "width": 40, "height": 40, "operation": "new"})).unwrap();
+            }
+            h.app.ui.perspective = false;
+            h.settle();
+            assert_eq!(h.app.preferences.orbit_around, OrbitAround::ViewCentre, "the default");
+            let rect = h.app.viewport.rect.expect("the viewport");
+            let part = Vec3::new(20.0, 20.0, 20.0);
+            h.app.cam = Camera { distance: 150.0, ..Camera::default() };
+            h.app.cam.target = part - h.app.cam.back() * 3000.0;
+            let before = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            assert!(before.distance(rect.center()) < 1.0);
+            let start = h.app.cam;
+            for _ in 0..10 {
+                orbit_drag(&mut h.app, rect, 12.0, 4.0, None, snap, true);
+            }
+            assert_ne!(h.app.cam.back(), start.back(), "snap={snap}: the drag turned the view");
+            let after = projection(&h.app, rect).to_screen(part).expect("the part on screen");
+            // The pivot is the middle of the free view, a little to the side of the window's: the part may go
+            // round it, but stays in view. Turned about the lost target it went thousands of points.
+            assert!(rect.contains(after), "snap={snap}: the part moved from {before:?} to {after:?}");
+        }
+    }
+
     /// While a sketch is edited the cap pans and zooms without turning a square-on view; after the
     /// view is tilted away from the sketch, the cap can turn it again.
     #[test]
@@ -6302,7 +6714,7 @@ mod tests {
             let mut events = pointer(350.0, 300.0, Some(true));
             events.extend([finger(1, Start, 250.0, 300.0), finger(2, Start, 450.0, 300.0)]);
             touchscreen_frame(&mut app, &ctx, events, &mut time, true);
-            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
             let a = (350.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32);
             let b = (350.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32);
             touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
@@ -6328,7 +6740,7 @@ mod tests {
         let mut events = pointer(300.0, 300.0, Some(true));
         events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
         touchscreen_frame(&mut app, &ctx, events, &mut time, false);
-        let (sin, cos) = 50.0_f64.to_radians().sin_cos();
+        let (sin, cos) = 50.0_f64.to_radians().det_sin_cos();
         let a = (320.0 - 120.0 * cos as f32, 300.0 + 120.0 * sin as f32);
         let b = (320.0 + 120.0 * cos as f32, 300.0 - 120.0 * sin as f32);
         touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, false);
@@ -6356,7 +6768,7 @@ mod tests {
             let mut events = pointer(300.0, 300.0, Some(true));
             events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
             touchscreen_frame(&mut app, &ctx, events, &mut time, true);
-            let (sin, cos) = 35.0_f64.to_radians().sin_cos();
+            let (sin, cos) = 35.0_f64.to_radians().det_sin_cos();
             let a = (300.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32);
             let b = (300.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32);
             touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);
@@ -6389,7 +6801,7 @@ mod tests {
                 events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
                 touchscreen_frame(&mut app, &ctx, events, &mut time, true);
                 let pair = |degrees: f64| {
-                    let (sin, cos) = degrees.to_radians().sin_cos();
+                    let (sin, cos) = degrees.to_radians().det_sin_cos();
                     ((300.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32), (300.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32))
                 };
                 if prior_motion {
@@ -6429,7 +6841,7 @@ mod tests {
                     let mut events = pointer(300.0, 300.0, Some(true));
                     events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
                     touchscreen_frame(&mut app, &ctx, events, &mut time, true);
-                    let (sin, cos) = degrees.to_radians().sin_cos();
+                    let (sin, cos) = degrees.to_radians().det_sin_cos();
                     let a = (300.0 - 100.0 * cos as f32, 400.0 + 100.0 * sin as f32);
                     let b = (300.0 + 100.0 * cos as f32, 400.0 - 100.0 * sin as f32);
                     let mut ends = vec![finger(1, End, a.0, a.1), finger(2, End, b.0, b.1)];
@@ -6464,7 +6876,7 @@ mod tests {
         events.extend([finger(1, Start, 200.0, 300.0), finger(2, Start, 400.0, 300.0)]);
         touchscreen_frame(&mut app, &ctx, events, &mut time, true);
         let pair = |degrees: f64| {
-            let (sin, cos) = degrees.to_radians().sin_cos();
+            let (sin, cos) = degrees.to_radians().det_sin_cos();
             ((300.0 - 100.0 * cos as f32, 300.0 + 100.0 * sin as f32), (300.0 + 100.0 * cos as f32, 300.0 - 100.0 * sin as f32))
         };
         let (a, b) = pair(35.0);
@@ -6498,7 +6910,7 @@ mod tests {
             let mut events = pointer(300.0, 250.0, Some(true));
             events.extend([finger(1, Start, 200.0, 250.0), finger(2, Start, 400.0, 250.0)]);
             touchscreen_frame(&mut app, &ctx, events, &mut time, true);
-            let (sin, cos) = 50.0_f64.to_radians().sin_cos();
+            let (sin, cos) = 50.0_f64.to_radians().det_sin_cos();
             let a = (300.0 - 100.0 * cos as f32, 250.0 + 100.0 * sin as f32);
             let b = (300.0 + 100.0 * cos as f32, 250.0 - 100.0 * sin as f32);
             touchscreen_frame(&mut app, &ctx, vec![finger(1, Move, a.0, a.1), finger(2, Move, b.0, b.1)], &mut time, true);

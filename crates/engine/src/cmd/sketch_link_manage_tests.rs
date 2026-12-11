@@ -4,6 +4,7 @@
 
 use super::Vec2;
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -586,7 +587,7 @@ fn a_turned_source_keeps_its_face_projection_and_ids() {
     run(&mut s, "sketch.finish", json!({}));
     // A:2 turned 30 degrees about its corner at (100, 0): the hole centre (120, 20) turns with it.
     run(&mut s, "occurrence.move", json!({"occurrence":a2,"space":"world","axis":[0,0,1],"angle":"30 deg","origin":[100,0,0]}));
-    let (c, n) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+    let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
     let turned = Vec2::new(100.0 + 20.0 * c - 20.0 * n, 20.0 * n + 20.0 * c);
     assert!(!s.model.state().sketch(sketch).unwrap().sketch.link(&face).unwrap().lost);
     assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-6, "{:?}", hole_centre(&s, sketch, &face));
@@ -600,6 +601,41 @@ fn a_turned_source_keeps_its_face_projection_and_ids() {
     reopened.refresh();
     assert!(!reopened.model.state().sketch(sketch).unwrap().sketch.link(&face).unwrap().lost);
     assert_eq!(ids(&reopened, false), before);
+}
+
+/// A design file may turn a placement by a rotation written to five decimals (0.86603 for
+/// cos 30°): the document takes it, within `ROTATION_TOLERANCE`. A projection from that
+/// placement was refused as "not rigid" (a check of 1e-6), and one made before was lost when the
+/// design opened. Both now follow the turned placement.
+#[test]
+fn a_placement_turned_by_a_rounded_rotation_keeps_its_projection() {
+    let rounded = [[0.86603, 0.5, 0.0, 0.0], [-0.5, 0.86603, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [100.0, 0.0, 0.0, 1.0]];
+    let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+    let turned = Vec2::new(100.0 + 20.0 * c - 20.0 * n, 20.0 * n + 20.0 * c);
+    let reopen = |s: &Session, a2: u64| {
+        let mut doc = (*s.doc).clone();
+        doc.occurrences.iter_mut().find(|o| o.id == a2).unwrap().transform = rounded;
+        let mut s = Session { doc: solidcraft_doc::format::read(&doc.to_json()).unwrap().into(), ..Default::default() };
+        s.refresh();
+        s
+    };
+    // Projected after the design opened with the rounded rotation.
+    let (s, _, a2, sketch) = holed_parts();
+    let mut s = reopen(&s, a2);
+    run(&mut s, "sketch.edit", json!({"sketch":sketch}));
+    let face = run(&mut s, "sketch.project", json!({"refs":[{"face":[101.83,6.83,10],"body":"Plate","path":[a2]}]}))["links"][0]["link"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-3, "{:?}", hole_centre(&s, sketch, &face));
+    // Projected before, then opened with it: found, not lost.
+    let (mut s, _, a2, sketch) = holed_parts();
+    let face = top_face_of_second(&mut s, a2);
+    run(&mut s, "sketch.finish", json!({}));
+    let s = reopen(&s, a2);
+    let st = s.model.state();
+    assert!(!st.sketch(sketch).unwrap().sketch.link(&face).unwrap().lost, "{:?}", s.model.result(sketch).and_then(|r| r.warning.clone()));
+    assert!((hole_centre(&s, sketch, &face) - turned).len() < 1e-3, "{:?}", hole_centre(&s, sketch, &face));
 }
 
 #[test]
@@ -805,7 +841,7 @@ fn a_freshly_projected_hole_is_one_circle_and_stays_deleted_through_a_resize() {
 #[test]
 fn only_arcs_on_the_circle_that_close_the_turn_are_all_of_it() {
     let mut sk = Sketch::new();
-    let at = |centre: Vec2, deg: f64| centre + Vec2::new(deg.to_radians().cos(), deg.to_radians().sin()) * 5.0;
+    let at = |centre: Vec2, deg: f64| centre + Vec2::new(deg.to_radians().det_cos(), deg.to_radians().det_sin()) * 5.0;
     let mut arc = |centre: Vec2, from: f64, to: f64| sk.add_arc(centre, at(centre, from), at(centre, to), [None; 3], None).unwrap();
     let near_full = arc(Vec2::ZERO, 27.5, 17.5);
     let across = arc(Vec2::ZERO, 300.0, 60.0);
@@ -1485,4 +1521,35 @@ fn a_frozen_edge_projection_whose_edge_is_gone_is_lost_and_reproject_leaves_it_f
     assert!(stored.frozen && !stored.lost, "{stored:?}");
     let e = reference(&mut s, sketch, &edge);
     assert_eq!((&e["status"], &e["lost"]), (&json!("frozen"), &json!(true)), "{e}");
+}
+
+#[test]
+fn numbered_projection_reopens_after_a_rigid_move() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "name":"Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let extrude = run(&mut s, "solid.extrude", json!({"sketch":"Circle","distance":20,"body_name":"Source"}))["feature"].as_u64().unwrap();
+    run(&mut s, "solid.move", json!({"bodies":["Source"],"translate":[0,25,0]}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Receiver"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs":[{"body":"Source","face":[0,15,10]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let whole = format!("F{extrude}:side:c1");
+    let numbered = format!("{whole}#2");
+    let expected = s.doc.sketch(sketch).unwrap().clone();
+    // Emulate the old writer's numbered cylindrical piece and saved lost flag.
+    // All geometry and features were made above through commands.
+    let link = &mut s.doc_mut().sketch_mut(sketch).unwrap().links[0];
+    assert_eq!(link.face_name.as_deref(), Some(whole.as_str()));
+    link.face_name = Some(numbered.clone());
+    link.lost = true;
+    let doc = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+    let reopened = Session::new(doc);
+    let state = reopened.model.state();
+    let actual = &state.sketch(sketch).expect("numbered moved face must reopen").sketch;
+    assert!(!actual.links[0].lost);
+    assert_eq!(actual.links[0].face_name.as_deref(), Some(numbered.as_str()));
+    assert_eq!(actual.points, expected.points);
+    assert_eq!(actual.curves, expected.curves);
+    assert_eq!(actual.link_curves(&actual.links[0].id).len(), 4);
 }

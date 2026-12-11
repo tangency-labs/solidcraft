@@ -1,5 +1,6 @@
 use std::cell::Cell;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -138,10 +139,10 @@ fn a_tube_to_flange_round_crosses_the_tube_seam_with_the_tangent_chain() {
         let expected = (0..steps)
             .map(|i| {
                 let t = (f64::from(i) + 0.5) * step;
-                let r = tube_radius + round_radius * (1.0 - t.cos());
-                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).acos();
+                let r = tube_radius + round_radius * (1.0 - t.det_cos());
+                let blocked = ((r * r + pipe_offset * pipe_offset - pipe_radius * pipe_radius) / (2.0 * r * pipe_offset)).det_acos();
                 let span = TAU - 2.0 * blocked;
-                r * span * round_radius * (1.0 - t.sin()) * round_radius * t.sin()
+                r * span * round_radius * (1.0 - t.det_sin()) * round_radius * t.det_sin()
             })
             .sum::<f64>()
             * step;
@@ -583,7 +584,9 @@ thread_local! {
     static LISTED_BEFORE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// [`super::edge_points`] before #28211, word for word but for the counter.
+/// [`super::edge_points`] before #28211, word for word but for the counter. The refusal of a pick
+/// that several edges are as near to is worded by [`tied_edges`] in both, so that its words stay
+/// the same here (#12906).
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
     if a.is_empty() || a.len() > 1000 {
@@ -862,10 +865,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(
-                cmd,
-                format!("[{}, {}, {}] is where {chains} edges meet: give a point along one edge, such as its midpoint", shown.x, shown.y, shown.z),
-            ));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
@@ -1091,4 +1091,35 @@ fn bench_fillet_edge_index_counts() {
         assert!(out.is_ok(), "{what}: {out:?}");
         println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
+}
+
+/// Refs #2296: the reported small and large corner arcs can be rounded together.
+/// This reproduces the known portion of the outline, not the missing original design.
+#[test]
+fn mixed_radius_arc_loop_accepts_a_command_fillet() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[16, 23], [0, 23], [0, 0], [25, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [25, 0], "end": [26, 1], "through": [25.70710678118655, 0.2928932188134501]}));
+    run(&mut s, "sketch.line", json!({"points": [[26, 1], [26, 13]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [26, 13], "end": [16, 23], "through": [23.071067811865476, 20.071067811865472]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[12.5, 0, 30], [25.70710678118655, 0.2928932188134501, 30], [26, 7, 30], [23.071067811865476, 20.071067811865472, 30], [8, 23, 30], [0, 11.5, 30]], "radius": "1"}),
+    );
+    // The outline is a 26 × 23 rectangle with radius-1 and radius-10 corners.
+    // The removed round section has area a and centroid depth c. Pappus gives
+    // a times the straight length plus the arc lengths at their centroid radii;
+    // four edge ends at the two sharp corners each subtract a*c.
+    let pi = std::f64::consts::PI;
+    let a = 1.0 - pi / 4.0;
+    let c = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
+    let expected = 30.0 * (26.0 * 23.0 - 101.0 * a) - a * (76.0 + pi / 2.0 * (11.0 - 2.0 * c) - 4.0 * c);
+    let actual = valid_volume(&mut s, "B");
+    assert!((actual - expected).abs() < 1e-5, "{actual} versus {expected}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
+    assert_eq!(measured["bodies"][0]["closed"], true);
 }
