@@ -557,6 +557,58 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// Whether two arc partitions describe the same complete circle, uniquely.
+pub fn same_closed_arc_circle(old: &[(Vec2, Vec2, Vec2)], fresh: &[(Vec2, Vec2, Vec2)]) -> bool {
+    let Some((center, radius)) = closed_arc_circle(old) else {
+        return false;
+    };
+    let Some((new_center, new_radius)) = closed_arc_circle(fresh) else {
+        return false;
+    };
+    let tol = 1e-8 * (1.0 + radius);
+    center.dist(new_center) <= tol && (radius - new_radius).abs() <= tol
+}
+
+/// Certify that counter-clockwise arcs partition one whole circle exactly once.
+/// Endpoints must have unique successors; total sweep rules out disjoint cycles.
+/// Bounds the quadratic endpoint comparison for hostile sketch input.
+pub fn closed_arc_circle(arcs: &[(Vec2, Vec2, Vec2)]) -> Option<(Vec2, f64)> {
+    if arcs.len() < 2 || arcs.len() > 512 {
+        return None;
+    }
+    let &(center, start, _) = arcs.first()?;
+    let radius = center.dist(start);
+    let tol = 1e-8 * (1.0 + radius);
+    if !center.is_finite() || !radius.is_finite() || radius <= tol {
+        return None;
+    }
+    let mut sweep = 0.0;
+    for &(c, a, b) in arcs {
+        if !c.is_finite()
+            || !a.is_finite()
+            || !b.is_finite()
+            || c.dist(center) > tol
+            || (a.dist(center) - radius).abs() > tol
+            || (b.dist(center) - radius).abs() > tol
+            || a.dist(b) <= tol
+            || arcs
+                .iter()
+                .filter(|(_, next, _)| b.dist(*next) <= tol)
+                .count()
+                != 1
+            || arcs
+                .iter()
+                .filter(|(_, _, prev)| a.dist(*prev) <= tol)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        sweep += ((b - center).angle() - (a - center).angle()).rem_euclid(std::f64::consts::TAU);
+    }
+    ((sweep - std::f64::consts::TAU).abs() <= 1e-8).then_some((center, radius))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
