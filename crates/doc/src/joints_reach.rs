@@ -2,6 +2,7 @@
 //! point of it reaches a target (and an axis of it points a given way), every value within its
 //! limits, motion links followed, and the closed loops those values are in kept closed.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -148,8 +149,12 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     };
     let asm = expanded.as_ref().map_or(&doc.assembly, |x| &x.assembly);
     let start = expanded.as_ref().map(|x| x.start()).unwrap_or_default();
-    let vals = joint_values(asm);
     let held_contents = doc.rigid_group_joints();
+    // As the solve takes them: two occurrences several joints lock together are one rigid joint,
+    // which adds no values to the chain or its loops.
+    let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
+    let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
+    let vals = joint_values(asm);
     let built = build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start);
     let tree = &built.tree;
     if tree.fixed.contains_key(&r.occurrence) {
@@ -315,7 +320,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
             for (k, (((id, i), v), (lo, hi))) in vars.iter().zip(&x).zip(&bounds).enumerate() {
                 let column = |row: usize| jac.get(row * n + k).copied().unwrap_or(0.0);
                 let pull: f64 = -(0..mt).map(|row| column(row) * res.get(row).copied().unwrap_or(0.0)).sum::<f64>();
-                let eps = 1e-6 * (0..mt).map(|row| column(row).powi(2)).sum::<f64>().sqrt() * miss(&res);
+                let eps = 1e-6 * (0..mt).map(|row| column(row).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
                 let at = |b: f64| b.is_finite() && (v - b).abs() <= 1e-9 * b.abs().max(1.0);
                 if at(*hi) && pull > eps {
                     out.limits.push((*id, *i, true));
@@ -356,7 +361,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
                 };
                 let (Some(up), Some(down)) = (nudged(1e-6), nudged(-1e-6)) else { continue };
                 let pull: f64 = -up.iter().zip(&down).zip(&res).map(|((a, b), r)| (a - b) / 2e-6 * r).sum::<f64>();
-                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).powi(2)).sum::<f64>().sqrt() * miss(&res);
+                let eps = 1e-6 * up.iter().zip(&down).map(|(a, b)| ((a - b) / 2e-6).det_powi(2)).sum::<f64>().sqrt() * miss(&res);
                 if at(hi) && pull > eps {
                     out.limits.push((*id, *i, true));
                 } else if at(lo) && pull < -eps {
@@ -426,16 +431,16 @@ impl Quat {
     /// The turn by the rotation vector `w`: |w| radians about its direction.
     fn exp([x, y, z]: [f64; 3]) -> Quat {
         let t = (x * x + y * y + z * z).sqrt();
-        let (s, c) = (t / 2.0).sin_cos();
+        let (s, c) = (t / 2.0).det_sin_cos();
         let k = if t < 1e-12 { 0.5 } else { s / t };
         Quat([c, x * k, y * k, z * k])
     }
 
     /// A ball joint's turn for its (yaw, pitch, roll): about z, then y, then z (`motion`).
     fn zyz([a, b, c]: [f64; 3]) -> Quat {
-        let (sa, ca) = (a / 2.0).sin_cos();
-        let (sb, cb) = (b / 2.0).sin_cos();
-        let (sc, cc) = (c / 2.0).sin_cos();
+        let (sa, ca) = (a / 2.0).det_sin_cos();
+        let (sb, cb) = (b / 2.0).det_sin_cos();
+        let (sc, cc) = (c / 2.0).det_sin_cos();
         Quat([ca, 0.0, 0.0, sa]).mul(Quat([cb, 0.0, sb, 0.0])).mul(Quat([cc, 0.0, 0.0, sc]))
     }
 
@@ -451,20 +456,20 @@ impl Quat {
         let (r00, r10) = (1.0 - 2.0 * (y * y + z * z), 2.0 * (x * y + w * z));
         // Not acos(r22): that rounds a turn under about 1e-8 to none, and a finite difference
         // there sees nothing tilt.
-        let sin_b = r02.hypot(r12);
-        let b = sin_b.atan2(r22);
+        let sin_b = r02.det_hypot(r12);
+        let b = sin_b.det_atan2(r22);
         if sin_b > 1e-12 {
-            let (a, c) = (r12.atan2(r02), r21.atan2(-r20));
+            let (a, c) = (r12.det_atan2(r02), r21.det_atan2(-r20));
             let one = [wrap(a, a0), wrap(b, b0), wrap(c, c0)];
             let two = [wrap(a + PI, a0), wrap(-b, b0), wrap(c + PI, c0)];
             let off = |v: &[f64; 3]| (v[0] - a0).abs() + (v[1] - b0).abs() + (v[2] - c0).abs();
             if off(&two) < off(&one) { two } else { one }
         } else if r22 > 0.0 {
             // Pitch 0: only yaw + roll is known; yaw stays.
-            [a0, wrap(0.0, b0), wrap(r10.atan2(r00) - a0, c0)]
+            [a0, wrap(0.0, b0), wrap(r10.det_atan2(r00) - a0, c0)]
         } else {
             // Pitch 180°: only roll − yaw is known; yaw stays.
-            [a0, wrap(PI, b0), wrap(a0 + r10.atan2(-r00), c0)]
+            [a0, wrap(PI, b0), wrap(a0 + r10.det_atan2(-r00), c0)]
         }
     }
 }
@@ -484,7 +489,7 @@ pub fn ball_values_from_rotation_vector(turn: Vec3, near: [f64; 3]) -> Option<[f
 /// small turn changes its yaw and roll a lot.
 pub(super) fn ball_turn_between(a: [f64; 3], b: [f64; 3]) -> f64 {
     let [w, x, y, z] = Quat::zyz(a).conj().mul(Quat::zyz(b)).0;
-    2.0 * (x * x + y * y + z * z).sqrt().atan2(w.abs())
+    2.0 * (x * x + y * y + z * z).sqrt().det_atan2(w.abs())
 }
 
 /// `t` moved by whole turns to lie nearest `near`.
@@ -797,6 +802,7 @@ fn approach(
 mod tests {
     use super::super::tests::{PLACEMENT_INSERTS, PLACEMENT_STEPS, chain, placement_tree};
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A ball joint's quaternion is the turn `motion` places it by, and its angles come back
     /// from it: the nearer of the two sets, and at pitch 0 the yaw it had.
@@ -846,8 +852,8 @@ mod tests {
                 q = q.map(|v| -v);
             }
             let [w, x, y, z] = q;
-            let sine = x.hypot(y).hypot(z);
-            let scale = if sine < 1e-12 { 2.0 } else { 2.0 * sine.atan2(w) / sine };
+            let sine = x.det_hypot(y).det_hypot(z);
+            let scale = if sine < 1e-12 { 2.0 } else { 2.0 * sine.det_atan2(w) / sine };
             let values = ball_values_from_rotation_vector(Vec3::new(x, y, z) * scale, near).unwrap();
             assert!(values.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9), "{degrees:?}: {values:?}");
         }

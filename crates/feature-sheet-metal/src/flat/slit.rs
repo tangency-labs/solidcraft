@@ -22,6 +22,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::{Anchor, Bend, Rigid2};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
 use solidcraft_kernel::affine::loop_holds;
@@ -67,6 +68,16 @@ const IN_LINE: f64 = 1e-6;
 /// 0.1° is slit as if it were that sharp.
 const MIN_HALF_SINE: f64 = 1e-3;
 
+/// How deep [`inside_corner_slit`] cuts into the panel at an inside corner where two flanges
+/// bend `angle` with inside `radius` from a sheet `thickness` thick, their bends starting `offset`
+/// farther out of the material than the edges (#27365): the bends' outside setback
+/// (R + T) tan(θ/2) plus one thickness of relief, less the offset. Never negative: with the bends
+/// wholly outside the panel the slit still parts the flat flanges by its gap-length end.
+#[must_use]
+pub fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
+    ((radius + thickness) * (angle / 2.0).det_tan() + thickness - offset).max(0.0)
+}
+
 /// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
 /// edges of a panel's region (`outer` less `holes`) meet at `corner`, running from it to `a` and to `b`, and the panel's
 /// material does not fill the angle between them (a corner of a hole, or one the outline turns
@@ -81,10 +92,10 @@ const MIN_HALF_SINE: f64 = 1e-3;
 ///
 /// `None` where the edges make no corner (they run on in one line), the material fills the
 /// angle (a corner of the outline, closed another way), whether it does cannot be decided, or a
-/// width or the depth is not a finite positive length.
+/// width is not a finite positive length or the depth is not finite and nonnegative.
 #[must_use]
 pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2, b: Vec2, gap: f64, spread: f64, depth: f64) -> Option<[Vec2; 4]> {
-    if !(gap > 0.0 && gap.is_finite() && depth > 0.0 && depth.is_finite() && spread.is_finite()) {
+    if !(gap > 0.0 && gap.is_finite() && depth >= 0.0 && depth.is_finite() && spread.is_finite()) {
         return None;
     }
     let (u, w) = ((a - corner).normalized()?, (b - corner).normalized()?);
@@ -102,6 +113,8 @@ pub fn inside_corner_slit(outer: &Loop2, holes: &[Loop2], corner: Vec2, a: Vec2,
     let (sin, cos) = ((u - w).len() / 2.0, (u + w).len() / 2.0);
     let sin = sin.max(MIN_HALF_SINE);
     let wide = gap + 2.0 * spread.max(0.0) * cos;
+    // Zero inward bend depth still needs the gap-length cut: the unfolded flanges
+    // meet at this corner even when their bends lie wholly outside the panel.
     let long = depth / sin + gap;
     let clear = wide / 2.0 * cos / sin + gap;
     let side = into.perp() * (wide / 2.0);
@@ -165,7 +178,8 @@ pub struct ApartCorner {
 /// `near` and no more than the sheet's thickness `t` (and `near`): each wall ends on the other's
 /// inner face, and the panel's material fills the square between their ends, past both lines.
 /// The walls' ends close the square: the panel's edges run from each line's end straight to the
-/// square's far corner, and past them lies the opening. Laid flat in the opening, the walls would
+/// square's far corner (an edge split at vertices of its loop being one edge, [`edge_through`]),
+/// and past them lies the opening. Laid flat in the opening, the walls would
 /// both take the opening's corner, as walls that meet there would: that point is the corner, the
 /// square goes, and the slit is the one walls meeting there are parted by. `None` where the lines
 /// are parallel, cross on either one, stop further short, the panel's material does not fill the
@@ -211,7 +225,7 @@ pub fn opening_corner_apart(
     }
     // Each wall's end, an edge of the panel from its line's end to the square's far corner.
     let closes =
-        |end: Vec2| stretch_through(outer, holes, end, square[2]).is_some_and(|[from, to]| from.dist(end) <= near && to.dist(square[2]) <= near);
+        |end: Vec2| edge_through(outer, holes, end, square[2], near).is_some_and(|[from, to]| from.dist(end) <= near && to.dist(square[2]) <= near);
     if !(closes(next_a) && closes(next_b)) {
         return None;
     }
@@ -308,6 +322,44 @@ pub fn stretch_through(outer: &Loop2, holes: &[Loop2], a: Vec2, b: Vec2) -> Opti
     })
 }
 
+/// The straight edge of a panel's outline `outer` or one of its `holes` that runs along the line
+/// from `a` to `b`, over some of the way between them: the lines of one loop lying on that line,
+/// within `near`, joined where one runs on from where another ends, so that a straight edge split
+/// at vertices of its loop (an edge of the part split there) is one edge, wherever it is split.
+/// Its ends as they run from `a`'s way to `b`'s. `None` where no line of a loop runs along the
+/// way.
+fn edge_through(outer: &Loop2, holes: &[Loop2], a: Vec2, b: Vec2, near: f64) -> Option<[Vec2; 2]> {
+    let d = (b - a).normalized()?;
+    let (along, length) = (|p: Vec2| (p - a).dot(d), (b - a).dot(d));
+    std::iter::once(outer).chain(holes).find_map(|l| {
+        // The loop's lines on the line, each from its end nearer `a`'s way.
+        let lines: Vec<[Vec2; 2]> = l
+            .segs
+            .iter()
+            .filter_map(|s| match *s {
+                Seg2::Line { a: p, b: q } if d.cross(p - a).abs() <= near && d.cross(q - a).abs() <= near => {
+                    Some(if along(p) <= along(q) { [p, q] } else { [q, p] })
+                }
+                _ => None,
+            })
+            .collect();
+        // From the line that runs furthest along the way, however short: pieces of an edge split
+        // anywhere, each shorter than `near`, are still found.
+        let over = |[p, q]: &[Vec2; 2]| along(*q).min(length) - along(*p).max(0.0);
+        let [mut from, mut to] = *lines.iter().filter(|l| over(l) > 0.0).max_by(|l, m| over(l).total_cmp(&over(m)))?;
+        // Each step runs one end on, to another line's further end, so the lines run out.
+        loop {
+            if let Some([_, q]) = lines.iter().find(|[p, q]| p.dist(to) <= near && along(*q) > along(to)) {
+                to = *q;
+            } else if let Some([p, _]) = lines.iter().find(|[p, q]| q.dist(from) <= near && along(*p) < along(from)) {
+                from = *p;
+            } else {
+                return Some([from, to]);
+            }
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,7 +373,7 @@ mod tests {
     /// y = 5.
     fn flange() -> (Anchor, Loop2, Rigid2) {
         let ends = Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::new(1.0, 0.0) };
-        let place = Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, 5.0) };
+        let place = Rigid2::shifted(Vec2::new(0.0, 5.0));
         (ends, rect(0.0, 0.0, 30.0, 20.0), place)
     }
 
@@ -342,7 +394,7 @@ mod tests {
     fn a_tear_slit_is_as_the_application_cut_it() {
         // Off the axes: the same sums, in the order the application made them.
         let (ends, outline, _) = flange();
-        let place = Rigid2 { cos: 0.6, sin: 0.8, shift: Vec2::new(1.25, -3.5) };
+        let place = Rigid2::along_unit(Vec2::new(0.6, 0.8), Vec2::new(1.25, -3.5));
         let (from, to, depth, at) = (Vec2::new(17.0, -9.0), Vec2::new(14.0, -5.0), 0.75, 30.0);
         let n = (to - from).normalized().unwrap();
         let reach = [Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0)].map(|v| place.point(v).dot(n)).into_iter().reduce(f64::max).unwrap();
@@ -501,6 +553,27 @@ mod tests {
         // The lines the other way round find the same corner, its ends swapped.
         let back = opening_corner_apart(&outer, &holes, (&left, &b9), (&bottom, &b9), t, k, gap, 1e-9).unwrap();
         assert!(back.corner.dist(Vec2::ZERO) < 1e-12 && back.at_end == (true, false), "{back:?}");
+        // The walls' ends' edges split at their middles, as edges of the part split there would
+        // be, or elsewhere along them, or into halves shorter than `near` (0.6, the ends 1 long
+        // and 1 short of the crossing, within (near, t + near]): the same corner. An end that
+        // bends where it is split doesn't close the square.
+        let split = |cut: [Vec2; 2], near: f64| {
+            let hole = Loop2::polygon(&[
+                Vec2::new(1.0, 0.0),
+                Vec2::new(10.0, 0.0),
+                Vec2::new(10.0, 10.0),
+                Vec2::new(0.0, 10.0),
+                Vec2::new(0.0, 1.0),
+                cut[0],
+                Vec2::new(1.0, 1.0),
+                cut[1],
+            ]);
+            opening_corner_apart(&outer, &[hole.ccw()], (&bottom, &b9), (&left, &b9), t, k, gap, near)
+        };
+        assert_eq!(split([Vec2::new(0.5, 1.0), Vec2::new(1.0, 0.5)], 1e-9), Some(found), "split at their middles");
+        assert_eq!(split([Vec2::new(0.25, 1.0), Vec2::new(1.0, 1.0 / 3.0)], 1e-9), Some(found), "split off their middles");
+        assert_eq!(split([Vec2::new(0.5, 1.0), Vec2::new(1.0, 0.5)], 0.6), Some(found), "split into halves shorter than near");
+        assert_eq!(split([Vec2::new(0.5, 1.1), Vec2::new(1.0, 0.5)], 1e-9), None, "bent where split");
         // Lines that stop further short than t, or meet the other on it, or run parallel, have none.
         assert_eq!(opening_corner_apart(&outer, &holes, (&bottom, &b9), (&left, &bend(8.0)), t, k, gap, 1e-9), None, "2 short");
         let across = Anchor { panel: 0, origin: Vec2::new(5.0, 10.0), dir: Vec2::new(0.0, -1.0) };

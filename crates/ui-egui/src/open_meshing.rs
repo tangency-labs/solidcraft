@@ -383,6 +383,10 @@ pub(crate) fn warm(
     q: solidcraft_engine::doc::display_quality::DisplayQuality,
 ) {
     use solidcraft_engine::doc::display_quality::DisplayQuality;
+    // The plan before the mesh: at Normal quality the mesh takes it, and the body is planned once.
+    if plans || q != DisplayQuality::Normal {
+        b.warm_plan_in_place(q);
+    }
     let (mesh, _) = b.mesh_in_place();
     // A part placed more than once has its shared vertices made with its part ([`warm_part`]).
     if shared && b.placed_definition().is_none_or(|id| !repeated.contains(&id)) {

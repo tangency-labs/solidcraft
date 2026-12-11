@@ -5,6 +5,7 @@
 //! and joined by. The flat pattern is made of these pieces, and the folded solid of the same
 //! pieces carried back onto the panels' surfaces, edge for edge.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_feature_sheet_metal::{Development, Zone, crossings, overlap_across, shared_edge_ways, zone_middle, zones_cross};
 use solidcraft_geom::prelude::*;
@@ -426,13 +427,13 @@ pub(crate) fn holds_clear(region: &Region2, cut: &Region2) -> bool {
                     return None;
                 }
                 let tol = sag.max(radius.abs() * 1e-6).max(1e-9);
-                let step = if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).acos() } else { std::f64::consts::TAU / 8.0 };
+                let step = if tol < radius { 2.0 * (1.0 - tol / radius).clamp(-1.0, 1.0).det_acos() } else { std::f64::consts::TAU / 8.0 };
                 let n = ((sweep.abs() / step).ceil() as usize).clamp(2, 4096);
                 let half = sweep.abs() / (2.0 * n as f64);
                 if half > std::f64::consts::FRAC_PI_2 {
                     return None;
                 }
-                Some(radius * (1.0 - half.cos()))
+                Some(radius * (1.0 - half.det_cos()))
             }
             _ => None,
         }
@@ -680,8 +681,8 @@ pub(crate) fn refuse_overlaps(
         let mean = Vec2::new(x, y);
         region_holds(region, mean).then_some(mean)
     };
-    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, or
-    // the flange's panel): the zone, that panel and the flange's.
+    // The bends laid out in a hole of a panel they bend from (the zone's middle in the hole, the
+    // flange's panel, or where the flange starts): the zone, that panel and the flange's.
     let mut tongues = Vec::new();
     for (z, zone) in dev.zones.iter().enumerate() {
         let m = zone_middle(zone);
@@ -700,11 +701,16 @@ pub(crate) fn refuse_overlaps(
         // allowance: across the hole's edge, its middle on the panel's side, where the allowance
         // is the longer (R 0.5, T 0.8, a right angle), and wholly on that side where the setback
         // is (R 1, T 2). Its flange is laid out in the hole all the same.
+        // Or where the other panel starts, right past the bend (the middle of the zone's edge on its
+        // side): a flange laid out far past the hole (#9961), its corners' centroid past the hole's
+        // far edge and its flat cutting the hole open through the outline, still starts in it.
         let [a, b] = zone.panels;
-        let in_hole_of = |p: usize, other: usize| in_hole_at(p, m) || inner(other).is_some_and(|q| in_hole_at(p, q));
-        if in_hole_of(a, b) {
+        let start = |[p, q]: [Vec2; 2]| (p + q) * 0.5;
+        let in_hole_of =
+            |p: usize, other: usize, past: Vec2| in_hole_at(p, m) || in_hole_at(p, past) || inner(other).is_some_and(|q| in_hole_at(p, q));
+        if in_hole_of(a, b, start(zone.far)) {
             tongues.push((z, a, b));
-        } else if in_hole_of(b, a) {
+        } else if in_hole_of(b, a, start(zone.near)) {
             tongues.push((z, b, a));
         }
     }

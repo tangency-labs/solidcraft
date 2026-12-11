@@ -23,7 +23,7 @@ pub struct MeetingEdge {
 }
 
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-    KernelError::smlib(format!("SMLib intersection curve: {what}"), e)
+    crate::smlib_error(format!("SMLib intersection curve: {what}"), e)
 }
 
 /// `body` itself, or its faces `faces` (in its face order) alone as a surface body.
@@ -42,11 +42,16 @@ fn part(body: &Body, faces: Option<&[usize]>) -> Result<Body> {
 
 /// Where `a` (or its faces `a_face`) meets `b` (or its faces `b_face`): every edge SMLib's imprint
 /// of the one by the other makes, its points at `chord` mm. Empty where they do not meet.
+///
+/// An edge the imprint places inside a face without cutting it counts (`imprint_edges`): where
+/// `b` stops inside a face of `a` (a wall swept from a spline meeting a face wider than it), the
+/// curve where they meet cuts no face, and the imprint's face-cut flag alone said they met
+/// nowhere (solidcore#3563).
 pub fn meeting_edges(a: &Body, a_face: Option<&[usize]>, b: &Body, b_face: Option<&[usize]>, chord: f64) -> Result<Vec<MeetingEdge>> {
     let (a, b) = (part(a, a_face)?, part(b, b_face)?);
     let ta = a.smlib()?.tagged(0).map_err(|e| failed("tag", e))?;
     let tb = b.smlib()?.tagged(1).map_err(|e| failed("tag", e))?;
-    let Some(cut) = ta.imprint(&tb).map_err(|e| failed("imprint", e))? else { return Ok(Vec::new()) };
+    let Some(cut) = ta.imprint_edges(&tb).map_err(|e| failed("imprint", e))? else { return Ok(Vec::new()) };
     let history = cut.history().map_err(|e| failed("history", e))?;
     let (body, order) = crate::native::body_from_smlib_ordered(&cut)?;
     let order = order.ok_or_else(|| failed("history", "the imprint's edges cannot be numbered"))?;

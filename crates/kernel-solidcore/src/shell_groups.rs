@@ -30,7 +30,7 @@ pub(crate) fn boxes_separate(a: Aabb3, b: Aabb3, gap: f64) -> bool {
         || b.max.z < a.min.z - gap
 }
 
-fn unit(v: Vec3) -> Option<Vec3> {
+pub(crate) fn unit(v: Vec3) -> Option<Vec3> {
     let scale = v.x.abs().max(v.y.abs()).max(v.z.abs());
     if !scale.is_finite() || scale == 0.0 {
         return None;

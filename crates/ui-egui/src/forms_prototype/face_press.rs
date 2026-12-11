@@ -43,7 +43,7 @@ mod jobs {
 mod jobs {
     use super::*;
     use face_pick::{Answer, CaptureError, Owner, Query};
-    use solidcraft_engine::geom::brep::ray::{ClipDepth, FrontError, ProofError};
+    use solidcraft_kernel::services::ray::{ClipDepth, FrontError, ProofError};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{self, Receiver, TryRecvError};

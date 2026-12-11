@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -85,7 +86,7 @@ fn deleting_an_independent_base_keeps_the_copied_component() {
     run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Cube"]}));
     let new = copy(&mut s, part)["component"].as_u64().unwrap();
     let base = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
-    assert!(!base.inserted && !s.doc.feature_owns_component(base));
+    assert!(base.made_component.is_none() && !s.doc.feature_owns_component(base));
     let (base, others) = (base.id, s.doc.features.iter().filter(|f| f.component == new).count() - 1);
     let (components, occurrences, joints) = (s.doc.components.clone(), s.doc.occurrences.clone(), s.doc.assembly.joints.clone());
     let reply = run(&mut s, "timeline.delete", json!({"feature": base.to_string()}));
@@ -211,7 +212,7 @@ fn reassigned_join_fillet_copy_preserves_external_and_owned_faces() {
         run(&mut s, "solid.fillet", json!({"edges":[[25,15,5]],"radius":1}));
         let check = |session: &mut Session, component: u64, radius: f64| {
             // Revolve the square-minus-quarter-disk fillet section around the R5 boss.
-            let added = std::f64::consts::TAU * ((5.0 + radius) * radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) - radius.powi(3) / 6.0);
+            let added = std::f64::consts::TAU * ((5.0 + radius) * radius * radius * (1.0 - std::f64::consts::FRAC_PI_4) - radius.det_powi(3) / 6.0);
             near(volume(session, component), 6000.0 + std::f64::consts::PI * 125.0 + added);
         };
         check(&mut s, part, 1.0);
@@ -1200,6 +1201,27 @@ fn paste_new_of_an_imported_assembly_copies_its_rigid_group() {
     assert!(s.doc.rigid_group_of(copied).is_some() && s.doc.rigid_group_of(import).is_none());
 }
 
+/// Paste New of an imported assembly: the copied Import records the copied component as the one
+/// it made (#29633), so deleting it takes the copy and its parts, and the original stays whole.
+#[test]
+fn deleting_the_import_of_a_pasted_new_assembly_deletes_only_the_copy() {
+    let path = format!("{}/../../tests/step-conformance/cylinder_twice.step", env!("CARGO_MANIFEST_DIR"));
+    let mut s = Session::default();
+    let original = run(&mut s, "file.insert_step", json!({"path": path}))["component"].as_u64().unwrap();
+    let kept = (s.doc.components.clone(), s.doc.occurrences.clone(), s.doc.assembly.rigid_groups.clone());
+    let bodies = s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let copied = run(&mut s, "component.paste_new", json!({"component": original}))["component"].as_u64().unwrap();
+    let import_in = |s: &Session, c: u64| s.doc.features.iter().find(|f| f.component == c && f.made_component.is_some()).unwrap().id;
+    let (first, copy) = (import_in(&s, original), import_in(&s, copied));
+    assert_eq!(s.doc.feature(first).unwrap().made_component, Some(original));
+    assert_eq!(s.doc.feature(copy).unwrap().made_component, Some(copied));
+
+    run(&mut s, "timeline.delete", json!({"feature": copy}));
+    assert_eq!((s.doc.components.clone(), s.doc.occurrences.clone(), s.doc.assembly.rigid_groups.clone()), kept);
+    assert_eq!(s.model.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), bodies);
+    assert!(s.doc.feature(first).is_some());
+}
+
 /// #11088: Component2 inside Component1 holds a disc (a Ø20 circle on XY extruded 3 mm) and a
 /// sketch on the disc's top face with a concentric Ø6 circle cut 3 mm back through it. Paste (a
 /// second placement) worked; Paste New of Component2 failed, "copied feature failed: selected
@@ -1290,4 +1312,262 @@ fn paste_new_copies_face_features_that_name_no_body() {
         let changed = volume(&mut s, new);
         assert!((changed - built).abs() > 1.0, "{cmd}: {changed}");
     }
+}
+
+fn occ_world_origin(s: &Session, path: &[u64]) -> [f64; 3] {
+    let w = s.occurrence_placement(path).unwrap().world;
+    [w[3][0], w[3][1], w[3][2]]
+}
+
+/// #27640: Paste New of a nested component hierarchy whose history includes `CapturePosition`
+/// features must set `base_transform` on cloned occurrences so replay places children at 1x,
+/// drop moves targeting uncloned external occurrences, and keep subsequent moves 1x.
+#[test]
+fn paste_new_nested_capture_position_and_external_moves_apply_once() {
+    let mut s = Session::default();
+    let ext_comp = component(&mut s, "External");
+    let ext_occ = s.doc.occurrence_of(ext_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"ExtCube"}));
+
+    run(&mut s, "component.activate", json!({"component":0}));
+    let parent_comp = component(&mut s, "Parent");
+    let parent_occ = s.doc.occurrence_of(parent_comp).unwrap().id;
+    let child_comp = component(&mut s, "Child");
+    let child_occ = s.doc.occurrence_of(child_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"body_name":"ChildCube"}));
+    let grand_comp = component(&mut s, "Grandchild");
+    let grand_occ = s.doc.occurrence_of(grand_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"GrandCube"}));
+
+    // Move + CapturePosition inside Child (moving Grandchild), then inside Parent (moving Child + External).
+    run(&mut s, "component.activate", json!({"component":child_comp,"occurrence":child_occ,"path":[parent_occ,child_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":grand_occ,"path":[parent_occ,child_occ,grand_occ],"translate":[0,15,0],"capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+
+    run(&mut s, "component.activate", json!({"component":parent_comp,"occurrence":parent_occ,"path":[parent_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"translate":[10,0,0],"capture":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":ext_occ,"path":[ext_occ],"translate":[0,0,5],"capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let ext_before = occ_world_origin(&s, &[ext_occ]);
+    let child_before = occ_world_origin(&s, &[parent_occ, child_occ]);
+    let grand_before = occ_world_origin(&s, &[parent_occ, child_occ, grand_occ]);
+    near(ext_before[2], 5.0);
+    near(child_before[0], 10.0);
+    near(grand_before[0], 10.0);
+    near(grand_before[1], 15.0);
+
+    // Paste New of Parent translated by +100 X.
+    let copied = run(&mut s, "component.paste_new", json!({"component":parent_comp,"translate":[100,0,0]}));
+    let new_parent = copied["component"].as_u64().unwrap();
+    let new_parent_occ = copied["occurrence"].as_u64().unwrap();
+    let new_child_occ = s.doc.occurrences.iter().find(|o| o.parent == new_parent).unwrap().id;
+    let new_child_comp = s.doc.occurrences.iter().find(|o| o.id == new_child_occ).unwrap().component;
+    let new_grand_occ = s.doc.occurrences.iter().find(|o| o.parent == new_child_comp).unwrap().id;
+
+    // Cloned CapturePosition features must drop External and target cloned occurrences once.
+    near(occ_world_origin(&s, &[ext_occ])[2], 5.0);
+    let new_child_pos = occ_world_origin(&s, &[new_parent_occ, new_child_occ]);
+    let new_grand_pos = occ_world_origin(&s, &[new_parent_occ, new_child_occ, new_grand_occ]);
+    near(new_child_pos[0], 110.0);
+    near(new_child_pos[1], 0.0);
+    near(new_grand_pos[0], 110.0);
+    near(new_grand_pos[1], 15.0);
+
+    // Moving the pasted parent + Capture Position must also apply 1x to children/grandchildren.
+    run(&mut s, "occurrence.move", json!({"occurrence":new_parent_occ,"path":[new_parent_occ],"translate":[0,50,0],"capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let moved_grand_pos = occ_world_origin(&s, &[new_parent_occ, new_child_occ, new_grand_occ]);
+    near(moved_grand_pos[0], 110.0);
+    near(moved_grand_pos[1], 65.0);
+
+    // Round-trip save/load preserves the exact 1x transforms.
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    let reopened_session = Session::new(reopened);
+    let reopened_grand = occ_world_origin(&reopened_session, &[new_parent_occ, new_child_occ, new_grand_occ]);
+    near(reopened_grand[0], 110.0);
+    near(reopened_grand[1], 65.0);
+}
+
+/// A copied Capture Position drops the move of a placement outside the copy, and the names of
+/// that move's inputs go with it: the copy keeps one name per input, the names of the move it
+/// keeps (which its other features use), and opens as the design it saved.
+#[test]
+fn paste_new_capture_position_keeps_the_input_names_of_the_moves_it_keeps() {
+    let mut s = Session::default();
+    let ext_comp = component(&mut s, "External");
+    let ext_occ = s.doc.occurrence_of(ext_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"ExtCube"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let parent_comp = component(&mut s, "Parent");
+    let parent_occ = s.doc.occurrence_of(parent_comp).unwrap().id;
+    let child_comp = component(&mut s, "Child");
+    let child_occ = s.doc.occurrence_of(child_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":4,"width":4,"height":4,"body_name":"ChildCube"}));
+    run(&mut s, "component.activate", json!({"component":parent_comp,"occurrence":parent_occ,"path":[parent_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":ext_occ,"path":[ext_occ],"translate":[0,0,5],"capture":false}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"translate":[10,0,0],"capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+    let is_capture = |f: &&solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. });
+    let source = s.doc.features.iter().find(is_capture).unwrap().clone();
+    let moved: Vec<u64> = match &source.kind {
+        solidcraft_doc::FeatureKind::CapturePosition { moves, .. } => moves.iter().map(|m| m.occurrence).collect(),
+        _ => Vec::new(),
+    };
+    assert_eq!(moved, [ext_occ, child_occ]);
+    assert_eq!(source.param_names.len(), 6, "{:?}", source.param_names);
+    // A feature of the copied component that uses the kept move's X distance.
+    let child_x = source.param_names[3].clone();
+    run(&mut s, "solid.box", json!({"length":format!("{child_x} / 5"),"width":2,"height":2,"body_name":"Plate"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let copied = run(&mut s, "component.paste_new", json!({"component":parent_comp,"translate":[100,0,0]}));
+    let new_parent = copied["component"].as_u64().unwrap();
+    let copy = s.doc.features.iter().filter(is_capture).find(|f| f.component == new_parent).unwrap().clone();
+    assert_eq!(copy.param_names.len(), copy.kind.inputs().len(), "{:?}", copy.param_names);
+    let plate = s.doc.features.iter().find(|f| f.component == new_parent && matches!(f.kind, solidcraft_doc::FeatureKind::Box { .. })).unwrap();
+    let length = plate.kind.inputs()[0].1.clone();
+    assert!(length.contains(copy.param_names[0].as_str()), "the plate's length {length} uses the copy's X distance {:?}", copy.param_names);
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::Document::from_json(&saved).unwrap();
+    assert_eq!(reopened.feature(copy.id).unwrap().param_names, copy.param_names);
+    assert_eq!(reopened.to_json(), saved, "the pasted design opens as it was saved");
+}
+
+/// #27640: Paste New when the copied hierarchy also has an uncaptured pending move and a
+/// world-space captured move places every level at 1x, and suppressing/unsuppressing the cloned
+/// `CapturePosition` restores 1x without double-applying the offset.
+#[test]
+fn paste_new_with_uncaptured_pending_move_and_world_capture_preserves_once() {
+    let mut s = Session::default();
+    let parent_comp = component(&mut s, "Parent");
+    let parent_occ = s.doc.occurrence_of(parent_comp).unwrap().id;
+    let child_comp = component(&mut s, "Child");
+    let child_occ = s.doc.occurrence_of(child_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"ChildCube"}));
+    let grand_comp = component(&mut s, "Grandchild");
+    let grand_occ = s.doc.occurrence_of(grand_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"GrandCube"}));
+
+    // Captured world move on Grandchild owned by Child, then captured local move + uncaptured
+    // pending move on Child inside Parent.
+    run(&mut s, "component.activate", json!({"component":child_comp,"occurrence":child_occ,"path":[parent_occ,child_occ]}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence":grand_occ,"path":[parent_occ,child_occ,grand_occ],"space":"world","translate":[0,12,0],"capture":false}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+
+    run(&mut s, "component.activate", json!({"component":parent_comp,"occurrence":parent_occ,"path":[parent_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"translate":[8,0,0],"capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"translate":[4,0,0],"capture":false}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let copied = run(&mut s, "component.paste_new", json!({"component":parent_comp,"translate":[50,0,0]}));
+    let new_parent = copied["component"].as_u64().unwrap();
+    let new_parent_occ = copied["occurrence"].as_u64().unwrap();
+    let new_child_occ = s.doc.occurrences.iter().find(|o| o.parent == new_parent).unwrap().id;
+    let new_child_comp = s.doc.occurrences.iter().find(|o| o.id == new_child_occ).unwrap().component;
+    let new_grand_occ = s.doc.occurrences.iter().find(|o| o.parent == new_child_comp).unwrap().id;
+
+    let new_child_pos = occ_world_origin(&s, &[new_parent_occ, new_child_occ]);
+    let new_grand_pos = occ_world_origin(&s, &[new_parent_occ, new_child_occ, new_grand_occ]);
+    near(new_child_pos[0], 62.0);
+    near(new_grand_pos[0], 62.0);
+    near(new_grand_pos[1], 12.0);
+
+    // Suppressing and unsuppressing the cloned CapturePosition inside new_parent keeps Child
+    // cleanly reversible around its baseline (54 + 8 = 62, never 54 + 8 + 8).
+    let cap_in_parent = s
+        .doc
+        .features
+        .iter()
+        .find(|f| f.component == new_parent && matches!(f.kind, solidcraft_doc::FeatureKind::CapturePosition { .. }))
+        .unwrap()
+        .id;
+    run(&mut s, "timeline.suppress", json!({"feature": cap_in_parent.to_string(), "suppressed": true}));
+    near(occ_world_origin(&s, &[new_parent_occ, new_child_occ])[0], 54.0);
+    run(&mut s, "timeline.suppress", json!({"feature": cap_in_parent.to_string(), "suppressed": false}));
+    near(occ_world_origin(&s, &[new_parent_occ, new_child_occ])[0], 62.0);
+}
+
+fn mat_near(a: &solidcraft_doc::Mat, b: &solidcraft_doc::Mat) {
+    for (col_a, col_b) in a.iter().zip(b.iter()) {
+        for (x, y) in col_a.iter().zip(col_b.iter()) {
+            near(*x, *y);
+        }
+    }
+}
+
+/// #27640: noncommuting captured 180-degree Z rotation plus an uncaptured local X translation
+/// preserves the complete placement matrix across refresh and save/load.
+#[test]
+fn paste_new_captured_rotation_and_uncaptured_local_translation_preserves_full_matrix() {
+    let mut s = Session::default();
+    let parent_comp = component(&mut s, "Parent");
+    let parent_occ = s.doc.occurrence_of(parent_comp).unwrap().id;
+    let child_comp = component(&mut s, "Child");
+    let child_occ = s.doc.occurrence_of(child_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":4,"height":2,"body_name":"ChildBox"}));
+
+    run(&mut s, "component.activate", json!({"component":parent_comp,"occurrence":parent_occ,"path":[parent_occ]}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"axis":[0,0,1],"angle":"180 deg","capture":false}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence":child_occ,"path":[parent_occ,child_occ],"translate":[10,0,0],"capture":false}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let source_world = s.occurrence_placement(&[parent_occ, child_occ]).unwrap().world;
+    let mut expected_world = source_world;
+    expected_world[3][0] += 50.0;
+
+    let copied = run(&mut s, "component.paste_new", json!({"component":parent_comp,"translate":[50,0,0]}));
+    let new_parent = copied["component"].as_u64().unwrap();
+    let new_parent_occ = copied["occurrence"].as_u64().unwrap();
+    let new_child_occ = s.doc.occurrences.iter().find(|o| o.parent == new_parent).unwrap().id;
+
+    let copied_world = s.occurrence_placement(&[new_parent_occ, new_child_occ]).unwrap().world;
+    mat_near(&copied_world, &expected_world);
+
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_world = reopened.occurrence_placement(&[new_parent_occ, new_child_occ]).unwrap().world;
+    mat_near(&reopened_world, &expected_world);
+}
+
+/// #27640: a world-space Capture Position move owned by the copied assembly whose path goes
+/// through an external placement of a shared descendant must be rejected rather than silently
+/// falling back to `path: None`.
+#[test]
+fn paste_new_refuses_world_capture_through_external_placement_of_shared_descendant() {
+    let mut s = Session::default();
+    let ext_comp = component(&mut s, "ExternalParent");
+    let ext_occ = s.doc.occurrence_of(ext_comp).unwrap().id;
+    let shared_comp = component(&mut s, "SharedChild");
+    let shared_in_ext = s.doc.occurrence_of(shared_comp).unwrap().id;
+    let grand_comp = component(&mut s, "Grandchild");
+    let grand_occ = s.doc.occurrence_of(grand_comp).unwrap().id;
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"GrandBox"}));
+
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.move", json!({"occurrence":ext_occ,"path":[ext_occ],"axis":[0,0,1],"angle":"90 deg"}));
+
+    let copied_comp = component(&mut s, "CopiedParent");
+    let copied_occ = s.doc.occurrence_of(copied_comp).unwrap().id;
+    run(&mut s, "occurrence.copy", json!({"component":shared_comp,"parent":copied_comp}));
+
+    // Capture a world-space move on Grandchild through ExternalParent's rotated path while
+    // CopiedParent is active so the CapturePosition feature lives inside CopiedParent.
+    run(&mut s, "component.activate", json!({"component":copied_comp,"occurrence":copied_occ,"path":[copied_occ]}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence":grand_occ,"path":[ext_occ,shared_in_ext,grand_occ],"space":"world","translate":[10,0,0],"capture":false}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "component.activate", json!({"component":0}));
+
+    let err = s.execute("component.paste_new", &json!({"component":copied_comp,"translate":[40,0,0]})).unwrap_err().to_string();
+    assert!(err.contains("outside the copied component tree"), "{err}");
 }
