@@ -933,7 +933,29 @@ an arc refused or a cut-back limited, and members that can't fit their holes.
 
 The members must be rectangular or square hollow sections, square to the plate (not turned about
 their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
-no holes in the members and no welds.
+no welds.
+
+**Fixings.** `fixing` says what goes through the holes, and so which members they cut:
+
+- `bolt` (the default): the hole goes through the plate, both walls of the member and, with
+  `sides: both`, the far plate.
+- `rivet`: a hole of the `hole_diameter` you type (required: take it from the rivet maker) through
+  the plate and the near wall, and with plates on both sides the far wall too.
+- `setscrew`: the plate's clearance hole, and the near wall (the far wall too with plates on both
+  sides) drilled at the thread's tap drill with a cosmetic thread. Without a rule set give
+  `thread`, an ISO metric coarse size from M3 to M36 such as `M12`, and the plate's
+  `hole_diameter`; with one the thread is `rules.bolt`, the hole is its clearance, and `thread` is
+  refused.
+- `plug_weld`: a hole of the plug's diameter (`hole_diameter`, required) in the plate only.
+
+`thread` with any other fixing is refused, and so is a `hole_diameter` as wide as a member's flat
+face. Under a rule set a rivet's or plug weld's hole is no bolt's: `rules.bolt` and the `minimum`
+and `typical` presets are refused, a rivet needs every spacing and its typed hole is d₀ for the
+spacing limits (the hole itself isn't checked), and a plug weld's spacings left out are the defaults
+(edge 30, pitch 60, gauge 55, end clearance 30 mm) with no limits until welds come. `rules.steel`
+(`s235`, `s275`, `s355` default, `s420`, `s460`) is the members' steel: a setscrew's tapped wall is
+checked against 1.11 d for an 8.8 setscrew in S355 (EN 1993-1-8:2024 Table 5.10); any other grade
+and steel gets a note to check it by hand.
 
 **Rule sets.** Without `rules` (or with `rules: {"set": "none"}`) the hole sizes and distances are
 what you enter, and only the geometry is checked. `rules: {"set": "eurocode", "bolt": "M20"}` lays
@@ -944,7 +966,7 @@ are not yet signed off against a bought copy of the standards, and its checks sa
   and up + 3 mm), so `hole_diameter` is refused, and a hole edited to another size is a break.
   `bolt` is one of M12, M14, M16, M18, M20, M22, M24, M27, M30 and M36.
 - `preset` fills the spacings you leave out: `minimum` (the limits themselves), `typical` (the
-  default: the minimum × 1.25, rounded up to a whole 5 mm) or `custom` (every spacing given).
+  default: the minimum × 1.25, rounded up to a whole 5 mm) or `custom` (every spacing given; a plug weld's left out are the defaults).
   Staggered lines keep every pair of holes 2.4 d₀ apart, two holes of one line too: the pitch is
   at least 2.4 d₀, and the gauge the least that keeps the diagonal pairs apart at the preset's
   pitch (M20: pitch 52.8 mm and gauge 45.8 mm for Minimum, 70 mm and 50 mm for Typical).

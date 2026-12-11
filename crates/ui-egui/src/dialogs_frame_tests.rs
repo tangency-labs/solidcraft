@@ -4133,7 +4133,7 @@ fn joint_plate_dialog_sends_every_setting() {
     let settings = json!({
         "reach": "200 mm", "edges": "arc", "thickness": "t + 2 mm", "sides": "both", "cutback": "5 mm", "setback": "2 mm",
         "lines": "two", "pattern": "staggered", "hole_diameter": "18 mm", "edge_distance": "25 mm", "pitch": "50 mm",
-        "gauge": "45 mm", "end_clearance": "20 mm",
+        "gauge": "45 mm", "end_clearance": "20 mm", "fixing": "bolt",
     });
     let members = json!([{"body": m[0]}, {"body": m[1], "reach": "300 mm"}, {"body": m[2]}]);
     let with = |fit: Option<u32>| {
@@ -4171,6 +4171,7 @@ fn joint_plate_dialog_sends_every_setting() {
         gauge,
         end_clearance,
         rules,
+        ..
     } = &f.kind
     else {
         panic!("{:?}", f.kind)
@@ -4382,7 +4383,7 @@ fn choosing_eurocode_fills_the_typical_spacings() {
     assert!(p.get("hole_diameter").is_none(), "the hole comes from the bolt: {p}");
     let rules = json!({
         "set": "eurocode", "mode": "enforce", "preset": "typical", "bolt": "M20", "bolt_grade": "8.8", "exc": "exc2",
-        "edge_grade": "p1", "holes": "drilled", "exposed": true,
+        "edge_grade": "p1", "holes": "drilled", "exposed": true, "steel": "s355",
     });
     assert_eq!(p["rules"], rules);
     assert_eq!((&p["edge_distance"], &p["pitch"], &p["end_clearance"]), (&json!("35 mm"), &json!("65 mm"), &json!("35 mm")));
@@ -4505,11 +4506,12 @@ fn joint_plate_rules_edit_round_trip() {
     k.rules.bolt_grade = 3;
     k.rules.exc = 2;
     k.rules.edge_grade = 2;
+    k.rules.steel = 0;
     crate::dialogs_joint_plate::rules_changed(&app, k, &was);
     let made = apply_commands(&app, &d).unwrap();
     let rules = json!({
         "set": "eurocode", "mode": "warn", "preset": "typical", "bolt": "M24", "bolt_grade": "10.9", "exc": "exc3",
-        "edge_grade": "p3", "holes": "punched", "exposed": false,
+        "edge_grade": "p3", "holes": "punched", "exposed": false, "steel": "s235",
     });
     assert_eq!(made[0].1["rules"], rules);
     run_all(&mut app, made.clone());
@@ -4518,6 +4520,167 @@ fn joint_plate_rules_edit_round_trip() {
     let c = apply_commands(&app, &e).unwrap();
     assert_eq!(c[0].0, "timeline.redefine");
     assert_eq!(c[0].1["params"], made[0].1);
+}
+
+/// The K joint's dialog with fixing `fixing` (an index of the Fixing row) under None or Eurocode
+/// (`set`), a rivet's or plug's hole typed 18 mm and a setscrew's M16 thread in a 18 mm hole
+/// without a set.
+fn fixing_dialog(app: &mut SolveApp, m: &[String], fixing: usize, set: bool) -> Dialog {
+    let mut d = if set { eurocode_dialog(app, m) } else { joint_plate_dialog(app, chord_top(app, &m[0])) };
+    let k = joint_plate(&mut d);
+    k.fixing = fixing;
+    k.hole_diameter = "18 mm".into();
+    k.thread = crate::dialogs_joint_plate::threads().iter().position(|t| t == "M16").unwrap();
+    d
+}
+
+/// Each fixing sends what the command takes for it, with and without a rule set, and the engine
+/// makes every one: the hole typed for a rivet or plug weld (no bolt, Custom); a setscrew's
+/// thread and clearance hole without a set, the set's bolt with one; a bolt as before.
+#[test]
+fn each_fixing_sends_its_parameters() {
+    let (mut app, m) = joint_plate_k();
+    let threads = crate::dialogs_joint_plate::threads();
+    assert_eq!((threads.first().map(String::as_str), threads.last().map(String::as_str)), (Some("M3"), Some("M36")));
+    assert!(threads.iter().all(|t| !t.contains('x')), "coarse only: {threads:?}");
+    // Without a set a setscrew starts at M20, which fits the default 22 mm hole.
+    let default = crate::dialogs_joint_plate::JointPlate::default();
+    assert_eq!((threads.get(default.thread).map(String::as_str), default.hole_diameter.as_str()), (Some("M20"), "22 mm"));
+    for set in [false, true] {
+        for (fixing, word) in ["bolt", "rivet", "setscrew", "plug_weld"].into_iter().enumerate() {
+            let mut d = fixing_dialog(&mut app, &m, fixing, set);
+            // Warn only: a setscrew in the chord's 5 mm wall breaks 8.8 in S355's 1.11 d
+            // engagement, which Enforce refuses; the parameters are what's tested here.
+            joint_plate(&mut d).rules.mode = 1;
+            let c = apply_commands(&app, &d).unwrap();
+            let p = &c[0].1;
+            let at = format!("{word}, set {set}: {p}");
+            assert_eq!(p["fixing"], json!(word), "{at}");
+            let typed = matches!(word, "rivet" | "plug_weld");
+            assert_eq!(p.get("hole_diameter").is_some(), !set || typed, "{at}");
+            if typed || !set {
+                assert_eq!(p["hole_diameter"], json!("18 mm"), "{at}");
+            }
+            assert_eq!(p.get("thread"), (word == "setscrew" && !set).then_some(&json!("M16")), "{at}");
+            if set {
+                let r = &p["rules"];
+                assert_eq!(r["steel"], json!("s355"), "{at}");
+                assert_eq!(r.get("bolt").is_some(), !typed, "{at}");
+                assert_eq!(r["preset"], json!(if typed { "custom" } else { "typical" }), "{at}");
+            } else {
+                assert!(p.get("rules").is_none(), "{at}");
+            }
+            // The engine takes what the dialog sends: the plate is made.
+            let mut s = app.session.scratch();
+            let made = s.execute(&c[0].0, p).unwrap_or_else(|e| panic!("{at}: {e}"));
+            let f = s.doc.features.last().unwrap();
+            let FeatureKind::FrameJointPlate { fixing: stored, .. } = &f.kind else { panic!("{at}") };
+            assert_eq!(serde_json::to_value(stored).unwrap(), json!(word), "{at}: {made}");
+        }
+    }
+}
+
+/// The preview runs the command, so its after-state has the chord cut by the fixing: a bolt's
+/// holes through both walls add faces a plug weld's (plate only) doesn't.
+#[test]
+fn the_preview_shows_the_member_cuts() {
+    let (mut app, m) = joint_plate_k();
+    let faces = |st: &solidcraft_engine::doc::ModelState| st.body(&m[0]).unwrap().body.face_count();
+    let before = faces(&app.session.model.state());
+    let mut after = Vec::new();
+    for fixing in [0, 3] {
+        let d = fixing_dialog(&mut app, &m, fixing, false);
+        let commands = apply_commands(&app, &d).unwrap();
+        let preview = app.session.preview_visible_world(&commands).unwrap();
+        after.push(faces(&preview.after));
+    }
+    assert!(after[0] > before, "a bolt cuts the chord: {before} → {after:?}");
+    assert_eq!(after[1], before, "a plug weld leaves the chord: {after:?}");
+}
+
+/// Rivet → bolt under Custom and Enforce moves a spacing under the bolt's minimum up, as a bolt
+/// change does: edge 20 → 26.4 for M20.
+#[test]
+fn a_rivet_turned_bolt_moves_values_up_under_enforce() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = fixing_dialog(&mut app, &m, 1, true);
+    let k = joint_plate(&mut d);
+    (k.rules.preset, k.rules.mode) = (2, 0);
+    k.edge_distance = "20 mm".into();
+    k.fixing = 0;
+    crate::dialogs_joint_plate::fixing_changed(&app, k);
+    assert_eq!(k.edge_distance, "26.4 mm");
+    assert_eq!(k.moved, ["Edge distance 20 → 26.4 mm for M20"]);
+}
+
+/// Editing a plate brings back its fixing, a setscrew's thread and the steel grade, and sends the
+/// same command again.
+#[test]
+fn edit_keeps_the_fixing() {
+    for (fixing, set) in [(2, false), (1, true), (3, true), (2, true)] {
+        let (mut app, m) = joint_plate_k();
+        let mut d = fixing_dialog(&mut app, &m, fixing, set);
+        joint_plate(&mut d).rules.steel = 4;
+        // Long enough for a hole on the chord past the braces: under Enforce a member without one is refused.
+        joint_plate(&mut d).reach = "260 mm".into();
+        let made = apply_commands(&app, &d).unwrap();
+        run_all(&mut app, made.clone());
+        let f = app.session.doc.features.last().unwrap().id;
+        let mut e = edit_dialog(&app, f, None).unwrap();
+        let k = joint_plate(&mut e);
+        let thread = crate::dialogs_joint_plate::threads().iter().position(|t| t == "M16").unwrap();
+        assert_eq!(k.fixing, fixing, "set {set}");
+        if !set {
+            assert_eq!(k.thread, thread);
+        } else {
+            assert_eq!(k.rules.steel, 4);
+        }
+        let c = apply_commands(&app, &e).unwrap();
+        assert_eq!(c[0].0, "timeline.redefine");
+        assert_eq!(c[0].1["params"], made[0].1, "fixing {fixing}, set {set}");
+    }
+    // A thread stored in another spelling ("M24x3", from an older build) is still M24, not the
+    // default M20 or the M16 it was made with.
+    let (mut app, m) = joint_plate_k();
+    let d = fixing_dialog(&mut app, &m, 2, false);
+    let made = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, made);
+    let f = app.session.doc.features.last().unwrap().id;
+    let Some(FeatureKind::FrameJointPlate { thread, hole_diameter, .. }) = app.session.doc_mut().feature_mut(f).map(|f| &mut f.kind) else {
+        panic!("a joint plate")
+    };
+    *thread = Some("M24x3".into());
+    *hole_diameter = "26 mm".into();
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let k = joint_plate(&mut e);
+    assert_eq!(crate::dialogs_joint_plate::threads().get(k.thread).map(String::as_str), Some("M24"));
+    assert_eq!(apply_commands(&app, &e).unwrap()[0].1["params"]["thread"], json!("M24"));
+}
+
+/// A setscrew's thread is the rule set's bolt under a set: no Thread row then, and the hole shows
+/// as the bolt's. Without a set the Thread row is there; a rivet's hole is typed under a set, with
+/// no Bolt, Bolt Grade or Preset row, and a plug weld has no Bolt Grade either.
+#[test]
+fn setscrew_under_a_rule_set_has_no_thread_row() {
+    use crate::scenario::rect_of;
+    let (app, m) = joint_plate_k();
+    let mut h = crate::scenario::Harness::new();
+    *h.app = app;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    let rows = |h: &mut crate::scenario::Harness, d: Dialog| {
+        h.app.dialog = Some(d);
+        h.frames(3);
+        ["Thread", "Plate hole diameter", "Rivet Hole", "Bolt", "Preset", "Steel Grade", "Fixing", "Bolt Grade"]
+            .map(|label| rect_of(&format!("dialog:row:{label}")).is_some())
+    };
+    let none = fixing_dialog(&mut h.app, &m, 2, false);
+    assert_eq!(rows(&mut h, none), [true, true, false, false, false, false, true, false]);
+    let set = fixing_dialog(&mut h.app, &m, 2, true);
+    assert_eq!(rows(&mut h, set), [false, true, false, true, true, true, true, true]);
+    let rivet = fixing_dialog(&mut h.app, &m, 1, true);
+    assert_eq!(rows(&mut h, rivet), [false, false, true, false, false, true, true, false]);
+    let plug = fixing_dialog(&mut h.app, &m, 3, true);
+    assert!(!rows(&mut h, plug)[7], "no Bolt Grade for a plug weld");
 }
 
 /// A company set tightening Eurocode: edge and pitch × 1.1, the bolts given, any thickness.

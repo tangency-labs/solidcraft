@@ -3,8 +3,9 @@
 //! set back and with its corners cut), the half-plane clip of a boundary of lines and arcs, the
 //! runs of that boundary on the members, the members' side edges under it, hole centre runs along
 //! a member, the area on one member and a packer's pieces, and the crossings of members' lines and
-//! the lines through a point (a frame's joints). SolidCraft's joint plate layout (#21885) calls it
-//! and keeps the plate's choices: which members, rule values, refusal text.
+//! the lines through a point (a frame's joints), and a point on a hole's bore. SolidCraft's joint
+//! plate layout (#21885) calls it and keeps the plate's choices: which members, rule values,
+//! refusal text.
 //!
 //! A member's body is a [`Strip`]: a band of its width about a line, from its start out (both ways
 //! for a member running through the joint). Every function takes plain values and returns a
@@ -24,7 +25,7 @@ use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
 use crate::det;
 use crate::prelude::*;
-use crate::vector::triple_product;
+use crate::vector::{triple_product, unit_ortho_vectors};
 
 /// Distances (mm) this small are none: a point this close to a clipping line is on it, and a
 /// piece of a segment this short is dropped.
@@ -1094,4 +1095,16 @@ pub fn lines_near(lines: &[(Vec2, Vec2)], x: Vec2, tol: f64) -> Vec<usize> {
 #[must_use]
 pub fn distances_to(points: &[Vec2], at: Vec2) -> Vec<f64> {
     points.iter().map(|p| p.distance(at)).collect()
+}
+
+/// A point on the bore of `radius` drilled along the unit `dir` from `origin`, half way through
+/// `depth` (a range along `dir`): `radius` off the axis, across it on [`unit_ortho_vectors`]' second
+/// axis. `None` for a direction that is zero or not finite.
+#[must_use]
+pub fn bore_point(origin: Vec3, dir: Vec3, radius: f64, depth: (f64, f64)) -> Option<Vec3> {
+    if !(dir.x.is_finite() && dir.y.is_finite() && dir.z.is_finite()) {
+        return None;
+    }
+    let [_, across, _] = unit_ortho_vectors(dir.into(), None).ok()?;
+    Some(origin + dir * (0.5 * (depth.0 + depth.1)) + Vec3::from(across) * radius)
 }

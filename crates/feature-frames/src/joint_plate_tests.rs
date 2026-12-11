@@ -1462,3 +1462,102 @@ fn find_joints_refuses_bad_input() {
     let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..top_face() };
     assert_eq!(reason(find_joints(&skew, &k, 100.0, o)), "a face frame that is not orthonormal");
 }
+
+/// The K joint's members with each one's (top, bottom) in the joint frame, a 5 mm wall each, and
+/// its one-line holes.
+fn k_laid(tb: [(f64, f64); 3]) -> (Vec<Laid>, [f64; 3], Vec<Hole>) {
+    let ms = k();
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let hs = holes(&ms, &o.boundary, &HOLES).unwrap();
+    let ls = ms.into_iter().zip(tb).map(|(member, (top, bottom))| Laid { member, along: (0.0, 0.0), top, bottom }).collect();
+    (ls, [5.0; 3], hs)
+}
+
+const FLUSH_K: [(f64, f64); 3] = [(0.0, -100.0); 3];
+
+#[test]
+fn hole_cuts_follow_the_hole_centres() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    assert_eq!(hs.len(), 12);
+    let cuts = hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap();
+    assert_eq!(cuts.len(), hs.len());
+    for (c, h) in cuts.iter().zip(&hs) {
+        assert_eq!(c.member, h.member);
+        // On the plate's outer face: the face's plane z = 50 plus the 10 mm plate.
+        assert!(c.origin.distance(p3(h.at.x, h.at.y, 60.0)) < 1e-12, "{c:?}");
+        assert!(c.dir.distance(Vec3::new(0.0, 0.0, -1.0)) < 1e-12, "{c:?}");
+    }
+}
+
+#[test]
+fn bore_points_lie_on_the_bore_within_the_wall() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+        let p = bore_point(c.origin, c.dir, 5.1, c.near_wall).unwrap();
+        // 12.5 down the axis (the near wall's middle), 5.1 off it.
+        let along = (p - c.origin).dot(c.dir);
+        let off = (p - c.origin - c.dir * along).length();
+        assert!((along - 12.5).abs() < 1e-12 && (off - 5.1).abs() < 1e-12, "{p:?}");
+    }
+    let reason = |r: Result<Point3>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let (o, z) = (p3(0.0, 0.0, 60.0), Vec3::new(0.0, 0.0, -1.0));
+    for r in [0.0, -1.0, f64::NAN, 2e6] {
+        assert_eq!(reason(bore_point(o, z, r, (10.0, 15.0))), "a bore radius not positive and within 1e6 mm");
+    }
+    for (o, d) in [(p3(f64::NAN, 0.0, 0.0), (10.0, 15.0)), (o, (10.0, f64::INFINITY)), (o, (2e6, 15.0))] {
+        assert_eq!(reason(bore_point(o, z, 5.0, d)), "a bore origin or depth not finite or past 1e6 mm");
+    }
+    for d in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -2.0), Vec3::new(f64::NAN, 0.0, 1.0)] {
+        assert_eq!(reason(bore_point(o, d, 5.0, (10.0, 15.0))), "a bore direction not of unit length");
+    }
+}
+
+#[test]
+fn wall_depths_come_from_the_member() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+        assert_eq!(c.plate, (0.0, 10.0));
+        assert_eq!(c.far_plate, None);
+        assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
+    }
+    // 80 deep braces centred on the chord: 10 mm packers between them and the plate.
+    let (ls, walls, hs) = k_laid([(0.0, -100.0), (-10.0, -90.0), (-10.0, -90.0)]);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+        let want = if c.member == 0 { ((10.0, 15.0), (105.0, 110.0)) } else { ((20.0, 25.0), (95.0, 100.0)) };
+        assert_eq!((c.near_wall, c.far_wall), want, "{c:?}");
+    }
+    // Hostile walls, holes and frames.
+    let reason = |r: Result<Vec<HoleCut>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let wall = "a wall not positive, finite and within half its member's depth";
+    for w in [0.0, -5.0, f64::NAN, 50.5] {
+        let walls = [5.0, w, 5.0];
+        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &hs, 10.0, false)), wall, "{w}");
+    }
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls[..2], &hs, 10.0, false)), "one wall per member");
+    let mut bad = hs.clone();
+    bad[0].member = 3;
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false)), "a hole on no member");
+    for x in [f64::NAN, 2e6] {
+        let mut bad = hs.clone();
+        bad[0].at.x = x;
+        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false)), "a hole centre not finite or past 1e6 mm");
+    }
+    let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..face() };
+    assert!(hole_cuts(&skew, &ls, &walls, &hs, 10.0, false).is_err());
+    assert!(hole_cuts(&face(), &ls, &walls, &hs, f64::NAN, false).is_err());
+}
+
+#[test]
+fn both_sides_give_the_far_plate() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, true).unwrap() {
+        assert_eq!(c.far_plate, Some((110.0, 120.0)));
+        assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
+    }
+}

@@ -1787,3 +1787,483 @@ fn company_snapshot_wins_on_rebuild() {
     model.evaluate(&mismatched);
     assert!(error_of(&model, id).contains("company set \"Acme\": base Eurocode isn't the stored rule set None"), "{}", error_of(&model, id));
 }
+
+/// The frame members' bodies as (line, name, volume), by line.
+fn member_bodies(model: &crate::Model) -> Vec<(String, String, f64)> {
+    let st = model.state();
+    let mut out: Vec<_> = st
+        .bodies
+        .iter()
+        .filter_map(|b| Some((b.frame_member_line.as_deref()?.to_string(), b.name.clone(), solidcraft_kernel::measure_mass(&b.body).unwrap().volume)))
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// What the members lost to joint plate cuts: their volume in `base` less in `cut`, the same
+/// members by line and name.
+fn member_loss(base: &crate::Model, cut: &crate::Model) -> f64 {
+    let (a, b) = (member_bodies(base), member_bodies(cut));
+    let names = |v: &[(String, String, f64)]| v.iter().map(|m| (m.0.clone(), m.1.clone())).collect::<Vec<_>>();
+    assert_eq!(names(&a), names(&b), "the members keep their names");
+    a.iter().map(|m| m.2).sum::<f64>() - b.iter().map(|m| m.2).sum::<f64>()
+}
+
+/// The near plate's (the first body's) holes of `d0`, t 10: its volume in `none` (no holes) less
+/// in `holed`, over one hole's.
+fn plate_holes(none: &crate::Model, none_id: u64, holed: &crate::Model, holed_id: u64, d0: f64) -> f64 {
+    let v = |m: &crate::Model, id| joint_plate_bodies(m, id)[0].1;
+    let n = (v(none, none_id) - v(holed, holed_id)) / (PI * d0 * d0 / 4.0 * 10.0);
+    assert!(n > 0.5 && (n - n.round()).abs() < 1e-3, "{n} holes");
+    n.round()
+}
+
+/// A plate saved before fixings (no `fixing`) holds bolts: it saves no `fixing` or `thread` key,
+/// and its 12 holes of d₀ 22 go through both 5 mm walls of the K joint's members: they lose
+/// 12 × π × 11² × 5 × 2.
+#[test]
+fn a_plate_without_fixing_is_a_bolt() {
+    let (_, base, _) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
+    let Some(crate::FeatureKind::FrameJointPlate { fixing, thread, .. }) = doc.feature(id).map(|f| &f.kind) else { panic!("a joint plate") };
+    assert_eq!((*fixing, thread), (crate::joint_plate::Fixing::Bolt, &None));
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    assert!(saved.as_object().is_some_and(|o| !o.contains_key("fixing") && !o.contains_key("thread")), "{saved}");
+    let want = 12.0 * PI * 121.0 * 5.0 * 2.0;
+    let lost = member_loss(&base, &model);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+    // The plate is as it was.
+    let [(_, volume, _)] = joint_plate_bodies(&model, id)[..] else { panic!("one plate") };
+    let plate = (103792.8066 - 12.0 * PI * 121.0) * 10.0;
+    assert!((volume - plate).abs() <= 1e-3 * plate, "{volume} vs {plate}");
+    // The fixings' stored names.
+    let names = serde_json::to_value([
+        crate::joint_plate::Fixing::Bolt,
+        crate::joint_plate::Fixing::Rivet,
+        crate::joint_plate::Fixing::Setscrew,
+        crate::joint_plate::Fixing::PlugWeld,
+    ])
+    .unwrap();
+    assert_eq!(names, serde_json::json!(["bolt", "rivet", "setscrew", "plug_weld"]));
+}
+
+/// A rivet's typed hole goes through the plate and the near wall only: 12 × π × 11² × 5. Under a
+/// rule set the typed hole is d₀ for the spacing limits, isn't held to a bolt's hole, and says so.
+#[test]
+fn rivet_holes_go_through_the_near_wall_only() {
+    use crate::joint_plate::Level;
+    let (_, base, _) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let (_, model, _) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fixing": "rivet"}));
+    let want = 12.0 * PI * 121.0 * 5.0;
+    let lost = member_loss(&base, &model);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+    let mut extra = eurocode_k_joint("enforce", "65");
+    extra["fixing"] = "rivet".into();
+    extra["hole_diameter"] = "11".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    assert_eq!(error_of(&model, id), "");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<(Level, &str)> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    assert!(texts.contains(&(Level::Info, "rivet hole 11 mm: from the rivet maker's data, not checked")), "{texts:?}");
+    assert!(texts.contains(&(Level::Ok, "edge distance 35 mm ≥ 1.2 d₀ = 13.2 mm")), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.1.starts_with("hole ")), "no bolt hole check: {texts:?}");
+    // Punched: the punching limit holds (10 ≤ 1.4 × 11 = 15.4), but the note of 8.8 bolts in lap
+    // joints is a bolt's.
+    let mut extra = eurocode_k_joint("enforce", "65");
+    extra["fixing"] = "rivet".into();
+    extra["hole_diameter"] = "11".into();
+    extra["rules"]["holes"] = "punched".into();
+    let checks = k_joint_rule_checks(extra);
+    assert!(checks.iter().any(|c| c.0 == Level::Ok && c.1 == "punched holes: thickness 10 mm ≤ 1.4 d₀ = 15.4 mm"), "{checks:?}");
+    assert!(!checks.iter().any(|c| c.1.contains("lap joints")), "{checks:?}");
+}
+
+/// A plug weld's holes stay in the plate: the members aren't cut. Under a rule set no bolt limit
+/// applies, and one note says so.
+#[test]
+fn plug_weld_holes_stay_in_the_plate() {
+    use crate::joint_plate::Level;
+    let (_, base, _) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fixing": "plug_weld"}));
+    assert_eq!(member_bodies(&model), member_bodies(&base));
+    let [(_, volume, _)] = joint_plate_bodies(&model, id)[..] else { panic!("one plate") };
+    let plate = (103792.8066 - 12.0 * PI * 121.0) * 10.0;
+    assert!((volume - plate).abs() <= 1e-3 * plate, "{volume} vs {plate}");
+    // A pitch of 40 would break 2.2 d₀ for a bolt: no limit applies to a plug weld.
+    let mut extra = eurocode_k_joint("enforce", "40");
+    extra["fixing"] = "plug_weld".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    assert_eq!(error_of(&model, id), "");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<(Level, &str)> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    assert!(texts.contains(&(Level::Info, "no rule-set limits for plug welds yet")), "{texts:?}");
+    assert!(checks.iter().all(|c| c.level == Level::Info), "{texts:?}");
+    // Punching holds for any hole in the plate: the limit (10 ≤ 1.4 × 22 = 30.8) and a company set
+    // that forbids it.
+    let company = acme(|c| c.punching = false);
+    let mut extra = company_k_joint("warn", "40", &company);
+    extra["fixing"] = "plug_weld".into();
+    extra["rules"]["holes"] = "punched".into();
+    let checks = k_joint_rule_checks(extra);
+    assert!(checks.iter().any(|c| c.0 == Level::Ok && c.1 == "punched holes: thickness 10 mm ≤ 1.4 d₀ = 30.8 mm"), "{checks:?}");
+    assert!(checks.iter().any(|c| c.0 == Level::Warn && c.1 == "punched holes: Acme doesn't allow punching; drill the holes"), "{checks:?}");
+    assert!(!checks.iter().any(|c| c.1.contains("lap joints") || c.1.starts_with("pitch")), "{checks:?}");
+}
+
+/// The ruling on plates on both sides: each plate is fastened into the wall under it. A rivet's
+/// hole goes through both walls once each (n × π × 11² × 5 × 2); a setscrew taps both walls at
+/// M12's tap drill, with a thread on each (2n threads).
+#[test]
+fn a_two_sided_rivet_or_setscrew_fastens_each_plate_into_its_wall() {
+    let both = |extra: serde_json::Value| {
+        let mut both = serde_json::json!({"sides": "both"});
+        for (key, v) in extra.as_object().unwrap() {
+            both[key] = v.clone();
+        }
+        k_joint(None, (0.0, 0.0), both)
+    };
+    let (_, base, base_id) = both(serde_json::json!({}));
+    let (_, riveted, id) = both(serde_json::json!({"lines": "one", "fixing": "rivet"}));
+    let n = plate_holes(&base, base_id, &riveted, id, 22.0);
+    let want = n * PI * 121.0 * 5.0 * 2.0;
+    let lost = member_loss(&base, &riveted);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+    let (_, none, none_id) = both(serde_json::json!({"hole_diameter": "13"}));
+    let (_, tapped, id) = both(serde_json::json!({"lines": "one", "fixing": "setscrew", "thread": "M12", "hole_diameter": "13"}));
+    assert_eq!(error_of(&tapped, id), "");
+    let n = plate_holes(&none, none_id, &tapped, id, 13.0);
+    let threads: Vec<_> = tapped.state().threads.iter().filter(|t| t.feature == id).cloned().collect();
+    assert_eq!(threads.len() as f64, 2.0 * n);
+    // Half the threads at each wall: their axis points lie at the plate's outer face (z 60), each
+    // thread's span along the axis is the wall it taps (5 mm).
+    for t in &threads {
+        assert_eq!(t.designation, "M12");
+        assert!((t.end - t.start - 5.0).abs() < 1e-6, "{t:?}");
+    }
+    // n at each wall, each in its own hole: the top walls (z 45 to 50) and the bottom (z −50 to −45).
+    let walls = thread_walls(&threads);
+    assert_eq!((taps(&walls, 45.0, 50.0) as f64, taps(&walls, -50.0, -45.0) as f64), (n, n), "{walls:?}");
+    let tap = crate::tapped_thread("M12").unwrap().tap_drill().unwrap();
+    let want = n * PI * tap * tap / 4.0 * 5.0 * 2.0;
+    let lost = member_loss(&base, &tapped);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+}
+
+/// A setscrew passes the plate's clearance hole: a hole narrower than its thread is refused,
+/// with or without a rule set's checks.
+#[test]
+fn a_setscrews_clearance_hole_is_at_least_its_thread() {
+    let extra = |hole: &str| serde_json::json!({"lines": "one", "fixing": "setscrew", "thread": "M12", "hole_diameter": hole});
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra("10"));
+    let error = error_of(&model, id);
+    assert!(error.contains("the plate's clearance hole 10 mm is narrower than the M12 setscrew: make it at least the thread's 12 mm"), "{error}");
+    let f = doc.feature(id).unwrap();
+    assert!(crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).is_err());
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra("13"));
+    assert_eq!(error_of(&model, id), "");
+}
+
+/// A plug weld punches the plate only: 20 mm brace walls don't count, so 10 mm plug holes in a
+/// 10 mm plate meet 1.4 d₀ = 14.
+#[test]
+fn a_plug_welds_punching_holds_the_plate_only() {
+    use crate::joint_plate::Level;
+    let mut extra = eurocode_k_joint("warn", "65");
+    extra["fixing"] = "plug_weld".into();
+    extra["hole_diameter"] = "10".into();
+    extra["rules"]["holes"] = "punched".into();
+    let thick = serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "100", "height": "100", "wall": "20", "outer_radius": "10"}});
+    let (doc, model, id) = k_joint(Some((thick, "XY")), (0.0, 0.0), extra);
+    assert_eq!(error_of(&model, id), "");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let punch: Vec<_> = checks.iter().filter(|c| c.text.starts_with("punched holes: thickness")).collect();
+    assert!(punch.len() == 1 && punch[0].level == Level::Ok && punch[0].text == "punched holes: thickness 10 mm ≤ 1.4 d₀ = 14 mm", "{checks:?}");
+}
+
+/// Each thread's span in world z, low then high, and its axis's (x, y) there in µm: the wall it
+/// taps and the hole it is in.
+fn thread_walls<'a>(threads: impl IntoIterator<Item = &'a crate::eval::ThreadInfo>) -> Vec<((f64, f64), (i64, i64))> {
+    threads
+        .into_iter()
+        .map(|t| {
+            let (a, b) = (t.axis_point + t.axis.vec() * t.start, t.axis_point + t.axis.vec() * t.end);
+            ((a.z.min(b.z), a.z.max(b.z)), ((a.x * 1000.0).round() as i64, (a.y * 1000.0).round() as i64))
+        })
+        .collect()
+}
+
+/// How many of `walls` tap the wall from z `lo` to `hi`, each in a hole of its own.
+fn taps(walls: &[((f64, f64), (i64, i64))], lo: f64, hi: f64) -> usize {
+    let mut at: Vec<(i64, i64)> = walls.iter().filter(|(z, _)| (z.0 - lo).abs() < 1e-6 && (z.1 - hi).abs() < 1e-6).map(|w| w.1).collect();
+    let n = at.len();
+    at.sort_unstable();
+    at.dedup();
+    assert_eq!(at.len(), n, "two threads in one hole: {walls:?}");
+    n
+}
+
+/// A kernel error in a member's cut names the member and keeps its kind: a caught panic stays
+/// internal (so it isn't cached as an ordinary failure), a wrapper's call keeps its status, anything
+/// else is a kernel failure.
+/// (Provoking a real kernel fault in a cut has no cheap fixture: the mapping is tested alone.)
+#[test]
+fn member_cut_errors_keep_their_kind() {
+    use solidcraft_kernel::KernelError;
+    let what = "a hole through `chord`";
+    match crate::joint_plate::member_cut_error(what, KernelError::Internal("boom".into())) {
+        crate::DocError::Kernel(KernelError::Internal(m)) => assert_eq!(m, "a hole through `chord`: boom"),
+        e => panic!("{e:?}"),
+    }
+    for e in [KernelError::Failed("no".into()), KernelError::Invalid("bad".into())] {
+        let shown = e.to_string();
+        match crate::joint_plate::member_cut_error(what, e) {
+            crate::DocError::Kernel(KernelError::Failed(m)) => assert_eq!(m, format!("{what}: {shown}")),
+            e => panic!("{e:?}"),
+        }
+    }
+    let error = solidcraft_kernel::api::CallError { words: "no".into(), status: Some(7) };
+    match crate::joint_plate::member_cut_error(what, KernelError::Wrapper { call: "cut".into(), error: error.clone(), note: String::new() }) {
+        crate::DocError::Kernel(KernelError::Wrapper { call, error: kept, .. }) => assert_eq!((call, kept), (format!("{what}: cut"), error)),
+        e => panic!("{e:?}"),
+    }
+}
+
+/// A setscrew without a rule set: an M12 clearance hole in the plate and the near walls drilled at
+/// M12's tap drill, each bore listed with an M12 cosmetic thread on its member. Its thread must be
+/// an ISO metric coarse size M3–M36, and only a setscrew takes one.
+#[test]
+fn setscrew_taps_the_near_wall_with_a_cosmetic_thread() {
+    let (_, base, _) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let extra = serde_json::json!({"lines": "one", "fixing": "setscrew", "thread": "M12", "hole_diameter": "13"});
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert_eq!(error_of(&model, id), "");
+    let tap = crate::tapped_thread("M12").unwrap().tap_drill().unwrap();
+    let st = model.state();
+    let threads: Vec<_> = st.threads.iter().filter(|t| t.feature == id).collect();
+    let members: Vec<String> = member_bodies(&model).into_iter().map(|m| m.1).collect();
+    assert!(!threads.is_empty());
+    for t in &threads {
+        assert_eq!((t.designation.as_str(), t.internal), ("M12", true), "{t:?}");
+        assert!(members.contains(&t.body), "{t:?} on a member");
+        assert!((t.radius - tap / 2.0).abs() < 1e-6, "{t:?}");
+    }
+    // One thread a hole, each through a 5 mm wall at the tap drill: the near (top) wall, z 45 to 50.
+    let n = threads.len() as f64;
+    let walls = thread_walls(threads.iter().copied());
+    assert_eq!(taps(&walls, 45.0, 50.0) as f64, n, "{walls:?}");
+    let (_, none, none_id) = k_joint(None, (0.0, 0.0), serde_json::json!({"hole_diameter": "13"}));
+    assert_eq!(n, plate_holes(&none, none_id, &model, id, 13.0));
+    let want = n * PI * tap * tap / 4.0 * 5.0;
+    let lost = member_loss(&base, &model);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+    // Stored plates whose fixing and thread don't agree fail, saying why.
+    let coarse = "a setscrew takes an ISO metric coarse thread from M3 to M36";
+    for (change, why) in [
+        (serde_json::json!({"thread": null}), "a setscrew joint plate needs a thread"),
+        (serde_json::json!({"thread": "M2"}), coarse),
+        (serde_json::json!({"thread": "M12x1.25"}), coarse),
+        (serde_json::json!({"thread": "1/2-13 UNC"}), coarse),
+        (serde_json::json!({"thread": "M".repeat(10_000)}), coarse),
+        (serde_json::json!({"fixing": "bolt"}), "a joint plate's thread is for setscrews only"),
+        (serde_json::json!({"rules": eurocode_rules("warn")}), "a setscrew under a rule set takes the rule set's bolt as its thread"),
+    ] {
+        let mut extra = extra.clone();
+        for (k, v) in change.as_object().unwrap() {
+            extra[k] = v.clone();
+        }
+        let (_, model, id) = k_joint(None, (0.0, 0.0), extra);
+        let error = error_of(&model, id);
+        assert!(error.contains(why) && error.len() < 300, "{change}: {error}");
+        assert!(member_bodies(&model) == member_bodies(&base), "{change}: the members stay whole");
+    }
+}
+
+/// Review Focus 5: a setscrew (M20) into 5 mm walls under Enforce fails on 1.11 d = 22.2 mm for
+/// 8.8 in S355 (EN 1993-1-8:2024 Table 5.10); Warn only builds it, tapped, with the break; 24 mm
+/// walls meet it; 10.9 or S235 builds with the "check by hand" note, neither passed nor failed.
+#[test]
+fn setscrew_engagement_is_checked_for_8_8_in_s355_only() {
+    use crate::joint_plate::Level;
+    let clause = "EN 1993-1-8:2024 5.9.3 Table 5.10";
+    let text = format!("near wall 5 mm is under 1.11 d = 22.2 mm for 8.8 in S355 ({clause}); use members with a thicker wall, or bolts through them");
+    let mut extra = eurocode_k_joint("enforce", "65");
+    extra["fixing"] = "setscrew".into();
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    let error = error_of(&model, id);
+    assert!(error.contains(&format!("{text}: edit the plate, or switch to Warn only")), "{error}");
+    // Warn only: built and tapped (M20), the break listed with its clause, edition and confidence.
+    extra["rules"]["mode"] = "warn".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    assert!(model.state().threads.iter().any(|t| t.feature == id && t.designation == "M20"));
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let broken = checks.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!(broken.level, Level::Warn);
+    assert_eq!(broken.clause.as_deref(), Some(clause));
+    assert_eq!(broken.edition.as_deref(), Some("EN 1993-1-8:2024"));
+    assert_eq!(broken.confidence, Some(crate::joint_rules::Confidence::Checked));
+    // 24 mm walls meet it.
+    let thick = serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "100", "height": "100", "wall": "24", "outer_radius": "10"}});
+    let lines = vec![("chord", (-500.0, 0.0), (500.0, 0.0)), ("b1", (0.0, 0.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let mut enforce = extra.clone();
+    enforce["rules"]["mode"] = "enforce".into();
+    let (doc, model, id) = joint_design(&[(thick, "XY", lines)], &["chord", "b1", "b2"], enforce);
+    assert_eq!(error_of(&model, id), "");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    assert!(checks.iter().any(|c| c.level == Level::Ok && c.text == "near wall 24 mm ≥ 1.11 d = 22.2 mm for 8.8 in S355"), "{checks:?}");
+    // Any other bolt grade or steel: built under Enforce, with the note and nothing else of it.
+    for (key, value, pair) in [("bolt_grade", "10.9", "10.9 in S355"), ("steel", "s235", "8.8 in S235")] {
+        let mut other = extra.clone();
+        other["rules"]["mode"] = "enforce".into();
+        other["rules"][key] = value.into();
+        let (doc, model, id) = k_joint(None, (0.0, 0.0), other);
+        assert_eq!(error_of(&model, id), "", "{pair}");
+        let f = doc.feature(id).unwrap();
+        let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+        let note = format!("no confirmed Table 5.10 value for {pair}: check by hand");
+        assert!(checks.iter().any(|c| c.level == Level::Info && c.text == note), "{checks:?}");
+        assert!(!checks.iter().any(|c| c.text.starts_with("near wall")), "{checks:?}");
+    }
+}
+
+/// Review Focus 3: plates on both sides with bolts: each hole passes the near plate, both walls
+/// and the far plate at d₀ 22. The braces (SHS 80) are packed on both sides; the plates and
+/// packers are exactly what they are with nothing cut through the members (a plug weld's), and
+/// only the members lose n × π × 11² × 5 × 2.
+#[test]
+fn a_bolt_goes_through_both_plates_and_both_walls() {
+    let k = |extra: serde_json::Value| {
+        let mut both = serde_json::json!({"sides": "both"});
+        for (key, v) in extra.as_object().unwrap() {
+            both[key] = v.clone();
+        }
+        let shs80 = serde_json::json!({"source": "library", "profile": {"size": "SHS 80x80x5"}});
+        k_joint(Some((shs80, "XY")), (0.0, 0.0), both)
+    };
+    let (_, base, base_id) = k(serde_json::json!({}));
+    let (_, bolted, id) = k(serde_json::json!({"lines": "one"}));
+    let (_, welded, welded_id) = k(serde_json::json!({"lines": "one", "fixing": "plug_weld"}));
+    let n = plate_holes(&base, base_id, &bolted, id, 22.0);
+    let plates = |m: &crate::Model, id| joint_plate_bodies(m, id).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    let got = plates(&bolted, id);
+    assert_eq!(got.len(), 6, "two plates and four packers: {got:?}");
+    assert_eq!(got, plates(&welded, welded_id));
+    // The far plate has the same holes as the near one.
+    assert!((got[0].1 - got[1].1).abs() <= 1e-6 * got[0].1, "{got:?}");
+    let want = n * PI * 121.0 * 5.0 * 2.0;
+    let lost = member_loss(&base, &bolted);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+    assert_eq!(member_bodies(&welded), member_bodies(&base));
+}
+
+/// Review Focus 1: the members' walls edited from 5 to 4 mm: the holes are cut again through
+/// the 4 mm walls on rebuild (n × π × 11² × 4 × 2), with no hole left of the 5 mm cut.
+#[test]
+fn member_holes_follow_a_resized_member() {
+    let thin = |doc: &mut crate::Document| {
+        let member = doc.features.iter().find(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).unwrap().id;
+        let Some(crate::FeatureKind::FrameMember { profile: crate::frame::MemberProfile::Library { profile }, .. }) =
+            doc.feature_mut(member).map(|f| &mut f.kind)
+        else {
+            panic!("a library member")
+        };
+        profile.dims.insert("wall".into(), "4".into());
+        let mut model = crate::Model::new();
+        model.evaluate(doc);
+        model
+    };
+    let (mut base_doc, _, base_id) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let (mut doc, _, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
+    let (base, model) = (thin(&mut base_doc), thin(&mut doc));
+    assert_eq!(error_of(&model, id), "");
+    let n = plate_holes(&base, base_id, &model, id, 22.0);
+    let want = n * PI * 121.0 * 4.0 * 2.0;
+    let lost = member_loss(&base, &model);
+    assert!((lost - want).abs() <= 1e-6 * want, "{lost} vs {want}");
+}
+
+/// Review Focus 2: suppressing or deleting the plate leaves the members whole; turning it back on
+/// (or undoing the delete: the design before it) cuts them again.
+#[test]
+fn removing_the_plate_restores_the_members() {
+    let (_, base, _) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let extra = serde_json::json!({"lines": "one", "fixing": "setscrew", "thread": "M12"});
+    let (mut doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    let cut = member_bodies(&model);
+    assert_ne!(cut, member_bodies(&base));
+    let evaluated = |doc: &crate::Document| {
+        let mut m = crate::Model::new();
+        m.evaluate(doc);
+        m
+    };
+    doc.feature_mut(id).unwrap().suppressed = true;
+    let off = evaluated(&doc);
+    assert_eq!(member_bodies(&off), member_bodies(&base));
+    assert!(!off.state().threads.iter().any(|t| t.feature == id));
+    doc.feature_mut(id).unwrap().suppressed = false;
+    assert_eq!(member_bodies(&evaluated(&doc)), cut);
+    let mut deleted = doc.clone();
+    deleted.delete_feature(id).unwrap();
+    assert_eq!(member_bodies(&evaluated(&deleted)), member_bodies(&base));
+    let undone = evaluated(&doc);
+    assert_eq!(member_bodies(&undone), cut);
+    assert!(undone.state().threads.iter().any(|t| t.feature == id));
+}
+
+/// Review N1: a reach of 520 on the stock K joint puts the last pair of each brace's holes (two
+/// lines, eleven holes a brace) about 30 mm past the brace's end (424 mm long), inside the box
+/// of the 45° brace but clear of its metal (from 490 the pair only clips the end, losing part of
+/// a hole). The plate is refused, naming the brace, not built with holes its member doesn't
+/// have (its far wall is checked first).
+#[test]
+fn a_hole_past_a_braces_end_fails_by_name() {
+    let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "two", "reach": "520"}));
+    let st = model.state();
+    let b1 = st.bodies.iter().find(|b| b.frame_member_line.as_deref() == Some("b1")).unwrap();
+    let want = format!("a hole misses the far wall of `{}`", b1.name);
+    let error = error_of(&model, id);
+    assert!(error.contains(&want), "{want:?} in {error:?}");
+}
+
+/// Review I1: a K joint with members long enough for the longest reach (1500 mm), asking for the
+/// hole cap (fit 60 holes a line at the 60 mm pitch, two lines, plates on both sides, bolts
+/// through everything), timed against the same plate with nothing cut through the members (plug
+/// welds). The 1500 mm reach stops the fit before the cap, so this times the most holes the
+/// longest reach takes: checks that it is the reach, not the cap, that limits every member and
+/// that every member has holes, then prints the member holes and the wall-clock of both.
+#[test]
+#[ignore = "manual timing of the member cuts at the longest reach; no timing assertion"]
+fn member_cuts_at_the_longest_reach_timing() {
+    let k = |extra: serde_json::Value| {
+        let lines = vec![("chord", (-2000.0, 0.0), (2000.0, 0.0)), ("b1", (0.0, 0.0), (1500.0, 1500.0)), ("b2", (0.0, 0.0), (-1500.0, 1500.0))];
+        let mut all = serde_json::json!({"lines": "two", "sides": "both", "fit_holes": 60});
+        for (key, v) in extra.as_object().unwrap() {
+            all[key] = v.clone();
+        }
+        let start = std::time::Instant::now();
+        let (doc, model, id) = joint_design(&[(shs("SHS 100x100x5"), "XY", lines)], &["chord", "b1", "b2"], all);
+        (start.elapsed(), doc, model, id)
+    };
+    let (_, _, base, _) = k(serde_json::json!({"lines": "none", "fit_holes": null}));
+    let (welded_time, _, welded, welded_id) = k(serde_json::json!({"fixing": "plug_weld"}));
+    let (bolted_time, doc, bolted, id) = k(serde_json::json!({}));
+    assert_eq!(error_of(&bolted, id), "");
+    // The longest reach limits every member (each falls short of 60 a line), and each has holes.
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &bolted.state_before(id)).unwrap();
+    let short = checks.iter().filter(|c| c.text.starts_with("Can't fit 60 holes on ")).count();
+    assert_eq!(short, 3, "{checks:?}");
+    assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
+    let plates = |m: &crate::Model, id| joint_plate_bodies(m, id).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    assert_eq!(plates(&bolted, id), plates(&welded, welded_id));
+    // Each hole through both 5 mm walls at d₀ 22.
+    let n = member_loss(&base, &bolted) / (PI * 121.0 * 5.0 * 2.0);
+    assert!(n > 0.5 && (n - n.round()).abs() < 0.05, "{n} holes");
+    eprintln!("member holes: {n}; plug weld (no member cuts) {welded_time:?}; bolt {bolted_time:?}");
+}

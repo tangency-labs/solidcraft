@@ -11132,6 +11132,7 @@ fn joint_plate_rules_round_trip_into_the_command() {
         edge_grade: EdgeGrade::P1,
         holes: HoleMaking::Drilled,
         exposed: true,
+        steel: joint_rules::SteelGrade::S355,
     };
     assert_eq!(**rules, want);
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
@@ -11278,8 +11279,9 @@ fn joint_plate_redefine_keeps_its_snapshot_and_edited_hole() {
     assert_ne!(edition, "an older edition");
 }
 
-/// A redefine to Enforce takes the bolt's own hole in place of one edited while the plate was Warn
-/// only, which Enforce would refuse.
+/// A redefine takes what the command gives where it gives the hole: a rivet's or plug weld's typed
+/// hole under a rule set, which has no bolt, and under Enforce the bolt's own hole in place of one
+/// edited while the plate was Warn only, which Enforce would refuse.
 #[test]
 fn joint_plate_redefine_changes_a_typed_hole() {
     let (mut s, members) = joint_plate_k("SHS 100x100x5");
@@ -11287,6 +11289,17 @@ fn joint_plate_redefine_changes_a_typed_hole() {
         Some(solidcraft_doc::FeatureKind::FrameJointPlate { hole_diameter, .. }) => hole_diameter.as_ref().to_string(),
         _ => panic!("a joint plate"),
     };
+    let spacings = json!({"edge_distance": "35", "pitch": "65", "gauge": "55", "end_clearance": "35", "rules": {"set": "eurocode", "mode": "warn"}});
+    for (fixing, first, then) in [("rivet", "11 mm", "13 mm"), ("plug_weld", "20 mm", "24 mm")] {
+        let mut p = joint_plate_fixing(&s, &members, fixing, spacings.clone());
+        p["hole_diameter"] = json!(first);
+        let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+        assert_eq!(hole(&s, id), first, "{fixing}");
+        p["hole_diameter"] = json!(then);
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": p}));
+        assert_eq!(hole(&s, id), then, "{fixing}");
+        run(&mut s, "timeline.delete", json!({"feature": id}));
+    }
     let p = joint_plate_eurocode(&s, &members, "warn", None);
     let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole_diameter": "24 mm"}}));
@@ -11366,6 +11379,171 @@ fn joint_plate_rules_refuse_hostile_values() {
         }
     });
     run(&mut s, "frame.joint_plate", p);
+}
+
+/// The K joint's plate with one hole line, `fixing`, and `extra`'s keys set over it.
+fn joint_plate_fixing(s: &Session, members: &[String], fixing: &str, extra: Value) -> Value {
+    let mut p = joint_plate_args(s, members);
+    p["lines"] = json!("one");
+    p["fixing"] = json!(fixing);
+    for (k, v) in extra.as_object().unwrap() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+/// Each fixing makes a plate: a bolt, rivet or setscrew cuts the members, which the reply lists
+/// as changed (a plug weld cuts none), and `.check`, of the parameters and of the plate made,
+/// lists the fixing's own check under Eurocode.
+#[test]
+fn joint_plate_fixings_make_and_check() {
+    let spacings = json!({"edge_distance": "35", "pitch": "65", "gauge": "55", "end_clearance": "35"});
+    let with = |extra: Value| {
+        let mut v = spacings.clone();
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        v
+    };
+    let cases = [
+        ("bolt", json!({"rules": {"set": "eurocode", "bolt": "M20"}}), Some("hole 22 mm = M20 + 2 mm")),
+        (
+            "rivet",
+            with(json!({"hole_diameter": "11", "rules": {"set": "eurocode"}})),
+            Some("rivet hole 11 mm: from the rivet maker's data, not checked"),
+        ),
+        (
+            "setscrew",
+            json!({"rules": {"set": "eurocode", "bolt": "M20", "steel": "s235"}}),
+            Some("no confirmed Table 5.10 value for 8.8 in S235: check by hand"),
+        ),
+        ("setscrew", json!({"thread": "M12", "hole_diameter": "14"}), None),
+        ("plug_weld", json!({"hole_diameter": "20", "rules": {"set": "eurocode"}}), Some("no rule-set limits for plug welds yet")),
+    ];
+    for (fixing, extra, check) in cases {
+        let (mut s, members) = joint_plate_k("SHS 100x100x5");
+        let p = joint_plate_fixing(&s, &members, fixing, extra);
+        let texts = |r: &Value| r["checks"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+        let r = run(&mut s, "frame.joint_plate.check", json!({ "params": p }));
+        assert!(check.is_none_or(|c| texts(&r).iter().any(|t| t == c)), "{fixing}: {r}");
+        let made = run(&mut s, "frame.joint_plate", p);
+        let id = made["feature"].as_u64().unwrap();
+        assert_eq!(joint_plate_bodies(&s, id).len(), 1, "{fixing}: {made}");
+        let mut changed: Vec<String> = made["changed_bodies"].as_array().unwrap().iter().map(|b| b.as_str().unwrap().to_string()).collect();
+        changed.sort();
+        let mut want = if fixing == "plug_weld" { Vec::new() } else { members.clone() };
+        want.sort();
+        assert_eq!(changed, want, "{fixing}: {made}");
+        let r = run(&mut s, "frame.joint_plate.check", json!({ "feature": id }));
+        assert!(check.is_none_or(|c| texts(&r).iter().any(|t| t == c)), "{fixing}: {r}");
+        let Some(solidcraft_doc::FeatureKind::FrameJointPlate { fixing: stored, .. }) = s.doc.feature(id).map(|f| &f.kind) else {
+            panic!("a joint plate")
+        };
+        assert_eq!(serde_json::to_value(stored).unwrap(), json!(fixing));
+    }
+}
+
+/// A bolt hole must find the member's far wall: a brace trimmed on a slant ends 250 mm from the
+/// joint at its bottom wall and 350 mm at its top, so a hole between them has a near wall to cut
+/// (its faces grow) but no far wall. The plate is refused, naming the brace; a rivet, fastened
+/// into the near wall only, is made.
+#[test]
+fn joint_plate_bolt_refuses_a_missing_far_wall() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let at = 300.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let normal = [0.5, 0.5, -std::f64::consts::FRAC_1_SQRT_2];
+    run(&mut s, "frame.trim", json!({"members": [members[1]], "to": {"plane": {"origin": [at, at, 0], "normal": normal}}, "end": "end"}));
+    let mut p = joint_plate_fixing(&s, &members, "bolt", json!({}));
+    p["reach"] = json!(380);
+    let r = s.execute("frame.joint_plate", &p);
+    assert!(format!("{r:?}").contains(&format!("a hole misses the far wall of `{}`", members[1])), "{r:?}");
+    p["fixing"] = json!("rivet");
+    p["hole_diameter"] = json!("11");
+    run(&mut s, "frame.joint_plate", p);
+}
+
+/// A setscrew's threads go on its own component's members, though another part built alike has
+/// bores at the same points.
+#[test]
+fn joint_plate_setscrew_threads_stay_in_their_component() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A", "grounded": false}));
+    let (mut s, a) = joint_plate_k_in(s, "SHS 100x100x5");
+    let p = joint_plate_fixing(&s, &a, "setscrew", json!({"thread": "M12", "hole_diameter": "14"}));
+    run(&mut s, "frame.joint_plate", p);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "B", "grounded": false}));
+    let (mut s, b) = joint_plate_k_in(s, "SHS 100x100x5");
+    let p = joint_plate_fixing(&s, &b, "setscrew", json!({"thread": "M12", "hole_diameter": "14"}));
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let st = s.model.state();
+    let on: Vec<&str> = st.threads.iter().filter(|t| t.feature == id).map(|t| t.body.as_str()).collect();
+    assert!(!on.is_empty() && on.iter().all(|t| b.iter().any(|m| m == t)), "{on:?} on {b:?}");
+}
+
+/// A setscrew's thread is stored by its own name: "M20x2.5" (M20's coarse pitch spelled out) is
+/// stored as M20, the name the dialog lists, so editing the plate keeps it.
+#[test]
+fn joint_plate_stores_a_setscrews_thread_by_its_name() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_fixing(&s, &members, "setscrew", json!({"thread": "M20x2.5", "hole_diameter": "22"}));
+    let made = run(&mut s, "frame.joint_plate", p);
+    let id = made["feature"].as_u64().unwrap();
+    let Some(solidcraft_doc::FeatureKind::FrameJointPlate { thread, .. }) = s.doc.feature(id).map(|f| &f.kind) else { panic!("a joint plate") };
+    assert_eq!(thread.as_deref(), Some("M20"));
+}
+
+/// Review Focus 4: hostile fixing input from a script is refused by name, by the command and by
+/// its check of the same parameters, and changes nothing.
+#[test]
+fn joint_plate_fixings_refuse_hostile_values() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let ruled = json!({"set": "eurocode", "bolt": "M20"});
+    let rivet_rules = json!({"edge_distance": "35", "pitch": "65", "gauge": "55", "end_clearance": "35", "hole_diameter": "11"});
+    let rivet = |rules: Value| {
+        let mut v = rivet_rules.clone();
+        v["rules"] = rules;
+        joint_plate_fixing(&s, &members, "rivet", v)
+    };
+    // (what the refusal names, the parameters, whether it is refused before evaluation)
+    let cases = [
+        ("`nail`", joint_plate_fixing(&s, &members, "nail", json!({})), true),
+        ("\"M999\"", joint_plate_fixing(&s, &members, "setscrew", json!({"thread": "M999", "hole_diameter": "14"})), true),
+        ("\"UNC 1/2\"", joint_plate_fixing(&s, &members, "setscrew", json!({"thread": "UNC 1/2", "hole_diameter": "14"})), true),
+        ("\"M20x1.5\"", joint_plate_fixing(&s, &members, "setscrew", json!({"thread": "M20x1.5", "hole_diameter": "22"})), true),
+        ("`thread` comes from `rules.bolt`", joint_plate_fixing(&s, &members, "setscrew", json!({"thread": "M20", "rules": ruled})), true),
+        ("`thread` is for setscrews only", joint_plate_fixing(&s, &members, "bolt", json!({"thread": "M12"})), true),
+        ("`thread` is required", joint_plate_fixing(&s, &members, "setscrew", json!({"hole_diameter": "14"})), true),
+        ("`hole_diameter` (the plate's clearance hole)", joint_plate_fixing(&s, &members, "setscrew", json!({"thread": "M12"})), true),
+        ("`hole_diameter` (the rivet hole) is required", joint_plate_fixing(&s, &members, "rivet", json!({})), true),
+        (
+            "`hole_diameter` (the plug's diameter) is required",
+            joint_plate_fixing(&s, &members, "plug_weld", json!({"rules": {"set": "eurocode"}})),
+            true,
+        ),
+        ("Hole Diameter: expression", joint_plate_fixing(&s, &members, "rivet", json!({"hole_diameter": "nan"})), true),
+        ("`rules.bolt` is for bolts and setscrews", rivet(ruled.clone()), true),
+        ("`rules.preset` minimum and typical", rivet(json!({"set": "eurocode", "preset": "typical"})), true),
+        (
+            "`pitch` is required for a rivet",
+            {
+                let mut p = rivet(json!({"set": "eurocode"}));
+                p.as_object_mut().unwrap().remove("pitch");
+                p
+            },
+            true,
+        ),
+        ("`s999`", joint_plate_fixing(&s, &members, "bolt", json!({"rules": {"set": "eurocode", "bolt": "M20", "steel": "s999"}})), true),
+        ("flat face", joint_plate_fixing(&s, &members, "bolt", json!({"hole_diameter": "95", "pitch": "120"})), false),
+    ];
+    for (name, p, early) in cases {
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in [("frame.joint_plate", p.clone()), ("frame.joint_plate.check", json!({ "params": p }))] {
+            let r = s.execute(command, &params);
+            let refused = matches!(&r, Err(crate::EngineError::BadParams { .. })) || (!early && r.is_err());
+            let said = r.as_ref().err().map(ToString::to_string).unwrap_or_default();
+            assert!(refused && said.contains(name), "{command} {name}: {r:?}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
+        }
+    }
 }
 
 /// A company set tightening Eurocode: edge × 1.1, pitch × 1.1, M16/M20/M24, 8/10/12 mm plate,

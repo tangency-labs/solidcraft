@@ -507,7 +507,10 @@ on rule values and lengths, not coordinates.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
    the edges.
 4. Builds the packer bodies.
-5. Cuts the member holes, limited to the members through participants.
+5. Cuts the member holes, limited to the members through participants: each hole's axis and
+   depths come with the layout (`HoleCut`), and a setscrew's thread point from
+   `solidcraft_feature_frames::frames_route::joint_plate_bore_point` (its geometry
+   `cad_geom::plate_layout::bore_point`).
 6. Stores the weld runs for display.
 
 All kernel calls go through `guard`.

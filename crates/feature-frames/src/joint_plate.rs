@@ -23,6 +23,8 @@
 //! | [`lifted`]          | a frame moved along its normal: a plate's or a packer's plane         |
 //! | [`levels`]          | the plates' heights and ranges and each member's gap under them       |
 //! | [`thin_gaps`]       | the gaps too thin for a packer                                        |
+//! | [`hole_cuts`]       | each hole's axis and the plate and wall depths it passes              |
+//! | [`bore_point`]      | a point on a hole's bore, within a depth range along its axis         |
 //!
 //! The geometry is SolidCore's, in `cad_geom::plate_layout`: this module holds the plate's
 //! choices (its members, the rule values and limits it lays out with, its checks and the words of
@@ -1214,6 +1216,95 @@ const FLUSH: f64 = 1e-6;
 /// [`MIN_PACKER`], in member order. For [`Levels::near_gaps`] or [`Levels::far_gaps`].
 pub fn thin_gaps(gaps: &[f64]) -> Vec<(usize, f64)> {
     gaps.iter().copied().enumerate().filter(|&(_, g)| FLUSH < g && g < MIN_PACKER).collect()
+}
+
+/// One hole's axis and the depth ranges it passes, each measured along `dir` from `origin`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HoleCut {
+    /// The member it's on.
+    pub member: usize,
+    /// The hole centre on the near plate's outer face.
+    pub origin: Point3,
+    /// The plate normal into the members: the joint frame's −z.
+    pub dir: Vec3,
+    /// The near plate: 0 to its thickness.
+    pub plate: (f64, f64),
+    /// The far plate, with both sides plated.
+    pub far_plate: Option<(f64, f64)>,
+    /// The member's near wall: from its top face down by its wall (under any packer).
+    pub near_wall: (f64, f64),
+    /// The member's far wall: from its bottom face up by its wall.
+    pub far_wall: (f64, f64),
+}
+
+/// Each of `holes`' axis and depths in the joint `frame`: the near plate sits on the highest top
+/// of `laid`, `thickness` thick, and the far plate, when `both`, under the lowest bottom; member
+/// `i`'s tube wall is `walls[i]`.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, [`levels`]' refusals, a wall count
+/// other than the member count, a wall not positive, finite and within half its member's depth,
+/// a hole on no member, and a hole centre not finite or past 1e6 mm.
+pub fn hole_cuts(frame: &Frame, laid: &[Laid], walls: &[f64], holes: &[Hole], thickness: f64, both: bool) -> Result<Vec<HoleCut>> {
+    let plane = frame.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a frame that is not orthonormal"));
+    }
+    let lv = levels(laid, thickness)?;
+    if walls.len() != laid.len() {
+        return Err(invalid("one wall per member"));
+    }
+    if !laid.iter().zip(walls).all(|(l, &w)| w.is_finite() && w > 0.0 && 2.0 * w <= l.top - l.bottom) {
+        return Err(invalid("a wall not positive, finite and within half its member's depth"));
+    }
+    let n = plane.normal();
+    // The near plate's outer face, in the frame's z, and the far plate's inner face below it.
+    let face = lv.top + thickness;
+    let far = face - lv.bottom;
+    holes
+        .iter()
+        .map(|h| {
+            let (l, &wall) = laid.get(h.member).zip(walls.get(h.member)).ok_or_else(|| invalid("a hole on no member"))?;
+            if !(h.at.x.is_finite() && h.at.y.is_finite() && h.at.x.abs() <= MAX_COORD && h.at.y.abs() <= MAX_COORD) {
+                return Err(invalid("a hole centre not finite or past 1e6 mm"));
+            }
+            let (top, bottom) = (face - l.top, face - l.bottom);
+            Ok(HoleCut {
+                member: h.member,
+                origin: plane_point(&plane, h.at, face),
+                dir: -n,
+                plate: lv.near_plate,
+                far_plate: both.then_some((far, far + thickness)),
+                near_wall: (top, top + wall),
+                far_wall: (bottom - wall, bottom),
+            })
+        })
+        .collect()
+}
+
+/// A point on the bore of radius `radius` drilled along unit `dir` from `origin`, half way
+/// through `depth` (a range along `dir`, such as a [`HoleCut`]'s wall): where a tapped wall's
+/// cylindrical face is found.
+///
+/// # Errors
+///
+/// `InvalidInput` for an origin or depth not finite or past 1e6 mm, a direction not of unit
+/// length, or a radius not positive and within 1e6 mm.
+pub fn bore_point(origin: Point3, dir: Vec3, radius: f64, depth: (f64, f64)) -> Result<Point3> {
+    let within = |x: f64| x.is_finite() && x.abs() <= MAX_COORD;
+    if ![origin.x, origin.y, origin.z, depth.0, depth.1].into_iter().all(within) {
+        return Err(invalid("a bore origin or depth not finite or past 1e6 mm"));
+    }
+    if !(radius > 0.0 && radius <= MAX_COORD) {
+        return Err(invalid("a bore radius not positive and within 1e6 mm"));
+    }
+    // NaN fails it too.
+    let unit = (dir.length() - 1.0).abs() <= 1e-9;
+    if !unit {
+        return Err(invalid("a bore direction not of unit length"));
+    }
+    plate_layout::bore_point(origin, dir, radius, depth).ok_or_else(|| invalid("a bore direction not of unit length"))
 }
 
 /// The distance between neighbouring holes of two staggered lines `gauge` apart, whose holes

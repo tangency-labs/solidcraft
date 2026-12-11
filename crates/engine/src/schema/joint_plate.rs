@@ -4,7 +4,8 @@ use super::types::{FeatureCommon, IdOrName, LengthExpr, feature_common};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set};
+use solidcraft_doc::joint_plate::Fixing;
+use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set, SteelGrade};
 
 /// A member meeting at a joint.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -94,6 +95,13 @@ pub struct JointPlateParams {
     pub gauge: Option<LengthExpr>,
     #[serde(default)]
     pub end_clearance: Option<LengthExpr>,
+    /// What goes through the holes. Default bolt.
+    #[serde(default)]
+    #[schemars(schema_with = "fixing_schema")]
+    pub fixing: Fixing,
+    /// A setscrew's thread without a rule set: an ISO metric coarse size, M3…M36.
+    #[serde(default)]
+    pub thread: Option<String>,
     /// The rule set the plate follows; none (or `set: none`) checks geometry only.
     #[serde(default)]
     pub rules: Option<JointPlateRules>,
@@ -137,6 +145,10 @@ pub struct JointPlateRules {
     /// Default true.
     #[serde(default)]
     pub exposed: Option<bool>,
+    /// The members' steel. Default s355.
+    #[serde(default)]
+    #[schemars(schema_with = "steel_schema")]
+    pub steel: Option<SteelGrade>,
     /// A company set made from `set`, only stricter, in full: the engine never reads preferences.
     #[serde(default)]
     #[schemars(schema_with = "company_schema")]
@@ -163,6 +175,12 @@ fn edge_grade_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn holes_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["drilled", "punched", null]})
+}
+fn fixing_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["bolt", "rivet", "setscrew", "plug_weld"]})
+}
+fn steel_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["s235", "s275", "s355", "s420", "s460", null]})
 }
 fn confidence_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["checked", "unconfirmed", null]})

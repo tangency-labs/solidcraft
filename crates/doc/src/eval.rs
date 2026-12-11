@@ -30528,6 +30528,18 @@ enum Tapped {
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
+
+/// Lists cosmetic tapped thread `designation` on the bore through point `at` (on its cylindrical
+/// face), on the body that has that bore; `id` names it. A joint plate's setscrew taps its
+/// members' walls this way (#21885), at a point the kernel gives.
+pub(crate) fn tapped_thread_at(st: &mut ModelState, id: u64, component: u64, at: Vec3, designation: &str) -> Result<()> {
+    let ask = thread::ThreadAsk { designation: Some(designation), tapped: true, ..Default::default() };
+    // `component`'s own bodies first: another part built alike has a bore at the same point.
+    let on = thread::thread_on_in(st, id, Some(component), at, &ask)?;
+    st.threads.push(on.info);
+    Ok(())
+}
+
 pub use thread::{
     THREAD_CLEARANCE_COSMETIC, THREAD_CLEARANCE_NEGATIVE, THREAD_CLEARANCE_TAPER, THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo,
     suggested_thread, suggested_thread_in,

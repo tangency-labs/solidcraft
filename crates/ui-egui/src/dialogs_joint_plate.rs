@@ -23,7 +23,9 @@ use solidcraft_engine::{
         face_anchor,
         frame::short,
         joint_plate::{self, Edges, Level, Lines, MAX_JOINTS, MAX_MEMBERS, Pattern, Sides},
-        joint_rules::{self, BOLTS, Company, Confidence, MAX_NAME_CHARS, Preset, Set, Snapshot},
+        joint_rules::{self, BOLTS, Company, Confidence, MAX_NAME_CHARS, Preset, Set, Snapshot, SteelGrade},
+        series_sizes, tapped_thread,
+        thread_forms::ThreadItem,
     },
 };
 
@@ -41,6 +43,12 @@ const EXCS: [&str; 4] = ["exc1", "exc2", "exc3", "exc4"];
 const EDGE_GRADES: [&str; 3] = ["p1", "p2", "p3"];
 const HOLE_MAKING: [&str; 2] = ["drilled", "punched"];
 const CUSTOM: usize = 2;
+// What goes through the holes, as the command takes it; a rivet and a plug weld take no bolt.
+const FIXINGS: [&str; 4] = ["bolt", "rivet", "setscrew", "plug_weld"];
+const RIVET: usize = 1;
+const SETSCREW: usize = 2;
+const PLUG_WELD: usize = 3;
+const STEELS: [SteelGrade; 5] = [SteelGrade::S235, SteelGrade::S275, SteelGrade::S355, SteelGrade::S420, SteelGrade::S460];
 
 #[derive(Clone, Debug)]
 pub struct JointPlate {
@@ -70,6 +78,10 @@ pub struct JointPlate {
     pub pitch: String,
     pub gauge: String,
     pub end_clearance: String,
+    /// An index into [`FIXINGS`].
+    pub fixing: usize,
+    /// A setscrew's thread without a rule set, an index into [`threads`].
+    pub thread: usize,
     pub rules: Rules,
     /// The bolt the last set change moved into the set's list, and the spacings the last bolt or set
     /// change moved up under Enforce, one note each.
@@ -94,17 +106,32 @@ pub struct Rules {
     pub edge_grade: usize,
     pub holes: usize,
     pub exposed: bool,
+    /// The members' steel, an index into [`STEELS`].
+    pub steel: usize,
     /// The company set was picked from preferences in this dialog, so it follows the Fabrication
     /// Rules window's saves; an edited plate's own stored set doesn't.
     pub from_library: bool,
 }
 
 impl Default for Rules {
-    /// None; once a set is chosen, Enforce, M20, Typical, 8.8, EXC2, P1, drilled and exposed, as the
-    /// command defaults them.
+    /// None; once a set is chosen, Enforce, M20, Typical, 8.8, EXC2, P1, drilled, exposed and S355,
+    /// as the command defaults them.
     fn default() -> Self {
         let bolt = BOLTS.iter().position(|(n, _)| *n == "M20").unwrap_or_default();
-        Rules { set: 0, company: None, mode: 0, bolt, preset: 1, bolt_grade: 2, exc: 1, edge_grade: 0, holes: 0, exposed: true, from_library: false }
+        Rules {
+            set: 0,
+            company: None,
+            mode: 0,
+            bolt,
+            preset: 1,
+            bolt_grade: 2,
+            exc: 1,
+            edge_grade: 0,
+            holes: 0,
+            exposed: true,
+            steel: 2,
+            from_library: false,
+        }
     }
 }
 
@@ -148,6 +175,9 @@ impl Default for JointPlate {
             pitch: "60 mm".into(),
             gauge: "55 mm".into(),
             end_clearance: "30 mm".into(),
+            fixing: 0,
+            // M20 fits the default 22 mm clearance hole, as the default bolt does.
+            thread: threads().iter().position(|t| t == "M20").unwrap_or_default(),
             rules: Rules::default(),
             moved: Vec::new(),
             step: None,
@@ -184,7 +214,10 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         pitch,
         gauge,
         end_clearance,
+        fixing,
+        thread,
         rules,
+        ..
     } = kind
     else {
         return None;
@@ -257,6 +290,14 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         pitch: length(pitch),
         gauge: length(gauge),
         end_clearance: length(end_clearance),
+        fixing: at(&FIXINGS, fixing, 0),
+        // By the thread's own name, so another spelling of it ("M20x2.5") is still M20; a thread
+        // the list doesn't have (a hostile file) shows as the default.
+        thread: thread
+            .as_deref()
+            .and_then(|s| tapped_thread(s).ok())
+            .and_then(|t| threads().iter().position(|x| *x == t.designation))
+            .unwrap_or(JointPlate::default().thread),
         rules: rules.as_ref().map_or_else(Rules::default, |r| {
             let d = Rules::default();
             Rules {
@@ -270,6 +311,7 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
                 edge_grade: at(&EDGE_GRADES, &r.edge_grade, d.edge_grade),
                 holes: at(&HOLE_MAKING, &r.holes, d.holes),
                 exposed: r.exposed,
+                steel: STEELS.iter().position(|s| *s == r.steel).unwrap_or(d.steel),
                 from_library: false,
             }
         }),
@@ -299,7 +341,8 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     let mut enter = false;
     let was = k.rules.clone();
     let editing = k.step.is_some();
-    section(ui, "joint_plate_rules", "ui.joint_plate.rules", true, |ui| rule_rows(app, ui, &mut k.rules, editing));
+    let fixing = k.fixing;
+    section(ui, "joint_plate_rules", "ui.joint_plate.rules", true, |ui| rule_rows(app, ui, &mut k.rules, editing, fixing));
     rules_changed(app, k, &was);
     if !fitting(k) {
         let shared = &k.reach;
@@ -367,12 +410,29 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
         choice_row(ui, tr!(app, "ui.joint_plate.lines"), "joint_plate_lines", &mut k.lines, &lines);
         let mut enter = false;
         if k.lines != 0 {
-            // Under a rule set the hole is the bolt's, not typed.
-            match &hole {
-                Some(text) => {
+            let fixings = [
+                tr!(app, "ui.joint_plate.bolt"),
+                tr!(app, "ui.joint_plate.rivet"),
+                tr!(app, "ui.joint_plate.setscrew"),
+                tr!(app, "ui.joint_plate.plug_weld"),
+            ];
+            choice_row(ui, tr!(app, "ui.joint_plate.fixing"), "joint_plate_fixing", &mut k.fixing, &fixings);
+            // A rivet's hole and a plug's diameter are typed; under a rule set a bolt's or setscrew's
+            // hole is the bolt's, and without one a setscrew's thread is chosen.
+            match (k.fixing, &hole) {
+                (RIVET, _) => enter |= expr_row(ui, tr!(app, "ui.joint_plate.rivet_hole"), &mut k.hole_diameter),
+                (PLUG_WELD, _) => enter |= expr_row(ui, tr!(app, "ui.joint_plate.plug_diameter"), &mut k.hole_diameter),
+                (_, Some(text)) => {
                     value_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), text);
                 }
-                None => enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), &mut k.hole_diameter),
+                (fixing, None) => {
+                    if fixing == SETSCREW {
+                        let threads = threads();
+                        let names: Vec<&str> = threads.iter().map(String::as_str).collect();
+                        choice_row(ui, tr!(app, "ui.joint_plate.thread"), "joint_plate_thread", &mut k.thread, &names);
+                    }
+                    enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_diameter"), &mut k.hole_diameter);
+                }
             }
             enter |= expr_row(ui, tr!(app, "ui.joint_plate.edge_distance"), &mut k.edge_distance);
             enter |= expr_row(ui, tr!(app, "ui.joint_plate.pitch"), &mut k.pitch);
@@ -390,6 +450,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     })
     .unwrap_or(false);
     spacings_changed(k, &typed, pattern);
+    if k.fixing != fixing {
+        fixing_changed(app, k);
+    }
     section(ui, "joint_plate_checks", "ui.joint_plate.checks", true, |ui| {
         for (text, tone) in check_lines(app) {
             status_line(ui, &text, tone);
@@ -427,9 +490,10 @@ pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, StatusTone)> {
     vec![(if made { tr!(app, "ui.joint_plate.no_checks").to_string() } else { "…".into() }, StatusTone::Dim)]
 }
 
-/// The Rules section's rows: the set, and with one its mode, bolt, preset and fabrication choices.
-/// The bolt list is the company set's when it has one.
-fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool) {
+/// The Rules section's rows: the set, and with one its mode, bolt, preset, fabrication choices and
+/// steel. The bolt list is the company set's when it has one; a rivet or plug weld (`fixing`) has
+/// no bolt, bolt grade or preset (the command takes them as Custom).
+fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fixing: usize) {
     let (sets, mut pick) = set_choices(app, r, editing);
     let was = pick;
     let sets: Vec<&str> = sets.iter().map(String::as_str).collect();
@@ -450,6 +514,24 @@ fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool) {
     }
     let modes = [tr!(app, "ui.joint_plate.enforce"), tr!(app, "ui.joint_plate.warn_only")];
     choice_row(ui, tr!(app, "ui.joint_plate.mode"), "joint_plate_mode", &mut r.mode, &modes);
+    if takes_bolt(fixing) {
+        bolt_rows(app, ui, r);
+        choice_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &BOLT_GRADES);
+    }
+    choice_row(ui, tr!(app, "ui.joint_plate.steel"), "joint_plate_steel", &mut r.steel, &STEELS.map(SteelGrade::name));
+    let excs = [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
+    choice_row(ui, tr!(app, "ui.joint_plate.exc"), "joint_plate_exc", &mut r.exc, &excs);
+    let grades = [tr!(app, "ui.joint_plate.p1"), tr!(app, "ui.joint_plate.p2"), tr!(app, "ui.joint_plate.p3")];
+    choice_row(ui, tr!(app, "ui.joint_plate.edge_grade"), "joint_plate_edge_grade", &mut r.edge_grade, &grades);
+    let making = [tr!(app, "ui.joint_plate.drilled"), tr!(app, "ui.joint_plate.punched")];
+    choice_row(ui, tr!(app, "ui.joint_plate.hole_making"), "joint_plate_hole_making", &mut r.holes, &making);
+    row(ui, tr!(app, "ui.joint_plate.exposed"), |ui| {
+        ui_kit::checkbox(ui, "", &mut r.exposed);
+    });
+}
+
+/// The Rules rows of a fixing with a bolt: the bolt and the preset.
+fn bolt_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules) {
     // A stored bolt the set doesn't list still shows, so the row never reads as another bolt.
     let snapshot = rule_bolt(r).map(|(s, _)| s);
     let shown: Vec<usize> = (0..BOLTS.len()).filter(|&i| i == r.bolt || bolt_in(snapshot.as_ref(), i)).collect();
@@ -461,16 +543,34 @@ fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool) {
     }
     let presets = [tr!(app, "ui.joint_plate.minimum"), tr!(app, "ui.joint_plate.typical"), tr!(app, "ui.joint_plate.custom")];
     choice_row(ui, tr!(app, "ui.joint_plate.preset"), "joint_plate_preset", &mut r.preset, &presets);
-    choice_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &BOLT_GRADES);
-    let excs = [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
-    choice_row(ui, tr!(app, "ui.joint_plate.exc"), "joint_plate_exc", &mut r.exc, &excs);
-    let grades = [tr!(app, "ui.joint_plate.p1"), tr!(app, "ui.joint_plate.p2"), tr!(app, "ui.joint_plate.p3")];
-    choice_row(ui, tr!(app, "ui.joint_plate.edge_grade"), "joint_plate_edge_grade", &mut r.edge_grade, &grades);
-    let making = [tr!(app, "ui.joint_plate.drilled"), tr!(app, "ui.joint_plate.punched")];
-    choice_row(ui, tr!(app, "ui.joint_plate.hole_making"), "joint_plate_hole_making", &mut r.holes, &making);
-    row(ui, tr!(app, "ui.joint_plate.exposed"), |ui| {
-        ui_kit::checkbox(ui, "", &mut r.exposed);
-    });
+}
+
+/// Whether fixing `i` of [`FIXINGS`] takes a bolt (a bolt or a setscrew), and so a preset.
+fn takes_bolt(i: usize) -> bool {
+    !matches!(i, RIVET | PLUG_WELD)
+}
+
+/// The ISO metric coarse threads M3–M36 a setscrew takes without a rule set, as the command takes
+/// them ("M12").
+pub(crate) fn threads() -> Vec<String> {
+    series_sizes(ThreadItem::IsoMetricCoarse)
+        .into_iter()
+        .filter(|name| tapped_thread(name).is_ok_and(|t| (3.0..=36.0).contains(&t.major_diameter)))
+        .collect()
+}
+
+/// After the Fixing row changed: a bolt or setscrew again takes the set's bolt and its preset, or
+/// under Custom and Enforce the bump to the bolt's minimums.
+pub(crate) fn fixing_changed(app: &SolveApp, k: &mut JointPlate) {
+    if takes_bolt(k.fixing) {
+        k.moved.clear();
+        bolt_into_set(k);
+        if k.rules.preset != CUSTOM {
+            fill(k);
+        } else if k.rules.mode == 0 {
+            bump(app, k);
+        }
+    }
 }
 
 /// The set picker's choices: None, Eurocode, the company sets in preferences, then the company set
@@ -529,6 +629,10 @@ pub(crate) fn company_changed(app: &SolveApp, k: &mut JointPlate, old: &Company,
 /// the preset; a bolt or set changed under Custom and Enforce moves each spacing under its new
 /// minimum up to it, with a note per value moved; Warn only keeps them.
 pub fn rules_changed(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
+    // A rivet's or plug weld's spacings are typed: no bolt to move, no preset to fill.
+    if !takes_bolt(k.fixing) {
+        return;
+    }
     let r = &k.rules;
     let set_changed = (r.set, &r.company) != (was.set, &was.company);
     if !set_changed && (r.bolt, r.preset) == (was.bolt, was.preset) {
@@ -605,6 +709,9 @@ fn mm(v: f64) -> String {
 
 /// The spacings of the chosen preset; Custom keeps them.
 fn fill(k: &mut JointPlate) {
+    if !takes_bolt(k.fixing) {
+        return;
+    }
     let Some((s, d)) = rule_bolt(&k.rules) else { return };
     let preset = match k.rules.preset {
         0 => Preset::Minimum,
@@ -795,10 +902,11 @@ fn too_many(count: usize) -> String {
 }
 
 /// `frame.joint_plate` with the ticked joints, in list order, and the values as typed. With a rule
-/// set, its choices go as `rules` (a company set in full as `rules.company`, `set` its base) and the
-/// hole, which comes from the bolt, is left out. A value whose row is hidden (the reach when
-/// fitted, the gauge without two lines, the hole sizes without lines) goes as its default, so a
-/// draft left in it is neither checked nor kept.
+/// set, its choices go as `rules` (a company set in full as `rules.company`, `set` its base) and a
+/// bolt's or setscrew's hole, which comes from the bolt, is left out; a rivet or plug weld sends
+/// its typed hole, no bolt and Custom. A setscrew without a set sends its thread. A value whose
+/// row is hidden (the reach when fitted, the gauge without two lines, the hole sizes without lines)
+/// goes as its default, so a draft left in it is neither checked nor kept.
 pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     if k.dropped > 0 {
         return Err(too_many(k.joints.len().saturating_add(k.dropped)));
@@ -840,9 +948,12 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
         "pitch": shown(holes, &k.pitch, &default.pitch),
         "gauge": shown(k.lines == 2, &k.gauge, &default.gauge),
         "end_clearance": shown(holes, &k.end_clearance, &default.end_clearance),
+        "fixing": word(&FIXINGS, k.fixing),
     });
+    let bolted = takes_bolt(k.fixing);
     if k.rules.set != 0 {
         let r = &k.rules;
+        let steel = STEELS.get(r.steel).copied().unwrap_or_default();
         args["rules"] = json!({
             "set": word(&SETS, r.set),
             "mode": word(&MODES, r.mode),
@@ -853,13 +964,24 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
             "edge_grade": word(&EDGE_GRADES, r.edge_grade),
             "holes": word(&HOLE_MAKING, r.holes),
             "exposed": r.exposed,
+            "steel": steel,
         });
         if let Some(c) = &r.company {
             args["rules"]["company"] = serde_json::to_value(c).map_err(|e| e.to_string())?;
         }
-        if let Value::Object(a) = &mut args {
-            a.remove("hole_diameter");
+        if bolted {
+            if let Value::Object(a) = &mut args {
+                a.remove("hole_diameter");
+            }
+        } else {
+            args["rules"]["preset"] = json!(word(&PRESETS, CUSTOM));
+            if let Value::Object(r) = &mut args["rules"] {
+                r.remove("bolt");
+            }
         }
+    } else if k.fixing == SETSCREW {
+        let threads = threads();
+        args["thread"] = json!(threads.get(k.thread).or(threads.first()));
     }
     if fitting(k) {
         // A whole number as the count field steps it ("2" or "2.0"), within the counts fitted.

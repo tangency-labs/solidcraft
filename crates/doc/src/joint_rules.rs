@@ -73,6 +73,42 @@ pub enum BoltGrade {
     G10_9,
 }
 
+/// The members' steel grade, which the setscrew engagement limit depends on.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SteelGrade {
+    S235,
+    S275,
+    /// The usual EN 10219 hollow-section grade.
+    #[default]
+    S355,
+    S420,
+    S460,
+}
+
+impl SteelGrade {
+    pub fn name(self) -> &'static str {
+        match self {
+            SteelGrade::S235 => "S235",
+            SteelGrade::S275 => "S275",
+            SteelGrade::S355 => "S355",
+            SteelGrade::S420 => "S420",
+            SteelGrade::S460 => "S460",
+        }
+    }
+}
+
+impl BoltGrade {
+    pub fn name(self) -> &'static str {
+        match self {
+            BoltGrade::G4_6 => "4.6",
+            BoltGrade::G5_6 => "5.6",
+            BoltGrade::G8_8 => "8.8",
+            BoltGrade::G10_9 => "10.9",
+        }
+    }
+}
+
 /// Appendix A's confidence mark.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -127,6 +163,10 @@ pub struct Snapshot {
     pub stagger_pair: Limit,
     /// Punching allowed when t ≤ factor × d₀.
     pub punch: Limit,
+    /// A setscrew's thread engagement in the tapped wall ≥ factor × d, for 8.8 in S355 only (the
+    /// only pair Appendix A confirms). Snapshots made before setscrews have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setscrew_engagement: Option<Limit>,
     /// The company set that tightens these limits, if any: its factors scale the minimums and
     /// its restrictions are checked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +324,7 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
             stagger_gauge: checked(1.2, NOTE_5, EN_1993),
             stagger_pair: checked(2.4, NOTE_5, EN_1993),
             punch: checked(1.4, "EN 1090-2 6.6.3", EN_1090),
+            setscrew_engagement: Some(checked(1.11, "EN 1993-1-8:2024 5.9.3 Table 5.10", "EN 1993-1-8:2024")),
             company: None,
         }),
     }
@@ -402,6 +443,9 @@ pub struct Use {
     pub holes: HoleMaking,
     /// Exposed to the weather: the greatest edge distance applies.
     pub exposed: bool,
+    /// The members' steel; a plate saved before steel grades means S355.
+    #[serde(default)]
+    pub steel: SteelGrade,
 }
 
 /// A preset's edge distance, pitch, gauge and end clearance.
@@ -536,13 +580,17 @@ mod tests {
             stagger_gauge,
             stagger_pair,
             punch,
+            setscrew_engagement,
             company,
         } = eurocode();
         assert_eq!(set, Set::Eurocode);
         assert_eq!(company, None);
         assert_eq!(edition, "EN 1993-1-8:2005 + EN 1090-2:2018");
         assert!(draft);
+        let engagement = setscrew_engagement.expect("the Table 5.10 limit");
+        assert_eq!((engagement.value, engagement.edition.as_str()), (1.11, "EN 1993-1-8:2024"));
         for l in [
+            engagement,
             clearance_small,
             clearance_medium,
             clearance_large,
@@ -590,8 +638,18 @@ mod tests {
             HoleMaking::Punched,
             [BoltGrade::G4_6, BoltGrade::G5_6, BoltGrade::G8_8, BoltGrade::G10_9],
             Confidence::Unconfirmed,
+            [SteelGrade::S235, SteelGrade::S275, SteelGrade::S355, SteelGrade::S420, SteelGrade::S460],
         ))?;
-        assert_eq!(names, r#"["eurocode","warn","typical","exc2","p3","punched",["4.6","5.6","8.8","10.9"],"unconfirmed"]"#);
+        assert_eq!(
+            names,
+            r#"["eurocode","warn","typical","exc2","p3","punched",["4.6","5.6","8.8","10.9"],"unconfirmed",["s235","s275","s355","s420","s460"]]"#
+        );
+        // A snapshot made before setscrews reads with no engagement limit.
+        let mut old = serde_json::to_value(eurocode())?;
+        if let Some(o) = old.as_object_mut() {
+            o.remove("setscrew_engagement");
+        }
+        assert_eq!(serde_json::from_value::<Snapshot>(old)?.setscrew_engagement, None);
         let s = eurocode();
         let json = serde_json::to_value(&s)?;
         // No company set: no key, so a stage 4a snapshot reads and writes the same.

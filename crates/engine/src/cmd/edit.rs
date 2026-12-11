@@ -5427,8 +5427,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A ruled joint plate keeps what its command can't be told (design 6.6): edited with the same
     // set, company set and bolt, it keeps the snapshot it stores, so a later edition of a built-in
-    // set doesn't change it, and under Warn only a hole set through `timeline.edit` (Enforce takes
-    // the bolt's own).
+    // set doesn't change it, and under Warn only a bolt's hole set through `timeline.edit` (Enforce
+    // takes the bolt's own). A rivet's or plug weld's hole, which has no bolt, is the command's.
     if let (
         FeatureKind::FrameJointPlate { rules: Some(was), hole_diameter: was_hole, .. },
         FeatureKind::FrameJointPlate { rules: Some(now), hole_diameter, .. },
@@ -5436,7 +5436,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && (was.snapshot.set, &was.snapshot.company, &was.bolt) == (now.snapshot.set, &now.snapshot.company, &now.bolt)
     {
         now.snapshot = was.snapshot.clone();
-        if now.mode == solidcraft_doc::joint_rules::Mode::Warn {
+        if !was.bolt.is_empty() && now.mode == solidcraft_doc::joint_rules::Mode::Warn {
             hole_diameter.clone_from(was_hole);
         }
     }

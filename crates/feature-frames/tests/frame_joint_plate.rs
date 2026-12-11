@@ -10,7 +10,7 @@ use cad_values::{Plane, Region2, Vec3};
 use solidcraft_feature_frames::frames_api::JointPlateFailure as Error;
 use solidcraft_feature_frames::joint_plate as kj;
 use solidcraft_feature_frames::ops::frame_joint_plate::{
-    Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, find_joints, joint, layout, stagger_gauge, stagger_pair,
+    Edges, HoleSettings, Joint, Lines, Measured, Settings, Sides, Slab, bore_point, find_joints, joint, layout, stagger_gauge, stagger_pair,
 };
 use solidcraft_kernel::{BoolOp as BooleanOp, planar_regions_boolean};
 use solidcraft_math::prelude::*;
@@ -39,6 +39,7 @@ fn measured(brace: (f64, f64)) -> Vec<Measured> {
         width: 100.0,
         height: z.1 - z.0,
         outer_radius: 10.0,
+        wall: 5.0,
         reach: 260.0,
     };
     vec![body((-500.0, 500.0), (-100.0, 0.0)), body((0.0, 400.0), brace), body((0.0, 400.0), brace)]
@@ -227,6 +228,56 @@ fn both_sides_and_holes() {
     assert!(l.packers.is_empty(), "{l:?}");
 }
 
+/// The kernel's hole centres on `k_joint`'s plate (`HOLES`, no set-back).
+fn k_holes(j: &Joint) -> Vec<kj::Hole> {
+    let ms = members(j);
+    let boundary = kj::outline(&ms, &STRAIGHT).unwrap().boundary;
+    let spec = kj::HoleSpec { d0: 22.0, edge: 30.0, pitch: 60.0, end_clear: 30.0, lines: Lines::One, band: kj::Band::Flat };
+    kj::holes(&ms, &boundary, &spec).unwrap()
+}
+
+#[test]
+fn holes_come_with_their_axes_and_depths() {
+    let j = k_joint();
+    let both = Settings { sides: Sides::Both, holes: Some(HOLES), ..PLAIN };
+    let l = layout(&j, &measured((-100.0, 0.0)), &both).unwrap();
+    let hs = k_holes(&j);
+    assert_eq!(l.holes.len(), hs.len());
+    for (c, h) in l.holes.iter().zip(&hs) {
+        assert_eq!(c.member, h.member);
+        // On the plate's outer face: the face z = 0 plus the 10 mm plate.
+        let o = c.origin;
+        assert!((o.x - h.at.x).abs() < 1e-9 && (o.y - h.at.y).abs() < 1e-9 && (o.z - 10.0).abs() < 1e-9, "{c:?}");
+        assert_eq!(c.dir, v(0.0, 0.0, -1.0));
+        assert_eq!(c.plate, (0.0, 10.0));
+        assert_eq!(c.far_plate, Some((110.0, 120.0)));
+        assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
+    }
+    // One side, braces under 10 mm packers: no far plate, their walls 10 deeper and 20 higher.
+    let one = Settings { holes: Some(HOLES), ..PLAIN };
+    let l = layout(&j, &measured((-90.0, -10.0)), &one).unwrap();
+    assert_eq!(l.holes.len(), hs.len());
+    for c in &l.holes {
+        assert_eq!(c.far_plate, None);
+        let want = if c.member == 0 { ((10.0, 15.0), (105.0, 110.0)) } else { ((20.0, 25.0), (95.0, 100.0)) };
+        assert_eq!((c.near_wall, c.far_wall), want, "{c:?}");
+    }
+    // A point on a 5 mm bore half way through the near wall, and the kernel's refusal of a bore
+    // of no radius.
+    let c = l.holes[0];
+    let p = bore_point(&c, 5.0, c.near_wall).unwrap();
+    let (dx, dy) = (p.x - c.origin.x, p.y - c.origin.y);
+    assert!((p.z - (10.0 - 12.5)).abs() < 1e-9 && (dx * dx + dy * dy - 25.0).abs() < 1e-9, "{p:?}");
+    assert!(matches!(bore_point(&c, 0.0, c.near_wall), Err(Error::Refused { .. })));
+    // No holes, none to cut; a wall over half the member's depth is the kernel's refusal.
+    let l = layout(&j, &measured((-100.0, 0.0)), &PLAIN).unwrap();
+    assert!(l.holes.is_empty(), "{l:?}");
+    let mut ms = measured((-100.0, 0.0));
+    ms[1].wall = 60.0;
+    let e = layout(&j, &ms, &PLAIN).unwrap_err();
+    assert!(e.to_string().contains("within half its member's depth"), "{e}");
+}
+
 #[test]
 fn fit_holes_sets_the_reaches() {
     let settings = Settings { setback: 8.0, cutback: 15.0, holes: Some(HOLES), fit_holes: Some(3), ..PLAIN };
@@ -289,6 +340,17 @@ fn refusals_name_the_recipe() {
     assert!(refused(layout(&j, &measured((-100.0, 0.0)), &none).unwrap_err()));
     assert!(refused(layout(&j, &measured((f64::NAN, 0.0)), &PLAIN).unwrap_err()));
     assert!(refused(joint(&face(), &[(v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0))]).unwrap_err()));
+}
+
+/// A hole as wide as a member's flat face (100 wide, 10 mm corners: 80) is refused by name; one
+/// just narrower is laid out (at a pitch and edge distances it fits).
+#[test]
+fn a_hole_as_wide_as_the_flat_is_refused() {
+    let at = |d0: f64| Settings { holes: Some(HoleSettings { d0, pitch: 100.0, edge: 50.0, end_clear: 50.0, ..HOLES }), ..PLAIN };
+    let e = layout(&k_joint(), &measured((-100.0, 0.0)), &at(80.0)).unwrap_err();
+    assert!(matches!(&e, Error::Refused(_)) && e.to_string().contains("a hole as wide as a member's flat face"), "{e}");
+    let l = layout(&k_joint(), &measured((-100.0, 0.0)), &at(80.0 - 0.01)).unwrap();
+    assert!(!l.holes.is_empty(), "{l:?}");
 }
 
 #[test]

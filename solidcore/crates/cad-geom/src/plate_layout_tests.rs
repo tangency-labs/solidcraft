@@ -811,3 +811,26 @@ fn distances_to_measures_each_point() {
     // Degenerate: a NaN point's distance is NaN; nothing panics.
     assert!(distances_to(&[v(f64::NAN, 0.0)], v(0.0, 0.0))[0].is_nan());
 }
+
+#[test]
+fn bore_point_sits_on_the_bore_half_way_through_the_depth() {
+    let z = Vec3::new(0.0, 0.0, 1.0);
+    let p = bore_point(Vec3::new(0.0, 0.0, 0.0), z, 5.0, (0.0, 10.0)).expect("a point");
+    assert!((p.z - 5.0).abs() <= 1e-12, "{p:?}");
+    assert!((det::hypot(p.x, p.y) - 5.0).abs() <= 1e-12, "{p:?}");
+    // Down a tilted axis from an offset origin: still `radius` off the axis, half way along it.
+    let (o, d) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 0.6, -0.8));
+    let p = bore_point(o, d, 2.0, (4.0, 6.0)).expect("a point");
+    let along = (p - o).dot(d);
+    assert!((along - 5.0).abs() <= 1e-12, "{p:?}");
+    assert!(((p - o - d * along).length() - 2.0).abs() <= 1e-12, "{p:?}");
+    // Degenerate: a zero or NaN direction gives no point.
+    assert_eq!(
+        bore_point(o, Vec3::new(0.0, 0.0, 0.0), 5.0, (0.0, 10.0)),
+        None
+    );
+    assert_eq!(
+        bore_point(o, Vec3::new(f64::NAN, 0.0, 1.0), 5.0, (0.0, 10.0)),
+        None
+    );
+}

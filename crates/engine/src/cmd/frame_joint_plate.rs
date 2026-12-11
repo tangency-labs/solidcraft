@@ -9,6 +9,7 @@ use crate::schema::joint_plate::{
 use crate::schema::{Contract, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::{Value, json};
+use solidcraft_doc::joint_plate::Fixing;
 use solidcraft_doc::joint_rules::{self, BoltGrade, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set};
 use solidcraft_doc::{FeatureKind, frame, gusset, joint_plate};
 const CONTRACT: TypedContract<JointPlateParams> = TypedContract::new();
@@ -21,7 +22,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("WELDMENTS", "CREATE")
         .icon("joint_plate")
         .enabled(not_in_sketch)
-        .params("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths; rules?: {set: none|eurocode (eurocode is a draft, not yet signed off against the standards), mode?: enforce|warn (default enforce: a value breaking a limit is refused; warn keeps it and marks it), preset?: minimum|typical|custom (default typical, the minimum × 1.25 up to a whole 5 mm; custom needs every spacing), bolt: M12|M14|M16|M18|M20|M22|M24|M27|M30|M36, bolt_grade?: 4.6|5.6|8.8|10.9 (default 8.8), exc?: exc1–exc4 (default exc2), edge_grade?: p1|p2|p3 (default p1), holes?: drilled|punched (default drilled), exposed?: bool (default true), company?: {name, base: eurocode, edge_factor: 1–5, pitch_factor: 1–5, bolts: [M12…M36], thicknesses: [mm], punching: bool} (every field required; empty lists allow any) a company set, the base set only stricter, given in full; `set` must be its base}: with a set the hole is the bolt's normal round hole (hole_diameter is refused) and spacings left out come from the preset. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate. Common name/body_name fields supported."),
+        .params("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths; fixing?: bolt|rivet|setscrew|plug_weld (default bolt): a bolt goes through the plates and both member walls, a rivet through the plate and the near wall at the typed hole_diameter (required), a setscrew through the plate's clearance hole into the near wall tapped (with sides: both a rivet also goes through, and a setscrew also taps, the far wall under the far plate), a plug weld's hole (hole_diameter, the plug's Ø, required) through the plate only; thread?: a setscrew's thread without a rule set, required then, an ISO metric coarse size M3–M36 such as M12 (a setscrew also needs hole_diameter then); rules?: {set: none|eurocode (eurocode is a draft, not yet signed off against the standards), mode?: enforce|warn (default enforce: a value breaking a limit is refused; warn keeps it and marks it), preset?: minimum|typical|custom (default typical, the minimum × 1.25 up to a whole 5 mm; custom takes every spacing as given: all are required, but a plug weld's left out are the defaults above), bolt: M12|M14|M16|M18|M20|M22|M24|M27|M30|M36, bolt_grade?: 4.6|5.6|8.8|10.9 (default 8.8), exc?: exc1–exc4 (default exc2), edge_grade?: p1|p2|p3 (default p1), holes?: drilled|punched (default drilled), exposed?: bool (default true), steel?: s235|s275|s355|s420|s460 the members' steel (default s355), company?: {name, base: eurocode, edge_factor: 1–5, pitch_factor: 1–5, bolts: [M12…M36], thicknesses: [mm], punching: bool} (every field required; empty lists allow any) a company set, the base set only stricter, given in full; `set` must be its base}: with a set a bolt's or setscrew's hole is the bolt's normal round hole (hole_diameter is refused; a setscrew's thread is `bolt`, so `thread` is refused) and spacings left out come from the preset; a rivet or plug weld takes no `bolt` and no minimum or typical preset: a rivet's spacings are all required, a plug weld's left out are the defaults above. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate. Common name/body_name fields supported."),
     CommandSpec::new("frame.joint_plate.check", "Joint Plate Checks", crate::checked!("frame.joint_plate.check", check))
         .icon("inspect")
         .noundo()
@@ -103,29 +104,79 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
             return Err(bad(cmd, "`rules.set` must be the company set's `base` (`rules.company.base`)"));
         }
     }
+    // Rulings 2–4: what holds the hole's size, and where a setscrew's thread comes from, depend
+    // on the fixing and the rule set.
+    let fixing = args.fixing;
+    let what = match fixing {
+        Fixing::Bolt => "a bolt",
+        Fixing::Rivet => "a rivet",
+        Fixing::Setscrew => "a setscrew",
+        Fixing::PlugWeld => "a plug weld",
+    };
+    if args.thread.is_some() && fixing != Fixing::Setscrew {
+        return Err(bad(cmd, format!("`thread` is for setscrews only: leave it out for {what}")));
+    }
+    let typed_hole = |hole: Option<crate::schema::LengthExpr>, of: &str| {
+        hole.map(|h| h.0).ok_or_else(|| bad(cmd, format!("`hole_diameter` ({of}) is required for {what}")))
+    };
     let (rules, hole, spacing) = match args.rules.filter(|r| r.set != Set::None) {
-        None => (None, length(args.hole_diameter, "22 mm"), None),
-        Some(r) => {
-            let names = || joint_rules::BOLTS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
-            let bolt = r.bolt.ok_or_else(|| bad(cmd, format!("`rules.bolt` is required with a rule set: one of {}", names())))?;
-            let d = joint_rules::bolt(&bolt).ok_or_else(|| bad(cmd, format!("unknown bolt `{bolt:.20}` in `rules.bolt`: one of {}", names())))?;
-            if args.hole_diameter.is_some() {
-                return Err(bad(cmd, "`hole_diameter` comes from the bolt under a rule set: leave it out"));
+        None => match fixing {
+            Fixing::Bolt => (None, length(args.hole_diameter, "22 mm"), None),
+            Fixing::Setscrew if args.thread.is_none() => {
+                return Err(bad(cmd, "`thread` is required for a setscrew without a rule set, such as M12"));
             }
+            Fixing::Setscrew => (None, typed_hole(args.hole_diameter, "the plate's clearance hole")?, None),
+            Fixing::Rivet => (None, typed_hole(args.hole_diameter, "the rivet hole")?, None),
+            Fixing::PlugWeld => (None, typed_hole(args.hole_diameter, "the plug's diameter")?, None),
+        },
+        Some(r) => {
             let snapshot = match &r.company {
                 Some(c) => joint_rules::resolve(c).map_err(|e| bad(cmd, format!("`rules.company`: {e}")))?,
                 None => joint_rules::snapshot(r.set).ok_or_else(|| bad(cmd, "`rules.set` has no limits"))?,
             };
-            let preset = r.preset.unwrap_or(Preset::Typical);
-            let spacing = joint_rules::preset(&snapshot, d, preset, staggered);
-            if spacing.is_none() {
+            let (bolt, preset, hole, spacing) = match fixing {
+                Fixing::Bolt | Fixing::Setscrew => {
+                    if args.thread.is_some() {
+                        return Err(bad(cmd, "`thread` comes from `rules.bolt` under a rule set: leave it out"));
+                    }
+                    let names = || joint_rules::BOLTS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ");
+                    let bolt = r.bolt.ok_or_else(|| bad(cmd, format!("`rules.bolt` is required with a rule set: one of {}", names())))?;
+                    let d =
+                        joint_rules::bolt(&bolt).ok_or_else(|| bad(cmd, format!("unknown bolt `{bolt:.20}` in `rules.bolt`: one of {}", names())))?;
+                    if args.hole_diameter.is_some() {
+                        return Err(bad(cmd, "`hole_diameter` comes from the bolt under a rule set: leave it out"));
+                    }
+                    let preset = r.preset.unwrap_or(Preset::Typical);
+                    let hole = format!("{} mm", frame::short(snapshot.hole(d))).into();
+                    (bolt, preset, hole, joint_rules::preset(&snapshot, d, preset, staggered))
+                }
+                // A rivet's or plug's hole is typed and no bolt's: the presets, worked out from a
+                // bolt's hole, don't apply. A rivet's spacings are all typed (Custom); a plug
+                // weld's have no limits yet (stage 6), so stage 2's defaults fill them.
+                Fixing::Rivet | Fixing::PlugWeld => {
+                    if r.bolt.is_some() {
+                        return Err(bad(cmd, format!("`rules.bolt` is for bolts and setscrews: leave it out for {what}")));
+                    }
+                    if r.preset.is_some_and(|p| p != Preset::Custom) {
+                        return Err(bad(cmd, format!("`rules.preset` minimum and typical are a bolt's spacings: leave it out for {what}")));
+                    }
+                    let of = if fixing == Fixing::Rivet { "the rivet hole" } else { "the plug's diameter" };
+                    (String::new(), Preset::Custom, typed_hole(args.hole_diameter, of)?, None)
+                }
+            };
+            if spacing.is_none() && fixing != Fixing::PlugWeld {
                 let given =
                     [("edge_distance", &args.edge_distance), ("pitch", &args.pitch), ("gauge", &args.gauge), ("end_clearance", &args.end_clearance)];
                 if let Some((key, _)) = given.iter().find(|(_, v)| v.is_none()) {
-                    return Err(bad(cmd, format!("`{key}` is required with `rules.preset` custom")));
+                    return Err(bad(
+                        cmd,
+                        match fixing {
+                            Fixing::Rivet => format!("`{key}` is required for a rivet under a rule set"),
+                            _ => format!("`{key}` is required with `rules.preset` custom"),
+                        },
+                    ));
                 }
             }
-            let hole = format!("{} mm", frame::short(snapshot.hole(d))).into();
             let rules = joint_rules::Use {
                 snapshot,
                 mode: r.mode.unwrap_or(Mode::Enforce),
@@ -136,6 +187,7 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
                 edge_grade: r.edge_grade.unwrap_or(EdgeGrade::P1),
                 holes: r.holes.unwrap_or(HoleMaking::Drilled),
                 exposed: r.exposed.unwrap_or(true),
+                steel: r.steel.unwrap_or_default(),
             };
             (Some(rules), hole, spacing)
         }
@@ -146,7 +198,7 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
         (None, Some(v)) => format!("{} mm", frame::short(v)).into(),
         (None, None) => default.into(),
     };
-    let kind = FeatureKind::FrameJointPlate {
+    let mut kind = FeatureKind::FrameJointPlate {
         joints,
         reach: args.reach.0,
         fit_holes: args.fit_holes,
@@ -175,8 +227,19 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
         pitch: spaced(args.pitch, spacing.map(|v| v.pitch), "60 mm"),
         gauge: spaced(args.gauge, spacing.map(|v| v.gauge), "55 mm"),
         end_clearance: spaced(args.end_clearance, spacing.map(|v| v.end), "30 mm"),
+        fixing,
+        thread: args.thread,
         rules: rules.map(Box::new),
     };
+    // A setscrew's thread: an ISO metric coarse size, refused by name as evaluation would, and
+    // stored by its own name ("M20x2.5" is M20), as the dialog lists it.
+    let (_, tapped) = joint_plate::fixing_of(&kind).map_err(|e| match e {
+        solidcraft_doc::DocError::Invalid(why) => bad(cmd, why),
+        e => e.into(),
+    })?;
+    if let (FeatureKind::FrameJointPlate { thread: Some(typed), .. }, Some(t)) = (&mut kind, tapped) {
+        *typed = t.designation;
+    }
     for (label, expr, kind) in kind.inputs() {
         super::features::check_expr(s, &expr, kind, cmd, label)?;
     }
