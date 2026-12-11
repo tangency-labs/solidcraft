@@ -1306,12 +1306,12 @@ impl Problem {
                 step *= 0.5;
             }
             let Some(mut next) = accepted else {
-                // No downhill step, every constraint met, the hold a single touch: the touch
-                // is the answer. (A stretch's set takes no such shortcut — its feasible
-                // states may be the wrong set's, and the chase that grows it must fail
-                // honestly to reach the end pair.)
-                let miss = self.residual(st).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
-                if miss < 1e-9 * self.scale && self.wall.as_ref().is_some_and(|(_, on)| on.held.len() == 1) {
+                // No downhill step the line search can take. A state that is feasible and
+                // whose whole cable stands clear of the wall is the answer, whatever the
+                // declaration missed — but a feasible state at the wrong set is not (the
+                // chase that grows the set must fail honestly to reach the end pair), so
+                // the set is certified too: no other node under the wall.
+                if self.feasible_and_clear(st, iteration) {
                     return Ok(iteration);
                 }
                 damping = (damping * 10.0).max(1e-6 * stiffness);
@@ -1351,8 +1351,25 @@ impl Problem {
                 return Ok(iteration);
             }
         }
+        if self.feasible_and_clear(st, max_iterations) {
+            return Ok(max_iterations);
+        }
         let miss = self.residual(st).iter().fold(0.0_f64, |acc, v| acc.max(v.abs()));
         Err(ShapeError::Unsettled { iterations: max_iterations, residual_mm: miss })
+    }
+
+    /// Whether the state is feasible and the whole cable stands clear of the wall — the
+    /// state and its set certified together, the answer even where the declaration's own
+    /// criterion never fired. `false` without a wall (the free solve's declaration stands
+    /// as it is) or with any unheld node still under.
+    fn feasible_and_clear(&self, st: &State, iterations: usize) -> bool {
+        let Some((wall, _)) = &self.wall else { return false };
+        let miss = self.residual(st).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        if miss >= 1e-9 * self.scale {
+            return false;
+        }
+        let shape = self.shape(st, iterations);
+        deepest_crossing(&shape, wall).is_none_or(|(_, _, depth)| depth >= -1e-7 * self.scale)
     }
 
     /// Where `st` is a saddle rather than a least: a direction on the closures' surface along
@@ -1947,6 +1964,24 @@ mod tests {
                 Err(e) => format!("{e:?}"),
             };
             eprintln!("delta {delta}: {desc}");
+        }
+    }
+
+    #[test]
+    #[ignore = "the fold-curl fixture, the interval's own open case: main refuses it as a contact interval, this branch's chase dies unsettled around the tight curl - run when the active-set geometry work moves"]
+    fn probe_engine_fold_r05() {
+        // 引擎发夹夹具的单元复刻：A(0,10)+Y、B(0,30)−Y、长 60；R0.5 圆柱在折尖下方 2.4。
+        let anchors = vec![
+            ShapeAnchor { point: v(0.0, 10.0, 12.0), hold: Hold::Tied, direction: Some(v(0.0, 1.0, 0.0)) },
+            ShapeAnchor { point: v(-7.76, 28.98, 12.0), hold: Hold::Tied, direction: Some(v(0.0, -1.0, 0.0)) },
+        ];
+        let lengths = vec![60.0];
+        let wall = Wall::Cylinder { origin: v(-0.41, 41.69, 12.0), axis: v(0.0, 0.0, 1.0), radius: 2.5 };
+        let free = shape(&anchors, &lengths, None, ShapeOptions::default()).unwrap();
+        eprintln!("free bend: {:.2}", free.bends().into_iter().map(|b| b.radius_mm).fold(f64::INFINITY, f64::min));
+        match shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()) {
+            Ok(w) => eprintln!("R0.5: contact {}..{}", w.contact.map(|c| c.first).unwrap_or(0), w.contact.map(|c| c.last).unwrap_or(0)),
+            Err(e) => eprintln!("R0.5: {e:?}"),
         }
     }
 
