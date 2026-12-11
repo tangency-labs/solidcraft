@@ -4754,6 +4754,12 @@ impl Body {
         classes.into_iter().map(|c| c.map(point_class).map_err(|e| crate::smlib_error("SMLib point classification", e))).collect()
     }
 
+    /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
+    /// loose one is already kept, so a pick needs no warm-up for this body.
+    pub(crate) fn has_ray_box(&self) -> bool {
+        self.has_cached_bounds() || self.ray_kept.bounds.get().is_some()
+    }
+
     /// A box every point of the body lies in, for culling and ordering rays
     /// ([`Body::ray_meets_exact_bounds`], [`Body::ray_bounds_entry`]): the exact box
     /// ([`Body::exact_bounds`]) when it is already measured, else the kernel's loose box

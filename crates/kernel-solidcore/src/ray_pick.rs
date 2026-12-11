@@ -39,7 +39,7 @@ pub struct BodyRayHit {
 pub fn fire_rays_at(bodies: &[&Body], rays: &[(Vec3, Vec3)], nearest: bool) -> Vec<Vec<BodyRayHit>> {
     // Each body's box (`Body::ray_box`: the exact one when measured, else the loose one), worked
     // out once and kept with the body: those not known yet, side by side.
-    let cold: Vec<&Body> = bodies.iter().copied().filter(|b| !b.has_cached_bounds()).collect();
+    let cold: Vec<&Body> = bodies.iter().copied().filter(|b| !b.has_ray_box()).collect();
     if cold.len() > 1 {
         crate::par::for_each_on_threads(&cold, THREADS, |b| {
             let _ = b.ray_box();
