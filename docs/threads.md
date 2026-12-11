@@ -163,8 +163,10 @@ see the change and choose it. The button runs the same Thread again with `fit_fa
 true` for a script, which the refusal's last words name): the face is set to the thread's size
 however far off it is, as [Grooves](#grooves) says, a 10 mm shaft threaded M8 turned down to 8 mm
 and a 14 mm shaft threaded 1/2-14 NPT grown to its 21.336 mm pipe, and `solid.thread`'s reply gives
-the face's diameter before and after (`resized`). `fit_face` is off unless the fix is chosen, edits
-included, and a design keeps it only for the threads it was chosen for. A shaft that would grow
+the face's diameter before and after (`resized`). `fit_face` is off unless the fix is chosen: the
+window sends it only for the thread the button named, so changing the size, the face or Modeled
+asks again, and an edit (`timeline.redefine`) that does not name it makes the thread without it.
+A design keeps it only for the threads it was chosen for. A shaft that would grow
 past a narrower shoulder is refused, naming the shoulder.
 
 A thread is made on the sides its classes are for: an R thread is a shaft's (its hole is Rc), an
@@ -336,9 +338,8 @@ whose corners reach past the root, a blind hole's bottom are not.
 A thread of some length starts at the end nearest `from`; without it, at the face's only free end;
 without one, at the end the `face` point lies within a third of the face of. A pick in the middle
 of a face whose ends are alike is refused, naming `from`; the refusal's button, "Start from the
-nearer end", runs it again with `fit_face`, which starts from the nearer end (the end the face's
-axis points to on a tie). A length as long as the face runs the
-whole face.
+nearer end", runs it again with `from` set to the end nearer the pick. A length as long as the face
+runs the whole face.
 
 **Offset** (`offset`, a length, default 0) starts the thread that far in from the end it starts at,
 leaving that end plain: an unthreaded lead-in on a bolt, a plain stretch below a hole's mouth, a

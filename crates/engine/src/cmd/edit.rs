@@ -4440,12 +4440,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("grow").or_insert_with(|| json!(grow));
     }
-    if let FeatureKind::Thread { continuous_flanks, cone_tip, fit_face, .. } = &old.kind
+    if let FeatureKind::Thread { continuous_flanks, cone_tip, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
-        parameters.entry("fit_face").or_insert_with(|| json!(fit_face));
         // An older thread keeps its ends' ring cut, and so the names saved on its faces.
         parameters.entry("cone_tip").or_insert_with(|| json!(cone_tip));
     }

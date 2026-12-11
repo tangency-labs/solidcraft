@@ -27728,7 +27728,7 @@ mod thread;
 use thread::thread_on;
 pub use thread::{
     THREAD_CLEARANCE_COSMETIC, THREAD_CLEARANCE_NEGATIVE, THREAD_CLEARANCE_TAPER, THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadFix,
-    ThreadInfo, suggested_thread, suggested_thread_in, thread_fix,
+    ThreadInfo, suggested_thread, suggested_thread_in, thread_fix, without_fix,
 };
 
 /// Which end of an extrusion the picked object sets.

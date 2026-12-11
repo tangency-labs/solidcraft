@@ -24,9 +24,9 @@ pub struct ThreadInfo {
     /// is `M8-5g6g`), and with none given the service's spelling of the size that fits.
     pub designation: String,
     pub major_diameter: f64,
-    /// Radius of the threaded face: a cosmetic thread's face as it is, a modelled thread's as the
-    /// thread set it to its size (0 in a state saved without it: the cosmetic display then leaves
-    /// the thread out).
+    /// Radius of the threaded face as it was drawn, or, on a modelled thread `fit_face` resized,
+    /// as the thread set it to its size (0 in a state saved without it: the cosmetic display then
+    /// leaves the thread out).
     #[serde(default)]
     pub radius: f64,
     pub pitch: f64,
@@ -110,24 +110,33 @@ pub fn suggested_thread_in(st: &ModelState, p: Vec3, series: ThreadItem) -> Resu
 /// set the face to: "...; `fit_face: true` resizes the shaft to 21.336 mm".
 const FIT_FACE_SAYS: &str = "; `fit_face: true` resizes the ";
 
-/// What the refusal of a thread picked between two alike ends of its face says `fit_face: true` does.
-const START_NEARER_SAYS: &str = "; `fit_face: true` starts from the nearer end";
+/// How the refusal of a thread picked between two alike ends of its face ends: what to say (`from`).
+const WHICH_END: &str = ": say which end the thread starts from (`from`, a point near that end)";
 
-/// The one-click fix a Thread's refusal offers ([`thread_fix`]): the Thread run again with
-/// `fit_face: true`.
+/// The one-click fix a Thread's refusal offers ([`thread_fix`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ThreadFix {
-    /// Sets the face to the thread's size: `to_mm`, the diameter, of a hole's face or a shaft's.
+    /// Run the Thread again with `fit_face: true`, which sets the face to the thread's size:
+    /// `to_mm`, the diameter, of a hole's face or a shaft's.
     Resize { hole: bool, to_mm: f64 },
-    /// Starts from the end of the face the pick is nearer.
+    /// Run it again with `from` at the end of the face the pick is nearer (the command already
+    /// takes it, and sets nothing else).
     NearerEnd,
 }
 
-/// The fix a Thread's refusal carries, if it does: what `fit_face: true` would do about it. The
-/// words are this module's own ([`FIT_FACE_SAYS`], [`START_NEARER_SAYS`]), so the dialog never
-/// reads the refusal's English: it asks here.
+/// The refusal without the words about `fit_face`, for a window that shows the fix as a button.
+pub fn without_fix(error: &str) -> &str {
+    match error.rsplit_once(FIT_FACE_SAYS) {
+        Some((before, rest)) if rest.ends_with(" mm") => before,
+        _ => error,
+    }
+}
+
+/// The fix a Thread's refusal carries, if it does: what would make the thread. The words are this
+/// module's own ([`FIT_FACE_SAYS`], [`WHICH_END`]), so a window finds the fix here and not by
+/// reading the refusal's English itself.
 pub fn thread_fix(error: &str) -> Option<ThreadFix> {
-    if error.ends_with(START_NEARER_SAYS) {
+    if error.ends_with(WHICH_END) {
         return Some(ThreadFix::NearerEnd);
     }
     let (_, rest) = error.rsplit_once(FIT_FACE_SAYS)?;
@@ -227,8 +236,7 @@ pub(super) struct ThreadAsk<'a> {
     /// A modelled thread with a designation sets its face to the thread's size however far off it
     /// the face is (its feature's `fit_face`), instead of refusing a face its series gives another
     /// size: a taper thread's shaft to its pipe and its hole to its tap drill, either way, where the
-    /// face is one the thread would otherwise refuse. A thread with it, cosmetic too, picked between
-    /// two alike ends of its face starts from the nearer one instead of being refused.
+    /// face is one the thread would otherwise refuse.
     pub fit_face: bool,
 }
 
@@ -298,6 +306,9 @@ struct FaceSize {
     at: Vec3,
     radius: f64,
     drill: bool,
+    /// The face is taken only because `fit_face` asked for it (it would be refused without): a
+    /// refusal to move it says what is in the way. Any other face keeps its refusal as it was.
+    forced: bool,
 }
 
 /// How near a face is to a modelled thread's size to be taken as at it (mm): a face this close is
@@ -599,12 +610,12 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         None
     } else if taper && cyl.internal {
         let drill = if ask.tapped { None } else { thread.tap_drill().ok() };
-        drill.filter(|d| forced || cyl.radius > d / 2.0).map(|d| FaceSize { at: p, radius: d / 2.0, drill: true })
+        drill.filter(|d| forced || cyl.radius > d / 2.0).map(|d| FaceSize { at: p, radius: d / 2.0, drill: true, forced })
     } else if taper {
-        (forced || cyl.radius < major / 2.0).then_some(FaceSize { at: p, radius: major / 2.0, drill: false })
+        (forced || cyl.radius < major / 2.0).then_some(FaceSize { at: p, radius: major / 2.0, drill: false, forced })
     } else {
         let d = thread.modelled_crest_diameter(cyl.internal, class.as_deref()).map_err(DocError::Invalid)?;
-        Some(FaceSize { at: p, radius: d / 2.0 + shift, drill: false })
+        Some(FaceSize { at: p, radius: d / 2.0 + shift, drill: false, forced })
     };
     // The radii the face's ends are looked at over: the face's and the groove's, and the size the
     // face is set to where that lies outside them (a taper thread's shaft set to its pipe's, its
@@ -656,7 +667,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         }
         Ok((a, b))
     };
-    let from_side = |ends: &mut FaceEnds| start_side(ends, ask.from.map(along), along(p), ask.fit_face);
+    let from_side = |ends: &mut FaceEnds| start_side(ends, ask.from.map(along), along(p));
     // An external taper thread runs its standard length (ISO 7-1's useful thread, NPT's
     // effective thread L2) unless told otherwise; an internal one the face, as a tapped hole.
     let extent = match (ask.extent, taper && !cyl.internal) {
@@ -767,8 +778,9 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         body: mb.name.clone(),
         designation: kept,
         major_diameter: major,
-        // The face as the thread leaves it: a modelled thread's set to the thread's size.
-        radius: sized,
+        // The face as the thread left it when `fit_face` set it to the thread's size; as it was
+        // drawn otherwise, as every record has had it.
+        radius: if fit && ask.fit_face { sized } else { cyl.radius },
         pitch,
         internal: cyl.internal,
         axis_point: cyl.axis_point,
@@ -928,7 +940,7 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// nearest `from` (an axial position) when given, else the face's only free end, else the end the
 /// pick `at` lies near (within a third of the face). A pick in the middle of a face whose ends are
 /// alike is refused rather than guessed.
-fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64, nearest: bool) -> Result<usize> {
+fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64) -> Result<usize> {
     let (lo, hi) = (ends.cyl.start, ends.cyl.end);
     if let Some(s) = from {
         return match (s - lo).abs().total_cmp(&(hi - s).abs()) {
@@ -947,13 +959,9 @@ fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64, nearest: bool) ->
         Ok(0)
     } else if hi - at < third {
         Ok(1)
-    } else if nearest {
-        // A Thread made now (`fit_face`) is never refused for a pick between two alike ends: it
-        // starts from the nearer one, the end the axis points to on a tie.
-        Ok(usize::from(hi - at <= at - lo))
     } else {
         let alike = if ends.free(0)? { "both ends of the face are free" } else { "material goes on past both ends of the face" };
-        Err(DocError::Invalid(format!("{alike}: say which end the thread starts from (`from`, a point near that end){START_NEARER_SAYS}")))
+        Err(DocError::Invalid(format!("{alike}{WHICH_END}")))
     }
 }
 
@@ -1694,6 +1702,9 @@ fn sized_face(input: Traced, t: &ThreadInfo, cyl: &kernel::CylinderFace, size: F
     // A face that grows out into the material's way says what is in the way: a shaft past a
     // narrower shoulder at one of its ends, a hole through a wall thinner than its growth.
     let in_the_way = |e: String| {
+        if !size.forced {
+            return refused(e);
+        }
         if cyl.internal && size.radius > cyl.radius {
             return DocError::Invalid(format!(
                 "can't widen this {from} mm hole to {to} mm, {of}: the kernel could not move its wall there ({e}); where the wall around it is thinner than the {} mm it grows by, the hole would break through it; make the hole {to} mm where it is made, or thread it a size that fits it",
@@ -2271,8 +2282,10 @@ mod tests {
         let resize = |place: &str, to: &str| format!("an M8 thread does not fit a 10.00 mm {place}{FIT_FACE_SAYS}{place} to {to} mm");
         assert_eq!(thread_fix(&resize("shaft", "8")), Some(ThreadFix::Resize { hole: false, to_mm: 8.0 }));
         assert_eq!(thread_fix(&resize("hole", "6.646584")), Some(ThreadFix::Resize { hole: true, to_mm: 6.646584 }));
-        let ends = format!("both ends of the face are free: say which end the thread starts from (`from`){START_NEARER_SAYS}");
+        let ends = format!("both ends of the face are free{WHICH_END}");
         assert_eq!(thread_fix(&ends), Some(ThreadFix::NearerEnd));
+        assert_eq!(without_fix(&resize("shaft", "8")), "an M8 thread does not fit a 10.00 mm shaft");
+        assert_eq!(without_fix(&ends), ends);
         assert_eq!(thread_fix("an M8 thread does not fit a 10.00 mm shaft"), None);
         assert_eq!(thread_fix(&format!("x{FIT_FACE_SAYS}tube to 8 mm")), None);
     }

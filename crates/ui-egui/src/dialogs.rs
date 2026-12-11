@@ -986,6 +986,9 @@ pub struct Dialog {
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
     /// first, in red, each removable, and OK asks to drop them before it applies.
     pub(crate) missing_edges: Vec<Vec3>,
+    /// The fixes a Thread's refusal offered that the user chose, and for which parameters
+    /// ([`crate::dialogs_thread::Chosen`]).
+    pub(crate) thread_fix: Option<crate::dialogs_thread::Chosen>,
     /// Whether `inputs[0]` currently includes the tangent chains of `picked_edges`.
     pub(crate) chain_applied: bool,
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
@@ -1423,6 +1426,7 @@ impl Dialog {
             then_start: None,
             picked_edges: Vec::new(),
             missing_edges: Vec::new(),
+            thread_fix: None,
             chain_applied,
             other_objects: Default::default(),
             whole_components: None,
@@ -6251,6 +6255,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 crate::refused_part::needs_repair_among(&app.session.model, &world, names.iter().map(String::as_str))
             });
             let detail = shown_error(&error);
+            // A thread refused for its face's size, or for a pick between two alike ends: the one
+            // click that makes it with the change named on the button.
+            let thread_fix = crate::dialogs_thread::refusal_fix(d, &error);
             let fit = match &plain {
                 Some(FilletRefusal::FitSize { size_mm }) => Some(crate::length_input::shown(&app.session.doc, *size_mm)),
                 _ => None,
@@ -6259,6 +6266,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 Some(FilletRefusal::Plain(words)) => Some(words.clone()),
                 Some(FilletRefusal::FitSize { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_fit", size = size)),
                 Some(FilletRefusal::InField) => None,
+                // The button says what the script's words would, so the message leaves them out.
+                None if matches!(thread_fix, Some(solidcraft_engine::doc::ThreadFix::Resize { .. })) => {
+                    Some(shown_error(solidcraft_engine::doc::without_fix(&error)))
+                }
                 None => Some(detail.clone()),
             };
             let (mut apply_fit, mut copy, mut repair, mut report, mut resize) = (false, false, false, false, false);
@@ -6266,17 +6277,22 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             if let Some(message) = &msg {
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
-            // A thread refused for its face's size, or for a pick between two alike ends: the one
-            // click that runs it again with `fit_face`, the change named on the button.
-            let resize_label = crate::dialogs_thread::refusal_fix(d, &error).map(|fix| match fix {
+            let several = d.inputs.first().is_some_and(|input| input.items.len() > 1);
+            let resize_label = thread_fix.map(|fix| match fix {
+                // Several faces may each be set to a size of their own: no size is promised.
+                solidcraft_engine::doc::ThreadFix::Resize { .. } if several => tr!("thread.resize_faces").to_string(),
                 solidcraft_engine::doc::ThreadFix::Resize { hole, to_mm } => {
                     let size = crate::length_input::shown(&app.session.doc, to_mm);
                     if hole { tr!("thread.resize_hole", size = &size).to_string() } else { tr!("thread.resize_shaft", size = &size).to_string() }
                 }
                 solidcraft_engine::doc::ThreadFix::NearerEnd => tr!("thread.nearer_end").to_string(),
             });
-            if let Some(label) = &resize_label {
-                fields.push(Field::action("fit_face", label, true, &mut resize).target("dialog:fit_face").with_help(tr!("thread.resize_tip")));
+            if let (Some(label), Some(fix)) = (&resize_label, thread_fix) {
+                let (target, tip) = match fix {
+                    solidcraft_engine::doc::ThreadFix::Resize { .. } => ("dialog:fit_face", tr!("thread.resize_tip")),
+                    solidcraft_engine::doc::ThreadFix::NearerEnd => ("dialog:nearer_end", tr!("thread.nearer_end_tip")),
+                };
+                fields.push(Field::action("thread_fix", label, true, &mut resize).target(target).with_help(tip));
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
@@ -6307,8 +6323,8 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             if report {
                 crate::issue_report::begin(app, ctx, Some(d), Some(&error));
             }
-            if resize {
-                d.extra.insert("fit_face".into(), json!(true));
+            if resize && let Some(fix) = thread_fix {
+                crate::dialogs_thread::choose(app, d, fix);
                 d.error = None;
                 d.refused = None;
                 app.preview.error = None;
@@ -9527,16 +9543,9 @@ pub fn apply_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>
     {
         return Ok(vec![("timeline.delete".into(), json!({ "feature": id }))]);
     }
-    let mut normalized = d.clone();
-    // The Name row (#18668): left blank it is the default name when making a feature and the name
-    // it has when editing one; an edit that gives another name renames it after the rebuild.
-    let rename = feature_dialog_rename(app, &mut normalized)?;
-    normalized.sync_material(&app.session);
-    for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
-        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
-    }
-    crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    let (normalized, rename) = normalized_dialog(app, d)?;
     let mut cmds = dialog_commands(app, &normalized)?;
+    crate::dialogs_thread::apply_chosen(d, &mut cmds);
     apply_keep_removed(d, &mut cmds);
     apply_body_name(d, &mut cmds);
     crate::dialogs_new_component::apply(app, d, &mut cmds)?;
@@ -9682,6 +9691,28 @@ fn exact_regions(d: &Dialog, cmds: &mut [(String, Value)]) {
 
 /// The commands the live preview runs: OK's, with a joint's motion while it animates, and a
 /// component Move/Copy moves by its placement drawn as its bodies moved.
+/// The dialog as its commands are built from it: names settled and lengths as expressions.
+fn normalized_dialog(app: &SolveApp, d: &Dialog) -> Result<(Dialog, Option<String>), String> {
+    let mut normalized = d.clone();
+    // The Name row (#18668): left blank it is the default name when making a feature and the name
+    // it has when editing one; an edit that gives another name renames it after the rebuild.
+    let rename = feature_dialog_rename(app, &mut normalized)?;
+    normalized.sync_material(&app.session);
+    for value in crate::length_input::fields(&app.session.doc, &mut normalized.kind) {
+        *value = crate::length_input::expression(&app.session.doc, value, ValueKind::Length);
+    }
+    crate::length_input::extra(&mut normalized.extra, |e| crate::length_input::expression(&app.session.doc, e, ValueKind::Length));
+    Ok((normalized, rename))
+}
+
+/// The Thread commands' parameters before any chosen fix goes in, as text: what a chosen fix is
+/// tied to ([`crate::dialogs_thread::Chosen`]).
+pub(crate) fn thread_keys(app: &SolveApp, d: &Dialog) -> Vec<String> {
+    let Ok((normalized, _)) = normalized_dialog(app, d) else { return Vec::new() };
+    let Ok(cmds) = dialog_commands(app, &normalized) else { return Vec::new() };
+    cmds.iter().filter(|(cmd, _)| cmd == "solid.thread").filter_map(|(_, p)| serde_json::to_string(p).ok()).collect()
+}
+
 pub fn preview_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
     if matches!(&d.kind, Kind::ScanAlign(f) if f.target_cloud.is_some()) {
         // Point clouds preview their rigid alignment directly via `dialogs_scan_align::preview_cloud_transform`.

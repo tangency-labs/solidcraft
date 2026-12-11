@@ -1626,13 +1626,67 @@ pub(crate) fn suggested(s: &Session, picks: &[Sel], o: &Options) -> Option<Strin
     })
 }
 
-/// The fix a refusal of the Thread dialog carries, if it does ([`solidcraft_engine::doc::thread_fix`]),
-/// and the dialog doesn't already send.
+/// The fix a refusal of the Thread dialog carries, if it does ([`solidcraft_engine::doc::thread_fix`]).
 pub(crate) fn refusal_fix(d: &Dialog, error: &str) -> Option<solidcraft_engine::doc::ThreadFix> {
-    if !matches!(d.kind, Kind::Thread { .. }) || d.extra.get("fit_face") == Some(&json!(true)) {
+    if !matches!(d.kind, Kind::Thread { .. }) {
         return None;
     }
     solidcraft_engine::doc::thread_fix(error)
+}
+
+/// The fixes the user chose on a refusal, for the thread as the window then built it: each adds a
+/// parameter, and goes only with those exact parameters (`keys`, one per command), so changing the
+/// size, face, Modeled or any option asks again instead of resizing what the button never named.
+#[derive(Clone, Debug)]
+pub(crate) struct Chosen {
+    keys: Vec<String>,
+    adds: Vec<(&'static str, Value)>,
+}
+
+/// Choose `fix` for the thread as it is now.
+pub(crate) fn choose(app: &crate::SolveApp, d: &mut Dialog, fix: solidcraft_engine::doc::ThreadFix) {
+    use solidcraft_engine::doc::ThreadFix;
+    let add = match fix {
+        ThreadFix::Resize { .. } => ("fit_face", json!(true)),
+        ThreadFix::NearerEnd => match nearer_end(app, d) {
+            Some(point) => ("from", json!([point.x, point.y, point.z])),
+            None => return,
+        },
+    };
+    let keys = crate::dialogs::thread_keys(app, d);
+    let mut adds = match d.thread_fix.take() {
+        Some(kept) if kept.keys == keys => kept.adds,
+        _ => Vec::new(),
+    };
+    adds.retain(|(name, _)| *name != add.0);
+    adds.push(add);
+    d.thread_fix = Some(Chosen { keys, adds });
+}
+
+/// Add the chosen fixes to the thread commands they were chosen for.
+pub(crate) fn apply_chosen(d: &Dialog, cmds: &mut [(String, Value)]) {
+    let Some(chosen) = &d.thread_fix else { return };
+    for (cmd, p) in cmds {
+        if cmd == "solid.thread" && serde_json::to_string(&*p).is_ok_and(|key| chosen.keys.contains(&key)) {
+            for (name, value) in &chosen.adds {
+                p[*name] = value.clone();
+            }
+        }
+    }
+}
+
+/// The end of the first picked face nearer its pick: a point on its axis at that end, which `from`
+/// takes as the end to start from. `None` for a pick that is no round face.
+fn nearer_end(app: &crate::SolveApp, d: &Dialog) -> Option<cad_values::Vec3> {
+    let Some(Sel::Face { body, point, .. }) = d.inputs.first().and_then(|input| input.items.first()).cloned() else { return None };
+    let st = match d.editing {
+        Some((id, _)) => app.session.model.state_before(id),
+        None => crate::open_meshing::session_world(&app.session),
+    };
+    let cyl = solidcraft_engine::doc::kernel::cylinder_face_at(&st.body(&body)?.body, point)?;
+    let at = (point - cyl.axis_point).dot(cyl.axis);
+    let end = if cyl.end - at <= at - cyl.start { cyl.end } else { cyl.start };
+    Some(cyl.axis_point + cyl.axis * end)
 }
 
 /// A saved thread's dialog: every option as saved, with its picks.
@@ -1664,7 +1718,8 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         // Not a dialog option either, and dropped by the edit: the edited thread is made at the
         // thread's size.
         face_as_drawn: _,
-        fit_face,
+        // Not kept by an edit either: the window asks again, naming the size, as for a new thread.
+        fit_face: _,
         // Dropped by the edit too, which saves the series the Series row shows.
         series_from_designation,
         additional_faces,
@@ -1675,10 +1730,6 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         return;
     };
     d.extra.insert("continuous_flanks".into(), json!(continuous_flanks));
-    if *fit_face {
-        // A thread made with the refusal's fix keeps its face set to the thread's size when edited.
-        d.extra.insert("fit_face".into(), json!(true));
-    }
     if *modeled {
         d.extra.insert("modeled".into(), json!(true));
     }

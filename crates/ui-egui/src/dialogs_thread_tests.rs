@@ -1952,10 +1952,16 @@ fn editing_a_thread_made_with_the_fix_asks_again() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"radius":5,"height":10})).unwrap();
+    // The pick as it was made, on the shaft before the thread turned it down.
+    let pick = thread_face(&h.app, "Body1");
     h.app.run("solid.thread", json!({"face":[5,0,5],"designation":"M8","modeled":true,"fit_face":true})).unwrap();
     let id = h.app.session.doc.features.last().unwrap().id;
+    let saved = h.app.session.doc.features.last().unwrap().clone();
     for size in ["M12", "M8"] {
-        let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.thread").unwrap();
+        crate::dialogs_thread::reopen(&mut d, &h.app.session, &saved);
+        d.editing = Some((id, None));
+        d.inputs[0].items = vec![pick.clone()];
         if let Kind::Thread { designation, suggested, .. } = &mut d.kind {
             *designation = size.into();
             *suggested = None;

@@ -344,7 +344,7 @@ pub use eval::world_state_moved_reusing;
 pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
-pub use eval::{ThreadFix, thread_fix};
+pub use eval::{ThreadFix, thread_fix, without_fix};
 pub use eval::{feature_operation, keeps_removed_material};
 pub use eval::{installation_now, solved_shape};
 pub use expr::Expr;
