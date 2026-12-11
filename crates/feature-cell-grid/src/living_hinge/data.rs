@@ -100,24 +100,8 @@ mod tests {
     fn a_plan_reads_back_as_it_was_written() {
         let plan = LivingHingePlan {
             slots: vec![
-                HingeSlot {
-                    row: 0,
-                    index: 5,
-                    v: 30.5,
-                    a0: -1.4,
-                    a1: 18.4,
-                    kind: SlotKind::RunOut,
-                    crossing: Some(0.0),
-                },
-                HingeSlot {
-                    row: 0,
-                    index: 6,
-                    v: 30.5,
-                    a0: 21.6,
-                    a1: 41.4,
-                    kind: SlotKind::Whole,
-                    crossing: None,
-                },
+                HingeSlot { row: 0, index: 5, v: 30.5, a0: -1.4, a1: 18.4, kind: SlotKind::RunOut, crossing: Some(0.0) },
+                HingeSlot { row: 0, index: 6, v: 30.5, a0: 21.6, a1: 41.4, kind: SlotKind::Whole, crossing: None },
             ],
             rows: 1,
             left_out: 0,
@@ -128,26 +112,13 @@ mod tests {
         };
         let text = serde_json::to_string(&plan).unwrap();
         assert!(text.contains("\"run_out\"") && !text.contains("\"crossing\":null"));
-        assert_eq!(
-            serde_json::from_str::<LivingHingePlan>(&text).unwrap(),
-            plan
-        );
+        assert_eq!(serde_json::from_str::<LivingHingePlan>(&text).unwrap(), plan);
     }
 
     #[test]
     fn margin_and_clip_may_be_left_out() {
-        let spec: LivingHingeSpec = serde_json::from_str(
-            r#"{"slot_length": 20, "bridge": 3, "row_spacing": 1.5, "slot_width": 0.2}"#,
-        )
-        .unwrap();
-        let want = LivingHingeSpec {
-            slot_length: 20.0,
-            bridge: 3.0,
-            row_spacing: 1.5,
-            slot_width: 0.2,
-            margin: 0.0,
-            clip: HingeClip::RunOut,
-        };
+        let spec: LivingHingeSpec = serde_json::from_str(r#"{"slot_length": 20, "bridge": 3, "row_spacing": 1.5, "slot_width": 0.2}"#).unwrap();
+        let want = LivingHingeSpec { slot_length: 20.0, bridge: 3.0, row_spacing: 1.5, slot_width: 0.2, margin: 0.0, clip: HingeClip::RunOut };
         assert_eq!(spec, want);
     }
 }

@@ -14,7 +14,7 @@
 use super::near::{NearEdge, clean_crossing, merge, near_set, near_union};
 use super::rows::RowSpan;
 use super::{G1_TOL, ON_EDGE};
-use crate::det;
+use cad_geom::det;
 
 /// Whether `p` lies above the row `v` (a point on it counts as below).
 fn above(p: (f64, f64), v: f64) -> bool {

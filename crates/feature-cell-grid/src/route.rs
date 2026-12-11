@@ -3,8 +3,11 @@
 
 use crate::api::CellGridLimits;
 use crate::data::{CellGridPlan, CellGridSpec, GridCell, SketchCell};
+use crate::living_hinge as hinge;
+use crate::living_hinge::data::{HingeSlot, LivingHingePlan, LivingHingeSpec};
+use crate::living_hinge::{LivingHingeError, NearEdge};
 use crate::{CellGridError, MAX_SIDES, MAX_SNAP_INSET, MIN_SIZE};
-use cad_values::{Loop2, Region2};
+use cad_values::{Loop2, Region2, Vec2};
 
 use solidcraft_kernel::{KernelError, Result};
 
@@ -39,10 +42,60 @@ pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>> {
     cell.regions().map_err(refused)
 }
 
+/// The living hinge planner's refusal, its words whole.
+fn hinge_refused(e: LivingHingeError) -> KernelError {
+    KernelError::Invalid(e.to_string())
+}
+
+/// The pattern a new living hinge starts from.
+pub fn default_living_hinge() -> LivingHingeSpec {
+    hinge::convert::record_spec(&hinge::LivingHingeSpec::default())
+}
+
+/// The loops of the area (`field: true`) or the plate in the hinge frame of `angle`, refused as
+/// that input when a curve cannot be followed by chords.
+fn frame_loops(loops: &[Loop2], angle: f64, field: bool) -> std::result::Result<Vec<Vec<NearEdge>>, LivingHingeError> {
+    loops
+        .iter()
+        .map(|lp| {
+            hinge::frame_loop(lp, angle).ok_or_else(|| {
+                let why = "a curve of it cannot be followed by chords".to_owned();
+                if field { LivingHingeError::Field(why) } else { LivingHingeError::Plate(why) }
+            })
+        })
+        .collect()
+}
+
+/// The slots of a living hinge over the area `field` in the plate's outline `plate`, both closed
+/// loops of the sketch plane, with the slots along `angle` (radians, from the sketch's X axis).
+/// The lattice is centred on the area, or anchored at the sketch point `anchor`. The plan is in
+/// the hinge frame (`u` along the slots, `v` across the rows). A refusal is
+/// [`solidcraft_kernel::KernelError::Invalid`] with the planner's words.
+pub fn plan_living_hinge(field: &[Loop2], plate: &[Loop2], spec: &LivingHingeSpec, angle: f64, anchor: Option<Vec2>) -> Result<LivingHingePlan> {
+    let f = frame_loops(field, angle, true).map_err(hinge_refused)?;
+    let p = frame_loops(plate, angle, false).map_err(hinge_refused)?;
+    let anchor = anchor.map(|a| hinge::frame_point((a.x, a.y), angle));
+    let plan = hinge::plan(&f, &p, None, &hinge::convert::spec(spec), anchor).map_err(hinge_refused)?;
+    Ok(hinge::convert::record_plan(&plan, spec.slot_width))
+}
+
+/// Whether the area `field` and the plate's outline `plate` overlap: touching along an edge or at
+/// a point is not meeting. `false` when either cannot be followed by chords.
+pub fn living_hinge_meets(field: &[Loop2], plate: &[Loop2]) -> bool {
+    match (frame_loops(field, 0.0, true), frame_loops(plate, 0.0, false)) {
+        (Ok(f), Ok(p)) => hinge::meets(&f, &p),
+        _ => false,
+    }
+}
+
+/// The region of `slot` in the hinge frame: a stadium `slot_width` wide around its centre line.
+pub fn living_hinge_slot_region(slot: &HingeSlot, slot_width: f64) -> Region2 {
+    hinge::slot_region(&hinge::convert::slot(slot), slot_width)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cad_values::Vec2;
 
     fn square(side: f64) -> Loop2 {
         let p = |x, y| Vec2::new(x, y);

@@ -1,8 +1,8 @@
 //! The living hinge's record data and the kernel's, both ways, field for field: the spec goes to
 //! the kernel, the plan comes back (`crate::living_hinge`).
 
+use super::data::{HingeClip, HingeSlot, LivingHingePlan, LivingHingeSpec, SlotKind};
 use crate::living_hinge as k;
-use solidcore_record::living_hinge::{HingeClip, HingeSlot, LivingHingePlan, LivingHingeSpec, SlotKind};
 
 /// A record clip as the kernel's.
 #[must_use]

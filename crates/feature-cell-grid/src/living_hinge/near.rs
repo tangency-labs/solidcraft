@@ -8,7 +8,7 @@
 use std::f64::consts::TAU;
 
 use super::{CHORD, GRAZE, MIN_CROSSING, ON_EDGE};
-use crate::det;
+use cad_geom::det;
 
 /// An edge in the hinge frame, `(u, v)` coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]

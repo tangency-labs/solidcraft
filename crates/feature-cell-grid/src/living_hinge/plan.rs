@@ -11,7 +11,8 @@ use super::near::{NearEdge, sweeps};
 use super::rows::plan_rows_zoned;
 use super::spans::{clean_ends, row_spans, row_zone};
 use super::{CHORD, GRAZE, HingeSlot, LivingHingeError, LivingHingePlan, LivingHingeSpec, ON_EDGE};
-use crate::{Loop2, Region2, Seg2, Vec2, det};
+use cad_geom::det;
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// The box of `loops` in the frame; an arc counts its ends and the points where it is furthest
 /// along `u` or `v`. Empty loops give an inverted box, which the lattice refuses.

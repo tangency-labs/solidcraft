@@ -29,6 +29,7 @@
 //! more than [`MAX_SLOTS`] lattice slots is refused before anything is allocated.
 
 pub mod convert;
+pub mod data;
 pub(crate) mod lattice;
 pub(crate) mod near;
 pub(crate) mod plan;
