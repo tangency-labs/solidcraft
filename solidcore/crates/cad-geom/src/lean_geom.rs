@@ -126,7 +126,8 @@ impl GuideProfile {
             self.join + self.along * t
         } else if t <= quarter {
             let turn = t / self.radius;
-            self.centre + (self.radial() * turn.cos() + self.along * turn.sin()) * self.radius
+            self.centre
+                + (self.radial() * turn.det_cos() + self.along * turn.det_sin()) * self.radius
         } else {
             self.edge_start() + self.down() * (t - quarter)
         }
@@ -150,7 +151,7 @@ impl GuideProfile {
             self.along
         } else if t <= quarter {
             let turn = t / self.radius;
-            self.along * turn.cos() - self.radial() * turn.sin()
+            self.along * turn.det_cos() - self.radial() * turn.det_sin()
         } else {
             self.down()
         }

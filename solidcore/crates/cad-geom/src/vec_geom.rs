@@ -240,7 +240,10 @@ const NO_DIRECTION_SQ: f64 = 1.0e-24;
 pub fn polyline_distance(point: Vec3, points: &[Vec3]) -> f64 {
     points
         .windows(2)
-        .map(|pair| point.dist_to_segment(pair[0], pair[1]))
+        .map(|w| {
+            let [a, b] = w else { return f64::INFINITY };
+            point.dist_to_segment(*a, *b)
+        })
         .fold(f64::INFINITY, f64::min)
 }
 
