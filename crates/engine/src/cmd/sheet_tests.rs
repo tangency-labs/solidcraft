@@ -13911,3 +13911,14 @@ fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_
         }
     }
 }
+
+/// Redefining an unfold that named no body with its one sheet named keeps the fixed point.
+#[test]
+fn redefining_unfold_with_its_own_sheet_named_keeps_the_fixed_point() {
+    let mut s = Session::default();
+    hat(&mut s);
+    run(&mut s, "sheet.unfold", json!({"fixed": [0, 0, 57.5], "name": "Flat"}));
+    let before = bbox(&mut s);
+    run(&mut s, "timeline.redefine", json!({"feature": "Flat", "command": "sheet.unfold", "params": {"body": "Hat"}}));
+    assert_eq!(bbox(&mut s), before);
+}
