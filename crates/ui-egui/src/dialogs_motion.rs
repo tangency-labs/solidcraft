@@ -965,7 +965,7 @@ fn export_animation(app: &mut SolveApp, params: Value, name: &str) {
         }
         let mut sc = app.session.scratch();
         // Cut as the viewport is (a copy leaves the section out).
-        sc.section = app.session.section.clone();
+        sc.set_section_state(app.session.section_state());
         let made = sc.execute("motion.study", &params).and_then(|r| {
             sc.execute(
                 "motion.export_animation",
@@ -2238,6 +2238,61 @@ mod tests {
         }
         assert_eq!(delays, [4, 4, 5, 4, 4], "24 frames a second");
         assert!(h.app.session.doc.assembly.studies.is_empty(), "exporting saves no study");
+    }
+
+    /// Export Animation cuts as the viewport does (#30192): a section's `hatch: false` keeps the
+    /// cut faces plain in every frame, and a slice stays a slab of two cuts.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn export_animation_cuts_as_the_viewport_section_does() {
+        use std::sync::{Arc, Mutex};
+        // Drawn as the CLI draws (the headless device); each scene's cut count and plain cut faces
+        // are kept, from this test's thread only (the renderer is the process's).
+        let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+        let me = std::thread::current().id();
+        solidcraft_engine::capture::install(Arc::new({
+            let seen = Arc::clone(&seen);
+            move |scene, cam, w, h| {
+                if std::thread::current().id() == me {
+                    seen.lock().unwrap().push((scene.clip.len(), scene.plain_cap));
+                }
+                let (rgba, renderer) = solidcraft_gpu::env::headless_rgba(scene, cam, w, h)?;
+                Ok(solidcraft_engine::capture::Picture { rgba, renderer })
+            }
+        }));
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 30)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({ "name": name })).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [x, 0, 0]})).unwrap();
+        }
+        let a = json!({"occurrence": "A:1", "face": [10, 10, 10]});
+        h.app.run("joint.create", json!({"type": "revolute", "a": a, "b": {"occurrence": "B:1", "face": [40, 10, 0]}})).unwrap();
+        h.app.run("inspect.section", json!({"plane": "XZ", "at": 10, "hatch": false, "slice": 2})).unwrap();
+        h.app.start("motion.study");
+        h.frames(3);
+        let Some(Kind::Motion(Mo::MotionStudy { steps, tracks, .. })) = h.app.dialog.as_mut().map(|d| &mut d.kind) else {
+            panic!("no Motion Study dialog");
+        };
+        *steps = "2".into();
+        *tracks = vec![Track {
+            card: Default::default(),
+            drafts: BTreeMap::new(),
+            joint: h.app.session.doc.assembly.joints[0].id,
+            index: 0,
+            points: vec![(0, "0 deg".into()), (2, "90 deg".into())],
+            easings: Vec::new(),
+            curves: Vec::new(),
+        }];
+        let dir = h.dir.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(dir.join("cut.gif").to_string_lossy().into_owned())))));
+        h.frames(2);
+        h.step(&json!({"widget": "Export Animation…"})).unwrap();
+        h.frames(3);
+        assert!(h.app.status.as_ref().is_some_and(|s| !s.2), "{:?}", h.app.status);
+        let drawn = std::mem::take(&mut *seen.lock().unwrap());
+        assert!(!drawn.is_empty(), "no frame drawn");
+        assert!(drawn.iter().all(|&(cuts, plain)| cuts == 2 && plain), "every frame: the slice's two cuts, plain: {drawn:?}");
     }
 
     #[test]
