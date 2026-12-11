@@ -13801,3 +13801,26 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
         assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
     }
 }
+
+#[test]
+fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    circle_sketch(&mut s, "Legacy", json!({"face": [50, 2.5, 12]}), [30.0, -8.0], 3.6);
+    let flange = s.doc.find_feature("EdgeFlange1").unwrap().id;
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!(solidcraft_doc::format::format_string(BEFORE_SHEET_FACE_NAMES));
+    old.as_object_mut().unwrap().remove("format_pending");
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!(format!("sheet:Body1:F{flange}.0:top"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "legacy sketch should rebuild");
+    let id = s.doc.find_feature("Legacy").unwrap().id;
+    assert_eq!(s.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    // The same feature number is insufficient when the saved point is no longer on its cap.
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"]["at"] = json!([500, 500, 500]);
+    let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
+}

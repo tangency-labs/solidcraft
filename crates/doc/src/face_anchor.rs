@@ -1028,7 +1028,7 @@ impl Document {
             });
             let current = world.and_then(|world| current.and_then(|plane| map_plane(&world, &plane).ok()));
             // Attached by the sheet's name for a face, which no sheet gives a face now.
-            if crate::sheet::plane_sheet_face(plane).is_some() {
+            if crate::sheet::plane_sheet_face(plane).is_some() && crate::eval::legacy_flange_plane(&model.state_before(feature.id), plane).is_err() {
                 return FaceAttachmentStatus::Lost { message: crate::eval::lost_sheet_face(plane).to_string(), repair_plane: current };
             }
             return if has_face_reference(plane) {
