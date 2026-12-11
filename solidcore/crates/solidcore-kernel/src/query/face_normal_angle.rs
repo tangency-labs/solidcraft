@@ -279,15 +279,20 @@ fn axial_interval(
     Ok(None)
 }
 
+/// How many even steps [`cylinder_arc_interval`] reads a cylinder face's sweep in: each turns
+/// less than half a turn, as a circle's parameter turns at most a quarter in each eighth.
+const ARC_STEPS: u32 = 8;
+
 /// [`interval`] of a face on a cylinder that covers less than a whole turn: its outward normals
 /// are the radial directions over one arc of angles about the axis, `sigma (cos(phi) X + sin(phi)
 /// Y)` (`X`, `Y` the placement's axes, `sigma` the face's sense), so the cosine of their angle to
 /// `d` is `sigma s cos(phi - phi_d)`, `s` the length of `d` square to the axis and `phi_d` its
 /// angle. Over the arc that cosine runs between its values at the arc's ends, and reaches `s`
 /// or `-s` where the arc holds `phi_d` or `phi_d + pi`. The arc is read from the surface, not
-/// its parameters: the angles about the axis of the surface's points at the two ends and the
-/// middle of the face's proved box in its angular parameter, the arc from the first end to the
-/// second that holds the middle. The net's bound reaches past an arc's own normals by its
+/// its parameters: the angles about the axis of the surface's points at nine even steps across
+/// the face's proved box in its angular parameter, unwrapped step by step into its signed
+/// sweep, so a whole turn, whose two ends can be one point, is told from an arc of no width
+/// (and gives no arc bound). The net's bound reaches past an arc's own normals by its
 /// pieces' cones (a quarter round across `d` by about 0.0175°); this one by rounding only.
 /// `None` where the box is not proved or covers a whole turn, a point does not evaluate or
 /// lies on the axis, the placement's axes are not orthonormal, no point gives the sense, or the
@@ -333,23 +338,41 @@ fn cylinder_arc_interval(
             angle_at(t, 0.5)
         }
     };
-    let (Some((start, r, p0)), Some((mid, _, _)), Some((end, _, p1))) =
-        (at(0.0)?, at(0.5)?, at(1.0)?)
-    else {
+    let turn = 2.0 * PI;
+    // The sweep unwrapped step by step along the box's angular parameter: each step turns less
+    // than half a turn (a circle's parameter turns at most a quarter in each eighth), so the
+    // steps add to the arc's signed sweep, whole turns included, which its two ends alone can't
+    // tell from no sweep at all (they can evaluate to one point).
+    let mut start = None;
+    let (mut prev, mut sweep) = (0.0, 0.0);
+    let (mut least_r, mut farthest) = (f64::INFINITY, 0.0_f64);
+    for i in 0..=ARC_STEPS {
+        let Some((angle, r, p)) = at(f64::from(i) / f64::from(ARC_STEPS))? else {
+            return Ok(None);
+        };
+        if start.is_some() {
+            sweep += (angle - prev + PI).rem_euclid(turn) - PI;
+        } else {
+            start = Some(angle);
+        }
+        prev = angle;
+        least_r = least_r.min(r);
+        farthest = farthest.max(p.length());
+    }
+    let Some(start) = start else {
         return Ok(None);
     };
-    let turn = 2.0 * PI;
-    let ccw = |from: f64, to: f64| (to - from).rem_euclid(turn);
     // the arc from `lo` over `width` (radians), counter-clockwise about X x Y
-    let (lo, width) = if ccw(start, mid) <= ccw(start, end) {
-        (start, ccw(start, end))
+    let (lo, width) = if sweep >= 0.0 {
+        (start, sweep)
     } else {
-        (end, ccw(end, start))
+        (start + sweep, -sweep)
     };
+    let ccw = |from: f64, to: f64| (to - from).rem_euclid(turn);
     // how far the angles may be off: the points' rounding over the radius, the box's ends
     // included
-    let m = gamma(64) * (p0.length() + p1.length() + o.length() + r) / r;
-    if !(m.is_finite() && width + 2.0 * m < turn) {
+    let m = gamma(64) * (2.0 * farthest + o.length() + least_r) / least_r;
+    if !(m.is_finite() && width.is_finite() && width + 2.0 * m < turn) {
         return Ok(None);
     }
     // the sense: the outward normal against the radial direction at a point of the face
@@ -903,6 +926,43 @@ mod tests {
                     close(inward, other),
                     "{swap} [{a0}, {a1}] {d:?}: {inward:?}, want {other:?}"
                 );
+            }
+        }
+    }
+
+    /// A whole turn of a cylinder has no arc to bound its normals by: its normals face every
+    /// way square to its axis, so from a direction across the axis their angles run the whole
+    /// `0..=pi`, and any bound must hold them all (or prove nothing). Its parameters' two ends
+    /// can evaluate to one point, as about an axis at (0, 10, 0), which must not read as an arc
+    /// of no width.
+    #[test]
+    fn a_whole_turn_of_a_cylinder_is_not_bounded_as_an_arc() {
+        let mut k = Kernel::default();
+        for origin in [Vec3::ZERO, Vec3::new(0.0, 10.0, 0.0)] {
+            for swap in [false, true] {
+                let cylinder = Cone::new_bounded(
+                    origin,
+                    Vec3::X,
+                    Vec3::Y,
+                    2.0,
+                    2.0,
+                    0.0,
+                    360.0,
+                    1.0,
+                    swap,
+                    false,
+                    false,
+                );
+                let (b, f) = sheet_on(&mut k, Surface::from(cylinder), 1e-6).unwrap();
+                let (one, other) = fp2::faceuses(&b, f).unwrap();
+                for fu in [one.unwrap(), other.unwrap()] {
+                    if let Some([lo, hi]) = normal_angle_interval(&k, &b, f, fu, Vec3::X).unwrap() {
+                        assert!(
+                            lo <= 1e-9 && hi >= PI - 1e-9,
+                            "{origin:?} {swap}: [{lo}, {hi}] leaves normals out"
+                        );
+                    }
+                }
             }
         }
     }
