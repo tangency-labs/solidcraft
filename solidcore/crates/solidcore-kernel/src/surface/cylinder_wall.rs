@@ -133,6 +133,39 @@ pub fn unroll(
     Some([radius * angle, height_along(p, o, axis)])
 }
 
+/// Most steps of a lattice round a wall (the cells round it fit a `u32`, with room).
+const MAX_ROUND_STEPS: f64 = 2_147_483_647.0;
+
+/// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+/// steps `v1`, `v2` on the unrolled wall goes round it once. `Ok(None)` when no whole steps do,
+/// to within `1e-9` of the circumference.
+///
+/// # Errors
+/// In words, when the steps are parallel (or not finite).
+pub fn closing_steps(
+    v1: [f64; 2],
+    v2: [f64; 2],
+    circumference: f64,
+) -> Result<Option<[i64; 2]>, &'static str> {
+    let c = circumference;
+    let cross = v1[0] * v2[1] - v1[1] * v2[0];
+    if !(cross.is_finite() && cross != 0.0) {
+        return Err("the lattice's steps are parallel");
+    }
+    let a = c * v2[1] / cross;
+    let b = -c * v1[1] / cross;
+    if a.is_finite() && b.is_finite() && a.abs() <= MAX_ROUND_STEPS && b.abs() <= MAX_ROUND_STEPS {
+        let (ar, br) = (a.round(), b.round());
+        let rx = ar * v1[0] + br * v2[0] - c;
+        let ry = ar * v1[1] + br * v2[1];
+        if (ar != 0.0 || br != 0.0) && det::hypot(rx, ry) <= 1e-9 * c {
+            #[allow(clippy::cast_possible_truncation)]
+            return Ok(Some([ar as i64, br as i64]));
+        }
+    }
+    Ok(None)
+}
+
 /// The sign of a wall frame's tangent: `1.0` when it is `axis x radial` (right-handed about the
 /// axis), `-1.0` when it is the other way.
 ///

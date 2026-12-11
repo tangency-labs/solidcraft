@@ -1189,7 +1189,7 @@ pub(crate) fn read_else_edit<T: Answer>(
 ///
 /// # Errors
 /// As [`with_body`].
-pub fn read_body<T: Answer>(
+pub(crate) fn read_body<T: Answer>(
     call: &'static str,
     body: &Body,
     f: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<T>,

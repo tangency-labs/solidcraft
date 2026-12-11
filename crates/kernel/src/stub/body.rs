@@ -917,6 +917,14 @@ pub fn unroll_wall_point(_wall: &solidcraft_kernel_api::record::cell_grid_wall::
     refused("unroll wall point")
 }
 
+/// The whole steps by which a lattice goes round a wall.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wall_closing_steps(_v1: [f64; 2], _v2: [f64; 2], _circumference: f64) -> Result<Option<[i64; 2]>> {
+    refused("wall closing steps")
+}
+
 /// The annular sectors that cut `cells` into `wall`.
 ///
 /// # Errors

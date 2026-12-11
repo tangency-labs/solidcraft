@@ -42,6 +42,10 @@ impl Regions for Solidcore {
         crate::cylinder_wall(body, face)
     }
 
+    fn wall_closing_steps(&self, v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>> {
+        crate::wall_closing_steps(v1, v2, circumference)
+    }
+
     fn unroll_wall_point(&self, wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2]> {
         crate::unroll_wall_point(wall, p)
     }
@@ -209,6 +213,11 @@ mod tests {
         let [x, y] = k.unroll_wall_point(wall, p).unwrap();
         assert!((x - 2.5 * std::f64::consts::PI).abs() < 1e-9 && (y - 3.0).abs() < 1e-9, "{x} {y}");
         assert_eq!(k.unroll_wall_point(wall, wall.axis_point), Err(KernelError::Invalid("the point is on the wall's axis".into())));
+
+        // 18 steps of 6.2 go round a wall 111.6 round; parallel steps are refused in words
+        assert_eq!(k.wall_closing_steps([6.2, 0.0], [0.0, 6.2], 18.0 * 6.2), Ok(Some([18, 0])));
+        assert_eq!(k.wall_closing_steps([6.2, 0.0], [0.0, 6.2], 100.0), Ok(None));
+        assert_eq!(k.wall_closing_steps([1.0, 2.0], [2.0, 4.0], 10.0), Err(KernelError::Invalid("the lattice's steps are parallel".into())));
 
         let (x0, z0, s) = (1.0, (wall.z_lo + wall.z_hi) / 2.0 - 1.0, 2.0);
         let c = [[x0, z0], [x0 + s, z0], [x0 + s, z0 + s], [x0, z0 + s]];

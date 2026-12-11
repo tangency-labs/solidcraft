@@ -216,6 +216,21 @@ pub fn unroll_point(wall: &CylinderWall, p: [f64; 3]) -> Result<[f64; 2], String
     .ok_or_else(|| "the point is on the wall's axis".to_string())
 }
 
+/// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+/// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do
+/// ([`solidcore::surface::cylinder_wall::closing_steps`]).
+///
+/// # Errors
+/// In words, when the steps are parallel.
+pub fn closing_steps(
+    v1: [f64; 2],
+    v2: [f64; 2],
+    circumference: f64,
+) -> Result<Option<[i64; 2]>, String> {
+    solidcore::surface::cylinder_wall::closing_steps(v1, v2, circumference)
+        .map_err(|words| words.to_string())
+}
+
 /// The radii `(r_in, r_out)` of every sector, and the overlap `ov` past each surface the cut
 /// leaves.
 fn radii(wall: &CylinderWall, depth: WallDepth) -> Result<(f64, f64, f64), String> {
@@ -333,11 +348,7 @@ pub fn wall_sectors(
             pushed = true;
         }
         let sweep = (if cell.whole { size } else { x1 - x0 }) / r;
-        let height = if cell.whole && !pushed {
-            size
-        } else {
-            hi - lo
-        };
+        let height = if cell.whole && !pushed { size } else { hi - lo };
         let key = [
             sweep.to_bits(),
             height.to_bits(),
@@ -413,13 +424,50 @@ mod tests {
         let [x, y] = unroll_point(&wall, [0.0, 20.0, 5.0]).unwrap();
         assert!((x - 10.0 * std::f64::consts::PI).abs() < 1e-9 && (y - 5.0).abs() < 1e-12);
         assert_eq!(unroll_point(&wall, [20.0, 0.0, 0.0]).unwrap(), [0.0, 0.0]);
-        let bore = CylinderWall { tangent: [0.0, -1.0, 0.0], convex: false, ..wall };
+        let bore = CylinderWall {
+            tangent: [0.0, -1.0, 0.0],
+            convex: false,
+            ..wall
+        };
         let [x, _] = unroll_point(&bore, [0.0, 20.0, 5.0]).unwrap();
         assert!((x - 30.0 * std::f64::consts::PI).abs() < 1e-9);
-        assert_eq!(unroll_point(&wall, [0.0, 0.0, 3.0]).unwrap_err(), "the point is on the wall's axis");
+        assert_eq!(
+            unroll_point(&wall, [0.0, 0.0, 3.0]).unwrap_err(),
+            "the point is on the wall's axis"
+        );
         assert!(unroll_point(&wall, [f64::NAN, 0.0, 0.0]).is_err());
-        let bad = CylinderWall { radius: f64::NAN, ..wall };
-        assert!(unroll_point(&bad, [0.0, 20.0, 5.0]).unwrap_err().starts_with("the wall: "));
+        let bad = CylinderWall {
+            radius: f64::NAN,
+            ..wall
+        };
+        assert!(unroll_point(&bad, [0.0, 20.0, 5.0])
+            .unwrap_err()
+            .starts_with("the wall: "));
+    }
+
+    /// Steps 6.2 along x and y go 18 times round a wall 111.6 round; turned a quarter, the
+    /// second step goes round, backwards; skew steps (2, 1) and (0, 2) close a wall 20 round by
+    /// 10 and -5 steps and a wall 10 round by none; a wall 100 round is not a whole number of
+    /// 6.2 steps; parallel steps are refused in words.
+    #[test]
+    fn a_lattice_goes_round_by_whole_steps_or_not_at_all() {
+        let c = 18.0 * 6.2;
+        assert_eq!(closing_steps([6.2, 0.0], [0.0, 6.2], c), Ok(Some([18, 0])));
+        assert_eq!(
+            closing_steps([0.0, 6.2], [-6.2, 0.0], c),
+            Ok(Some([0, -18]))
+        );
+        // steps (2, 1) and (0, 2): 5 (2, 1) - 2.5 (0, 2) = (10, 0) is no whole step, twice it is
+        assert_eq!(closing_steps([2.0, 1.0], [0.0, 2.0], 10.0), Ok(None));
+        assert_eq!(
+            closing_steps([2.0, 1.0], [0.0, 2.0], 20.0),
+            Ok(Some([10, -5]))
+        );
+        assert_eq!(closing_steps([6.2, 0.0], [0.0, 6.2], 100.0), Ok(None));
+        assert_eq!(
+            closing_steps([1.0, 2.0], [2.0, 4.0], c),
+            Err("the lattice's steps are parallel".to_string())
+        );
     }
 
     fn square_cell(i: i64, x0: f64, z0: f64, s: f64) -> WallCell {
@@ -444,19 +492,28 @@ mod tests {
     #[test]
     fn whole_cells_share_one_master_placed_at_each_cells_start() {
         let wall = tube();
-        let cells = [square_cell(0, 10.0, 8.0, 4.0), square_cell(1, 16.0, 8.0, 4.0)];
+        let cells = [
+            square_cell(0, 10.0, 8.0, 4.0),
+            square_cell(1, 16.0, 8.0, 4.0),
+        ];
         let plan = wall_sectors(&wall, WallDepth::Through, 4.0, &cells).unwrap();
         assert_eq!(plan.masters.len(), 1);
         let m = &plan.masters[0];
         assert!((m.section_lo[0] - 16.4).abs() < 1e-12 && (m.section_hi[0] - 20.6).abs() < 1e-12);
-        assert_eq!((m.section_lo[1], m.section_hi[1], m.sweep), (0.0, 4.0, 4.0 / 20.0));
+        assert_eq!(
+            (m.section_lo[1], m.section_hi[1], m.sweep),
+            (0.0, 4.0, 4.0 / 20.0)
+        );
         assert_eq!(plan.sectors.len(), 2);
         assert!((plan.open_area - 32.0).abs() < 1e-12);
         for (s, x0) in plan.sectors.iter().zip([10.0_f64, 16.0]) {
             let got = apply(&s.placement, [20.0, 0.0, 0.0]);
             let a = x0 / 20.0;
             let want = [20.0 * a.cos(), 20.0 * a.sin(), 8.0];
-            assert!((0..3).all(|k| (got[k] - want[k]).abs() < 1e-9), "{got:?} {want:?}");
+            assert!(
+                (0..3).all(|k| (got[k] - want[k]).abs() < 1e-9),
+                "{got:?} {want:?}"
+            );
         }
     }
 
@@ -467,18 +524,37 @@ mod tests {
         let wall = tube();
         let cells = [square_cell(0, 10.0, 8.0, 4.0)];
         let deep = wall_sectors(&wall, WallDepth::Blind(5.0), 4.0, &cells).unwrap_err();
-        assert!(deep.starts_with("depth 5 is more than the wall's 3 mm"), "{deep}");
-        let rod = CylinderWall { facing_radius: None, ..wall };
+        assert!(
+            deep.starts_with("depth 5 is more than the wall's 3 mm"),
+            "{deep}"
+        );
+        let rod = CylinderWall {
+            facing_radius: None,
+            ..wall
+        };
         let no_bore = wall_sectors(&rod, WallDepth::Through, 4.0, &cells).unwrap_err();
-        assert_eq!(no_bore, "the body has no bore under this wall; give a `depth`");
+        assert_eq!(
+            no_bore,
+            "the body has no bore under this wall; give a `depth`"
+        );
         let mut skew = square_cell(0, 10.0, 8.0, 4.0);
         skew.lines[0][1] = [14.0, 9.0];
-        assert!(wall_sectors(&wall, WallDepth::Through, 4.0, &[skew]).unwrap_err().contains("not a rectangle"));
-        let closed = CylinderWall { open_lo: false, ..wall };
+        assert!(wall_sectors(&wall, WallDepth::Through, 4.0, &[skew])
+            .unwrap_err()
+            .contains("not a rectangle"));
+        let closed = CylinderWall {
+            open_lo: false,
+            ..wall
+        };
         let mut at_end = square_cell(0, 10.0, 0.0, 4.0);
         at_end.whole = false;
-        assert!(wall_sectors(&closed, WallDepth::Through, 4.0, &[at_end]).unwrap_err().starts_with("cells reach the wall's end"));
-        assert_eq!(wall_sectors(&wall, WallDepth::Through, 4.0, &[]).unwrap(), WallCellPlan::default());
+        assert!(wall_sectors(&closed, WallDepth::Through, 4.0, &[at_end])
+            .unwrap_err()
+            .starts_with("cells reach the wall's end"));
+        assert_eq!(
+            wall_sectors(&wall, WallDepth::Through, 4.0, &[]).unwrap(),
+            WallCellPlan::default()
+        );
         let bad = CylinderWall { tol: 0.0, ..wall };
         assert!(wall_sectors(&bad, WallDepth::Through, 4.0, &[]).is_err());
     }

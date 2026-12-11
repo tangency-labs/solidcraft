@@ -45,8 +45,6 @@ pub fn cell_regions(cell: &GridCell) -> Result<Vec<Region2>> {
 
 /// How far from a multiple of 90 degrees (radians) an angle may be and still count as one.
 const QUARTER_TOL: f64 = 1e-12;
-/// Most steps of a lattice round the wall (the cells round it fit a `u32`, with room).
-const MAX_STEPS: f64 = 2_147_483_647.0;
 /// How far the search for the lattice's closing period looks, in steps each way.
 const PERIOD_SEARCH: i64 = 12;
 
@@ -61,7 +59,8 @@ fn wall_refused(e: KernelError) -> KernelError {
 /// The integer steps `(a, b)` with `a v1 + b v2 = (circumference, 0)`, where `v1`, `v2` are the
 /// lattice's steps: the centre differences of cells `(1, 0)` and `(0, 1)` from `(0, 0)` (for
 /// triangles `(2, 0)` and `(1, 1)`, which keep a cell's orientation), turned by the grid's angle.
-/// The anchor does not enter.
+/// The anchor does not enter. The steps are the planner's; solving them round the wall is the
+/// kernel's ([`solidcraft_kernel::wall_closing_steps`]).
 ///
 /// # Errors
 ///
@@ -74,19 +73,13 @@ pub fn closing_steps(spec: &CellGridSpec, circumference: f64) -> std::result::Re
         return Err(CellGridError::Parameter(format!("the wall's circumference must be a positive length up to {MAX_COORD} mm, not {c}")));
     }
     let (v1, v2) = wall_steps(spec)?;
-    let det = v1.x * v2.y - v1.y * v2.x;
-    if !(det.is_finite() && det != 0.0) {
-        return Err(CellGridError::Parameter("the lattice's steps are parallel".into()));
-    }
-    let a = c * v2.y / det;
-    let b = -c * v1.y / det;
-    if a.is_finite() && b.is_finite() && a.abs() <= MAX_STEPS && b.abs() <= MAX_STEPS {
-        let (ar, br) = (a.round(), b.round());
-        let rx = ar * v1.x + br * v2.x - c;
-        let ry = ar * v1.y + br * v2.y;
-        if (ar != 0.0 || br != 0.0) && rx.det_hypot(ry) <= 1e-9 * c {
-            return Ok((ar as i64, br as i64));
-        }
+    // the kernel's refusal (parallel steps) is a refused parameter in the planner's words
+    let words = |e: KernelError| match e {
+        KernelError::Invalid(words) => CellGridError::Parameter(words),
+        other => CellGridError::Parameter(other.to_string()),
+    };
+    if let Some([a, b]) = solidcraft_kernel::wall_closing_steps([v1.x, v1.y], [v2.x, v2.y], c).map_err(words)? {
+        return Ok((a, b));
     }
     Err(not_closing(spec, c, v1, v2))
 }

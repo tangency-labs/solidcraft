@@ -91,6 +91,11 @@ pub trait Regions: Backend {
     /// for a refused wall, a point that is not finite and a point on the axis.
     fn unroll_wall_point(&self, wall: &solidcore_record::cell_grid_wall::CylinderWall, p: [f64; 3]) -> Result<[f64; 2], Self::Error>;
 
+    /// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+    /// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do. An
+    /// error, in the kernel's words, when the steps are parallel.
+    fn wall_closing_steps(&self, v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>, Self::Error>;
+
     /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
     /// of side `size`) into the wall to `depth`: masters and their placements. The plan's `round`
     /// and `warnings` are the caller's; with no cells only the wall is checked. An error, in the

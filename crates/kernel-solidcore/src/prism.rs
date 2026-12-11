@@ -102,6 +102,14 @@ pub fn cylinder_wall(body: &Body, face: usize) -> Result<solidcore_record::cell_
     })
 }
 
+/// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
+/// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do.
+/// Parallel steps are [`KernelError::Invalid`] in the kernel's words. solidcore's
+/// ([`solidcore_ops::cylinder_wall::closing_steps`]).
+pub fn wall_closing_steps(v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>> {
+    crate::guard("wall closing steps", || solidcore_ops::cylinder_wall::closing_steps(v1, v2, circumference).map_err(KernelError::Invalid))
+}
+
 /// The point `p` on the unrolled `wall`: x the arc length from the wall's angle zero along its
 /// tangent, in `[0, 2 pi r)`, y the distance along the axis. A refused wall, a point that is not
 /// finite and a point on the axis are [`KernelError::Invalid`] in the kernel's words. solidcore's
