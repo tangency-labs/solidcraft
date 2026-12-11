@@ -6393,12 +6393,27 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
     }
-    for (name, point) in construction_points(app) {
+    // The red ring where a lost projection's source was is what the user sees of it: a click on
+    // it picks the projection's curve in the sketch being edited, so Delete can remove it (#27398).
+    // It is a point-like target, so it is measured with the construction points, within its ring.
+    let rings: Vec<(Hit, Vec3, f32)> = match crate::sketch_view::active_sketch(app) {
+        Some(active) if active_tool.is_none() && app.dialog.is_none() => active_lost_sources(app)
+            .into_iter()
+            .filter(|source| source.sketch == active)
+            .filter_map(|source| {
+                let hit = Hit::SketchCurve { sketch: active, id: source.curve?, straight: false, point: source.foot, ink_frame: None };
+                Some((hit, source.at, LOST_SOURCE_RING + 3.0))
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let construction = construction_points(app).into_iter().map(|(name, point)| (Hit::ConstructionPoint { name }, point, 8.0));
+    for (hit, point, reach) in construction.chain(rings) {
         if let Some(sp) = proj.to_screen(point) {
             let dd = sp.distance(pos);
             let rank = (dd, prefer_free);
-            if dd < 8.0 && best.wants(rank) {
-                best.offer(rank, Hit::ConstructionPoint { name });
+            if dd < reach && best.wants(rank) {
+                best.offer(rank, hit);
             }
         }
     }
@@ -6510,24 +6525,6 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A centreline of the Frame Member being made, before the curves (a line member's sketch line
     // lies under it); anything else the click would pick still wins (`dialogs_frame::tube_hover`).
     hits.extend(crate::dialogs_frame::tube_near(app, proj, pos));
-    // The red ring where a lost projection's source was is what the user sees of it: a click on
-    // it picks the projection's curve in the sketch being edited, so Delete can remove it (#27398).
-    if active_tool.is_none()
-        && app.dialog.is_none()
-        && let Some(active) = crate::sketch_view::active_sketch(app)
-    {
-        let ring = active_lost_sources(app)
-            .into_iter()
-            .filter(|source| source.sketch == active)
-            .filter_map(|source| {
-                let d = proj.to_screen(source.at)?.distance(pos);
-                let id = source.curve?;
-                (d <= LOST_SOURCE_RING + 3.0)
-                    .then_some((d, Hit::SketchCurve { sketch: active, id, straight: false, point: source.foot, ink_frame: None }))
-            })
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        hits.extend(ring.map(|(_, hit)| hit));
-    }
     let before_curves = hits.len();
     hits.extend(bestc.hits());
     for hit in best_straight.hits() {
