@@ -8135,7 +8135,8 @@ fn prism_at_tolerances(profile: &[Curve], brep_tol: f64, tol: f64) -> Body {
 /// because the arcs lie within the sum of the two edges' tolerances; the lens collapse proved
 /// them together only within the larger one and kept the lens, and the check refused the
 /// union ("Face has Coincident Edges"). The union is one valid solid of the two prisms'
-/// volumes added, with no face left on z = 1.
+/// volumes added, with no face left on z = 1. Arcs farther apart than the sum (the last
+/// case, 2e-4 against 8e-5) keep their lens: one face on z = 1, which the check accepts.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's own construction and closed form
 fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
@@ -8158,7 +8159,13 @@ fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
             },
         ]
     };
-    for (tol, gap) in [(4e-5, 5e-5), (8e-5, 6e-5), (8e-5, 8e-5)] {
+    // (edge tolerance, gap, faces left on z = 1)
+    for (tol, gap, lenses) in [
+        (4e-5, 5e-5, 0),
+        (8e-5, 6e-5, 0),
+        (8e-5, 8e-5, 0),
+        (4e-5, 2e-4, 1),
+    ] {
         // the ellipse x^2/a^2 + y^2/b^2 = 1 through (±c, c), its top b = r - gap
         let b = r - gap;
         let a = c / (1.0 - c * c / (b * b)).sqrt();
@@ -8201,7 +8208,8 @@ fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
             (v - want).abs() <= 1e-9 * want,
             "tol {tol}, gap {gap}: volume {v}, closed form {want}"
         );
-        // the upper prism covers the lower one's top but for the lens, which goes
+        // the upper prism covers the lower one's top but for the lens, which goes unless
+        // its arcs lie farther apart than the sum of their tolerances
         let (record, _) = joined.to_record().unwrap();
         let on_z1 = |p: [f64; 3]| (p[2] - 1.0).abs() <= 1e-12;
         let at_z1 = record
@@ -8212,7 +8220,7 @@ fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
                     origin,
                     u_axis,
                     v_axis,
-                } => on_z1(*origin) && u_axis[2] == 0.0 && v_axis[2] == 0.0,
+                } => on_z1(*origin) && u_axis[2].abs() <= 1e-12 && v_axis[2].abs() <= 1e-12,
                 Surface::PlaneThrough {
                     origin,
                     u_point,
@@ -8221,7 +8229,7 @@ fn prisms_on_a_plane_whose_arcs_lie_within_their_tolerances_sum_unite() {
                 _ => false,
             })
             .count();
-        assert_eq!(at_z1, 0, "tol {tol}, gap {gap}: faces on z = 1");
+        assert_eq!(at_z1, lenses, "tol {tol}, gap {gap}: faces on z = 1");
     }
 }
 
