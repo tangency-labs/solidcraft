@@ -8,7 +8,7 @@
 use serde_json::{Map, Value, json};
 use solidcraft_doc::joints::{Constraint, Fit, Joint, JointKind, JointOrigin, RefShape, Snap};
 
-use super::{CommandSpec, add_joint, joint_id, new_joint, origin_param, value};
+use super::{CommandSpec, add_joint, constraint_origin_param, joint_id, new_joint, value};
 use crate::params::{bad, bool_, str_};
 use crate::schema::joints::{CONSTRAINT_MESSAGE, CreateConstraintParams, EditConstraintParams, EditJointResult, JointAddedResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -199,7 +199,7 @@ pub(crate) fn combine_placement(s: &Session, p: &Value, target: &str, tools: &[S
             let r = item.get(key);
             let o = match r {
                 Some(r) if saved_reference(r) => saved_origin(s, r).map_err(|e| at(format!("`{key}`: {e}")))?,
-                r => origin_param(s, r, cmd).map_err(|e| at(e.to_string()))?,
+                r => constraint_origin_param(s, r, cmd).map_err(|e| at(e.to_string()))?,
             };
             // A reference on a body's face must be on the body it is named for: one picked on a
             // third body would place the tool against that body instead.
@@ -284,8 +284,8 @@ fn default_name(s: &Session, c: Constraint) -> String {
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.constraint.create";
     let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?;
-    let a = origin_param(s, p.get("a"), cmd)?;
-    let b = origin_param(s, p.get("b"), cmd)?;
+    let a = constraint_origin_param(s, p.get("a"), cmd)?;
+    let b = constraint_origin_param(s, p.get("b"), cmd)?;
     // The numbers are read before the references are checked, in the order the contract reads them.
     for (key, angle) in [("offset", false), ("angle", true)] {
         if let Some(v) = p.get(key) {

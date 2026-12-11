@@ -4857,7 +4857,10 @@ pub use reach::ball_values_from_rotation_vector;
 
 #[path = "joints_face.rs"]
 mod face;
-pub use face::{between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_end_at};
+pub use face::{
+    between_face_pick, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at, round_end_at,
+    round_ends_at,
+};
 #[path = "joints_relations.rs"]
 mod relations;
 

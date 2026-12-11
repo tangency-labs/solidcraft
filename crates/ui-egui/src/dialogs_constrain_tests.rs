@@ -531,3 +531,70 @@ fn a_remembered_rule_that_does_not_fit_the_picks_leaves_the_usual_rule() {
     shown(&mut h.app);
     assert_eq!(form(&mut h.app).rule, Some(Constraint::Flush));
 }
+
+/// Picking a 180° semicircular slot arc (on a blind slot floor, where the floor face normal points
+/// opposite the cylinder end axis) and a round hole in the Constrain dialog offers Concentric and
+/// applies cleanly without falling back to a static Point (#30846).
+#[test]
+fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
+    let mut s = solidcraft_engine_app::session();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("component.create", json!({"name": "Pegboard"}));
+    run("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
+    run("solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
+    run("component.activate", json!({"component": "root"}));
+    run("occurrence.ground", json!({"occurrence": "Pegboard:1", "grounded": true}));
+
+    run("component.create", json!({"name": "Lower"}));
+    run("solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [50, 20, 0]}));
+    run("sketch.create", json!({"plane": {"face": [51, 21, 10]}}));
+    run("sketch.slot.center_to_center", json!({"p0": [80, 40], "p1": [80, 50], "width": 8}));
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"distance": 4, "direction": "negative", "operation": "cut"}));
+    run("component.activate", json!({"component": "root"}));
+
+    let mut app = SolveApp::new(s, Services::default());
+    let round_edge_at = |app: &SolveApp, centre: Vec3| -> Sel {
+        let st = app.session.world_state().unwrap();
+        for b in &st.bodies {
+            let m = b.mesh();
+            for (i, e) in m.edges.iter().enumerate() {
+                if let Some(ec) = solidcraft_engine::kernel::edge_circle(&b.body, i)
+                    && (ec.center.x - centre.x).abs() < 1e-4
+                    && (ec.center.y - centre.y).abs() < 1e-4
+                    && (ec.center.z - centre.z).abs() < 1e-4
+                {
+                    let pt = e.get(e.len() / 2).copied().unwrap_or(ec.start);
+                    return Sel::Edge { body: b.name.clone(), index: i, point: pt };
+                }
+            }
+        }
+        panic!("no circular edge centred at {centre:?}");
+    };
+
+    let slot_arc = round_edge_at(&app, Vec3::new(80.0, 50.0, 6.0));
+    let hole_rim = round_edge_at(&app, Vec3::new(30.0, 30.0, 25.0));
+
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.pick(&app.session, slot_arc);
+    d.active = 1;
+    d.pick(&app.session, hole_rim);
+    app.dialog = Some(d);
+    shown(&mut app);
+    assert_eq!(form(&mut app).rule, Some(Constraint::Concentric));
+
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "assembly.constraint.create");
+    assert_eq!(cmds[0].1["type"], json!("concentric"));
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc.assembly.joints.len(), 1);
+    assert_eq!(app.session.doc.assembly.joints[0].constraint, Some(Constraint::Concentric));
+    let lower_occ = occ(&app, "Lower:1");
+    let t = joints::occurrence_world(&app.session.doc, lower_occ);
+    let aligned = solidcraft_engine::doc::apply_point(&t, Vec3::new(80.0, 50.0, 6.0));
+    assert!((aligned.x - 30.0).abs() < 1e-5 && (aligned.y - 30.0).abs() < 1e-5, "{aligned:?}");
+}

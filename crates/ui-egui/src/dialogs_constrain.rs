@@ -175,8 +175,9 @@ pub fn edit_constraint(app: &SolveApp, id: u64) -> Option<Dialog> {
 /// The two picks and their snaps.
 fn picks(app: &SolveApp, inputs: &[SelInput]) -> Option<[(Sel, SnapPt); 2]> {
     let pick = |i: usize| -> Option<(Sel, SnapPt)> {
-        let sel = inputs.get(i)?.items.first()?.clone();
-        let snap = picked_snap(app, &sel)?;
+        let input = inputs.get(i)?;
+        let sel = input.items.first()?.clone();
+        let snap = snap_in(app, input, &sel)?;
         Some((sel, snap))
     };
     Some([pick(0)?, pick(1)?])
