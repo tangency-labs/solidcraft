@@ -93,6 +93,58 @@ pub fn living_hinge_slot_region(slot: &HingeSlot, slot_width: f64) -> Region2 {
     hinge::slot_region(&hinge::convert::slot(slot), slot_width)
 }
 
+/// One flat face of a plate parallel to the sketch plane (design 6.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlateFace {
+    /// The face's regions in the plane's coordinates.
+    pub regions: Vec<Region2>,
+    /// Its level along the plane's normal (0 in the plane).
+    pub level: f64,
+    /// Whether its outward normal is the plane's normal.
+    pub up: bool,
+    /// Whether its level is within [`PlateOutline::tolerance`] of 0: the face lies in the plane.
+    pub in_plane: bool,
+}
+
+/// A plate's outline seen along a plane's normal (design 6.1): the union of its flat faces facing
+/// along the normal, with every flat face parallel to the plane and the faces not read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlateOutline {
+    /// The union of the regions of the faces facing along the normal: empty when there is none.
+    pub regions: Vec<Region2>,
+    /// The flat faces parallel to the plane, in the body's face order.
+    pub faces: Vec<PlateFace>,
+    /// Faces along the normal (walls).
+    pub walls: usize,
+    /// Faces neither parallel nor along the normal (a chamfer, a rounded edge): not read.
+    pub other: usize,
+    /// The tolerance the faces were read and united to (mm).
+    pub tolerance: f64,
+}
+
+/// The outline of the plate `body` seen along `plane`'s normal (design 6.1): its flat faces
+/// parallel to the plane read exactly ([`solidcraft_kernel::parallel_faces`]), and the union of
+/// those facing along the normal ([`solidcraft_kernel::planar_regions_boolean`], no boolean for
+/// one face). A face is `in_plane` when its level is within the read tolerance of 0.
+///
+/// # Errors
+/// The kernel's, for a mesh body, a body without size, a face not read exactly and a union that
+/// is refused.
+pub fn living_hinge_plate_outline(body: &solidcraft_kernel::Body, plane: &cad_values::Plane) -> Result<PlateOutline> {
+    let read = solidcraft_kernel::parallel_faces(body, plane)?;
+    let tolerance = read.tolerance;
+    let faces: Vec<PlateFace> =
+        read.faces.into_iter().map(|f| PlateFace { in_plane: f.level.abs() <= tolerance, regions: f.regions, level: f.level, up: f.up }).collect();
+    let mut regions: Option<Vec<Region2>> = None;
+    for f in faces.iter().filter(|f| f.up) {
+        regions = Some(match regions {
+            None => f.regions.clone(),
+            Some(acc) => solidcraft_kernel::planar_regions_boolean(&acc, &f.regions, solidcraft_kernel::BoolOp::Union, tolerance)?,
+        });
+    }
+    Ok(PlateOutline { regions: regions.unwrap_or_default(), faces, walls: read.walls, other: read.other, tolerance })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +186,59 @@ mod tests {
         let bad = SketchCell { pitch_x: f64::NAN, ..cell };
         let words = ops::plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err().to_string();
         assert_eq!(plan_sketch_cell_grid(&field, &bad, &spec).unwrap_err(), solidcraft_kernel::KernelError::Invalid(words));
+    }
+
+    /// Twice the signed area of a loop of lines (shoelace), for the plate tests.
+    fn line_area2(l: &Loop2) -> f64 {
+        l.segs
+            .iter()
+            .map(|s| match s {
+                cad_values::Seg2::Line { a, b } => a.x * b.y - b.x * a.y,
+                _ => panic!("a plate loop of lines only"),
+            })
+            .sum()
+    }
+
+    /// The plate of the plate tests: 40 x 20, 2 thick, its top in the XY plane.
+    fn plate() -> solidcraft_kernel::Body {
+        solidcraft_kernel::box_solid(cad_values::Vec3::new(0.0, 0.0, -2.0), cad_values::Vec3::new(40.0, 20.0, 0.0)).unwrap()
+    }
+
+    #[test]
+    fn plate_outline_of_a_plain_plate_is_its_top() {
+        let o = living_hinge_plate_outline(&plate(), &cad_values::Plane::XY).unwrap();
+        assert_eq!(o.faces.len(), 2);
+        assert_eq!((o.walls, o.other), (4, 0));
+        let top: Vec<_> = o.faces.iter().filter(|f| f.up).collect();
+        assert_eq!(top.len(), 1);
+        assert!(top[0].in_plane);
+        assert!(o.faces.iter().any(|f| !f.up && !f.in_plane));
+        assert_eq!(o.regions.len(), 1);
+        assert!(o.regions[0].holes.is_empty());
+        assert!((line_area2(&o.regions[0].outer) - 1600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plate_outline_of_a_recessed_plate_fills_the_recess() {
+        // the pocket x in [10, 30], y in [5, 15], from 1 below the top to 1 above it
+        let pocket = solidcraft_kernel::box_solid(cad_values::Vec3::new(10.0, 5.0, -1.0), cad_values::Vec3::new(30.0, 15.0, 1.0)).unwrap();
+        let body = solidcraft_kernel::boolean(&plate(), &pocket, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let o = living_hinge_plate_outline(&body, &cad_values::Plane::XY).unwrap();
+        let up: Vec<_> = o.faces.iter().filter(|f| f.up).collect();
+        assert_eq!(up.len(), 2, "the top and the recess floor");
+        assert_eq!(up.iter().filter(|f| f.in_plane).count(), 1);
+        assert_eq!(o.walls, 8);
+        assert_eq!(o.other, 0);
+        // the floor fills the top face's hole through their coincident edges
+        assert_eq!(o.regions.len(), 1);
+        assert!(o.regions[0].holes.is_empty());
+        assert!((line_area2(&o.regions[0].outer) - 1600.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn plate_outline_of_a_body_seen_edge_on_has_no_up_face() {
+        let o = living_hinge_plate_outline(&plate(), &cad_values::Plane::XZ).unwrap();
+        assert_eq!(o.faces.iter().filter(|f| f.up).count(), 1);
+        assert_eq!(o.regions.len(), 1);
     }
 }

@@ -901,6 +901,14 @@ pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> 
     refused("closest point")
 }
 
+/// `body`'s faces seen along `plane`'s normal.
+///
+/// # Errors
+/// Always, in the stub build: it reads no face.
+pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_api::ParallelFaces> {
+    refused("parallel faces")
+}
+
 /// The regions where `plane` cuts `body`.
 ///
 /// # Errors

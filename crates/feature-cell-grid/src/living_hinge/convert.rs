@@ -1,10 +1,10 @@
-//! The living hinge's record data and the kernel's, both ways, field for field: the spec goes to
-//! the kernel, the plan comes back (`crate::living_hinge`).
+//! The living hinge's record data and the planner's, both ways, field for field: the spec goes to
+//! the planner, the plan comes back (`crate::living_hinge`).
 
 use super::data::{HingeClip, HingeSlot, LivingHingePlan, LivingHingeSpec, SlotKind};
 use crate::living_hinge as k;
 
-/// A record clip as the kernel's.
+/// A record clip as the planner's.
 #[must_use]
 pub fn clip(c: HingeClip) -> k::HingeClip {
     match c {
@@ -24,7 +24,7 @@ pub fn record_clip(c: k::HingeClip) -> HingeClip {
     }
 }
 
-/// A record slot kind as the kernel's.
+/// A record slot kind as the planner's.
 #[must_use]
 pub fn kind(s: SlotKind) -> k::SlotKind {
     match s {
@@ -44,7 +44,7 @@ pub fn record_kind(s: k::SlotKind) -> SlotKind {
     }
 }
 
-/// A record spec as the kernel's.
+/// A record spec as the planner's.
 #[must_use]
 pub fn spec(s: &LivingHingeSpec) -> k::LivingHingeSpec {
     k::LivingHingeSpec {
@@ -70,7 +70,7 @@ pub fn record_spec(s: &k::LivingHingeSpec) -> LivingHingeSpec {
     }
 }
 
-/// A record slot as the kernel's.
+/// A record slot as the planner's.
 #[must_use]
 pub fn slot(s: &HingeSlot) -> k::HingeSlot {
     k::HingeSlot { row: s.row, index: s.index, v: s.v, a0: s.a0, a1: s.a1, kind: kind(s.kind), crossing: s.crossing }
@@ -82,7 +82,7 @@ pub fn record_slot(s: &k::HingeSlot) -> HingeSlot {
     HingeSlot { row: s.row, index: s.index, v: s.v, a0: s.a0, a1: s.a1, kind: record_kind(s.kind), crossing: s.crossing }
 }
 
-/// A record plan as the kernel's.
+/// A record plan as the planner's.
 #[must_use]
 pub fn plan(p: &LivingHingePlan) -> k::LivingHingePlan {
     k::LivingHingePlan { slots: p.slots.iter().map(slot).collect(), rows: p.rows, left_out: p.left_out, band_width: p.band_width }

@@ -1,7 +1,7 @@
 //! A living hinge as data: the parameters of staggered slots over a sketch area on a plate, and the
-//! plan the kernel returns (`solidcraft_features_cell_grid::living_hinge`): the slots in the hinge frame, the rows and
+//! plan the planner returns (`crate::living_hinge`): the slots in the hinge frame, the rows and
 //! the lattice slots left out. Plain data: the lattice, the edge rules and the report's sums are
-//! the kernel's.
+//! the planner's.
 use serde::{Deserialize, Serialize};
 
 /// What happens to slots the edges cross.
