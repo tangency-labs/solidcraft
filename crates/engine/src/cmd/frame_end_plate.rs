@@ -343,7 +343,8 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if args.face_plate.is_some() && mating.is_some() {
         return Err(bad(cmd, FACE_OR_MATING));
     }
-    let mut section = None;
+    // The first end fitted: its section sets the default plate.
+    let mut first: Option<end_plate::EndFrame> = None;
     // Each end fitted: its pick's index, the end, the number asked for, its side of the member.
     let mut fitted: Vec<(usize, End, Option<u32>, Vec3)> = Vec::new();
     let mut left_out = Vec::new();
@@ -375,14 +376,14 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
                 source.body_names.clear();
             }
         }
-        if section.is_none() {
-            section = Some(fr.section);
-            variant.get_or_insert(fr.variant);
+        if first.is_none() {
+            variant.get_or_insert(fr.variant.clone());
+            first = Some(fr);
         }
         super::sketch::face::capture_positions(s, &end.plane)?;
         fitted.push((index, end, pick.number, normal));
     }
-    let Some(variant) = variant.filter(|_| section.is_some()) else {
+    let Some(variant) = variant.filter(|_| first.is_some()) else {
         let first = left_out.into_iter().next().map_or_else(|| "no end takes a plate".into(), |l| l.reason);
         return Err(bad(cmd, first));
     };
@@ -412,9 +413,17 @@ fn end_plate_cmd(s: &mut Session, p: &Value) -> Result<Value> {
             edge_limit: pl.edge_limit.map(|v| v.0),
             chamfer: chamfers(pl.chamfer),
         },
-        // The section's bounding box and 20 mm all round.
+        // The section's bounding box and 20 mm all round: where the member meets the plate, 10
+        // thick, behind any face plate (#30889).
         None => {
-            let outline = section.as_ref().and_then(|s| s.first()).map(Vec::as_slice).unwrap_or_default();
+            let inward = !matches!(args.direction, Some(Direction::Outward));
+            let face_t = match &args.face_plate {
+                Some(fp) if inward => Some(s.doc.eval(&fp.thickness.0, Kind::Length).map_err(|e| bad(cmd, e.to_string()))?),
+                _ => None,
+            };
+            let direction = if inward { end_cap::Direction::Inward } else { end_cap::Direction::Outward };
+            let section = first.as_ref().map(|fr| fr.section_at(end_plate::back_depth(direction, 10.0, face_t))).unwrap_or_default();
+            let outline = section.first().map(Vec::as_slice).unwrap_or_default();
             let (lo, hi) = outline.iter().fold(([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]), |(lo, hi), q| {
                 ([lo[0].min(q[0]), lo[1].min(q[1])], [hi[0].max(q[0]), hi[1].max(q[1])])
             });
@@ -507,7 +516,9 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     let outer_z = if *direction == end_cap::Direction::Inward { 0.0 } else { stack };
     let bounds = fp.iter().fold([ep.x0, ep.y0, ep.x1, ep.y1], |b, p| [b[0].min(p.x0), b[1].min(p.y0), b[2].max(p.x1), b[3].max(p.y1)]);
     let beside = first.as_ref().map(|fr| end_plate_mating::beside(&s.doc, &before, f, fr, outer_z, bounds, stack)).unwrap_or_default();
-    let section = first.map(|fr| fr.section).unwrap_or_default();
+    // Where the member meets the end plate (#30889): behind the end face for inward plates.
+    let depth = end_plate::back_depth(*direction, ep.t, fp.as_ref().map(|p| p.t));
+    let section = first.map(|fr| fr.section_at(depth)).unwrap_or_default();
     // The bodies built, by their slots: 2·i is end i's plate, 2·i + 1 its face plate.
     let built: std::collections::BTreeMap<usize, String> = s
         .model
