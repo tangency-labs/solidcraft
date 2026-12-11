@@ -1984,6 +1984,19 @@ impl Dialog {
                 }
                 continue;
             }
+            // Parting Draft: a selected planar face is the parting plane (and its body the body),
+            // whether or not the design has other bodies.
+            if let (Kind::PartingDraft { .. }, Sel::Face { body, .. }) = (&d.kind, sel)
+                && d.inputs.first().is_some_and(|plane| plane.items.is_empty() && fits(plane.accept, sel))
+            {
+                if let Some(plane) = d.inputs.get_mut(0) {
+                    plane.items.push(sel.clone());
+                }
+                if let Some(target) = d.inputs.get_mut(1).filter(|target| target.items.is_empty()) {
+                    target.items.push(Sel::Body { name: body.to_string() });
+                }
+                continue;
+            }
             let as_body = match sel {
                 Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => Some(Sel::Body { name: body.to_string() }),
                 _ => None,
@@ -5128,6 +5141,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
         return keys.get(index).copied();
     }
     if matches!(d.kind, Kind::Mirror) && index == 1 {
+        return Some("plane");
+    }
+    if matches!(d.kind, Kind::PartingDraft { .. }) && index == 0 {
         return Some("plane");
     }
     if matches!(d.kind, Kind::Section { .. }) && index == 0 {
@@ -9929,8 +9945,14 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
         }
         Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
-            need(0, "the parting plane")?;
-            let plane = plane_value(s, sels(d, 0).first()).ok_or("the parting plane must be a plane or a planar face")?;
+            // An explicit plane kept from the feature being edited, until another is picked.
+            let plane = match d.extra.get("plane") {
+                Some(saved) => saved.clone(),
+                None => {
+                    need(0, "the parting plane")?;
+                    plane_value(s, sels(d, 0).first()).ok_or("the parting plane must be a plane or a planar face")?
+                }
+            };
             let mut p = json!({"plane": plane, "angle": angle, "method": if *enlarge { "enlarge" } else { "shrink" }});
             if let Some(body) = sels(d, 1).body_names().first() {
                 p["body"] = json!(body);
@@ -12957,14 +12979,22 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 pos_name: f.body_names.first().cloned().unwrap_or_default(),
                 neg_name: f.body_names.get(1).cloned().unwrap_or_default(),
             };
-            if let Some(inp) = d.inputs.get_mut(0) {
-                inp.items = plane_sel(s, plane).into_iter().collect();
-            }
+            // An explicit plane (one given by its origin and axes) is kept as it was until another
+            // plane is picked; it need not lie on a face.
+            refill_plane_input(s, &mut d, f.component, plane, 0, "plane");
             if let (Some(inp), Some(name)) = (d.inputs.get_mut(1), body) {
                 inp.items = vec![Sel::Body { name: name.0.clone() }];
             }
+            // Keep undrafted: each face found again by its name, so a face an upstream edit moved
+            // stays kept; by its point only when the name is gone.
             if let Some(inp) = d.inputs.get_mut(2) {
-                inp.items = exclude.iter().filter_map(|p| face_sel(s, p.0)).collect();
+                inp.items = exclude
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        f.face_names.get(i).and_then(|name| named_refill(s, f.kind.face_body(), name, p.0, false)).or_else(|| face_sel(s, p.0))
+                    })
+                    .collect();
             }
             d
         }

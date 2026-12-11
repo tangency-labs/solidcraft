@@ -2,6 +2,7 @@
 //! expected volume is integrated by hand from the cross-sections the method gives: at a height
 //! `h` from the parting plane a wall is `g − h·tan(angle)` out from where it was, `g` 0 for shrink
 //! and the taller side's height × tan(angle) for enlarge.
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -53,7 +54,7 @@ fn integrate(f: impl Fn(f64) -> f64, a: f64, b: f64) -> f64 {
 }
 
 fn t(deg: f64) -> f64 {
-    deg.to_radians().tan()
+    deg.to_radians().det_tan()
 }
 
 /// A 40 × 30 box from z = `z0` to `z1`.
@@ -183,7 +184,7 @@ fn rounds_along_the_pull_are_drafted_with_the_walls() {
     run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [-20, 15, 0], [20, -15, 0], [-20, -15, 0]], "radius": 5}));
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3}));
     let (v, ..) = measure(&mut s);
-    let a = |d: f64| section(d) - (4.0 - std::f64::consts::PI) * (5.0 + d).powi(2);
+    let a = |d: f64| section(d) - (4.0 - std::f64::consts::PI) * (5.0 + d).det_powi(2);
     let want = 2.0 * integrate(|h| a((15.0 - h) * k), 0.0, 15.0);
     assert!((v - want).abs() < 1e-3, "{v} against {want}");
 }
@@ -346,11 +347,12 @@ fn bad_parameters_are_refused() {
 fn a_face_that_already_has_the_draft_is_left_alone() {
     let mut s = block(0.0, 20.0);
     run(&mut s, "solid.draft", json!({"faces": [[20, 0, 10]], "angle": 5, "neutral": "XY"}));
-    let tapered = |s: &mut Session| faces(s, "Part").into_iter().filter(|f| f.1.is_some_and(|z| (z - t(5.0).atan().sin()).abs() < 1e-6)).count();
+    let tapered =
+        |s: &mut Session| faces(s, "Part").into_iter().filter(|f| f.1.is_some_and(|z| (z - t(5.0).det_atan().det_sin()).abs() < 1e-6)).count();
     assert_eq!(tapered(&mut s), 1, "one side leans 5°");
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
     assert_eq!(tapered(&mut s), 1, "it keeps its 5°");
-    let leaning_1 = faces(&mut s, "Part").into_iter().filter(|f| f.1.is_some_and(|z| (z - t(1.0).atan().sin()).abs() < 1e-6)).count();
+    let leaning_1 = faces(&mut s, "Part").into_iter().filter(|f| f.1.is_some_and(|z| (z - t(1.0).det_atan().det_sin()).abs() < 1e-6)).count();
     assert_eq!(leaning_1, 3, "the other three sides are drafted 1°");
 }
 
@@ -651,7 +653,7 @@ fn a_sketch_taper_gets_no_suppress_a_draft_advice() {
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Trapezoid"}));
     // sides lean in 0.5° going up (x shrinks 10·tan 0.5° over the 10 mm height; the sketch's
     // second axis is −Z)
-    let w = 20.0 - 10.0 * 0.5_f64.to_radians().tan();
+    let w = 20.0 - 10.0 * 0.5_f64.to_radians().det_tan();
     run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [w, -10], [-w, -10], [-20, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Wedge", "operation": "new"}));
@@ -722,7 +724,7 @@ fn a_side_within_the_threshold_of_square_is_refused_with_what_to_do() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Section"}));
     // sides widen 10·tan 0.005° over the 10 mm height (the sketch's second axis is −Z)
-    let w = 20.0 + 10.0 * 0.005_f64.to_radians().tan();
+    let w = 20.0 + 10.0 * 0.005_f64.to_radians().det_tan();
     run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [w, -10], [-w, -10], [-20, 0]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
@@ -762,7 +764,7 @@ fn enlarge_past_a_flush_tapered_wall_suggests_shrink() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 4, "center": [0, 0, 2], "body_name": "Plate"}));
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "WallSk"}));
-    let top = 20.0 - 25.0 * 3.0_f64.to_radians().tan();
+    let top = 20.0 - 25.0 * 3.0_f64.to_radians().det_tan();
     run(&mut s, "sketch.line", json!({"points": [[17, 4], [20, 4], [top, 29], [17, 29], [17, 4]]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 60, "direction": "symmetric", "operation": "join", "targets": ["Plate"], "name": "Wall"}));
@@ -830,4 +832,54 @@ fn a_keep_undrafted_pick_off_the_body_is_refused() {
     let mut s = block(0.0, 20.0);
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "exclude": [[100, 100, 100]]})).expect_err("refused").to_string();
     assert!(e.contains("no face") || e.contains("Keep undrafted") || e.contains("exclude"), "{e}");
+}
+
+/// The height that Enlarge grows the parting line by is the body's own reach along the parting
+/// normal, not its box's: the same block drafted on a plane square to the axes, and turned 30°
+/// about X with its parting plane turned with it, gives the same volume. Read from the box, the
+/// turned block's height came out larger and Enlarge oversized it.
+#[test]
+fn a_tilted_parting_plane_measures_the_body_along_its_normal() {
+    let volume = |s: &mut Session| measure(s).0;
+    let mut square = block(-10.0, 10.0);
+    run(&mut square, "solid.parting_draft", json!({"plane": "XY", "angle": 3}));
+    let mut turned = block(-10.0, 10.0);
+    run(&mut turned, "solid.move", json!({"bodies": ["Part"], "axis": [1, 0, 0], "angle": "30 deg"}));
+    let (sin, cos) = (30.0_f64.to_radians().det_sin(), 30.0_f64.to_radians().det_cos());
+    run(&mut turned, "solid.parting_draft", json!({"plane": {"origin": [0, 0, 0], "normal": [0, -sin, cos]}, "angle": 3}));
+    let (a, b) = (volume(&mut square), volume(&mut turned));
+    assert!((a - b).abs() < 1e-6 * a, "{a} vs {b}");
+}
+
+/// `exclude: []` is the same as no Keep undrafted at all, also under strict parameter checking.
+#[test]
+fn an_empty_keep_undrafted_list_is_accepted() {
+    for check in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
+        let mut s = block(-10.0, 10.0);
+        s.param_check = check;
+        let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "exclude": []}));
+        assert_eq!(listed(&r, "drafted").len(), 4, "{check:?}: {r}");
+    }
+}
+
+/// An edit that keeps the parting plane keeps the normal the feature was made with, so the
+/// sides keep their names when only the angle changes, even after the plane was reversed
+/// upstream.
+#[test]
+fn an_angle_edit_keeps_the_recorded_normal() {
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "split": true}));
+    let id = last_feature(&s);
+    let normal = |s: &Session| match s.doc.feature(id).map(|f| f.kind.clone()) {
+        Some(solidcraft_doc::FeatureKind::PartingDraft { normal, .. }) => normal,
+        other => panic!("{other:?}"),
+    };
+    // As if the feature had been made while the plane pointed the other way (reversed upstream
+    // since): the recorded normal is the opposite of the plane's normal now.
+    if let Some(solidcraft_doc::FeatureKind::PartingDraft { normal, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        *normal = solidcraft_doc::Dir(normal.0 * -1.0);
+    }
+    let recorded = normal(&s);
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.parting_draft", "params": {"plane": "XY", "angle": 5, "split": true}}));
+    assert_eq!(normal(&s), recorded, "an angle edit keeps the recorded normal");
 }

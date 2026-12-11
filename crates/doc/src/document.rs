@@ -5780,6 +5780,7 @@ impl FeatureKind {
             "ShellFeature" => "shell",
             "DomeFeature" => "dome",
             "DraftFeature" => "draft",
+            "PartingDraftFeature" => "parting_draft",
             "SplitBodyFeature" => "split",
             "SplitFaceFeature" => "split_face",
             "ConstructionAxis" => "construction_axis",

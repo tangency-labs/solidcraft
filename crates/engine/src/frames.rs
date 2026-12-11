@@ -1657,6 +1657,12 @@ fn map_local_with_input(
     };
     let mut m = Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
+    // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
+    // body's frame too.
+    let body = body.or_else(|| {
+        let state = s.model.state();
+        (id == "solid.parting_draft" && state.bodies.len() == 1).then(|| state.bodies.first().map(|b| b.name.clone())).flatten()
+    });
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
     // the old pick in that body's frame when the position is actually on a placed face.

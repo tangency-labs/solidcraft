@@ -239,21 +239,11 @@ fn face_role(b: &kernel::Body, k: usize, n: Vec3, plane: &Plane, on_plane: f64) 
     kernel::parting_draft::parting_role(kernel::face_surface(b, k), plane.origin, n, on_plane)
 }
 
-/// The lowest and highest height of `b` above `plane`, from its exact bounds' corners.
+/// The lowest and highest level of `b` along `plane`'s normal, measured from the plane: the
+/// kernel's exact reach of the body itself ([`kernel::levels_along`]), not of its box, so a
+/// plane at an angle to the axes reads the body's own height.
 fn heights(b: &kernel::Body, plane: &Plane) -> Result<(f64, f64)> {
-    let bb = b.exact_bounds()?;
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for i in 0..8 {
-        let c = Vec3::new(
-            if i & 1 == 0 { bb.min.x } else { bb.max.x },
-            if i & 2 == 0 { bb.min.y } else { bb.max.y },
-            if i & 4 == 0 { bb.min.z } else { bb.max.z },
-        );
-        let h = plane.height(c);
-        lo = lo.min(h);
-        hi = hi.max(h);
-    }
+    let [lo, hi] = kernel::levels_along(b, plane)?;
     Ok((lo, hi))
 }
 

@@ -2652,6 +2652,52 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     ));
 }
 
+/// Reopening a Parting Draft keeps what it was made with: a plane given by its origin and normal
+/// (inside the body, on no face) stays the plane, and a Keep undrafted wall that an upstream
+/// edit moved is still kept, found by its name rather than its old point. Changing only the
+/// angle then rebuilds.
+#[test]
+fn a_reopened_parting_draft_keeps_its_explicit_plane_and_moved_kept_wall() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10], "body_name": "Part"})).unwrap();
+    let block = h.app.session.doc.features.last().unwrap().id;
+    let plane = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    h.app.run("solid.parting_draft", json!({"plane": plane, "angle": 3, "exclude": [[20, 0, 0]]})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    // The +X wall moves from x = 20 to x = 24: its old point is now inside the block.
+    h.app.run("timeline.edit", json!({"feature": block, "set": {"length": "48"}})).unwrap();
+    let mut d = for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[2].items.len(), 1, "the moved wall is still kept: {:?}", d.inputs[2].items);
+    if let Kind::PartingDraft { angle, .. } = &mut d.kind {
+        *angle = "5 deg".into();
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (command, params) = &commands[0];
+    let sent = &params["params"]["plane"];
+    assert!(sent.get("origin").is_some(), "the explicit plane is sent as it was: {params}");
+    h.app.run(command, params.clone()).unwrap();
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// With several bodies, a planar face selected before starting Parting Draft is the parting
+/// plane, and its body is the body to draft.
+#[test]
+fn a_selected_face_is_the_parting_plane_when_there_are_several_bodies() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "B"})).unwrap();
+    let state = h.app.session.model.state();
+    let a = state.body("A").unwrap();
+    let point = Vec3::new(10.0, 10.0, 0.0);
+    let name = naming::face_name_at_body(a, point).unwrap();
+    let (index, _) = naming::face_on_body(a, &name, point).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "A".into(), index, point }];
+    let d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Face { .. }]), "{:?}", d.inputs[0].items);
+    assert_eq!(d.inputs[1].items, vec![Sel::Body { name: "A".into() }]);
+}
+
 /// The Offset Face dialog sends the body clicked where two bodies touch flush, so that body moves.
 #[test]
 fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {
