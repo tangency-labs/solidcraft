@@ -181,6 +181,145 @@ fn domes(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<(FaceId, DomeInset)>> {
     Ok(found)
 }
 
+/// How far apart two stored unit axes may turn and still count as parallel for
+/// [`crossing_bosses`]: the rounding of a unit vector's components, nothing more.
+const AXIS_PARALLEL: f64 = 1e-12;
+
+/// Not upstream (solidcraft#18284): the narrowest pair of crossing bosses of `b` whose insets
+/// by `wall` miss each other, as the first boss's face and the wall every thinner one of which
+/// keeps them crossing, `(r_a + r_b - d) / 2` (at that wall itself they only touch, so it is
+/// refused too: [`OffsetFailure::BossInsetsPart`]).
+///
+/// Two bosses qualify where their side faces, each on a cylinder with material inside it
+/// ([`boss_cylinder`]), share an edge that is reflex (neither tangent nor convex, as
+/// [`feature_from`] reads an edge), their axes are parallel ([`AXIS_PARALLEL`]) and `d` apart,
+/// and the cylinders cross (`|r_a - r_b| < d < r_a + r_b`). The edge is a line where the two
+/// sides cross, and its offset is where the two inset cylinders, of radii `r_a - wall` and
+/// `r_b - wall` on the same axes, meet. With `(r_a - wall) + (r_b - wall) <= d` they miss each
+/// other, or touch along one line only: the edge has no offset to mate, the mitred offset this
+/// kernel makes cannot be built, and the hollow it should give changes topology there (the
+/// void splits under the bosses' shared top), which the offset does not do. Insets that cross
+/// (`wall < (r_a + r_b - d) / 2`) are left to the offset; so is a pair with an inset of no
+/// radius, which is the inset's collapse.
+///
+/// Read only after a closed shell has been refused ([`shell_brep`]): it names the cause of a
+/// refusal, it never refuses a shell that builds. A query that fails counts as no such pair.
+fn crossing_bosses(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId, f64)>> {
+    match crossing_bosses_of(k, b, wall) {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        found => found,
+    }
+}
+
+/// [`crossing_bosses`], any failure of a query its own.
+fn crossing_bosses_of(k: &Kernel, b: &Brep, wall: f64) -> Result<Option<(FaceId, f64)>> {
+    if !(wall.is_finite() && wall > 0.0) {
+        return Ok(None);
+    }
+    let mut bosses = Vec::new();
+    for f in b.faces().ids().collect::<Vec<_>>() {
+        if let Some(c) = boss_cylinder(k, b, f)? {
+            bosses.push((f, c));
+        }
+    }
+    if bosses.len() < 2 {
+        return Ok(None);
+    }
+    // the convexity queries step off the edge on the faces, so they read a private copy
+    let mut probe = b.clone_standing_for_self()?;
+    let mut found: Option<(FaceId, f64)> = None;
+    for &(fa, (oa, za, ra)) in &bosses {
+        let outer = crate::topology::face::p2::outer_faceuse(&probe, fa)?;
+        for e in face_edges(&probe, fa)? {
+            let faces = edge::faces(&probe, e, None)?;
+            let [x, y] = faces.as_slice() else {
+                continue;
+            };
+            let fb = if *x == fa { *y } else { *x };
+            // each pair once, from its first face
+            if fb <= fa {
+                continue;
+            }
+            let Some(&(_, (ob, zb, rb))) = bosses.iter().find(|(g, _)| *g == fb) else {
+                continue;
+            };
+            if za.cross(zb).length() > AXIS_PARALLEL {
+                continue;
+            }
+            let apart = ob - oa;
+            let d = (apart - za * za.dot(apart)).length();
+            let (ia, ib) = (ra - wall, rb - wall);
+            let cross = d > (ra - rb).abs() && d < ra + rb;
+            if !(cross && ia > 0.0 && ib > 0.0) || ia + ib > d {
+                continue;
+            }
+            let mut on_a = None;
+            for u in edge::edgeuses(&probe, e, None, None)? {
+                if eu1::face(&probe, u)? == Some(fa) && eu1::faceuse(&probe, u)? == outer {
+                    on_a = Some(u);
+                }
+            }
+            let Some(eu) = on_a else {
+                continue;
+            };
+            if eu2::is_tangent_sector(k, &mut probe, eu, TANGENT_DEG, false, true)?
+                || eu2::is_convex_radial_sector(k, &mut probe, eu, 5, false, TANGENT_DEG)?
+            {
+                continue;
+            }
+            let largest = (ra + rb - d) / 2.0;
+            match found {
+                Some((_, l)) if l <= largest => {}
+                _ => found = Some((fa, largest)),
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Face `f`'s cylinder, as its origin, unit axis and radius, where `f` lies on a cylinder with
+/// the material inside it (a boss's side: its outward normal points away from the axis);
+/// `None` for any other face, a hole's side among them.
+fn boss_cylinder(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3, f64)>> {
+    use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+    use crate::nurbs::knots::Side;
+    let Some(surface) = b.face(f)?.surface.as_ref() else {
+        return Ok(None);
+    };
+    let SurfaceKind::Cone(c) = surface.kind() else {
+        return Ok(None);
+    };
+    if !c.is_cylinder() {
+        return Ok(None);
+    }
+    let pos = c.rev().position();
+    let Ok(axis) = pos.z_axis().unitize() else {
+        return Ok(None);
+    };
+    let (origin, radius) = (pos.origin(), c.base_radius());
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(None);
+    }
+    let Some(fu) = crate::topology::face::p2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
+    let at = surface.evaluate_point(k, uv)?;
+    let normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let normal = if b.faceuse(fu)?.orientation == OrientType::Same {
+        normal
+    } else {
+        normal * -1.0
+    };
+    let from_axis = at - origin;
+    let radial = from_axis - axis * axis.dot(from_axis);
+    if normal.dot(radial) <= 0.0 {
+        return Ok(None);
+    }
+    Ok(Some((origin, axis, radius)))
+}
+
 /// A set of faces reached across convex edges ([`feature_from`]).
 struct Reached {
     /// The faces, in id order.
@@ -607,17 +746,33 @@ pub fn shell_brep(
             }
         }
     }
-    match shell_brep_simple(k, b, options, open) {
-        Err(e)
-            if options.offset.distance < 0.0
-                && open.is_empty()
-                && refused_for_a_thin_feature(&e) =>
-        {
+    let closed_inward = options.offset.distance < 0.0 && open.is_empty();
+    let refused = match shell_brep_simple(k, b, options, open) {
+        Err(e) if closed_inward && refused_for_a_thin_feature(&e) => {
             match shell_taking_off_thin_features(k, b, options)? {
-                Some(made) => Ok(made),
-                None => Err(e),
+                Some(made) => return Ok(made),
+                None => e,
             }
         }
-        r => r,
+        Err(e) => e,
+        made => return made,
+    };
+    // (solidcraft#18284) a refusal where two crossing bosses' insets miss each other names
+    // that cause and the wall the shell must stay under, in place of what the unmated edge
+    // left (a body that is not a manifold solid, or an unbridged gap); the shell is refused
+    // either way
+    if closed_inward && !refused.is_unported_or_cancelled() {
+        if let Some((face, below)) = crossing_bosses(k, b, wall)? {
+            return Err(crate::error::Failure::new(
+                "offset::thin_features::shell_brep",
+                OffsetFailure::BossInsetsPart {
+                    face,
+                    distance: wall,
+                    below,
+                },
+            )
+            .into_error());
+        }
     }
+    Err(refused)
 }

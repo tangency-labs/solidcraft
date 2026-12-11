@@ -525,6 +525,103 @@ fn a_block_shells_to_its_closed_forms() {
     assert!(rel(volume(&b), 32.0 * 22.0 * 11.0 - ABC) < 1e-9);
 }
 
+/// solidcraft#18284: a 100 x 100 x 50 block at (-50, -50, 0) with two bosses r 10, h 20 on
+/// top at (20, -9) and (20, 9), whose sides cross, shelled closed by `t`. The bosses' insets,
+/// of radius 10 - t on the same axes 18 apart, cross while 2 (10 - t) > 18, below
+/// t = (10 + 10 - 18) / 2 = 1. Below it the shell builds: every face moved in by t, the
+/// cavity the block's (100 - 2t)^2 (50 - 2t) and, above it, the two inset discs' union U(10 - t)
+/// run 20 up into the bosses. The solid is the body, 100 * 100 * 50 + 20 U(10), less the
+/// cavity, with U(p) = 2 pi p^2 - (2 p^2 acos(9 / p) - 9 sqrt(p^2 - 81)) the area of two discs
+/// of radius p 18 apart (the lens between them counted once; U(9) = 2 pi 81, the discs
+/// touching). U(10) = 616.5733493424383, so the body is 512331.4669868488. At t = 0.5:
+/// U(9.5) = 562.9804629672441 and 99^2 * 49 = 480249, so 20822.85772750386; at t = 0.999:
+/// U(9.001) = 509.05075571547144 and 98.002^2 * 48.002, so 41120.426896531324. From t = 1 (the
+/// insets touch along a line) the edge where the sides cross has no offset and the shell is
+/// refused, saying the wall must be thinner than 1, at 1 and at every wall past it (it said
+/// the result was no manifold solid, or that a gap could not be bridged). The issue's hollow
+/// at 5, two separate columns under the bosses, 185189.874333259, needs the void split under
+/// the bosses' shared top, which the offset does not make.
+///
+/// A refusal for another cause under that wall keeps its own words: the same bosses on a
+/// block 1.5 thick, shelled by 0.75, whose top and bottom insets meet on one plane (#18239's
+/// refusal, the largest wall 0.75), while the bosses' insets of 9.25 still cross.
+#[test]
+fn crossing_bosses_shell_below_where_their_insets_part_and_name_that_wall_past_it() {
+    all_fixes();
+    let on = |height: f64| {
+        let block = make_box([-50.0, -50.0, 0.0], [100.0, 100.0, height]).unwrap();
+        let boss = |y: f64| make_cylinder([20.0, y, height], 10.0, 20.0).unwrap();
+        let b = crate::boolean::boolean(block, boss(-9.0), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        crate::boolean::boolean(b, boss(9.0), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let thin = on(1.5);
+    let e = shell(&thin, &order(&thin), &[], -0.75).unwrap_err();
+    assert!(
+        matches!(
+            &e,
+            Error::OffsetRefused {
+                why: crate::OffsetRefusal::WallsMeetAcross { largest, .. },
+                ..
+            } if *largest == 0.75
+        ),
+        "{e:?}"
+    );
+    assert!(!e.to_string().contains("bosses"), "{e}");
+    let body = || on(50.0);
+    // the union of two discs of radius p, 18 apart
+    let union = |p: f64| {
+        let half = 9.0;
+        2.0 * PI * p * p
+            - (2.0 * p * p * det::acos(half / p) - 2.0 * half * (p * p - half * half).sqrt())
+    };
+    let hollow = |t: f64| {
+        let side = 100.0 - 2.0 * t;
+        100.0 * 100.0 * 50.0 + 20.0 * union(10.0)
+            - side * side * (50.0 - 2.0 * t)
+            - 20.0 * union(10.0 - t)
+    };
+    // the hand values above
+    assert!(rel(union(10.0), 616.5733493424383) < 1e-12);
+    assert!(rel(union(9.5), 562.9804629672441) < 1e-12);
+    assert!(rel(union(9.0), 2.0 * PI * 81.0) < 1e-12);
+    assert!(rel(hollow(0.5), 20822.85772750386) < 1e-12);
+    assert!(rel(hollow(0.999), 41120.426896531324) < 1e-12);
+    for t in [0.5, 0.999] {
+        let b = body();
+        shell(&b, &order(&b), &[], -t).unwrap_or_else(|e| panic!("{t}: {e}"));
+        assert!(
+            rel(volume(&b), hollow(t)) < 1e-9,
+            "{t}: {} against {}",
+            volume(&b),
+            hollow(t)
+        );
+    }
+    for t in [1.0, 2.0, 4.0, 5.0, 9.0] {
+        let b = body();
+        let e = shell(&b, &order(&b), &[], -t).unwrap_err();
+        assert!(
+            matches!(
+                &e,
+                Error::OffsetRefused {
+                    why: crate::OffsetRefusal::BossInsetsPart { below, .. },
+                    ..
+                } if *below == 1.0
+            ),
+            "{t}: {e:?}"
+        );
+        let words = e.to_string();
+        assert!(
+            words.contains("a wall must be thinner than 1"),
+            "{t}: {words}"
+        );
+        assert!(!words.contains("largest wall that fits"), "{t}: {words}");
+    }
+}
+
 /// A shell keeps its rounds by their definitions. The shell's working copy is the body
 /// itself, definitions included, so a round's offset is the round of the moved radius on the
 /// offset supports (`Surface::create_offset_surface`, solidcore #2487), not a generic offset of

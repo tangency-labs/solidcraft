@@ -435,6 +435,11 @@ fn shell_refusal_cause(failure: &SmError) -> String {
                 "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)
             ),
+            Why::BossInsetsPart { below, .. } => format!(
+                "the wall parts the insets of two bosses whose sides cross, so the walls do not meet where the sides do; \
+                 a wall there must be thinner than {} mm",
+                mm(*below)
+            ),
             Why::LoopsCross { crossing } => format!("the outlines of a face's offset cross in a way the shell cannot resolve: {crossing}"),
             // the kernel's statement only in words: its own, never a cause read into it
             Why::Phrase { .. } => "the kernel cannot offset this body's faces into that wall".into(),

@@ -867,6 +867,10 @@ impl Error {
                 OffsetRefusal::PastSide { largest } => {
                     resize(*largest, Distance, Bound::AtMost, true, None)
                 }
+                // the crossing bosses' insets meet at every wall under `below`, never at it
+                OffsetRefusal::BossInsetsPart { below, .. } => {
+                    resize(*below, Wall, Bound::AtMost, false, None)
+                }
                 // a thread land first closes inside `limit`: a magnitude below its lower end keeps
                 // every land open (the refusal's own advice)
                 OffsetRefusal::SectionOrderLost { limit: [lo, _], .. } => {
@@ -998,6 +1002,15 @@ pub enum OffsetRefusal {
         distance: f64,
         /// The largest wall that fits.
         largest: f64,
+    },
+    /// An inward shell's wall at which the insets of two bosses whose sides cross miss each
+    /// other (solidcraft#18284): where the sides cross there is no edge of the offset left.
+    /// Every wall thinner than `below` keeps the insets crossing; `below` itself does not.
+    BossInsetsPart {
+        /// The wall asked for.
+        distance: f64,
+        /// The wall must be thinner than this.
+        below: f64,
     },
     /// Loops of the face's offset cross in a way the offset does not resolve: how.
     LoopsCross {
@@ -1171,6 +1184,11 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "the wall reaches half the width between two opposite faces of a boss; the \
                  largest wall that fits is {largest}"
+            ),
+            OffsetRefusal::BossInsetsPart { below, .. } => write!(
+                f,
+                "the wall parts the insets of two bosses whose sides cross, so there is no \
+                 offset where the sides meet; a wall must be thinner than {below}"
             ),
             OffsetRefusal::LoopsCross { crossing } => write!(
                 f,
