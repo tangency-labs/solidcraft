@@ -13,7 +13,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use solidcraft_engine::workshop::{self as catalog, Catalog, Filter, WorkshopHost};
-use solidcraft_ui_text::{format, tr};
+use solidcraft_ui_text::format;
 
 use super::HttpGet;
 use super::index::{self, Refusal};
@@ -428,7 +428,7 @@ pub(crate) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         app.workshop.browser.open = false;
         return false;
     }
-    ui_kit::search_field(ui, egui::Id::new("library_index_search"), &mut app.workshop.browser.query, tr!("parts_library.search"));
+    ui_kit::search_field(ui, ui.scope_id().with("library_index_search"), &mut app.workshop.browser.query, tr!("parts_library.search"));
     if ui_kit::button(ui, tr!("parts_library.refresh_index"), ui_kit::Button::Normal).clicked() {
         refresh(app);
     }
