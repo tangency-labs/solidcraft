@@ -251,6 +251,14 @@ fn only_a_removed_part_makes_a_crossing_for_the_break_marks() {
     expect_rail(marks_of(&frame, &map, &with(vec![chamfer])).unwrap(), "a chamfer");
     let split = vec![vec![line((0.0, 0.0), (200.0, 0.0))], vec![line((0.0, 20.0), (60.0, 20.0))], vec![line((60.0, 20.0), (200.0, 20.0))]];
     expect_rail(marks_of(&frame, &map, &split).unwrap(), "an edge split on the line");
+    // Second codex-sol pass: an edge ending 5e-8 mm beside a crossing is that crossing, and the
+    // bottom edge drawn with a step of under 1e-9 mm across x=60 still crosses it.
+    expect_rail(marks_of(&frame, &map, &with(vec![vec![line((50.0, 5e-8), (60.0, 5e-8))]])).unwrap(), "an end beside a crossing");
+    let across = vec![
+        vec![line((0.0, 0.0), (60.0 - 5e-10, 0.0)), line((60.0 - 5e-10, 0.0), (60.0 + 4.5e-10, 0.0)), line((60.0 + 4.5e-10, 0.0), (200.0, 0.0))],
+        vec![line((0.0, 20.0), (200.0, 20.0))],
+    ];
+    expect_rail(marks_of(&frame, &map, &across).unwrap(), "a tiny step across the line");
     // A whole circle starting on the line (centre x=60, y=10, radius 10, from the top): its right
     // half is removed, and both its crossings of x=60 are cut points, its start among them.
     let mut left = MAX_CUT_WORK;
@@ -292,10 +300,11 @@ fn too_short_steps_move_with_their_side() {
     let end = cut.runs[1].last().unwrap().end();
     assert!((start - at(0.0, 5.0)).length() < 1e-12, "{start:?}");
     assert!((end - (at(200.0 + 1e-9, 5.0) - Vec2::new(75.0, 0.0))).length() < 1e-9, "{end:?}");
-    // Each of the seven steps and each piece kept took work.
+    // Each of the seven steps and each of the eight pieces kept (the long step leaves one each
+    // side) took work.
     let before = left;
     stroke(&frame, &map, &path, 0.01, &mut left).unwrap();
-    assert!(before - left >= 2 * path.len(), "{before} {left}");
+    assert_eq!(before - left, 15);
     // A step that is not finite is refused, not dropped.
     let bad = [Seg2::Line { a: at(0.0, 5.0), b: Vec2::new(f64::NAN, 0.0) }];
     assert!(stroke(&frame, &map, &bad, 0.01, &mut left).is_err());

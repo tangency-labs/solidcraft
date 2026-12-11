@@ -62,24 +62,22 @@ pub fn line(frame: &Placement, map: &BreakMap, a: Vec2, b: Vec2) -> Result<Vec<[
         .map(|parts| parts.into_iter().map(|[a, b]| [a + by, b + by]).collect())
 }
 
-/// Whether model coordinate `coordinate` along the cut normal is on one of `map`'s break lines,
-/// to the roundoff the map allows a point there.
-fn on_a_line(map: &BreakMap, coordinate: f64, tolerance: f64) -> bool {
-    map.bands()
+/// Displayed where a removed part of a stroke meets a break line: an end of a removed part
+/// within [`ON_LINE_MM`] on paper of a break line (as near as the break marks take an end to be
+/// on one), moved as the line's kept side moves.
+fn cut_point(frame: &Placement, map: &BreakMap, model: Vec2) -> Result<Option<Vec2>> {
+    let reach = ON_LINE_MM / frame.factor;
+    let coordinate = model.dot(map.normal());
+    let nearest = map
+        .bands()
         .iter()
         .flat_map(|band| [band.start, band.end])
-        .any(|line| super::at_boundary(coordinate, line, tolerance))
-}
-
-/// Displayed where a removed part of a stroke meets a break line: each end of a removed
-/// part that is on a break line, from the side that is kept.
-fn cut_point(frame: &Placement, map: &BreakMap, model: Vec2) -> Result<Option<Vec2>> {
-    let tolerance = map.paper_tolerance / frame.factor;
-    let coordinate = model.dot(map.normal());
-    if !on_a_line(map, coordinate, tolerance) {
+        .min_by(|a, b| (coordinate - a).abs().total_cmp(&(coordinate - b).abs()));
+    let Some(line) = nearest.filter(|line| (coordinate - line).abs() <= reach) else {
         return Ok(None);
-    }
-    let Some(shift) = map.shift_at(coordinate) else {
+    };
+    // The line itself is on its kept side: a band's start below it, its end above.
+    let Some(shift) = map.shift_at(line) else {
         return Ok(None);
     };
     Ok(Some(map.translated(model, shift)? + frame.origin))
@@ -552,11 +550,16 @@ fn markers_where(
                 along.sort_by(f64::total_cmp);
                 along
             });
-            let cut_here = |along: f64| {
-                cuts.as_ref().is_none_or(|cuts| {
+            // Where an end at `along` crosses: the cut point it is at, so that other ends near
+            // the same cut are the same crossing; with no cut points, where it is.
+            let cut_here = |along: f64| match &cuts {
+                None => Some(along),
+                Some(cuts) => {
                     let from = cuts.partition_point(|&cut| cut < along - ON_LINE_MM);
-                    cuts.get(from).is_some_and(|&cut| cut <= along + ON_LINE_MM)
-                })
+                    cuts.get(from)
+                        .copied()
+                        .filter(|&cut| cut <= along + ON_LINE_MM)
+                }
             };
             let mut crossings = Vec::<f64>::with_capacity(2);
             for &[a, b] in parts {
@@ -578,10 +581,9 @@ fn markers_where(
                         if !continues {
                             continue;
                         }
-                        let along = local.dot(tangent);
-                        if !cut_here(along) {
+                        let Some(along) = cut_here(local.dot(tangent)) else {
                             continue;
-                        }
+                        };
                         if crossings.iter().all(|other| (along - other).abs() > 1e-9) {
                             if crossings.len() == 2 {
                                 return Err(Invalid(

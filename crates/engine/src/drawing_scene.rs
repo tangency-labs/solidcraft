@@ -1864,9 +1864,10 @@ fn cut_to_breaks(
     let mut items = Vec::new();
     let mut owners = Vec::new();
     let (mut retained, mut cut_points) = (Vec::new(), Vec::new());
-    // Bounds the work and what is kept; the record limit is the caller's, after the cut, so a
-    // view that its simplification brings under it draws as it validates.
+    // Bounds the work, and what is kept to a paper scene's records, so the simplification after
+    // the cut never starts on more than a view can hold.
     let mut left = view_break::MAX_CUT_WORK;
+    let mut kept_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
         let Item::Stroke { path, closed, width_mm, pattern } = item else {
             return Err("not supported yet: a broken view must contain only strokes".into());
@@ -1880,6 +1881,10 @@ fn cut_to_breaks(
         }
         let closed = *closed && cut.ends_at_start;
         for run in cut.runs {
+            kept_segments = kept_segments.saturating_add(run.len());
+            if kept_segments > MAX_RECORDS {
+                return Err(format!("a broken view has more than {MAX_RECORDS} retained segments"));
+            }
             items.push(Item::Stroke { path: run, closed, width_mm: *width_mm, pattern: pattern.clone() });
             owners.push(drew.get(at).copied().flatten());
         }
