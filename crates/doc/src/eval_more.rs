@@ -3778,8 +3778,12 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 Some(e) => val(vals, e, Kind::Angle)?,
                 None => rule(&target)?.map_or(0.0, |r| r.draft),
             };
+            // A root fillet of 0 is none; any other is a size like the boss's others.
             let rf = match fillet {
-                Some(e) => len(e)?.max(0.0),
+                Some(e) => {
+                    let r = len(e)?;
+                    if r == 0.0 { 0.0 } else { plastic_size("boss", "fillet", r)? }
+                }
                 None => 0.0,
             };
             let r_top = r0 - h * dr.det_tan();
@@ -3817,6 +3821,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     None => 0.0,
                 };
                 let hr = h - off;
+                // Half the post's radius at the face, inside the post all the way up unless a
+                // draft narrows it past that: then half its radius at the top, where it is
+                // narrowest. (Further in, a rib wider than the post would add to its end.)
+                let inner = if r_top < 0.5 * r0 { 0.5 * r_top } else { 0.5 * r0 };
                 if n > 0.0 {
                     plastic_size("boss", "rib_thickness", t)?;
                     plastic_size("boss", "rib_length", l)?;
@@ -3834,10 +3842,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     let rp = Plane::new(position.0, u, v).ok_or_else(|| DocError::Invalid("rib frame".into()))?;
                     let rect = Region2 {
                         outer: Loop2::polygon(&[
-                            Vec2::new(r0 * 0.5, -t / 2.0),
+                            Vec2::new(inner, -t / 2.0),
                             Vec2::new(r0 + l, -t / 2.0),
                             Vec2::new(r0 + l, t / 2.0),
-                            Vec2::new(r0 * 0.5, t / 2.0),
+                            Vec2::new(inner, t / 2.0),
                         ]),
                         holes: Vec::new(),
                     };
@@ -3862,7 +3870,10 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                     Some(e) => plastic_size("boss", "hole_depth", len(e)?)?,
                     None => h,
                 };
-                if !(rh > 0.0 && rh < r_top && depth > 0.0) {
+                // The post's radius at the hole's bottom: a flared post (a negative draft) is
+                // narrowest there, not at its top.
+                let bottom = r0 + (r_top - r0) * (h - depth).max(0.0) / h;
+                if !(rh > 0.0 && rh < r_top && rh < bottom && depth > 0.0) {
                     return Err(DocError::Invalid("the boss hole must fit inside the boss".into()));
                 }
                 let hp = Plane::new(position.0, x, z.cross(x)).ok_or_else(|| DocError::Invalid("hole frame".into()))?;

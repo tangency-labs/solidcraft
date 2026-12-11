@@ -269,8 +269,6 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             let t = a.cross(radial0);
             let tangent0 = if t.dot(reading) >= 0.0 { t } else { -t };
             let (u0, z0) = ((plane.origin - o).dot(tangent0), (plane.origin - o).dot(a));
-            // Through the ring near the region, short of its far side.
-            let pad = ((d + overlap) * 2.5 + 2.0).min(r);
             let angles: Vec<_> = wall.iter().map(|f| wall_angles(body, *f, o, a, radial0, tangent0)).collect();
             let tau = std::f64::consts::TAU;
             // A sketch point's angle about the axis and height along it, as the wall lays it out.
@@ -296,7 +294,12 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                     .iter()
                     .fold((c, c), |(l, h), p| (Vec2::new(l.x.min(p.x), l.y.min(p.y)), Vec2::new(h.x.max(p.x), h.y.max(p.y))));
                 let corners = [lo2, Vec2::new(hi2.x, lo2.y), hi2, Vec2::new(lo2.x, hi2.y)];
-                if !on_wall((theta, height)) || !corners.into_iter().all(|p| on_wall(laid(p))) {
+                // The prism runs square to the wall at the centroid, so a point `s` round it lands
+                // at the angle asin(s / r), not s / r. Where the depth goes towards the axis, a
+                // point past the ring's inner circle misses the cap or floor.
+                let reach = if convex == (depth > 0.0) { 1.0 } else { r_in / r };
+                let lands = |(t, h): (f64, f64)| (t - theta).abs() <= reach && on_wall((theta + (t - theta).det_asin(), h));
+                if !on_wall((theta, height)) || !corners.into_iter().all(|p| lands(laid(p))) {
                     return Err(refuse(NOT_FITTING));
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();
@@ -305,6 +308,10 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let (x, y) = if along_axis { (a * kx.signum(), tangent) } else { (tangent, a * ky.signum()) };
                 // The region keeps its sketch coordinates: the frame's origin sits so its centroid lands on the wall.
                 let Some(local) = Plane::new(at_c - x * c.x - y * c.y, x, y) else { continue };
+                // Through the ring under the whole region, where its inside falls `sag` away from the
+                // region's tangent plane at its widest, short of the ring's far side.
+                let w = cad_geom::cylinder::region_half_width([c.x, c.y], [lo2.x, lo2.y], [hi2.x, hi2.y], along_axis);
+                let pad = cad_geom::cylinder::ring_pad(r, r_in, w, d + overlap, overlap);
                 prisms.extend(solidcraft_kernel::extrude(&local, std::slice::from_ref(reg), -pad, pad)?);
             }
             slab
@@ -2524,13 +2531,16 @@ fn split_single(l: &NumberedLoop) -> NumberedLoop {
     }
 }
 
-/// The unit normal of a planar ring of points, along its turning (right-hand rule).
+/// The unit normal of a planar ring of points, along its turning (right-hand rule). The sum runs
+/// about the ring's first point, not the origin: far from the origin, products of whole
+/// coordinates would round away a small wall's area and tilt its normal.
 fn newell(ring: &[Vec3]) -> Option<Vec3> {
     let n = ring.len();
+    let o = *ring.first()?;
     let mut s = Vec3::ZERO;
     for i in 0..n {
         let (a, b) = (*ring.get(i)?, *ring.get((i + 1) % n)?);
-        s += a.cross(b);
+        s += (a - o).cross(b - o);
     }
     s.normalized()
 }
@@ -3141,6 +3151,34 @@ mod tests {
         }
     }
 
+    /// A small wrapped rectangle on a cylinder far from the origin builds as it does at the
+    /// origin: its side walls stay square to the axis or along it, and it adds the same volume.
+    #[test]
+    fn a_small_wrap_far_from_the_origin_builds_as_at_the_origin() {
+        let small =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(-0.1, 7.), Vec2::new(0.1, 7.), Vec2::new(0.1, 7.3), Vec2::new(-0.1, 7.3)]), holes: vec![] };
+        let change = |d: f64, depth: f64| {
+            let o = Vec3::new(d, d, d);
+            let body = solidcraft_kernel::cylinder(o, Vec3::Z, 10., 20.).unwrap();
+            let plane = Plane::new(o + Vec3::Y * 10., -Vec3::X, Vec3::Z).unwrap();
+            let result = emboss_cylinder(&body, &plane, std::slice::from_ref(&small), depth).unwrap_or_else(|e| panic!("{d:e}, depth {depth}: {e}"));
+            assert!(result.validity().is_empty(), "{d:e}, depth {depth}");
+            for f in 0..result.face_count() {
+                if let Some(Surf::Plane { n, .. }) = face_surf(&result, f) {
+                    assert!(n.z.abs() < 1e-12 || n.z.abs() > 1. - 1e-12, "{d:e}, depth {depth}: wall normal {n:?}");
+                }
+            }
+            volume(&result) - volume(&body)
+        };
+        for depth in [0.1, -0.1] {
+            let near = change(0., depth);
+            for d in [1e5, 1e6, 1e7] {
+                let far = change(d, depth);
+                assert!((far - near).abs() < 1e-6 * near.abs(), "{d:e}, depth {depth}: {far} vs {near}");
+            }
+        }
+    }
+
     #[test]
     fn wrapped_holes_and_concave_profiles_preserve_material_on_rotated_axes() {
         let origin = Vec3::new(123.0, -456.0, 789.0);
@@ -3380,6 +3418,44 @@ mod tests {
         let past =
             Region2 { outer: Loop2::polygon(&[Vec2::new(20., -3.), Vec2::new(26., -3.), Vec2::new(26., 3.), Vec2::new(20., 3.)]), holes: vec![] };
         let e = emboss_project_face(&trough, inner, at, &sketch, &[past], -1.).unwrap_err();
+        assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
+        // Laid from 1 to 23 round it, its arc fits, but projected square to the wall at 12 its far
+        // end lands at 12 / 15 + asin(11 / 15) = 1.62 rad, past the edge at π / 2.
+        let wide =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(1., -3.), Vec2::new(23., -3.), Vec2::new(23., 3.), Vec2::new(1., 3.)]), holes: vec![] };
+        let e = emboss_project_face(&trough, inner, at, &sketch, &[wide], 1.).unwrap_err();
+        assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
+    }
+
+    /// solidcore#3431: a rectangle `2 w` wide and 4 tall on a plane tangent to a radius-30 wall,
+    /// embossed `d` deep, keeps its straight ends however far the wall falls from the plane at
+    /// them (7.6 at w = 20). The added section is ∫ (√((30 + d)² − y²) − √(30² − y²)) dy over
+    /// |y| ≤ w, 4 tall.
+    #[test]
+    fn a_projected_emboss_reaches_the_wall_at_a_wide_profiles_ends() {
+        let cyl = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 30., 20.).unwrap();
+        let wall = face_where(&cyl, |s| matches!(s, Surf::Cylinder { convex: true, .. }));
+        let sketch = Plane::new(Vec3::new(30., 0., 10.), Vec3::Y, Vec3::Z).unwrap();
+        let quarter = |r: f64, y: f64| 0.5 * (y * (r * r - y * y).sqrt() + r * r * (y / r).det_asin());
+        for (w, d) in [(20., 0.5), (2., 0.5), (20., 3.), (25., -3.)] {
+            let rect =
+                Region2 { outer: Loop2::polygon(&[Vec2::new(-w, -2.), Vec2::new(w, -2.), Vec2::new(w, 2.), Vec2::new(-w, 2.)]), holes: vec![] };
+            let want = 4. * 2. * (quarter(30. + d, w) - quarter(30., w));
+            let result = emboss_project_face(&cyl, wall, Vec3::new(30., 0., 10.), &sketch, &[rect], d).unwrap();
+            let added = volume(&result) - volume(&cyl);
+            assert!((added - want).abs() < 1e-4 * want.abs(), "w {w}, d {d}: added {added}, want {want}");
+        }
+        // 58 wide and 10 deep, past the ring's inner circle (r 28) on the overlap side: it builds.
+        let (w, d) = (29., 10.);
+        let rect = Region2 { outer: Loop2::polygon(&[Vec2::new(-w, -2.), Vec2::new(w, -2.), Vec2::new(w, 2.), Vec2::new(-w, 2.)]), holes: vec![] };
+        let want = 4. * 2. * (quarter(30. + d, w) - quarter(30., w));
+        let result = emboss_project_face(&cyl, wall, Vec3::new(30., 0., 10.), &sketch, &[rect], d).unwrap();
+        let added = volume(&result) - volume(&cyl);
+        assert!((added - want).abs() < 1e-4 * want, "w {w}, d {d}: added {added}, want {want}");
+        // 70 wide, its ends would pass the wall: refused, not cut short.
+        let wide =
+            Region2 { outer: Loop2::polygon(&[Vec2::new(-35., -2.), Vec2::new(35., -2.), Vec2::new(35., 2.), Vec2::new(-35., 2.)]), holes: vec![] };
+        let e = emboss_project_face(&cyl, wall, Vec3::new(30., 0., 10.), &sketch, &[wide], 0.5).unwrap_err();
         assert!(e.to_string().contains("not fitting the selected target face"), "{e}");
     }
 
