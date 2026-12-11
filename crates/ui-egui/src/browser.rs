@@ -3924,7 +3924,9 @@ fn set_visible(app: &mut SolveApp, folder: &str, items: &[&Entry], on: bool) {
                 }
             }
             _ => {
-                let _ = app.run("browser.visibility", json!({ "items": [e.label], "visible": on }));
+                // A construction item goes by its feature id: its name may also be a body's (#28152).
+                let item = e.key.parse::<u64>().map_or_else(|_| json!(e.label), |id| json!(id));
+                let _ = app.run("browser.visibility", json!({ "items": [item], "visible": on }));
             }
         }
     }
@@ -4493,6 +4495,11 @@ fn entry_row(
         && let Thing::Plane(name) = &e.thing
     {
         acts.hover_plane = Some(name.clone());
+        // Its feature too, as an axis or point row names its own: the view draws a hidden plane
+        // for this row only, not for another of the same name (#30340).
+        if let Ok(id) = e.key.parse() {
+            acts.hover_feature = Some(id);
+        }
     }
     if r.hovered
         && let Thing::Sketch(id) = &e.thing
