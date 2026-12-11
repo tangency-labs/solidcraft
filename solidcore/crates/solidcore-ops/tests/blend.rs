@@ -17208,13 +17208,26 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
 fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
     all_fixes();
     let rims: [(&str, Body, f64); 3] = [
-        ("cylinder rim", make_cylinder([0.0; 3], 11.0, 17.0).unwrap(), 11.0),
-        ("narrowing cone rim", make_cone([0.0; 3], 10.0, 5.0, 15.0).unwrap(), 10.0),
-        ("widening cone rim", make_cone([0.0; 3], 10.0, 15.0, 15.0).unwrap(), 10.0),
+        (
+            "cylinder rim",
+            make_cylinder([0.0; 3], 11.0, 17.0).unwrap(),
+            11.0,
+        ),
+        (
+            "narrowing cone rim",
+            make_cone([0.0; 3], 10.0, 5.0, 15.0).unwrap(),
+            10.0,
+        ),
+        (
+            "widening cone rim",
+            make_cone([0.0; 3], 10.0, 15.0, 15.0).unwrap(),
+            10.0,
+        ),
     ];
     for (name, body, radius) in rims {
         let edge = edge_at(&body, [0.0, radius, 0.0]);
-        fillet_two_distances(&body, &[edge], [2.0, 1.0], false).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        fillet_two_distances(&body, &[edge], [2.0, 1.0], false)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let (_, made) = kernel_copy(&body);
         let blends: Vec<(&'static str, bool)> = made
             .face_list()
@@ -17225,7 +17238,10 @@ fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
             .collect();
         eprintln!("{name}: blend faces {blends:?}");
         assert_eq!(blends.len(), 1, "{name}: one fillet face, {blends:?}");
-        assert!(blends.iter().all(|(_, defined)| !defined), "{name}: the conic face has no stored definition yet, {blends:?}");
+        assert!(
+            blends.iter().all(|(_, defined)| !defined),
+            "{name}: the conic face has no stored definition yet, {blends:?}"
+        );
     }
 }
 
