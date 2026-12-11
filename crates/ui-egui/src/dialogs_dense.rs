@@ -216,9 +216,15 @@ fn fillet_corner_tip(levels: solidcraft_panel_layout::continuity::Levels) -> Str
 }
 
 /// What `solid.fillet` does with a radius too large for the faces beside an edge (`fit`): stop
-/// and say so (the default), round every edge with the largest radius that fits, or keep the
-/// radius and narrow it only where the faces run out.
-const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
+/// and say so (the default), round every edge with the largest radius that fits, keep the
+/// radius and narrow it only where the faces run out, or end a round past a low wall on the
+/// wall's top edge.
+const FILLET_FITS: [(&str, &str); 4] = [
+    ("ui.fillet_fit_exact", "exact"),
+    ("ui.fillet_fit_reduce", "reduce"),
+    ("ui.fillet_fit_taper", "taper"),
+    ("ui.fillet_fit_keep_edge", "keep_edge"),
+];
 
 /// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
 /// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
@@ -228,10 +234,10 @@ const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.f
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
 /// crates/engine/src/cmd/features.rs):
 ///
-/// | Type          | Face limits (`fit`)     | Corners (`corner`)                  | Setback (`setbacks`) | Turns (`turn`)                                  |
-/// |---------------|-------------------------|-------------------------------------|----------------------|-------------------------------------------------|
-/// | Constant      | exact, reduce or taper  | tangent; curvature with exact only  | with curvature only  | auto (not sent), mitre; swept without taper, g2 |
-/// | any other     | exact (not sent)        | tangent (not sent)                  | none                 | auto (not sent)                                 |
+/// | Type          | Face limits (`fit`)               | Corners (`corner`)                  | Setback (`setbacks`) | Turns (`turn`)                                  |
+/// |---------------|-----------------------------------|-------------------------------------|----------------------|-------------------------------------------------|
+/// | Constant      | exact, reduce, taper or keep_edge | tangent; curvature with exact only  | with curvature only  | auto (not sent), mitre; swept without taper, g2 |
+/// | any other     | exact (not sent)                  | tangent (not sent)                  | none                 | auto (not sent)                                 |
 ///
 /// Fit controls whether the optional corner treatment applies. The active corner treatment
 /// and fit control whether turns apply. Inactive choices remain in the editor draft and are
@@ -345,7 +351,8 @@ fn fillet_corner_rows(
 
 /// A Constant radius fillet's "Face limits" row (`fit`), with the radius a reduced fillet used.
 fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
-    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, tr!("ui.fillet_fit_tip"));
+    let tip = format!("{}\n{}", tr!("ui.fillet_fit_tip"), tr!("ui.fillet_fit_keep_edge_tip"));
+    let fit = fillet_choice(host, extra, "fi_fit", "ui.fillet_fit", "fit", &FILLET_FITS, &tip);
     if fit == 1
         && let Some((lo, hi)) = app.preview.applied
     {

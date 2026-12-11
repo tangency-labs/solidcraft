@@ -1,0 +1,1 @@
+blend: a round past a wall lower than its contact line carries the wall on and grows its top in the top's plane to meet the round, or square to the wall where that plane misses the round; 0.54.0 carried on only some of these walls, square to the wall (#27370)

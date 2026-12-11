@@ -1,0 +1,70 @@
+{
+  "en": {
+    "ui.fillet_fit_keep_edge": "Keep top edge",
+    "ui.fillet_fit_keep_edge_tip": "Keep top edge: a concave edge whose wall is lower than the radius is rounded by a round tangent to the floor only, ending on the wall's top edge, so the top face and its edge stay as they are. Other edges are rounded as usual."
+  },
+  "ar": {
+    "ui.fillet_fit_keep_edge": "إبقاء الحافة العلوية",
+    "ui.fillet_fit_keep_edge_tip": "إبقاء الحافة العلوية: الحافة المقعرة التي يكون جدارها أخفض من نصف القطر تُدوَّر بتدوير مماسّ للأرضية فقط وينتهي عند الحافة العلوية للجدار، فيبقى الوجه العلوي وحافته كما هما. أما الحواف الأخرى فتُدوَّر كالمعتاد."
+  },
+  "ca": {
+    "ui.fillet_fit_keep_edge": "Mantén l'aresta superior",
+    "ui.fillet_fit_keep_edge_tip": "Manté l'aresta superior: una aresta còncava el mur de la qual és més baix que el radi s'arrodoneix amb una rodona tangent només al sòl, acabant a l'aresta superior del mur, de manera que la cara superior i la seva aresta romanen com estaven. Les altres arestes s'arrodoneixen com d'usu."
+  },
+  "cs": {
+    "ui.fillet_fit_keep_edge": "Ponechat horní hranu",
+    "ui.fillet_fit_keep_edge_tip": "Ponechat horní hranu: vydutá hrana, jejíž stěna je nižší než poloměr, se zaoblí zaoblením tečným jen k podlaze, které končí na horní hraně stěny, takže horní plocha i její hrana zůstanou beze změny. Ostatní hrany se zaoblí jako obvykle."
+  },
+  "da": {
+    "ui.fillet_fit_keep_edge": "Behold overkant",
+    "ui.fillet_fit_keep_edge_tip": "Behold overkant: En konkav kant, hvis væg er lavere end radius, afrundes med en afrunding, der kun er tangent til bunden og slutter ved væggens overkant. Topfladen og dens kant bevares dermed. Andre kanter afrundes som normalt."
+  },
+  "de": {
+    "ui.fillet_fit_keep_edge": "Oberkante behalten",
+    "ui.fillet_fit_keep_edge_tip": "Oberkante behalten: Eine konkave Kante, deren Wand niedriger als der Radius ist, wird mit einer nur zum Boden tangentialen Rundung verrundet, die an der Oberkante der Wand endet. Die Deckfläche und ihre Kante bleiben unverändert. Andere Kanten werden wie üblich verrundet."
+  },
+  "es": {
+    "ui.fillet_fit_keep_edge": "Conservar la arista superior",
+    "ui.fillet_fit_keep_edge_tip": "Conservar la arista superior: una arista cóncava cuya pared es más baja que el radio se redondea con un redondeo tangente solo al suelo, que termina en la arista superior de la pared, de modo que la cara superior y su arista quedan como están. Las demás aristas se redondean como siempre."
+  },
+  "fr": {
+    "ui.fillet_fit_keep_edge": "Garder l’arête supérieure",
+    "ui.fillet_fit_keep_edge_tip": "Garder l’arête supérieure : une arête concave dont la paroi est plus basse que le rayon est arrondie par un congé tangent au fond seulement, qui s’arrête sur l’arête supérieure de la paroi, de sorte que la face supérieure et son arête restent intactes. Les autres arêtes sont arrondies normalement."
+  },
+  "he": {
+    "ui.fillet_fit_keep_edge": "שמירת הקצה העליון",
+    "ui.fillet_fit_keep_edge_tip": "שמירת הקצה העליון: קצה קעור שהקיר שלו נמוך מהרדיוס מעוגל בעיגול משיק לרצפה בלבד, שמסתיים בקצה העליון של הקיר, כך שהפן העליון וקצהו נשארים כפי שהם. קצוות אחרים מעוגלים כרגיל."
+  },
+  "it": {
+    "ui.fillet_fit_keep_edge": "Mantieni lo spigolo superiore",
+    "ui.fillet_fit_keep_edge_tip": "Mantieni lo spigolo superiore: uno spigolo concavo la cui parete è più bassa del raggio viene arrotondato con un raccordo tangente solo al fondo, che termina sullo spigolo superiore della parete, così la faccia superiore e il suo spigolo restano come sono. Gli altri spigoli vengono arrotondati come al solito."
+  },
+  "ja": {
+    "ui.fillet_fit_keep_edge": "上端を残す",
+    "ui.fillet_fit_keep_edge_tip": "上端を残す: 壁が半径より低い凹んだエッジを、床にだけ接する丸めで丸め、壁の上端で終わらせます。上面とその縁はそのまま残ります。ほかのエッジは通常どおり丸めます。"
+  },
+  "ka": {
+    "ui.fillet_fit_keep_edge": "ზედა წიბოს შენარჩუნება",
+    "ui.fillet_fit_keep_edge_tip": "ზედა წიბოს შენარჩუნება: ჩაზნექილი წიბო, რომლის კედელი რადიუსზე დაბალია, მომრგვალდება მხოლოდ იატაკის მხები მომრგვალებით, რომელიც კედლის ზედა წიბოზე მთავრდება, ასე რომ ზედა წახნაგი და მისი წიბო უცვლელი რჩება. სხვა წიბოები ჩვეულებრივად მომრგვალდება."
+  },
+  "ko": {
+    "ui.fillet_fit_keep_edge": "위쪽 모서리 유지",
+    "ui.fillet_fit_keep_edge_tip": "위쪽 모서리 유지: 벽이 반지름보다 낮은 오목한 모서리를 바닥에만 접하는 둥글기로 처리하고 벽의 위쪽 모서리에서 끝냅니다. 윗면과 그 모서리는 그대로 유지됩니다. 다른 모서리는 평소처럼 둥글게 처리합니다."
+  },
+  "pl": {
+    "ui.fillet_fit_keep_edge": "Zachowaj górną krawędź",
+    "ui.fillet_fit_keep_edge_tip": "Zachowaj górną krawędź: krawędź wklęsła, której ścianka jest niższa od promienia, jest zaokrąglana zaokrągleniem stycznym tylko do dna, kończącym się na górnej krawędzi ścianki, więc górna ściana i jej krawędź pozostają bez zmian. Pozostałe krawędzie są zaokrąglane jak zwykle."
+  },
+  "uk": {
+    "ui.fillet_fit_keep_edge": "Зберегти верхнє ребро",
+    "ui.fillet_fit_keep_edge_tip": "Зберегти верхнє ребро: увігнуте ребро, стінка якого нижча за радіус, заокруглюється дугою, дотичною лише до дна, і закінчується на верхньому ребрі стінки, тому верхня грань і її ребро залишаються незмінними. Інші ребра заокруглюються звичайно."
+  },
+  "vi": {
+    "ui.fillet_fit_keep_edge": "Giữ cạnh trên",
+    "ui.fillet_fit_keep_edge_tip": "Giữ cạnh trên: một cạnh lõm có tường thấp hơn bán kính được bo bằng mặt bo chỉ tiếp xúc với sàn và kết thúc ở cạnh trên của tường, nên mặt trên và cạnh của nó giữ nguyên. Các cạnh khác được bo như thường."
+  },
+  "zh": {
+    "ui.fillet_fit_keep_edge": "保留顶边",
+    "ui.fillet_fit_keep_edge_tip": "保留顶边：壁比半径低的凹边，用只与底面相切的圆角处理，并在壁的顶边处结束，因此顶面及其边保持不变。其他边按常规倒圆。"
+  }
+}

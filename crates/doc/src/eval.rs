@@ -1218,46 +1218,74 @@ pub struct SketchCopy {
 /// for each group of edges sharing a face; the radius per edge is returned. With
 /// [`FilletFit::Taper`](crate::FilletFit::Taper) it tapers along each edge it doesn't fit. With
 /// the exact fit a radius too large is refused directly with the largest size SMLib reports
-/// without searching by retrying builds (#10849).
-/// Also the picks whose edges a round overflowing its faces removed whole ([`kernel::fillet_removing`]).
+/// without searching by retrying builds (#10849); [`FilletFit::KeepEdge`](crate::FilletFit::KeepEdge)
+/// is refused the same way, and keeps the round past a low wall rolled onto its top edge
+/// ([`kernel::fillet_keep_edge`]).
+/// Also the picks whose edges a round overflowing its faces removed whole, and those whose rounds
+/// stay rolled onto a low wall's top edge where the wall can't be carried on
+/// ([`kernel::fillet_removing_rolled`]).
 fn fillet_fitted(
     body: &kernel::Body,
     edges: &[Vec3],
     r: f64,
     fit: crate::FilletFit,
     turn: kernel::FilletTurn,
-) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
+) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    match kernel::fillet_removing(body, edges, r, turn) {
-        Ok((b, gone)) => Ok((b, None, gone)),
+    let built = if fit == crate::FilletFit::KeepEdge {
+        kernel::fillet_keep_edge(body, edges, r, turn).map(|(b, gone)| (b, gone, Vec::new()))
+    } else {
+        kernel::fillet_removing_rolled(body, edges, r, turn)
+    };
+    match built {
+        Ok((b, gone, rolled)) => Ok((b, None, gone, rolled)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,
         // dropping any fit note naming a radius at or above the one just refused (#431).
-        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Exact => {
+        Err(kernel::KernelError::TooLarge(why)) if matches!(fit, crate::FilletFit::Exact | crate::FilletFit::KeepEdge) => {
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {
             match kernel::fillet_max_each(body, edges, r, turn, kernel::named_fit(&why))? {
                 // Built at the radius asked for after all (the groups apart): nothing reduced.
-                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new())),
+                Some((used, b)) => Ok((b, used.iter().any(|u| *u < r).then_some(used), Vec::new(), Vec::new())),
                 None => Err(kernel::KernelError::TooLarge(why)),
             }
         }
         Err(kernel::KernelError::TooLarge(_)) if fit == crate::FilletFit::Taper => {
-            kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new()))
+            kernel::fillet_tapered(body, edges, r).map(|(b, _)| (b, None, Vec::new(), Vec::new()))
         }
         Err(e) => Err(e),
     }
 }
 
+/// The points `points` as a warning names them.
+fn shown_points(points: &[Vec3]) -> String {
+    points.iter().map(|p| format!("({}, {}, {})", show_mm(p.x), show_mm(p.y), show_mm(p.z))).collect::<Vec<_>>().join(", ")
+}
+
 /// The warning of a fillet some of whose edges a larger round, overflowing its faces, removed
 /// whole: they are gone, so they are not rounded.
 fn removed_note(gone: &[Vec3]) -> String {
-    let at = |p: &Vec3| format!("({}, {}, {})", show_mm(p.x), show_mm(p.y), show_mm(p.z));
     match gone {
-        [one] => format!("the edge at {} was removed by the larger round, so it is not rounded", at(one)),
-        _ => format!("the edges at {} were removed by the larger round, so they are not rounded", gone.iter().map(at).collect::<Vec<_>>().join(", ")),
+        [_] => format!("the edge at {} was removed by the larger round, so it is not rounded", shown_points(gone)),
+        _ => format!("the edges at {} were removed by the larger round, so they are not rounded", shown_points(gone)),
+    }
+}
+
+/// The warning of a fillet whose rounds at `rolled` stay rolled onto the top edge of a wall lower
+/// than their contact line, tangent to the other face only, where the wall can't be carried on.
+fn rolled_note(rolled: &[Vec3]) -> String {
+    match rolled {
+        [_] => format!(
+            "the round of the edge at {} rolls onto the top edge of the wall beside it, tangent to the other face only: the wall can't be carried on there",
+            shown_points(rolled)
+        ),
+        _ => format!(
+            "the rounds of the edges at {} roll onto the top edges of the walls beside them, tangent to the other faces only: those walls can't be carried on there",
+            shown_points(rolled)
+        ),
     }
 }
 
@@ -16277,12 +16305,15 @@ fn blend_raw(
             (b, input)
         }
         FeatureKind::Fillet { fit, turn, .. } => {
-            let (b, u, gone) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
+            let (b, u, gone, rolled) = fillet_fitted(&mb.body, edges, r, *fit, turn.kernel())?;
             if let Some(u) = &u {
                 append_warning(warning, reduced_note(u, r));
             }
             if !gone.is_empty() {
                 append_warning(warning, removed_note(&gone));
+            }
+            if !rolled.is_empty() {
+                append_warning(warning, rolled_note(&rolled));
             }
             used = u;
             (b, input)

@@ -889,7 +889,48 @@ The round keeps its radius and the edge stays sharp. Test: `tangent_rollover.rs`
 end faces: the rail ends where the edge it rolls on ends on the end face, at the side edge's far
 end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_the_strip_s_sharp_rim`,
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
-A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
+A pocket's floor loop rounded past its walls is still refused (`blend.rs`
+`a_pocket_floor_round_past_its_walls_keeps_its_refusal`). Convex overflow still moves the sharp edge.
+
+SolidCraft's fillet predicts that edge contact before any round is built, and carries the wall on
+instead. `carried_face.rs` `short_wall` decides from the exact faces. The edge is straight and
+concave, between two planes. One of them, the wall, has four edges, and its far edge is convex,
+parallel to the edge and nearer to it than the contact line, `r tan(a/2)` away. The wall can be
+carried on where the face past its far edge, the top, is flat, at any angle to the wall; a plane
+through the far edge has the floor's contact line below it; and no edge of the floor (the other
+plane) lies within the contact line. That plane is the top's own, so the top face grows to meet the
+round. Where the top's plane reaches the floor within the contact line, as under a 45 degree
+chamfer, it is the plane square to the wall, and the round meets a ledge at the wall's top. The
+round is tangent to the floor and to the wall's plane past its top. What it adds below the plane
+it ends on is built in one of two ways:
+
+- Each end of the edge is square to it: the prism of the round's section (`wall_fill`). No round is
+  built, and low end walls, as a pocket's, end the prism.
+- An end leans: the round of the body near the edge, with the wall extended by a slab behind its
+  plane, cut at the plane it ends on (`wall_carried_face`, `carried_wall_fill`).
+
+Edge contact remains in two cases. The fillet's fit `keep_edge` asks for it, and predicts nothing.
+Otherwise it is the fallback, and the fillet warns that the round rolls onto the wall's top edge:
+
+- an opening or another edge of the floor lies within the contact line;
+- the top is not flat;
+- the top's plane and the plane square to the wall both meet the floor within the contact line, so
+  no arc would be left tangent to the floor: the floor rises steeply from the wall, or the wall
+  leans over the floor under a top that rises away from it;
+- the edge ends on an outside corner of the wall (a low pad's foot), or on a face slanted in plan;
+- the edge shares a vertex with another picked edge;
+- a step of the build fails.
+
+The edges round a low pocket's floor share vertices, so picked together they are refused as above.
+Fit `reduce` keeps the round the exact fit builds, with its warning where it rolls onto the edge.
+Where the exact fit refuses the radius, it tries smaller ones until the round is carried on or
+stays below the wall's top. Fit `taper` tapers the edge to the room the wall leaves. Where the
+smaller radii or the taper don't build, edge contact stays without the warning. Tests: `blend.rs`
+`a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces`,
+`a_pockets_wall_has_its_fill_between_its_end_walls`,
+`a_low_walls_fill_ends_on_the_plane_of_its_top_or_square_to_the_wall`,
+`a_low_wall_neither_of_whose_planes_meets_the_rounds_arc_cant_be_carried_on`,
+`a_slots_floor_narrower_than_a_rounds_contact_line_is_no_short_wall`.
 
 A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
 fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's
