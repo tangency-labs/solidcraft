@@ -20,7 +20,7 @@ fn kernel_error(e: solidcore_ops::Error) -> KernelError {
         // those name no units, so the size a retry could take back to the bead is unreadable.
         // The note keeps the kernel's fits-note wording ("the largest <kind> that fits is
         // <n> mm"), which callers read back with `named_fit`.
-        solidcore_ops::Error::TooLarge { size, kind, at, face, why, builds } => {
+        solidcore_ops::Error::TooLarge { size, kind, at, face, why, builds, below: _ } => {
             let mut beside = match at {
                 Some([x, y, z]) => format!(", at the edge at ({x:.3}, {y:.3}, {z:.3})"),
                 None => String::new(),
