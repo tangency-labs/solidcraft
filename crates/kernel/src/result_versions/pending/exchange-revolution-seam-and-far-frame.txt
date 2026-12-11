@@ -1,0 +1,1 @@
+exchange: a whole-turn revolution read from a B-spline keeps its seam on the file's, and a revolution far from the origin keeps its poles as points (#27204)
