@@ -719,7 +719,9 @@ pub(super) fn coincident_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Opt
     if s.sheet_sketching() {
         return Ok(None);
     }
-    let pick = |key| p.get(key).filter(|v| v.is_string() || v.get("edge").is_some() || v.get("vertex").is_some());
+    // Another sketch's point or curve comes as `{sketch, point}` or `{sketch, curve}`, as the
+    // Coincident tool keeps a pick in another sketch (#30282).
+    let pick = |key| p.get(key).filter(|v| v.is_string() || super::sketch_project::model_ref(v));
     let (Some(a), Some(b)) = (pick("a"), pick("b")) else { return Ok(None) };
     let id = sketch_store::target(s, p, cmd)?;
     let sk = sketch_store::read(&s.doc, id)?;

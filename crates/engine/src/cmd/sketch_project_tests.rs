@@ -6481,3 +6481,33 @@ fn projected_curve_pieces_keep_no_joint_they_run_through_smoothly() {
     assert!(pieces > 0, "the projected curve has rational pieces");
     eprintln!("projected onto the sphere: {pieces} rational pieces, {total} control points");
 }
+
+/// In a 3D sketch, Coincident between a point of another sketch and a 3D spline's point holds
+/// the spline point on that point where it is in space, not on its shadow on the sketch plane
+/// (#30282).
+#[test]
+fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
+    use solidcraft_kernel::api::Vec3;
+    let mut s = Session::default();
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [20, 10, 10], [50, 0, 20], [80, 5, 30]]}));
+    let out = run(&mut s, "sketch.constraint.coincident", json!({"a": {"point": "l1.end", "sketch": flat}, "b": "w1.3"}));
+    assert!(out["constraint"].is_string(), "{out}");
+    let st = s.model.state();
+    let sk = &st.sketch(id).unwrap().sketch;
+    // The line's end, (50, 20, 0) in the design, is a point linked into the sketch, and the
+    // spline's last point is on it.
+    let held: Vec<&Vec3> = sk.wires.iter().filter(|w| w.link.is_some()).flat_map(|w| &w.pts).collect();
+    assert_eq!(held.len(), 1, "{:?}", sk.wires);
+    let spline = sk.wires.iter().find(|w| w.id == "w1").unwrap();
+    let last = spline.fit.last().unwrap();
+    assert!(last.dist(*held[0]) < 1e-6, "w1.3 at {last:?}, the other sketch's point at {:?}", held[0]);
+    // It is off the sketch's plane: the spline point was not flattened onto it.
+    assert!((last.y.abs() + last.z.abs()) > 19.0, "{last:?}");
+    // No flat point was projected for it.
+    assert_eq!(sk.points.len(), 1, "{:?}", sk.points.iter().map(|p| &p.id).collect::<Vec<_>>());
+}
