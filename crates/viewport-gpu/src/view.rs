@@ -20,6 +20,7 @@ use crate::pbr;
 
 mod ao;
 pub use ao::GroundAo;
+mod cell_occlusion;
 mod clouds;
 mod edges;
 mod gl_shader;
@@ -2749,7 +2750,7 @@ struct Batches {
     glass_cpu: Vec<u8>,
     glass_sorted_for: Option<[f32; 3]>,
     /// The view the blocks' bodies were last culled for ([`Batches::cull`]).
-    blocks_culled_for: Option<([[f32; 4]; 4], u64, Option<[f32; 2]>)>,
+    blocks_culled_for: Option<([[f32; 4]; 4], u64, Option<[f32; 2]>, Option<cell_occlusion::View>)>,
     lines: Option<Batch>,
     hidden: Option<Batch>,
     overlays: Option<Batch>,
@@ -3215,12 +3216,20 @@ impl Batches {
     /// Leave the blocks' bodies that are out of the view `vp` out of their draws: each class's
     /// runs without those bodies' vertices. Worked out again only when the view changes; a block
     /// with every body in view draws its runs as they are.
-    fn cull_blocks(&mut self, device: &wgpu::Device, vp: &[[f32; 4]; 4], motions: &Motions, coarse_size: Option<[f32; 2]>) {
-        let culled_for = (*vp, motions.key(), coarse_size);
+    fn cull_blocks(
+        &mut self,
+        device: &wgpu::Device,
+        vp: &[[f32; 4]; 4],
+        motions: &Motions,
+        coarse_size: Option<[f32; 2]>,
+        occlusion: Option<cell_occlusion::View>,
+    ) {
+        let culled_for = (*vp, motions.key(), coarse_size, occlusion);
         if self.blocks_culled_for == Some(culled_for) {
             return;
         }
         self.blocks_culled_for = Some(culled_for);
+        let faces = occlusion.zip(coarse_size).map(|(v, s)| cell_occlusion::faces(self, v, s)).unwrap_or_default();
         for block in self.blocks.values_mut() {
             // Each body where its motion draws it.
             let hidden = if let Some(size) = coarse_size {
@@ -3229,7 +3238,11 @@ impl Batches {
                 for cell in cells {
                     let rows = motions.of(cell.motion);
                     let bounds = PlacedBox::new(rows, &cell.bounds, vp);
-                    let skip = !bounds.in_view() || bounds.subpixel(size);
+                    let skip = !bounds.in_view()
+                        || bounds.subpixel(size)
+                        || occlusion.is_some_and(|v| {
+                            !faces.is_empty() && cell_occlusion::hidden(&faces, v, &PlacedBox::new(rows, &cell.bounds, &v.vp), size)
+                        });
                     for &index in &cell.members {
                         if let Some(body) = block.bytes.bodies.get(index)
                             && (skip || !placed_box_in_view(&rows, &body.bounds, vp))
@@ -3299,7 +3312,6 @@ impl Batches {
             set_hover_flag(&mut self.instanced, d, row, false);
         }
         let lod_px = coarse_lod_px.unwrap_or(LOD_PX).clamp(LOD_PX, 8.0);
-        self.cull_blocks(device, vp, motions, coarse_lod_px.map(|_| size));
         if std::mem::take(&mut self.gpu_cull_stale) {
             self.gpu_cull = None;
             if self.cull_kernel.is_none() && !self.cull_kernel_failed && !self.instanced.is_empty() {
@@ -5762,6 +5774,17 @@ impl Renderer {
             .as_ref()
             .filter(|h| cb.occlusion && own.is_some() && h.vp.is_some() && h.built_in == res.frames && res.hiz_slot == res.pic_slot)
             .map(|h| (h, reversed));
+        let coarse_size = cb.coarse_lod_px.map(|_| cb.size_px);
+        let occlusion = (coarse_size.is_some()
+            && !cb.product
+            && own.is_none_or(|[w, h]| w as f32 >= cb.size_px[0] && h as f32 >= cb.size_px[1])
+            && res.target.depth.is_some()
+            && cb.clip.iter().all(|p| p[..3] == [0.0; 3])
+            && res.motions.held().is_empty()
+            && !res.pic.moving_on
+            && cb.size_px.iter().all(|s| s.is_finite() && *s >= 1.0))
+        .then(|| cell_occlusion::View { vp: gpu_view_proj_turned(cb.view_proj, cb.turned_depth, reversed), reversed });
+        res.pic.model.cull_blocks(device, &cb.view_proj, res.motions.held(), coarse_size, occlusion);
         res.pic.model.cull(
             device,
             queue,
@@ -7391,6 +7414,29 @@ mod tests {
         assert!(placed_box_in_view(&at(-0.5, -0.5, -20.0), &[[0.0, 0.0, 0.0], [1.0, 1.0, 21.0]], &persp), "from in front of the eye to behind it");
         // A box that is not finite is drawn (never culled by mistake).
         assert!(placed_box_in_view(&at(30.0, 0.0, -10.0), &[[f32::NAN; 3], [1.0; 3]], &persp));
+    }
+
+    #[test]
+    fn spatial_cell_occlusion_requires_full_coverage_current_camera_and_separated_depth() {
+        use super::{cell_occlusion::*, *};
+        let screen = [800.0, 600.0];
+        let triangle = [[-0.9, -0.9, 0.2], [0.9, -0.9, 0.2], [0.0, 0.9, 0.2]];
+        for reversed in [false, true] {
+            let occluded = |matrix, bounds| {
+                let view = View { vp: gpu_view_proj(matrix, reversed), reversed };
+                let face = Face::new(view, triangle, screen).unwrap();
+                hidden(&[face], view, &PlacedBox::new(motions::UNMOVED, &bounds, &view.vp), screen)
+            };
+            let behind = [[-0.1, -0.1, 0.7], [0.1, 0.1, 0.8]];
+            assert!(occluded(IDENTITY, behind));
+            assert!(!occluded(IDENTITY, [[0.0, 0.0, 0.7], [0.6, 0.6, 0.8]]));
+            assert!(!occluded(IDENTITY, [[-0.1, -0.1, 0.1], [0.1, 0.1, 0.8]]));
+            assert!(!occluded(IDENTITY, [[-0.1, -0.1, -0.2], [0.1, 0.1, 0.8]]));
+            assert!(!occluded(IDENTITY, [[f32::NAN; 3]; 2]));
+            let mut side_view = IDENTITY;
+            side_view[2][0] = 2.0;
+            assert!(!occluded(side_view, behind));
+        }
     }
 
     #[test]
@@ -9757,6 +9803,48 @@ mod glass_tests {
         assert!(split.pic.ss_ready, "the split frame is drawn offscreen");
         let max = drawn.iter().zip(&shown).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
         assert!(max <= 1, "the blitted picture matches the direct one (max difference {max})");
+    }
+
+    #[test]
+    fn occluded_cell_saves_a_draw_with_identical_pixels_and_reappears_on_camera_move() {
+        let Ok((_, device, queue)) = crate::open_headless(crate::test_env::policy()) else { return };
+        let target = GpuTarget {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(crate::depth_format(&device, true)),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        };
+        let block = |key, radius: f32, z, color| {
+            let mut b = BlockBuilder::default();
+            b.begin_body();
+            b.triangle([[-radius, -radius, z], [radius, -radius, z], [0.0, radius, z]], [[0.0, 0.0, 1.0]; 3], PaletteIndex(color), TriClass::Opaque);
+            b.end_body();
+            SceneBlock { key, bytes: b.freeze() }
+        };
+        let mut frame = test_frame(
+            GpuScene {
+                blocks: vec![block(1, 0.9, 0.2, 0), block(2, 0.1, 0.8, 1)],
+                palette: Arc::new(Palette::with_stable(vec![[255, 0, 0, 255], [0, 0, 255, 255]])),
+                ..Default::default()
+            },
+            1.0,
+        );
+        frame.view_proj = IDENTITY;
+        let mut r = Renderer::new(&device, target, None);
+        let reference = render_frame(&mut r, &device, &queue, &frame, true);
+        let before = *r.stats().lock().unwrap();
+        frame.coarse_lod_px = Some(2.0);
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), reference);
+        let after = *r.stats().lock().unwrap();
+        assert_eq!(after.triangles + 1, before.triangles);
+        assert_eq!(after.draw_calls + 1, before.draw_calls);
+        frame.view_proj[2][0] = 1.0;
+        let revealed = render_frame(&mut r, &device, &queue, &frame, true);
+        assert_eq!(r.stats().lock().unwrap().triangles, before.triangles);
+        frame.coarse_lod_px = None;
+        assert_eq!(render_frame(&mut r, &device, &queue, &frame, true), revealed);
     }
 
     /// A GT 740 had no video memory left for the viewport's frame, and the app closed with "wgpu
