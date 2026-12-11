@@ -1,0 +1,20 @@
+{
+  "en": {
+    "diagnostic.thread_flat_face": "Thread needs the round wall of a hole or shaft; for a threaded hole in this face, use Hole with a thread."
+  },
+  "ar": {
+    "diagnostic.thread_flat_face": "يحتاج «سن لولبي» إلى الجدار الدائري لثقب أو عمود؛ لعمل ثقب ملولب في هذا الوجه، استخدم «ثقب» مع سن لولبي."
+  },
+  "he": {
+    "diagnostic.thread_flat_face": "„הברגה” צריכה את הדופן העגולה של חור או ציר; לחור מוברג בפאה הזו, השתמשו ב„חור” עם הברגה."
+  },
+  "ja": {
+    "diagnostic.thread_flat_face": "「ねじ」には穴または軸の円筒面が必要です。この面にねじ穴を作るには、ねじ付きの「穴」を使ってください。"
+  },
+  "vi": {
+    "diagnostic.thread_flat_face": "“Tạo ren” cần thành tròn của lỗ hoặc trục; để tạo lỗ ren trên mặt này, hãy dùng “Tạo lỗ” có ren."
+  },
+  "zh": {
+    "diagnostic.thread_flat_face": "“螺纹”需要孔或轴的圆柱壁；要在此面上做螺纹孔，请使用带螺纹的“孔”。"
+  }
+}
