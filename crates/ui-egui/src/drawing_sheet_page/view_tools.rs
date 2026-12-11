@@ -149,12 +149,20 @@ pub(super) fn placed(kind: ObjectKind) -> bool {
     )
 }
 
-/// Whether a drag of what is placed as `kind` shows where it goes and moves once, on release, as a
-/// view's drag does: a drag that ran a move every frame rebuilt the sheet every frame (#30731). A
-/// dimension's text re-lays its lines as it goes, which only the engine draws, so it still moves
-/// as the pointer goes.
-fn previewed(kind: ObjectKind) -> bool {
-    kind != ObjectKind::Dimension
+/// Start a drag of `items` on `drawing`'s sheet from the pointer at `pointer` on paper. It shows
+/// where they go and moves them once, on release, as a view's drag does: a move every frame
+/// rebuilt the sheet every frame (#30731).
+///
+/// The one exception: a drag with a dimension's text in it, alone or in a selection, still moves
+/// as the pointer goes. Moving that text lays the dimension's lines out again, and the engine can't
+/// yet lay out one dimension at a new place for a preview. When it can, this branch goes.
+fn begin_sheet_drag(app: &SolveApp, drawing: &Drawing, items: Vec<(crate::dim_view::Dragged, Vec2)>, pointer: Vec2) {
+    let dimension = items.iter().any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if drawing.dimension(*id).is_some()));
+    if dimension {
+        crate::dim_view::begin_group_drag(app, items, pointer);
+    } else {
+        crate::dim_view::begin_preview_drag(app, items, pointer);
+    }
 }
 
 /// What a drag from `hit` moves.
@@ -377,7 +385,7 @@ impl Canvas<'_> {
         {
             // Dragging a sole-selected balloon's leader arrow tip repositions the tip
             // independently of the balloon head, in mm from its view's centre, in one undo step.
-            crate::dim_view::begin_preview_drag(app, vec![(crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre)], pointer);
+            begin_sheet_drag(app, self.drawing, vec![(crate::dim_view::Dragged::BalloonTip(balloon_id), tip_mm - view_centre)], pointer);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -386,11 +394,7 @@ impl Canvas<'_> {
         {
             // A drag from one of several selected things moves them all together by the pointer's
             // way, as a sketch drags its selected geometry: one undo step.
-            if items.iter().any(|(item, _)| matches!(item, crate::dim_view::Dragged::Drawing(id) if self.drawing.dimension(*id).is_some())) {
-                crate::dim_view::begin_group_drag(app, items, pointer);
-            } else {
-                crate::dim_view::begin_preview_drag(app, items, pointer);
-            }
+            begin_sheet_drag(app, self.drawing, items, pointer);
         } else if !navigating
             && self.response.drag_started_by(PointerButton::Primary)
             && let Some((hit, pointer)) = placed_origin(app, self.response, self.at, self.objects)
@@ -402,11 +406,7 @@ impl Canvas<'_> {
             if self.drawing.has_object(hit.object) && !selected(app, self.drawing.id).contains(&hit.object) {
                 crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
             }
-            if previewed(hit.kind) {
-                crate::dim_view::begin_preview_drag(app, vec![(dragged(&hit), Vec2::ZERO)], pointer);
-            } else {
-                crate::dim_view::begin_drag(app, dragged(&hit), Vec2::ZERO, pointer);
-            }
+            begin_sheet_drag(app, self.drawing, vec![(dragged(&hit), Vec2::ZERO)], pointer);
         } else if tool {
             // Nothing else of the sheet's own with the tool in hand: its clicks are picks.
             state.drag = None;
