@@ -16,8 +16,8 @@ impl Rows {
         Ok(())
     }
 
-    fn heading(&mut self, label: &str) -> Result<(), IdError> {
-        self.push(label, NodeKind::Text { role: TextRole::Heading, text: message(label) })
+    fn heading(&mut self, key: &str, label: &str) -> Result<(), IdError> {
+        self.push(key, NodeKind::Text { role: TextRole::Heading, text: message(label) })
     }
 
     fn separator(&mut self) -> Result<(), IdError> {
@@ -28,7 +28,7 @@ impl Rows {
         self.push(key, NodeKind::Action(a))
     }
 
-    fn checkbox(&mut self, key: &str, label: &str, on: bool) -> Result<(), IdError> {
+    fn toggle(&mut self, key: &str, label: &str, on: bool) -> Result<(), IdError> {
         self.push(
             key,
             NodeKind::Value(ValueNode {
@@ -41,6 +41,18 @@ impl Rows {
                 help: None,
             }),
         )
+    }
+
+    fn value_tip(&mut self, app: &SolveApp, name: &str) -> Result<(), IdError> {
+        let value = self.children.iter().find_map(|row| match &row.kind {
+            NodeKind::Action(Action { checked: Some(true), label: Text::Msg { id, .. }, .. }) => Some(app.tr_by_id(&id.0)),
+            _ => None,
+        });
+        if let Some(value) = value {
+            let args = BTreeMap::from([("name".into(), Arg::Text(app.tr_by_id(name).into())), ("value".into(), Arg::Text(value.into()))]);
+            self.push("tooltip", NodeKind::Text { role: TextRole::Hint, text: Text::Msg { id: MessageId("navbar.value_tip".into()), args } })?;
+        }
+        Ok(())
     }
 
     fn finish(self, label: &str, icon: &str) -> NodeKind {
@@ -56,7 +68,7 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
     let mut rows = Rows::new(id.clone());
     match slot.id {
         SELECTION_MODE => {
-            rows.heading("navbar.selection.heading")?;
+            rows.heading("heading", "navbar.selection.heading")?;
             for (mode, icon) in crate::navigation_slots::selection_mode_icons() {
                 if mode == solidcraft_engine::PickMode::Sketch {
                     rows.separator()?;
@@ -68,6 +80,7 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
                 )?;
             }
             // The desktop appends its existing selection-filter flyout here.
+            rows.value_tip(app, slot.label)?;
         }
         "visual_style" => {
             for (index, (style, _)) in crate::navigation_slots::VISUAL_STYLES.iter().enumerate() {
@@ -85,6 +98,7 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             let mut later = action("navbar.translucent", "style_translucent", command("view.visual_style", json!({"style":"translucent"})));
             later.availability = Availability::Disabled(message("navbar.later"));
             rows.row("translucent", later)?;
+            rows.value_tip(app, slot.label)?;
         }
         "display" => display(app, state, &mut rows)?,
         SHEET_ZOOM => {
@@ -110,15 +124,18 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
 }
 
 fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdError> {
-    rows.heading("navbar.graphics")?;
+    rows.heading("graphics", "navbar.graphics")?;
     let current = state.preset;
     let mut preset = Rows::new(rows.id.child("preset")?);
     for id in ["performance", "quality"] {
         preset.row(id, choice(&format!("ui.graphics_{id}"), "", command("view.graphics_preset", json!({"preset":id})), current == id))?;
     }
+    if current == "custom" {
+        preset.push("current", NodeKind::Text { role: TextRole::Caption, text: message("ui.graphics_custom") })?;
+    }
     rows.push("preset", preset.finish("navbar.preset", ""))?;
     rows.separator()?;
-    rows.heading("navbar.show")?;
+    rows.heading("show", "navbar.show")?;
     for id in ["grid", "ground_shadow", "ambient_occlusion"] {
         if let Some(slot) = navigation_bar::find(id)
             && let Some(mut a) = slot_action(app, state, slot)
@@ -154,10 +171,10 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
         rows.row(id, a)?;
     }
     rows.separator()?;
-    rows.heading("navbar.projection_heading")?;
-    for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
+    rows.heading("projection_heading", "navbar.projection_heading")?;
+    for (perspective, key, label) in [(false, "orthographic", "navbar.orthographic"), (true, "perspective", "navbar.perspective")] {
         let mut a = choice(
-            key,
+            label,
             "perspective",
             navigation(NavigationAction::SetProjection { perspective }),
             !state.auto_ortho && state.perspective_setting == perspective,
@@ -169,16 +186,16 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
         rows.row(key, a)?;
     }
     rows.separator()?;
-    rows.checkbox("auto_ortho_faces", "view.auto_ortho_faces", state.auto_ortho)?;
-    rows.checkbox("tool_cursor", "Show tool at cursor", state.tool_cursor)?;
+    rows.toggle("auto_ortho_faces", "view.auto_ortho_faces", state.auto_ortho)?;
+    rows.toggle("tool_cursor", "Show tool at cursor", state.tool_cursor)?;
     let mut angles = choice("ui.view_angles", "select", command("view.angle_readout", json!({"enabled":!state.view_angles})), state.view_angles);
     angles.help = Some(message("ui.view_angles_help"));
     rows.row("view_angles", angles)?;
     rows.separator()?;
-    rows.heading("navbar.assistant")?;
-    rows.checkbox("agent_cursor", "navbar.agent_cursor", state.agent_cursor)?;
+    rows.heading("assistant", "navbar.assistant")?;
+    rows.toggle("agent_cursor", "navbar.agent_cursor", state.agent_cursor)?;
     if let Some(open) = state.chat {
-        rows.checkbox("agent_chat", "navbar.agent_chat", open)?;
+        rows.toggle("agent_chat", "navbar.agent_chat", open)?;
     }
     Ok(())
 }

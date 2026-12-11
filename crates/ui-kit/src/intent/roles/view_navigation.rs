@@ -30,6 +30,13 @@ fn checked_label(menu: &Node) -> Option<String> {
     })
 }
 
+fn menu_text(menu: &Node, role: TextRole) -> Option<String> {
+    children(menu).iter().find_map(|row| match &row.kind {
+        NodeKind::Text { role: row_role, text } if *row_role == role => Some(resolve(text)),
+        _ => None,
+    })
+}
+
 /// Fill the measured slot with the content of this module instance.
 pub fn slot<'a>(view: &mut SlotView<'a>, node: &'a Node) {
     match &node.kind {
@@ -46,11 +53,10 @@ pub fn slot<'a>(view: &mut SlotView<'a>, node: &'a Node) {
             view.name = resolve(label);
             view.text.clone_from(&view.name);
             view.icon = icon.as_ref().map_or("", |i| &i.0);
-            view.tip.clone_from(&view.name);
+            view.tip = menu_text(node, TextRole::Hint).unwrap_or_else(|| view.name.clone());
             if matches!(key(node), "selection_mode" | "visual_style")
                 && let Some(value) = checked_label(node)
             {
-                view.tip = solidcraft_ui_text::format("navbar.value_tip", &[("name", &view.name), ("value", &value)]);
                 view.text = value;
             }
             if let Some(Node { kind: NodeKind::Value(ValueNode { value: ValueData::Number(percent), .. }), .. }) = child(node, "percent") {
@@ -66,7 +72,7 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
     let id = key(node);
     let menu = key(parent);
     let mut row = match &node.kind {
-        NodeKind::Text { text, .. } => return Some(Item::heading(&resolve(text))),
+        NodeKind::Text { role: TextRole::Heading, text } => return Some(Item::heading(&resolve(text))),
         NodeKind::Separator => return Some(Item::sep()),
         NodeKind::Action(a) => {
             let mut item = Item::action(id, &resolve(&a.label), a.icon.as_ref().map_or("", |i| &i.0));
@@ -85,8 +91,7 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         NodeKind::Menu { label, icon, .. } => {
             let mut item = Item::action(id, &resolve(label), icon.as_ref().map_or("", |i| &i.0));
             item.children = entries(node);
-            item.shortcut = checked_label(node)
-                .unwrap_or_else(|| if id == "preset" { solidcraft_ui_text::tr_by_id("ui.graphics_custom").to_owned() } else { String::new() });
+            item.shortcut = checked_label(node).or_else(|| menu_text(node, TextRole::Caption)).unwrap_or_default();
             item
         }
         NodeKind::Value(ValueNode { label: Some(label), value: ValueData::Bool(on), availability, .. }) => {
@@ -117,8 +122,8 @@ fn item(parent: &Node, node: &Node) -> Option<Item> {
         ("ground_shadow_style", _) => format!("view:ground_shadow:{id}"),
         ("display", "preset") => "view:graphics_preset".into(),
         ("display", "scale_bar") => "view:scale_bar_toggle".into(),
-        ("display", "navbar.orthographic") => "view:orthographic".into(),
-        ("display", "navbar.perspective") => "view:projection".into(),
+        ("display", "orthographic") => "view:orthographic".into(),
+        ("display", "perspective") => "view:projection".into(),
         ("display", _) => format!("view:{id}"),
         ("sheet_zoom", "actual") => "sheet:actual_size".into(),
         ("sheet_zoom", "percent") => "sheet:zoom".into(),

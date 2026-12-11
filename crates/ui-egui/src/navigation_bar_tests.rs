@@ -60,6 +60,18 @@ fn control_view_navigation_runs_a_slot_and_a_menu_choice() {
         slots[0]["kind"]["menu"]["children"].as_array().unwrap().iter().find(|row| row["id"] == wireframe["id"]).unwrap()["kind"]["action"]["checked"],
         true
     );
+    let rows = slots[0]["kind"]["menu"]["children"].as_array().unwrap();
+    let tip = rows.iter().find(|row| row["kind"]["text"]["role"] == "hint").unwrap();
+    assert_eq!(
+        tip["kind"]["text"]["text"]["msg"],
+        json!({
+            "id": "navbar.value_tip",
+            "args": {
+                "name": {"text": h.app.tr_by_id("navbar.visual_style")},
+                "value": {"text": h.app.tr_by_id("navbar.style.wireframe")}
+            }
+        })
+    );
 }
 
 #[test]
