@@ -28,6 +28,12 @@ pub const MAX_MEMBERS: usize = 6;
 /// Most holes a member may be fitted with: feature-frames' `joint_plate::MAX_HOLES_PER_RUN`,
 /// which its route doesn't carry.
 pub const MAX_HOLES_PER_RUN: u32 = 60;
+/// Most points a weld run has: feature-frames' `joint_plate::MAX_RUN_POINTS`, which its route
+/// doesn't carry.
+pub const MAX_RUN_POINTS: usize = 10_000;
+/// Most weld runs one model state keeps: two plates a joint, each with at most feature-frames'
+/// `joint_plate::MAX_SEGMENTS` (8192) runs.
+pub const MAX_WELD_RUNS: usize = MAX_JOINTS * 2 * 8192;
 /// The longest reach: feature-frames' `joint_plate::MAX_REACH`, which its route doesn't carry.
 /// Each member's placeholder reach when its reach is fitted to its holes.
 const MAX_REACH: f64 = 1500.0;
@@ -104,6 +110,191 @@ impl Fixing {
     }
 }
 
+/// How a joint plate's edge is prepared where it is welded to a member, named from each plate's
+/// outer face (the face away from the members).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum Prep {
+    /// A square edge, fillet welded.
+    #[default]
+    Square,
+    /// Bevelled from the outer face.
+    BevelTop,
+    /// Bevelled from the face against the members.
+    BevelUnder,
+}
+
+/// What is welded along a member's side edge under the plate's overhang.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum Overhang {
+    /// A flare-bevel weld into the groove of the tube's corner radius.
+    #[default]
+    Flare,
+    None,
+}
+
+/// The welding process, which the flare-bevel throat guide reads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum Process {
+    /// GMAW or FCAW-G.
+    #[default]
+    Gmaw,
+    /// SMAW, FCAW-S or SAW.
+    Smaw,
+}
+
+/// The finish, which the sealing checks read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum Finish {
+    /// Painted or bare.
+    #[default]
+    Paint,
+    Galvanized,
+}
+
+/// A joint plate's welds and edges as stored: its lengths and angle are expressions, read with
+/// the design's parameters. A setting that doesn't apply to `prep` is kept as it is.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(default, deny_unknown_fields)]
+pub struct Weld {
+    pub prep: Prep,
+    /// The fillet's leg z, with `square`; none: min(6 mm, t) ([`WeldSizes::leg`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Fillet Leg")]
+    pub leg: Option<Expr>,
+    /// The bevel's angle β from the plate's normal, with the bevels.
+    #[walk(angle = "Bevel Angle")]
+    pub angle: Expr,
+    /// The bevel's land: the height of edge left square.
+    #[walk(length = "Bevel Land")]
+    pub land: Expr,
+    /// The chamfer round the outline's outer edges; 0: none.
+    #[walk(length = "Top Edge Chamfer")]
+    pub top_chamfer: Expr,
+    pub overhang: Overhang,
+    pub process: Process,
+    pub finish: Finish,
+}
+
+impl Default for Weld {
+    fn default() -> Self {
+        Weld {
+            prep: Prep::Square,
+            leg: None,
+            angle: "45 deg".into(),
+            land: "2 mm".into(),
+            top_chamfer: NO_CHAMFER.into(),
+            overhang: Overhang::Flare,
+            process: Process::Gmaw,
+            finish: Finish::Paint,
+        }
+    }
+}
+
+impl Weld {
+    pub fn is_default(&self) -> bool {
+        *self == Weld::default()
+    }
+
+    /// The settings worked out with `vals`, and `hole_chamfer`'s size: a value that doesn't
+    /// evaluate is refused naming it. The limits are [`check_weld`]'s.
+    pub fn sizes(&self, vals: &BTreeMap<String, Value>, hole_chamfer: &Expr) -> Result<WeldSizes> {
+        let read = |what: &str, e: &Expr, k| crate::eval::val(vals, e, k).map_err(|err| invalid(format!("the joint plate's {what}: {err}")));
+        Ok(WeldSizes {
+            prep: self.prep,
+            leg: self.leg.as_ref().map(|e| read("fillet leg", e, Kind::Length)).transpose()?,
+            angle: read("bevel angle", &self.angle, Kind::Angle)?,
+            land: read("bevel land", &self.land, Kind::Length)?,
+            top_chamfer: read("top edge chamfer", &self.top_chamfer, Kind::Length)?,
+            hole_chamfer: read("hole chamfer", hole_chamfer, Kind::Length)?,
+            overhang: self.overhang,
+            process: self.process,
+            finish: self.finish,
+        })
+    }
+}
+
+/// A joint plate's welds and edges worked out: lengths in mm, the angle in radians.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeldSizes {
+    pub prep: Prep,
+    /// The fillet's leg z, as stored; none: min(6 mm, t) ([`WeldSizes::leg`]).
+    pub leg: Option<f64>,
+    pub angle: f64,
+    pub land: f64,
+    pub top_chamfer: f64,
+    /// The chamfer round the holes' outer edges; 0: none.
+    pub hole_chamfer: f64,
+    pub overhang: Overhang,
+    pub process: Process,
+    pub finish: Finish,
+}
+
+impl WeldSizes {
+    /// The fillet's leg on a plate `t` thick: the one stored, else min(6 mm, t).
+    pub fn leg(&self, t: f64) -> f64 {
+        self.leg.unwrap_or_else(|| default_leg(t))
+    }
+}
+
+/// The fillet leg of a plate `t` thick that stores none: min(6 mm, t).
+pub fn default_leg(t: f64) -> f64 {
+    6f64.min(t)
+}
+
+/// A chamfer of none, as a new plate stores it.
+pub const NO_CHAMFER: &str = "0 mm";
+
+/// The hole chamfer a plate saved before welds has: none.
+pub fn no_chamfer() -> Expr {
+    NO_CHAMFER.into()
+}
+
+/// Whether a stored chamfer is none as a new plate stores it (left out when saved).
+pub fn is_no_chamfer(e: &Expr) -> bool {
+    e.as_str() == NO_CHAMFER
+}
+
+/// What a weld run is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JointWeldKind {
+    /// Along a square plate edge on a member's face.
+    Fillet,
+    /// Along a bevelled plate edge on a member's face.
+    Bevel,
+    /// Along an unpacked member's side edge under the plate's overhang.
+    Flare,
+    /// Along a packed member's side edge under the overhang, to the packer's square edge.
+    PackerFillet,
+}
+
+/// A joint plate's weld run, worked out at each evaluation for display
+/// ([`ModelState::joint_welds`]), never stored in the feature.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JointWeld {
+    pub feature: u64,
+    /// The plate's body name.
+    pub plate: String,
+    pub kind: JointWeldKind,
+    /// A fillet's leg, or a bevel's depth (t − land); none for a flare, whose throat is a guide.
+    pub size: Option<f64>,
+    /// Its length, the kernel's.
+    pub length: f64,
+    /// The member (its index in the joint) whose side edge an overhang run is along; none for a
+    /// run along the plate's edge, which may cross several (each member's length of those is
+    /// `recipe::Layout::edge_per_member`).
+    pub member: Option<usize>,
+    /// Under the plate: drawn dashed.
+    pub hidden: bool,
+    /// Its points, in the plate's component's frame.
+    pub points: Vec<Vec3>,
+}
+
 /// How much a check matters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,7 +359,7 @@ fn laid_out(
     kind: &FeatureKind,
     component: u64,
     st: &ModelState,
-) -> Result<(Vec<Laid>, recipe::Settings)> {
+) -> Result<(Vec<Laid>, recipe::Settings, WeldSizes)> {
     let FeatureKind::FrameJointPlate {
         joints,
         reach,
@@ -188,6 +379,8 @@ fn laid_out(
         fixing: _,
         thread: _,
         rules: _,
+        weld,
+        hole_chamfer,
     } = kind
     else {
         return Err(invalid("not a joint plate"));
@@ -230,6 +423,14 @@ fn laid_out(
         Some(n) if (1..=MAX_HOLES_PER_RUN).contains(n) => usize::try_from(*n).ok(),
         Some(_) => return Err(invalid(format!("a joint plate fits 1 to {MAX_HOLES_PER_RUN} holes a member"))),
     };
+    let t = value(thickness, true)?;
+    let weld = weld.sizes(vals, hole_chamfer)?;
+    check_weld(&weld, t)?;
+    let face = match weld.prep {
+        Prep::Square => None,
+        Prep::BevelTop => Some(recipe::BevelFace::Outer),
+        Prep::BevelUnder => Some(recipe::BevelFace::Inner),
+    };
     let settings = recipe::Settings {
         edges: match edges {
             Edges::Straight => recipe::Edges::Straight,
@@ -237,13 +438,14 @@ fn laid_out(
         },
         setback: value(setback, false)?,
         cutback: value(cutback, false)?,
-        thickness: value(thickness, true)?,
+        thickness: t,
         sides: match sides {
             Sides::One => recipe::Sides::One,
             Sides::Both => recipe::Sides::Both,
         },
         holes,
         fit_holes,
+        bevel: face.map(|face| recipe::BevelSettings { land: weld.land, angle: weld.angle, face }),
     };
     let reach = value(reach, true)?;
     // `member_segments` gives the lines in the world: back into the component's frame.
@@ -332,7 +534,33 @@ fn laid_out(
             })?;
         laid.push(Laid { members: joint.members.iter().map(|m| m.member.clone()).collect(), walls, layout });
     }
-    Ok((laid, settings))
+    Ok((laid, settings, weld))
+}
+
+/// Refuses `weld` and `hole_chamfer` where they can't be built on a plate `t` thick: a value not
+/// finite, a bevel's land or angle out of range, a chamfer over t/3 (a hole's over 5 mm too) or
+/// under 0.01 mm. A setting that doesn't apply to the preparation is kept unchecked.
+fn check_weld(weld: &WeldSizes, t: f64) -> Result<()> {
+    let WeldSizes { angle, land, top_chamfer, hole_chamfer, .. } = *weld;
+    if ![weld.leg(t), angle, land, top_chamfer, hole_chamfer].iter().all(|x| x.is_finite()) {
+        return Err(invalid("a joint plate's weld sizes, angle and chamfers must be finite numbers"));
+    }
+    let short = crate::frame::short;
+    if weld.prep != Prep::Square {
+        if !(land == 0.0 || (0.01..t).contains(&land)) {
+            return Err(invalid(format!("the bevel's land must be 0 or 0.01 mm to under the plate's {} mm", short(t))));
+        }
+        // Every rounding of 70° in radians passes, as the kernel's limit does.
+        if !(angle > 0.0 && angle <= 70f64.to_radians() + 1e-12) {
+            return Err(invalid("the bevel's angle must be over 0° and at most 70°"));
+        }
+    }
+    for (what, c, most) in [("top edge chamfer", top_chamfer, t / 3.0), ("hole chamfer", hole_chamfer, (t / 3.0).min(5.0))] {
+        if c != 0.0 && !(0.01..=most).contains(&c) {
+            return Err(invalid(format!("the {what} must be 0 (none) or 0.01 to {} mm", short(most))));
+        }
+    }
+    Ok(())
 }
 
 /// The lines of a member feature, by id, in the joint plate's component frame.
@@ -461,10 +689,16 @@ fn packer_slot(far: bool, member: usize, piece: usize) -> Option<usize> {
 /// rule set's Enforce, a limit broken fails the feature with the first break; under Warn only it
 /// builds with a `warning` counting them.
 pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
-    let (laid, settings) = laid_out(doc, vals, &f.kind, f.component, st)?;
+    let (laid, settings, weld) = laid_out(doc, vals, &f.kind, f.component, st)?;
+    let weld = &weld;
     let (fixing, tap) = fixing_of(&f.kind)?;
-    let rules = rule_checks(&f.kind, &laid, &settings, fixing)?;
-    if let Some(first) = rules.iter().find(|c| c.level == Level::Error) {
+    // A hard limit fails under every rule set, with its own fix.
+    if let Some(c) = leg_limit(weld, settings.thickness) {
+        return Err(invalid(c.text));
+    }
+    let rules = rule_checks(&f.kind, &laid, &settings, weld, fixing)?;
+    let welds = weld_checks(&f.kind, &laid, &settings, weld)?;
+    if let Some(first) = rules.iter().chain(&welds).find(|c| c.level == Level::Error) {
         return Err(invalid(format!("{}: edit the plate, or switch to Warn only", first.text)));
     }
     if bare_level(&f.kind) == Level::Error
@@ -472,19 +706,20 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     {
         return Err(invalid(format!("{first}: edit the plate, or switch to Warn only")));
     }
-    let breaks = rules.iter().filter(|c| c.level == Level::Warn).count();
-    if let (FeatureKind::FrameJointPlate { rules: Some(r), .. }, 1..) = (&f.kind, breaks) {
-        let s = if breaks == 1 { "" } else { "s" };
-        let draft = if r.snapshot.draft { ", draft" } else { "" };
-        let note = format!("{breaks} rule break{s} ({}{draft}): see the plate's checks", rules_name(&r.snapshot));
+    for note in warnings(&f.kind, &rules, &welds) {
         crate::eval::append_warning(warning, note);
     }
+    // The holes' chamfer (their radius in the plate, and its size), with holes it applies to.
+    let hole_edges = match &settings.holes {
+        Some(h) if weld.hole_chamfer > 0.0 && fixing != Fixing::PlugWeld => Some((h.d0 / 2.0, weld.hole_chamfer)),
+        _ => None,
+    };
     let mut filled = Vec::new();
     for (j, joint) in laid.iter().enumerate() {
         let base = j.saturating_mul(JOINT_SLOTS);
-        // (slot in the joint, is a plate, slab), in slot order: the near plate, the far one, then
+        // (slot in the joint, plate number or none for a packer, slab), in slot order: the near plate, the far one, then
         // each side's packers by member, a member's pieces together.
-        let mut slabs: Vec<(usize, bool, &recipe::Slab)> = joint.layout.plates.iter().enumerate().map(|(p, s)| (p, true, s)).collect();
+        let mut slabs: Vec<(usize, Option<usize>, &recipe::Slab)> = joint.layout.plates.iter().enumerate().map(|(p, s)| (p, Some(p), s)).collect();
         for (far, packers) in [(false, &joint.layout.packers), (true, &joint.layout.far_packers)] {
             let mut last: Option<(usize, usize)> = None;
             for (i, slab) in packers {
@@ -495,7 +730,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
                 last = Some((*i, piece));
                 let slot =
                     packer_slot(far, *i, piece).ok_or_else(|| invalid(format!("not supported yet: a packer in more than {PACKER_PIECES} pieces")))?;
-                slabs.push((slot, false, slab));
+                slabs.push((slot, None, slab));
             }
         }
         // Pieces of one member's packer can touch at a vertex: each is extruded alone.
@@ -506,12 +741,19 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
             // A stored name (a body name given, a rename or a copy's names) in its slot wins.
             let name = if f.body_names.get(k).is_some_and(|n| !n.is_empty()) {
                 crate::eval::new_name(st, f, k)
-            } else if plate {
+            } else if plate.is_some() {
                 free_name(st, |i| if i == 1 { "Joint plate".into() } else { format!("Joint plate ({i})") })
             } else {
                 free_name(st, |i| format!("Joint plate packer {i}"))
             };
             filled.push(k);
+            let body = match plate {
+                Some(p) => {
+                    st.joint_welds.extend(weld_runs(f.id, &name, p, &joint.layout, weld, settings.thickness));
+                    edge_plate(body, &name, p, &joint.layout, weld, hole_edges)?
+                }
+                None => body,
+            };
             st.bodies.push(crate::ModelBody::traced_new(name, crate::lineage::numbered_tool(body), f.id));
         }
     }
@@ -526,6 +768,116 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         cut_members(st, f.id, f.component, &laid, fixing, h.d0, tap.as_ref())?;
     }
     Ok(())
+}
+
+/// The notes joint plate `kind`'s warning gives, from its rule set's checks `rules` and the weld
+/// checks under every set `welds`: the rule breaks counted (under Warn only), then each member
+/// with no weld (ruling 11: a warning under Warn only or no set, the only warning `welds` gives).
+pub(crate) fn warnings(kind: &FeatureKind, rules: &[Check], welds: &[Check]) -> Vec<String> {
+    let mut out = Vec::new();
+    let breaks = rules.iter().filter(|c| c.level == Level::Warn).count();
+    if let (FeatureKind::FrameJointPlate { rules: Some(r), .. }, 1..) = (kind, breaks) {
+        let s = if breaks == 1 { "" } else { "s" };
+        let draft = if r.snapshot.draft { ", draft" } else { "" };
+        out.push(format!("{breaks} rule break{s} ({}{draft}): see the plate's checks", rules_name(&r.snapshot)));
+    }
+    out.extend(welds.iter().filter(|c| c.level == Level::Warn).map(|c| c.text.clone()));
+    out
+}
+
+/// Plate `p` of a joint laid out as `layout`, extruded as `body` and named `name`, edged in
+/// ruling 7's order: its outline's outer edges chamfered by `weld`'s top chamfer (0: not), its
+/// holes' outer edges by `hole_edges` (their radius and the chamfer's size), then each bevel tool
+/// cut away. A failure names what failed; a bevel tool that removes nothing is an internal error,
+/// unless it opens onto the chamfered top face, whose chamfer may already have taken its material.
+fn edge_plate(
+    mut body: solidcraft_kernel::Body,
+    name: &str,
+    p: usize,
+    layout: &recipe::Layout,
+    weld: &WeldSizes,
+    hole_edges: Option<(f64, f64)>,
+) -> Result<solidcraft_kernel::Body> {
+    let top_chamfer = weld.top_chamfer;
+    if top_chamfer > 0.0 {
+        let points: Vec<Vec3> = layout.outline_points.iter().filter(|(q, _)| *q == p).flat_map(|(_, points)| points.iter().copied()).collect();
+        let what = format!("the top edge chamfer of `{name}`");
+        body = solidcraft_kernel::chamfer(&body, &points, top_chamfer).map_err(|e| member_cut_error(&what, e))?;
+    }
+    if let Some((r, size)) = hole_edges {
+        // Each hole's bore at the plate's outer face: the near plate's top, the far plate's bottom.
+        let mut points = Vec::with_capacity(layout.holes.len());
+        for h in &layout.holes {
+            let face = if p == 0 { Some(h.plate.0) } else { h.far_plate.map(|far| far.1) };
+            if let Some(d) = face {
+                points.push(solidcraft_feature_frames::frames_route::joint_plate_bore_point(h, r, (d, d)).map_err(geometry_error)?);
+            }
+        }
+        if !points.is_empty() {
+            let what = format!("the hole chamfer of `{name}`");
+            body = solidcraft_kernel::chamfer(&body, &points, size).map_err(|e| member_cut_error(&what, e))?;
+        }
+    }
+    let internal = |m: String| DocError::Kernel(solidcraft_kernel::KernelError::Internal(m));
+    let in_chamfer = weld.prep == Prep::BevelTop && top_chamfer > 0.0;
+    for (k, (_, tool)) in layout.bevels.iter().filter(|(q, _)| *q == p).enumerate() {
+        let what = format!("the bevel along `{name}`'s edge, tool {k}");
+        let tool = match tool {
+            recipe::BevelTool::Loft { sections } => solidcraft_kernel::loft(sections),
+            recipe::BevelTool::Revolve { plane, region, axis_origin, axis_dir, angle } => {
+                solidcraft_kernel::revolve(plane, std::slice::from_ref(region), *axis_origin, *axis_dir, *angle).and_then(|mut bodies| {
+                    let one = bodies.pop().filter(|_| bodies.is_empty());
+                    one.ok_or_else(|| solidcraft_kernel::KernelError::Internal("its tool isn't one solid".into()))
+                })
+            }
+        }
+        .map_err(|e| member_cut_error(&what, e))?;
+        let volume = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure_mass(b).map(|m| m.volume).map_err(|e| member_cut_error(&what, e));
+        let (before, removing) = (volume(&body)?, volume(&tool)?);
+        body = match solidcraft_kernel::boolean(&body, &tool, solidcraft_kernel::BoolOp::Cut) {
+            Ok(Some(cut)) => cut,
+            Ok(None) => return Err(internal(format!("{what}: it removed the whole plate"))),
+            Err(e) => return Err(member_cut_error(&what, e)),
+        };
+        // A tool lies inside the plate, so it removes its own volume, less where it overlaps the
+        // one before it at a square corner, or where the top chamfer took it already.
+        if !in_chamfer && before - volume(&body)? <= 1e-3 * removing {
+            return Err(internal(format!("{what}: it removed nothing")));
+        }
+    }
+    Ok(body)
+}
+
+/// The weld runs of plate `p` (named `name`) of a joint laid out as `layout`, by feature `id`,
+/// with `weld` on a plate `t` thick: a fillet or bevel along each edge run, and along each
+/// member's side edge under the overhang a flare (none with `overhang: none`) or, on a packed
+/// member, a fillet to the packer.
+fn weld_runs<'a>(id: u64, name: &'a str, p: usize, layout: &'a recipe::Layout, weld: &'a WeldSizes, t: f64) -> impl Iterator<Item = JointWeld> + 'a {
+    let (kind, size) = match weld.prep {
+        Prep::Square => (JointWeldKind::Fillet, weld.leg(t)),
+        Prep::BevelTop | Prep::BevelUnder => (JointWeldKind::Bevel, t - weld.land),
+    };
+    let packers = if p == 0 { &layout.packers } else { &layout.far_packers };
+    let run = move |r: &recipe::Run, kind, size, hidden| JointWeld {
+        feature: id,
+        plate: name.to_string(),
+        kind,
+        size,
+        length: r.length,
+        member: r.member,
+        hidden,
+        points: r.points.clone(),
+    };
+    let edges = layout.edges.iter().filter(move |r| r.plate == p).map(move |r| run(r, kind, Some(size), false));
+    let overhangs = layout.overhangs.iter().filter(move |r| r.plate == p).filter_map(move |r| {
+        let packed = r.member.is_some_and(|m| packers.iter().any(|(i, _)| *i == m));
+        match (packed, weld.overhang) {
+            (true, _) => Some(run(r, JointWeldKind::PackerFillet, Some(weld.leg(t)), true)),
+            (false, Overhang::Flare) => Some(run(r, JointWeldKind::Flare, None, true)),
+            (false, Overhang::None) => None,
+        }
+    });
+    edges.chain(overhangs)
 }
 
 /// Kernel error `e` of `what` (a cut or thread in a named member), its kind kept: a caught panic
@@ -727,6 +1079,13 @@ pub fn checks(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &
     checks_for(doc, vals, &f.kind, f.component, st)
 }
 
+/// The bevel tools feature `f`'s plates are cut with, read from the state `st` before it.
+#[cfg(test)]
+pub(crate) fn bevel_tools(doc: &Document, f: &Feature, st: &ModelState) -> Result<Vec<recipe::BevelTool>> {
+    let (laid, ..) = laid_out(doc, &doc.evaluation_values(), &f.kind, f.component, st)?;
+    Ok(laid.into_iter().flat_map(|j| j.layout.bevels.into_iter().map(|(_, t)| t)).collect())
+}
+
 /// What joint plate `kind` in `component` would be, without building anything: its rule set's
 /// checks (none without one), then what the layout changed or couldn't do, the packers it adds
 /// (one line a member and side) and the gaps too thin for one, joint by joint.
@@ -735,9 +1094,10 @@ pub fn checks_for(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Feature
         FeatureKind::FrameJointPlate { fit_holes, .. } => fit_holes.unwrap_or(0),
         _ => 0,
     };
-    let (laid, settings) = laid_out(doc, vals, kind, component, st)?;
+    let (laid, settings, weld) = laid_out(doc, vals, kind, component, st)?;
     let (fixing, _) = fixing_of(kind)?;
-    let mut out = rule_checks(kind, &laid, &settings, fixing)?;
+    let mut out = rule_checks(kind, &laid, &settings, &weld, fixing)?;
+    out.extend(weld_checks(kind, &laid, &settings, &weld)?);
     let warn = |text: String| Check::new(Level::Warn, text);
     for joint in &laid {
         let line = |i: usize| joint.members.get(i).map_or("?", |m| m.line.as_str());
@@ -789,9 +1149,10 @@ fn rules_name(s: &joint_rules::Snapshot) -> &str {
 /// restrictions, then each limit (tightened by the company set's factors), `Ok` when met and, when
 /// broken, an `Error` under Enforce or a `Warn` under Warn only. Arithmetic on the stored
 /// dimensions; t is the thinner of the plate and the thinnest tube wall (spec §11). A rivet's
-/// hole is typed, so it isn't held to a bolt's; a plug weld has no limits yet; a setscrew's thread
-/// engagement is checked where Table 5.10 has a confirmed value.
-fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, fixing: Fixing) -> Result<Vec<Check>> {
+/// hole is typed, so it isn't held to a bolt's; a plug weld has no limits; a setscrew's thread
+/// engagement is checked where Table 5.10 has a confirmed value. Then P3's top edge chamfer and
+/// the weld rules ([`weld_rule_checks`]).
+fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, weld: &WeldSizes, fixing: Fixing) -> Result<Vec<Check>> {
     let FeatureKind::FrameJointPlate { rules: Some(rules), .. } = kind else { return Ok(Vec::new()) };
     let s = &rules.snapshot;
     // A stored company set is held to the same bounds as a new one: a hand-edited design can't
@@ -864,7 +1225,7 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, f
         (Some(h), _) if fixing == Fixing::Rivet => {
             out.push(Check::new(Level::Info, format!("rivet hole {} mm: from the rivet maker's data, not checked", mm(h.d0))));
         }
-        (Some(_), _) if fixing == Fixing::PlugWeld => out.push(Check::new(Level::Info, "no rule-set limits for plug welds yet")),
+        (Some(_), _) if fixing == Fixing::PlugWeld => out.push(Check::new(Level::Info, "no rule-set limits for plug welds")),
         _ => {}
     }
     if let (Some(h), Some(d)) = (&settings.holes, d) {
@@ -973,14 +1334,316 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, f
         }
     }
     out.extend(notes);
+    // P3 edges are rounded to a radius of at least 2 mm: the top edge chamfer stands for it.
     if rules.edge_grade == EdgeGrade::P3 {
-        out.push(Check {
-            level: Level::Info,
-            text: "Edge grade P3 needs edges rounded to a radius of at least 2 mm; the plate's edges are drawn square".into(),
-            clause: Some("ISO 8501-3 Table 1".into()),
-            edition: None,
-            confidence: Some(Confidence::Checked),
-        });
+        let c = weld.top_chamfer;
+        let (level, text) = if c >= P3_EDGE - 1e-9 {
+            (Level::Ok, format!("top edge chamfer {} mm ≥ {} mm for edge grade P3", mm(c), mm(P3_EDGE)))
+        } else {
+            let e = mm(P3_EDGE);
+            // The chamfer can't be more than a third of the plate.
+            let plate = settings.thickness;
+            let fix = if plate / 3.0 < P3_EDGE - 1e-9 {
+                format!(
+                    "the chamfer can't be more than a third of the plate's {} mm: it needs a plate at least {} mm thick",
+                    mm(plate),
+                    mm(3.0 * P3_EDGE)
+                )
+            } else {
+                format!("make it at least {e} mm")
+            };
+            let text = format!(
+                "top edge chamfer {} mm is under {e} mm for edge grade P3, edges rounded to a radius of at least {e} mm (ISO 8501-3 Table 1); {fix}",
+                mm(c)
+            );
+            (broken, text)
+        };
+        out.push(Check { level, text, clause: Some("ISO 8501-3 Table 1".into()), edition: None, confidence: Some(Confidence::Checked) });
+    }
+    if let Some(w) = joint_rules::weld_limits(s.set) {
+        weld_rule_checks(&mut out, weld, &w, laid, settings, broken);
     }
     Ok(out)
+}
+
+/// ISO 8501-3 Table 1: grade P3's least edge radius, mm.
+pub const P3_EDGE: f64 = 2.0;
+/// The least fillet leg under every rule set, mm (the prototype's range); a plate thinner than
+/// this takes its thickness ([`leg_floor`]).
+pub const LEG_MIN: f64 = 2.0;
+/// A member welded less than this (mm) has no weld: the prototype's test.
+const NO_WELD: f64 = 1.0;
+/// The galvanizing checks' sources (Appendix A, "Sealing the lap"): the GAA's table, with UK
+/// galvanizers' guidance on ISO 14713-2 as the second.
+const GALVANIZING: &str = "GAA Design Manual T1, UK galvanizers on ISO 14713-2 (secondary)";
+/// EN 1993-1-8's edition the flare clauses cite.
+const EN_1993_EDITION: &str = "EN 1993-1-8:2005";
+
+/// The least fillet leg on a plate `t` thick: [`LEG_MIN`], or `t` on a thinner plate, so the
+/// default leg min(6 mm, t) always meets it.
+pub fn leg_floor(t: f64) -> f64 {
+    LEG_MIN.min(t)
+}
+
+/// The fillet leg's hard limit under every rule set, with a square edge: [`leg_floor`] to the
+/// plate's thickness `t`. An error naming its fix; none when met.
+fn leg_limit(weld: &WeldSizes, t: f64) -> Option<Check> {
+    if weld.prep != Prep::Square {
+        return None;
+    }
+    let (z, mm) = (weld.leg(t), crate::frame::short);
+    let text = if z >= leg_floor(t) - 1e-9 {
+        if z <= t + 1e-9 {
+            return None;
+        }
+        format!("fillet leg {} mm is over the plate's thickness {} mm; make it at most {} mm", mm(z), mm(t), mm(t))
+    } else if t < LEG_MIN {
+        // As the command refuses it.
+        format!("fillet leg {} mm must be the plate's thickness {} mm on a plate under {} mm thick; make it {} mm", mm(z), mm(t), mm(LEG_MIN), mm(t))
+    } else {
+        format!("fillet leg {} mm is under {} mm; make it at least {} mm", mm(z), mm(LEG_MIN), mm(LEG_MIN))
+    };
+    Some(Check::new(Level::Error, text))
+}
+
+/// Whether overhang run `r` of a joint laid out as `layout` lies on a packed member.
+fn packed(layout: &recipe::Layout, r: &recipe::Run) -> bool {
+    let packers = if r.plate == 0 { &layout.packers } else { &layout.far_packers };
+    r.member.is_some_and(|m| packers.iter().any(|(i, _)| *i == m))
+}
+
+/// What one member of a joint is welded with, over all its plates.
+#[derive(Clone, Copy, Default)]
+struct MemberWelds {
+    /// Length along the plates' edges, mm.
+    edge: f64,
+    /// Length welded under the overhang, mm: flares and fillets to packers.
+    overhang: f64,
+    /// Of that, the flares (on an unpacked member), mm.
+    flare: f64,
+    /// An overhang run left unwelded (`overhang: none` on an unpacked member): the lap is open.
+    open: bool,
+}
+
+/// Each member's welds of a joint laid out as `layout` with `weld`, in member order (ruling 10:
+/// a lap is sealed when every overhang run is welded or lies on a packed member).
+fn member_welds(layout: &recipe::Layout, weld: &WeldSizes) -> Vec<MemberWelds> {
+    // The edge runs are the same on each plate.
+    let plates = layout.plates.len() as f64;
+    let mut out: Vec<MemberWelds> = layout.edge_per_member.iter().map(|e| MemberWelds { edge: e * plates, ..MemberWelds::default() }).collect();
+    for r in &layout.overhangs {
+        let packed = packed(layout, r);
+        let Some(m) = r.member.and_then(|m| out.get_mut(m)) else { continue };
+        match (packed, weld.overhang) {
+            (true, _) => m.overhang += r.length,
+            (false, Overhang::Flare) => {
+                m.overhang += r.length;
+                m.flare += r.length;
+            }
+            (false, Overhang::None) => m.open = true,
+        }
+    }
+    out
+}
+
+/// What a plate's welds are under any rule set (ruling 8): the leg's hard limit, each joint's run
+/// lengths and, on a welded-only plate, each member with no weld: an error under Enforce, else a
+/// warning.
+fn weld_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, weld: &WeldSizes) -> Result<Vec<Check>> {
+    let FeatureKind::FrameJointPlate { lines, rules, .. } = kind else { return Err(invalid("not a joint plate")) };
+    let t = settings.thickness;
+    let mut out: Vec<Check> = leg_limit(weld, t).into_iter().collect();
+    // Lengths to 0.1 mm.
+    let len = |x: f64| crate::frame::short((x * 10.0).round() / 10.0);
+    let edge = match weld.prep {
+        Prep::Square => format!("{} mm fillet", crate::frame::short(weld.leg(t))),
+        Prep::BevelTop | Prep::BevelUnder => "bevel weld".into(),
+    };
+    for joint in laid {
+        let welds = member_welds(&joint.layout, weld);
+        let line = |i: usize| joint.members.get(i).map_or("?", |m| m.line.as_str());
+        let edges: Vec<String> = welds.iter().enumerate().map(|(i, w)| format!("{} {}", line(i), len(w.edge))).collect();
+        let total: f64 = welds.iter().map(|w| w.edge).sum();
+        let mut text = format!("Weld runs: {} mm of {edge} where the plate's edge sits on the members ({})", len(total), edges.join(", "));
+        let over: Vec<String> =
+            welds.iter().enumerate().filter(|(_, w)| w.overhang > 0.0).map(|(i, w)| format!("{} {}", line(i), len(w.overhang))).collect();
+        if !over.is_empty() {
+            let total: f64 = welds.iter().map(|w| w.overhang).sum();
+            text.push_str(&format!("; {} mm under the overhang along the members' edges ({})", len(total), over.join(", ")));
+        }
+        out.push(Check::new(Level::Info, text));
+        if *lines == Lines::None {
+            let welded = welds.iter().enumerate().map(|(i, w)| (line(i), w.edge + w.overhang));
+            out.extend(no_weld_checks(welded, rules.as_ref().map(|r| r.mode)));
+        }
+    }
+    Ok(out)
+}
+
+/// On a welded-only plate under rule-set `mode` (none: no set), each member (its name and the
+/// length welded on it) welded less than [`NO_WELD`]: an error under Enforce, else a warning.
+pub(crate) fn no_weld_checks<'a>(members: impl IntoIterator<Item = (&'a str, f64)>, mode: Option<Mode>) -> Vec<Check> {
+    let level = if mode == Some(Mode::Enforce) { Level::Error } else { Level::Warn };
+    // Not finite counts as none.
+    members
+        .into_iter()
+        .filter(|&(_, welded)| !(welded >= NO_WELD))
+        .map(|(name, _)| Check::new(level, format!("{name} has no weld: the plate doesn't reach its face")))
+        .collect()
+}
+
+/// EN 10219-2 Table 3: the largest outside corner radius of a hollow section of wall `wall`.
+fn corner_radius(wall: f64) -> f64 {
+    let k = if wall <= 6.0 {
+        2.4
+    } else if wall <= 10.0 {
+        3.0
+    } else {
+        3.6
+    };
+    k * wall
+}
+
+/// The vents a sealed galvanized lap of `area` mm² needs ([`GALVANIZING`]); none up to
+/// 10,000 mm².
+pub(crate) fn galvanizing_vents(area: f64) -> Option<&'static str> {
+    if area <= 10_000.0 {
+        None
+    } else if area <= 100_000.0 {
+        Some("2 vent holes Ø12+ (or 2 × 25 mm gaps)")
+    } else if area <= 250_000.0 {
+        Some("4 vent holes Ø12+")
+    } else {
+        Some("Ø20+ corner holes plus more along the overlap")
+    }
+}
+
+/// The rule set's weld checks of a plate laid out as `laid` with `settings` and welded as `weld`,
+/// against `w`, a limit broken at `broken` (ruling 11): the fillet's least leg and the bevel's
+/// ranges are limits; the run length, the toe and the finish are warnings in every mode, and the
+/// flare throat is a guide.
+fn weld_rule_checks(out: &mut Vec<Check>, weld: &WeldSizes, w: &joint_rules::WeldLimits, laid: &[Laid], settings: &recipe::Settings, broken: Level) {
+    let mm = crate::frame::short;
+    let t = settings.thickness;
+    let rule = |level, text: String, clause: &str, edition: Option<&str>, confidence| Check {
+        level,
+        text,
+        clause: Some(clause.into()),
+        edition: edition.map(String::from),
+        confidence: Some(confidence),
+    };
+    if weld.prep == Prep::Square {
+        let z = weld.leg(t);
+        let (a, l) = (joint_rules::THROAT * z, &w.throat_min);
+        out.push(if a >= l.value - 1e-9 {
+            Check::rule(Level::Ok, format!("fillet leg {} mm: throat {} mm ≥ {} mm", mm(z), mm(a), mm(l.value)), l)
+        } else {
+            // The leg can't be more than the plate is thick: a thinner plate can't meet it.
+            let need = w.leg_min();
+            let fix = if t < need - 1e-9 {
+                format!("the leg can't be more than the plate's {} mm: it needs a plate at least {} mm thick, or a bevel", mm(t), mm(need))
+            } else {
+                format!("make the leg at least {} mm", mm(need))
+            };
+            let text = format!("fillet leg {} mm: throat {} mm is under {} mm ({}); {fix}", mm(z), mm(a), mm(l.value), l.clause);
+            Check::rule(broken, text, l)
+        });
+        let shortest = laid.iter().flat_map(|j| &j.layout.edges).map(|r| r.length).fold(f64::INFINITY, f64::min);
+        let least = w.run_min(z);
+        if shortest < least - 1e-9 {
+            let text = format!(
+                "the shortest weld run, {} mm, is under max({} mm, {}a) = {} mm ({}); it shouldn't be counted as carrying load",
+                mm((shortest * 10.0).round() / 10.0),
+                mm(w.length_min.value),
+                mm(w.length_factor.value),
+                mm(least),
+                w.length_min.clause
+            );
+            out.push(Check::rule(Level::Warn, text, &w.length_min));
+        }
+        // Ruling 9: the toe from the set-back s, against the thickest wall's largest radius.
+        let r = laid.iter().flat_map(|j| j.walls.iter().copied()).map(corner_radius).fold(0.0, f64::max);
+        let s = settings.setback;
+        if s - z < r - 1e-9 {
+            let text = format!(
+                "the fillet's toe reaches {} mm from the tube's edge, onto its corner radius (up to {} mm); set-back s ≥ z + {} mm keeps it on the flat",
+                mm((s - z).max(0.0)),
+                mm(r),
+                mm(r)
+            );
+            out.push(rule(Level::Warn, text, "EN 10219-2 Table 3", None, Confidence::Checked));
+        }
+    } else {
+        let [first, _] = &w.bevel_angle;
+        let text = format!("{} is the nearest reference; a plate laid flat on a tube face isn't in its public part", first.clause);
+        out.push(rule(Level::Info, text, &first.clause, Some(&first.edition), Confidence::Unconfirmed));
+        // `what` `v` within the limits `lo`–`hi`, shown by `show`: met, or broken with `fix`.
+        let range = |what: &str, v: f64, [lo, hi]: &[Limit; 2], show: fn(f64) -> String, fix: Option<&str>| {
+            let (word, least, l) = if v < lo.value - 1e-9 {
+                ("under", "least", lo)
+            } else if v > hi.value + 1e-9 {
+                ("over", "most", hi)
+            } else {
+                return Check::rule(Level::Ok, format!("{what} {} is within {}–{}", show(v), show(lo.value), show(hi.value)), lo);
+            };
+            let fix = fix.map_or_else(|| format!("make it at {least} {}", show(l.value)), String::from);
+            Check::rule(broken, format!("{what} {} is {word} {} ({}); {fix}", show(v), show(l.value), l.clause), l)
+        };
+        let length: fn(f64) -> String = |x| format!("{} mm", crate::frame::short(x));
+        let degrees: fn(f64) -> String = |x| format!("{}°", crate::frame::short(x.to_degrees()));
+        out.push(range("plate thickness", t, &w.bevel_thickness, length, Some("use a square edge (fillet weld) or a thinner plate")));
+        out.push(range("bevel angle", weld.angle, &w.bevel_angle, degrees, None));
+        out.push(range("bevel land", weld.land, &w.bevel_land, length, None));
+    }
+    let per_joint: Vec<Vec<MemberWelds>> = laid.iter().map(|j| member_welds(&j.layout, weld)).collect();
+    // Each member of each joint: its name, wall, welds and contact area.
+    let members = || {
+        laid.iter()
+            .zip(&per_joint)
+            .flat_map(|(j, welds)| j.members.iter().zip(&j.walls).zip(welds).zip(&j.layout.contact).map(|(((m, w), ws), a)| (m, *w, ws, *a)))
+    };
+    // The flare throat: AISC 360-22 Table J2.2's, a guide under EN.
+    let (k, name) = match weld.process {
+        Process::Gmaw => (5.0 / 8.0, "5/8"),
+        Process::Smaw => (5.0 / 16.0, "5/16"),
+    };
+    for (m, wall, welds, _) in members() {
+        if welds.flare > 0.0 {
+            let text = format!(
+                "flare-bevel weld along {}: throat {name} R = {} mm, R = 2 × its {} mm wall (AISC 360-22 Table J2.2). EN 1993-1-8 Figure 7.5 gives no formula: the throat a is the weld's depth into the groove; the AISC value is a guide only",
+                m.line,
+                mm(k * 2.0 * wall),
+                mm(wall)
+            );
+            out.push(rule(Level::Info, text, "EN 1993-1-8 4.3.6, 7.3.1(7), Figure 7.5", Some(EN_1993_EDITION), Confidence::Checked));
+        }
+    }
+    match weld.finish {
+        Finish::Paint => {
+            if per_joint.iter().flatten().any(|w| w.open) {
+                let text =
+                    "the plate-to-tube laps are open along the tube edges; lap joints should be sealed by continuous welds against crevice corrosion";
+                out.push(rule(Level::Warn, text.into(), "ISO 12944-3 5.3", Some("ISO 12944-3:2017"), Confidence::Checked));
+            }
+        }
+        Finish::Galvanized => {
+            for (m, _, welds, area) in members() {
+                let line = &m.line;
+                let (level, text) = if welds.open {
+                    let text = format!(
+                        "galvanizing: the laps on {line} are open along the tube's edges; seal-weld them or keep a gap of at least 2.5 mm so acid can't be trapped"
+                    );
+                    (Level::Warn, text)
+                } else if !(area > 0.0) {
+                    continue;
+                } else {
+                    match galvanizing_vents(area) {
+                        None => (Level::Ok, format!("galvanizing: {area:.0} mm² sealed lap on {line}, small enough to seal fully")),
+                        Some(need) => (Level::Warn, format!("galvanizing: {area:.0} mm² sealed lap on {line} needs {need}, or a 2.5 mm gap")),
+                    }
+                };
+                out.push(rule(level, text, GALVANIZING, None, Confidence::Checked));
+            }
+        }
+    }
 }

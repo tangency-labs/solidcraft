@@ -4133,7 +4133,8 @@ fn joint_plate_dialog_sends_every_setting() {
     let settings = json!({
         "reach": "200 mm", "edges": "arc", "thickness": "t + 2 mm", "sides": "both", "cutback": "5 mm", "setback": "2 mm",
         "lines": "two", "pattern": "staggered", "hole_diameter": "18 mm", "edge_distance": "25 mm", "pitch": "50 mm",
-        "gauge": "45 mm", "end_clearance": "20 mm", "fixing": "bolt",
+        "gauge": "45 mm", "end_clearance": "20 mm", "fixing": "bolt", "hole_chamfer": "0 mm",
+        "weld": {"prep": "square", "angle": "45 deg", "land": "2 mm", "top_chamfer": "0 mm", "overhang": "flare", "process": "gmaw", "finish": "paint"},
     });
     let members = json!([{"body": m[0]}, {"body": m[1], "reach": "300 mm"}, {"body": m[2]}]);
     let with = |fit: Option<u32>| {
@@ -4331,11 +4332,12 @@ fn preview_carries_the_checks_of_the_previewed_plate() {
     let shown = serde_json::to_value(app.preview.joint_plate_checks.as_ref().unwrap()).unwrap();
     assert_eq!(shown, checks_once_made(&app));
     let texts: Vec<&str> = shown.as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap()).collect();
-    // The default 150 mm reach leaves the braces no room for a hole past the chord: said, with
-    // their packers.
-    assert_eq!(texts.len(), 4, "{texts:?}");
-    assert!(texts[..2].iter().all(|t| t.starts_with("No holes fit on ")), "{texts:?}");
-    assert!(texts[2..].iter().all(|t| t.starts_with("Packer 10 mm under ")), "{texts:?}");
+    // The weld runs line; the default 150 mm reach leaves the braces no room for a hole past the
+    // chord, said; then a packer line a brace.
+    assert_eq!(texts.len(), 5, "{texts:?}");
+    assert!(texts[0].starts_with("Weld runs: "), "{texts:?}");
+    assert!(texts[1..3].iter().all(|t| t.starts_with("No holes fit on ")), "{texts:?}");
+    assert!(texts[3..].iter().all(|t| t.starts_with("Packer 10 mm under ")), "{texts:?}");
     assert_eq!(lines(&app), texts);
     // While the next preview computes, neither the old checks nor an all-clear.
     app.preview.busy = true;
@@ -4348,7 +4350,7 @@ fn preview_carries_the_checks_of_the_previewed_plate() {
     settle_preview(&mut app);
     let now = serde_json::to_value(app.preview.joint_plate_checks.as_ref().unwrap()).unwrap();
     assert_eq!(now, checks_once_made(&app));
-    assert_eq!(now.as_array().unwrap().len(), 6, "{now}");
+    assert_eq!(now.as_array().unwrap().len(), 7, "{now}");
 }
 
 /// The position of bolt `name` in the dialog's list.
@@ -4476,9 +4478,11 @@ fn enforce_lists_every_break_and_greys_ok() {
         settle_preview(&mut h.app);
         h.frames(2);
         let checks = h.app.preview.joint_plate_checks.clone().unwrap();
-        let broken: Vec<&str> = checks.iter().filter(|c| c.level == level).map(|c| c.text.as_str()).collect();
+        // The fillet's toe on the corner radius (set-back 0) is a warning in both modes.
+        let toe = |c: &&joint_plate::Check| c.clause.as_deref() != Some("EN 10219-2 Table 3");
+        let broken: Vec<&str> = checks.iter().filter(|c| c.level == level).filter(toe).map(|c| c.text.as_str()).collect();
         assert_eq!(broken, breaks, "mode {mode}: {checks:?}");
-        assert!(checks.iter().filter(|c| c.level == level).all(|c| c.clause.as_deref() == Some("EN 1993-1-8 Table 3.3")));
+        assert!(checks.iter().filter(|c| c.level == level).filter(toe).all(|c| c.clause.as_deref() == Some("EN 1993-1-8 Table 3.3")));
         assert!(!checks.iter().any(|c| c.level == joint_plate::Level::Error && mode == 1), "{checks:?}");
         assert_eq!(h.app.preview.error.is_some(), mode == 0, "{:?}", h.app.preview.error);
         assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(ok), "mode {mode}");
@@ -4681,6 +4685,218 @@ fn setscrew_under_a_rule_set_has_no_thread_row() {
     assert_eq!(rows(&mut h, rivet), [false, false, true, false, false, true, true, false]);
     let plug = fixing_dialog(&mut h.app, &m, 3, true);
     assert!(!rows(&mut h, plug)[7], "no Bolt Grade for a plug weld");
+}
+
+/// The K joint in a harness whose window shows the whole Joint Plate dialog.
+fn weld_harness() -> (crate::scenario::Harness, Vec<String>) {
+    let (app, m) = joint_plate_k();
+    let mut h = crate::scenario::Harness::new();
+    *h.app = app;
+    h.call("ui.resize", json!({"width": 1600, "height": 1200}));
+    (h, m)
+}
+
+/// Which of `labels` dialog `d` shows as rows once drawn.
+fn shown_rows<const N: usize>(h: &mut crate::scenario::Harness, d: Dialog, labels: [&str; N]) -> [bool; N] {
+    h.app.dialog = Some(d);
+    h.frames(3);
+    labels.map(|label| crate::scenario::rect_of(&format!("dialog:row:{label}")).is_some())
+}
+
+/// A square edge shows its fillet leg; a bevel from either face shows its angle and land instead.
+#[test]
+fn edges_and_weld_rows_follow_the_preparation() {
+    let (mut h, m) = weld_harness();
+    let labels = ["Weld Preparation", "Fillet Leg z", "Bevel Angle β", "Land", "Top Edge Chamfer", "Under the Overhang", "Finish"];
+    for (prep, square) in [(0, true), (1, false), (2, false)] {
+        let face = chord_top(&h.app, &m[0]);
+        let mut d = joint_plate_dialog(&mut h.app, face);
+        joint_plate(&mut d).prep = prep;
+        assert_eq!(shown_rows(&mut h, d, labels), [true, square, !square, !square, true, true, true], "prep {prep}");
+    }
+}
+
+/// The welding process is for the flare-bevel weld under the overhang only.
+#[test]
+fn process_row_shows_only_with_flare() {
+    let (mut h, m) = weld_harness();
+    for (overhang, shown) in [(0, true), (1, false)] {
+        let face = chord_top(&h.app, &m[0]);
+        let mut d = joint_plate_dialog(&mut h.app, face);
+        joint_plate(&mut d).overhang = overhang;
+        assert_eq!(shown_rows(&mut h, d, ["Welding Process", "Finish"]), [shown, true], "overhang {overhang}");
+    }
+}
+
+/// The Hole Chamfer row is in Holes for hole lines of bolts or rivets; with no lines or for a plug
+/// weld it hides and the command gets none (it refuses one there). The engine makes each plate.
+#[test]
+fn hole_chamfer_row_hides_for_plug_welds_and_no_holes() {
+    let (mut h, m) = weld_harness();
+    for (lines, fixing, shown) in [(1, 0, true), (2, 1, true), (1, 3, false), (0, 0, false)] {
+        let mut d = fixing_dialog(&mut h.app, &m, fixing, false);
+        let k = joint_plate(&mut d);
+        k.lines = lines;
+        k.hole_chamfer = "1 mm".into();
+        let c = apply_commands(&h.app, &d).unwrap();
+        let at = format!("lines {lines}, fixing {fixing}");
+        assert_eq!(c[0].1.get("hole_chamfer"), shown.then_some(&json!("1 mm")), "{at}");
+        h.app.session.scratch().execute(&c[0].0, &c[0].1).unwrap_or_else(|e| panic!("{at}: {e}"));
+        assert_eq!(shown_rows(&mut h, d, ["Hole Chamfer"]), [shown], "{at}");
+        // Hidden, the value typed is kept for when the row comes back.
+        assert_eq!(joint_plate(h.app.dialog.as_mut().unwrap()).hole_chamfer, "1 mm");
+    }
+}
+
+/// OK sends the whole `weld` as typed, expressions and all, and the plate stores it; an empty leg
+/// is left out (min(6 mm, t)).
+#[test]
+fn the_dialog_runs_the_weld_params() {
+    let (mut app, m) = joint_plate_k();
+    app.run("parameters.add", json!({"name": "t", "expression": "10 mm"})).unwrap();
+    let mut d = fixing_dialog(&mut app, &m, 0, false);
+    let default = apply_commands(&app, &d).unwrap()[0].1["weld"].clone();
+    assert_eq!(
+        default,
+        json!({"prep": "square", "angle": "45 deg", "land": "2 mm", "top_chamfer": "0 mm", "overhang": "flare", "process": "gmaw", "finish": "paint"})
+    );
+    let k = joint_plate(&mut d);
+    k.thickness = "t".into();
+    (k.prep, k.overhang, k.process, k.finish) = (1, 1, 1, 1);
+    k.leg = "5 mm".into();
+    k.angle = "40 deg".into();
+    k.land = "1.5 mm".into();
+    k.top_chamfer = "t / 5".into();
+    k.hole_chamfer = "1 mm".into();
+    let c = apply_commands(&app, &d).unwrap();
+    let weld = json!({
+        "prep": "bevel_top", "leg": "5 mm", "angle": "40 deg", "land": "1.5 mm", "top_chamfer": "t / 5",
+        "overhang": "none", "process": "smaw", "finish": "galvanized",
+    });
+    assert_eq!((&c[0].1["weld"], &c[0].1["hole_chamfer"]), (&weld, &json!("1 mm")));
+    run_all(&mut app, c);
+    let FeatureKind::FrameJointPlate { weld: stored, hole_chamfer, .. } = &app.session.doc.features.last().unwrap().kind else { panic!() };
+    assert_eq!((serde_json::to_value(stored).unwrap(), hole_chamfer.as_str()), (weld, "1 mm"));
+}
+
+/// Ruling 11: Eurocode under Enforce moves a fillet leg under 3/0.7 mm up to 4.29 mm with a note;
+/// Warn only keeps it. Under Enforce, edge grade P3 moves the top edge chamfer up to 2 mm. An
+/// empty leg is min(6 mm, t); a bevel's hidden leg isn't moved. The plate as moved is made. On a
+/// plate too thin for the minimum, neither goes past its hard limit (the leg the thickness, the
+/// chamfer a third of it), and the note says the plate it needs.
+#[test]
+fn enforce_bumps_the_leg_to_the_en_minimum() {
+    let (mut app, m) = joint_plate_k();
+    let face = chord_top(&app, &m[0]);
+    let mut d = joint_plate_dialog(&mut app, face);
+    let change = |app: &SolveApp, k: &mut crate::dialogs_joint_plate::JointPlate, f: &dyn Fn(&mut crate::dialogs_joint_plate::Rules)| {
+        let was = k.rules.clone();
+        f(&mut k.rules);
+        crate::dialogs_joint_plate::rules_changed(app, k, &was);
+    };
+    let k = joint_plate(&mut d);
+    // Long enough for a hole on every member: under Enforce one without is refused.
+    k.reach = "260 mm".into();
+    k.leg = "4 mm".into();
+    k.top_chamfer = "1 mm".into();
+    change(&app, k, &|r| (r.set, r.mode) = (1, 1));
+    assert_eq!((k.leg.as_str(), k.weld_moved.len()), ("4 mm", 0), "Warn only keeps it");
+    change(&app, k, &|r| r.mode = 0);
+    assert_eq!(k.leg, "4.29 mm");
+    assert_eq!(k.weld_moved, ["Fillet leg 4 → 4.29 mm for EN 1993-1-8 4.5.2"]);
+    change(&app, k, &|r| r.edge_grade = 2);
+    assert_eq!((k.leg.as_str(), k.top_chamfer.as_str()), ("4.29 mm", "2 mm"));
+    assert_eq!(k.weld_moved, ["Top edge chamfer 1 → 2 mm for edge grade P3"]);
+    let c = apply_commands(&app, &d).unwrap();
+    app.session.scratch().execute(&c[0].0, &c[0].1).unwrap();
+    // An empty leg on a 4 mm plate is 4 mm, which can't reach 4.29 mm: it stays the thickness.
+    let k = joint_plate(&mut d);
+    k.leg.clear();
+    k.thickness = "4 mm".into();
+    change(&app, k, &|r| r.set = 0);
+    change(&app, k, &|r| r.set = 1);
+    assert_eq!(k.leg, "");
+    assert_eq!(k.weld_moved, ["Fillet leg 4 → 4 mm, the plate's thickness: EN 1993-1-8 4.5.2 needs a plate at least 4.29 mm thick"]);
+    // A leg typed under it goes up to the thickness (the empty leg), not past it.
+    k.leg = "3 mm".into();
+    change(&app, k, &|r| r.set = 0);
+    change(&app, k, &|r| r.set = 1);
+    assert_eq!(k.leg, "");
+    assert_eq!(k.weld_moved, ["Fillet leg 3 → 4 mm, the plate's thickness: EN 1993-1-8 4.5.2 needs a plate at least 4.29 mm thick"]);
+    // A bevel's leg doesn't apply: kept.
+    k.leg = "3 mm".into();
+    k.prep = 1;
+    change(&app, k, &|r| r.set = 0);
+    change(&app, k, &|r| r.set = 1);
+    assert_eq!((k.leg.as_str(), k.weld_moved.len()), ("3 mm", 0));
+    // P3 on the 4 mm plate: the chamfer stops at a third of it.
+    k.top_chamfer = "1 mm".into();
+    change(&app, k, &|r| r.edge_grade = 0);
+    change(&app, k, &|r| r.edge_grade = 2);
+    assert_eq!(k.top_chamfer, "1.33 mm");
+    assert_eq!(k.weld_moved, ["Top edge chamfer 1 → 1.33 mm, a third of the plate's thickness: edge grade P3 needs a plate at least 6 mm thick"]);
+}
+
+/// Editing a plate brings back its weld and hole chamfer as stored, expressions shown as typed, and
+/// sends them again.
+#[test]
+fn editing_a_plate_keeps_its_weld() {
+    let (mut app, m) = joint_plate_k();
+    app.run("parameters.add", json!({"name": "t", "expression": "10 mm"})).unwrap();
+    let mut d = fixing_dialog(&mut app, &m, 0, false);
+    let k = joint_plate(&mut d);
+    (k.prep, k.overhang, k.process, k.finish) = (2, 0, 1, 1);
+    k.leg = "5 mm".into();
+    k.angle = "50 deg".into();
+    k.land = "1 mm".into();
+    k.top_chamfer = "t / 4".into();
+    k.hole_chamfer = "1.5 mm".into();
+    let made = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, made.clone());
+    let f = app.session.doc.features.last().unwrap().id;
+    let mut e = edit_dialog(&app, f, None).unwrap();
+    let k = joint_plate(&mut e);
+    assert_eq!((k.prep, k.overhang, k.process, k.finish), (2, 0, 1, 1));
+    assert_eq!([&k.leg, &k.angle, &k.land, &k.top_chamfer, &k.hole_chamfer], ["5 mm", "50 deg", "1 mm", "t / 4", "1.5 mm"]);
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(c[0].1["params"], made[0].1);
+}
+
+/// The overlay draws one stroke per weld run of a shown plate, dashed for a run under the plate,
+/// and nothing for a hidden plate.
+#[test]
+fn weld_runs_are_drawn_for_visible_plates() {
+    let (mut app, m) = joint_plate_k();
+    let face = chord_top(&app, &m[0]);
+    let d = joint_plate_dialog(&mut app, face);
+    let made = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, made);
+    let st = crate::open_meshing::shown_world(&app);
+    let welds = &st.joint_welds;
+    let strokes = crate::viewport::weld_strokes(welds, |b| app.body_visible(b));
+    assert_eq!(strokes.len(), welds.len(), "{welds:?}");
+    for ((points, dashed), w) in strokes.iter().zip(welds) {
+        assert_eq!((*points, *dashed), (w.points.as_slice(), w.hidden));
+    }
+    assert!(strokes.iter().any(|s| s.1) && strokes.iter().any(|s| !s.1), "solid along the edges, dashed under the overhang: {welds:?}");
+    let plate = welds[0].plate.clone();
+    app.session.visibility.hidden_bodies.push(plate.clone());
+    assert!(!app.body_visible(&plate));
+    let others = welds.iter().filter(|w| w.plate != plate).count();
+    assert_eq!(crate::viewport::weld_strokes(welds, |b| app.body_visible(b)).len(), others);
+}
+
+/// A hidden weld run with an end far off screen is cut to the view before it is dashed: a shape
+/// for each dash in view, not for each of the line's.
+#[test]
+fn a_hidden_weld_run_is_dashed_only_in_view() {
+    let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0));
+    let stroke = egui::Stroke::new(2.0, egui::Color32::WHITE);
+    let run = vec![egui::pos2(10.0, 200.0), egui::pos2(1e6, 200.0)];
+    let dashes = crate::viewport::weld_shapes(run.clone(), true, clip, stroke).len();
+    assert!((1..=600 / 7 + 6).contains(&dashes), "{dashes} dashes");
+    assert_eq!(crate::viewport::weld_shapes(run, false, clip, stroke).len(), 1);
 }
 
 /// A company set tightening Eurocode: edge and pitch × 1.1, the bolts given, any thickness.

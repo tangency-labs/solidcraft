@@ -989,7 +989,7 @@ fn joint_plate_packers_for_smaller_braces() {
     // The checks name them, and nothing else.
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).filter(|(_, t)| !t.starts_with("Weld runs: ")).collect();
     let info = crate::joint_plate::Level::Info;
     assert_eq!(texts, [(info, "Packer 10 mm under b1"), (info, "Packer 10 mm under b2")]);
 }
@@ -1210,7 +1210,7 @@ fn joint_plate_checks_report_gaps_too_thin_for_a_packer() {
     assert_eq!(joint_plate_bodies(&model, id).len(), 2);
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).filter(|(_, t)| !t.starts_with("Weld runs: ")).collect();
     let info = crate::joint_plate::Level::Info;
     let want = [
         (info, "Gap 0.3 mm under b1: no packer"),
@@ -1232,7 +1232,7 @@ fn joint_plate_checks_name_each_packer_once() {
     assert!(bodies.len() >= 2 + 4, "two plates and the chord's packer in two each side: {bodies:?}");
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).filter(|(_, t)| !t.starts_with("Weld runs: ")).collect();
     let info = crate::joint_plate::Level::Info;
     assert_eq!(texts, [(info, "Packer 10 mm under chord"), (info, "Packer 10 mm over the far plate at chord")]);
 }
@@ -1339,7 +1339,13 @@ fn k_joint_rule_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Lev
     let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
-    checks.into_iter().filter_map(|c| Some((c.level, c.text, c.clause?))).collect()
+    checks.into_iter().filter(|c| !weld_rule(c)).filter_map(|c| Some((c.level, c.text, c.clause?))).collect()
+}
+
+/// Whether check `c` is one of the weld rules (stage 6), which the bolt tests leave out.
+fn weld_rule(c: &crate::joint_plate::Check) -> bool {
+    let weld = ["EN 1993-1-8 4.", "EN 10219-2", "ISO 9692-1", "ISO 12944-3", "GAA "];
+    c.clause.as_deref().is_some_and(|clause| weld.iter().any(|w| clause.starts_with(w)))
 }
 
 /// The warning feature `id`'s evaluation gave, or "".
@@ -1364,7 +1370,7 @@ fn eurocode_checks_on_the_k_joint() {
     assert_eq!(head.level, Level::Info);
     assert_eq!(head.text, "Eurocode rules, EN 1993-1-8:2005 + EN 1090-2:2018 (draft: not yet signed off against the standards)");
     assert_eq!(head.edition.as_deref(), Some("EN 1993-1-8:2005 + EN 1090-2:2018"));
-    let limits: Vec<_> = checks.iter().filter(|c| c.clause.is_some()).collect();
+    let limits: Vec<_> = checks.iter().filter(|c| c.clause.is_some() && !weld_rule(c)).collect();
     let t11 = "EN 1090-2 6.6.1 Table 11";
     for c in &limits {
         assert_eq!(c.level, Level::Ok, "{c:?}");
@@ -1386,12 +1392,12 @@ fn eurocode_checks_on_the_k_joint() {
             ("end clearance 35 mm ≥ 1.2 d₀ = 26.4 mm", "EN 1993-1-8 1.5"),
         ]
     );
-    assert_eq!(warning_of(&model, id), "");
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
     // A pitch of 40 breaks 2.2 d₀ = 48.4: kept and marked under Warn only.
     extra["pitch"] = "40".into();
     let (_, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
     assert!(!joint_plate_bodies(&model, id).is_empty());
-    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
     let broken =
         (Level::Warn, "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm".to_string(), t33.to_string());
     let checks = k_joint_rule_checks(extra.clone());
@@ -1400,7 +1406,7 @@ fn eurocode_checks_on_the_k_joint() {
     // An edge of 20 breaks 1.2 d₀ too: two breaks.
     extra["edge_distance"] = "20".into();
     let (_, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
-    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "3 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
     // Not exposed: no greatest edge distance.
     extra["rules"]["exposed"] = false.into();
     let checks = k_joint_rule_checks(extra);
@@ -1475,8 +1481,9 @@ fn rule_checks_cover_staggered_lines_punching_and_notes() {
             punch.clone(),
         ),
         (
-            Level::Info,
-            "Edge grade P3 needs edges rounded to a radius of at least 2 mm; the plate's edges are drawn square".to_string(),
+            Level::Warn,
+            "top edge chamfer 0 mm is under 2 mm for edge grade P3, edges rounded to a radius of at least 2 mm (ISO 8501-3 Table 1); make it at least 2 mm"
+                .to_string(),
             "ISO 8501-3 Table 1".to_string(),
         ),
     ];
@@ -1497,6 +1504,7 @@ fn rule_checks_cover_staggered_lines_punching_and_notes() {
     let checks: Vec<_> = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id))
         .unwrap()
         .into_iter()
+        .filter(|c| !weld_rule(c))
         .filter_map(|c| Some((c.level, c.text, c.clause?)))
         .collect();
     let broken = (Level::Warn, "punched holes: thickness 20 mm is over 1.4 d₀ = 18.2 mm (EN 1090-2 6.6.3); drill the holes".to_string(), punch);
@@ -1504,7 +1512,7 @@ fn rule_checks_cover_staggered_lines_punching_and_notes() {
     let (warns, infos): (Vec<_>, Vec<_>) = checks.iter().filter(|c| c.0 != Level::Ok).partition(|c| c.0 == Level::Warn);
     assert_eq!(warns, [&broken], "{checks:?}");
     assert!(infos.is_empty(), "no 4.6 punching note, no P1 note: {checks:?}");
-    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
 }
 
 /// Note 5 holds every pair of staggered holes, two of one line too: at pitch 50 and gauge 48 the
@@ -1551,7 +1559,7 @@ fn an_edited_smaller_hole_keeps_the_bolts_limits() {
 fn enforce_plate_fails_on_rebuild_when_a_wall_thins() {
     let (mut doc, model, id) = k_joint(None, (0.0, 0.0), eurocode_k_joint("enforce", "65"));
     assert_eq!(joint_plate_bodies(&model, id).len(), 1);
-    assert_eq!(warning_of(&model, id), "");
+    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
     // The wall edited on the standard size, as the member's dialog edits a dimension: the body
     // keeps its name, so the plate's face is still found.
     let member = doc.features.iter().find(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).unwrap().id;
@@ -1574,7 +1582,7 @@ fn enforce_plate_fails_on_rebuild_when_a_wall_thins() {
     let mut model = crate::Model::new();
     model.evaluate(&doc);
     assert_eq!(joint_plate_bodies(&model, id).len(), 1);
-    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
 }
 
 /// The saved joint plate feature's JSON in `json`, a saved design.
@@ -1634,7 +1642,7 @@ fn rebuild_uses_the_stored_snapshot() {
     let edge = checks.iter().find(|c| c.text.starts_with("edge distance 35 mm is under")).unwrap_or_else(|| panic!("{checks:?}"));
     assert_eq!(edge.level, Level::Warn);
     assert_eq!(edge.text, "edge distance 35 mm is under 2 d₀ = 44 mm (EN 1993-1-8 Table 3.3); make it at least 44 mm");
-    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
 }
 
 /// Company set "Acme" on the Eurocode set, changed by `change`.
@@ -1689,11 +1697,11 @@ fn company_restrictions_are_checked() {
                 confidence: Some(crate::joint_rules::Confidence::Checked),
             };
             assert!(checks.contains(&want), "{want:?} in {checks:?}");
-            let breaks = checks.iter().filter(|c| c.clause.is_some() && matches!(c.level, Level::Warn | Level::Error)).count();
+            let breaks = checks.iter().filter(|c| c.clause.is_some() && !weld_rule(c) && matches!(c.level, Level::Warn | Level::Error)).count();
             assert_eq!(breaks, 1, "{checks:?}");
             if level == Level::Warn {
                 assert!(!joint_plate_bodies(&model, id).is_empty());
-                assert_eq!(warning_of(&model, id), "1 rule break (Acme, draft): see the plate's checks");
+                assert_eq!(warning_of(&model, id), "2 rule breaks (Acme, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
             } else {
                 assert!(error_of(&model, id).contains(&format!("{text}: edit the plate, or switch to Warn only")), "{}", error_of(&model, id));
                 assert!(!model.state().bodies.iter().any(|b| b.feature == id));
@@ -1759,7 +1767,7 @@ fn company_snapshot_wins_on_rebuild() {
     // The tightened limit keeps its base edition and confidence.
     let edge = before.iter().find(|c| c.text.starts_with("edge distance 35 mm ≥ 1.2 d₀ × 1.1")).unwrap();
     assert_eq!((edge.edition.as_deref(), edge.confidence), (Some("EN 1993-1-8:2005"), Some(crate::joint_rules::Confidence::Checked)));
-    assert_eq!(warning_of(&model, id), "1 rule break (Acme, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Acme, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
     // The set is changed in preferences, then the design is opened where it doesn't exist.
     company.edge_factor = 2.0;
     company.bolts = vec!["M16".into()];
@@ -1899,8 +1907,8 @@ fn plug_weld_holes_stay_in_the_plate() {
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
     let texts: Vec<(Level, &str)> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
-    assert!(texts.contains(&(Level::Info, "no rule-set limits for plug welds yet")), "{texts:?}");
-    assert!(checks.iter().all(|c| c.level == Level::Info), "{texts:?}");
+    assert!(texts.contains(&(Level::Info, "no rule-set limits for plug welds")), "{texts:?}");
+    assert!(checks.iter().all(|c| c.level == Level::Info || weld_rule(c)), "{texts:?}");
     // Punching holds for any hole in the plate: the limit (10 ≤ 1.4 × 22 = 30.8) and a company set
     // that forbids it.
     let company = acme(|c| c.punching = false);
@@ -2098,7 +2106,7 @@ fn setscrew_engagement_is_checked_for_8_8_in_s355_only() {
     // Warn only: built and tapped (M20), the break listed with its clause, edition and confidence.
     extra["rules"]["mode"] = "warn".into();
     let (doc, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
-    assert_eq!(warning_of(&model, id), "1 rule break (Eurocode, draft): see the plate's checks");
+    assert_eq!(warning_of(&model, id), "2 rule breaks (Eurocode, draft): see the plate's checks"); // and the fillet's toe on the corner radius (set-back 0)
     assert!(model.state().threads.iter().any(|t| t.feature == id && t.designation == "M20"));
     let f = doc.feature(id).unwrap();
     let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
@@ -2216,6 +2224,456 @@ fn removing_the_plate_restores_the_members() {
     assert!(undone.state().threads.iter().any(|t| t.feature == id));
 }
 
+/// The K joint with its edges 10 mm in from the members' sides (so each plate edge on a member
+/// lies inside its face), and `extra`.
+fn weld_k_joint(braces: Option<(serde_json::Value, &str)>, extra: serde_json::Value) -> (crate::Document, crate::Model, u64) {
+    let mut settings = serde_json::json!({"setback": "10"});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        settings[k] = v.clone();
+    }
+    k_joint(braces, (0.0, 0.0), settings)
+}
+
+/// Feature `id`'s weld runs in `model`.
+fn joint_welds(model: &crate::Model, id: u64) -> Vec<crate::joint_plate::JointWeld> {
+    model.state().joint_welds.iter().filter(|w| w.feature == id).cloned().collect()
+}
+
+/// The face of `body` lying at height `z` (all its edges there): its edges' polylines.
+fn level_face(body: &solidcraft_kernel::Body, z: f64) -> Vec<Vec<Vec3>> {
+    let mut faces: Vec<Vec<Vec<Vec3>>> = (0..body.face_count())
+        .map(|i| body.face_edge_polylines(i))
+        .filter(|lines| !lines.is_empty() && lines.iter().flatten().all(|p| (p.z - z).abs() < 1e-6))
+        .collect();
+    assert_eq!(faces.len(), 1, "one face at z = {z}");
+    faces.remove(0)
+}
+
+/// The length of the polylines `lines`.
+fn polyline_length(lines: &[Vec<Vec3>]) -> f64 {
+    lines.iter().flat_map(|l| l.windows(2)).map(|w| (w[1] - w[0]).len()).sum()
+}
+
+/// The length of the line through the centroids of a triangle of width `w` in from a closed
+/// polygon's edge or an open run of straight pieces (`points` in order, counter-clockwise round
+/// the plate seen from +z): each piece's length, less (w / 3) tan(θ / 2) at each end mitred at a
+/// turn θ (left turns positive), so that the triangle's area times it is the volume of the
+/// mitred prism.
+fn centroid_length(points: &[Vec3], closed: bool, w: f64) -> f64 {
+    let mut pts: Vec<Vec2> = points.iter().map(|p| Vec2::new(p.x, p.y)).collect();
+    if closed {
+        pts.push(pts[0]);
+        pts.push(pts[1]);
+    }
+    let length: f64 = pts.windows(2).take(points.len() - usize::from(!closed)).map(|w| (w[1] - w[0]).len()).sum();
+    let turns: f64 = pts
+        .windows(3)
+        .map(|v| {
+            let (a, b) = (v[1] - v[0], v[2] - v[1]);
+            (a.x * b.y - a.y * b.x).det_atan2(a.x * b.x + a.y * b.y)
+        })
+        .map(|t| (t / 2.0).det_tan())
+        .sum();
+    length - 2.0 * w / 3.0 * turns
+}
+
+/// The outline of the planar face `edges` (one closed loop of straight edges) as its corners in
+/// order, counter-clockwise from +z.
+fn outline_corners(edges: &[Vec<Vec3>]) -> Vec<Vec3> {
+    let mut left: Vec<(Vec3, Vec3)> = edges.iter().map(|l| (l[0], *l.last().unwrap())).collect();
+    let (start, mut at) = left.remove(0);
+    let mut corners = vec![start];
+    while !left.is_empty() {
+        let next = left.iter().position(|(a, b)| (*a - at).len() < 1e-6 || (*b - at).len() < 1e-6).expect("a closed loop");
+        let (a, b) = left.remove(next);
+        corners.push(at);
+        at = if (a - at).len() < 1e-6 { b } else { a };
+    }
+    let area: f64 =
+        (0..corners.len()).map(|i| corners[i].x * corners[(i + 1) % corners.len()].y - corners[(i + 1) % corners.len()].x * corners[i].y).sum();
+    if area < 0.0 {
+        corners.reverse();
+    }
+    corners
+}
+
+/// Review Focus 3 base: with the default settings (square edges, no chamfers) the K joint's
+/// plate keeps stage 2's volume, and its edge runs are recorded.
+#[test]
+fn a_square_plate_keeps_its_stage_5_volume() {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let Some(crate::FeatureKind::FrameJointPlate { weld, hole_chamfer, .. }) = doc.feature(id).map(|f| &f.kind) else { panic!("a joint plate") };
+    assert_eq!((weld, hole_chamfer.as_str()), (&crate::joint_plate::Weld::default(), "0 mm"));
+    let [(_, volume, _)] = joint_plate_bodies(&model, id)[..] else { panic!("one plate") };
+    let want = 103792.8066 * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+    assert!(!joint_welds(&model, id).is_empty());
+}
+
+/// Ruling 5: a plate saved without `weld` takes min(6 mm, t) as its fillet leg, so a 5 mm plate's
+/// runs are 5 mm fillets and a 10 mm plate's 6 mm; a leg stored is kept.
+#[test]
+fn a_plate_without_a_leg_takes_min_6_mm_and_its_thickness() {
+    use crate::joint_plate::JointWeldKind as K;
+    for (extra, leg) in [
+        (serde_json::json!({"thickness": "5"}), 5.0),
+        (serde_json::json!({}), 6.0),
+        (serde_json::json!({"thickness": "5", "weld": {"leg": "4"}}), 4.0),
+    ] {
+        let (_, model, id) = weld_k_joint(None, extra.clone());
+        let welds = joint_welds(&model, id);
+        let fillets: Vec<_> = welds.iter().filter(|w| w.kind == K::Fillet).collect();
+        assert!(!fillets.is_empty() && fillets.iter().all(|w| w.size == Some(leg)), "{extra}: {welds:?}");
+    }
+}
+
+/// Review Focus 1: a 45° top bevel with a 2 mm land on the K joint (t 10: W = 8, the triangle
+/// 8 × 8 / 2) cuts along the edge runs only, mitred at their corners: the plate loses exactly the
+/// mitred prisms' volume, and an edge over open air keeps its square edge.
+#[test]
+fn a_bevel_cuts_only_the_welded_stretches() {
+    let (_, square, square_id) = weld_k_joint(None, serde_json::json!({}));
+    let (_, model, id) = weld_k_joint(None, serde_json::json!({"weld": {"prep": "bevel_top", "angle": "45 deg", "land": "2"}}));
+    let welds = joint_welds(&model, id);
+    let runs: Vec<_> = welds.iter().filter(|w| w.kind == crate::joint_plate::JointWeldKind::Bevel).collect();
+    assert!(runs.len() >= 3, "{welds:?}");
+    let w = 8.0;
+    let want: f64 = runs.iter().map(|r| w * w / 2.0 * centroid_length(&r.points, false, w)).sum();
+    let ([(_, before, _)], [(_, after, _)]) = (&joint_plate_bodies(&square, square_id)[..], &joint_plate_bodies(&model, id)[..]) else {
+        panic!("one plate")
+    };
+    let lost = before - after;
+    assert!((lost - want).abs() <= 1e-9 * want, "{lost} vs {want}");
+    // Every edge of the square plate's top face over open air is still there; every one on a
+    // run has moved W in.
+    let st = model.state();
+    let plate = &st.bodies.iter().find(|b| b.feature == id).unwrap().body;
+    let square_plate = square.state().bodies.iter().find(|b| b.feature == square_id).unwrap().body.clone();
+    let on_run = |p: Vec3| {
+        runs.iter().flat_map(|r| r.points.windows(2)).any(|s| {
+            let (a, b) = (Vec2::new(s[0].x, s[0].y), Vec2::new(s[1].x, s[1].y));
+            let (d, q) = (b - a, Vec2::new(p.x, p.y) - a);
+            let t = (q.x * d.x + q.y * d.y) / (d.x * d.x + d.y * d.y);
+            (0.0..=1.0).contains(&t) && (q - d * t).len() < 1e-6
+        })
+    };
+    let (mut open, mut welded) = (0, 0);
+    for edge in level_face(&square_plate, 60.0) {
+        let mid = (edge[0] + *edge.last().unwrap()) * 0.5;
+        let kept = plate.nearest_edge(mid, 1e-3).unwrap().is_some_and(|(_, d)| d < 1e-6);
+        if on_run(mid) {
+            welded += 1;
+            assert!(!kept, "a welded edge at {mid:?} kept its square top edge");
+        } else {
+            open += 1;
+            assert!(kept, "an edge over open air at {mid:?} lost its square top edge");
+        }
+    }
+    assert!(open > 0 && welded > 0, "{open} open, {welded} welded");
+}
+
+/// Under the members: `bevel_under` bevels the face against the members, on both plates (the
+/// far plate's top), and leaves their outer faces whole; it removes what `bevel_top` does.
+#[test]
+fn bevel_under_cuts_the_face_against_the_members() {
+    let both = |prep: &str| serde_json::json!({"sides": "both", "weld": {"prep": prep}});
+    let (_, square, square_id) = weld_k_joint(None, both("square"));
+    let (_, top, top_id) = weld_k_joint(None, both("bevel_top"));
+    let (_, under, under_id) = weld_k_joint(None, both("bevel_under"));
+    let plates = |m: &crate::Model, id: u64| m.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.body.clone()).collect::<Vec<_>>();
+    let (square, top, under) = (plates(&square, square_id), plates(&top, top_id), plates(&under, under_id));
+    assert_eq!((square.len(), top.len(), under.len()), (2, 2, 2));
+    let volume = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure_mass(b).unwrap().volume;
+    let perimeter = |b: &solidcraft_kernel::Body, z: f64| polyline_length(&level_face(b, z));
+    // (outer face, face against the members) of the near plate and the far one.
+    for (p, (outer, inner)) in [(60.0, 50.0), (-60.0, -50.0)].into_iter().enumerate() {
+        let lost = volume(&square[p]) - volume(&under[p]);
+        let lost_top = volume(&square[p]) - volume(&top[p]);
+        assert!(lost > 1000.0 && (lost - lost_top).abs() <= 1e-9 * lost, "plate {p}: {lost} vs {lost_top}");
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        assert!(same(perimeter(&under[p], outer), perimeter(&square[p], outer)), "plate {p}: its outer face whole");
+        assert!(perimeter(&under[p], inner) < perimeter(&square[p], inner) - 1.0, "plate {p}: its inner face bevelled");
+        assert!(same(perimeter(&top[p], inner), perimeter(&square[p], inner)), "plate {p}: bevel_top keeps the inner face whole");
+        assert!(perimeter(&top[p], outer) < perimeter(&square[p], outer) - 1.0, "plate {p}: bevel_top bevels the outer face");
+    }
+}
+
+/// A 2 mm top chamfer round the K joint's outline removes the triangle 2 × 2 / 2 along it,
+/// mitred at each corner; a 2 mm hole chamfer on its 12 holes of d₀ 22 removes π c² (r + c/3)
+/// each; both together remove the sum.
+#[test]
+fn top_and_hole_chamfers_cut_the_outer_edges() {
+    let c: f64 = 2.0;
+    let volume = |extra: serde_json::Value| {
+        let (_, model, id) = weld_k_joint(None, extra);
+        let [(_, v, _)] = joint_plate_bodies(&model, id)[..] else { panic!("one plate") };
+        (model, id, v)
+    };
+    let (square, square_id, plain) = volume(serde_json::json!({"lines": "one"}));
+    let top_face = level_face(&square.state().bodies.iter().find(|b| b.feature == square_id).unwrap().body, 60.0);
+    let outline: Vec<Vec<Vec3>> = top_face.into_iter().filter(|l| l.len() == 2).collect();
+    let top_want = c * c / 2.0 * centroid_length(&outline_corners(&outline), true, c);
+    let hole_want = 12.0 * PI * c * c * (11.0 + c / 3.0);
+    let (_, _, topped) = volume(serde_json::json!({"lines": "one", "weld": {"top_chamfer": c.to_string()}}));
+    let (_, _, holed) = volume(serde_json::json!({"lines": "one", "hole_chamfer": c.to_string()}));
+    let (_, _, both) = volume(serde_json::json!({"lines": "one", "weld": {"top_chamfer": c.to_string()}, "hole_chamfer": c.to_string()}));
+    for (what, got, want) in [("top", plain - topped, top_want), ("holes", plain - holed, hole_want), ("both", plain - both, top_want + hole_want)] {
+        assert!((got - want).abs() <= 1e-9 * want, "{what}: {got} vs {want}");
+    }
+    // Plug welds' holes aren't chamfered.
+    let (_, _, plug) = volume(serde_json::json!({"lines": "one", "fixing": "plug_weld", "hole_chamfer": c.to_string()}));
+    let (_, _, plug_plain) = volume(serde_json::json!({"lines": "one", "fixing": "plug_weld"}));
+    assert!((plug - plug_plain).abs() <= 1e-9 * plug, "{plug} vs {plug_plain}");
+}
+
+/// Ruling 6 on both plates: the top and hole chamfers cut each plate's outer face (the far
+/// plate's bottom), each losing its own outline's mitred chamfer and its 12 holes'.
+#[test]
+fn both_plates_chamfer_their_outer_faces() {
+    let c: f64 = 2.0;
+    let plates = |extra: serde_json::Value| {
+        let (_, model, id) = weld_k_joint(None, extra);
+        model.state().bodies.iter().filter(|b| b.feature == id).map(|b| b.body.clone()).collect::<Vec<_>>()
+    };
+    let square = plates(serde_json::json!({"lines": "one", "sides": "both"}));
+    let chamfered =
+        plates(serde_json::json!({"lines": "one", "sides": "both", "weld": {"top_chamfer": c.to_string()}, "hole_chamfer": c.to_string()}));
+    assert_eq!((square.len(), chamfered.len()), (2, 2));
+    let volume = |b: &solidcraft_kernel::Body| solidcraft_kernel::measure_mass(b).unwrap().volume;
+    let perimeter = |b: &solidcraft_kernel::Body, z: f64| polyline_length(&level_face(b, z));
+    for (p, (outer, inner)) in [(60.0, 50.0), (-60.0, -50.0)].into_iter().enumerate() {
+        let outline: Vec<Vec<Vec3>> = level_face(&square[p], outer).into_iter().filter(|l| l.len() == 2).collect();
+        let want = c * c / 2.0 * centroid_length(&outline_corners(&outline), true, c) + 12.0 * PI * c * c * (11.0 + c / 3.0);
+        let lost = volume(&square[p]) - volume(&chamfered[p]);
+        assert!((lost - want).abs() <= 1e-9 * want, "plate {p}: {lost} vs {want}");
+        assert!((perimeter(&chamfered[p], inner) - perimeter(&square[p], inner)).abs() < 1e-6, "plate {p}: its inner face whole");
+        // Its edges move: the outline's in, the holes' out.
+        assert!((perimeter(&chamfered[p], outer) - perimeter(&square[p], outer)).abs() > 1.0, "plate {p}: its outer face chamfered");
+    }
+}
+
+/// Ruling 7: a top bevel cut after a top chamfer builds, and replaces the chamfer along the
+/// welded stretches. Asserted as bounds, not an analytic value (where a run ends at an outline
+/// corner the square-ended bevel and the mitred chamfer overlap in a shape of their own): the
+/// plate loses more than either alone, and less than both, by at least the chamfer's mitred
+/// prism along the runs ([`centroid_length`]) less a corner allowance of c² × W per run end.
+#[test]
+fn a_bevel_and_a_top_chamfer_build_together() {
+    let c: f64 = 2.0;
+    let (_, square, square_id) = weld_k_joint(None, serde_json::json!({}));
+    let lost = |extra: serde_json::Value| {
+        let (_, model, id) = weld_k_joint(None, extra);
+        let ([(_, before, _)], [(_, after, _)]) = (&joint_plate_bodies(&square, square_id)[..], &joint_plate_bodies(&model, id)[..]) else {
+            panic!("one plate")
+        };
+        (before - after, joint_welds(&model, id))
+    };
+    let (bevel, runs) = lost(serde_json::json!({"weld": {"prep": "bevel_top"}}));
+    let (chamfer, _) = lost(serde_json::json!({"weld": {"top_chamfer": c.to_string()}}));
+    let (both, _) = lost(serde_json::json!({"weld": {"prep": "bevel_top", "top_chamfer": c.to_string()}}));
+    assert!(both > bevel.max(chamfer), "{both} vs {bevel}, {chamfer}");
+    let runs: Vec<_> = runs.iter().filter(|r| r.kind == crate::joint_plate::JointWeldKind::Bevel).collect();
+    let overlap: f64 = runs.iter().map(|r| c * c / 2.0 * centroid_length(&r.points, false, c)).sum();
+    let allowance = 2.0 * runs.len() as f64 * c * c * 8.0;
+    assert!(both < bevel + chamfer - (overlap - allowance), "{both} vs {bevel} + {chamfer} - {overlap}");
+}
+
+/// Important 1 of the review: a top bevel lying inside the top chamfer (t 9, chamfer 3, land 7,
+/// 45°: the bevel 2 deep and 2 wide, the chamfer 3 by 3) finds its material gone. It isn't an
+/// error: the plate builds with the chamfer-only plate's volume.
+#[test]
+fn a_top_bevel_inside_the_top_chamfer_builds() {
+    let plate = |weld: serde_json::Value| {
+        let (_, model, id) = weld_k_joint(None, serde_json::json!({"thickness": "9", "weld": weld}));
+        let [(_, v, _)] = joint_plate_bodies(&model, id)[..] else { panic!("one plate") };
+        v
+    };
+    let chamfer = plate(serde_json::json!({"top_chamfer": "3"}));
+    let both = plate(serde_json::json!({"prep": "bevel_top", "top_chamfer": "3", "land": "7", "angle": "45 deg"}));
+    assert!((both - chamfer).abs() <= 1e-9 * chamfer, "{both} vs {chamfer}");
+}
+
+/// Review Focus 1 on arc edges: the K joint's covered gaps are arcs from member to member, so a
+/// top bevel (45°, land 2, t 10: W 8) cuts some of its runs with revolved tools. It builds, and
+/// the plate loses the triangle 8 × 8 / 2 swept along each run's centroid line: Pappus on the
+/// arcs, mitred lengths on the straight pieces ([`centroid_length`] over the run's drawn points,
+/// whose arcs are fine polylines). Bounded, not exact, at 0.1% (it lands within 0.05%): the arcs'
+/// polylines, and the square ends where an arc meets a line, which [`centroid_length`] mitres. A
+/// revolve turned the wrong way would leave its arc uncut and cut beside it, missing by far more.
+#[test]
+fn an_arc_bevel_cuts_with_revolved_tools() {
+    let arc = |prep: &str| serde_json::json!({"edges": "arc", "weld": {"prep": prep, "angle": "45 deg", "land": "2"}});
+    let (_, square, square_id) = weld_k_joint(None, arc("square"));
+    let (doc, model, id) = weld_k_joint(None, arc("bevel_top"));
+    let tools = crate::joint_plate::bevel_tools(&doc, doc.feature(id).unwrap(), &model.state_before(id)).unwrap();
+    let revolves = tools.iter().filter(|t| matches!(t, solidcraft_feature_frames::joint_plate_data::BevelTool::Revolve { .. })).count();
+    assert!(revolves >= 1, "{} tools, none revolved", tools.len());
+    let runs: Vec<_> = joint_welds(&model, id).into_iter().filter(|w| w.kind == crate::joint_plate::JointWeldKind::Bevel).collect();
+    let w = 8.0;
+    let want: f64 = runs.iter().map(|r| w * w / 2.0 * centroid_length(&r.points, false, w)).sum();
+    let ([(_, before, _)], [(_, after, _)]) = (&joint_plate_bodies(&square, square_id)[..], &joint_plate_bodies(&model, id)[..]) else {
+        panic!("one plate")
+    };
+    let lost = before - after;
+    assert!((lost - want).abs() <= 1e-3 * want, "{lost} vs {want}");
+}
+
+/// Ruling 11: a member with no weld reaches the plate's warning under no set and under Warn only,
+/// after the rule breaks counted, as the warning's other notes do. (The K joint welds every
+/// member, so the checks are made up here.)
+#[test]
+fn a_member_with_no_weld_reaches_the_warning() {
+    use crate::joint_plate::{Check, Level, no_weld_checks, warnings};
+    use crate::joint_rules::Mode;
+    let members = [("chord", 702.8), ("b1", 0.5)];
+    let text = "b1 has no weld: the plate doesn't reach its face";
+    let (doc, _, id) = weld_k_joint(None, serde_json::json!({}));
+    assert_eq!(warnings(&doc.feature(id).unwrap().kind, &[], &no_weld_checks(members, None)), [text]);
+    let (doc, _, id) = weld_k_joint(None, eurocode_welds("warn", serde_json::json!({})));
+    let broken = [Check::new(Level::Warn, "a limit broken")];
+    let notes = warnings(&doc.feature(id).unwrap().kind, &broken, &no_weld_checks(members, Some(Mode::Warn)));
+    let [count, no_weld] = &notes[..] else { panic!("{notes:?}") };
+    assert!(count.starts_with("1 rule break (Eurocode"), "{count}");
+    assert_eq!(no_weld, text);
+}
+
+/// The K joint's runs: a fillet along each edge run on the members' faces, drawn solid; a flare
+/// along the members' side edges under the overhang, drawn dashed; a packed member's a fillet to
+/// the packer, kept with `overhang: none`, which drops the flares.
+#[test]
+fn weld_runs_are_recorded_for_display() {
+    use crate::joint_plate::JointWeldKind as K;
+    let (_, model, id) = weld_k_joint(None, serde_json::json!({}));
+    let welds = joint_welds(&model, id);
+    let fillets: Vec<_> = welds.iter().filter(|w| w.kind == K::Fillet).collect();
+    assert!(!fillets.is_empty(), "{welds:?}");
+    for w in &fillets {
+        assert_eq!((w.plate.as_str(), w.size, w.member, w.hidden), ("Joint plate", Some(6.0), None, false), "{w:?}");
+        let drawn: f64 = w.points.windows(2).map(|s| (s[1] - s[0]).len()).sum();
+        assert!((drawn - w.length).abs() < 1e-6 && w.points.iter().all(|p| (p.z - 50.0).abs() < 1e-6), "{w:?}");
+    }
+    let flares: Vec<_> = welds.iter().filter(|w| w.kind == K::Flare).collect();
+    assert!(!flares.is_empty(), "{welds:?}");
+    assert!(flares.iter().all(|w| w.hidden && w.member.is_some() && w.size.is_none()), "{flares:?}");
+    assert_eq!(fillets.len() + flares.len(), welds.len(), "{welds:?}");
+    // 80 mm braces sit under packers: their runs are fillets to the packer.
+    let shs80 = || Some((shs("SHS 80x80x5"), "XY"));
+    for (overhang, flare) in [("flare", true), ("none", false)] {
+        let (_, model, id) = weld_k_joint(shs80(), serde_json::json!({"weld": {"overhang": overhang}}));
+        let welds = joint_welds(&model, id);
+        let under: Vec<_> = welds.iter().filter(|w| w.hidden).collect();
+        let packed: Vec<_> = under.iter().filter(|w| w.kind == K::PackerFillet).collect();
+        assert!(!packed.is_empty() && packed.iter().all(|w| matches!(w.member, Some(1 | 2)) && w.size == Some(6.0)), "{welds:?}");
+        let chord = under.iter().filter(|w| w.member == Some(0));
+        assert!(chord.clone().all(|w| w.kind == K::Flare), "{welds:?}");
+        assert_eq!(chord.count() > 0, flare, "{overhang}: {welds:?}");
+    }
+}
+
+/// Review Focus 3: resizing the braces moves their runs on the rebuild, as a fresh build of the
+/// resized joint draws them.
+#[test]
+fn weld_runs_follow_a_resized_member() {
+    let braces = |size: &str| Some((shs(size), "XY"));
+    let (mut doc, mut model, id) = weld_k_joint(braces("SHS 100x100x5"), serde_json::json!({}));
+    let before = joint_welds(&model, id);
+    let (_, fresh, fresh_id) = weld_k_joint(braces("SHS 80x80x5"), serde_json::json!({}));
+    let want = joint_welds(&fresh, fresh_id);
+    assert_ne!(before, want);
+    let braces = doc.features.iter().filter(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).nth(1).unwrap().id;
+    let mut kind = serde_json::to_value(&doc.feature(braces).unwrap().kind).unwrap();
+    kind["profile"] = shs("SHS 80x80x5");
+    doc.feature_mut(braces).unwrap().kind = serde_json::from_value(kind).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(error_of(&model, id), "");
+    let got: Vec<_> = joint_welds(&model, id).into_iter().map(|w| (w.kind, w.member, w.hidden, w.length, w.points)).collect();
+    let want: Vec<_> = want.into_iter().map(|w| (w.kind, w.member, w.hidden, w.length, w.points)).collect();
+    assert_eq!(got, want);
+}
+
+/// Review Focus 3: deleting the plate leaves no runs; the design before the delete (undo) has
+/// them again.
+#[test]
+fn deleting_the_plate_clears_its_runs() {
+    let (doc, model, id) = weld_k_joint(None, serde_json::json!({}));
+    let runs = joint_welds(&model, id);
+    assert!(!runs.is_empty());
+    let mut deleted = doc.clone();
+    deleted.delete_feature(id).unwrap();
+    let mut m = model.clone();
+    m.evaluate(&deleted);
+    assert!(m.state().joint_welds.is_empty(), "{:?}", m.state().joint_welds);
+    m.evaluate(&doc);
+    assert_eq!(joint_welds(&m, id), runs);
+}
+
+/// The runs follow the plate's body as threads do: renamed with it (also when the rename is
+/// followed without evaluating), dropped when a later step cuts the plate away or removes it.
+#[test]
+fn weld_runs_follow_their_plates_body() {
+    let (doc, model, id) = weld_k_joint(None, serde_json::json!({}));
+    assert!(joint_welds(&model, id).iter().all(|w| w.plate == "Joint plate"));
+    // Renamed as `body.rename` does: the feature stores the name, the model follows it.
+    let mut renamed = doc.clone();
+    renamed.feature_mut(id).unwrap().body_names = vec!["Gusset A".into()];
+    renamed.rename_body_keys("Joint plate", "Gusset A");
+    let mut m = model.clone();
+    if !m.rename_body(&renamed, "Joint plate", "Gusset A") {
+        m.evaluate(&renamed);
+    }
+    let welds = joint_welds(&m, id);
+    assert!(!welds.is_empty() && welds.iter().all(|w| w.plate == "Gusset A"), "{welds:?}");
+    // Removed by a later step.
+    let mut removed = doc.clone();
+    removed.add_feature(crate::FeatureKind::Remove { bodies: vec!["Joint plate".into()] }, None).unwrap();
+    let mut m = model.clone();
+    m.evaluate(&removed);
+    assert!(model_ok(&m) && joint_welds(&m, id).is_empty(), "{:?}", m.state().joint_welds);
+    // Cut away whole by a box round it.
+    let mut cut = doc.clone();
+    let tool =
+        serde_json::json!({"type": "box", "corner": [-700, -700, 45], "length": "1400", "width": "1400", "height": "30", "operation": "new_body"});
+    let tool = cut.add_feature(serde_json::from_value(tool).unwrap(), None).unwrap();
+    let mut m = model.clone();
+    m.evaluate(&cut);
+    let name = m.state().bodies.iter().find(|b| b.feature == tool).unwrap().name.clone();
+    let combine = serde_json::json!({"type": "combine", "target": "Joint plate", "tools": [name], "operation": "cut"});
+    cut.add_feature(serde_json::from_value(combine).unwrap(), None).unwrap();
+    m.evaluate(&cut);
+    assert!(model_ok(&m) && m.state().body("Joint plate").is_none(), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert!(joint_welds(&m, id).is_empty(), "{:?}", m.state().joint_welds);
+}
+
+/// Whether every feature of `model` evaluated.
+fn model_ok(model: &crate::Model) -> bool {
+    model.results.iter().all(|r| r.error.is_none())
+}
+
+/// A plate saved before welds (or left at their defaults) saves no `weld` or `hole_chamfer` key
+/// and reloads to the same feature and bodies; a bevelled, chamfered one saves and reloads its
+/// settings.
+#[test]
+fn a_plate_without_weld_round_trips_unchanged() {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    assert!(saved.as_object().is_some_and(|o| !o.contains_key("weld") && !o.contains_key("hole_chamfer")), "{saved}");
+    let back = crate::Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.feature(id).map(|f| &f.kind), doc.feature(id).map(|f| &f.kind));
+    let mut reloaded = crate::Model::new();
+    reloaded.evaluate(&back);
+    let volumes = |m: &crate::Model| joint_plate_bodies(m, id).into_iter().map(|b| (b.0, b.1)).collect::<Vec<_>>();
+    assert_eq!(volumes(&reloaded), volumes(&model));
+    let extra = serde_json::json!({"lines": "one", "weld": {"prep": "bevel_under", "land": "1", "finish": "galvanized"}, "hole_chamfer": "1.5"});
+    let (doc, _, id) = weld_k_joint(None, extra);
+    let mut json: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    let saved = saved_joint_plate(&mut json);
+    assert_eq!(saved["weld"]["prep"], "bevel_under");
+    assert_eq!(saved["hole_chamfer"], "1.5");
+    let back = crate::Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.feature(id), doc.feature(id));
+}
+
 /// Review N1: a reach of 520 on the stock K joint puts the last pair of each brace's holes (two
 /// lines, eleven holes a brace) about 30 mm past the brace's end (424 mm long), inside the box
 /// of the 45° brace but clear of its metal (from 490 the pair only clips the end, losing part of
@@ -2266,4 +2724,373 @@ fn member_cuts_at_the_longest_reach_timing() {
     let n = member_loss(&base, &bolted) / (PI * 121.0 * 5.0 * 2.0);
     assert!(n > 0.5 && (n - n.round()).abs() < 0.05, "{n} holes");
     eprintln!("member holes: {n}; plug weld (no member cuts) {welded_time:?}; bolt {bolted_time:?}");
+}
+
+/// The checks of joint plate `id` in `doc`, evaluated in `model`.
+fn plate_checks(doc: &crate::Document, model: &crate::Model, id: u64) -> Vec<crate::joint_plate::Check> {
+    let f = doc.feature(id).unwrap();
+    crate::joint_plate::checks(doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap()
+}
+
+/// The checks of the weld K joint ([`weld_k_joint`], set-back 10) with `extra`.
+fn weld_checks_of(extra: serde_json::Value) -> Vec<crate::joint_plate::Check> {
+    let (doc, model, id) = weld_k_joint(None, extra);
+    plate_checks(&doc, &model, id)
+}
+
+/// The Eurocode set in `mode` with `extra` settings, for [`weld_k_joint`].
+fn eurocode_welds(mode: &str, extra: serde_json::Value) -> serde_json::Value {
+    let mut p = serde_json::json!({"rules": eurocode_rules(mode)});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    p
+}
+
+/// The total length of `welds` of `kind`.
+fn total_of(welds: &[crate::joint_plate::JointWeld], kind: crate::joint_plate::JointWeldKind) -> f64 {
+    welds.iter().filter(|w| w.kind == kind).map(|w| w.length).sum()
+}
+
+/// The weld K joint with member `i`'s own reach `reach` and `extra`: (design, model, plate id).
+fn weld_k_joint_reach(i: usize, reach: &str, extra: serde_json::Value) -> (crate::Document, crate::Model, u64) {
+    let (mut doc, _, id) = weld_k_joint(None, extra);
+    let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("a joint plate") };
+    joints[0].members[i].reach = Some(reach.into());
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    (doc, model, id)
+}
+
+/// One Info a joint lists its runs on: the fillet along the plate's edge on each member, totalled
+/// as the recorded runs are, and the welded overhang on each member, totalled as the recorded
+/// flares are; both plates' runs with plates on both sides.
+#[test]
+fn weld_info_lists_the_run_lengths_per_member() {
+    use crate::joint_plate::{JointWeldKind as K, Level};
+    let (doc, model, id) = weld_k_joint(None, serde_json::json!({}));
+    let welds = joint_welds(&model, id);
+    let checks = plate_checks(&doc, &model, id);
+    let info: Vec<&str> = checks.iter().filter(|c| c.text.starts_with("Weld runs: ")).map(|c| c.text.as_str()).collect();
+    let [info] = info[..] else { panic!("one weld info: {checks:?}") };
+    assert!(checks.iter().all(|c| c.level == Level::Info && c.clause.is_none()), "{checks:?}");
+    let round = |x: f64| crate::frame::short((x * 10.0).round() / 10.0);
+    let (edge, flare) = (total_of(&welds, K::Fillet), total_of(&welds, K::Flare));
+    let head = format!("Weld runs: {} mm of 6 mm fillet where the plate's edge sits on the members (chord ", round(edge));
+    assert!(info.starts_with(&head), "{info}");
+    assert!(info.contains(&format!("; {} mm under the overhang along the members' edges (chord ", round(flare))), "{info}");
+    // Each list's lengths add up to its total, to the rounding.
+    for (list, want) in info.split("; ").zip([edge, flare]) {
+        let inner = list.rsplit_once('(').unwrap().1.trim_end_matches(')');
+        let names: Vec<&str> = inner.split(", ").map(|m| m.split(' ').next().unwrap()).collect();
+        assert_eq!(names, ["chord", "b1", "b2"], "{info}");
+        let sum: f64 = inner.split(", ").map(|m| m.split(' ').nth(1).unwrap().parse::<f64>().unwrap()).sum();
+        assert!((sum - want).abs() < 0.2, "{sum} vs {want}: {info}");
+    }
+    let (doc, model, id) = weld_k_joint(None, serde_json::json!({"sides": "both"}));
+    let both = total_of(&joint_welds(&model, id), K::Fillet);
+    assert!((both - 2.0 * edge).abs() < 1e-6, "{both} vs {edge}");
+    let checks = plate_checks(&doc, &model, id);
+    let want = format!("Weld runs: {} mm of 6 mm fillet", round(both));
+    assert!(checks.iter().any(|c| c.text.starts_with(&want)), "{want} in {checks:?}");
+}
+
+/// A member welded under 1 mm on a welded-only plate (the prototype's test): an error under
+/// Enforce, a warning under Warn only and without a set, named as the other checks name members.
+/// The K joint's layout welds every member (each has an edge run, and a flare or a packer fillet
+/// under its overhang), so with flats only it still flags none, under Enforce too.
+#[test]
+fn welded_only_flags_a_member_with_no_weld() {
+    use crate::joint_plate::{Check, Level, no_weld_checks};
+    use crate::joint_rules::Mode;
+    let members = [("chord", 702.8), ("b1", 0.99), ("b2", f64::NAN), ("b3", 1.0)];
+    for (mode, level) in [(Some(Mode::Enforce), Level::Error), (Some(Mode::Warn), Level::Warn), (None, Level::Warn)] {
+        let want: Vec<Check> = ["b1", "b2"].iter().map(|m| Check::new(level, format!("{m} has no weld: the plate doesn't reach its face"))).collect();
+        assert_eq!(no_weld_checks(members, mode), want, "{mode:?}");
+    }
+    for extra in [serde_json::json!({"weld": {"overhang": "none"}}), eurocode_welds("enforce", serde_json::json!({"weld": {"overhang": "none"}}))] {
+        let (doc, model, id) = weld_k_joint(None, extra.clone());
+        assert_eq!(error_of(&model, id), "", "{extra}");
+        assert!(!plate_checks(&doc, &model, id).iter().any(|c| c.text.contains("has no weld")), "{extra}");
+    }
+}
+
+/// The leg's hard limits under every set (2 mm ≤ z ≤ t, an error that fails the rebuild); EN's
+/// a ≥ 3 mm (z ≥ 4.29) as a limit: an error under Enforce citing 4.5.2, met at 4.3 (throat 3.01).
+#[test]
+fn fillet_leg_limits_follow_the_set() {
+    use crate::joint_plate::Level;
+    let leg = |rules: Option<&str>, z: f64| {
+        let weld = serde_json::json!({"weld": {"leg": z.to_string()}});
+        let extra = rules.map_or(weld.clone(), |mode| eurocode_welds(mode, weld));
+        let (doc, model, id) = weld_k_joint(None, extra);
+        (plate_checks(&doc, &model, id), error_of(&model, id))
+    };
+    // None: over the plate (t 10) and under 2 mm are errors; 3 mm is fine.
+    for (z, text) in [
+        (11.0, "fillet leg 11 mm is over the plate's thickness 10 mm; make it at most 10 mm"),
+        (1.5, "fillet leg 1.5 mm is under 2 mm; make it at least 2 mm"),
+    ] {
+        let (checks, error) = leg(None, z);
+        assert!(checks.iter().any(|c| c.level == Level::Error && c.text == text && c.clause.is_none()), "{checks:?}");
+        assert_eq!(error, text);
+    }
+    let (checks, error) = leg(None, 3.0);
+    assert!(checks.iter().all(|c| c.level == Level::Info), "{checks:?}");
+    assert_eq!(error, "");
+    // Eurocode: 4 mm gives a throat of 2.8, under 3.
+    let (checks, error) = leg(Some("enforce"), 4.0);
+    let text = "fillet leg 4 mm: throat 2.8 mm is under 3 mm (EN 1993-1-8 4.5.2); make the leg at least 4.29 mm";
+    let c = checks.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!((c.level, c.clause.as_deref(), c.edition.as_deref()), (Level::Error, Some("EN 1993-1-8 4.5.2"), Some("EN 1993-1-8:2005")));
+    assert!(error.contains(&format!("{text}: edit the plate, or switch to Warn only")), "{error}");
+    let (checks, _) = leg(Some("warn"), 4.0);
+    assert!(checks.iter().any(|c| c.level == Level::Warn && c.text == text), "{checks:?}");
+    let (checks, error) = leg(Some("enforce"), 4.3);
+    let ok = checks.iter().find(|c| c.text == "fillet leg 4.3 mm: throat 3.01 mm ≥ 3 mm").unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!(ok.level, Level::Ok);
+    assert_eq!(error, "");
+    // The hard limit holds under Eurocode too, and fails with its own fix.
+    let (_, error) = leg(Some("warn"), 11.0);
+    assert_eq!(error, "fillet leg 11 mm is over the plate's thickness 10 mm; make it at most 10 mm");
+}
+
+/// Thin plates (Important 2 of the review): the leg's floor is min(2 mm, t), so a 1.5 mm plate's
+/// default leg (1.5 mm) builds and only a leg under its thickness fails, saying so; under EN, a
+/// plate too thin for a 3 mm throat gets the plate thickness it needs as its fix, not a leg
+/// over the plate.
+#[test]
+fn thin_plates_get_fixes_they_can_apply() {
+    use crate::joint_plate::Level;
+    let (doc, model, id) = weld_k_joint(None, serde_json::json!({"thickness": "1.5"}));
+    assert_eq!(error_of(&model, id), "");
+    assert!(plate_checks(&doc, &model, id).iter().all(|c| c.level == Level::Info));
+    assert!(joint_welds(&model, id).iter().filter(|w| w.kind == crate::joint_plate::JointWeldKind::Fillet).all(|w| w.size == Some(1.5)));
+    let (_, model, id) = weld_k_joint(None, serde_json::json!({"thickness": "1.5", "weld": {"leg": "1"}}));
+    assert_eq!(error_of(&model, id), "fillet leg 1 mm must be the plate's thickness 1.5 mm on a plate under 2 mm thick; make it 1.5 mm");
+    // EN on a 4 mm plate: its default leg, 4 mm, can't reach 4.29 mm.
+    let (doc, model, id) = weld_k_joint(None, eurocode_welds("enforce", serde_json::json!({"thickness": "4"})));
+    let text = "fillet leg 4 mm: throat 2.8 mm is under 3 mm (EN 1993-1-8 4.5.2); the leg can't be more than the plate's 4 mm: it needs a plate at least 4.29 mm thick, or a bevel";
+    let c = plate_checks(&doc, &model, id).into_iter().find(|c| c.text.starts_with("fillet leg ")).expect("the throat check");
+    assert_eq!((c.level, c.text.as_str()), (Level::Error, text));
+    assert!(error_of(&model, id).contains("edit the plate, or switch to Warn only"));
+}
+
+/// A 40 mm plate with a 40 mm leg: runs must be max(30, 6 × 28) = 168 mm, longer than any of the
+/// K joint's; a warning in every mode, so it builds under Enforce. The 6 mm default has none.
+#[test]
+fn a_short_run_warns_under_en() {
+    use crate::joint_plate::Level;
+    let extra = eurocode_welds("enforce", serde_json::json!({"thickness": "40", "weld": {"leg": "40"}}));
+    let (doc, model, id) = weld_k_joint(None, extra);
+    assert_eq!(error_of(&model, id), "");
+    let checks = plate_checks(&doc, &model, id);
+    let short: Vec<_> = checks.iter().filter(|c| c.text.starts_with("the shortest weld run, ")).collect();
+    let [c] = short[..] else { panic!("{checks:?}") };
+    assert_eq!((c.level, c.clause.as_deref()), (Level::Warn, Some("EN 1993-1-8 4.5.1")));
+    let shortest = joint_welds(&model, id).iter().filter(|w| !w.hidden).map(|w| w.length).fold(f64::INFINITY, f64::min);
+    let want = format!(
+        "the shortest weld run, {} mm, is under max(30 mm, 6a) = 168 mm (EN 1993-1-8 4.5.1); it shouldn't be counted as carrying load",
+        crate::frame::short((shortest * 10.0).round() / 10.0)
+    );
+    assert_eq!(c.text, want);
+    let checks = weld_checks_of(eurocode_welds("enforce", serde_json::json!({})));
+    assert!(!checks.iter().any(|c| c.text.starts_with("the shortest weld run")), "{checks:?}");
+}
+
+/// Ruling 9: s = 8, z = 6 on 5 mm walls (r = 2.4 × 5 = 12) reaches 2 mm from the edge: a warning
+/// citing EN 10219-2 Table 3, under Enforce too; s = 18 keeps the toe on the flat.
+#[test]
+fn the_toe_warns_onto_the_corner_radius() {
+    use crate::joint_plate::Level;
+    let toe = |s: &str| {
+        let (doc, model, id) = weld_k_joint(None, eurocode_welds("enforce", serde_json::json!({"setback": s})));
+        assert_eq!(error_of(&model, id), "");
+        plate_checks(&doc, &model, id).into_iter().filter(|c| c.text.starts_with("the fillet's toe")).collect::<Vec<_>>()
+    };
+    let got = toe("8");
+    let [c] = &got[..] else { panic!("{got:?}") };
+    let text =
+        "the fillet's toe reaches 2 mm from the tube's edge, onto its corner radius (up to 12 mm); set-back s ≥ z + 12 mm keeps it on the flat";
+    assert_eq!((c.level, c.text.as_str(), c.clause.as_deref()), (Level::Warn, text, Some("EN 10219-2 Table 3")));
+    assert_eq!(c.confidence, Some(crate::joint_rules::Confidence::Checked));
+    assert!(toe("18").is_empty());
+}
+
+/// ISO 9692-1 ref 1.9.1's ranges: β 30° is an error under Enforce (the rebuild fails), 45° is
+/// within 35–60°; the Unconfirmed note is there with every bevel under Eurocode, and a bevel has no
+/// fillet checks.
+#[test]
+fn bevel_limits_cite_iso_9692_1() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Confidence;
+    let bevel = |degrees: f64| {
+        let weld = serde_json::json!({"weld": {"prep": "bevel_top", "angle": format!("{degrees} deg")}});
+        let (doc, model, id) = weld_k_joint(None, eurocode_welds("enforce", weld));
+        (plate_checks(&doc, &model, id), error_of(&model, id))
+    };
+    let iso = Some("ISO 9692-1 ref 1.9.1");
+    let note = "ISO 9692-1 ref 1.9.1 is the nearest reference; a plate laid flat on a tube face isn't in its public part";
+    let (steep, error) = bevel(30.0);
+    let text = "bevel angle 30° is under 35° (ISO 9692-1 ref 1.9.1); make it at least 35°";
+    let c = steep.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("{steep:?}"));
+    assert_eq!((c.level, c.clause.as_deref(), c.edition.as_deref()), (Level::Error, iso, Some("ISO 9692-1:2013")));
+    assert!(error.contains(text), "{error}");
+    let (ok, error) = bevel(45.0);
+    assert_eq!(error, "");
+    for t in ["plate thickness 10 mm is within 3 mm–10 mm", "bevel angle 45° is within 35°–60°", "bevel land 2 mm is within 1 mm–2 mm"] {
+        assert!(ok.iter().any(|c| c.level == Level::Ok && c.text == t && c.clause.as_deref() == iso), "{t} in {ok:?}");
+    }
+    for checks in [steep, ok] {
+        let n = checks.iter().find(|c| c.text == note).unwrap_or_else(|| panic!("{checks:?}"));
+        assert_eq!((n.level, n.clause.as_deref(), n.confidence), (Level::Info, iso, Some(Confidence::Unconfirmed)));
+        assert!(!checks.iter().any(|c| c.text.starts_with("fillet") || c.text.starts_with("the fillet's toe")), "{checks:?}");
+    }
+    // A 12 mm plate is past the plates it covers.
+    let checks = weld_checks_of(eurocode_welds("warn", serde_json::json!({"thickness": "12", "weld": {"prep": "bevel_top"}})));
+    let t = "plate thickness 12 mm is over 10 mm (ISO 9692-1 ref 1.9.1); use a square edge (fillet weld) or a thinner plate";
+    assert!(checks.iter().any(|c| c.level == Level::Warn && c.text == t), "{checks:?}");
+}
+
+/// The flare throat under EN: AISC's 5/8 R (GMAW) or 5/16 R (SMAW) with R = 2 × the 5 mm wall,
+/// shown as a guide with EN's note, on each member with a flare; none with flats only.
+#[test]
+fn flare_guide_under_en() {
+    use crate::joint_plate::Level;
+    let note = "EN 1993-1-8 Figure 7.5 gives no formula: the throat a is the weld's depth into the groove; the AISC value is a guide only";
+    for (process, guide) in [("gmaw", "5/8 R = 6.25 mm"), ("smaw", "5/16 R = 3.125 mm")] {
+        let checks = weld_checks_of(eurocode_welds("warn", serde_json::json!({"weld": {"process": process}})));
+        let flares: Vec<_> = checks.iter().filter(|c| c.text.starts_with("flare-bevel weld along ")).collect();
+        assert_eq!(flares.len(), 3, "{checks:?}");
+        let want = format!("flare-bevel weld along chord: throat {guide}, R = 2 × its 5 mm wall (AISC 360-22 Table J2.2). {note}");
+        assert_eq!(flares[0].text, want);
+        for c in flares {
+            let cite = (c.level, c.clause.as_deref(), c.edition.as_deref());
+            assert_eq!(cite, (Level::Info, Some("EN 1993-1-8 4.3.6, 7.3.1(7), Figure 7.5"), Some("EN 1993-1-8:2005")), "{c:?}");
+        }
+    }
+    let checks = weld_checks_of(eurocode_welds("warn", serde_json::json!({"weld": {"overhang": "none"}})));
+    assert!(!checks.iter().any(|c| c.text.starts_with("flare-bevel")), "{checks:?}");
+}
+
+/// Flats only on unpacked members leaves the laps open: one warning (ISO 12944-3:2017 5.3), a
+/// warning in every mode; none with flares.
+#[test]
+fn painted_laps_open_warn() {
+    use crate::joint_plate::Level;
+    let text = "the plate-to-tube laps are open along the tube edges; lap joints should be sealed by continuous welds against crevice corrosion";
+    let open = |c: &crate::joint_plate::Check| c.text == text;
+    let (doc, model, id) = weld_k_joint(None, eurocode_welds("enforce", serde_json::json!({"weld": {"overhang": "none"}})));
+    assert_eq!(error_of(&model, id), "");
+    let checks = plate_checks(&doc, &model, id);
+    let c = checks.iter().find(|c| open(c)).unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!((c.level, c.clause.as_deref(), c.edition.as_deref()), (Level::Warn, Some("ISO 12944-3 5.3"), Some("ISO 12944-3:2017")));
+    assert_eq!(checks.iter().filter(|c| open(c)).count(), 1);
+    assert!(!weld_checks_of(eurocode_welds("warn", serde_json::json!({}))).iter().any(open));
+}
+
+/// The galvanizers' vents by each member's own sealed area, switching exactly at 10,000, 100,000
+/// and 250,000 mm²; laps left open warn to seal or gap instead, except on packed members (ruling
+/// 10).
+#[test]
+fn galvanized_vents_follow_the_overlap_area() {
+    use crate::joint_plate::{Level, galvanizing_vents as vents};
+    let (two, four, more) = ("2 vent holes Ø12+ (or 2 × 25 mm gaps)", "4 vent holes Ø12+", "Ø20+ corner holes plus more along the overlap");
+    for (area, want) in [
+        (10_000.0, None),
+        (10_000.1, Some(two)),
+        (100_000.0, Some(two)),
+        (100_000.1, Some(four)),
+        (250_000.0, Some(four)),
+        (250_000.1, Some(more)),
+        (f64::NAN, Some(more)),
+    ] {
+        assert_eq!(vents(area), want, "{area}");
+    }
+    let area_of =
+        |c: &crate::joint_plate::Check| -> f64 { c.text.trim_start_matches("galvanizing: ").split_once(" mm² ").unwrap().0.parse().unwrap() };
+    // On the K joint every member's lap is 10,000–100,000 mm².
+    let galvanized = || serde_json::json!({"weld": {"finish": "galvanized"}});
+    let checks = weld_checks_of(eurocode_welds("enforce", galvanized()));
+    let galv: Vec<_> = checks.iter().filter(|c| c.text.starts_with("galvanizing: ")).collect();
+    assert_eq!(galv.len(), 3, "{checks:?}");
+    for (c, line) in galv.iter().zip(["chord", "b1", "b2"]) {
+        assert_eq!(
+            (c.level, c.clause.as_deref(), c.edition.as_deref()),
+            (Level::Warn, Some("GAA Design Manual T1, UK galvanizers on ISO 14713-2 (secondary)"), None),
+            "{c:?}"
+        );
+        let area = area_of(c);
+        assert!(area > 10_000.0 && area <= 100_000.0, "{c:?}");
+        assert!(c.text.ends_with(&format!(" mm² sealed lap on {line} needs {two}, or a 2.5 mm gap")), "{c:?}");
+    }
+    // A brace reaching 120 mm is small enough to seal.
+    let (doc, model, id) = weld_k_joint_reach(1, "120", eurocode_welds("warn", galvanized()));
+    let checks = plate_checks(&doc, &model, id);
+    let c = checks.iter().find(|c| c.text.contains("sealed lap on b1")).unwrap_or_else(|| panic!("{checks:?}"));
+    assert!(area_of(c) <= 10_000.0, "{c:?}");
+    assert_eq!(c.level, Level::Ok);
+    assert!(c.text.ends_with(" mm² sealed lap on b1, small enough to seal fully"), "{c:?}");
+    // Flats only: each unpacked member's laps are open, and no vents are worked out.
+    let flats = || serde_json::json!({"weld": {"finish": "galvanized", "overhang": "none"}});
+    let checks = weld_checks_of(eurocode_welds("warn", flats()));
+    let open = |line: &str| {
+        format!(
+            "galvanizing: the laps on {line} are open along the tube's edges; seal-weld them or keep a gap of at least 2.5 mm so acid can't be trapped"
+        )
+    };
+    for line in ["chord", "b1", "b2"] {
+        assert!(checks.iter().any(|c| c.level == Level::Warn && c.text == open(line)), "{line}: {checks:?}");
+    }
+    assert!(!checks.iter().any(|c| c.text.contains("vent")), "{checks:?}");
+    // Packed 80 mm braces seal their laps with the packer fillets.
+    let (doc, model, id) = weld_k_joint(Some((shs("SHS 80x80x5"), "XY")), eurocode_welds("warn", flats()));
+    let checks = plate_checks(&doc, &model, id);
+    for line in ["b1", "b2"] {
+        assert!(!checks.iter().any(|c| c.text == open(line)), "{line}: {checks:?}");
+        assert!(checks.iter().any(|c| c.text.contains(&format!("sealed lap on {line}"))), "{line}: {checks:?}");
+    }
+}
+
+/// P3 edges need the top edge chamfered at least 2 mm (ISO 8501-3 Table 1): an error under
+/// Enforce without one, met with 2 mm.
+#[test]
+fn p3_needs_a_2_mm_top_chamfer() {
+    use crate::joint_plate::Level;
+    let p3 = |chamfer: f64| {
+        let mut extra = eurocode_welds("enforce", serde_json::json!({"weld": {"top_chamfer": chamfer.to_string()}}));
+        extra["rules"]["edge_grade"] = "p3".into();
+        let (doc, model, id) = weld_k_joint(None, extra);
+        let c = plate_checks(&doc, &model, id).into_iter().find(|c| c.clause.as_deref() == Some("ISO 8501-3 Table 1")).expect("the P3 check");
+        (c, error_of(&model, id))
+    };
+    let (c, error) = p3(0.0);
+    let text = "top edge chamfer 0 mm is under 2 mm for edge grade P3, edges rounded to a radius of at least 2 mm (ISO 8501-3 Table 1); make it at least 2 mm";
+    assert_eq!((c.level, c.text.as_str()), (Level::Error, text));
+    assert!(error.contains(text), "{error}");
+    let (c, error) = p3(2.0);
+    assert_eq!((c.level, c.text.as_str()), (Level::Ok, "top edge chamfer 2 mm ≥ 2 mm for edge grade P3"));
+    assert_eq!(error, "");
+    // A third of a 5 mm plate can't reach 2 mm: the fix is a plate at least 6 mm thick.
+    let mut extra = eurocode_welds("enforce", serde_json::json!({"thickness": "5", "weld": {"top_chamfer": "1"}}));
+    extra["rules"]["edge_grade"] = "p3".into();
+    let (doc, model, id) = weld_k_joint(None, extra);
+    let c = plate_checks(&doc, &model, id).into_iter().find(|c| c.clause.as_deref() == Some("ISO 8501-3 Table 1")).expect("the P3 check");
+    let text = "top edge chamfer 1 mm is under 2 mm for edge grade P3, edges rounded to a radius of at least 2 mm (ISO 8501-3 Table 1); the chamfer can't be more than a third of the plate's 5 mm: it needs a plate at least 6 mm thick";
+    assert_eq!((c.level, c.text.as_str()), (Level::Error, text));
+}
+
+/// Ruling 8: without a rule set, a galvanized flats-only plate with its toe on the corner radius
+/// and a 3 mm leg gets no EN, toe or finish check, and a steep bevel no ISO 9692-1 one: only the
+/// run lengths.
+#[test]
+fn none_checks_only_geometry() {
+    let checks = weld_checks_of(serde_json::json!({"setback": "0", "weld": {"leg": "3", "overhang": "none", "finish": "galvanized"}}));
+    assert!(checks.iter().all(|c| c.clause.is_none() && c.level == crate::joint_plate::Level::Info), "{checks:?}");
+    assert!(checks.iter().any(|c| c.text.starts_with("Weld runs: ")), "{checks:?}");
+    for word in ["throat", "toe", "galvaniz", "laps", "flare", "vent"] {
+        assert!(!checks.iter().any(|c| c.text.contains(word)), "{word}: {checks:?}");
+    }
+    let bevel = weld_checks_of(serde_json::json!({"weld": {"prep": "bevel_top", "angle": "0.3 rad"}}));
+    assert!(bevel.iter().all(|c| c.clause.is_none()), "{bevel:?}");
 }

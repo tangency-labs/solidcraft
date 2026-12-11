@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use cad_geom::det::DetMath;
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::frame::Anchor;
@@ -10808,7 +10808,7 @@ fn joint_plate_check_reports_packers() {
     let id = made["feature"].as_u64().unwrap();
     let before = s.doc.to_json();
     let r = run(&mut s, "frame.joint_plate.check", json!({"feature": made["name"]}));
-    let checks = r["checks"].as_array().unwrap();
+    let checks: Vec<&Value> = r["checks"].as_array().unwrap().iter().filter(|c| !c["text"].as_str().unwrap().starts_with("Weld runs: ")).collect();
     assert_eq!(checks.len(), 2, "{r}");
     for c in checks {
         assert_eq!(c["level"], "info", "{r}");
@@ -11171,10 +11171,11 @@ fn warn_only_keeps_the_value_and_reports_it() {
     let made = run(&mut s, "frame.joint_plate", p);
     let id = made["feature"].as_u64().unwrap();
     assert_eq!(joint_plate_bodies(&s, id).len(), 1);
-    assert!(made["warning"].as_str().unwrap().contains("1 rule break (Eurocode, draft)"), "{made}");
+    // The other break is the fillet's toe on the tube's corner radius (set-back 0).
+    assert!(made["warning"].as_str().unwrap().contains("2 rule breaks (Eurocode, draft)"), "{made}");
     let r = run(&mut s, "frame.joint_plate.check", json!({"feature": id}));
     let checks = r["checks"].as_array().unwrap();
-    let warns: Vec<&Value> = checks.iter().filter(|c| c["level"] == "warn").collect();
+    let warns: Vec<&Value> = checks.iter().filter(|c| c["level"] == "warn" && c["clause"] != "EN 10219-2 Table 3").collect();
     let want = json!({
         "level": "warn",
         "text": "pitch 40 mm is under 2.2 d₀ = 48.4 mm (EN 1993-1-8 Table 3.3); make it at least 48.4 mm",
@@ -11244,7 +11245,9 @@ fn joint_plate_hole_edited_off_the_bolt_is_a_break() {
     let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
     run(&mut s, "timeline.edit", json!({"feature": id, "set": {"hole_diameter": "18 mm"}}));
     let r = run(&mut s, "frame.joint_plate.check", json!({ "feature": id }));
-    let warns: Vec<&str> = r["checks"].as_array().unwrap().iter().filter(|c| c["level"] == "warn").map(|c| c["text"].as_str().unwrap()).collect();
+    // Leaving out the fillet's toe on the corner radius (set-back 0), a weld rule.
+    let bolt = |c: &&Value| c["level"] == "warn" && c["clause"] != "EN 10219-2 Table 3";
+    let warns: Vec<&str> = r["checks"].as_array().unwrap().iter().filter(bolt).map(|c| c["text"].as_str().unwrap()).collect();
     assert_eq!(warns, ["hole 18 mm isn't M20's normal round hole 22 mm (EN 1090-2 6.6.1 Table 11); make it 22 mm"], "{r}");
 }
 
@@ -11416,7 +11419,7 @@ fn joint_plate_fixings_make_and_check() {
             Some("no confirmed Table 5.10 value for 8.8 in S235: check by hand"),
         ),
         ("setscrew", json!({"thread": "M12", "hole_diameter": "14"}), None),
-        ("plug_weld", json!({"hole_diameter": "20", "rules": {"set": "eurocode"}}), Some("no rule-set limits for plug welds yet")),
+        ("plug_weld", json!({"hole_diameter": "20", "rules": {"set": "eurocode"}}), Some("no rule-set limits for plug welds")),
     ];
     for (fixing, extra, check) in cases {
         let (mut s, members) = joint_plate_k("SHS 100x100x5");
@@ -11544,6 +11547,269 @@ fn joint_plate_fixings_refuse_hostile_values() {
             assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
         }
     }
+}
+
+/// The K joint's plate with one hole line and `weld` (and `extra`'s keys) set over it.
+fn joint_plate_weld(s: &Session, members: &[String], weld: Value, extra: Value) -> Value {
+    let mut p = joint_plate_fixing(s, members, "bolt", extra);
+    p["weld"] = weld;
+    p
+}
+
+/// The weld settings and hole chamfer a joint plate feature stores.
+fn stored_weld(s: &Session, id: u64) -> (solidcraft_doc::joint_plate::Weld, solidcraft_doc::Expr) {
+    let Some(solidcraft_doc::FeatureKind::FrameJointPlate { weld, hole_chamfer, .. }) = s.doc.feature(id).map(|f| &f.kind) else {
+        panic!("a joint plate")
+    };
+    (weld.clone(), hole_chamfer.clone())
+}
+
+/// What a joint plate's stored weld and hole chamfer work out to with the design's values.
+fn weld_sizes(s: &Session, id: u64) -> solidcraft_doc::joint_plate::WeldSizes {
+    let (weld, chamfer) = stored_weld(s, id);
+    weld.sizes(&s.doc.evaluation_values(), &chamfer).unwrap()
+}
+
+/// Every weld key set is stored as typed and works out in mm and radians (a leg kept with a
+/// bevel, which doesn't use it), through a reopen and an edit with the same parameters; a leg
+/// left out stays out, following min(6 mm, t); a bare-number angle is degrees.
+#[test]
+fn joint_plate_weld_round_trips() {
+    use solidcraft_doc::joint_plate::{Finish, Overhang, Prep, Process, Weld, WeldSizes};
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let weld = json!({"prep": "bevel_top", "leg": "5 mm", "angle": "40 deg", "land": 1.5, "top_chamfer": "2 mm", "overhang": "none", "process": "smaw", "finish": "galvanized"});
+    let p = joint_plate_weld(&s, &members, weld, json!({"hole_chamfer": "1 mm"}));
+    let id = run(&mut s, "frame.joint_plate", p.clone())["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+    let typed = Weld {
+        prep: Prep::BevelTop,
+        leg: Some("5 mm".into()),
+        angle: "40 deg".into(),
+        land: "1.5".into(),
+        top_chamfer: "2 mm".into(),
+        overhang: Overhang::None,
+        process: Process::Smaw,
+        finish: Finish::Galvanized,
+    };
+    assert_eq!(stored_weld(&s, id), (typed, "1 mm".into()));
+    let want = WeldSizes {
+        prep: Prep::BevelTop,
+        leg: Some(5.0),
+        angle: 40f64.to_radians(),
+        land: 1.5,
+        top_chamfer: 2.0,
+        hole_chamfer: 1.0,
+        overhang: Overhang::None,
+        process: Process::Smaw,
+        finish: Finish::Galvanized,
+    };
+    let got = weld_sizes(&s, id);
+    assert!(rel(got.angle, want.angle) < 1e-12, "{got:?}");
+    assert_eq!(WeldSizes { angle: want.angle, ..got }, want);
+    let kind = s.doc.feature(id).unwrap().kind.clone();
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(reopened.feature(id).unwrap().kind, kind);
+    // Editing the plate with the dialog's parameters keeps them.
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "frame.joint_plate", "params": p}));
+    assert_eq!(s.doc.feature(id).unwrap().kind, kind);
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+
+    // Each plate on a fresh K joint: a bolted plate's holes go through the members.
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_weld(&s, &members, json!({"finish": "galvanized"}), json!({}));
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(stored_weld(&s, id), (Weld { finish: Finish::Galvanized, ..Weld::default() }, "0 mm".into()));
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_args(&s, &members);
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(stored_weld(&s, id), (Weld::default(), "0 mm".into()));
+    assert_eq!(weld_sizes(&s, id).leg(10.0), 6.0);
+    // Task 6's dialog may send the angle as a bare number: degrees.
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_weld(&s, &members, json!({"prep": "bevel_top", "angle": 40}), json!({}));
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id));
+    assert!(rel(weld_sizes(&s, id).angle, 40f64.to_radians()) < 1e-12, "{:?}", weld_sizes(&s, id));
+}
+
+/// The weld's lengths are expressions like the plate's others: a top chamfer of `thk / 4` follows
+/// the parameter `thk` (the plate's thickness too), and the plate rebuilds with it, losing more.
+#[test]
+fn joint_plate_weld_sizes_follow_a_parameter() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    run(&mut s, "parameters.add", json!({"name": "thk", "expression": "10", "unit": "mm"}));
+    let mut p = joint_plate_weld(&s, &members, json!({"top_chamfer": "thk / 4"}), json!({"hole_chamfer": "thk / 5"}));
+    p["thickness"] = json!("thk");
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(stored_weld(&s, id).0.top_chamfer.as_str(), "thk / 4");
+    let volume = |s: &Session| joint_plate_bodies(s, id)[0].1;
+    let thin = volume(&s);
+    assert_eq!((weld_sizes(&s, id).top_chamfer, weld_sizes(&s, id).hole_chamfer), (2.5, 2.0));
+    run(&mut s, "parameters.change", json!({"name": "thk", "expression": "12"}));
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id));
+    assert_eq!((weld_sizes(&s, id).top_chamfer, weld_sizes(&s, id).hole_chamfer), (3.0, 2.4));
+    assert!(volume(&s) > thin, "{} vs {thin}", volume(&s));
+    // Halved, the plate rebuilds: the chamfers stay within a third of its thickness.
+    run(&mut s, "parameters.change", json!({"name": "thk", "expression": "5"}));
+    assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id));
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+}
+
+/// Review Focus 4: hostile weld input from a script is refused by name, by the command and by
+/// its check of the same parameters, before evaluation, and changes nothing (t = 10 mm).
+#[test]
+fn joint_plate_welds_refuse_hostile_values() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let weld = |w: Value| joint_plate_weld(&s, &members, w, json!({}));
+    let bevel = |w: Value| {
+        let mut w = w;
+        w["prep"] = json!("bevel_top");
+        joint_plate_weld(&s, &members, w, json!({}))
+    };
+    let chamfer = |c: &str, extra: Value| {
+        let mut extra = extra;
+        extra["hole_chamfer"] = json!(c);
+        joint_plate_weld(&s, &members, json!({}), extra)
+    };
+    let cases = [
+        ("`groove`", weld(json!({"prep": "groove"}))),
+        ("`sealed`", weld(json!({"overhang": "sealed"}))),
+        ("`tig`", weld(json!({"process": "tig"}))),
+        ("`chrome`", weld(json!({"finish": "chrome"}))),
+        ("`extra`", weld(json!({"extra": 1}))),
+        ("`weld`", weld(json!("square"))),
+        ("`weld.leg`", weld(json!({"leg": "nan"}))),
+        ("`weld.leg`", weld(json!({"leg": "1.5 mm"}))),
+        ("`weld.leg` must be 2 mm to the plate's thickness 10 mm, not 11 mm", weld(json!({"leg": "11 mm"}))),
+        ("`weld.leg` must be at least 2 mm, not 1.5 mm", bevel(json!({"leg": "1.5 mm"}))),
+        ("`weld.leg`", weld(json!({"leg": 0}))),
+        ("`weld.land`", bevel(json!({"land": "nan"}))),
+        ("`weld.land`", bevel(json!({"land": -1}))),
+        ("`weld.land`", bevel(json!({"land": "0.005 mm"}))),
+        ("`weld.land`", bevel(json!({"land": "10 mm"}))),
+        ("`weld.angle`", bevel(json!({"angle": "90 deg"}))),
+        ("`weld.angle`", bevel(json!({"angle": "0 deg"}))),
+        ("`weld.angle`", bevel(json!({"angle": -10}))),
+        ("`weld.angle`", bevel(json!({"angle": "70.01 deg"}))),
+        ("`weld.angle`", bevel(json!({"angle": "nan"}))),
+        ("`weld.angle`", bevel(json!({"angle": "5 mm"}))),
+        ("`weld.top_chamfer`", weld(json!({"top_chamfer": "3.4 mm"}))),
+        ("`weld.top_chamfer`", weld(json!({"top_chamfer": "nan"}))),
+        ("`hole_chamfer`", chamfer("3.4 mm", json!({}))),
+        ("`hole_chamfer`", chamfer("5.5 mm", json!({"thickness": 20}))),
+        ("`hole_chamfer`", chamfer("nan", json!({}))),
+        ("`hole_chamfer` is for hole lines", chamfer("1 mm", json!({"lines": "none"}))),
+        ("`hole_chamfer` isn't for plug welds", chamfer("1 mm", json!({"fixing": "plug_weld", "hole_diameter": "20"}))),
+    ];
+    for (name, p) in cases {
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in [("frame.joint_plate", p.clone()), ("frame.joint_plate.check", json!({ "params": p }))] {
+            let r = s.execute(command, &params);
+            assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains(name), "{command} {name}: {r:?}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
+        }
+    }
+    // At the limits it builds: β 70°, land 0, chamfers of t/3, a 2 mm leg, and keys that don't
+    // apply to the preparation kept.
+    for w in [
+        json!({"prep": "bevel_top", "angle": "70 deg", "land": 0, "leg": "30 mm"}),
+        json!({"leg": "2 mm", "top_chamfer": "10 mm / 3", "land": "40 mm", "angle": "45 deg"}),
+    ] {
+        let (mut s, members) = joint_plate_k("SHS 100x100x5");
+        let p = joint_plate_weld(&s, &members, w.clone(), json!({"hole_chamfer": "10 mm / 3"}));
+        let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+        assert!(s.model.result(id).unwrap().error.is_none(), "{w}: {:?}", s.model.result(id));
+    }
+}
+
+/// Ruling 11: under Enforce a fillet leg under EN 1993-1-8's minimum (throat 3 mm: 4.29 mm) is
+/// refused with the rule's text and the fix, and the check of the same parameters lists it as an
+/// error; at the minimum the plate is made.
+#[test]
+fn enforce_refuses_a_fillet_under_en_minimum() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_eurocode(&s, &members, "enforce", None);
+    p["weld"] = json!({"leg": "4 mm"});
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+    let want = "fillet leg 4 mm: throat 2.8 mm is under 3 mm (EN 1993-1-8 4.5.2); make the leg at least 4.29 mm";
+    assert!(e.contains(&format!("{want}: edit the plate, or switch to Warn only")), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
+    let r = run(&mut s, "frame.joint_plate.check", json!({ "params": p.clone() }));
+    let leg = r["checks"].as_array().unwrap().iter().find(|c| c["text"] == want).unwrap_or_else(|| panic!("{r}"));
+    assert_eq!((&leg["level"], &leg["clause"]), (&json!("error"), &json!("EN 1993-1-8 4.5.2")), "{r}");
+    p["weld"]["leg"] = json!("4.29 mm");
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+}
+
+/// A plate under 2 mm takes its thickness as its leg (the floor is min(2 mm, t)): its default
+/// leg makes it, the thickness typed does too, and any other leg is refused saying so, the
+/// design unchanged.
+#[test]
+fn joint_plate_thin_plate_leg_is_its_thickness() {
+    let thin = |s: &Session, members: &[String], weld: Value| joint_plate_weld(s, members, weld, json!({"thickness": "1.5 mm"}));
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = thin(&s, &members, json!({"leg": "1 mm"}));
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+    assert!(e.contains("`weld.leg` must be the plate's thickness 1.5 mm on a plate under 2 mm thick, not 1 mm"), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
+    // Each plate on members of its own: a second plate's holes would meet the first's.
+    for weld in [json!({}), json!({"leg": "1.5 mm"})] {
+        let (mut s, members) = joint_plate_k("SHS 100x100x5");
+        let p = thin(&s, &members, weld);
+        let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+        assert!(s.model.result(id).unwrap().error.is_none(), "{:?}", s.model.result(id));
+    }
+}
+
+/// Weld runs follow a body transfer as threads do: moved into a component of its own, the plate's
+/// runs stay where they were; moving that component moves the plate and its runs with it.
+#[test]
+fn joint_plate_weld_runs_follow_a_body_transfer() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let p = joint_plate_weld(&s, &members, json!({}), json!({}));
+    run(&mut s, "frame.joint_plate", p);
+    let runs = |s: &Session| s.world_state().unwrap().joint_welds.iter().flat_map(|w| w.points.clone()).collect::<Vec<Vec3>>();
+    let plate_min = |s: &Session| s.world_state().unwrap().body("Joint plate").unwrap().body.exact_bounds().unwrap().min;
+    let (before, plate_before) = (runs(&s), plate_min(&s));
+    assert!(!before.is_empty());
+    let c = run(&mut s, "component.create", json!({"name": "Plate", "grounded": false}));
+    let (to, occurrence) = (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap());
+    run(&mut s, "component.move_bodies", json!({"component": to, "bodies": ["Joint plate"]}));
+    let moved = |s: &Session, by: Vec3| {
+        let after = runs(s);
+        assert_eq!(after.len(), before.len());
+        assert!(after.iter().zip(&before).all(|(a, b)| a.dist(*b + by) < 1e-6), "runs off by more than {by:?}");
+        assert!(plate_min(s).dist(plate_before + by) < 1e-6, "the plate itself moved by {by:?}");
+    };
+    moved(&s, Vec3::ZERO);
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 20, 10]}));
+    moved(&s, Vec3::new(30.0, 20.0, 10.0));
+}
+
+/// `.check` lists the weld checks, of the parameters and of the plate made: a galvanized top
+/// bevel under Eurocode gets the run lengths, the bevel's note and limits, the flare guide and
+/// the vents for each member.
+#[test]
+fn check_lists_the_weld_checks() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut p = joint_plate_eurocode(&s, &members, "enforce", None);
+    p["weld"] = json!({"prep": "bevel_top", "finish": "galvanized"});
+    let texts = |r: &Value| r["checks"].as_array().unwrap().iter().map(|c| c["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let planned = texts(&run(&mut s, "frame.joint_plate.check", json!({ "params": p.clone() })));
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    let r = run(&mut s, "frame.joint_plate.check", json!({ "feature": id }));
+    assert_eq!(texts(&r), planned);
+    let has = |want: &dyn Fn(&str) -> bool, n: usize| assert_eq!(planned.iter().filter(|t| want(t)).count(), n, "{r}");
+    has(&|t| t.starts_with("Weld runs: ") && t.contains(" mm of bevel weld where the plate's edge sits on the members"), 1);
+    has(&|t| t == "ISO 9692-1 ref 1.9.1 is the nearest reference; a plate laid flat on a tube face isn't in its public part", 1);
+    has(&|t| t == "bevel angle 45° is within 35°–60°", 1);
+    has(&|t| t.starts_with("flare-bevel weld along "), 3);
+    has(&|t| t.starts_with("galvanizing: "), 3);
+    let note = r["checks"].as_array().unwrap().iter().find(|c| c["text"].as_str().unwrap().starts_with("ISO 9692-1")).unwrap();
+    assert_eq!(note["confidence"], "unconfirmed", "{r}");
 }
 
 /// A company set tightening Eurocode: edge × 1.1, pitch × 1.1, M16/M20/M24, 8/10/12 mm plate,

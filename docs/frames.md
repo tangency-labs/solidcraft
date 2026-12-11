@@ -928,12 +928,41 @@ The other settings are `edges` (`straight` or `arc`), `cutback` (corner cut-back
 `frame.joint_plate` would take, and changes nothing. It returns the checks as
 `{checks: [{level, text, clause?, edition?, confidence?}]}`, `level` being `ok`, `info`, `warn` or
 `error`: the rule set's limits, met or broken, each with its clause, edition and confidence
-(`checked` or `unconfirmed`), then the layout's notes: the packers it adds, gaps too thin to pack,
-an arc refused or a cut-back limited, and members that can't fit their holes.
+(`checked` or `unconfirmed`), ending with its weld checks (below); then the weld checks every set
+has: the fillet leg's limits, the weld runs' lengths and a member with no weld; then the layout's
+notes: the packers it adds, gaps too thin to pack, an arc refused or a cut-back limited, and
+members that can't fit their holes.
 
 The members must be rectangular or square hollow sections, square to the plate (not turned about
-their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
-no welds.
+their axes), parallel to it and meeting at one point within 0.5 mm.
+
+**Edges and welds.** `weld` sets how the plate is welded to the members; every key is optional:
+
+- `prep`: `square` (the default, fillet welded), `bevel_top` or `bevel_under`. A bevel is cut from
+  the plate's outer face (`bevel_top`) or the face against the members (`bevel_under`), only along
+  the stretches of edge that sit on a member's face, at `angle` from the plate's normal (over 0° to
+  70°, default 45°) leaving a square `land` (0, or 0.01 mm to under the thickness; default 2 mm).
+- `leg`: the fillet's leg with a square edge, 2 mm to the plate's thickness (default 6 mm, or the
+  thickness when thinner). A plate under 2 mm thick takes its thickness.
+- `top_chamfer`: a chamfer round the outline's outer edges, up to a third of the thickness;
+  `hole_chamfer` (beside `weld`) chamfers the holes' outer edges, up to a third of the thickness
+  and at most 5 mm, and is refused without hole lines or with plug welds. Both default to 0, none.
+- `overhang`: `flare` (the default: a flare-bevel weld along each member's side edge under the
+  plate's overhang; on a packed member a fillet to the packer) or `none`.
+- `process` (`gmaw` default, or `smaw`) and `finish` (`paint` default, or `galvanized`) are read by
+  the checks.
+
+A key that doesn't apply to `prep` is kept. The weld runs are drawn in the 3D view, solid along the
+plate's edges and dashed under the overhang; they aren't modelled as solids. The checks list the
+runs' lengths and, on a plate with no hole lines, a member with no weld. Under no rule set only
+geometry is checked: the leg's 2 mm to thickness and the other limits above. Where a plate is too
+thin for a rule set's minimum (a 3 mm throat, P3's 2 mm chamfer), the check names the plate
+thickness it needs. With Eurocode they
+also check the fillet's throat (0.7 × leg, at least 3 mm: a leg of at least 4.29 mm, refused under
+Enforce), the shortest run against max(30 mm, 6 × throat), the fillet's toe against the tube's
+corner radius, a bevel's angle (35°–60°), land (1–2 mm) and plate thickness (3–10 mm), the
+flare-bevel throat as a guide, open laps on a painted plate, the vents a galvanized plate's sealed
+laps need, and the 2 mm top chamfer edge grade P3 needs.
 
 **Fixings.** `fixing` says what goes through the holes, and so which members they cut:
 

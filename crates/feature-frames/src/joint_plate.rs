@@ -9,7 +9,7 @@
 //! | [`clip_half_plane`] | the part of a boundary of lines and arcs on one side of a line        |
 //! | [`holes`]           | the hole centres along each member inside the plate                   |
 //! | [`fit_reaches`]     | the shortest reaches that give each member its hole count             |
-//! | [`edge_runs`]       | the plate's edge lying on members' faces (the weld runs)              |
+//! | [`edge_runs`]       | the plate's edge lying on members' faces                              |
 //! | [`overhang_runs`]   | members' side edges under the plate, off its edge                     |
 //! | [`contact_area`]    | the area of the plate lying on one member's face                      |
 //! | [`packer_region`]   | the packer under the plate on one member                              |
@@ -25,6 +25,9 @@
 //! | [`thin_gaps`]       | the gaps too thin for a packer                                        |
 //! | [`hole_cuts`]       | each hole's axis and the plate and wall depths it passes              |
 //! | [`bore_point`]      | a point on a hole's bore, within a depth range along its axis         |
+//! | [`bevel_tools`]     | the solids that, cut from the plate, bevel its edge along runs        |
+//! | [`run_points`]      | a run's pieces as points in 3D at a height, for drawing               |
+//! | [`edge_points`]     | a point inside each boundary piece at a height, for picking its edge  |
 //!
 //! The geometry is SolidCore's, in `cad_geom::plate_layout`: this module holds the plate's
 //! choices (its members, the rule values and limits it lays out with, its checks and the words of
@@ -39,9 +42,9 @@ use std::f64::consts::{PI, TAU};
 use cad_geom::Aabb3;
 use cad_geom::det;
 use cad_geom::plate_layout::{
-    self, Arm, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops, distances_to,
-    line_at_origin, line_meets_inside, lines_near, lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point, seg_distance,
-    seg_length, strip_point,
+    self, Arm, BevelJoin, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops,
+    distances_to, line_at_origin, line_meets_inside, lines_near, lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point,
+    seg_distance, seg_length, strip_point,
 };
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
@@ -308,7 +311,7 @@ const MIN_HOLE: f64 = 1.0;
 pub enum Band {
     /// Within the flat face: `flat / 2 - d0 / 2`.
     Flat,
-    /// Within the whole width (plug welds): `width / 2 - d0 / 2`.
+    /// Within the whole width: `width / 2 - d0 / 2`.
     Whole,
     /// Within the whole width less a side distance (timber): `width / 2 - x`.
     WholeLess(f64),
@@ -684,19 +687,24 @@ fn check_boundary(boundary: &Loop2) -> Result<()> {
     if !boundary.segs.iter().all(|s| matches!(s, Seg2::Line { .. } | Seg2::Arc { .. })) {
         return Err(invalid("not supported yet: a boundary of segments other than lines and arcs"));
     }
+    if !boundary.segs.iter().all(seg_ok) {
+        return Err(invalid("a boundary number that is not finite or out of range"));
+    }
+    Ok(())
+}
+
+/// Whether `seg` is a line with finite ends or an arc with a finite centre and start, a finite
+/// positive radius and a sweep of at most a turn.
+fn seg_ok(seg: &Seg2) -> bool {
     let finite = |p: Point2| p.x.is_finite() && p.y.is_finite();
     // Written so a NaN refuses too.
-    let ok = |seg: &Seg2| match *seg {
+    match *seg {
         Seg2::Line { a, b } => finite(a) && finite(b),
         Seg2::Arc { center, radius, start, sweep } => {
             finite(center) && radius.is_finite() && radius > 0.0 && start.is_finite() && sweep.abs() <= TAU + EPS
         }
         _ => false,
-    };
-    if !boundary.segs.iter().all(ok) {
-        return Err(invalid("a boundary number that is not finite or out of range"));
     }
-    Ok(())
 }
 
 /// The parts of the plate's edge lying on a member's face; a point on several faces counts for
@@ -1318,6 +1326,198 @@ pub fn stagger_pair(gauge: f64, pitch: f64) -> f64 {
 /// when half a pitch already reaches `pair`.
 pub fn stagger_gauge(pair: f64, pitch: f64) -> f64 {
     (pair * pair - (pitch / 2.0) * (pitch / 2.0)).max(0.0).sqrt()
+}
+
+/// Steepest bevel (radians, 70°) from the plate's normal, taken within 1e-12 rad so that every
+/// rounding of 70° in radians passes.
+const MAX_BEVEL_ANGLE: f64 = 70.0 * (PI / 180.0) + 1e-12;
+/// Under this, 1 plus the cosine of a run's turn at a corner is a turn straight back (within
+/// about 0.1° of it).
+const HAIRPIN: f64 = 1e-6;
+/// Most points [`run_points`] gives for one run.
+pub const MAX_RUN_POINTS: usize = 10_000;
+
+/// The face of the plate a bevel opens onto, named from [`bevel_tools`]' frame. Which of them is
+/// away from the members is the caller's call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BevelFace {
+    /// The face at the frame's plane.
+    Outer,
+    /// The face lying the thickness under the frame's plane.
+    Inner,
+}
+
+/// A bevel along the plate's edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BevelSpec {
+    /// The plate's thickness.
+    pub thickness: f64,
+    /// The land: the height of edge left square, at the face the bevel doesn't open onto.
+    pub land: f64,
+    /// The bevel's angle (radians) from the plate's normal.
+    pub angle: f64,
+    /// The face the bevel opens onto.
+    pub face: BevelFace,
+}
+
+/// A closed solid that, cut from the plate, bevels its edge along one piece of a run.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BevelTool {
+    /// Along a line: the loft between two triangles in vertical planes, each plane's x level and
+    /// its y the plate's normal, the triangles' vertices in corresponding order.
+    Loft {
+        /// The two end sections: a plane and a closed triangle, counter-clockwise, in it.
+        ends: [(Frame, Loop2); 2],
+    },
+    /// Along an arc: a triangle revolved about the plate's normal through the arc's centre.
+    Revolve {
+        /// The profile's plane: origin the arc's centre on the frame's plane, x the radial
+        /// direction at one end of the tool, y the plate's normal.
+        frame: Frame,
+        /// The triangle, counter-clockwise, off the axis.
+        profile: Loop2,
+        /// The axis in `frame`'s coordinates: a point on it and its direction.
+        axis: (Point2, Vec2),
+        /// How far (radians, positive, at most a turn) the profile turns, toward `frame`'s normal
+        /// (`x × y`).
+        angle: f64,
+    },
+}
+
+/// The tools that, cut from the plate, bevel its edge along `runs` (each a string of contiguous
+/// pieces of `boundary`, in its order, as [`edge_runs`] gives them), the plate lying from
+/// `frame`'s plane down to `spec.thickness` under it. Which of its faces is away from the members
+/// is the caller's call: [`BevelFace`] names them from `frame`.
+///
+/// One tool for each piece, after joining pieces that carry straight on (a line along the same
+/// line, an arc round the same circle). Its cross-section is the triangle with vertices on the
+/// edge at the land, on the edge at the bevelled face, and `(thickness - land) tan(angle)` in from
+/// the edge on that face. A line's tool is a [`BevelTool::Loft`], an arc's a
+/// [`BevelTool::Revolve`]. A run's own ends are square to its piece (radial on an arc), and a
+/// closed run has none. Between two lines the tools meet in a mitre. Where a convex corner's mitre
+/// would leave a tool's inner edge under half its piece, that tool ends square at the corner
+/// instead, which cuts the same there (the two bevels overlap). Where a reflex corner's mitre would
+/// reach past the corner further than either piece is long, both end square, keeping a small notch
+/// of square edge. At any corner touching an arc both tools end square (radially, on the arc):
+/// exact at a convex or tangent corner, a small notch at a reflex one.
+///
+/// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
+/// gives meaningless results, without panicking.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, a thickness not positive, finite and
+/// within 1e6 mm, a land not in `[0, thickness)`, an angle not in `(0°, 70°]`, a boundary
+/// [`edge_runs`] refuses or that bounds no area, more than [`MAX_SEGMENTS`] run pieces, a run piece
+/// not a finite line or arc of some length, a run that turns straight back on itself, and an arc
+/// with the plate toward its centre no wider than the bevel.
+pub fn bevel_tools(frame: &Frame, boundary: &Loop2, runs: &[EdgeRun], spec: &BevelSpec) -> Result<Vec<BevelTool>> {
+    if !plane_is_orthonormal(&frame.to_plane()) {
+        return Err(invalid("a frame that is not orthonormal"));
+    }
+    let BevelSpec { thickness, land, angle, face } = *spec;
+    // Written so a NaN refuses too.
+    if !(thickness > 0.0 && thickness <= MAX_COORD) {
+        return Err(invalid("a plate thickness not positive, finite and within 1e6 mm"));
+    }
+    if !(land >= 0.0 && land < thickness) {
+        return Err(invalid("a land not in [0, thickness)"));
+    }
+    if !(angle > 0.0 && angle <= MAX_BEVEL_ANGLE) {
+        return Err(invalid("a bevel angle not in (0°, 70°]"));
+    }
+    check_boundary(boundary)?;
+    let area = boundary.signed_area();
+    let inward = if area > EPS * EPS {
+        1.0
+    } else if area < -(EPS * EPS) {
+        -1.0
+    } else {
+        return Err(invalid("a boundary that bounds no area"));
+    };
+    if runs.iter().map(|r| r.segs.len()).sum::<usize>() > MAX_SEGMENTS {
+        return Err(invalid("runs of too many pieces"));
+    }
+    if !runs.iter().flat_map(|r| &r.segs).all(|s| seg_ok(s) && seg_length(s) > EPS) {
+        return Err(invalid("a run piece not a finite line or arc of some length"));
+    }
+    let depth = thickness - land;
+    let (land_z, face_z) = match face {
+        BevelFace::Outer => (-depth, 0.0),
+        BevelFace::Inner => (-land, -thickness),
+    };
+    let width = depth * det::tan(angle);
+    let plane = frame.to_plane();
+    let join = |a: &Seg2, b: &Seg2| {
+        plate_layout::bevel_join(a, b, inward, width, HAIRPIN).ok_or_else(|| invalid("a run that turns straight back on itself"))
+    };
+    let mut tools = Vec::new();
+    for run in runs {
+        let pieces = plate_layout::joined_pieces(&run.segs);
+        // A closed run's first piece follows its last.
+        let before = run.closed.then(|| pieces.last()).flatten();
+        let after = run.closed.then(|| pieces.first()).flatten();
+        let prevs = std::iter::once(before).chain(pieces.iter().map(Some));
+        let nexts = pieces.iter().skip(1).map(Some).chain(std::iter::once(after));
+        for ((seg, prev), next) in pieces.iter().zip(prevs).zip(nexts) {
+            let start = prev.map_or(Ok(BevelJoin::Square), |p| join(p, seg))?;
+            let end = next.map_or(Ok(BevelJoin::Square), |q| join(seg, q))?;
+            tools.push(match *seg {
+                Seg2::Arc { center, radius, start: from, sweep } => {
+                    let s = plate_layout::arc_tool_section(&plane, center, radius, from, sweep, land_z, face_z, width, inward)
+                        .ok_or_else(|| invalid("an arc no wider than its bevel"))?;
+                    BevelTool::Revolve {
+                        frame: Frame::from_plane(&s.plane),
+                        profile: s.profile,
+                        axis: (Point2::new(0.0, 0.0), Vec2::new(0.0, 1.0)),
+                        angle: sweep.abs(),
+                    }
+                }
+                _ => {
+                    let ends = plate_layout::line_tool_sections(&plane, seg.start(), seg.end(), start, end, land_z, face_z, width, inward)
+                        .ok_or_else(|| invalid("a run piece not a finite line or arc of some length"))?;
+                    BevelTool::Loft { ends: ends.map(|e| (Frame::from_plane(&e.plane), e.profile)) }
+                }
+            });
+        }
+    }
+    Ok(tools)
+}
+
+/// The pieces `segs` (each starting where the one before ends) lifted `height` along `frame`'s
+/// normal, as one string of points: each line's ends, and along each arc enough points that no
+/// chord strays more than [`ARC_TOLERANCE`] from it, its ends exact.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, a height not finite or past 1e6 mm,
+/// more than [`MAX_SEGMENTS`] pieces, a piece not a finite line or arc, and more than
+/// [`MAX_RUN_POINTS`] points.
+pub fn run_points(frame: &Frame, segs: &[Seg2], height: f64) -> Result<Vec<Point3>> {
+    let plane = lifted(frame, height)?.to_plane();
+    if segs.len() > MAX_SEGMENTS {
+        return Err(invalid("a run of too many pieces"));
+    }
+    if !segs.iter().all(seg_ok) {
+        return Err(invalid("a run piece not a finite line or arc"));
+    }
+    plate_layout::seg_points(&plane, segs, ARC_TOLERANCE, MAX_RUN_POINTS).ok_or_else(|| invalid("a run of more than 10,000 points"))
+}
+
+/// One point inside each of `boundary`'s pieces, its middle, lifted `height` along `frame`'s
+/// normal: where that edge of a plate face is picked.
+///
+/// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
+/// gives meaningless results, without panicking.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal, a height not finite or past 1e6 mm,
+/// and a boundary [`edge_runs`] refuses.
+pub fn edge_points(frame: &Frame, boundary: &Loop2, height: f64) -> Result<Vec<Point3>> {
+    let plane = lifted(frame, height)?.to_plane();
+    check_boundary(boundary)?;
+    Ok(plate_layout::seg_midpoints(&plane, &boundary.segs))
 }
 
 #[cfg(test)]

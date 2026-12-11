@@ -1,10 +1,10 @@
 //! Command contracts for joint plates (#21885).
 use super::gusset::FacePick;
-use super::types::{FeatureCommon, IdOrName, LengthExpr, feature_common};
+use super::types::{AngleExpr, FeatureCommon, IdOrName, LengthExpr, feature_common};
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcraft_doc::joint_plate::Fixing;
+use solidcraft_doc::joint_plate::{Finish, Fixing, Overhang, Prep, Process};
 use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set, SteelGrade};
 
 /// A member meeting at a joint.
@@ -105,6 +105,12 @@ pub struct JointPlateParams {
     /// The rule set the plate follows; none (or `set: none`) checks geometry only.
     #[serde(default)]
     pub rules: Option<JointPlateRules>,
+    /// The plate's edge preparation and welds. Default square edges, fillet welded.
+    #[serde(default)]
+    pub weld: Option<JointPlateWeld>,
+    /// A chamfer on the holes' outer edges: 0 (none, the default) to t/3, at most 5 mm.
+    #[serde(default)]
+    pub hole_chamfer: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -155,6 +161,53 @@ pub struct JointPlateRules {
     pub company: Option<Company>,
 }
 
+/// A joint plate's edge preparation and welds (#21885). A key that doesn't apply to `prep` is
+/// kept, as the dialog keeps a hidden row.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JointPlateWeld {
+    /// Named from the plate's outer face. Default square.
+    #[serde(default)]
+    #[schemars(schema_with = "prep_schema")]
+    pub prep: Option<Prep>,
+    /// The fillet's leg, with `square`: 2 mm to the plate's thickness t. Default min(6 mm, t).
+    #[serde(default)]
+    pub leg: Option<LengthExpr>,
+    /// The bevel's angle from the plate's normal: over 0° to 70°. Default 45°.
+    #[serde(default)]
+    pub angle: Option<AngleExpr>,
+    /// The bevel's land, the edge left square: 0 to under t. Default 2 mm.
+    #[serde(default)]
+    pub land: Option<LengthExpr>,
+    /// A chamfer round the outline's outer edges: 0 (none, the default) to t/3.
+    #[serde(default)]
+    pub top_chamfer: Option<LengthExpr>,
+    /// Default flare.
+    #[serde(default)]
+    #[schemars(schema_with = "overhang_schema")]
+    pub overhang: Option<Overhang>,
+    /// Default gmaw.
+    #[serde(default)]
+    #[schemars(schema_with = "process_schema")]
+    pub process: Option<Process>,
+    /// Default paint.
+    #[serde(default)]
+    #[schemars(schema_with = "finish_schema")]
+    pub finish: Option<Finish>,
+}
+
+fn prep_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["square", "bevel_top", "bevel_under", null]})
+}
+fn overhang_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["flare", "none", null]})
+}
+fn process_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["gmaw", "smaw", null]})
+}
+fn finish_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["paint", "galvanized", null]})
+}
 fn set_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["none", "eurocode"]})
 }

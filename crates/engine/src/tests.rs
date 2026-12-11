@@ -2339,6 +2339,7 @@ fn hostile_params_never_panic() {
         "head_gap",
         "height",
         "hide_bodies",
+        "hole_chamfer",
         "hole_diameter",
         "id",
         "ids",
@@ -2456,6 +2457,7 @@ fn hostile_params_never_panic() {
         "view",
         "visual_style",
         "web",
+        "weld",
         "width",
         "with",
     ];

@@ -330,6 +330,57 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
     }
 }
 
+/// A fillet's throat over its leg: a = 0.7 z.
+pub const THROAT: f64 = 0.7;
+
+/// A built-in set's weld limits (Appendix A, "Fillet weld size" and "Weld preparation"). They
+/// aren't in the [`Snapshot`]: a plate saved before welds has none to read.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeldLimits {
+    /// A fillet's throat a ≥ value, mm.
+    pub throat_min: Limit,
+    /// A fillet run's length ≥ max(`length_min`, `length_factor` × a), mm.
+    pub length_min: Limit,
+    pub length_factor: Limit,
+    /// A single bevel's angle β from the plate's normal (radians), least and most.
+    pub bevel_angle: [Limit; 2],
+    /// Its land (root face), mm, least and most.
+    pub bevel_land: [Limit; 2],
+    /// The plate thicknesses it covers, mm, least and most.
+    pub bevel_thickness: [Limit; 2],
+}
+
+/// The weld limits of `set`; `None` for [`Set::None`], which checks geometry only.
+pub fn weld_limits(set: Set) -> Option<WeldLimits> {
+    const ISO_9692: &str = "ISO 9692-1:2013";
+    const REF_1_9_1: &str = "ISO 9692-1 ref 1.9.1";
+    match set {
+        Set::None => None,
+        Set::Eurocode => Some(WeldLimits {
+            throat_min: checked(3.0, "EN 1993-1-8 4.5.2", EN_1993),
+            length_min: checked(30.0, "EN 1993-1-8 4.5.1", EN_1993),
+            length_factor: checked(6.0, "EN 1993-1-8 4.5.1", EN_1993),
+            bevel_angle: [checked(35f64.to_radians(), REF_1_9_1, ISO_9692), checked(60f64.to_radians(), REF_1_9_1, ISO_9692)],
+            bevel_land: [checked(1.0, REF_1_9_1, ISO_9692), checked(2.0, REF_1_9_1, ISO_9692)],
+            bevel_thickness: [checked(3.0, REF_1_9_1, ISO_9692), checked(10.0, REF_1_9_1, ISO_9692)],
+        }),
+    }
+}
+
+impl WeldLimits {
+    /// The least fillet leg, a ≥ `throat_min` over [`THROAT`], rounded up to 0.01 mm so a leg set
+    /// to it never falls under it.
+    pub fn leg_min(&self) -> f64 {
+        // The tolerance keeps a quotient that is a whole 0.01 mm up to rounding from going up a step.
+        (self.throat_min.value / THROAT * 100.0 - 1e-9).ceil() / 100.0
+    }
+
+    /// The least length of a fillet run of leg `leg`.
+    pub fn run_min(&self, leg: f64) -> f64 {
+        self.length_min.value.max(self.length_factor.value * THROAT * leg)
+    }
+}
+
 impl Snapshot {
     /// The normal round hole's clearance for bolt diameter `d`.
     pub fn clearance(&self, d: f64) -> &Limit {
@@ -607,6 +658,30 @@ mod tests {
             punch,
         ] {
             assert!(!l.clause.is_empty() && !l.edition.is_empty(), "{l:?}");
+            assert_eq!(l.confidence, Confidence::Checked, "{l:?}");
+        }
+    }
+
+    /// Appendix A's weld limits: a ≥ 3 (4.5.2), so z ≥ 4.29; runs ≥ max(30, 6a) (4.5.1); single
+    /// bevel β 35–60°, land 1–2, t 3–10 (ISO 9692-1:2013 ref 1.9.1); all ✓. None has none.
+    #[test]
+    fn weld_limits_follow_appendix_a() {
+        assert_eq!(weld_limits(Set::None), None);
+        let w = weld_limits(Set::Eurocode).expect("the Eurocode set has weld limits");
+        assert!(close(w.leg_min(), 4.29) && THROAT * w.leg_min() >= 3.0, "{}", w.leg_min());
+        assert!(close(w.run_min(6.0), 30.0) && close(w.run_min(10.0), 42.0));
+        assert_eq!((w.throat_min.value, w.throat_min.clause.as_str()), (3.0, "EN 1993-1-8 4.5.2"));
+        let WeldLimits { throat_min, length_min, length_factor, bevel_angle: [a0, a1], bevel_land: [l0, l1], bevel_thickness: [t0, t1] } = w;
+        assert!(close(a0.value.to_degrees(), 35.0) && close(a1.value.to_degrees(), 60.0));
+        assert_eq!([l0.value, l1.value, t0.value, t1.value], [1.0, 2.0, 3.0, 10.0]);
+        for l in [&throat_min, &length_min, &length_factor] {
+            assert_eq!(l.edition, "EN 1993-1-8:2005", "{l:?}");
+        }
+        assert_eq!(length_min.clause, "EN 1993-1-8 4.5.1");
+        for l in [&a0, &a1, &l0, &l1, &t0, &t1] {
+            assert_eq!((l.clause.as_str(), l.edition.as_str()), ("ISO 9692-1 ref 1.9.1", "ISO 9692-1:2013"), "{l:?}");
+        }
+        for l in [throat_min, length_min, length_factor, a0, a1, l0, l1, t0, t1] {
             assert_eq!(l.confidence, Confidence::Checked, "{l:?}");
         }
     }

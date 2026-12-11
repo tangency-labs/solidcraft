@@ -3,7 +3,9 @@
 //! picked members are added by hand. The preview's checks (`dialogs_frame::joint_plate_checks`)
 //! show under the settings. A rule set (`joint_rules`), built in or a company set from preferences
 //! (`joint_rule_sets`), fills the spacings from its presets and, under Enforce, moves them up to a
-//! bigger bolt's or a stricter set's minimums.
+//! bigger bolt's or a stricter set's minimums. Edges and Weld sets the edge preparation, chamfers
+//! and welds; under Enforce a set change moves the fillet leg up to EN's least, and P3 the top
+//! edge chamfer up to 2 mm.
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind, input_rows_range, shown_expr},
@@ -49,6 +51,13 @@ const RIVET: usize = 1;
 const SETSCREW: usize = 2;
 const PLUG_WELD: usize = 3;
 const STEELS: [SteelGrade; 5] = [SteelGrade::S235, SteelGrade::S275, SteelGrade::S355, SteelGrade::S420, SteelGrade::S460];
+// The weld settings as the command takes them, in the dialog's order.
+const PREPS: [&str; 3] = ["square", "bevel_top", "bevel_under"];
+const SQUARE: usize = 0;
+const OVERHANGS: [&str; 2] = ["flare", "none"];
+const FLARE: usize = 0;
+const PROCESSES: [&str; 2] = ["gmaw", "smaw"];
+const FINISHES: [&str; 2] = ["paint", "galvanized"];
 
 #[derive(Clone, Debug)]
 pub struct JointPlate {
@@ -82,6 +91,20 @@ pub struct JointPlate {
     pub fixing: usize,
     /// A setscrew's thread without a rule set, an index into [`threads`].
     pub thread: usize,
+    /// The edge preparation, an index into [`PREPS`].
+    pub prep: usize,
+    /// The fillet leg; empty: min(6 mm, t), left out of the command.
+    pub leg: String,
+    pub angle: String,
+    pub land: String,
+    pub top_chamfer: String,
+    /// Indices into [`OVERHANGS`], [`PROCESSES`] and [`FINISHES`].
+    pub overhang: usize,
+    pub process: usize,
+    pub finish: usize,
+    pub hole_chamfer: String,
+    /// The leg or top edge chamfer the last rules change moved up under Enforce, one note each.
+    pub weld_moved: Vec<String>,
     pub rules: Rules,
     /// The bolt the last set change moved into the set's list, and the spacings the last bolt or set
     /// change moved up under Enforce, one note each.
@@ -178,6 +201,17 @@ impl Default for JointPlate {
             fixing: 0,
             // M20 fits the default 22 mm clearance hole, as the default bolt does.
             thread: threads().iter().position(|t| t == "M20").unwrap_or_default(),
+            // Ruling 5: square edges, no chamfers, the leg following the plate's thickness.
+            prep: SQUARE,
+            leg: String::new(),
+            angle: "45 deg".into(),
+            land: "2 mm".into(),
+            top_chamfer: joint_plate::NO_CHAMFER.into(),
+            overhang: FLARE,
+            process: 0,
+            finish: 0,
+            hole_chamfer: joint_plate::NO_CHAMFER.into(),
+            weld_moved: Vec::new(),
             rules: Rules::default(),
             moved: Vec::new(),
             step: None,
@@ -188,7 +222,7 @@ impl Default for JointPlate {
 pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     (id == COMMAND).then(|| {
         let inputs = vec![SelInput::new("ui.joint_plate.face", PLANAR_FACES, false), SelInput::new("ui.joint_plate.members", BODIES, true)];
-        (Kind::JointPlate(JointPlate::default()), inputs)
+        (Kind::JointPlate(Box::default()), inputs)
     })
 }
 
@@ -217,6 +251,8 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         fixing,
         thread,
         rules,
+        weld,
+        hole_chamfer,
         ..
     } = kind
     else {
@@ -315,10 +351,19 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
                 from_library: false,
             }
         }),
+        prep: at(&PREPS, &weld.prep, SQUARE),
+        leg: weld.leg.as_ref().map(length).unwrap_or_default(),
+        angle: shown_expr(&weld.angle, ValueKind::Angle),
+        land: length(&weld.land),
+        top_chamfer: length(&weld.top_chamfer),
+        overhang: at(&OVERHANGS, &weld.overhang, FLARE),
+        process: at(&PROCESSES, &weld.process, 0),
+        finish: at(&FINISHES, &weld.finish, 0),
+        hole_chamfer: length(hole_chamfer),
         step: Some(id),
         ..JointPlate::default()
     };
-    Some((Kind::JointPlate(k), inputs, Map::new()))
+    Some((Kind::JointPlate(Box::new(k)), inputs, Map::new()))
 }
 
 /// The form: its picks among the joints, the rule set, then the outline, holes and the preview's
@@ -437,6 +482,9 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
             enter |= expr_row(ui, tr!(app, "ui.joint_plate.edge_distance"), &mut k.edge_distance);
             enter |= expr_row(ui, tr!(app, "ui.joint_plate.pitch"), &mut k.pitch);
             enter |= expr_row(ui, tr!(app, "ui.joint_plate.end_clearance"), &mut k.end_clearance);
+            if k.fixing != PLUG_WELD {
+                enter |= expr_row(ui, tr!(app, "ui.joint_plate.hole_chamfer"), &mut k.hole_chamfer);
+            }
         }
         if k.lines == 2 {
             let patterns = [tr!(app, "ui.joint_plate.opposite"), tr!(app, "ui.joint_plate.staggered")];
@@ -453,11 +501,45 @@ pub fn rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut Dialog) -> bool {
     if k.fixing != fixing {
         fixing_changed(app, k);
     }
+    let typed = [k.leg.clone(), k.top_chamfer.clone()];
+    enter |= section(ui, "joint_plate_weld", "ui.joint_plate.edges_weld", true, |ui| weld_rows(app, ui, k)).unwrap_or(false);
+    // A leg or chamfer typed clears the bump's notes.
+    if typed != [k.leg.as_str(), k.top_chamfer.as_str()] {
+        k.weld_moved.clear();
+    }
     section(ui, "joint_plate_checks", "ui.joint_plate.checks", true, |ui| {
         for (text, tone) in check_lines(app) {
             status_line(ui, &text, tone);
         }
     });
+    enter
+}
+
+/// The Edges and Weld rows: the preparation, then a square edge's fillet leg or a bevel's angle and
+/// land, the top edge chamfer, the overhang's weld (its process only for a flare) and the finish.
+/// A setting that doesn't apply is kept while hidden, as the command keeps it.
+fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate) -> bool {
+    let preps = [tr!(app, "ui.joint_plate.square"), tr!(app, "ui.joint_plate.bevel_top"), tr!(app, "ui.joint_plate.bevel_under")];
+    choice_row(ui, tr!(app, "ui.joint_plate.prep"), "joint_plate_prep", &mut k.prep, &preps);
+    // Ruling 6: named from each plate's outer face, not world up.
+    status_line(ui, tr!(app, "ui.joint_plate.prep_hint"), StatusTone::Dim);
+    let mut enter = if k.prep == SQUARE {
+        hint_row(ui, tr!(app, "ui.joint_plate.leg"), &mut k.leg, tr!(app, "ui.joint_plate.leg_hint"))
+    } else {
+        expr_row(ui, tr!(app, "ui.joint_plate.bevel_angle"), &mut k.angle) | expr_row(ui, tr!(app, "ui.joint_plate.land"), &mut k.land)
+    };
+    enter |= expr_row(ui, tr!(app, "ui.joint_plate.top_chamfer"), &mut k.top_chamfer);
+    let overhangs = [tr!(app, "ui.joint_plate.flare"), tr!(app, "ui.joint_plate.not_welded")];
+    choice_row(ui, tr!(app, "ui.joint_plate.overhang"), "joint_plate_overhang", &mut k.overhang, &overhangs);
+    if k.overhang == FLARE {
+        let processes = [tr!(app, "ui.joint_plate.gmaw"), tr!(app, "ui.joint_plate.smaw")];
+        choice_row(ui, tr!(app, "ui.joint_plate.process"), "joint_plate_process", &mut k.process, &processes);
+    }
+    let finishes = [tr!(app, "ui.joint_plate.paint"), tr!(app, "ui.joint_plate.galvanized")];
+    choice_row(ui, tr!(app, "ui.joint_plate.finish"), "joint_plate_finish", &mut k.finish, &finishes);
+    for note in &k.weld_moved {
+        status_line(ui, note, StatusTone::Dim);
+    }
     enter
 }
 
@@ -629,6 +711,7 @@ pub(crate) fn company_changed(app: &SolveApp, k: &mut JointPlate, old: &Company,
 /// the preset; a bolt or set changed under Custom and Enforce moves each spacing under its new
 /// minimum up to it, with a note per value moved; Warn only keeps them.
 pub fn rules_changed(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
+    weld_bump(app, k, was);
     // A rivet's or plug weld's spacings are typed: no bolt to move, no preset to fill.
     if !takes_bolt(k.fixing) {
         return;
@@ -749,6 +832,68 @@ fn bump(app: &SolveApp, k: &mut JointPlate) {
         }
     }
     raise(&mut k.end_clearance, s.end_min(d0), "ui.joint_plate.moved_end");
+}
+
+/// Ruling 11's bump for the welds, after the Rules rows changed from `was`: once Eurocode's Enforce
+/// applies (the set or mode changed to it), a square edge's fillet leg under EN's least moves up
+/// to it; under Enforce with edge grade P3 (newly so), a top edge chamfer under P3's 2 mm moves up
+/// to it. Neither goes past its hard limit (the leg the plate's thickness, the chamfer a third of
+/// it): on a plate too thin to reach the minimum it stops there, and the note says the minimum
+/// needs a thicker plate. Each value moved is noted; Warn only keeps them.
+fn weld_bump(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
+    let enforce = |r: &Rules| SETS.get(r.set) == Some(&"eurocode") && r.mode == 0;
+    let p3 = |r: &Rules| EDGE_GRADES.get(r.edge_grade) == Some(&"p3");
+    let r = &k.rules;
+    let became = enforce(r) && (!enforce(was) || (r.set, &r.company) != (was.set, &was.company));
+    let graded = enforce(r) && p3(r) && (became || !p3(was));
+    if !became && !graded {
+        return;
+    }
+    k.weld_moved.clear();
+    // A value that doesn't read is the preview's to refuse.
+    let read = |value: &str| app.session.doc.eval(value, ValueKind::Length).ok().filter(|v| v.is_finite());
+    let thickness = read(&k.thickness);
+    if became
+        && k.prep == SQUARE
+        && let Some(w) = joint_rules::weld_limits(Set::Eurocode)
+    {
+        let leg = if k.leg.trim().is_empty() { thickness.map(joint_plate::default_leg) } else { read(&k.leg) };
+        let min = w.leg_min();
+        let clause = w.throat_min.clause.as_str();
+        match (leg.filter(|v| *v < min - 1e-9), thickness) {
+            // A plate thinner than the minimum: the leg goes up to its thickness, an empty leg's
+            // default (min(6 mm, t) = t here).
+            (Some(v), Some(t)) if t < min - 1e-9 => {
+                let (from, to, need) = (short(v), short(t), short(min));
+                let args: [(&str, &str); 4] = [("from", &from), ("to", &to), ("clause", clause), ("need", &need)];
+                k.weld_moved.push(solidcraft_ui_text::format("ui.joint_plate.moved_leg_short", &args));
+                k.leg.clear();
+            }
+            (Some(v), _) => {
+                k.weld_moved
+                    .push(solidcraft_ui_text::format("ui.joint_plate.moved_leg", &[("from", &short(v)), ("to", &short(min)), ("clause", clause)]));
+                k.leg = mm(min);
+            }
+            (None, _) => {}
+        }
+    }
+    let edge = joint_plate::P3_EDGE;
+    if graded && let Some(v) = read(&k.top_chamfer).filter(|v| *v < edge - 1e-9) {
+        match thickness {
+            // A third of the plate, down to 0.01 mm so it never passes it.
+            Some(t) if t / 3.0 < edge - 1e-9 => {
+                let most = (t / 3.0 * 100.0).floor() / 100.0;
+                let (from, to, need) = (short(v), short(most), short(3.0 * edge));
+                let args: [(&str, &str); 3] = [("from", &from), ("to", &to), ("need", &need)];
+                k.weld_moved.push(solidcraft_ui_text::format("ui.joint_plate.moved_top_chamfer_short", &args));
+                k.top_chamfer = mm(most);
+            }
+            _ => {
+                k.weld_moved.push(solidcraft_ui_text::format("ui.joint_plate.moved_top_chamfer", &[("from", &short(v)), ("to", &short(edge))]));
+                k.top_chamfer = mm(edge);
+            }
+        }
+    }
 }
 
 /// Under a rule set, the bolt's hole as its row shows it: "22 mm (M20 + 2)".
@@ -982,6 +1127,24 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
     } else if k.fixing == SETSCREW {
         let threads = threads();
         args["thread"] = json!(threads.get(k.thread).or(threads.first()));
+    }
+    // The whole weld every time: one left out stores the defaults.
+    let mut weld = json!({
+        "prep": word(&PREPS, k.prep),
+        "angle": k.angle,
+        "land": k.land,
+        "top_chamfer": k.top_chamfer,
+        "overhang": word(&OVERHANGS, k.overhang),
+        "process": word(&PROCESSES, k.process),
+        "finish": word(&FINISHES, k.finish),
+    });
+    if !k.leg.trim().is_empty() {
+        weld["leg"] = json!(k.leg);
+    }
+    args["weld"] = weld;
+    // The command refuses a hole chamfer with no holes or for a plug weld, where its row is hidden.
+    if k.lines != 0 && k.fixing != PLUG_WELD {
+        args["hole_chamfer"] = json!(k.hole_chamfer);
     }
     if fitting(k) {
         // A whole number as the count field steps it ("2" or "2.0"), within the counts fitted.

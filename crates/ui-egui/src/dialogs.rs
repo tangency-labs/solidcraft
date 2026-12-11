@@ -733,7 +733,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             FrameTrim(crate::dialogs_frame::Trim),
             Gusset(crate::dialogs_gusset::Gusset),
             /// Joint Plate (`dialogs_joint_plate`).
-            JointPlate(crate::dialogs_joint_plate::JointPlate),
+            JointPlate(Box<crate::dialogs_joint_plate::JointPlate>),
             FramePlate(crate::dialogs_frame_plate::Plate),
             /// Capture Position (`dialogs_capture`).
             CapturePosition(crate::dialogs_capture::CapturePosition),

@@ -4,14 +4,15 @@ use crate::params::bad;
 use crate::schema::features::FeatureResult;
 use crate::schema::joint_plate::{
     CheckLevel, Edges, FoundJoint, JointPlateCheck, JointPlateCheckParams, JointPlateChecks, JointPlateJoints, JointPlateJointsParams,
-    JointPlateParams, Lines, Pattern, Sides,
+    JointPlateParams, JointPlateWeld, Lines, Pattern, Sides,
 };
-use crate::schema::{Contract, TypedContract, output_schema_for};
+use crate::schema::{Contract, LengthExpr, TypedContract, output_schema_for};
 use crate::{Result, Session};
 use serde_json::{Value, json};
-use solidcraft_doc::joint_plate::Fixing;
+use solidcraft_doc::expr::Kind;
+use solidcraft_doc::joint_plate::{Fixing, Prep};
 use solidcraft_doc::joint_rules::{self, BoltGrade, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set};
-use solidcraft_doc::{FeatureKind, frame, gusset, joint_plate};
+use solidcraft_doc::{Expr, FeatureKind, frame, gusset, joint_plate};
 const CONTRACT: TypedContract<JointPlateParams> = TypedContract::new();
 const CHECK_CONTRACT: TypedContract<JointPlateCheckParams> = TypedContract::new();
 const JOINTS_CONTRACT: TypedContract<JointPlateJointsParams> = TypedContract::new();
@@ -22,14 +23,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("WELDMENTS", "CREATE")
         .icon("joint_plate")
         .enabled(not_in_sketch)
-        .params("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths; fixing?: bolt|rivet|setscrew|plug_weld (default bolt): a bolt goes through the plates and both member walls, a rivet through the plate and the near wall at the typed hole_diameter (required), a setscrew through the plate's clearance hole into the near wall tapped (with sides: both a rivet also goes through, and a setscrew also taps, the far wall under the far plate), a plug weld's hole (hole_diameter, the plug's Ø, required) through the plate only; thread?: a setscrew's thread without a rule set, required then, an ISO metric coarse size M3–M36 such as M12 (a setscrew also needs hole_diameter then); rules?: {set: none|eurocode (eurocode is a draft, not yet signed off against the standards), mode?: enforce|warn (default enforce: a value breaking a limit is refused; warn keeps it and marks it), preset?: minimum|typical|custom (default typical, the minimum × 1.25 up to a whole 5 mm; custom takes every spacing as given: all are required, but a plug weld's left out are the defaults above), bolt: M12|M14|M16|M18|M20|M22|M24|M27|M30|M36, bolt_grade?: 4.6|5.6|8.8|10.9 (default 8.8), exc?: exc1–exc4 (default exc2), edge_grade?: p1|p2|p3 (default p1), holes?: drilled|punched (default drilled), exposed?: bool (default true), steel?: s235|s275|s355|s420|s460 the members' steel (default s355), company?: {name, base: eurocode, edge_factor: 1–5, pitch_factor: 1–5, bolts: [M12…M36], thicknesses: [mm], punching: bool} (every field required; empty lists allow any) a company set, the base set only stricter, given in full; `set` must be its base}: with a set a bolt's or setscrew's hole is the bolt's normal round hole (hole_diameter is refused; a setscrew's thread is `bolt`, so `thread` is refused) and spacings left out come from the preset; a rivet or plug weld takes no `bolt` and no minimum or typical preset: a rivet's spacings are all required, a plug weld's left out are the defaults above. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate. Common name/body_name fields supported."),
+        .params("joints: [{face: {face:[x,y,z],body,index,path?} a planar face of a member, on the plate's side; members: [{body, reach?}] the 2–6 frame member bodies meeting there}] (1–64); reach: length along each member from the joint; fit_holes?: 1–60, fit each member's reach to that many holes instead; edges?: straight|arc (default straight); thickness: length; sides?: one|both (default one); cutback?: corner cut-back (default 0 mm); setback?: edge set-back (default 0 mm); lines?: none|one|two hole lines along each member (default none); pattern?: opposite|staggered (default opposite); hole_diameter? (default 22 mm), edge_distance? (default 30 mm), pitch? (default 60 mm), gauge? (default 55 mm), end_clearance? (default 30 mm): lengths; fixing?: bolt|rivet|setscrew|plug_weld (default bolt): a bolt goes through the plates and both member walls, a rivet through the plate and the near wall at the typed hole_diameter (required), a setscrew through the plate's clearance hole into the near wall tapped (with sides: both a rivet also goes through, and a setscrew also taps, the far wall under the far plate), a plug weld's hole (hole_diameter, the plug's Ø, required) through the plate only; thread?: a setscrew's thread without a rule set, required then, an ISO metric coarse size M3–M36 such as M12 (a setscrew also needs hole_diameter then); rules?: {set: none|eurocode (eurocode is a draft, not yet signed off against the standards), mode?: enforce|warn (default enforce: a value breaking a limit is refused; warn keeps it and marks it), preset?: minimum|typical|custom (default typical, the minimum × 1.25 up to a whole 5 mm; custom takes every spacing as given: all are required, but a plug weld's left out are the defaults above), bolt: M12|M14|M16|M18|M20|M22|M24|M27|M30|M36, bolt_grade?: 4.6|5.6|8.8|10.9 (default 8.8), exc?: exc1–exc4 (default exc2), edge_grade?: p1|p2|p3 (default p1), holes?: drilled|punched (default drilled), exposed?: bool (default true), steel?: s235|s275|s355|s420|s460 the members' steel (default s355), company?: {name, base: eurocode, edge_factor: 1–5, pitch_factor: 1–5, bolts: [M12…M36], thicknesses: [mm], punching: bool} (every field required; empty lists allow any) a company set, the base set only stricter, given in full; `set` must be its base}: with a set a bolt's or setscrew's hole is the bolt's normal round hole (hole_diameter is refused; a setscrew's thread is `bolt`, so `thread` is refused) and spacings left out come from the preset; a rivet or plug weld takes no `bolt` and no minimum or typical preset: a rivet's spacings are all required, a plug weld's left out are the defaults above; weld?: {prep?: square|bevel_top|bevel_under (default square: a fillet weld; the bevels are cut from the plate's outer face or the face against the members, only along the stretches of edge on a member's face), leg?: the fillet's leg with square, 2 mm to the thickness, the thickness on a plate under 2 mm (default min(6 mm, thickness)), angle?: the bevel's angle from the plate's normal, over 0° to 70° (default 45°), land?: the bevel's land, 0 or 0.01 mm to under the thickness (default 2 mm), top_chamfer?: a chamfer round the outline's outer edges, 0 (none, the default) to a third of the thickness, overhang?: flare|none (default flare: a flare-bevel weld along each member's side edge under the plate's overhang), process?: gmaw|smaw (default gmaw: GMAW or FCAW-G; smaw: SMAW, FCAW-S or SAW), finish?: paint|galvanized (default paint)} (every key optional, a key that doesn't apply to prep is kept; the weld runs are drawn, not modelled); hole_chamfer?: a chamfer on the holes' outer edges, 0 (none, the default) to a third of the thickness and at most 5 mm, refused with lines: none or a plug weld. Members must be rectangular hollow sections. Makes `Joint plate`, `Joint plate (2)`… and a `Joint plate packer N` under each member whose face stops short of a plate. Common name/body_name fields supported."),
     CommandSpec::new("frame.joint_plate.check", "Joint Plate Checks", crate::checked!("frame.joint_plate.check", check))
         .icon("inspect")
         .noundo()
         .read_only()
         .contract(&CHECK_CONTRACT)
         .output(output_schema_for::<JointPlateChecks>)
-        .params("feature: a Joint Plate feature's id or name, or params: `frame.joint_plate`'s parameters (the plate they would make in the active component), one of them → checks: [{level: ok|info|warn|error, text, clause?, edition?, confidence?: checked|unconfirmed}]: the rule set's limits, met or broken, each with its clause, then what the layout changed or couldn't do, and the packers it adds. Changes nothing."),
+        .params("feature: a Joint Plate feature's id or name, or params: `frame.joint_plate`'s parameters (the plate they would make in the active component), one of them → checks: [{level: ok|info|warn|error, text, clause?, edition?, confidence?: checked|unconfirmed}]: the rule set's limits, met or broken, each with its clause, ending with its weld checks (P3's top edge chamfer, the fillet's throat, the run length, the fillet's toe, the bevel, the flare guide and the finish's sealing), then the weld checks under every set (the fillet leg's limits, the weld runs' lengths, and a member with no weld on a plate without hole lines), then what the layout changed or couldn't do, and the packers it adds. Changes nothing."),
     CommandSpec::new("frame.joint_plate.joints", "Joint Plate Joints", crate::checked!("frame.joint_plate.joints", joints))
         .icon("list")
         .noundo()
@@ -94,6 +95,7 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
         joints.push(joint_plate::Joint { plane, members });
     }
     let length = |e: Option<crate::schema::LengthExpr>, default: &str| e.map(|v| v.0).unwrap_or_else(|| default.into());
+    let (thickness, holes) = (args.thickness.0.clone(), !matches!(args.lines, Lines::None));
     let staggered = matches!(args.pattern, Pattern::Staggered);
     // A company set tightens the set it names, so `set: none` with one is refused, not ignored.
     if let Some(r) = &args.rules
@@ -230,6 +232,8 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
         fixing,
         thread: args.thread,
         rules: rules.map(Box::new),
+        weld: joint_plate::Weld::default(),
+        hole_chamfer: joint_plate::no_chamfer(),
     };
     // A setscrew's thread: an ISO metric coarse size, refused by name as evaluation would, and
     // stored by its own name ("M20x2.5" is M20), as the dialog lists it.
@@ -240,10 +244,101 @@ fn plate_kind(s: &mut Session, p: &Value, cmd: &str, commit: bool) -> Result<Fea
     if let (FeatureKind::FrameJointPlate { thread: Some(typed), .. }, Some(t)) = (&mut kind, tapped) {
         *typed = t.designation;
     }
+    // The weld's own refusals name their keys, before the inputs' generic check reads them. A
+    // thickness that doesn't evaluate is left to that check.
+    let t = s.doc.eval(&s.doc.with_design_unit(&thickness, Kind::Length), Kind::Length).ok();
+    let (weld, chamfer, size) = weld_of(s, args.weld.unwrap_or_default(), args.hole_chamfer, t, cmd)?;
+    if size != 0.0 && !holes {
+        return Err(bad(cmd, "`hole_chamfer` is for hole lines: leave it out with `lines: none`"));
+    }
+    if size != 0.0 && fixing == Fixing::PlugWeld {
+        return Err(bad(cmd, "`hole_chamfer` isn't for plug welds: leave it out for a plug weld"));
+    }
+    if let FeatureKind::FrameJointPlate { weld: w, hole_chamfer, .. } = &mut kind {
+        (*w, *hole_chamfer) = (weld, chamfer);
+    }
     for (label, expr, kind) in kind.inputs() {
         super::features::check_expr(s, &expr, kind, cmd, label)?;
     }
     Ok(kind)
+}
+
+/// `weld` and `hole_chamfer` as the plate stores them, the expressions typed (a key left out at
+/// its default), with the hole chamfer's size in mm; refused by name past the hard limits every
+/// rule set has on a plate `t` mm thick. A setting that doesn't apply to the preparation is kept,
+/// held only to the limits that don't depend on `t`. A leg left out stays out: it follows
+/// min(6 mm, t). A thickness out of range (or none) is left to evaluation, which refuses it first.
+fn weld_of(s: &Session, w: JointPlateWeld, hole_chamfer: Option<LengthExpr>, t: Option<f64>, cmd: &str) -> Result<(joint_plate::Weld, Expr, f64)> {
+    let mm = frame::short;
+    // A length in the design's unit: 0, or 0.01 mm to 1e6 mm, as stage 2's sizes.
+    let length = |e: &Expr, key: &str| -> Result<f64> {
+        let v = s.doc.eval(&s.doc.with_design_unit(e, Kind::Length), Kind::Length).map_err(|err| bad(cmd, format!("`{key}`: {err}")))?;
+        if v != 0.0 && !(0.01..=1e6).contains(&v) {
+            return Err(bad(cmd, format!("`{key}` must be 0 or 0.01 mm to 1e6 mm, not {}", mm(v))));
+        }
+        Ok(v)
+    };
+    let d = joint_plate::Weld::default();
+    let weld = joint_plate::Weld {
+        prep: w.prep.unwrap_or(d.prep),
+        leg: w.leg.map(|e| e.0),
+        angle: w.angle.map_or(d.angle, |e| e.0),
+        land: w.land.map_or(d.land, |e| e.0),
+        top_chamfer: w.top_chamfer.map_or(d.top_chamfer, |e| e.0),
+        overhang: w.overhang.unwrap_or(d.overhang),
+        process: w.process.unwrap_or(d.process),
+        finish: w.finish.unwrap_or(d.finish),
+    };
+    let chamfer = hole_chamfer.map_or_else(joint_plate::no_chamfer, |e| e.0);
+    let leg = weld.leg.as_ref().map(|e| length(e, "weld.leg")).transpose()?;
+    let land = length(&weld.land, "weld.land")?;
+    let top_chamfer = length(&weld.top_chamfer, "weld.top_chamfer")?;
+    let hole_chamfer = length(&chamfer, "hole_chamfer")?;
+    // A bare number is degrees.
+    let angle = s.doc.eval(&weld.angle, Kind::Angle).map_err(|err| bad(cmd, format!("`weld.angle`: {err}")))?;
+    // Every rounding of 70° in radians passes, as evaluation's limit does.
+    if !(angle > 0.0 && angle <= 70f64.to_radians() + 1e-12) {
+        return Err(bad(cmd, format!("`weld.angle` must be over 0° and at most 70°, not {}°", mm(angle.to_degrees()))));
+    }
+    let t = t.filter(|t| (0.01..=1e6).contains(t));
+    let square = weld.prep == Prep::Square;
+    if let Some(z) = leg {
+        match t {
+            // A plate under 2 mm takes its thickness.
+            Some(t) if square && t < joint_plate::LEG_MIN && (z - t).abs() > 1e-9 => {
+                let thin = mm(joint_plate::LEG_MIN);
+                return Err(bad(
+                    cmd,
+                    format!("`weld.leg` must be the plate's thickness {} mm on a plate under {thin} mm thick, not {} mm", mm(t), mm(z)),
+                ));
+            }
+            Some(t) if square && t >= joint_plate::LEG_MIN && !(joint_plate::LEG_MIN - 1e-9..=t + 1e-9).contains(&z) => {
+                return Err(bad(cmd, format!("`weld.leg` must be 2 mm to the plate's thickness {} mm, not {} mm", mm(t), mm(z))));
+            }
+            _ => {
+                let least = t.map_or(joint_plate::LEG_MIN, joint_plate::leg_floor);
+                if z < least - 1e-9 {
+                    return Err(bad(cmd, format!("`weld.leg` must be at least {} mm, not {} mm", mm(least), mm(z))));
+                }
+            }
+        }
+    }
+    if let Some(t) = t {
+        if !square && land >= t {
+            return Err(bad(cmd, format!("`weld.land` must be 0 or 0.01 mm to under the plate's thickness {} mm, not {} mm", mm(t), mm(land))));
+        }
+        for (key, c, most, of) in
+            [("weld.top_chamfer", top_chamfer, t / 3.0, ""), ("hole_chamfer", hole_chamfer, (t / 3.0).min(5.0), ", at most 5 mm")]
+        {
+            if c > most {
+                return Err(bad(
+                    cmd,
+                    format!("`{key}` must be 0 (none) or 0.01 mm to a third of the plate's thickness{of}: {} mm, not {} mm", mm(most), mm(c)),
+                ));
+            }
+        }
+    }
+    Ok((weld, chamfer, hole_chamfer))
 }
 
 /// The checks of a joint plate, read from the state before it, or of the plate `params` would

@@ -505,13 +505,15 @@ on rule values and lengths, not coordinates.
    `joint_plate_find_joints`, and the checks take a staggered pair's spacing from
    `joint_plate_stagger_pair`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
-   the edges.
+   the edges: the chamfers at the layout's edge points (`outline_points`, and each hole's bore
+   point from `joint_plate_bore_point`), then each bevel tool (`BevelTool`, a loft or a revolve)
+   cut away.
 4. Builds the packer bodies.
 5. Cuts the member holes, limited to the members through participants: each hole's axis and
    depths come with the layout (`HoleCut`), and a setscrew's thread point from
    `solidcraft_feature_frames::frames_route::joint_plate_bore_point` (its geometry
    `cad_geom::plate_layout::bore_point`).
-6. Stores the weld runs for display.
+6. Stores the weld runs for display (`ModelState.joint_welds`, from the layout's `Run`s).
 
 All kernel calls go through `guard`.
 

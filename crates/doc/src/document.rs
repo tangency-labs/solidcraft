@@ -2405,6 +2405,13 @@ pub enum FeatureKind {
         /// Boxed: the snapshot is large and would bloat every `FeatureKind`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rules: Option<Box<crate::joint_rules::Use>>,
+        /// The welds and edges; a plate saved before welds has square edges and no chamfers.
+        #[serde(default, skip_serializing_if = "crate::joint_plate::Weld::is_default")]
+        weld: crate::joint_plate::Weld,
+        /// The chamfer round the holes' outer edges; 0: none.
+        #[serde(default = "crate::joint_plate::no_chamfer", skip_serializing_if = "crate::joint_plate::is_no_chamfer")]
+        #[walk(length = "Hole Chamfer")]
+        hole_chamfer: Expr,
     },
     /// Plates closing open ends of frame members (#4003), one body per end, each the outside of
     /// the member's profile, optionally set in from its edge.
