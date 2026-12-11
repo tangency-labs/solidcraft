@@ -2330,6 +2330,133 @@ fn quadric_distance_piece(over: Dv, mid: Dv, dt: Ivl, quadric: &Implicit) -> Pie
     }
 }
 
+/// A circle edge about a cone's axis ([`coaxial_circle`]): the distance `rho` of its
+/// points from the axis and their height `h` along it over the cone's origin, the same at
+/// every point, each enclosed with the rounding of the point it is read from and of the
+/// proof that the edge holds it.
+#[derive(Debug, Clone, Copy)]
+struct Coaxial {
+    rho: Ivl,
+    h: Ivl,
+}
+
+/// `x` widened by `slack` on both sides.
+fn widened(x: Ivl, slack: f64) -> Ivl {
+    x + Ivl::new(-slack, slack)
+}
+
+/// The edge `e` as a circle about the axis of the cone (or cylinder) `quadric`
+/// ([`Coaxial`]): an elliptic edge whose curve is proved on the cylinder about the axis
+/// through its start and on the plane across the axis there ([`implicit::curve_lies_on`]),
+/// so that every point of it is as far from the axis and as high along it as the start.
+/// Each is widened by the rounding the proof allows, `gamma_40` (a conic's coefficients on
+/// a quadric, [`implicit::lies_on`]'s `K`) and that of a height over a unit normal
+/// ([`height_rounding`]), of the start's distance from the cone's origin. `None` for any
+/// other edge or quadric, or a start on the axis.
+fn coaxial_circle(
+    b: &Brep,
+    e: crate::topology::EdgeId,
+    quadric: &Implicit,
+) -> Result<Option<Coaxial>> {
+    let Implicit::Cone { origin, axis, .. } = *quadric else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    let CurveKind::Ellipse(circle) = curve.kind() else {
+        return Ok(None);
+    };
+    let Some(cn) = edge_nurbs(b, e)? else {
+        return Ok(None);
+    };
+    let start = edge::interval(b, e)?.min();
+    let Some((p, _)) = point_and_tangent(&cn, Ivl::from(start))? else {
+        return Ok(None);
+    };
+    let a = Dv::constant(axis);
+    let v = p.sub(Dv::constant(origin));
+    let h = v.dot(a);
+    let pv = v.sub(a.scale(h));
+    let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
+    let slack = round_up((certified::gamma(40) + height_rounding()) * size) + f64::from_bits(1);
+    let (rho, h) = (widened(pv.dot(pv).sqrt().v, slack), widened(h.v, slack));
+    if !(rho.lo > 0.0 && rho.is_finite() && h.is_finite()) {
+        return Ok(None);
+    }
+    let across = Implicit::Plane {
+        origin: origin + axis * h.mid(),
+        normal: axis,
+    };
+    let around = Implicit::Cone {
+        origin,
+        axis,
+        radius: rho.mid(),
+        tan_angle: 0.0,
+    };
+    let base = circle.base();
+    let on = |a: &Implicit| implicit::curve_lies_on(base, a).unwrap_or(false);
+    Ok((on(&across) && on(&around)).then_some(Coaxial { rho, h }))
+}
+
+/// [`quadric_distance_piece`] of every piece of a circle about the cone's axis: its
+/// `ρ − (r + t h)`, scaled by `1 / √(1 + t²)`, is the same all round.
+fn coaxial_shift(circle: Coaxial, quadric: &Implicit) -> PieceBound {
+    let Implicit::Cone {
+        radius, tan_angle, ..
+    } = *quadric
+    else {
+        return PieceBound::Unknown;
+    };
+    let g = circle.rho - (Ivl::from(radius) + Ivl::from(tan_angle) * circle.h);
+    let root = Ivl::from(1.0 + tan_angle * tan_angle).sqrt().lo;
+    if !(g.is_finite() && root > 0.0) {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(g.mag() / root),
+        lower: g.mig() / root,
+        crosses: false,
+    }
+}
+
+/// [`plane_quadric_piece`] of every piece of a circle about the cone's axis, beside a plane
+/// across that axis (its normal's cross product with the axis zero). The circle's normal
+/// section is the plane through the axis, where the plane's trace is the radial line at
+/// the plane's height `hp` and the cone's section the lines at `±ρc` from the axis,
+/// `ρc = r + t hp`: for `ρc > 0` both roots are on the nappe, the nearest
+/// `√((hp − h)² + (ρc − ρ)²)` from the circle, the same all round, and the two cross.
+/// `Unknown` (left to the pieces) for any other plane, or the plane at or past the apex.
+fn coaxial_plane_meeting(circle: Coaxial, plane: Tangent, quadric: &Implicit) -> PieceBound {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *quadric
+    else {
+        return PieceBound::Unknown;
+    };
+    let tilt = plane.normal.cross(axis);
+    if tilt.x != 0.0 || tilt.y != 0.0 || tilt.z != 0.0 {
+        return PieceBound::Unknown;
+    }
+    let v = Dv::constant(plane.point).sub(Dv::constant(origin));
+    let size = round_up(sqrt(v.dot(v).v.hi.max(0.0)));
+    let slack = round_up(height_rounding() * size) + f64::from_bits(1);
+    let hp = widened(v.dot(Dv::constant(axis)).v, slack);
+    let across = Ivl::from(radius) + Ivl::from(tan_angle) * hp;
+    if !(across.lo > 0.0 && across.is_finite() && hp.is_finite()) {
+        return PieceBound::Unknown;
+    }
+    let d2 = (hp - circle.h).square() + (across - circle.rho).square();
+    PieceBound::Value {
+        upper: round_up(sqrt(d2.hi.max(0.0))),
+        lower: sqrt(d2.lo.max(0.0)),
+        crosses: true,
+    }
+}
+
 /// The most halvings of an edge's parameter interval in [`edge_interval_maximum`].
 const MAX_INTERVAL_HALVINGS: usize = 40;
 
@@ -3408,8 +3535,13 @@ pub fn local_extension_reach_across(
                     match c {
                         Exact::Plane(t) => hull(&|x| plane_distance(x, *t)).map(Some),
                         Exact::Quadric(q) => {
+                            // a circle about a cone's axis is as far from it all round
+                            let circle = coaxial_circle(b, e, q)?;
                             let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                                Ok(quadric_distance_piece(over.0, mid.0, dt, q))
+                                Ok(match circle {
+                                    Some(circle) => coaxial_shift(circle, q),
+                                    None => quadric_distance_piece(over.0, mid.0, dt, q),
+                                })
                             };
                             let surfaces = exact_bits(c);
                             let of = EdgeQuantity::Shift(face);
@@ -3491,8 +3623,15 @@ pub fn local_extension_reach_across(
                             }
                         }
                     }
+                    // a circle about a cone's axis beside a plane across it meets it as far
+                    // all round
+                    let closed = coaxial_circle(b, e, q)?
+                        .map(|circle| coaxial_plane_meeting(circle, plane, q))
+                        .filter(|bound| *bound != PieceBound::Unknown);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        Ok(plane_quadric_piece(over, mid, dt, plane, q, tolerance))
+                        Ok(closed.unwrap_or_else(|| {
+                            plane_quadric_piece(over, mid, dt, plane, q, tolerance)
+                        }))
                     };
                     let pair =
                         EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
@@ -5055,6 +5194,116 @@ mod tests {
         .unwrap();
         assert!(bounds(&b, at_seam, 1.0), "{at_seam}");
         assert!(!apart);
+    }
+
+    /// A cap circle of a cylinder r 1 (z 0 and z 2) about the axis of a cylinder or cone is
+    /// bounded in closed form, its shift `|1 − (r + t z)| / √(1 + t²)` and its meeting with a
+    /// plane across the axis at `zp`, `√((zp − z)² + (r + t zp − 1)²)`, each within the
+    /// tolerance of that value and never above the halving's bound; on the cone through the
+    /// circle the meeting with the circle's own plane is 0, which the halving does not reach
+    /// (#27232), and the two cross, where the halving may leave the crossing undecided. A
+    /// plane at or past the apex, or tilted, is left to the halving.
+    #[test]
+    fn a_circle_about_a_cones_axis_is_bounded_in_closed_form() {
+        let mut k = Kernel::default();
+        let (b, side, caps, _, _) = seamed_cylinder(&mut k, 2.0);
+        let tol = b.tolerance();
+        let plane = |z: f64| Tangent {
+            point: Vec3::new(0.0, 0.0, z),
+            normal: Vec3::Z,
+            raw: Vec3::Z,
+        };
+        let cone = |radius: f64, tan_angle: f64| Implicit::Cone {
+            origin: Vec3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius,
+            tan_angle,
+        };
+        let search = |e: EdgeId, f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>| {
+            let of = EdgeQuantity::Shift(None);
+            edge_interval_maximum(&b, e, f, tol, &mut EdgeBounds::default(), of, None).unwrap()
+        };
+        for cap in caps {
+            let e = edge_between(&b, side, cap);
+            for (radius, tan_angle) in [(1.0, 0.0), (0.5, 0.0), (2.5, 0.0), (1.0, 0.1), (1.0, -0.2)]
+            {
+                let q = cone(radius, tan_angle);
+                let circle = coaxial_circle(&b, e, &q)
+                    .unwrap()
+                    .expect("a coaxial circle");
+                let z = circle.h.mid();
+                assert!((z.abs() < 1e-12 || (z - 2.0).abs() < 1e-12) && circle.rho.mid() == 1.0);
+                let shift = |_: (Dv, Dv), _: (Dv, Dv), _: Ivl| Ok(coaxial_shift(circle, &q));
+                let (closed, _, _) = search(e, &shift).unwrap();
+                let want =
+                    (1.0 - (radius + tan_angle * z)).abs() / (1.0 + tan_angle * tan_angle).sqrt();
+                assert!(
+                    bounds(&b, closed, want),
+                    "{radius} {tan_angle} {z}: {closed} {want}"
+                );
+                let halved = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(quadric_distance_piece(over.0, mid.0, dt, &q))
+                };
+                if let Some((found, _, _)) = search(e, &halved) {
+                    assert!(
+                        closed <= found + 1e-12,
+                        "{radius} {tan_angle}: {closed} {found}"
+                    );
+                }
+                for zp in [0.0, 2.0, 0.5, -0.3, 3.0] {
+                    let meeting = coaxial_plane_meeting(circle, plane(zp), &q);
+                    let closed_piece = |_: (Dv, Dv), _: (Dv, Dv), _: Ivl| Ok(meeting);
+                    let (closed, apart, crosses) = search(e, &closed_piece).unwrap();
+                    let across = radius + tan_angle * zp;
+                    let want = det::hypot(zp - z, across - 1.0);
+                    assert!(
+                        bounds(&b, closed, want),
+                        "{radius} {tan_angle} {z} {zp}: {closed}"
+                    );
+                    let halved = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        Ok(plane_quadric_piece(over, mid, dt, plane(zp), &q, tol))
+                    };
+                    if let Some((found, was_apart, was_crossing)) = search(e, &halved) {
+                        assert!(
+                            closed <= found + 1e-12,
+                            "{radius} {tan_angle} {zp}: {closed} {found}"
+                        );
+                        // the closed form certifies the crossing the halving may leave undecided
+                        let case = format!("{radius} {tan_angle} {z} {zp}: {was_crossing}");
+                        assert!(!apart && !was_apart && crosses, "{case}");
+                    }
+                }
+            }
+        }
+        // at the apex (r 1 closing at z 2), past it, and a plane off square: no closed form
+        let e = edge_between(&b, side, caps[0]);
+        let q = cone(1.0, -0.5);
+        let circle = coaxial_circle(&b, e, &q).unwrap().unwrap();
+        assert_eq!(
+            coaxial_plane_meeting(circle, plane(2.0), &q),
+            PieceBound::Unknown
+        );
+        assert_eq!(
+            coaxial_plane_meeting(circle, plane(3.0), &q),
+            PieceBound::Unknown
+        );
+        let tilted = Tangent {
+            point: Vec3::new(0.0, 0.0, 0.5),
+            normal: Vec3::new(0.6, 0.0, 0.8),
+            raw: Vec3::new(0.6, 0.0, 0.8),
+        };
+        assert_eq!(
+            coaxial_plane_meeting(circle, tilted, &q),
+            PieceBound::Unknown
+        );
+        // a circle off the axis is no coaxial circle
+        let off = Implicit::Cone {
+            origin: Vec3::new(0.25, 0.0, 0.0),
+            axis: Vec3::Z,
+            radius: 1.0,
+            tan_angle: 0.0,
+        };
+        assert!(coaxial_circle(&b, e, &off).unwrap().is_none());
     }
 
     /// An edge's bound is taken from [`EdgeBounds`] only for the same quantity on the same
