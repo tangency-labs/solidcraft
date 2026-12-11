@@ -3061,7 +3061,7 @@ fn rectangular_pattern_spacing_editors_keep_separate_focus_and_values() {
 
 #[test]
 fn picked_geometry_list_resolves_only_visible_labels() {
-    use solidcraft_panel_layout::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
+    use solidcraft_ui_intent::form::{Accessory, Field, GeometryPick, PickList, PickOutcome};
     let h = Harness::new();
     let count = 50_000;
     let calls = std::cell::Cell::new(0);
@@ -5880,7 +5880,7 @@ fn a_box_cut_cuts_the_bodies_in_its_target_bodies() {
 #[test]
 fn dome_body_drives_a_command_without_desktop_widgets() {
     use super::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Element, Field, Quantity, validate};
+    use solidcraft_ui_intent::form::{Element, Field, Quantity, validate};
 
     struct Host {
         face: Option<Sel>,
