@@ -1,5 +1,6 @@
 //! Sketch commands: create/edit/finish sketches, draw curves, constraints and dimensions.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, PlaneRef, expr::Kind};
@@ -209,7 +210,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&CIRCLE_TWO_POINT_CONTRACT)
         .output(output_schema_for::<DrawResult>)
-        .params(concat!("p0, p1: diameter ends; construction?: bool", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: diameter ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the ends are then points of their own on a construction diameter, fixed where the parameters put them, and the circle follows them); construction?: bool", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.circle.three_point", "3-Point Circle", crate::checked!("sketch.circle.three_point", circle_three))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -234,7 +235,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&POLYGON_INSCRIBED_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
-        .params(concat!("center, radius (to vertices), sides, angle?: deg", connect_doc!(), created_doc!())),
+        .params(concat!("center (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the point is then fixed and follows them), radius (to vertices), sides, angle?: deg", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.polygon.circumscribed", "Circumscribed Polygon", crate::checked!("sketch.polygon.circumscribed", polygon_circumscribed))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -242,7 +243,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&POLYGON_CIRCUMSCRIBED_CONTRACT)
         .output(output_schema_for::<PolygonResult>)
-        .params(concat!("center, radius | diameter (to edge midpoints): number or expression (an expression naming a parameter is a dimension driven by it, so the polygon follows the parameter; on a sheet sketch the dimension keeps the expression and reads source parameters without defining any), sides: number or expression (read when drawn, it does not follow a later change), angle?: deg", connect_doc!(), created_doc!())),
+        .params(concat!("center (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the point is then fixed and follows them), radius | diameter (to edge midpoints): number or expression (an expression naming a parameter is a dimension driven by it, so the polygon follows the parameter; on a sheet sketch the dimension keeps the expression and reads source parameters without defining any), sides: number or expression (read when drawn, it does not follow a later change), angle?: deg", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.polygon.edge", "Edge Polygon", crate::checked!("sketch.polygon.edge", polygon_edge))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -258,7 +259,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_CENTER_TO_CENTER_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: arc centres, width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: arc centres (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: the point is then fixed and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.slot.overall", "Overall Slot", crate::checked!("sketch.slot.overall", slot_overall))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -266,7 +267,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&SLOT_OVERALL_CONTRACT)
         .output(output_schema_for::<crate::schema::sketch_shapes::SlotResult>)
-        .params(concat!("p0, p1: overall ends, width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
+        .params(concat!("p0, p1: overall ends (a coordinate may be an expression over the design's parameters, such as [\"-L/4\", 0]: a point is then added there, fixed, and follows them) (the first arc in the returned curves is at the p1 end, the second at the p0 end), width: number or expression (an expression naming a parameter is a dimension driven by it); returns centre_line (construction, between the arc centres) and middle (the point held at its midpoint)", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.point", "Point", crate::checked!("sketch.point", draw_point)).in_sketch_part().at("SKETCH", "CREATE").icon("point").enabled(in_sketch).contract(&POINT_CONTRACT).output(output_schema_for::<PointResult>).params(concat!("point: [x,y] (each a number or an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is then fixed where it comes to and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point) or a snap: \"mid:<line>\" (held at the line's midpoint), \"on:<curve>:x,y\" (on the curve near x,y), \"x:<a>+<b>:x,y\" (at the crossing of two curves near x,y), {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; id?", connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.dimension", "Sketch Dimension", crate::checked!("sketch.dimension", dimension))
         .in_sketch_part()
@@ -277,7 +278,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DIMENSION_CONTRACT)
         .output(output_schema_for::<DimensionResult>)
         .params(
-        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle, value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two lines: the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies). Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg), and scaled: the factor when the sketch was scaled",
+        "entities: [refs] (3D sketch geometry too, #10608: a drawn 3D line for its length, two 3D points such as \"w1.start\" for their distance, with type distance_x / distance_y / distance_z for the run along an axis, two drawn 3D lines for the angle between them, a drawn 3D arc for its radius, two points one of them an included model point or a 2D point, a 3D point and a plane (xy / yz / xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face) for its distance from the plane (keeping the side it is on), a drawn 3D line and a plane for its angle to the plane (0 to 90°); driven and value work as below; a line midpoint is \"mid:line_id\"; a model edge or vertex, {edge: [x,y,z], body?} or {vertex: [x,y,z], body?}, is projected into the sketch first and measured there: a point against the projected edge measures the distance to it), type?: auto|distance|horizontal|distance_x|vertical|distance_y|length|radius|diameter|major|minor|angle, value?: number or expression (default: current; a bare number is in the design's units, e.g. 2 means 2 in in an inch design; give a unit such as \"50 mm\" to override), or `name = expression` (e.g. \"width = 40\"; also `#name = expression`), which adds the user parameter `name` with that expression and dimensions with `name` (refused when the name is taken or reserved; the reply's `defined` names it); text_at?: [x, y]. Two points or a line off the axes: with auto, text_at across from them (between the perpendiculars through them, or a tenth of their distance past) is the distance between them; pulled further past an end, up or down from it horizontal, sideways vertical. Two midpoints: placing text above or below their bounding box measures horizontally, beside it vertically, anywhere else (inside it or past its corners) the distance between them. Two lines: the angle between them (acute, or 180° − it when the value is nearer that) unless text_at picks a sector. A line and a circle or arc: the distance from the line to its edge (the gap, or how far the edge reaches past a line that cuts it; 0 is tangent); dimension the centre point for the distance to the centre. far?: [ids] of circles or arcs among the entities to measure to their far edge, the side facing away from the other entity (#26202): from a line, the distance to the far edge; between two circles, the far edge of each one named (both: the overall extent, centre distance plus both radii); a slot's two caps both named: its overall length. A point and a circle or arc: the distance from the point to its edge (or how far within it a point inside lies). Two circles or arcs: the gap between their edges (or how far they overlap when they cross, or the narrowest gap between them when one lies inside the other), or the centre-to-centre distance when they are the two caps of a slot. An ellipse: a half-axis, the distance from the centre to an axis end (major or minor; with auto, text_at pulled across the major axis gives the major half-axis, pulled out past an end of it the minor one, the minor without text_at; previous_axis?: major|minor, the half-axis an earlier placement chose, kept while text_at is near the boundary between them; the reply's axis names the one chosen; with auto, when a driving dimension already holds one half-axis (or its whole axis), the other one, wherever text_at is; without its major axis line the major half-axis goes to the ellipse's own major end, without its minor axis line the minor half-axis is the minor radius); any other type, radius among them, the minor radius; an ellipse's axis line with auto: its length, the whole axis, wherever text_at is; half_axes?: bool (default true; false: with auto, the minor radius wherever text_at is, as before half-axes, which the Dimension tool sends with Draw ellipses with their axes off). An arc and one of its end points: the arc's length (type arc_length does it from the arc alone). A dimension the sketch already determines is refused (naming what determines it); if_redundant?: \"driven\" places it as a driven (reference) dimension instead. scale_sketch?: bool (the dimension tool sends the Sketch preference, on by default): when this is the sketch's first length dimension and nothing in the sketch fixes a size (no other driving length dimension, nothing fixed or projected), the whole sketch scales to the value instead of distorting: about the origin when the drawing is tied to it (joined to the origin, or constrained to a sketch axis), otherwise about the middle of the drawing, so it stays where it was drawn (#11043); scale_about_origin?: bool (default false; the dimension tool sends the Sketch preference) scales about the origin always, as before #11043. Returns measured in unit (mm or deg), and scaled: the factor when the sketch was scaled",
     ),
     CommandSpec::new("sketch.constraint.horizontal_vertical", "Horizontal/Vertical", crate::checked!("sketch.constraint.horizontal_vertical", c_horizontal_vertical))
         .in_sketch_part()
@@ -506,7 +507,7 @@ pub static COMMANDS: &[CommandSpec] = &[
 
 /// Edit a sketch: clone it, apply `f`, solve with the document's dimension values and store
 /// it. With `strict`, an edit that makes the constraints unsolvable is rejected.
-pub(super) fn edit<T>(
+pub fn edit<T>(
     s: &mut Session,
     p: &Value,
     cmd: &str,
@@ -535,12 +536,15 @@ pub(super) fn edit_solve<T>(
 
 /// A solve's outcome as commands return it: `dof` counts the 3D curves' freedoms too, and a
 /// sketch with drawn 3D curves also gives the planar sketch's alone (`planar_dof`, #10608).
+/// `dof` leaves out infinite lines' points sliding along them (#28843); `planar_dof` keeps them,
+/// so a sketch with such a point gives it too, and a constraint that ties the point still
+/// removes a freedom there.
 /// `solved` is the planar sketch's; a sketch with drawn 3D curves also gives `wires_solved`.
 pub(super) fn solve_info(rep: &SolveReport) -> SketchSolve {
     SketchSolve {
         solved: rep.keeps_orientation(),
         dof: rep.shown_dof(),
-        planar_dof: rep.wires.is_some().then_some(rep.dof),
+        planar_dof: (rep.wires.is_some() || rep.sliding > 0).then_some(rep.dof),
         wires_solved: rep.wires.is_some().then(|| rep.wires_ok()),
     }
 }
@@ -895,8 +899,34 @@ fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
 fn shrink_message(sk: &Sketch, curve: &str) -> String {
     match sk.groups.iter().find(|b| b.axis == curve || b.curves.iter().any(|c| c == curve)) {
         Some(b) => format!("that would shrink group {} to a point: its constraints can only be met by collapsing it", b.label()),
-        None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        None => match full_round_radius(sk, curve) {
+            Some(r) => format!(
+                "that would shrink {curve} to a point: the arcs at its ends would make a full round (radius {} mm), which needs {curve} removed, and only the Fillet tool removes it; keep the radius below that, or make the full round with Fillet",
+                super::sketch_modify::plain_millimetres(r)
+            ),
+            None => format!("that would shrink {curve} to a point: its constraints can only be met without it"),
+        },
     }
+}
+
+/// The radius of the full round made by the arcs on both ends of line `curve`, which a solve
+/// squeezed to a point in `sk` (#29573): two fillets side by side whose radius reached half the
+/// width. The Fillet tool makes it by removing the line; a solve cannot remove a curve. The arcs
+/// are found by the end points they share with the line, not by where they lie.
+fn full_round_radius(sk: &Sketch, curve: &str) -> Option<f64> {
+    let line = sk.curves.iter().find(|c| c.id == curve)?;
+    let CurveKind::Line { a: start, b: end } = line.kind else { return None };
+    let arc_at = |q: usize| {
+        sk.curves.iter().enumerate().find_map(|(i, c)| match c.kind {
+            CurveKind::Arc { a, b, .. } if a == q || b == q => Some(i),
+            _ => None,
+        })
+    };
+    let (first, second) = (arc_at(start)?, arc_at(end)?);
+    if first == second {
+        return None;
+    }
+    Some(sk.radius(first)?.max(sk.radius(second)?))
 }
 
 /// A solve moving some point further than this many times the sketch's size (and its largest
@@ -958,7 +988,8 @@ pub(super) fn solve_current(sk: &mut Sketch, doc: &solidcraft_doc::Document) -> 
     Ok(doc.solve_sketch_with_analysis(&values, sk, &stored, None, Analysis::Freedom)?)
 }
 
-/// Copies of the whole design [`edit_solved`] made on this thread (#27954).
+/// Copies of the whole design [`edit_solved`] made on this thread (#27954), and the one an
+/// insert's texts are linked into (#28869).
 #[cfg(test)]
 pub(super) mod design_copies {
     use std::cell::Cell;
@@ -1234,10 +1265,22 @@ pub(super) fn draw(
     cmd: &str,
     f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>)>,
 ) -> Result<((Vec<String>, Vec<String>), Value)> {
+    draw_leaving(s, p, cmd, |sk, doc| f(sk, doc).map(|(curves, cons)| (curves, cons, Vec::new())))
+}
+
+/// [`draw`], where the new points `f` returns last are not joined to the points they land on:
+/// points the drawing already holds in place, which a coincident would only repeat.
+fn draw_leaving(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    f: impl FnOnce(&mut Sketch, &mut solidcraft_doc::Document) -> Result<(Vec<String>, Vec<String>, Vec<usize>)>,
+) -> Result<((Vec<String>, Vec<String>), Value)> {
     edit(s, p, cmd, false, |sk, doc| {
         let (first, first_curve) = (sk.points.len(), sk.curves.len());
-        let (curves, mut cons) = f(sk, doc)?;
-        let (own, tied) = untie_offset_corners(sk, first_curve)?;
+        let (curves, mut cons, held) = f(sk, doc)?;
+        let (mut own, tied) = untie_offset_corners(sk, first_curve)?;
+        own.extend(held);
         cons.extend(connect_points_except(sk, first, p, &own, &mut [])?);
         cons.extend(tied);
         drop_implied_axes(sk, &mut cons);
@@ -1609,7 +1652,13 @@ fn plane_ref_with(s: &Session, p: &Value, cmd: &str, index: face::IndexMode) -> 
         }
         _ => return Err(bad(cmd, PLANE_REF_FORMS)),
     };
-    Ok(match expr(p, "offset") {
+    // An offset given that is no number or expression is refused, never a plane with no offset.
+    let offset = match p.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(t)) if t.trim().is_empty() => None,
+        given => Some(expr(p, "offset").ok_or_else(|| bad(cmd, format!("`offset` {}", crate::params::expr_problem(given))))?),
+    };
+    Ok(match offset {
         Some(d) => PlaneRef::Offset { base: Box::new(base), distance: d },
         None => base,
     })
@@ -1765,11 +1814,8 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     if !face::is_face(p) {
         super::component::to_active_frame(s, &mut kind);
     }
-    let id = s.doc_mut().add_feature(kind, name)?;
     let comp = s.active_component;
-    if let Some(f) = s.doc_mut().feature_mut(id) {
-        f.component = comp;
-    }
+    let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
     s.sketching_view = Some(sketching_view);
     s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
@@ -1834,7 +1880,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::String(x)) => x.clone(),
         _ => return Err(bad("sketch.edit", "`sketch` must be an id or a name")),
     };
-    let f = s.doc.find_feature(&key).ok_or_else(|| bad("sketch.edit", format!("no sketch `{key}`")))?;
+    let f = super::features::sketch_or_feature(s, &key, "sketch.edit")?.ok_or_else(|| bad("sketch.edit", format!("no sketch `{key}`")))?;
     if !matches!(f.kind, FeatureKind::Sketch { .. }) {
         return Err(bad("sketch.edit", format!("`{key}` is not a sketch")));
     }
@@ -1869,7 +1915,7 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             }
         };
         let worked = continuing.map_or_else(|| super::working_features(s), |entry| (*entry.working_features).clone());
-        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, ..entry_point(s, worked) });
+        s.sketch_entry = Some(SketchEntry { sketch: id, restore_marker, edit_redo_len: Some(s.redo.len()), ..entry_point(s, worked) });
         if restore_marker.is_some()
             && let Some(index) = s.doc.feature_index(id)
         {
@@ -1894,6 +1940,7 @@ fn entry_point(s: &Session, working_features: std::collections::BTreeSet<u64>) -
         working_features: std::sync::Arc::new(working_features),
         undo_len: s.undo.len(),
         undo_top: s.undo.last().map(|snap| snap.doc.clone()),
+        edit_redo_len: None,
         restore_marker: None,
         pending_moves: s.pending_moves.clone(),
         pending_move_records: s.pending_move_records.clone(),
@@ -2081,10 +2128,12 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
         || entry.pending_move_records != s.pending_move_records
         || entry.visibility != s.visibility
         || section.is_some();
+    let folded_steps = s.undo.get(start..).unwrap_or_default().iter().map(|snap| snap.steps).sum::<usize>().max(1);
     s.undo.truncate(start);
     if changed {
         s.undo.push(Snapshot {
             label: "Edit Sketch".into(),
+            steps: folded_steps,
             doc: Arc::new(before),
             active_sketch: None,
             sketching_view: None,
@@ -2122,13 +2171,14 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
 /// The id a drawing command gives its geometry, checked against the names that geometry
 /// will carry: a curve's id goes into the name of the faces the curve makes
 /// (`F2:side:<id>`), and a name reads some characters as its own. An id holding one of
-/// them would split every name it lands in, so it is refused here (#5858).
+/// them would split every name it lands in, so it is refused here (#5858). So is an id a design
+/// file cannot keep ([`crate::schema::sketch_shapes::id_problem`], which says both).
 fn named_id(cmd: &str, id: Option<&str>) -> Result<Option<String>> {
     match id {
-        Some(i) if !solidcraft_doc::persistent_name::text_fits_name(i) => {
-            Err(bad(cmd, format!("the id `{i}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`")))
-        }
-        Some(i) => Ok(Some(i.to_string())),
+        Some(i) => match crate::schema::sketch_shapes::id_problem(i) {
+            Some(why) => Err(bad(cmd, why)),
+            None => Ok(Some(i.to_string())),
+        },
         None => Ok(None),
     }
 }
@@ -2155,6 +2205,7 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         let mut pts: Vec<Option<usize>> = args.iter().map(PArg::idx).collect();
         let mut curves = Vec::new();
         let mut cons = Vec::new();
+        let mut lines = if infer || segs < 2 { LineSink::OneByOne(&mut *sk) } else { LineSink::Batch(sk.batch()) };
         for i in 0..segs {
             let j = (i + 1) % n;
             let (Some(a), Some(b)) = (args.get(i), args.get(j)) else { continue };
@@ -2163,8 +2214,8 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "zero-length line"));
             }
             let id = ids.get(i).map(String::as_str);
-            let c = sk.add_line(a.pos(), b.pos(), pts.get(i).copied().flatten(), pts.get(j).copied().flatten(), id)?;
-            if let Some(CurveKind::Line { a: pa, b: pb }) = sk.curves.get(c).map(|c| c.kind.clone()) {
+            let c = lines.add_line(a.pos(), b.pos(), pts.get(i).copied().flatten(), pts.get(j).copied().flatten(), id)?;
+            if let Some(CurveKind::Line { a: pa, b: pb }) = lines.sketch().curves.get(c).map(|c| c.kind.clone()) {
                 if let Some(slot) = pts.get_mut(i) {
                     *slot = Some(pa);
                 }
@@ -2172,7 +2223,7 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
                     *slot = Some(pb);
                 }
             }
-            if infer {
+            if infer && let LineSink::OneByOne(sk) = &mut lines {
                 let d = b.pos() - a.pos();
                 let axis = if d.y.abs() <= d.len() * 1e-9 {
                     cons.push(add_c(sk, ConstraintKind::Horizontal { l: c })?);
@@ -2193,6 +2244,32 @@ fn draw_line(s: &mut Session, p: &Value) -> Result<Value> {
         Ok((ids_of(sk, &curves), cons))
     })?;
     draw_reply((curves, cons), info)
+}
+
+/// Where `sketch.line` adds its segments. Without `infer` a batch indexes the sketch's ids once,
+/// so each segment's ids cost a lookup instead of several searches of the whole sketch (#28864),
+/// with the same ids, reused points and errors as [`Sketch::add_line`]. `infer` adds constraints
+/// between segments, which the batch's index would miss, so it adds them one by one as before,
+/// as does a single segment, which an index would not save a search.
+enum LineSink<'a> {
+    OneByOne(&'a mut Sketch),
+    Batch(solidcraft_sketch::SketchBatch<'a>),
+}
+
+impl LineSink<'_> {
+    fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        Ok(match self {
+            Self::OneByOne(sk) => sk.add_line(p0, p1, a, b, id)?,
+            Self::Batch(batch) => batch.add_line(p0, p1, a, b, id)?,
+        })
+    }
+
+    fn sketch(&self) -> &Sketch {
+        match self {
+            Self::OneByOne(sk) => sk,
+            Self::Batch(batch) => batch.sketch(),
+        }
+    }
 }
 
 /// A relation the new line `c` has with the curve it starts from (drawn exactly so): tangent
@@ -2989,17 +3066,41 @@ fn circle_center(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
+/// A circle through `p0` and `p1`, the ends of a diameter. A coordinate typed as an expression
+/// over the design's parameters fixes its end there (#29886): the ends are then points of their
+/// own, `p0` on the circle, with the centre held at the middle of a construction diameter between
+/// them, so the circle follows the parameters. Ends given as numbers draw the circle alone.
 fn circle_two(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.circle.two_point";
-    let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
+    let ((a, ea), (b, eb)) = (placed_arg(s, p, "p0", cmd)?, placed_arg(s, p, "p1", cmd)?);
     let r = a.dist(b) / 2.0;
     if r < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
-    let (out, info) = draw(s, p, cmd, |sk, _| {
+    let placed = places(&ea) || places(&eb);
+    let (out, info) = draw_leaving(s, p, cmd, |sk, _| {
         let ci = sk.add_circle((a + b) * 0.5, r, None, None)?;
         mark_construction(sk, &[ci], p);
-        Ok((ids_of(sk, &[ci]), Vec::new()))
+        let mut cons = Vec::new();
+        let mut held = Vec::new();
+        if placed {
+            let centre = curve_centre(sk, ci).ok_or_else(|| bad(cmd, "the circle lost its centre"))?;
+            let (q0, q1) = (sk.add_point(a, None)?, sk.add_point(b, None)?);
+            let diameter = sk.add_line_pts(q0, q1, None)?;
+            if let Some(c) = sk.curves.get_mut(diameter) {
+                c.construction = true;
+            }
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: centre, l: diameter })?);
+            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: q0, c: ci })?);
+            // A fixed end is held already: joined to a point it lands on, it would only repeat it.
+            for (q, e) in [(q0, ea), (q1, eb)] {
+                if places(&e) {
+                    held.push(q);
+                }
+                place_point(sk, Some(&q), e);
+            }
+        }
+        Ok((ids_of(sk, &[ci]), cons, held))
     })?;
     draw_reply(out, info)
 }
@@ -3072,7 +3173,7 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
     let paper = s.sheet_sketching();
     let p = &super::sketch_project::snap_points(s, p, cmd)?;
     let id = named_id(cmd, str_(p, "id"))?;
-    let sweep = num(p, "sweep");
+    let sweep = p.get("sweep").filter(|v| !v.is_null()).map(|_| number_or(p, "sweep", 0.0, cmd)).transpose()?;
     let (out, info) = draw(s, p, cmd, |sk, doc| {
         let c = req_parg_in(sk, doc, p, "center", cmd, paper)?;
         let a = req_parg_in(sk, doc, p, "start", cmd, paper)?;
@@ -3138,12 +3239,13 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
 /// A polygon's corners on a circle of `r_vertex` round `center`, `n` of them, the first at angle
 /// `start`. `size` is the expression the size was typed as when it names parameters (with whether
 /// it is a diameter): the construction circle that holds the polygon to its centre then gets a
-/// dimension driven by it, so the polygon follows the parameters (#20920).
+/// dimension driven by it, so the polygon follows the parameters (#20920). The centre's
+/// expressions, when it was typed with any, fix it where they put it, so it follows them (#29886).
 fn polygon(
     s: &mut Session,
     p: &Value,
     cmd: &str,
-    center: Vec2,
+    (center, center_exprs): (Vec2, PointExprs),
     r_vertex: f64,
     start: f64,
     n: usize,
@@ -3162,9 +3264,10 @@ fn polygon(
             }
         }
         // Construction circle tying the polygon to its centre.
-        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).cos() };
+        let rc = if inscribed { r_vertex } else { r_vertex * (std::f64::consts::PI / n as f64).det_cos() };
         let circ = sk.add_circle(center, rc, None, None)?;
         support_circle = sk.curves.get(circ).map(|c| c.id.clone()).unwrap_or_default();
+        place_point(sk, curve_centre(sk, circ).as_ref(), center_exprs);
         if let Some(cu) = sk.curves.get_mut(circ) {
             cu.construction = true;
         }
@@ -3199,7 +3302,22 @@ fn polygon(
 }
 
 fn sides(p: &Value, cmd: &str) -> Result<usize> {
-    sides_count(num(p, "sides").unwrap_or(6.0), cmd)
+    match p.get("sides") {
+        None | Some(Value::Null) => sides_count(6.0, cmd),
+        // A value that is there but is no number is not a missing one: never six sides instead.
+        Some(_) => sides_count(num(p, "sides").unwrap_or(f64::NAN), cmd),
+    }
+}
+
+/// A number under `key` that may be left out (absent or null): `default` then. A value given
+/// that is no number, or one past 1e9, is refused naming it, never read as left out.
+pub(super) fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            num(p, key).ok_or_else(|| bad(cmd, format!("`{key}` must be a number{}", if v.is_number() { " between -1e9 and 1e9" } else { "" })))
+        }
+    }
 }
 
 /// `sides` of a polygon typed as an expression over the design's parameters, or as a number. The
@@ -3223,20 +3341,20 @@ fn sides_count(n: f64, cmd: &str) -> Result<usize> {
 
 fn polygon_inscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.polygon.inscribed";
-    let c = req_vec2(cmd, p, "center")?;
+    let c = placed_arg(s, p, "center", cmd)?;
     let r = radius_arg(p, cmd)?;
     let n = sides(p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
+    let a = number_or(p, "angle", 90.0, cmd)?.to_radians();
     polygon(s, p, cmd, c, r, a, n, true, None)
 }
 
 fn polygon_circumscribed(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.polygon.circumscribed";
-    let c = req_vec2(cmd, p, "center")?;
+    let c = placed_arg(s, p, "center", cmd)?;
     let (r, size) = circle_size(s, p, cmd)?;
     let n = sides_expr(s, p, cmd)?;
-    let a = num(p, "angle").unwrap_or(90.0).to_radians();
-    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).cos(), a + std::f64::consts::PI / n as f64, n, false, size)
+    let a = number_or(p, "angle", 90.0, cmd)?.to_radians();
+    polygon(s, p, cmd, c, r / (std::f64::consts::PI / n as f64).det_cos(), a + std::f64::consts::PI / n as f64, n, false, size)
 }
 
 fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3247,13 +3365,13 @@ fn polygon_edge(s: &mut Session, p: &Value) -> Result<Value> {
     if e < 1e-9 {
         return Err(bad(cmd, "the points must differ"));
     }
-    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).sin());
-    let apothem = rv * (std::f64::consts::PI / n as f64).cos();
+    let rv = e / (2.0 * (std::f64::consts::PI / n as f64).det_sin());
+    let apothem = rv * (std::f64::consts::PI / n as f64).det_cos();
     let mid = (a + b) * 0.5;
     let dir = (b - a).normalized().unwrap_or(Vec2::X);
     let center = mid + dir.perp() * apothem;
     let start = (a - center).angle();
-    polygon(s, p, cmd, center, rv, start, n, true, None)
+    polygon(s, p, cmd, (center, PointExprs::default()), rv, start, n, true, None)
 }
 
 /// The centre point of arc `a` (`None`: not an arc).
@@ -3264,12 +3382,45 @@ fn arc_centre(sk: &Sketch, a: usize) -> Option<usize> {
     }
 }
 
+/// The centre point of circle or arc `c` (`None`: neither).
+fn curve_centre(sk: &Sketch, c: usize) -> Option<usize> {
+    match sk.curves.get(c).map(|c| &c.kind) {
+        Some(CurveKind::Circle { c, .. }) => Some(*c),
+        _ => arc_centre(sk, c),
+    }
+}
+
+/// Point `k` of a slot or a polygon, read as a rectangle's corner is ([`corner_arg`]): `[x, y]`
+/// of numbers, or with a coordinate typed as an expression over the design's parameters or the
+/// sketch's other points, which the point then follows (#29886).
+pub(super) fn placed_arg(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<(Vec2, PointExprs)> {
+    let sk = sketch_store::read_for_command(s, p, cmd)?;
+    corner_arg(&s.doc, &sk, p, k, cmd, s.sheet_sketching())
+}
+
+/// The expressions that place a straight slot's points ([`slot`]), each pair kept for the point
+/// it fixes: the arc centres at the `p0` and `p1` ends (Center to Center), the slot's middle
+/// (Center Point), or the outer ends of its length (Overall). Empty: the slot is drawn free, as
+/// before (#29886).
+#[derive(Clone, Debug, Default)]
+pub(super) struct SlotPlaced {
+    pub(super) centres: [PointExprs; 2],
+    pub(super) middle: PointExprs,
+    pub(super) ends: [PointExprs; 2],
+}
+
+/// Whether `e` names anything for a point to follow.
+fn places(e: &PointExprs) -> bool {
+    e.x.is_some() || e.y.is_some()
+}
+
 /// A straight slot: two lines and two equal arc caps, tangent where they meet, plus its middle
 /// (#7908): a point held at the midpoint of a construction line between the arc centres, so it
 /// stays in the middle however the slot is edited or dragged. The middle adds no freedom.
-/// `driven` is the width's expression when it names parameters ([`slot_width`]).
-pub(super) fn slot(s: &mut Session, p: &Value, cmd: &str, c0: Vec2, c1: Vec2, w: f64, driven: Option<&str>) -> Result<Value> {
-    let reply = slot_parts(s, p, cmd, c0, c1, w, driven)?;
+/// `driven` is the width's expression when it names parameters ([`slot_width`]); `placed`, the
+/// expressions of the points the slot was given by.
+pub(super) fn slot(s: &mut Session, p: &Value, cmd: &str, c0: Vec2, c1: Vec2, w: f64, driven: Option<&str>, placed: SlotPlaced) -> Result<Value> {
+    let reply = slot_parts(s, p, cmd, c0, c1, w, driven, placed)?;
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -3282,12 +3433,13 @@ pub(super) fn slot_parts(
     c1: Vec2,
     w: f64,
     driven: Option<&str>,
+    placed: SlotPlaced,
 ) -> Result<crate::schema::sketch_shapes::SlotResult> {
     let h = w / 2.0;
     let d = (c1 - c0).normalized().ok_or_else(|| bad(cmd, "the slot ends must differ"))?;
     let n = d.perp();
     let mut extra = (None, None);
-    let (out, info) = draw(s, p, cmd, |sk, doc| {
+    let (out, info) = draw_leaving(s, p, cmd, |sk, doc| {
         let pts: Vec<usize> =
             [c0 - n * h, c1 - n * h, c1 + n * h, c0 + n * h].iter().map(|q| sk.add_point(*q, None)).collect::<std::result::Result<_, _>>()?;
         let (p0, p1, p2, p3) = (pts[0], pts[1], pts[2], pts[3]);
@@ -3307,9 +3459,29 @@ pub(super) fn slot_parts(
         }
         let mid = sk.add_point((c0 + c1) * 0.5, None)?;
         cons.push(add_c(sk, ConstraintKind::Midpoint { p: mid, l: axis })?);
+        // Points typed with expressions are fixed where they put them, and follow them (#29886).
+        let SlotPlaced { centres: [e0, e1], middle, ends } = placed;
+        // A middle between two fixed caps, or two fixed ends, is held there already: joined to a
+        // point it lands on (the origin, for a slot drawn round it), it would only be redundant.
+        let held = (places(&e0) && places(&e1)) || ends.iter().all(places);
+        let held = if held { vec![mid] } else { Vec::new() };
+        place_point(sk, Some(&k0), e0);
+        place_point(sk, Some(&k1), e1);
+        place_point(sk, Some(&mid), middle);
+        // An outer end is no point of the slot: one is added where the end was given, held on its
+        // cap and on the centre line (which runs on past the cap's centre), and fixed there.
+        for (exprs, (cap, at)) in ends.into_iter().zip([(a0, c0 - d * h), (a1, c1 + d * h)]) {
+            if !places(&exprs) {
+                continue;
+            }
+            let end = sk.add_point(at, None)?;
+            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: cap })?);
+            cons.push(add_c(sk, ConstraintKind::PointOnCurve { p: end, c: axis })?);
+            place_point(sk, Some(&end), exprs);
+        }
         cons.extend(slot_width_dimension(sk, doc, a1, w, driven)?);
         extra = (sk.curves.get(axis).map(|c| c.id.clone()), sk.points.get(mid).map(|q| q.id.clone()));
-        Ok((ids_of(sk, &[l1, a1, l2, a0]), cons))
+        Ok((ids_of(sk, &[l1, a1, l2, a0]), cons, held))
     })?;
     Ok(crate::schema::sketch_shapes::SlotResult {
         drawn: DrawResult { curves: out.0, constraints: out.1, sketch: info, created: None, param_warnings: Vec::new() },
@@ -3320,20 +3492,20 @@ pub(super) fn slot_parts(
 
 fn slot_c2c(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.slot.center_to_center";
-    let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
+    let ((a, ea), (b, eb)) = (placed_arg(s, p, "p0", cmd)?, placed_arg(s, p, "p1", cmd)?);
     let (w, driven) = slot_width(s, p, cmd)?;
-    slot(s, p, cmd, a, b, w, driven.as_deref())
+    slot(s, p, cmd, a, b, w, driven.as_deref(), SlotPlaced { centres: [ea, eb], ..SlotPlaced::default() })
 }
 
 fn slot_overall(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.slot.overall";
-    let (a, b) = (req_vec2(cmd, p, "p0")?, req_vec2(cmd, p, "p1")?);
+    let ((a, ea), (b, eb)) = (placed_arg(s, p, "p0", cmd)?, placed_arg(s, p, "p1", cmd)?);
     let (w, driven) = slot_width(s, p, cmd)?;
     let d = (b - a).normalized().ok_or_else(|| bad(cmd, "the slot ends must differ"))?;
     if a.dist(b) <= w {
         return Err(bad(cmd, "the slot must be longer than it is wide"));
     }
-    slot(s, p, cmd, a + d * (w / 2.0), b - d * (w / 2.0), w, driven.as_deref())
+    slot(s, p, cmd, a + d * (w / 2.0), b - d * (w / 2.0), w, driven.as_deref(), SlotPlaced { ends: [ea, eb], ..SlotPlaced::default() })
 }
 
 fn draw_point(s: &mut Session, p: &Value) -> Result<Value> {
@@ -3663,7 +3835,27 @@ fn apply_in_order_with_size(
             conflicts.iter().map(|id| sk.constraints.iter().find(|c| &c.id == id).map_or_else(|| id.clone(), |c| named(sk, c))).collect();
         return Err(bad(cmd, format!("that conflicts with the sketch: it conflicts with {}", names.join(", "))));
     }
+    if cmd == "sketch.constraint.tangent"
+        && let ([Ent::Curve(a)], Ent::Curve(b)) = (first, second)
+        && let Some(spline) = spline_needing_tangent_handles(sk, rep, *a, b).or_else(|| spline_needing_tangent_handles(sk, rep, b, *a))
+    {
+        return Err(bad(cmd, solidcraft_ui_text::format_with_shared_english("sketch.tangent_handles_needed", &[("spline", spline)])));
+    }
     Err(bad(cmd, "that conflicts with the sketch: neither entity can move to satisfy it (they are fixed or fully constrained)"))
+}
+
+/// A two-point fit spline with both ends held cannot turn to meet a projected line.
+fn spline_needing_tangent_handles<'a>(sk: &'a Sketch, rep: &SolveReport, spline: usize, line: usize) -> Option<&'a str> {
+    let curve = sk.curves.get(spline)?;
+    let CurveKind::Spline { pts, .. } = &curve.kind else { return None };
+    if pts.len() != 2 || !pts.iter().all(|p| ent_locked(sk, rep, Ent::Point(*p))) || curve.fixed {
+        return None;
+    }
+    (sk.is_linked_curve(line)
+        && matches!(sk.curves.get(line)?.kind, CurveKind::Line { .. })
+        && sk.group_refusal(&curve.id).is_none()
+        && sk.spline_handle_preview(spline).is_some())
+    .then_some(curve.id.as_str())
 }
 
 /// One constraint named for a refusal: its id and, in brackets, the name of its type and the
@@ -5018,11 +5210,17 @@ fn c_fix(s: &mut Session, p: &Value) -> Result<Value> {
             if cu.link.is_some() {
                 continue;
             }
+            // A curve already as asked is not counted (nor is one listed twice).
+            let mut changed = cu.fixed != fix;
             cu.fixed = fix;
-            n += 1;
             if !fix {
                 let ids = cu.kind.point_ids();
+                let held = sk.constraints.len();
                 sk.constraints.retain(|k| !matches!(k.kind, ConstraintKind::Fix { p } if ids.contains(&p)));
+                changed |= sk.constraints.len() != held;
+            }
+            if changed {
+                n += 1;
             }
         }
         Ok(FixOutcome { fixed: fix, changed: n, note: only_projected.then(|| PROJECTED_FIXED.to_string()) })
@@ -5188,6 +5386,19 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
     let scale_sketch = bool_(p, "scale_sketch").unwrap_or(false);
     let scale_about_origin = bool_(p, "scale_about_origin").unwrap_or(false);
     let previous_axis = str_(p, "previous_axis").map(str::to_ascii_lowercase);
+    // The circles or arcs measured to their far edge, the side that faces away from the other
+    // entity (#26202). The Dimension tool names the ones clicked on that side.
+    let far_ids: Vec<String> = match p.get("far") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`far` must list the ids of circles or arcs among `entities`")))
+            .collect::<Result<_>>()?,
+        Some(_) => return Err(bad(cmd, "`far` must list the ids of circles or arcs among `entities`")),
+    };
+    if let Some(stray) = far_ids.iter().find(|id| !ents.contains(*id)) {
+        return Err(bad(cmd, format!("`far` names `{stray}`, which is not one of the `entities`")));
+    }
     let half_axes = match p.get("half_axes") {
         None | Some(Value::Null) => true,
         Some(Value::Bool(b)) => *b,
@@ -5237,6 +5448,13 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
         let is_line = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. }));
         let is_circle = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. }));
         let is_round = |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+        let far = |c: usize| far_ids.iter().any(|id| sk.curve_index(id) == Some(c));
+        // Every id `far` names is a circle or arc: a line or a point has no far edge.
+        if let Some(id) = far_ids.iter().find(|id| !sk.curve_index(id).is_some_and(is_round)) {
+            return Err(bad(cmd, format!("`far` names `{id}`, which is not a circle or arc")));
+        }
+        // Whether the dimension chosen below goes to a far edge `far` names.
+        let mut far_taken = false;
         // The other reading of an angle between two lines (see below).
         let mut alt: Option<(ConstraintKind, f64)> = None;
         // A free line measured to a linked one (an origin axis, a projected edge): (line, link).
@@ -5354,7 +5572,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     let linked = |c: usize| sk.curves.get(c).is_some_and(|c| c.link.is_some());
                     let axis = |c: usize| {
                         sk.curves.get(c).and_then(|c| c.link.as_deref()).and_then(|l| sk.link(l)).is_some_and(|l| {
-                            matches!(l.source, solidcraft_sketch::LinkSource::Axis { .. } | solidcraft_sketch::LinkSource::SketchAxis { .. })
+                            matches!(
+                                l.source,
+                                solidcraft_sketch::LinkSource::Axis { .. }
+                                    | solidcraft_sketch::LinkSource::ConstructionAxis { .. }
+                                    | solidcraft_sketch::LinkSource::SketchAxis { .. }
+                            )
                         })
                     };
                     // A centerline comes first, then an axis, whichever was picked first.
@@ -5382,7 +5605,7 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                             between
                         }
                         (None, None) => {
-                            let mut ang = da.cross(db).atan2(da.dot(db));
+                            let mut ang = da.cross(db).det_atan2(da.dot(db));
                             let (mut ka, mut kb) = (a, b);
                             if ang < 0.0 {
                                 ang = -ang;
@@ -5400,15 +5623,21 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     }
                 }
             }
-            // A line and a circle or arc: the distance from the line to its edge (#1803).
+            // A line and a circle or arc: the distance from the line to its edge (#1803), or to
+            // its far edge, the side that faces away from the line (#26202).
             ((None, Some(l)), Some((None, Some(c)))) | ((None, Some(c)), Some((None, Some(l)))) if is_line(l) && is_round(c) => {
                 let (a, b) = line_pts(sk, l).unwrap_or_default();
                 let (centre, r) = sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
                 let d = (b - a).normalized().map(|u| u.cross(centre - a).abs()).ok_or_else(|| bad(cmd, "that line has no length"))?;
-                // A line that cuts the circle measures how far its edge reaches past the line.
-                let inside = d < r;
-                let gap = (d - r).abs();
-                (ConstraintKind::LineCircleDistance { l, c, value: gap, inside }, gap)
+                if far(c) {
+                    far_taken = true;
+                    (ConstraintKind::LineCircleDistance { l, c, value: d + r, inside: false, far: true }, d + r)
+                } else {
+                    // A line that cuts the circle measures how far its edge reaches past the line.
+                    let inside = d < r;
+                    let gap = (d - r).abs();
+                    (ConstraintKind::LineCircleDistance { l, c, value: gap, inside, far: false }, gap)
+                }
             }
             // A point and a circle or arc: the distance from the point to its edge, along the
             // radius through the point (#4064).
@@ -5425,7 +5654,9 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 (ConstraintKind::PointCircleDistance { p: q, c, value: gap, inside }, gap)
             }
             // Two circles or arcs: the gap between their edges, how far they overlap, or the
-            // narrowest gap between the inner one and the outer one, as they lie now (#4064).
+            // narrowest gap between the inner one and the outer one, as they lie now (#4064). A
+            // circle `far` names is measured to its far edge, the side that faces away from the
+            // other one: both far edges give the overall extent of the two (#26202).
             ((None, Some(a)), Some((None, Some(b)))) if is_round(a) && is_round(b) => {
                 if a == b {
                     return Err(bad(cmd, "pick two different circles or arcs"));
@@ -5433,9 +5664,21 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 let round = |c: usize| sk.center(c).zip(sk.radius(c)).ok_or_else(|| bad(cmd, "cannot dimension that curve"));
                 let ((ca, ra), (cb, rb)) = (round(a)?, round(b)?);
                 let d = ca.dist(cb);
+                let (far_a, far_b) = (far(a), far(b));
+                far_taken = far_a || far_b;
+                // One inside the other, a far edge measures nothing their gap does not.
+                if far_taken && d + ra.min(rb) <= ra.max(rb) {
+                    return Err(bad(cmd, "`far` needs two circles or arcs that do not lie one inside the other"));
+                }
+                let caps = (ty == "auto" || ty == "distance") && slot_caps(sk, a, b);
+                // A slot's two arc caps, both to their outer edges: the slot's overall length.
+                if caps && far_a && far_b {
+                    let overall = d + ra + rb;
+                    (ConstraintKind::SlotOverallLength { a, b, value: overall }, overall)
+                }
                 // A slot's two arc caps: the centre-to-centre distance (the slot's length), not
                 // the gap between the inner edges (#7464).
-                if (ty == "auto" || ty == "distance") && slot_caps(sk, a, b) {
+                else if caps && !far_a && !far_b {
                     let centre = |c: usize| match sk.curves.get(c).map(|x| &x.kind) {
                         Some(CurveKind::Arc { c, .. }) => Some(*c),
                         _ => None,
@@ -5443,13 +5686,16 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                     let (pa, pb) = centre(a).zip(centre(b)).ok_or_else(|| bad(cmd, "cannot dimension that curve"))?;
                     (ConstraintKind::Distance { p: pa, q: pb, value: d }, d)
                 } else {
-                    let circles = TwoCircles::of(d, ra, rb);
+                    let circles = TwoCircles::picked(d, ra, rb, far_a, far_b);
                     let gap = circles.gap(d, ra, rb).max(0.0);
                     (ConstraintKind::CircleCircleDistance { a, b, value: gap, circles }, gap)
                 }
             }
             _ => return Err(bad(cmd, "cannot dimension that combination of entities")),
         };
+        if !far_ids.is_empty() && !far_taken {
+            return Err(bad(cmd, "`far` takes a circle or arc measured from a line or from another circle or arc"));
+        }
         let is_angle = k.is_angle();
         // Projected geometry is sized by its source: a dimension on it alone can only measure.
         if !driven && only_projections(sk, &k) {
@@ -5566,7 +5812,11 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
             && w < 0.0
             && sk.flip_for_negative_dimension(&k, -w)
         {
-            let flipped_expr = if solidcraft_doc::expr::references(&e).is_empty() { doc.design_length(-w).1 } else { format!("-({e})") };
+            let flipped_expr = if solidcraft_doc::expr::references(&e).is_empty() {
+                doc.design_length(-w).1
+            } else {
+                format!("-({})", solidcraft_doc::expr::without_formula_marker(&e))
+            };
             doc.change_param(&pname, &flipped_expr, None, None)?;
             want = Some(-w);
         }
@@ -6042,7 +6292,7 @@ fn angle_from_shared_end(
         .find(|(p, q, ..)| p.dist(*q) <= tol)
         .map(|(_, _, sa, sb)| (sa, sb))?;
     let (ra, rb) = ((a1 - a0) * sa, (b1 - b0) * sb);
-    let mut ang = ra.cross(rb).atan2(ra.dot(rb));
+    let mut ang = ra.cross(rb).det_atan2(ra.dot(rb));
     let (mut first, mut second) = ((a, sa), (b, sb));
     if ang < 0.0 {
         ang = -ang;
@@ -6125,7 +6375,7 @@ fn construction(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ConstructionResult { changed: n.0, construction: n.1, sketch: info, param_warnings: Vec::new() })
 }
 
-fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
+pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.delete";
     let ids = string_list(cmd, p, "entities")?;
     if ids.is_empty() {
@@ -6140,9 +6390,28 @@ fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch_3d::ink::delete_strokes(s, id, &ids)?;
         return reply(cmd, DeleteResult { deleted: ids.len(), sketch: None, broken_links: Vec::new(), param_warnings: Vec::new() });
     }
+    // The last piece cut from a projected edge takes the edge's hidden source with it (#8979),
+    // and the link stays for its other edges, as when Trim takes a whole projected edge.
+    let mut ids = ids;
+    let mut sources_gone = false;
+    if let Ok(target) = sketch_store::target(s, p, cmd)
+        && let Ok(sk) = sketch_store::read(&s.doc, target)
+    {
+        let cut = sk.cut_sources();
+        let sources: Vec<String> = sk
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| cut.get(*i).copied().unwrap_or(false) && !ids.contains(&c.id))
+            .filter(|(_, c)| sk.curves.iter().filter(|q| q.cut_from.as_deref() == Some(c.id.as_str())).all(|q| ids.contains(&q.id)))
+            .map(|(_, c)| c.id.clone())
+            .collect();
+        sources_gone = !sources.is_empty();
+        ids.extend(sources);
+    }
     // Explicit preservation records removed source edges; the default breaks the remaining link.
     let preserve = match p.get("preserve_projection_link") {
-        None => false,
+        None => sources_gone,
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`preserve_projection_link` must be a boolean")),
     };
@@ -6971,7 +7240,7 @@ fn solve_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         let profiles = solidcraft_sketch::find_drawn_profiles(&solved.sketch).len();
         return Ok(json!({
             "status": solved.report.status,
-            "dof": solved.report.dof,
+            "dof": solved.report.shown_dof(),
             "failing": solved.report.failing,
             "profiles": profiles,
         }));

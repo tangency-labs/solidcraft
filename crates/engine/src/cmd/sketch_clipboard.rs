@@ -8,6 +8,7 @@
 //! dropped when pasting into another sketch or design, or if the referenced curve no longer
 //! exists.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -440,7 +441,7 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 /// or 5 times a power of ten (at least 1 mm).
 fn paste_step(extent: f64) -> f64 {
     let want = (extent * 0.1).max(1.0);
-    let mag = 10f64.powf(want.log10().floor());
+    let mag = 10f64.det_powf(want.det_log10().floor());
     [1.0, 2.0, 5.0, 10.0].iter().map(|k| k * mag).find(|x| *x >= want - 1e-9).unwrap_or(want)
 }
 
@@ -488,14 +489,29 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The feature id of the sketch `key` (an id or a name, as [`sketch_store::target`] reads them)
-/// in `doc`.
-fn sketch_in(doc: &Document, key: &Value, cmd: &str) -> Result<u64> {
+/// in `doc`. A name is found as [`super::features::find_sketch`] finds one: `component`'s own sketch
+/// first, and a name several sketches share is refused with their ids.
+fn sketch_in(doc: &Document, key: &Value, component: Option<u64>, cmd: &str) -> Result<u64> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. });
     let (name, found) = match key {
         Value::Number(n) => {
             let id = n.as_u64().ok_or_else(|| bad(cmd, "`from` must be a sketch id or name"))?;
             (id.to_string(), doc.feature(id))
         }
-        Value::String(x) => (x.clone(), doc.find_feature(x)),
+        Value::String(x) => {
+            let by_id = x.parse::<u64>().ok().and_then(|id| doc.feature(id)).filter(|f| is_sketch(f));
+            let named = || {
+                doc.find_one_feature_in(x, component, is_sketch).map_err(|ids| {
+                    let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                    bad(cmd, format!("several sketches are called `{x}` (ids {ids}): give the sketch's id"))
+                })
+            };
+            let found = match by_id {
+                Some(f) => Some(f),
+                None => named()?,
+            };
+            (x.clone(), found.or_else(|| doc.find_feature(x)))
+        }
         _ => return Err(bad(cmd, "`from` must be a sketch id or name")),
     };
     let f = found.ok_or_else(|| bad(cmd, format!("no sketch `{name}`")))?;
@@ -539,11 +555,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => {
             let (other, _) =
                 solidcraft_io::read_design_file(path, None::<fn(solidcraft_io::DesignPreview)>).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
-            let source = sketch_in(&other, from, cmd)?;
+            let source = sketch_in(&other, from, Some(0), cmd)?;
             whole_clip(&other, source, cmd)?.for_another_design()
         }
         None => {
-            let source = sketch_in(&s.doc, from, cmd)?;
+            let source = sketch_in(&s.doc, from, Some(s.active_component), cmd)?;
             if source == target {
                 return Err(bad(cmd, "a sketch can't be replaced by itself"));
             }

@@ -116,27 +116,39 @@ fn issue_22467_cut_on_far_origin_rounded_box_matches_origin() {
         "second far volume {v_second} vs expected {expected_two}"
     );
 
-    // Deterministic work-counter check: the origin cut triggers no shift (`0` move-trim
-    // bisection pieces), while the far-origin cut exercises `cover_moved_trims` across both
-    // shifts without regressing to `MAX_PIECES` (32,768) bisections on the 8 corner-ball pole
-    // trims (> 500,000 pieces before #22467).
+    // Deterministic work-counter check: the origin cut triggers no shift (no moved trim proved,
+    // `0` move-trim bisection pieces), while the far-origin cut proves its trims through
+    // `cover_moved_trims` across both shifts without regressing to `MAX_PIECES` (32,768)
+    // bisections on the 8 corner-ball pole trims (> 500,000 pieces before #22467). That the
+    // shift ran shows in the trims proved: a trim whose bound settles without bisecting (a
+    // bound composed through its surface's net, #24801) adds no pieces.
     let (mut k_origin, origin_box) = kernel_copy(&rounded_box_at(0.0));
     let (_, origin_cyl) = kernel_copy(&make_cylinder([15.0, 20.0, -5.0], 2.5, 30.0).unwrap());
     k_origin.work_counters.reset();
     let _ = boolean_difference(&mut k_origin, origin_box, origin_cyl).unwrap();
     assert_eq!(
-        k_origin.work_counters.move_trim_bisection_pieces(),
+        k_origin.work_counters.moved_trims_proved(),
         0,
         "origin cut should not trigger rigid-move trim coverage"
+    );
+    assert_eq!(
+        k_origin.work_counters.move_trim_bisection_pieces(),
+        0,
+        "origin cut should not bisect moved trims"
     );
 
     let (mut k_far, far_box) = kernel_copy(&rounded_box_at(2000.0));
     let (_, far_cyl) = kernel_copy(&make_cylinder([2015.0, 20.0, -5.0], 2.5, 30.0).unwrap());
     k_far.work_counters.reset();
     let _ = boolean_difference(&mut k_far, far_box, far_cyl).unwrap();
+    let far_proved = k_far.work_counters.moved_trims_proved();
+    assert!(
+        far_proved > 0,
+        "far-origin cut proved no moved trim: `cover_moved_trims` did not run"
+    );
     let far_pieces = k_far.work_counters.move_trim_bisection_pieces();
     assert!(
-        far_pieces > 0 && far_pieces < 50_000,
-        "far-origin cut evaluated {far_pieces} move-trim bisection pieces (expected in 1..50000)"
+        far_pieces < 50_000,
+        "far-origin cut evaluated {far_pieces} move-trim bisection pieces (expected under 50000)"
     );
 }
