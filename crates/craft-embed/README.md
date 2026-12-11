@@ -19,6 +19,7 @@ and textures larger than the panel already in.
 | `protocol` | the messages |
 | `surface` | shared textures: Metal over IOSurface (macOS), Vulkan external memory (Linux), Direct3D 12 shared resources (Windows) |
 | `guest`, `host` | the two roles |
+| `eframe_guest` | a real `eframe::App` as the guest, made by its own creator and drawn with its window's MSAA and depth format |
 | `ui` | egui on both sides: `OffscreenUi` draws a guest with no window, `GuestPanel` shows one in a host |
 | `app` | a ready-made shell: one `ui` function runs standalone, hosts its partner, or is hosted |
 | `stats` | frame rates in the log: `RUST_LOG=craft_embed::fps=info` |
@@ -34,10 +35,11 @@ cargo run -p craft-embed --example mock-cad -- --open
 
 ## Status
 
-Tested (`tests/paths.rs`, ten two-process tests, no window): the handshake, texture sharing, 240
+Tested (`tests/paths.rs`, eleven two-process tests, no window): the handshake, texture sharing, 240
 frames through the texture pool, egui drawn offscreen, resize inside and past the textures,
 input, tool sets both ways, the host's panel in a host egui pass, frame pacing (one guest frame per
-host frame, none while hidden or covered), a guest crash, a clean close and a refused protocol
+host frame, none while hidden or covered), an `eframe::App` whose paint callback draws at 4x MSAA
+with a depth buffer, a guest crash, a clean close and a refused protocol
 version. They pass on Linux (Vulkan, AMD RADV) and macOS (Metal, Apple M4 Max).
 
 Measured with the stand-in apps on a real screen: the guest draws in step with the host, 120
@@ -58,5 +60,3 @@ Not yet: Windows has never been compiled or run.
 5. **The host does not learn which tool sets the guest turned on by default.**
 6. **Input is `egui::Event` as JSON**, so both apps need the same egui (version 2: postcard and W3C
    key names).
-7. **The guest renders at one sample with no depth buffer.** Running SolidCraft or FieldCraft as a
-   guest needs their MSAA and depth formats, for the 3D view's paint callbacks.
