@@ -354,3 +354,48 @@ fn a_material_the_source_design_defines_comes_along() {
     assert_eq!(s.doc.materials["Cube"], "Resin (2)(2)");
     assert_eq!(s.doc.user_materials.len(), 2);
 }
+
+/// A body keeps what it is drawn with, its print face and its plastic rule when its component is
+/// copied, by Paste New and from another design, as a rename keeps them.
+#[test]
+fn a_copied_body_keeps_its_print_face_plastic_rule_and_edge_settings() {
+    let mut source = design("Bracket");
+    let (part, at) = created(&mut source, "Part");
+    run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Cube"}));
+    run(&mut source, "parameters.add", json!({"name": "wall", "expression": "2 mm"}));
+    run(&mut source, "plastic.manage_rules", json!({"name": "Housing", "thickness": "wall", "draft": "3 deg"}));
+    run(&mut source, "plastic.assign_rule", json!({"bodies": ["Cube"], "rule": "Housing"}));
+    run(&mut source, "body.print_face", json!({"body": "Cube", "point": [20, 5, 2]}));
+    run(&mut source, "body.edge_lines", json!({"body": "Cube", "show": false}));
+    source.doc_mut().triangle_edge_bodies.insert("Cube".into());
+
+    let check = |s: &Session, body: &str| {
+        assert_eq!(s.doc.plastic.assigned.get(body).map(String::as_str), Some("Housing"), "{body}");
+        assert!(s.doc.plastic_rule("Housing").is_some(), "the rule came along");
+        assert!(s.doc.edgeless_bodies.contains(body), "{body}");
+        assert!(s.doc.triangle_edge_bodies.contains(body), "{body}");
+        let state = s.model.state();
+        let face = s.doc.print_face(&state, state.body(body).unwrap()).expect("a print face").unwrap();
+        assert!(face.normal.x > 0.99, "{face:?}");
+    };
+
+    run(&mut source, "component.activate", json!({"component": 0}));
+    let mut other = design("Frame");
+    other.foreign_copy = copied(&source, vec![at]);
+    run(&mut other, "component.paste_from_design", json!({}));
+    check(&other, "Cube");
+
+    // The rule's parameter comes along, under another name where this design has its own.
+    let mut taken = design("Taken");
+    run(&mut taken, "parameters.add", json!({"name": "wall", "expression": "5 mm"}));
+    taken.foreign_copy = copied(&source, vec![at]);
+    run(&mut taken, "component.paste_from_design", json!({}));
+    let rule = taken.doc.plastic_rule("Housing").unwrap();
+    assert_eq!(rule.thickness, "wall_2");
+    let (values, _) = taken.doc.param_values();
+    assert!((taken.doc.plastic_values(&values, &rule).unwrap().thickness - 2.0).abs() < 1e-9);
+
+    run(&mut source, "component.paste_new", json!({"component": part}));
+    check(&source, "Cube (2)");
+    check(&source, "Cube");
+}
