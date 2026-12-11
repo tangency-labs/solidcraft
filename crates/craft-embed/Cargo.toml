@@ -1,0 +1,61 @@
+[package]
+name = "craft-embed"
+description = "Run one egui/wgpu app live inside another app's window, as a separate process: shared GPU textures and a private channel (docs/embedding-protocol.md)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+eframe = { workspace = true, features = ["wgpu"] }
+egui = { workspace = true, features = ["serde"] }
+egui-wgpu = { workspace = true }
+log = { workspace = true }
+pollster = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The backends whose textures can be shared between processes: Metal on macOS, Vulkan on Linux and
+# the BSDs, Direct3D 12 on Windows (src/surface/). Each backend's hal API is used directly.
+wgpu = { workspace = true, features = ["metal", "vulkan", "dx12"] }
+
+# The channel is a Unix socket pair; Linux texture handles travel over it with SCM_RIGHTS.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Linux and the BSDs share textures through Vulkan external memory (already in the tree through wgpu-hal).
+[target.'cfg(all(unix, not(target_vendor = "apple")))'.dependencies]
+ash = "0.38"
+
+# Windows shares a Direct3D 12 resource through an NT handle (already in the tree through wgpu-hal).
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_Threading",
+  "Win32_Graphics_Direct3D12",
+  "Win32_Graphics_Dxgi_Common",
+] }
+
+# macOS shares an IOSurface that both processes wrap in a Metal texture (already in the tree through wgpu-hal).
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-metal = "0.3"
+
+# The stand-in apps (examples/mock-cad.rs, examples/mock-cae.rs) open real windows.
+[dev-dependencies]
+eframe = { workspace = true, features = ["wgpu", "x11", "wayland"] }
+
+# The workspace lints, except unsafe_code: denied, not forbidden, so that the modules that share
+# GPU memory between processes can allow it (src/channel.rs's Unix half, src/surface/metal.rs,
+# vulkan.rs and dx12.rs): passing a descriptor over a socket, exporting and importing native
+# textures and wrapping them for wgpu have no safe API. Keep the rest in sync with [workspace.lints].
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+type_complexity = "allow"
+neg_cmp_op_on_partial_ord = "allow"
+print_stderr = "deny"
