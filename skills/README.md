@@ -24,8 +24,8 @@ The skills for working on SolidCraft's code (contributing, PRs, tests, layers, U
 The modelling skills teach the agent to:
 - write down the checks the result must pass before building, then build, check, fix and repeat until they pass
 - plan the part as numbers
-- build it in a few `batch` calls with parametric positions
-- verify every stage with `measure` against values it computed itself
+- build it in small steps (one feature, or a sketch and its extrude, per call) with parametric positions
+- check every step with `measure` against values it computed itself before building the next, and stop to fix anything unexpected
 - skip the large replies it doesn't need, such as the unfiltered command catalog and full topology dumps
 
 They also list the traps that otherwise cost failed calls. Examples are the sketch axes of the XZ plane, edge picks that snap to the nearest edge, and cuts that miss but still report success.

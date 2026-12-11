@@ -11,7 +11,7 @@ description: Use alongside solidcraft-modeling and solidcraft-editing whenever y
 
 Work like coding with tests, but for CAD. One build that reports `ok` proves nothing.
 1. **Write the checks first,** before the first build call: each thing the result must satisfy, the command that measures it, the number you expect (worked out by hand) and the tolerance. Critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance and interference through the whole motion, joint travel and degrees of freedom, mass only against a weight budget and capacity only for a container, manufacturability (inside radius, cutter reach), and that it still rebuilds after a parameter change. Never plan or check by volume.
-2. **Build** a stage. Before each command, say what it should change; read what it did (`report: true` on `batch`, `delta: true` on `execute`, or step mode) and compare. Judge each step: a refusal, a failing feature, or a wrong result that succeeded. Give the cause in one line and fix the cause.
+2. **Build** one step: one feature, or one tightly coupled group such as a sketch and its extrude. Before it, say what it should change, as numbers; read what it did (`report: true` on `batch`, `delta: true` on `execute`, or step mode) and compare. Judge the step: a refusal, a failing feature, or a wrong result that succeeded. Give the cause in one line and fix the cause before you build anything on top of it. Never continue past an unexpected result. Group several edits only when they are independent and trivially predictable, such as several parameter changes, and check their result before going on.
 3. **Run the checks** with analysis commands and read the numbers. A screenshot is for the user to look at, never a check.
 4. **Fix** what failed, then run every check again, not only the one that failed. Repeat until all pass.
 5. **Report** each check: expected, measured, pass or fail. Say plainly what still fails. Never say done without a passing check.
@@ -23,7 +23,7 @@ Which command answers each check, with a single-cylinder engine and a robot arm 
 
 ## Scripts
 
-An MCP `batch` and a command script (`{"commands": [...]}`, run by `solidcraft-cli run`) take the same command list. Build with a script when the design goes into a repo or must be rebuilt later: a script rebuilds the design from scratch on every run. Subagents share the session's one MCP design, so agents that run in parallel use `solidcraft-cli` only.
+An MCP `batch` and a command script (`{"commands": [...]}`, run by `solidcraft-cli run`) take the same command list. A script is for a design that is already proven: build it in checked steps first, then keep it as a script when it goes into a repo or must be rebuilt later (`solidcraft-cli script design.sc --out build.json` writes a design's history as one). A script rebuilds the design from scratch on every run. Subagents share the session's one MCP design, so agents that run in parallel use `solidcraft-cli` only.
 
 In `$SKILL/scripts/`:
 - `python3 $SKILL/scripts/run.py script.json [--in <design>] [--save <name>.json]` runs a script and prints `FAIL`, a `WARN` line per feature warning, a `SKETCH` line per sketch above dof 0 and a `BODY` line per body, for the end state and for each `document.inspect` inside the script.
@@ -33,7 +33,7 @@ In `$SKILL/scripts/`:
 
 ## Checks in Python
 
-When you can run Python, a check that walks values or compares many numbers is shorter as a script with the `solidcraft` package from PyPI (`pip install solidcraft`) than as MCP tool calls, and its asserts can go straight into a test. Use the MCP tools directly without Python or for a single look. It runs an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer, and downloads its own version's CLI once without one ([docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md)):
+When you can run Python, a check that walks values or compares many numbers is easier to get right as a script with the `solidcraft` package from PyPI (`pip install solidcraft`), and its asserts can go straight into a test. Use the MCP tools directly without Python or for a single look. It runs an installed SolidCraft app (`SolidCraft --cli`) or `solidcraft-cli` on `PATH`, the same minor version or newer, and downloads its own version's CLI once without one ([docs/python-api.md](https://github.com/tangency-labs/solidcraft/blob/main/docs/python-api.md)):
 
 ```python
 import solidcraft as sc

@@ -6,11 +6,11 @@ description: "Use when changing, fixing or extending an existing SolidCraft desi
 # SolidCraft editing
 
 ## Overview
-Edit an existing design through its parameters instead of rebuilding it. Every sketch dimension and feature input is already a parameter (`d1`, `d2`, ...), so most edits are a `parameters.change` each, sent together in one batch. Map the design with a few compact calls rather than walking the timeline one feature at a time. For command shapes and traps, in SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. Elsewhere, use `reference.md` from the `solidcraft-modeling` skill.
+Edit an existing design through its parameters instead of rebuilding it. Every sketch dimension and feature input is already a parameter (`d1`, `d2`, ...), so most edits are a `parameters.change` each. Make one change at a time and check it against your prediction before the next. Map the design with the compact calls below rather than walking the timeline one feature at a time. For command shapes and traps, in SolidCraft's own chat or any MCP client, call `skill_reference {"skill":"solidcraft-modeling"}`. Elsewhere, use `reference.md` from the `solidcraft-modeling` skill.
 
 **Build, check, fix.** Before the edit, write down what the design must still pass afterwards and what the edit must change, with numbers. Edit, run the checks, fix and repeat until they pass, and report the results. "The check loop" in `solidcraft-checking` has the loop and the command for each check.
 
-## Map the design (3-4 calls)
+## Map the design
 1. **Open:** if the design is not open yet, run `open {path}`. When the server is bridged to the app and the current design is `dirty`, ask before opening anything.
 2. **Overview:** `inspect_design {"measure":false,"sketches":false}` lists the user parameters, the sketch dimensions (`d1`, `d2`, ... with their expressions), the features in order, and their errors.
 3. **Feature inputs:** `execute parameters.list {"filter":"feature"}` gives every feature input as an object such as `{"name":"d9","expression":"(6) / 2","feature":"Cylinder1","input":"Radius"}`. `inspect_design` leaves these out.
@@ -27,7 +27,7 @@ Inspect one feature of each kind, not every copy.
 ## Change
 - **A number:** `parameters.change {"name":"d9","expression":"..."}`.
   - **To make a fixed value parametric:** add a user parameter first (`parameters.add standoff_d`), then set each input to an expression of it (`standoff_d/2`).
-  - **Several changes:** one `batch`.
+  - **Several changes:** one at a time, each checked. Plain parameter changes that do not depend on each other may go together in one `batch` with `report: true`; check the result before the next edit.
 - **A user parameter:** `set_parameter` or `parameters.change`. Every expression that uses it follows.
 - **Structure:** `timeline.edit {"feature":..., "set":{...}}`, with the field shapes `timeline.inspect` shows.
   After `timeline.edit`, `timeline.suppress`, or `sketch.finish`, check the reply for `failing`. Each entry names a feature that previously built and gives its rebuild error.
@@ -45,10 +45,11 @@ Inspect one feature of each kind, not every copy.
 - **New constants** such as a chamfer size go in user parameters, so the user can change them later.
 
 ## Verify
-1. **Predict, then check.** Say what each change should do (this hole 8 mm instead of 6, this wall 3 mm, the bbox 20 mm longer), send the independent changes in one batch with `report: true`, and compare the report and the checks with that.
+1. **Predict, then check, every change.** Before each change, say what it should do as numbers (this hole 8 mm instead of 6, this wall 3 mm, the bbox 20 mm longer). Apply it with `report: true` on `batch` or `delta: true` on `execute`, and compare the reply and the checks with that.
    - To confirm a moved sketch, read its points' world coordinates with `sketch.inspect`; a moved hole, with `inspect.holes`.
-   - If it matches to about 0.01%, you are done.
-   - If not, restore the checkpoint, take a new one, then apply the changes one at a time, measuring after each.
+   - If it matches to about 0.01%, go on to the next change.
+   - If not, stop. Restore the checkpoint or `undo`, find the cause, and fix it before any further change. A later edit made on top of a wrong result hides it.
+   - Independent parameter changes sent together are compared with the summed prediction; on a miss, restore and apply them one at a time.
    - A cut or chamfer that changed no body in the report has missed.
 2. **Timeline health:** run `inspect_design {"measure":false,"sketches":false}`. Every `error` and `warning` must be null. If something broke, restore or `undo` before you try anything else.
 3. **Interior features:** take one top-view screenshot, `{"source":"model","view":"top","width":480,"height":320}`. When the server is bridged, `view` also turns the user's camera. The iso view hides standoffs behind the walls.
@@ -73,4 +74,4 @@ Inspect one feature of each kind, not every copy.
 | "The insert worked, done" | Check the errors of every later feature. |
 | "Edge points with expressions, so the chamfer follows the size" | They are rejected, and stored picks already follow size changes. |
 | "Pick all 8 rim edges" | One pick on a tangent chain fillets or chamfers the whole chain. |
-| "Measure after every edit" | One batch, one `measure` against the summed prediction. Split only when it misses. |
+| "Batch every edit, measure once at the end" | Check each edit against its own prediction before the next. A miss found only at the end cannot be traced to one edit, and later edits already build on it. |
