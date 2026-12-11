@@ -3542,6 +3542,145 @@ mod tests {
         );
     }
 
+    /// A sheet on a closed square tube, its profile a degree-1 B-spline 800 mm long (u 0 to
+    /// 800) whose last control point stops `seam_gap` short of the first across the profile:
+    /// the two sides of its seam meet only within `is_periodic`'s allowance (5e-6 mm is below
+    /// its 1e-5 mm at 100 mm from the origin), so the surface counts as periodic. The face's side
+    /// at u = 800 is returned, moved half a unit onto the surface's extension past the period:
+    /// its curve is the straight line there, and each of its trims the same line with the uneven
+    /// speed of [`box_edge_with_uneven_trims`] (half the edge's tolerance at the middle). A split
+    /// that keeps a piece shifts it back by the period, onto the other side of the seam,
+    /// `seam_gap` off the edge. For the #29335 period-shift test.
+    fn tube_edge_past_the_period(seam_gap: f64) -> (Kernel, Brep, EdgeId) {
+        use crate::math::Point2;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
+        const PAST: f64 = 800.5;
+        let profile = [
+            (0.0, -100.0),
+            (100.0, -100.0),
+            (100.0, 100.0),
+            (-100.0, 100.0),
+            (-100.0, -100.0),
+            (0.0, -100.0 + seam_gap),
+        ];
+        let rows = profile
+            .iter()
+            .map(|&(x, y)| vec![CPoint::new(x, y, 0.0, 1.0), CPoint::new(x, y, 50.0, 1.0)])
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            1,
+            1,
+            vec![0.0, 0.0, 100.0, 300.0, 500.0, 700.0, 800.0, 800.0],
+            vec![0.0, 0.0, 50.0, 50.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let (mut b, face) = crate::topology::brep::sheet::sheet_on(&mut k, surface.clone(), 1e-6).unwrap();
+        b.set_editing_enabled(true);
+        let mut found = None;
+        for e in b.edge_list().to_vec() {
+            for eu in b.edge(e).unwrap().edgeuses.clone() {
+                eu3::get_or_create_uv_trim_curve(&k, &mut b, eu, false, false, true).unwrap();
+            }
+            let interval = b.edge(e).unwrap().interval;
+            for eu in b.edge(e).unwrap().edgeuses.clone() {
+                let Some(trim) = eu1::uv_trim_curve(&b, eu).unwrap().0.cloned() else {
+                    continue;
+                };
+                let mid = trim.evaluate_point(&k, 0.5 * (interval.min() + interval.max())).unwrap();
+                if (mid.x - 800.0).abs() < 1e-9 {
+                    found = Some(e);
+                }
+            }
+        }
+        let _ = face;
+        let edge = found.expect("the face's side at u = 800");
+        let interval = b.edge(edge).unwrap().interval;
+        let slip = 0.5 * edge::tolerance(&b, edge).unwrap();
+        let line = |ends: [Point3; 2]| {
+            let pw = ends.iter().map(|p| CPoint::new(p.x, p.y, p.z, 1.0)).collect();
+            let nurb = NlCurve::new(pw, 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+            let mut c = Curve::from(BSplineCurve::from_nurb(nurb, 1, false));
+            c.edit_parameterization(&k, &interval).unwrap();
+            c
+        };
+        // the edge's own direction along v, from its curve
+        let (v0, v1) = {
+            let curve = b.edge(edge).unwrap().curve.as_ref().unwrap();
+            let z = |t| curve.evaluate_point(&k, t).unwrap().z;
+            (z(interval.min()), z(interval.max()))
+        };
+        let on = |v: f64| surface.evaluate_point(&k, Point2::new(PAST, v)).unwrap();
+        b.edge_mut(edge).unwrap().curve = Some(line([on(v0), on(v1)]));
+        let length = (v1 - v0).abs();
+        for eu in b.edge(edge).unwrap().edgeuses.clone() {
+            if eu1::uv_trim_curve(&b, eu).unwrap().0.is_none() {
+                continue;
+            }
+            let (p0, p1) = (Point3::new(PAST, v0, 0.0), Point3::new(PAST, v1, 0.0));
+            let mid = p0 + (p1 - p0) * (0.5 - 2.0 * slip / length);
+            let pw = [p0, mid, p1].iter().map(|p| CPoint::new(p.x, p.y, 0.0, 1.0)).collect();
+            let nurb = NlCurve::new(pw, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let mut uneven = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
+            uneven.edit_parameterization(&k, &interval).unwrap();
+            eu1::set_uv_trim_curve(&mut b, eu, eu1::UvTrimCurveArg::New(Box::new(uneven)), 0.0, false, None)
+                .unwrap();
+        }
+        (k, b, edge)
+    }
+
+    /// Trims left on the edges `edges` after splitting `edge` in the middle, and before.
+    fn trims_kept_by_a_middle_split(k: &mut Kernel, b: &mut Brep, edge: EdgeId) -> (usize, usize) {
+        let trimmed = |b: &Brep, edges: &[EdgeId]| {
+            edges
+                .iter()
+                .flat_map(|&e| b.edge(e).unwrap().edgeuses.clone())
+                .filter(|&u| b.edgeuse(u).unwrap().uv_trim_curve.is_some())
+                .count()
+        };
+        let before = trimmed(b, &[edge]);
+        let interval = b.edge(edge).unwrap().interval;
+        let (first, second, _) = crate::heal::stitch::p1::make_vertex_split_edge(
+            k,
+            b,
+            edge,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let mut edges: Vec<EdgeId> = [Some(edge), first, second].into_iter().flatten().collect();
+        edges.sort_unstable();
+        edges.dedup();
+        (before, trimmed(b, &edges))
+    }
+
+    /// #29335 (review of #29381): an edge split proves each kept trim piece as it is attached,
+    /// after its shift into the surface's period. On a seam whose two sides meet only within
+    /// `is_periodic`'s allowance the shift moves the piece's image by that gap: here five times
+    /// the edge's tolerance, on top of a slip of half the tolerance. Proved before the shift,
+    /// the piece is half a tolerance off and was kept, so the face carried a trim five
+    /// tolerances off its edge; proved after it, the piece is dropped, as upstream drops it.
+    /// With a seam that closes (`seam_gap` 0) the same split keeps the pieces: the fixture
+    /// reaches the proof, and the shift alone drops nothing.
+    #[test]
+    fn an_edge_split_proves_a_trim_piece_after_its_shift_into_the_period() {
+        let (mut k, mut b, edge) = tube_edge_past_the_period(0.0);
+        let (before, kept) = trims_kept_by_a_middle_split(&mut k, &mut b, edge);
+        assert!(before > 0, "the edge has trims to split");
+        assert_eq!(kept, 2 * before, "a closed seam: every piece is kept ({before} trims before)");
+
+        let (mut k, mut b, edge) = tube_edge_past_the_period(5e-6);
+        let (before, kept) = trims_kept_by_a_middle_split(&mut k, &mut b, edge);
+        assert!(before > 0, "the edge has trims to split");
+        assert_eq!(kept, 0, "a piece five tolerances off its edge once shifted was kept");
+    }
+
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
     /// face without surface (the trim split's `NER` on the surface) completes, with the new
