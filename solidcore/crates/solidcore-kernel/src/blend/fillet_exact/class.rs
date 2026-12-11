@@ -271,6 +271,20 @@ fn quadric_of_surface(k: &Kernel, surface: &Surface, uv: Point2, tol: f64) -> Re
         q.dir = t.axis.unitize()?;
         q.radius = t.major;
         q.tube = t.minor;
+        // (solidcore #3650) a station past the face's edge (on the extension a trace makes)
+        // is judged at the face's own point nearest it in its domain: a B-spline evaluated
+        // past its domain leaves the torus, which holds only the face (its normal there was
+        // 73 degrees off the torus's)
+        let d = surface.natural_uv_domain_with_nurb(k)?;
+        let inside = Point2::new(
+            uv.x.max(d.min.x).min(d.max.x),
+            uv.y.max(d.min.y).min(d.max.y),
+        );
+        let (p, n) = if inside == uv {
+            (p, n)
+        } else {
+            point_and_normal(k, surface, inside)?
+        };
         q.side = if q.normal(p).dot(n) >= 0.0 { 1.0 } else { -1.0 };
         // a torus read off the surface that is not it is no torus: the torus is read only to
         // tell a round of the ball's radius, never an error of the kinds the fork reads
