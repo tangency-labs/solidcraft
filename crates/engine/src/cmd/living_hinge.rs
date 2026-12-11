@@ -8,7 +8,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Expr, FeatureKind, MAX_CUT_SLOTS, ProfileSel, SketchId};
 use solidcraft_feature_cell_grid::living_hinge::data::HingeClip;
 use solidcraft_feature_cell_grid::route;
-use solidcraft_geom::Loop2Geom;
+use solidcraft_geom::Seg2Geom;
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_profiles};
@@ -185,8 +185,9 @@ fn longer_side_angle(s: &Session, sketch: u64, profiles: &ProfileSel, cmd: &str)
     let Some(ss) = st.sketch(sketch) else { return Ok(None) };
     let regions = solidcraft_sketch::merge_regions(&solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?);
     let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
-    for q in regions.iter().flat_map(|r| r.outer.polyline(1e-2).into_vec()) {
-        (lo[0], lo[1], hi[0], hi[1]) = (lo[0].min(q.x), lo[1].min(q.y), hi[0].max(q.x), hi[1].max(q.y));
+    // Each piece's own box (exact for a line and an arc), not a sampled outline.
+    for b in regions.iter().flat_map(|r| r.outer.segs.iter().map(|seg| seg.bounds())) {
+        (lo[0], lo[1], hi[0], hi[1]) = (lo[0].min(b.min.x), lo[1].min(b.min.y), hi[0].max(b.max.x), hi[1].max(b.max.y));
     }
     Ok((lo[0] <= hi[0] && hi[1] - lo[1] > hi[0] - lo[0]).then(|| Expr::new("90 deg")))
 }
