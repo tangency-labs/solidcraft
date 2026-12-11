@@ -399,7 +399,8 @@ impl Out {
         }
         // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`) or a
         // skew, the scale square to the baseline.
-        let k = t.uniform().unwrap_or_else(|| cad_geom::sketch::width_across(Vec2::ZERO, t.vec(Vec2::X), t.vec(Vec2::Y)).abs());
+        let k =
+            t.uniform().unwrap_or_else(|| cad_geom::sketch::width_across(Vec2::ZERO, Vec2::from_angle(t.vec(Vec2::X).angle()), t.vec(Vec2::Y)).abs());
         self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
         if let Some(field) = field {
             self.fields.push((self.g.len() - 1, field));
@@ -1986,7 +1987,8 @@ mod tests {
     /// square to the baseline.
     #[test]
     fn skewed_text_keeps_its_height_above_the_baseline() {
-        for transform in ["", "skewX(45)"] {
+        // The last is a baseline far shorter than any tolerance on a length.
+        for transform in ["", "skewX(45)", "matrix(1e-10 0 0 1 0 0)"] {
             let g = read_svg(&format!(
                 r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="1" y="5" font-size="1" transform="{transform}">A</text></svg>"#
             ))
