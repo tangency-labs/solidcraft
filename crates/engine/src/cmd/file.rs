@@ -5117,10 +5117,7 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
                             ),
                         ));
                     }
-                    warnings.push(Value::String(format!(
-                        "{name} stays a cosmetic thread in the file: modelling it made {} fail",
-                        broken.join(", ")
-                    )));
+                    warnings.push(Value::String(format!("{name} stays a cosmetic thread in the file: modelling it made {} fail", broken.join(", "))));
                 }
             }
         }
