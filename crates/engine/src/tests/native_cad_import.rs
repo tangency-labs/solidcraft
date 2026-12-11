@@ -552,56 +552,30 @@ fn exact_boxes() -> Vec<[i64; 6]> {
     want
 }
 
-/// `file.export` writes a `.3dm` file (any case) from the design: every box where the design shows
-/// it, as an exact solid that both Rhino readers bring back with its volume, and the cylinder,
-/// which cadmpeg's Rhino writer cannot hold exactly yet, as its mesh with a warning naming it.
-/// The components are not kept, and a warning says so.
+/// `file.export` writes a `.3dm` file (any case) from the design: every box and the cylinder where
+/// the design shows it, as exact solids that both Rhino readers bring back with their volumes
+/// (cadmpeg 0.7.1 writes a cylinder's faces to Rhino). The components are not kept, and a warning
+/// says so.
 #[test]
 fn file_export_writes_rhino_and_it_reads_back() {
     let (dir, _) = file("rhino-out", "unused", b"");
     let mut s = parts();
-    let cylinder = s.world_state().unwrap().bodies.iter().find(|b| b.name.starts_with("Pin")).map(|b| b.name.clone()).unwrap();
     for name in ["parts.3dm", "PARTS.3DM"] {
         let path = dir.join(name).to_string_lossy().to_string();
         let out = run(&mut s, "file.export", json!({"path": path}));
         assert_eq!(out["format"], "Rhino", "{out}");
         let warnings = out["warnings"].to_string();
-        assert!(warnings.contains(&format!("{cylinder}: written as its mesh only")), "{out}");
+        assert!(!warnings.contains("written as its mesh only"), "{out}");
         assert!(warnings.contains("components and placements are not written"), "{out}");
         for reader in ["solidcraft", "cadmpeg"] {
             let mut back = Session::default();
             run(&mut back, "file.insert_step", json!({"path": path, "reader": reader}));
-            // SolidCraft's own Rhino reader leaves the cylinder's mesh out; cadmpeg's brings it in
-            // as a mesh body spanning the cylinder (radius 6 mm, 15 mm high, at x = 80 mm).
             let mut want = exact_boxes();
-            let mut mesh_volume = 0.0;
-            if reader == "cadmpeg" {
-                let world = back.world_state().unwrap();
-                let meshes: Vec<_> = world.bodies.iter().filter(|b| b.body.is_mesh()).collect();
-                let [mesh] = meshes.as_slice() else { panic!("{name}: one mesh body, got {}", meshes.len()) };
-                let m = solidcraft_kernel::measure(&mesh.body).unwrap();
-                let bb = [m.bbox.min.x, m.bbox.min.y, m.bbox.min.z, m.bbox.max.x, m.bbox.max.y, m.bbox.max.z];
-                for (got, want) in bb.iter().zip([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]) {
-                    assert!((got - want).abs() < 0.01, "{name}: {bb:?}");
-                }
-                want.push(bb.map(|v| (v * 1e3).round() as i64));
-                want.sort();
-                // The cylinder's volume is π r² h = 540π mm³. Its mesh is a prism on a
-                // polygon inscribed in the circle, at a chord tolerance of at most 2e-4 of the
-                // body's size (its 22.6 mm diagonal: a sagitta s ≤ 0.0046 mm), so short of it by
-                // less than (4/3) s / r ≈ 0.1%; 1% allows that, and the file's single-precision
-                // points (≈1e-6 relative) cannot take it past π r² h by 1e-4.
-                let exact = CYLINDER_VOLUME_MM3;
-                assert!(
-                    m.volume > 0.99 * exact && m.volume < exact * (1.0 + 1e-4),
-                    "{name}: the cylinder's mesh holds {} mm³, not {exact}",
-                    m.volume
-                );
-                mesh_volume = m.volume;
-            }
+            want.push(um([74.0, -6.0, 0.0, 86.0, 6.0, 15.0]));
+            want.sort();
             assert_eq!(shown_boxes(&back), want, "{name} {reader}");
             let v = volume(&mut back);
-            assert!((v - (1000.0 + 2.0 * (4000.0 + 1000.0)) - mesh_volume).abs() < 1e-6, "{name} {reader}: {v}");
+            assert!((v - (1000.0 + 2.0 * (4000.0 + 1000.0) + CYLINDER_VOLUME_MM3)).abs() < 1e-6, "{name} {reader}: {v}");
         }
     }
     // Chosen bodies only.

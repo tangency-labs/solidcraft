@@ -282,7 +282,8 @@ fn case(name: &str) -> Case {
             Expect::Volume(4.0 * (3.0 * 20.0 - 2.0) / (12.0 * det::tan(10f64.to_radians()))),
         ),
         // The same strip leaning in so that its long walls meet just at the far end
-        // (10 tan θ = 1): the far end would pinch to the ridge, so it is refused.
+        // (10 tan θ = 1): it closes there into its ridge with no far cap, the hip
+        // roof at t = 0.1, 4 (60 - 2) / 1.2 = 580 / 3.
         "extrude_draft_ridge_on_far_end" => c(
             Op::Extrude(
                 polygon(&[
@@ -294,6 +295,27 @@ fn case(name: &str) -> Case {
                 Z,
                 10.0,
                 det::atan(0.1f64),
+                DraftCorner::Curvature,
+                true,
+            ),
+            Expect::Volume(580.0 / 3.0),
+        ),
+        // A 30 x 30 square with its corner (30, 30) cut back 1 along both sides, leaning in
+        // 45°: the bevel's wall closes at d = 1 / (2 - √2) = 1 + √2 / 2 (the inset sides
+        // x = y = 30 - d meet on its inset x + y = 59 - d√2) while the square is still open.
+        // To exactly that height the far cap would pinch: refused there (#29957).
+        "extrude_draft_pinch_on_far_end" => c(
+            Op::Extrude(
+                polygon(&[
+                    [0.0, 0.0, 0.0],
+                    [30.0, 0.0, 0.0],
+                    [30.0, 29.0, 0.0],
+                    [29.0, 30.0, 0.0],
+                    [0.0, 30.0, 0.0],
+                ]),
+                Z,
+                1.0 + 0.5 * std::f64::consts::SQRT_2,
+                0.25 * PI,
                 DraftCorner::Curvature,
                 true,
             ),
@@ -824,6 +846,7 @@ cases!(
     extrude_circle_drafted,
     extrude_draft_wall_closes,
     extrude_draft_ridge_on_far_end,
+    extrude_draft_pinch_on_far_end,
     revolve_rectangle_full,
     revolve_rectangle_quarter,
     sweep_circle_straight,
@@ -4469,5 +4492,77 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
     assert!(
         (vol - want).abs() <= 1e-8 * want,
         "volume {vol} != expected {want}"
+    );
+}
+
+/// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
+/// to the axis a full turn must be refused, matching partial turns and never returning a
+/// broken zero-volume body.
+#[test]
+fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
+    rig_fixes();
+    let circle_xy = [Curve::Arc {
+        center: [5.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], PI / 2.0, true).is_err(),
+        "quarter-turn circle in z=0 about Z must be refused"
+    );
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).is_err(),
+        "full-turn capped circle in z=0 about Z must be refused"
+    );
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).is_err(),
+        "full-turn uncapped circle in z=0 about Z must be refused"
+    );
+
+    let square_xy = [
+        Curve::Line {
+            start: [4.0, -1.0, 0.0],
+            end: [6.0, -1.0, 0.0],
+        },
+        Curve::Line {
+            start: [6.0, -1.0, 0.0],
+            end: [6.0, 1.0, 0.0],
+        },
+        Curve::Line {
+            start: [6.0, 1.0, 0.0],
+            end: [4.0, 1.0, 0.0],
+        },
+        Curve::Line {
+            start: [4.0, 1.0, 0.0],
+            end: [4.0, -1.0, 0.0],
+        },
+    ];
+    assert!(
+        revolve(&square_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).is_err(),
+        "full-turn square in z=0 about Z must be refused"
+    );
+
+    // Positive control: same circle in XZ plane revolves cleanly into a torus.
+    let circle_xz = [Curve::Arc {
+        center: [5.0, 0.0, 0.0],
+        axis: [0.0, 1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let torus = revolve(&circle_xz, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .expect("torus circle in XZ about Z must succeed");
+    let report = torus.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "torus check failed: {}", report.text);
+    assert!(torus.is_manifold_solid().unwrap());
+    let vol = torus.volume(1e-8).unwrap();
+    let want = 2.0 * PI * PI * 5.0;
+    assert!(
+        (vol - want).abs() <= 1e-6 * want,
+        "torus volume {vol} != expected {want}"
     );
 }

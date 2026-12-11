@@ -129,7 +129,7 @@ use crate::geom::vector2d::Vec2;
 use crate::geom::vector3d::sqrt as sm_sqrt;
 use crate::kernel::{Kernel, Tolerances};
 use crate::math::{
-    max2, max3, max4, rad_to_deg, Vec3, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_RAD, EFF_ZERO_SQ,
+    max2, max3, max4, min2, rad_to_deg, Vec3, EFF_ZERO, EFF_ZERO_PARAM, EFF_ZERO_RAD, EFF_ZERO_SQ,
     EFF_ZERO_SQRT, PI,
 };
 use crate::nurbs::math::gamma;
@@ -476,6 +476,29 @@ pub fn context_xsect_tol_3d(k: &Kernel, ctx: Option<&Context>, small: SmallTopoT
 #[must_use]
 pub fn xsect_tol_3d_from_zones(k: &Kernel, zone1: f64, zone2: f64) -> f64 {
     xsect_tol3d(k, zone1 + zone2)
+}
+
+/// The bound a construction certifies for the distance between two stored entities that
+/// both stand for the same exact entity (validity §8): each is within its own zone
+/// tolerance of the exact one, so their distance is at most the sum. The imprint and the
+/// boolean's tolerance update may write a tolerance at most this; a measured gap above it
+/// refutes one of the two certificates and is a refusal, never a larger tolerance. The
+/// literal `δ + ε₁ + ε₂` of the rule replaces the sum when a construction carries its δ;
+/// the sum is the bound its inputs prove today ([`xsect_tol_3d_from_zones`] rounds it).
+#[must_use]
+pub fn constructed_gap_bound(k: &Kernel, zone1: f64, zone2: f64) -> f64 {
+    xsect_tol_3d_from_zones(k, zone1, zone2)
+}
+
+/// Whether `gap` is past `bound`: larger than it, or a value with no finite certificate
+/// (a NaN gap or bound). Equality is within, as the bound includes its edge. An infinite
+/// bound is no refusal (imported data has no certificate to check against).
+#[must_use]
+pub fn gap_past_bound(gap: f64, bound: f64) -> bool {
+    if gap.is_nan() || bound.is_nan() {
+        return true;
+    }
+    gap > bound
 }
 
 /// The tolerance up to which two circles or parallel cylinders, or a circle and a line in
@@ -1944,6 +1967,57 @@ pub fn update_object_tolerance(
     this_tol: f64,
     check_gaps: bool,
 ) -> Result<()> {
+    update_object_tolerance_impl(k, b, topo, this_gap, this_tol, check_gaps, None)
+}
+
+/// [`update_object_tolerance`] for a construction that knows the other entity of the
+/// measured gap: the object grows only to `max(current, this_tol) + neighbour_tol`, the
+/// bound validity §8 certifies for two entities that stand for the same exact one, and a
+/// gap past it is refused ([`GeomFailure::ToleranceGrowthPastBound`]). Imported data (the
+/// stitch, the healer) keeps [`update_object_tolerance`]'s unbounded growth: there the gap
+/// is the data's own error, not a false certificate.
+///
+/// # Errors
+///
+/// Those of [`update_object_tolerance`], and [`GeomFailure::ToleranceGrowthPastBound`].
+pub fn update_object_tolerance_within(
+    k: &Kernel,
+    b: &mut Brep,
+    topo: Option<TopologyToUpdate>,
+    this_gap: f64,
+    this_tol: f64,
+    check_gaps: bool,
+    neighbour_tol: f64,
+) -> Result<()> {
+    update_object_tolerance_impl(
+        k,
+        b,
+        topo,
+        this_gap,
+        this_tol,
+        check_gaps,
+        Some(neighbour_tol),
+    )
+}
+
+/// The current tolerance of `topo`.
+fn topology_tolerance(b: &Brep, topo: TopologyToUpdate) -> Result<f64> {
+    match topo {
+        TopologyToUpdate::Vertex(v) => crate::topology::vertex::tolerance(b, v),
+        TopologyToUpdate::Edge(e) => crate::topology::edge::tolerance(b, e),
+        TopologyToUpdate::Face(f) => crate::topology::face::p2::tolerance(b, f),
+    }
+}
+
+fn update_object_tolerance_impl(
+    k: &Kernel,
+    b: &mut Brep,
+    topo: Option<TopologyToUpdate>,
+    this_gap: f64,
+    this_tol: f64,
+    check_gaps: bool,
+    neighbour_tol: Option<f64>,
+) -> Result<()> {
     // SM_ASSERT_TOL(dThisTol) only reports
 
     // no work - no target object
@@ -1951,7 +2025,7 @@ pub fn update_object_tolerance(
         return Ok(());
     };
 
-    let tol_to_use = max2(1.001 * this_gap, this_tol); // cbiTolProj: some places do 2*.
+    let mut tol_to_use = max2(1.001 * this_gap, this_tol); // cbiTolProj: some places do 2*.
 
     // If both input gap and tol are zero, there's nothing to do.
     if tol_to_use < EFF_ZERO {
@@ -1961,6 +2035,26 @@ pub fn update_object_tolerance(
                 tolerance: tol_to_use,
             },
         ));
+    }
+
+    // Validity §8: a construction grows an object only to the bound its inputs certify,
+    // the object's own (or inherited) tolerance plus the other entity's. A gap past it
+    // refutes one of the two certificates; covering it would make the body claim a wrong
+    // construction. Within the bound the object grows no further than it: the sum is the
+    // largest tolerance the two inputs prove, so a measured gap never sets one beyond it.
+    if let Some(neighbour) = neighbour_tol {
+        let current = topology_tolerance(b, topo)?;
+        let bound = max2(current, this_tol) + neighbour;
+        if gap_past_bound(this_gap, bound) {
+            return Err(SolidError::geom(
+                OP_UPDATE,
+                GeomFailure::ToleranceGrowthPastBound {
+                    needed: this_gap,
+                    bound,
+                },
+            ));
+        }
+        tol_to_use = min2(tol_to_use, bound);
     }
 
     match topo {
@@ -1990,7 +2084,31 @@ pub fn update_object_tolerance(
 
                     // Note, SmBrep::UpdateAndValidateTolerances() checks against tol/2,
                     // so have to double the gap (plus a little).
-                    let new_tol = 2.001 * gap_length;
+                    let mut new_tol = 2.001 * gap_length;
+
+                    // Validity §8: a cached gap past the two objects' tolerances refutes
+                    // one of them; within their sum the neighbour grows no further than it.
+                    if neighbour_tol.is_some() {
+                        let current = topology_tolerance(b, topo)?;
+                        let neighbour = match gap.edge(b, 0)? {
+                            Some(e) => crate::topology::edge::tolerance(b, e)?,
+                            None => match gap.face(b)? {
+                                Some(f) => crate::topology::face::p2::tolerance(b, f)?,
+                                None => f64::INFINITY,
+                            },
+                        };
+                        let bound = current + neighbour;
+                        if gap_past_bound(gap_length, bound) {
+                            return Err(SolidError::geom(
+                                OP_UPDATE,
+                                GeomFailure::ToleranceGrowthPastBound {
+                                    needed: gap_length,
+                                    bound,
+                                },
+                            ));
+                        }
+                        new_tol = min2(new_tol, bound);
+                    }
                     if let Some(e) = gap.edge(b, 0)? {
                         crate::topology::edge::set_tolerance(
                             b,
@@ -2015,24 +2133,27 @@ pub fn update_object_tolerance(
             crate::topology::edge::set_tolerance(b, e, zone_tol3d(k, tol_to_use), true, true)?; // TRUE: update only if larger.
 
             // We have to update lower-dimensional topology.  [cbiTolProj]
-            // (the nested statuses are ignored upstream)
+            // (the nested statuses are ignored upstream; they inherit the capped
+            // tolerance, not the gap's 1.001 margin past it)
             let vtx = crate::topology::edge::start_vertex(b, e)?;
-            ignore_soft(update_object_tolerance(
+            ignore_soft(update_object_tolerance_impl(
                 k,
                 b,
                 vtx.map(TopologyToUpdate::Vertex),
-                this_gap,
-                this_tol,
+                0.0,
+                tol_to_use,
                 false,
+                None,
             ))?;
             let vtx = crate::topology::edge::other_vertex(b, e, vtx)?;
-            ignore_soft(update_object_tolerance(
+            ignore_soft(update_object_tolerance_impl(
                 k,
                 b,
                 vtx.map(TopologyToUpdate::Vertex),
-                this_gap,
-                this_tol,
+                0.0,
+                tol_to_use,
                 false,
+                None,
             ))?;
 
             if check_gaps {
@@ -2048,14 +2169,28 @@ pub fn update_object_tolerance(
                     let gap_length = gap.length();
 
                     if let Some(f) = gap.face(b)? {
-                        if crate::topology::face::p2::tolerance(b, f)? < gap_length - EFF_ZERO {
-                            face_set_tolerance(
-                                b,
-                                f,
-                                zone_tol3d(k, 2.001 * gap_length),
-                                true,
-                                true,
-                            )?;
+                        let face_tol = crate::topology::face::p2::tolerance(b, f)?;
+                        // Note, SmBrep::UpdateAndValidateTolerances() checks against tol/2,
+                        // so have to double the gap (plus a little).
+                        let mut new_tol = 2.001 * gap_length;
+                        // Validity §8: a cached gap past the two objects' tolerances
+                        // refutes one of them; within their sum the face grows no further.
+                        if neighbour_tol.is_some() {
+                            let current = topology_tolerance(b, topo)?;
+                            let bound = current + face_tol;
+                            if gap_past_bound(gap_length, bound) {
+                                return Err(SolidError::geom(
+                                    OP_UPDATE,
+                                    GeomFailure::ToleranceGrowthPastBound {
+                                        needed: gap_length,
+                                        bound,
+                                    },
+                                ));
+                            }
+                            new_tol = min2(new_tol, bound);
+                        }
+                        if face_tol < gap_length - EFF_ZERO {
+                            face_set_tolerance(b, f, zone_tol3d(k, new_tol), true, true)?;
                         }
                     }
                 }
@@ -2070,20 +2205,47 @@ pub fn update_object_tolerance(
 
             // We have to update lower-dimensional topology.  [cbiTolProj]
             // Edges are sufficient, as they will take care of their vertices (just above).
+            // They inherit the capped tolerance, not the gap's 1.001 margin past it.
             let edges = face_edges(b, f)?;
             for e in edges {
                 // (the status is ignored upstream)
-                ignore_soft(update_object_tolerance(
+                ignore_soft(update_object_tolerance_impl(
                     k,
                     b,
                     Some(TopologyToUpdate::Edge(e)),
-                    this_gap,
-                    this_tol,
+                    0.0,
+                    tol_to_use,
                     false,
+                    None,
                 ))?;
             }
         }
     } // end switch
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tolerance_growth_tests {
+    use super::*;
+
+    #[test]
+    fn a_bound_is_the_two_tolerances_summed() {
+        let k = Kernel::default();
+        assert_eq!(constructed_gap_bound(&k, 1.0e-7, 2.0e-7), 3.0e-7);
+        assert_eq!(constructed_gap_bound(&k, 0.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn a_gap_is_past_only_above_the_bound_or_without_a_certificate() {
+        assert!(!gap_past_bound(0.5, 1.0));
+        // the bound includes its edge
+        assert!(!gap_past_bound(1.0, 1.0));
+        assert!(gap_past_bound(1.000_000_1, 1.0));
+        // a NaN gap or bound has no certificate to be within
+        assert!(gap_past_bound(f64::NAN, 1.0));
+        assert!(gap_past_bound(1.0, f64::NAN));
+        // an infinite bound is no refusal: imported data has no certificate to check
+        assert!(!gap_past_bound(1.0, f64::INFINITY));
+    }
 }

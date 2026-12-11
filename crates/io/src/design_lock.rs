@@ -29,7 +29,7 @@ pub const STALE_SECS: u64 = 3 * REFRESH_SECS;
 const MAX_LOCK_BYTES: u64 = 4096;
 
 /// A file's size and modification time, with a digest when its contents are known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
     pub len: u64,
     /// Nanoseconds since the Unix epoch (`None` where the file system keeps no time).

@@ -966,6 +966,18 @@ fn a_closed_patch_started_elsewhere_is_the_same_surface_a_period_on() {
     assert!(reseam::reseamed(&half_cylinder(), 0, 1.0).is_none());
 }
 
+/// A start a rounding off an interior knot is that knot: no second knot is raised beside it.
+#[test]
+fn a_patch_started_a_rounding_off_a_knot_starts_on_it() {
+    let s = whole_cylinder();
+    let on = reseam::reseamed(&s, 0, 2.0).expect("started on the knot");
+    for at in [2.0 - 4e-16, 2.0 + 4e-16] {
+        let near = reseam::reseamed(&s, 0, at).expect("started by the knot");
+        assert_eq!(knot_range(&near), knot_range(&on), "{at}");
+        assert_eq!(format!("{near:?}"), format!("{on:?}"), "{at}");
+    }
+}
+
 /// The seam goes in the middle of the widest gap a face's boundary leaves round the closed
 /// direction, the gap across the old seam counted; none where that gap already holds the seam.
 #[test]
