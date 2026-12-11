@@ -51,16 +51,9 @@ pub fn holes(s: &Session, d: &Drawing, view: u64) -> Vec<(u64, u32, String)> {
     let mut seen: Vec<(u64, u32)> = Vec::new();
     match resolved.flat {
         Some(of) => {
-            let Ok(reply) = crate::cmd::flat_reply(s, Some(&of.body), "drawing.hardware_callout.add") else { return Vec::new() };
-            let all = reply.get("hardware").and_then(|h| h.as_array()).into_iter().flatten();
-            for h in all {
-                let (Some(feature), Some(copy)) =
-                    (h.get("feature").and_then(serde_json::Value::as_u64), h.get("copy").and_then(serde_json::Value::as_u64))
-                else {
-                    continue;
-                };
-                seen.push((feature, u32::try_from(copy).unwrap_or(u32::MAX)));
-            }
+            // The holes the flat pattern lists, read without working out the whole flat on every frame.
+            let Ok(hardware) = crate::cmd::flat_hardware(s, Some(&of.body), "drawing.hardware_callout.add") else { return Vec::new() };
+            seen = hardware;
         }
         None => {
             // A feature's holes are numbered in the sheet that has them first, as `hardware_callout::read` does.

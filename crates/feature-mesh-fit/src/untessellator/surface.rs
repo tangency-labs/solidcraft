@@ -1,6 +1,7 @@
 //! The analytic surfaces and their distance and normal at a point (regionGrow.surfaceEval).
 
 use super::geom::*;
+use cad_geom::det::DetMath;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Kind {
@@ -79,7 +80,7 @@ impl Surface {
                 let d = sub(q, apex);
                 let z = dot(d, axis);
                 let r = sub(d, scale(axis, z));
-                norm(r) * half_angle.cos() - z * half_angle.sin()
+                norm(r) * half_angle.det_cos() - z * half_angle.det_sin()
             }
             Surface::Sphere { center, radius } => norm(sub(q, center)) - radius,
             Surface::Torus { axis, center, major, minor } => norm(sub(q, tube_centre(q, axis, center, major))) - minor,
@@ -100,7 +101,7 @@ impl Surface {
                     return axis;
                 }
                 let u = scale(r, 1.0 / rn);
-                normalize(sub(scale(u, half_angle.cos()), scale(axis, half_angle.sin())))
+                normalize(sub(scale(u, half_angle.det_cos()), scale(axis, half_angle.det_sin())))
             }
             Surface::Sphere { center, .. } => normalize(sub(q, center)),
             Surface::Torus { axis, center, major, .. } => {

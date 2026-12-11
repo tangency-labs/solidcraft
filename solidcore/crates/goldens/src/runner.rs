@@ -58,6 +58,9 @@ pub struct RunOptions {
     /// `--dump-smb`: write the bodies each case measures under this directory
     /// ([`crate::dump`]).
     pub dump_smb: Option<std::path::PathBuf>,
+    /// `--soundness`: measure every body the runners record ([`crate::soundness`]); the
+    /// caller reads what was found with `crate::soundness::take` in its callback.
+    pub soundness: bool,
 }
 
 fn fnv1a64(s: &str) -> u64 {
@@ -125,6 +128,9 @@ pub fn each_rust_output(
         } else {
             false
         };
+        if opts.soundness {
+            crate::soundness::start();
+        }
         let out = guarded(|| unit.run_rust(case));
         if started {
             crate::dump::stop();

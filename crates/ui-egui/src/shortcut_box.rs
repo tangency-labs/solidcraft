@@ -1,6 +1,13 @@
-//! Ribbon-anchored command search. Ranking comes from the registry; document results use
-//! existing feature-edit and parameter commands. JSON mode never starts an interactive tool.
+//! Classic ribbon placement and interaction for the command-search description.
 
+use cad_geom::det::DetMath;
+
+#[cfg(test)]
+use crate::modules::command_search::command_score;
+use crate::modules::command_search::{CommandSearch, SearchResults, TypedResult, edit_distance};
+pub use crate::modules::command_search::{SearchMatch as Row, score, search};
+use crate::ui_intent::{Act, Intent, Module, NodeId, Phase, ValueData};
+use crate::ui_kit::present::command_search::CommandRow;
 use crate::ui_kit::{Container, Surface};
 use egui::{Pos2, Rect, pos2, vec2};
 use serde_json::{Value, json};
@@ -14,7 +21,7 @@ use solidcraft_theme::Tokens;
 /// How many recent commands are kept.
 const RECENT: usize = 12;
 pub(crate) const MAX_QUERY: usize = 4096;
-const MAX_RESULTS: usize = 80;
+pub(crate) const MAX_RESULTS: usize = 80;
 
 #[derive(Default)]
 pub struct ShortcutBox {
@@ -24,14 +31,15 @@ pub struct ShortcutBox {
     index: usize,
     /// What is typed.
     pub text: String,
+    pub(crate) query_revision: u64,
     /// Ask the field for focus on the next frame. Set when the box opens, then cleared.
     /// Requesting focus on every frame restarts the text edit's held key, so a Wayland
     /// repeat never sees the release and the key keeps repeating after the app loses focus (#724).
-    focus: bool,
+    pub(crate) focus: bool,
     /// Most recent first.
     pub recent: Vec<String>,
     pub pinned: Vec<String>,
-    design: Option<(u64, Vec<DesignRow>)>,
+    design: std::cell::RefCell<Option<(u64, u64, Vec<DesignRow>)>>,
     /// Retained paint content while closing; the public query still clears immediately.
     closing_text: String,
     /// The pointer moved while the box was open: only then does a hovered result reveal its
@@ -41,7 +49,7 @@ pub struct ShortcutBox {
     pub reveal: Option<Reveal>,
     /// The commands search leaves out (#9734), worked out at one revision of the design: whether
     /// a command opens a dialog depends on the design and the selection.
-    hidden: Option<(u64, Arc<BTreeSet<&'static str>>)>,
+    pub(crate) hidden: Option<(u64, Arc<BTreeSet<&'static str>>)>,
 }
 
 /// A command the ribbon points out: its button pulses, or its section's drop-down opens on its
@@ -70,13 +78,13 @@ impl Reveal {
         if !animate || !(0.0..REVEAL_PULSE).contains(&t) {
             return if self.preview { 1.0 } else { 0.0 };
         }
-        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).cos()) as f32
+        (0.5 - 0.5 * (t / REVEAL_PULSE * 4.0 * std::f64::consts::PI).det_cos()) as f32
     }
 }
 
 /// Shows the hovered result's place in the ribbon (#7287): its tab, then its button or its
 /// section drop-down row. `None` ends a preview and goes back to the tab the user was on.
-fn preview(app: &mut SolveApp, now: f64, id: Option<&'static str>) {
+pub(crate) fn preview(app: &mut SolveApp, now: f64, id: Option<&'static str>) {
     let Some(id) = id else {
         end_preview(app);
         return;
@@ -102,6 +110,13 @@ fn end_preview(app: &mut SolveApp) {
 }
 
 impl ShortcutBox {
+    pub(crate) fn set_query(&mut self, query: String) {
+        if query != self.text {
+            self.text = query;
+            self.query_revision = self.query_revision.saturating_add(1);
+        }
+    }
+
     pub fn prefs(&self) -> Value {
         json!({ "recent": self.recent, "pinned": self.pinned })
     }
@@ -117,9 +132,10 @@ impl ShortcutBox {
     }
     /// A command was run from the box: it goes to the front of the recent list.
     pub fn used(&mut self, id: &str) {
-        if solidcraft_engine::find_command(id).is_none() {
+        // Kept under the command's own id, however it was typed (`SOLID.Box`).
+        let Some(id) = solidcraft_engine::find_command(id).map(|c| c.id) else {
             return;
-        }
+        };
         self.recent.retain(|r| r != id);
         self.recent.insert(0, id.to_string());
         self.recent.truncate(RECENT);
@@ -131,154 +147,6 @@ impl ShortcutBox {
             self.pinned.push(id.to_string());
         }
     }
-}
-
-/// How well `q` matches `s` (0 = not at all): a prefix beats a word start beats a substring
-/// beats the letters in order with gaps.
-pub fn score(q: &str, s: &str) -> u32 {
-    if q.is_empty() {
-        return 1;
-    }
-    let s = s.to_lowercase();
-    if s.starts_with(q) {
-        return 1000 - s.len().min(500) as u32;
-    }
-    if s.split(|c: char| !c.is_alphanumeric()).any(|w| w.starts_with(q)) {
-        return 800;
-    }
-    if s.contains(q) {
-        return 600;
-    }
-    // Letters in order: fewer gaps score higher.
-    let mut gaps = 0u32;
-    let mut it = s.chars();
-    let mut last_hit = true;
-    for qc in q.chars() {
-        let mut found = false;
-        for c in it.by_ref() {
-            if c == qc {
-                found = true;
-                break;
-            }
-            if last_hit {
-                gaps += 1;
-            }
-            last_hit = false;
-        }
-        if !found {
-            return 0;
-        }
-        last_hit = true;
-    }
-    300u32.saturating_sub(gaps * 20).max(10)
-}
-
-/// Words people look for a command by that its name doesn't hold (file formats, what it is for).
-fn keywords(id: &str) -> &'static str {
-    match id {
-        "file.save_mesh" => "export stl 3mf mesh 3d print printing slicer",
-        "file.export" => "export stl 3mf obj step urdf sdf gazebo mjcf mujoco mesh 3d print",
-        "file.export_step" => "stp cad",
-        "file.export_stl" | "file.export_3mf" => "mesh 3d print printing",
-        "file.export_obj" => "mesh",
-        "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
-        "file.export_sdf" => "gazebo model simulation world texture",
-        "file.export_mjcf" => "mujoco robot simulation",
-        "sketch.constraint.tangent" => "g1 tangency continuity smooth",
-        "sketch.constraint.curvature" => "g2 curvature continuity smooth",
-        "sketch.blend_curve" => "g1 g2 g3 g4 continuity tangent curvature bridge",
-        "solid.fillet" => "g1 g2 continuity curvature blend round",
-        _ => "",
-    }
-}
-
-/// How well `q` matches a command's `keywords`: every word of the query starts a keyword.
-fn keyword_score(q: &str, keywords: &str) -> u32 {
-    if keywords.is_empty() || q.is_empty() {
-        return 0;
-    }
-    let words = || keywords.split_whitespace();
-    if q.split_whitespace().all(|w| words().any(|k| k.starts_with(w))) { 700 } else { 0 }
-}
-
-/// Longer queries need a contiguous match or a close spelling, not just scattered letters.
-fn command_score(q: &str, label: &str) -> u32 {
-    let rank = score(q, label);
-    let len = q.chars().count();
-    if rank >= 500 || len <= 3 {
-        return rank;
-    }
-    if len > 32 {
-        return 0;
-    }
-    let q: Vec<_> = q.chars().collect();
-    if label.split(|c: char| !c.is_alphanumeric()).any(|word| word.chars().count().abs_diff(len) <= 1 && edit_distance(&q, word) == 1) {
-        450
-    } else {
-        0
-    }
-}
-
-/// A row of the box: the command id, its label, its icon, and where it lives on the toolbar
-/// (tab, panel; `None` off the toolbar), in the current language.
-pub type Row = (&'static str, &'static str, &'static str, Option<(&'static str, &'static str)>);
-
-fn available_in_workspace(app: &SolveApp, id: &str) -> bool {
-    if crate::drawing_workspace::active(app) {
-        id.starts_with("drawing.") || matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata")
-    } else {
-        !id.starts_with("drawing.")
-    }
-}
-
-fn can_start(app: &SolveApp, id: &str) -> bool {
-    solidcraft_engine::find_command(id).is_some_and(|c| crate::render_workspace::interactive_command_info(app, c).enabled)
-        || (crate::drawing_workspace::active(app) && crate::drawing_workspace::can_open_options(id))
-}
-
-/// Commands matching `q`, best first. With an empty query, recent commands come first, then
-/// everything by name.
-///
-/// The query matches the label, tab and panel in the current language and in English, and the
-/// id, so a name typed in either language, or an id, finds the command in every language.
-pub fn search(app: &SolveApp, q: &str) -> Vec<Row> {
-    let q = q.trim().to_lowercase();
-    // The window refreshes the left-out commands once per revision (`refresh_hidden`); a caller
-    // without it (a test, the control channel) works them out here.
-    let hidden = match &app.sbox.hidden {
-        Some((revision, hidden)) if *revision == app.session.revision => hidden.clone(),
-        _ => hidden_now(app),
-    };
-    let mut v: Vec<(u32, Row)> = command_specs()
-        .into_iter()
-        .filter(|c| !crate::workspace::AGENT_ONLY.contains(&c.id))
-        .filter(|c| available_in_workspace(app, c.id))
-        // An exact id finds every command, as the box's hint for typing values says (#9734).
-        .filter(|c| c.id == q || !hidden.contains(c.id))
-        .filter_map(|c| {
-            let (home_tab, home_panel) = crate::workspace::destination(c).unwrap_or(("", ""));
-            let info = crate::render_workspace::interactive_command_info(app, c);
-            let (label, tab, panel) = (
-                solidcraft_ui_text::tr_command(c.id, info.label),
-                solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
-                solidcraft_ui_text::tr_label(home_panel),
-            );
-            let place = (!home_tab.is_empty()).then_some((tab, panel));
-            let s = command_score(&q, label)
-                .max(command_score(&q, c.label))
-                .max(command_score(&q, info.label))
-                .max(command_score(&q, c.id) * 9 / 10)
-                .max(keyword_score(&q, keywords(c.id)))
-                .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
-                .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);
-            let recent = app.sbox.recent.iter().position(|r| r == c.id).map_or(0, |i| 2000u32.saturating_sub(i.min(2000) as u32));
-            // Commands that can run now come before those that can't.
-            let usable = if info.enabled { 150 } else { 0 };
-            (s > 0).then_some((s + usable + if q.is_empty() { recent } else { recent / 20 }, (c.id, label, info.icon, place)))
-        })
-        .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.1.cmp(b.1.1)));
-    v.into_iter().map(|(_, row)| row).collect()
 }
 
 /// Whether search lists command `c` (#9734): it has a place in the ribbon, runs with no values,
@@ -294,7 +162,7 @@ pub(crate) fn listed(app: &SolveApp, c: &solidcraft_engine::CommandSpec) -> bool
 }
 
 /// The commands search leaves out now: the ones `listed` refuses.
-fn hidden_now(app: &SolveApp) -> Arc<BTreeSet<&'static str>> {
+pub(crate) fn hidden_now(app: &SolveApp) -> Arc<BTreeSet<&'static str>> {
     Arc::new(command_specs().into_iter().filter(|c| !listed(app, c)).map(|c| c.id).collect())
 }
 
@@ -344,25 +212,29 @@ fn requires(schema: &Value, root: &Value, depth: usize) -> bool {
 }
 
 #[derive(Clone, Debug)]
-enum DesignTarget {
+pub(crate) enum DesignTarget {
     Feature(u64),
     Parameter(String),
 }
 
 #[derive(Clone, Debug)]
-struct DesignRow {
-    label: String,
-    detail: String,
-    icon: &'static str,
-    target: DesignTarget,
+pub(crate) struct DesignRow {
+    pub(crate) label: String,
+    pub(crate) detail: String,
+    pub(crate) icon: &'static str,
+    pub(crate) target: DesignTarget,
 }
 
-fn bounded(text: &str) -> String {
+pub(crate) fn bounded(text: &str) -> String {
     text.chars().take(MAX_QUERY).collect()
 }
 
-fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
-    if app.sbox.design.as_ref().is_none_or(|(revision, _)| *revision != app.session.revision) {
+pub(crate) fn design_rows(app: &SolveApp, query: &str) -> Vec<DesignRow> {
+    if query.trim().is_empty() || crate::drawing_workspace::active(app) {
+        return Vec::new();
+    }
+    let mut cache = app.sbox.design.borrow_mut();
+    if cache.as_ref().is_none_or(|(uid, revision, _)| (*uid, *revision) != (app.session.uid, app.session.revision)) {
         let doc = &app.session.doc;
         let params = doc.param_rows();
         let values: std::collections::BTreeMap<_, _> = params.iter().take(20_000).map(|p| (p.name.as_str(), p)).collect();
@@ -377,7 +249,7 @@ fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
                 .unwrap_or_default();
             rows.push(DesignRow {
                 label: bounded(&feature.name),
-                detail: format!("{} · {value}", tr!("search.feature")),
+                detail: value,
                 icon: crate::timeline::icon_of(&feature.kind),
                 target: DesignTarget::Feature(feature.id),
             });
@@ -385,22 +257,15 @@ fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
         let icon = solidcraft_engine::find_command("parameters.change").map_or("", |c| c.icon);
         for p in params.iter().filter(|p| p.source == "user").take(10_000) {
             let value = p.display_value.or(p.value).filter(|v| v.is_finite()).map_or_else(|| bounded(&p.expression), |v| format!("{v} {}", p.unit));
-            rows.push(DesignRow {
-                label: bounded(&p.name),
-                detail: format!("{} · {value}", tr!("search.parameter")),
-                icon,
-                target: DesignTarget::Parameter(p.name.clone()),
-            });
+            rows.push(DesignRow { label: bounded(&p.name), detail: value, icon, target: DesignTarget::Parameter(p.name.clone()) });
         }
-        app.sbox.design = Some((app.session.revision, rows));
+        *cache = Some((app.session.uid, app.session.revision, rows));
     }
     let q = query.trim().to_lowercase();
-    let mut rows: Vec<_> = app
-        .sbox
-        .design
+    let mut rows: Vec<_> = cache
         .as_ref()
         .into_iter()
-        .flat_map(|(_, rows)| rows)
+        .flat_map(|(_, _, rows)| rows)
         .filter_map(|row| {
             let rank = score(&q, &row.label);
             (rank > 0).then_some((rank, row.clone()))
@@ -411,7 +276,7 @@ fn design_rows(app: &mut SolveApp, query: &str) -> Vec<DesignRow> {
 }
 
 /// Same split, serde parser and error messages as the original command line.
-fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
+pub(crate) fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
     let line = line.trim();
     if !line.contains('{') {
         return None;
@@ -425,23 +290,6 @@ fn typed(line: &str) -> Option<(&str, Result<Value, String>)> {
         serde_json::from_str::<Value>(rest).map_err(|e| tr!("shortcut.json_error", error = &e.to_string()))
     };
     Some((id, result))
-}
-
-/// Bounded Levenshtein distance also handles transposed/missing letters in a no-match query.
-fn edit_distance(q: &[char], label: &str) -> usize {
-    let mut prev: Vec<_> = (0..=q.len()).collect();
-    for (j, ch) in label.to_lowercase().chars().take(128).enumerate() {
-        let mut next = vec![j + 1];
-        for (i, qc) in q.iter().enumerate() {
-            next.push(
-                (prev.get(i).copied().unwrap_or(128) + usize::from(ch != *qc))
-                    .min(prev.get(i + 1).copied().unwrap_or(128) + 1)
-                    .min(next.last().copied().unwrap_or(128) + 1),
-            );
-        }
-        prev = next;
-    }
-    prev.last().copied().unwrap_or(128)
 }
 
 fn closest(query: &str) -> Option<&'static str> {
@@ -467,15 +315,15 @@ pub fn open(app: &mut SolveApp, at: Option<Pos2>) {
     app.ui.palette_open = true;
     app.sbox.at = at;
     app.sbox.index = 0;
-    app.sbox.text.clear();
+    app.sbox.set_query(String::new());
     app.sbox.focus = true;
-    app.sbox.design = None;
+    *app.sbox.design.get_mut() = None;
     app.sbox.moved = false;
 }
 
 /// A line typed as `command.id {"param": value}`: the command runs at once with those parameters
 /// (the same entry the bottom command line used to take).
-fn run_typed(app: &mut SolveApp, line: &str) {
+pub(crate) fn run_typed(app: &mut SolveApp, line: &str) {
     if let Some((id, result)) = typed(line) {
         match result {
             Ok(params) => {
@@ -488,11 +336,26 @@ fn run_typed(app: &mut SolveApp, line: &str) {
     close(app);
 }
 
-fn close(app: &mut SolveApp) {
+pub(crate) fn close(app: &mut SolveApp) {
     end_preview(app);
     app.ui.palette_open = false;
     app.sbox.at = None;
-    app.sbox.text.clear();
+    app.sbox.set_query(String::new());
+}
+
+pub(crate) fn activate_command(app: &mut SolveApp, id: &'static str) {
+    app.sbox.used(id);
+    close(app);
+    // A File menu command that needs a path starts as the menu does, with a picker.
+    if let Some(row) = crate::toolbar::file_menu_row(id) {
+        crate::toolbar::run_file_row(app, row);
+    } else {
+        app.start(id);
+    }
+    // The ribbon shows where it was started from: its button or section label pulses.
+    if app.preferences.ribbon_reveal {
+        app.sbox.reveal = Some(Reveal { id, since: app.now, preview: false, back: String::new() });
+    }
 }
 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
@@ -538,8 +401,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let field_size = egui::lerp(closed.size()..=vec2(width, t.control_height + t.space_12), progress);
     let pos = pos2(closed.right() - field_size.x, closed.top());
     let height = (screen.bottom() - pos.y - field_size.y - t.space_8).max(t.space_24 * 4.0);
+    static SEARCH: std::sync::LazyLock<Result<CommandSearch, crate::ui_intent::IdError>> = std::sync::LazyLock::new(CommandSearch::new);
+    let Ok(search) = SEARCH.as_ref() else { return };
+    let sink = app.ui_runtime.post();
+    let mut pending = false;
+    let mut post = |node: &NodeId, act, phase| {
+        pending = true;
+        if let Err(error) = sink.post(Intent { node: node.clone(), instance: search.instance(), act, phase }) {
+            log::warn!("Search intent for {node}: {error}");
+        }
+    };
     let mut query = if open {
-        bounded(&app.sbox.text)
+        let ValueData::Search(query) = search.query_value(app).value else { return };
+        query
     } else if progress > 0.0 {
         app.sbox.closing_text.clone()
     } else {
@@ -555,17 +429,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             i.modifiers.shift,
         )
     });
+    let mut open_field = false;
     let mut picked = None;
     let mut menu = None;
     // The command result under the pointer, when it has a place on the ribbon to show.
     let mut hovered = None;
-    let now = ctx.input(|i| i.time);
     if open && ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO) {
         app.sbox.moved = true;
     }
-    let mut rows = Vec::new();
-    let mut design = Vec::new();
-    let mut mode = None;
+    let mut results = SearchResults::default();
     // Closed, the field is part of the ribbon and belongs under the system windows the rest of
     // the ribbon goes under (Preferences, say); open, its sheet floats over everything. The
     // folded ribbon's panels, open over the view (#10112), keep it on top of them too.
@@ -604,7 +476,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                         if field.clicked()
                             || ui.interact(Rect::from_min_size(pos, field_size), ui.scope_id().with("search_open"), egui::Sense::click()).clicked()
                         {
-                            app.start("ui.palette");
+                            open_field = true;
                             ctx.request_repaint();
                         }
                         return;
@@ -612,25 +484,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     if field.changed() {
                         app.sbox.index = 0;
                     }
-                    mode = typed(&query).map(|(id, result)| (id.to_owned(), result));
-                    if mode.is_none() {
+                    if !query.contains('{') {
                         refresh_hidden(app);
-                        rows = search(app, &query)
-                            .into_iter()
-                            .filter(|r| {
-                                !query.trim().is_empty()
-                                    || (app.sbox.recent.is_empty() && app.sbox.pinned.is_empty())
-                                    || app.sbox.recent.iter().chain(&app.sbox.pinned).any(|id| id == r.0)
-                            })
-                            .take(if query.trim().is_empty() {
-                                if app.sbox.recent.is_empty() && app.sbox.pinned.is_empty() { 8 } else { MAX_RESULTS }
-                            } else {
-                                56
-                            })
-                            .collect();
-                        design = if query.trim().is_empty() || crate::drawing_workspace::active(app) { Vec::new() } else { design_rows(app, &query) };
                     }
-                    let enabled: Vec<_> = rows.iter().map(|r| can_start(app, r.0)).chain(design.iter().map(|_| true)).take(MAX_RESULTS).collect();
+                    results = search.results(app, &query);
+                    let SearchResults { commands: rows, design, typed: mode } = &results;
+                    let enabled: Vec<_> = rows
+                        .iter()
+                        .map(|r| CommandRow::from_row(r).is_some_and(|r| r.enabled()))
+                        .chain(design.iter().map(|_| true))
+                        .take(MAX_RESULTS)
+                        .collect();
                     if down || up {
                         let step = if down { 1 } else { enabled.len().saturating_sub(1) };
                         for _ in 0..enabled.len() {
@@ -648,13 +512,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui.add_enabled_ui(open, |ui| {
                         ui_kit::CommandSearch::sheet(ui, field_size.x, progress, mode.is_some(), |ui| {
                             egui::ScrollArea::vertical().max_height((height - t.control_height * 4.0).max(t.control_height)).show(ui, |ui| {
-                                if let Some((id, result)) = &mode {
-                                    let mut row = ui_kit::MenuItem::new(
-                                        "search:run",
-                                        tr!("search.run"),
-                                        solidcraft_engine::find_command(id).map_or("", |c| c.icon),
-                                    );
-                                    row.enabled = result.is_ok();
+                                if let Some(TypedResult { command: id, params: result, row: result_row }) = mode {
+                                    let label = ui_kit::present::resolve(&result_row.label);
+                                    let icon = result_row.icon.as_ref().map_or("", |i| i.0.as_str());
+                                    let mut row = ui_kit::MenuItem::new("search:run", &label, icon);
+                                    row.enabled = result_row.availability == crate::ui_intent::Availability::Enabled;
                                     row.highlighted = true;
                                     let badge = if result.is_ok() { tr!("search.valid") } else { tr!("search.invalid") };
                                     row.shortcut = badge;
@@ -681,42 +543,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                 } else {
                                     let empty = query.trim().is_empty();
                                     let mut last_recent = None;
-                                    for (index, (id, label, icon, place)) in rows.iter().enumerate() {
-                                        let recent = empty && app.sbox.recent.iter().any(|r| r == id);
-                                        if last_recent != Some(recent) {
-                                            let count =
-                                                rows.iter().filter(|r| (empty && app.sbox.recent.iter().any(|id| id == r.0)) == recent).count();
-                                            ui_kit::CommandSearch::heading(ui, if recent { "search.recent" } else { "search.commands" }, count);
-                                            last_recent = Some(recent);
+                                    let recent = |row: &CommandRow<'_>| empty && app.sbox.recent.iter().any(|id| id == row.command);
+                                    for (index, row) in rows.iter().filter_map(CommandRow::from_row).enumerate() {
+                                        let is_recent = recent(&row);
+                                        if last_recent != Some(is_recent) {
+                                            let count = rows.iter().filter_map(CommandRow::from_row).filter(|r| recent(r) == is_recent).count();
+                                            ui_kit::CommandSearch::heading(ui, if is_recent { "search.recent" } else { "search.commands" }, count);
+                                            last_recent = Some(is_recent);
                                         }
-                                        let mut item = ui_kit::MenuItem::new(id, label, *icon);
-                                        item.enabled = enabled.get(index).copied().unwrap_or(false);
-                                        item.highlighted = index == app.sbox.index;
-                                        let shortcut = crate::keymap::display_for(app, id).unwrap_or_default();
-                                        item.shortcut = &shortcut;
-                                        let path = place.map_or_else(|| id.to_string(), |(tab, panel)| format!("{tab} › {panel}"));
-                                        let response = ui
-                                            .scope(|ui| {
-                                                if solidcraft_engine::find_command(id)
-                                                    .is_some_and(|c| !crate::render_workspace::interactive_command_info(app, c).enabled)
-                                                {
-                                                    ui.set_opacity(0.35);
-                                                }
-                                                item.search_row(ui, &query, &path, None)
-                                            })
-                                            .inner;
-                                        crate::scenario::publish_target(&format!("search:command:{id}"), response.rect);
-                                        if item.highlighted && (up || down) {
+                                        let highlighted = index == app.sbox.index;
+                                        let spec = solidcraft_engine::find_command(row.command);
+                                        let dim = !row.enabled()
+                                            || (crate::drawing_workspace::active(app)
+                                                && spec.is_some_and(|c| !crate::render_workspace::interactive_command_info(app, c).enabled));
+                                        let response = row.show(ui, &query, highlighted, dim);
+                                        if highlighted && (up || down) {
                                             ui.scroll_to_rect(response.rect, None);
                                         }
                                         if response.clicked() {
                                             picked = Some(index);
                                         }
-                                        if response.hovered() && place.is_some() {
-                                            hovered = Some(*id);
+                                        if response.hovered() && row.has_ribbon_place() {
+                                            hovered = Some((row.node.id.clone(), row.command.to_owned()));
                                         }
                                         if response.secondary_clicked() {
-                                            menu = Some((response.rect.left_bottom(), (*id).to_owned()));
+                                            menu = Some((response.rect.left_bottom(), row.command.to_owned()));
                                         }
                                     }
                                     if !design.is_empty() {
@@ -724,14 +575,19 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                                     }
                                     for (index, row) in design.iter().enumerate() {
                                         let handle = format!("search:design:{index}");
-                                        let mut item = ui_kit::MenuItem::new(&handle, &row.label, row.icon);
+                                        let label = ui_kit::present::resolve(&row.label);
+                                        let icon = row.icon.as_ref().map_or("", |i| i.0.as_str());
+                                        let mut item = ui_kit::MenuItem::new(&handle, &label, icon);
                                         item.highlighted = app.sbox.index == rows.len() + index;
-                                        let badge = solidcraft_ui_text::tr_by_id(match row.target {
-                                            DesignTarget::Feature(_) => "search.feature",
-                                            DesignTarget::Parameter(_) => "search.parameter",
-                                        });
-                                        item.shortcut = badge;
-                                        let response = item.search_row(ui, &query, &row.detail, Some(ui_kit::SearchBadge::Kind));
+                                        let [detail, kind] = row.cells.as_slice() else { continue };
+                                        let badge = ui_kit::present::resolve(kind);
+                                        item.shortcut = &badge;
+                                        let response = item.search_row(
+                                            ui,
+                                            &query,
+                                            &format!("{badge} · {}", ui_kit::present::resolve(detail)),
+                                            Some(ui_kit::SearchBadge::Kind),
+                                        );
                                         if item.highlighted && (up || down) {
                                             ui.scroll_to_rect(response.rect, None);
                                         }
@@ -768,75 +624,86 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             });
         });
     if !open {
+        if open_field {
+            post(&search.query, Act::Focus, Phase::Commit);
+            app.apply_module_intents(ctx);
+        }
+        app.record_search(ctx, search, results, open_field);
         return;
     }
-    preview(app, now, hovered.filter(|_| app.preferences.ribbon_reveal && app.sbox.moved && menu.is_none()));
+    app.sbox.closing_text = query.clone();
+    let changed = query != app.sbox.text;
+    if changed {
+        post(&search.query, Act::Set(ValueData::Search(query.clone())), Phase::Live);
+    }
+    let previous = app.sbox.reveal.as_ref().filter(|r| r.preview).map(|r| r.id);
+    let hovered = hovered.filter(|_| app.preferences.ribbon_reveal && app.sbox.moved && menu.is_none());
+    let hover_changed = hovered.as_ref().map(|(_, id)| id.as_str()) != previous;
+    if hover_changed {
+        if let Some((node, _)) = hovered {
+            post(&node, Act::Hover(true), Phase::Live);
+        } else {
+            post(search.id().as_node_id(), Act::Hover(false), Phase::Live);
+        }
+    }
+
     if app.sbox.reveal.is_some() {
         ctx.request_repaint();
     }
-    app.sbox.text = query;
-    app.sbox.closing_text = app.sbox.text.clone();
     if let Some((at, id)) = menu {
+        if pending {
+            app.apply_module_intents(ctx);
+        }
         crate::context_menu::open_for(app, at, crate::context_menu::Target::ToolbarCommand { id });
+        app.record_search(ctx, search, results, pending);
         return;
     }
+    let SearchResults { commands: rows, design, typed: mode } = &results;
     if tab && mode.is_none() {
-        if let Some(row) = rows.get(app.sbox.index) {
-            app.sbox.text = row.0.to_owned();
-        } else if let Some(row) = design.get(app.sbox.index.saturating_sub(rows.len())) {
-            app.sbox.text = row.label.clone();
+        let completion = rows
+            .get(app.sbox.index)
+            .and_then(CommandRow::from_row)
+            .map(|row| row.command.to_owned())
+            .or_else(|| design.get(app.sbox.index.saturating_sub(rows.len())).map(|row| ui_kit::present::resolve(&row.label)));
+        if let Some(text) = completion {
+            post(&search.query, Act::Set(ValueData::Search(text)), Phase::Commit);
         }
         app.sbox.focus = true;
     }
+    let mut retain_line = false;
     if enter || picked.is_some() {
-        if mode.is_some() {
-            let line = app.sbox.text.clone();
+        if let Some(mode) = mode {
             // Invalid submissions retain the old error, while the field remains editable.
-            if let Some((_, Err(error))) = &mode {
+            if let Err(error) = &mode.params {
                 app.set_status(error.clone(), true);
-            } else {
-                run_typed(app, &line);
-                if keep {
-                    app.ui.palette_open = true;
-                    app.sbox.at = Some(pos);
-                    app.sbox.text = line;
-                    app.sbox.focus = true;
-                }
+            } else if let Some(run) = mode.row.actions.first() {
+                post(&run.id, Act::Activate, Phase::Commit);
+                retain_line = keep;
             }
         } else {
             let index = picked.unwrap_or(app.sbox.index);
-            if let Some((id, ..)) = rows.get(index).filter(|r| can_start(app, r.0)) {
-                app.sbox.used(id);
-                close(app);
-                // A File menu command that needs a path starts as the menu does, with a picker.
-                if let Some(row) = crate::toolbar::file_menu_row(id) {
-                    crate::toolbar::run_file_row(app, row);
-                } else {
-                    app.start(id);
-                }
-                // The ribbon shows where it was started from: its button or section label pulses.
-                if app.preferences.ribbon_reveal {
-                    app.sbox.reveal = Some(Reveal { id, since: now, preview: false, back: String::new() });
-                }
-            } else if let Some(row) = design.get(index.saturating_sub(rows.len())).filter(|_| index >= rows.len()) {
-                let target = row.target.clone();
-                close(app);
-                match target {
-                    DesignTarget::Feature(id) => app.edit_feature(id),
-                    DesignTarget::Parameter(name) => {
-                        app.start("parameters.change");
-                        if let Some(dialog) = &mut app.params {
-                            dialog.filter = name;
-                        }
-                    }
-                }
+            if let Some(row) = rows.get(index).and_then(CommandRow::from_row).filter(|r| r.enabled()) {
+                post(&row.node.id, Act::Activate, Phase::Commit);
+            } else if let Some(run) = index.checked_sub(rows.len()).and_then(|i| design.get(i)).and_then(|row| row.actions.first()) {
+                post(&run.id, Act::Activate, Phase::Commit);
             }
         }
     }
     let outside = ctx.input(|i| i.pointer.any_pressed()) && !response.response.contains_pointer();
     if esc || outside {
-        close(app);
+        post(search.id().as_node_id(), Act::Dismiss, Phase::Commit);
+        retain_line = false;
     }
+    if pending {
+        app.apply_module_intents(ctx);
+    }
+    if retain_line && !app.ui.palette_open {
+        app.ui.palette_open = true;
+        app.sbox.at = Some(pos);
+        app.sbox.set_query(query);
+        app.sbox.focus = true;
+    }
+    app.record_search(ctx, search, results, pending);
     if app.ui.palette_open != open {
         ctx.request_repaint();
     }
@@ -862,7 +729,7 @@ mod tests {
             ("comment parameter", "parameters.comment"),
             ("activate configuration", "config.activate"),
         ] {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
             assert!(!ids(&search(&app, query)).contains(&id), "{query:?} must not offer {id}");
             assert_eq!(ids(&search(&app, id)).first(), Some(&id), "typing the id {id} finds it first");
         }
@@ -916,7 +783,7 @@ mod tests {
         let hidden = hidden_now(&app);
         let mut checked = 0;
         for quoted in body.split('"').skip(1).step_by(2) {
-            if let Some(c) = solidcraft_engine::find_command(quoted) {
+            if let Some(c) = solidcraft_engine_app::find_command(quoted) {
                 checked += 1;
                 assert!(!hidden.contains(c.id), "start handles {} by name, but search leaves it out", c.id);
             }
@@ -940,6 +807,24 @@ mod tests {
             assert!(ids(&search(&app, query)).contains(&id), "{query:?} still offers {id}");
             assert!(crate::toolbar::file_menu_row(id).is_some(), "{id} starts through the File menu");
         }
+    }
+
+    /// Installed Slicers only answers with what it found: picked from search, it says so in the
+    /// status line instead of doing nothing visible (#29524).
+    #[test]
+    fn installed_slicers_picked_from_search_shows_what_it_found() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert!(ids(&search(&app, "installed slicers")).contains(&"file.slicers"));
+        activate_command(&mut app, "file.slicers");
+        let (text, _, error) = app.status.clone().expect("picking Installed Slicers shows a status line");
+        assert!(!error, "{text}");
+        let found = app.session.execute("file.slicers", &json!({})).expect("file.slicers runs");
+        assert_eq!(text, app.slicers_found_status(&found));
+        // The text for each answer, with slicers made up: the machine running the test may have none.
+        assert_eq!(app.slicers_found_status(&json!({"slicers": []})), "No slicer found");
+        let two =
+            json!({"slicers": [{"id": "prusa", "name": "PrusaSlicer", "program": "/a"}, {"id": "orca", "name": "OrcaSlicer", "program": "/b"}]});
+        assert_eq!(app.slicers_found_status(&two), "Slicers found: PrusaSlicer, OrcaSlicer");
     }
 
     #[test]
@@ -1143,9 +1028,14 @@ mod tests {
         assert!(rows.iter().any(|row| row.0 == "drawing.view.base.planned"));
         assert!(rows.iter().any(|row| row.0 == "assembly.bom"));
         assert!(!rows.iter().any(|row| row.0 == "solid.extrude"));
-        assert!(can_start(&app, "drawing.view.base.planned"), "known options are inspectable");
-        assert!(!can_start(&app, "drawing.view.section.planned"), "uncertain tools cannot start");
-        assert!(!solidcraft_engine::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
+        let module = CommandSearch::new().unwrap();
+        let enabled = |id| {
+            let results = module.results(&app, id);
+            results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
+        };
+        assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
+        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 
     #[test]
@@ -1154,7 +1044,7 @@ mod tests {
         for q in ["solve", "sketch.solve", ""] {
             assert!(!search(&app, q).iter().any(|x| x.0 == "sketch.solve"), "{q:?}");
         }
-        assert!(solidcraft_engine::find_command("sketch.solve").is_some(), "agents and MCP keep it");
+        assert!(solidcraft_engine_app::find_command("sketch.solve").is_some(), "agents and MCP keep it");
     }
 
     /// The box shows each command's label and place in the current language, and finds a name
@@ -1177,7 +1067,7 @@ mod tests {
         for (id, tab, panel) in
             [("solid.extrude", "MODEL", "CREATE"), ("inspect.draft", "INSPECT", "CHECK"), ("sketch.constraint.parallel", "SKETCH", "CONSTRAIN")]
         {
-            let c = solidcraft_engine::find_command(id).unwrap();
+            let c = solidcraft_engine_app::find_command(id).unwrap();
             let label = ja.label(c.label);
             let place = Some((ja.label(tab), ja.label(panel)));
             for query in [label, c.label, id, ja.label(tab), tab, ja.label(panel), panel] {
@@ -1211,6 +1101,20 @@ mod tests {
         assert_eq!(app.session.doc.features.len(), before + 1);
     }
 
+    /// A command id typed in another case runs the command, and the recent list keeps it under its
+    /// own id, once: an empty search lists it first, as when it was typed as it is spelled.
+    #[test]
+    fn a_line_typed_in_another_case_is_recent_under_the_command_id() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let before = app.session.doc.features.len();
+        app.sbox.used("solid.box");
+        app.sbox.used("solid.shell");
+        run_typed(&mut app, r#"SOLID.Box {"length": 10, "width": 10, "height": 10}"#);
+        assert_eq!(app.session.doc.features.len(), before + 1, "{:?}", app.status);
+        assert_eq!(app.sbox.recent, ["solid.box", "solid.shell"]);
+        assert_eq!(search(&app, "").first().map(|row| row.0), Some("solid.box"));
+    }
+
     #[test]
     fn typing_json_in_the_open_box_and_pressing_enter_runs_it() {
         let mut h = crate::scenario::Harness::new();
@@ -1226,6 +1130,7 @@ mod tests {
     }
     #[test]
     fn command_mode_preserves_parser_and_keeps_invalid_input_editable() {
+        solidcraft_engine_app::install();
         crate::i18n::install();
         assert!(typed("solid.box").is_none());
         assert_eq!(typed(r#"solid.box {"length":10}"#).unwrap().1.unwrap(), json!({"length":10}));
@@ -1269,7 +1174,7 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length":6,"width":6,"height":6})).unwrap();
         h.app.run("parameters.add", json!({"name":"box_width", "expression":"6 mm"})).unwrap();
-        let rows = design_rows(&mut h.app, "box");
+        let rows = design_rows(&h.app, "box");
         assert_eq!(rows.len(), 2, "{rows:?}");
         assert!(rows.iter().any(|r| matches!(r.target, DesignTarget::Feature(_)) && r.detail.contains("6 mm")));
         assert!(rows.iter().any(|r| matches!(r.target, DesignTarget::Parameter(_)) && r.detail.contains("6 mm")));
@@ -1307,7 +1212,45 @@ mod tests {
     }
 
     #[test]
+    fn command_search_collection_keeps_the_ranked_commands() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let module = CommandSearch::new().unwrap();
+        let mut rt = std::mem::take(&mut app.ui_runtime);
+        let mut host = crate::ui_intent::TestHost::default();
+        rt.visible.insert(module.id().clone());
+        let results_id = NodeId::new("search/results").unwrap();
+        app.sbox.used("view.grid");
+        app.sbox.used("view.home");
+        app.sbox.used("view.fit");
+        for (query, first) in [("", "view.fit"), ("extr", "solid.extrude"), ("solid.fil", "solid.fillet"), ("parameters.rename", "parameters.rename")]
+        {
+            host.queue(Intent {
+                node: module.query.clone(),
+                instance: module.instance(),
+                act: Act::Set(ValueData::Search(query.into())),
+                phase: Phase::Live,
+            });
+            let report = rt.frame(&mut app, &mut host);
+            assert_eq!(report.handled, 1, "{report:?}");
+            let crate::ui_intent::NodeKind::Collection(results) = &host.find(&results_id).unwrap().kind else { panic!("results collection") };
+            let commands: Vec<_> = results.window.rows.iter().map(|row| CommandRow::from_row(row).unwrap().command).collect();
+            let expected: Vec<_> = search(&app, query)
+                .into_iter()
+                .filter(|r| !query.is_empty() || app.sbox.recent.iter().any(|id| id == r.0))
+                .take(56)
+                .map(|r| r.0)
+                .collect();
+            if query.is_empty() {
+                assert_eq!(commands, ["view.fit", "view.home", "view.grid"]);
+            }
+            assert_eq!(commands.first(), Some(&first), "{query}");
+            assert_eq!(commands, expected, "{query}");
+        }
+    }
+
+    #[test]
     fn command_search_rejects_weak_matches_and_unrelated_suggestions() {
+        solidcraft_engine_app::install();
         assert_eq!(command_score("fillet", "Delete Settings Profile"), 0);
         assert_eq!(command_score("mesure", "Remove Surface Binding"), 0);
         assert!(command_score("mesure", "Measure") > 0);

@@ -861,7 +861,9 @@ pub fn scene_geometry(scene: &Scene) -> GpuScene {
             });
             for ((k, p), value) in t.iter().zip([a, b, c]).zip(values.map_or([None; 3], |v| v.map(Some))) {
                 let n = mesh.normals.get(*k as usize).copied().filter(|n| n.is_finite() && n.len() > 0.5).unwrap_or(flat);
+                // A closed see-through body's cut is capped as a solid one's (#20870).
                 match value {
+                    _ if m.glass() && m.closed && !scene.clip.is_empty() => sc.closed_glass_tri(p.to_f32(), n.to_f32(), col, value),
                     Some(value) if m.glass() => sc.glass_tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) if m.closed => sc.tri_value(p.to_f32(), n.to_f32(), col, value),
                     Some(value) => sc.open_tri_value(p.to_f32(), n.to_f32(), col, value),
@@ -933,7 +935,7 @@ fn read_back(answer: &std::sync::mpsc::Receiver<std::result::Result<(), wgpu::Bu
 
 /// The background gradient: the viewport's top colour at the top, its bottom one at the bottom,
 /// mixed in sRGB as the window paints it.
-const BACKGROUND_SHADER: &str = r#"
+pub(crate) const BACKGROUND_SHADER: &str = r#"
 struct O { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
 @vertex
 fn vs(@location(0) p: vec2<f32>, @location(1) c: vec4<f32>) -> O {
@@ -1015,7 +1017,7 @@ fn background_pipeline(device: &wgpu::Device, samples: u32, depth: wgpu::Texture
 mod tests {
     use super::*;
     use crate::view::{TRI_COLOR_AT, TRI_SIZE};
-    use solidcore_tess::Mesh;
+    use cad_mesh::Mesh;
     use std::sync::Arc;
 
     /// One triangle facing the camera.

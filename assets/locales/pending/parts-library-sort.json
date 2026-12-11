@@ -38,8 +38,8 @@
     "parts_library.sort": "الترتيب حسب",
     "parts_library.sort_name_ascending": "الاسم أ–ي",
     "parts_library.sort_name_descending": "الاسم ي–أ",
-    "parts_library.sort_modified_descending": "تاريخ التعديل، الأحدث أولاً",
-    "parts_library.sort_modified_ascending": "تاريخ التعديل، الأقدم أولاً"
+    "parts_library.sort_modified_descending": "تاريخ التعديل، الأحدث أولًا",
+    "parts_library.sort_modified_ascending": "تاريخ التعديل، الأقدم أولًا"
   },
   "he": {
     "parts_library.sort": "מיון לפי",

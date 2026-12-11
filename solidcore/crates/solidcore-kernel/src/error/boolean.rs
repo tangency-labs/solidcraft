@@ -344,19 +344,22 @@ pub enum BooleanFailure {
         /// The code.
         code: i64,
     },
-    /// An imprint tolerance would cover the edge's certified full length (invariant 7),
-    /// or, in a two-B-rep boolean, an intersection curve classified along an edge lies
-    /// so far from it that covering the gap would give the edge a tolerance at or past
-    /// [`crate::geom::tol::LARGE_SMALL_SIZE_RATIO`] times the result's body tolerance, the edge
-    /// tolerance pointer test 59 refuses (`docs/validity-and-tolerances.md` §5.1). The curve does
-    /// not run along the edge; growing the edge would close the intersection loop there across a
-    /// gap and classify faces across it, so the merge is refused instead. The values stay in
-    /// the fields; the message carries none, and is the one [`Self::LOOP_LEFT_OPEN`] of both
-    /// refusals of an open loop, so it reads the same on every platform. Class `failed`.
+    /// An imprint's measured gap, or a tolerance its merge would write, is past the bound the
+    /// construction certifies. An intersection curve classified along an edge or a face imprint
+    /// stands for the same exact intersection as the edge or the surface it is merged into, so
+    /// their distance is at most the sum of their tolerances; a gap past it refutes one of the
+    /// two certificates, and covering it would close the intersection loop across the gap and
+    /// classify faces across it. A tolerance that would cover the edge's certified full length
+    /// is refused for the same reason ([`crate::curve::length_bound::proved_length_at_most`],
+    /// invariant 7). The construction is wrong, so the imprint is refused
+    /// (`docs/validity-and-tolerances.md` §8, §9). The values stay in the fields; the message
+    /// carries none, and is the one [`Self::LOOP_LEFT_OPEN`] of both refusals of an open loop,
+    /// so it reads the same on every platform. Class `failed`.
     EdgeMergeOverreaches {
-        /// The tolerance covering the gap would need.
+        /// The measured gap, or the tolerance covering it, that is past the bound.
         needed: f64,
-        /// The check's limit it reaches, or a certified upper bound on the covered length.
+        /// The certified bound it is past: the two entities' tolerances summed, or a certified
+        /// upper bound on the edge's covered length.
         limit: f64,
     },
     /// The intersection loop is left open, and a face of one operand, classified at one
@@ -376,6 +379,8 @@ pub enum BooleanFailure {
         edge: crate::topology::EdgeId,
         /// Whether the face and edge are the other operand's.
         in_other: bool,
+        /// Whether the merge had deleted every face of the primary B-rep.
+        result_empty: bool,
     },
     /// A shell vertex of one operand classifies to no region of the other: it lies on the
     /// other's boundary (a face, an edge or a vertex) or the classification found nothing.

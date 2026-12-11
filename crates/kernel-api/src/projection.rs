@@ -17,6 +17,14 @@ pub struct ProjectionRefused(pub String);
 
 /// The planar projection of one kernel ([`crate::OpKind::Projection`]).
 pub trait Projections: Backend {
+    /// The budget of one body's big nets: a caller that reads many edges of one body starts its
+    /// `nets` at this and passes it to each read ([`Projections::project_curve_within`]).
+    const NET_WORK: usize;
+
+    /// Whether `curve` is a big net: a spline of so many controls that its reads, and the merges
+    /// of what is read from it, are paid from the body's budget ([`Projections::NET_WORK`]).
+    fn is_big_net(&self, curve: &Curve) -> bool;
+
     /// How `source` stands to `target`: parallel normals, seen edge on, an orientation reversed.
     fn plane_relation(&self, source: &Plane, target: &Plane) -> PlaneRelation;
     /// Points of `source` projected along `target`'s normal into `target`'s coordinates.

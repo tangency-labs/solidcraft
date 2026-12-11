@@ -11,8 +11,7 @@ use super::BlendFailure;
 #[non_exhaustive]
 pub enum WeldGap {
     /// Beads that meet at a vertex in a way their corner is not built for yet (#17916): not two
-    /// beads at an outside corner, beads at a vertex with spans or a shaped end there, faces
-    /// not planar at the vertex, a wall not square to the face both beads lie on, or sections
+    /// beads at an outside corner, faces not planar at the vertex, a wall not square to the face both beads lie on, or sections
     /// that differ at an outside corner; the failure's site names the vertex.
     BeadsMeetAtVertex,
     /// A concave bead (sagitta below 0) on a face where the bound on its sagitta is not proved

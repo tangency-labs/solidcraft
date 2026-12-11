@@ -8,8 +8,8 @@ use crate::{
     selection::{AXES, CURVES, EDGES, PLANAR_FACES, SelInput, items},
     tool_form::Field,
 };
+use cad_values::Vec3;
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
 use solidcraft_engine::{
     Sel, Session,
     doc::{

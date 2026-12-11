@@ -80,6 +80,27 @@ pub(super) fn defer_commit(app: &mut SolveApp) -> bool {
         true
     }
 }
+pub(crate) fn can_undo_insert_point(app: &SolveApp) -> bool {
+    app.session.forms_prototype.is_some() && app.forms_prototype.tools.mode == Mode::Points && app.forms_prototype.pending.is_none() && !empty(app)
+}
+
+pub(crate) fn undo_insert_point(app: &mut SolveApp) -> bool {
+    if !can_undo_insert_point(app) {
+        return false;
+    }
+    let tools = &mut app.forms_prototype.tools;
+    // Unresolved picks follow every resolved point. A deferred Enter belongs to
+    // the old chain and must not apply the shortened one when the fit finishes.
+    tools.curve.commit = false;
+    if tools.curve.clicks.pop_back().is_none() {
+        tools.chain.pop();
+        if tools.chain.is_empty() {
+            tools.curve.chain_source = None;
+        }
+    }
+    true
+}
+
 pub(super) fn empty(app: &SolveApp) -> bool {
     app.forms_prototype.tools.chain.is_empty() && app.forms_prototype.tools.curve.clicks.is_empty()
 }

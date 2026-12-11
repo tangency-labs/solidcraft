@@ -43,8 +43,12 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 /// `radius`. Each surface body is one face. With a solid (`a` or `b`, not both) the solid is left
 /// as it was: the round is built where the ball touches the surface and the solid's picked face,
 /// and only the surface is cut back and sewn to it (or, with `trim` none, the round alone is a
-/// new surface body); the result is not joined to the solid. The two must meet along one seam
-/// (one edge once cut): more than one seam is refused. One undo step.
+/// new surface body); the result is not joined to the solid. Where the kept pieces meet along
+/// more than one seam (a flat sheet across an arched one meets it along two lines), every seam is
+/// rounded, each with its own round, under the same `trim`; if any seam's round does not fit,
+/// nothing is made and the refusal names that seam by a point on it. Each kept piece must be one
+/// face: a surface cut into several pieces is refused with `trim` first or none, and with a solid
+/// under any `trim`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceFilletParams {
@@ -58,8 +62,12 @@ pub struct SurfaceFilletParams {
     /// What is left of the two surfaces. `both` (the default): each is cut back to the round and
     /// sewn to it, one body under `a`'s name (`b`'s body is gone). `first`: only `a` is cut back
     /// and sewn to the round; `b` is left as it was. `none`: neither changes, and the round alone
-    /// is a new surface body. With a solid face, `both` and `first` alike cut back only the
-    /// surface and sew it to the round, under the surface's name (the solid is never cut).
+    /// is a new surface body (where they meet along several seams, one body per seam, in the
+    /// order of the seams; rounds that run into each other, as the halves of a closed seam, are
+    /// one body). With a solid
+    /// face, `both` and `first` alike cut back only the surface and sew it to the round, under the
+    /// surface's name (the solid is never cut). With several seams, `both` and `first` sew every
+    /// round.
     #[serde(default)]
     pub trim: Option<FilletTrimParam>,
     /// Default false. True extends a surface that stops short of the other so that they meet;
@@ -102,8 +110,13 @@ impl<'de> Deserialize<'de> for FilletTrimParam {
 /// faces has its normal, at the middle of the seam on the sewn body, pointing most upward (+Z);
 /// `flip` takes the one pointing most downward (-Z) instead. Each surface body is one face. With
 /// a solid (`a` or `b`, not both) the solid is left as it was, as for `surface.fillet`: only the
-/// surface is cut back and sewn to the bevel (or the bevel alone, with `trim` none). The two must
-/// meet along one seam (one edge once cut): more than one seam is refused. One undo step.
+/// surface is cut back and sewn to the bevel (or the bevel alone, with `trim` none). Where they
+/// meet along more than one seam, every seam is bevelled, each with its own bevel and its
+/// reference surface chosen at that seam's middle, so the reference may be `a` at one seam and
+/// `b` at another; under the same `trim` (with `none`, one body per bevel, as for
+/// `surface.fillet`); if any seam's bevel does not fit, nothing is made and the refusal names
+/// that seam by a point on it. Each kept piece must be one face, as for `surface.fillet`. One
+/// undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct SurfaceChamferParams {
@@ -126,7 +139,9 @@ pub struct SurfaceChamferParams {
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// Default false: the reference surface (for `distance` with `distance2` or `angle`) is the
-    /// face whose normal at the middle of the seam points most upward (+Z). True: the face
+    /// face whose normal at the middle of the seam points most upward (+Z); where there are
+    /// several seams, chosen at each seam on its own, so it may be `a` at one and `b` at
+    /// another. True: the face
     /// pointing most downward (-Z). Where both lean alike, either way takes the same face. No
     /// effect on an equal bevel (`distance` alone). It does not change what `a`, `b` or `trim`
     /// first mean.

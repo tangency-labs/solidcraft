@@ -847,14 +847,14 @@ fn output(values: &[f64]) -> Result<Output, HarnessError> {
 }
 
 fn rust(input: &Inputs) -> Result<Output, HarnessError> {
-    rust_with_fixes(input, &solidcore::kernel::UpstreamFixes::default())
+    rust_with_fixes(input, solidcore::kernel::UpstreamFixes::default())
 }
 
 /// [`rust`] with the opt-in `fixes` on the record's kernel (runner tests only; the gate
 /// runs the default).
 fn rust_with_fixes(
     input: &Inputs,
-    fixes: &solidcore::kernel::UpstreamFixes,
+    fixes: solidcore::kernel::UpstreamFixes,
 ) -> Result<Output, HarnessError> {
     if let Some(example) = input.upstream_case {
         contract::validate_upstream_fixture(example).map_err(|e| HarnessError::new(e.to_string()))?;
@@ -871,7 +871,7 @@ fn rust_with_fixes(
         return Err(HarnessError::new("short executive record"));
     };
     let mut k = crate::runner_kernel();
-    k.fixes = *fixes;
+    k.fixes = fixes;
     k.context.set_doing_boolean(*prior_boolean != 0.0);
     let mut b = solidcore::topology::Brep::new();
     // Apply SmZoneTol3d's default-sentinel/fabs conversion, then write the member.
@@ -1088,10 +1088,10 @@ mod tests {
         let mut fixes = UpstreamFixes::default();
         set(&mut fixes);
         let input = create_fillet_brep_record();
-        let off = rust_with_fixes(&input, &UpstreamFixes::default()).unwrap();
+        let off = rust_with_fixes(&input, UpstreamFixes::default()).unwrap();
         assert_eq!(off.deferred, None);
         assert_eq!(off.ints["status_error_flags"][0], 0, "{off:?}");
-        let on = rust_with_fixes(&input, &fixes).unwrap();
+        let on = rust_with_fixes(&input, fixes).unwrap();
         assert_eq!(on, off);
     }
 

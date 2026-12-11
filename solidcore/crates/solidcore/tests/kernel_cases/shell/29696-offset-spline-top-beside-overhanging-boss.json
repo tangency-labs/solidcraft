@@ -1,0 +1,46 @@
+{
+  "area": "shell",
+  "case": "29696-offset-spline-top-beside-overhanging-boss",
+  "sources": ["tangency-labs/solidcraft#29696"],
+  "what": "Raise the top of a 25 mm periodic spline extrusion by 1.8 mm. The joined boss of radius 1.9 stands 3.8 mm high at y=-20.2 and overhangs the rim by 0.1 mm. Its underside stays at z=25 while the exposed top rises to 26.8.",
+  "bodies": {"b0": {"keeping_splines": false, "trusted": true}},
+  "records": "29696-offset-spline-top-beside-overhanging-boss.bodies.json.gz",
+  "calls": [
+    {
+      "op": "offset_faces",
+      "inputs": ["b0"],
+      "params": {"distance": 1.8, "faces": {"kind": "face", "picked": [{"index": 2, "at": []}]}},
+      "outputs": ["b1"]
+    }
+  ],
+  "result": [{"made": "b1"}],
+  "expected": {
+    "body_count": 1,
+    "faces": 6,
+    "method": "Integrating -y dx around the eight chord-length periodic cubic spans gives profile area A=1874.442151437679. The lower circle arc crosses the two spans next to (0,-22) at x=+/-0.644522417036, y=-21.987341840258. Integrating between arc and spans gives outside lens L=0.086537511980. The sections are the profile up to 25, the union of profile and disk up to 26.8, then only the disk up to 28.8: V=26.8*A+1.8*L+2*pi*1.9^2. The two vertical seams join these crossings; the profile's outward unit normal (y',-x')/|P'| dotted with the unit radius of the disk is 0.953242592138 on both. Positions and gaps must fit the input tolerance (0.00002 mm), edge tolerances at most the sum of the two incident tolerances. The angular allowance is two position tolerances divided by the boss radius.",
+    "seams": [
+      {
+        "ends": [[-0.644522417036, -21.987341840258, 25], [-0.644522417036, -21.987341840258, 26.8]],
+        "normal_dot": 0.953242592138,
+        "position_abs_mm": 0.00002,
+        "normal_dot_abs": 0.0000211,
+        "max_edge_tolerance_mm": 0.00004,
+        "max_gap_mm": 0.00002
+      },
+      {
+        "ends": [[0.644522417036, -21.987341840258, 25], [0.644522417036, -21.987341840258, 26.8]],
+        "normal_dot": 0.953242592138,
+        "position_abs_mm": 0.00002,
+        "normal_dot_abs": 0.0000211,
+        "max_edge_tolerance_mm": 0.00004,
+        "max_gap_mm": 0.00002
+      }
+    ],
+    "source": "analytic",
+    "tolerance": {"rel": 1e-8},
+    "valid_after_reimport": true,
+    "volume_mm3": 50257.88772501028
+  },
+  "expressible": true,
+  "operation_expressible": true
+}

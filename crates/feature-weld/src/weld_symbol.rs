@@ -8,6 +8,7 @@
 //!
 //! Hostile input is refused with [`Refused`], never a panic.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::FRAC_PI_3;
 
 use cad_values::{Seg2, Vec2};
@@ -87,7 +88,7 @@ pub fn weld_contour_mark(face: Vec2, tangent: Vec2, outward: Vec2, size: f64, co
             let center = middle - outward * (bulge * offset);
             // The arc starts 120 degrees from the face tangent, on the side the outward normal
             // turns to; the tangent's own angle carries any tilt of the face.
-            let start = sign * (bulge * 2.0 * FRAC_PI_3) + tangent.y.atan2(tangent.x);
+            let start = sign * (bulge * 2.0 * FRAC_PI_3) + tangent.y.det_atan2(tangent.x);
             Seg2::Arc { center, radius, start, sweep: -sign * bulge * FRAC_PI_3 }
         }
     })

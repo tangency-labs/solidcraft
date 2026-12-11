@@ -111,7 +111,7 @@
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::curve::composite_curve::CompositeCurve;
 use crate::curve::curve::p2::CRV_ON_SURF_TYPE;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{ignore_status, ignored, EntityRef, Result, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::{Extent2d, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
@@ -129,6 +129,9 @@ use crate::intersect::point_class::{
 };
 use crate::kernel::Kernel;
 use crate::mass::loop_area::{loop_area_sign, LoopAreaSign};
+use crate::mass::loop_moments::{
+    pieces_length, projected_area_sign, sign_cuts, CoordinatePlane, LoopPiece,
+};
 use crate::math::{Point3, Vec3, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
@@ -1070,6 +1073,103 @@ pub fn compute_loop_orientation_3d(
     loop_orientation_3d(k, b, f, &edgeuses, uv_bounds)
 }
 
+/// Not upstream: the orientation of a loop on a planar face from the sign of its certified signed
+/// area ([`projected_area_sign`]): its edge uses' 3D curves (each on its edge's range, in the
+/// edge use's sense) seen along the axis the plane's natural normal is nearest, so that no
+/// coordinate is rotated or rounded. A planar loop seen along an axis has its area times the
+/// normal's component along it, so the sign there, times that component's, is the sign about
+/// the normal, which the plane's linear UV map keeps. The side is taken only when the area
+/// clears `2 tol L` (`tol` the B-rep's tolerance, `L` a bound on the length of the edges on
+/// their ranges, [`pieces_length`]): edges within their tolerance of where they are, and out
+/// of the plane by as much, can move the area by about that, so a thinner loop (a sliver
+/// whose side is not defined at the tolerance) is the walk's to decide, as before. `None`
+/// (the walk decides) for that, a face that is not a plane, a loop of lines only (a polygon,
+/// which the walk takes at its corners, more cheaply), an edge with no B-spline form, or an
+/// enclosure that does not decide within [`sign_cuts`] bisections, so that the sign costs
+/// about what the walk does or less. A loop of a skin's section face (a few dozen lines and
+/// arcs) took the walk a millisecond and more.
+fn planar_loop_orientation(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edgeuses: &[EdgeuseId],
+) -> Result<Option<OrientType>> {
+    let surface = surface_of(b, f)?;
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::p2::SurfaceKind::Plane(_)
+    ) || edgeuses.is_empty()
+    {
+        return Ok(None);
+    }
+    let domain = face2::uv_domain(b, f)?;
+    let Ok(normal) = surface.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left)
+    else {
+        return Ok(None);
+    };
+    let n = [normal.x, normal.y, normal.z];
+    let Some(plane) = CoordinatePlane::facing(n) else {
+        return Ok(None);
+    };
+    let (_, along) = plane.split(n);
+    // a polygon: the walk's
+    let mut all_lines = true;
+    for &eu in edgeuses {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            return Ok(None);
+        };
+        if !matches!(edge_curve(b, edge)?.kind(), CurveKind::Line(_)) {
+            all_lines = false;
+            break;
+        }
+    }
+    if all_lines {
+        return Ok(None);
+    }
+    let mut curves = Vec::new();
+    for &eu in edgeuses {
+        let Some(edge) = eu1::edge(b, eu)? else {
+            return Ok(None);
+        };
+        let spline = match edge_curve(b, edge)?.bspline_part(k) {
+            Ok(Some(spline)) => spline,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let Ok(curve) = NurbsCurve::of(&spline) else {
+            return Ok(None);
+        };
+        let interval = edge::interval(b, edge)?;
+        let forwards = eu1::orientation(b, eu)? == OrientType::Same;
+        curves.push((curve, forwards, [interval.min(), interval.max()]));
+    }
+    let pieces: Vec<LoopPiece<'_>> = curves
+        .iter()
+        .map(|(curve, forwards, range)| LoopPiece {
+            curve,
+            forwards: *forwards,
+            range: *range,
+        })
+        .collect();
+    let loops = [pieces];
+    let Some(length) = pieces_length(&loops)? else {
+        return Ok(None);
+    };
+    let floor = 2.0 * b.tolerance() * length;
+    if !floor.is_finite() {
+        return Ok(None);
+    }
+    Ok(
+        projected_area_sign(k, &loops, plane, floor, sign_cuts)?.map(|positive| {
+            if positive == (along > 0.0) {
+                OrientType::Same
+            } else {
+                OrientType::Opposite
+            }
+        }),
+    )
+}
+
 /// The defining-geometry walk of [`compute_loop_orientation`] over the loop's edge uses.
 #[allow(clippy::too_many_lines)] // one upstream routine
 fn loop_orientation_3d(
@@ -1079,6 +1179,13 @@ fn loop_orientation_3d(
     edgeuses: &[EdgeuseId],
     mut uv_bounds: Option<&mut Extent2d>,
 ) -> Result<OrientType> {
+    // (not upstream) a loop on a plane, its UV bounds not asked for: its signed area, when
+    // that settles the side, without sampling and projecting it into UV
+    if uv_bounds.is_none() {
+        if let Some(orientation) = planar_loop_orientation(k, b, f, edgeuses)? {
+            return Ok(orientation);
+        }
+    }
     let surf_copy = surface_of(b, f)?.copy(k)?;
     let face_domain = face2::uv_domain(b, f)?;
     let width = face_domain.x_length();
@@ -1252,7 +1359,8 @@ pub struct UvTrimCurveGaps {
 /// `CreateUVTrimCurves`: gives every edge use of the face a UV trim curve (the best of
 /// `opt_uv_curves` with their orientations when given, else a new drop), closes small
 /// UV gaps between consecutive edge uses away from poles, and with
-/// `adjust_tolerances` raises vertex tolerances to twice their 3D gap. Returns the gap
+/// `adjust_tolerances` raises vertex tolerances to twice their 3D gap, padded by
+/// [`crate::geom::tol::GAP_REMEASURE_ULPS`] (not upstream: exactly twice). Returns the gap
 /// statistics.
 ///
 /// # Errors
@@ -1494,18 +1602,20 @@ fn create_uv_trim_curves_body(
             // A tangent field has no positional endpoint to compare with a vertex.
             let e = eu1::edge(b, eu)?
                 .ok_or_else(|| null("CreateUVTrimCurves: edge use without edge"))?;
-            if !matches!(
-                edge_curve(b, e)?.kind(),
-                crate::curve::curve::CurveKind::TangentField(_)
-            ) {
+            if !matches!(edge_curve(b, e)?.kind(), CurveKind::TangentField(_)) {
                 let pnt_3d0 = normalized_evaluate(k, b, eu, 0.0, false, false)?.0;
                 let gap_3d = pnt_3d0.distance(b.vertex(v)?.point);
                 mean_3d_gap += gap_3d;
                 count_3d += 1;
                 max_3d_gap = smos_max(max_3d_gap, gap_3d);
 
+                // Below twice the gap the check refuses the vertex: it is raised to twice the
+                // gap padded so that the body check's own measure of the gap (on the read-back
+                // body) passes too, `GAP_REMEASURE_ULPS`.
                 if adjust_tolerances && b.vertex(v)?.tolerance < 2.0 * gap_3d {
-                    vertex::set_tolerance(b, v, 2.0 * gap_3d, true, true)?;
+                    let cover =
+                        crate::geom::tol::vertex_tol_covering_gap(gap_3d, b.vertex(v)?.point);
+                    vertex::set_tolerance(b, v, cover, true, true)?;
                 }
             }
         }
@@ -2866,6 +2976,9 @@ pub fn face_intersect_breps_cached(
     let mut uv_curves2: Vec<Option<Curve>> = Vec::new();
     let mut curve_types: Vec<TsectCurveType> = Vec::new();
     let mut curve_own_edges: Vec<Option<(usize, EdgeId)>> = Vec::new();
+    // (not upstream, #13645) each edge copy's side and its edge's tolerance, as
+    // `curve_own_edges`
+    let mut curve_edge_tols: Vec<Option<(usize, f64)>> = Vec::new();
 
     let (are_coincident, coinc_dist) = if let Some(c) = options.coincidence {
         (c, 0.0)
@@ -2921,6 +3034,7 @@ pub fn face_intersect_breps_cached(
                 uv_curves2.push(None);
                 curve_types.push(TsectCurveType::RegionBoundary);
                 curve_own_edges.push(distinct_faces.then_some((side_idx, e)));
+                curve_edge_tols.push(distinct_faces.then_some((side_idx, edge::tolerance(fb, e)?)));
                 k.work_counters.add_coincident_curve_classified();
             }
         }
@@ -2999,6 +3113,7 @@ pub fn face_intersect_breps_cached(
         uv_curves2 = r.surface2_uv_curves;
         curve_types = r.curve_types;
         curve_own_edges.clear();
+        curve_edge_tols.clear();
 
         // A crossing curve that bounds a cap within the tolerance is a touch at the
         // B-rep's tolerance (not upstream; WR-79, #2412): it becomes the touching point at
@@ -3138,6 +3253,16 @@ pub fn face_intersect_breps_cached(
         let ivl = curve.natural_interval();
         let mut cc1 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv1, zone_tol)?;
         let mut cc2 = curve_classification(k, IntersectObject::Curve(ii), &ivl, uv2, zone_tol)?;
+        // (not upstream, #13645) a tolerant edge copied from one face lies off the other
+        // face's surface as far as its tolerance allows: it meets that face's edges within
+        // both edges' tolerances, as two edges do, or its crossings there are missed
+        if let Some((side, tol)) = curve_edge_tols.get(ii).copied().flatten() {
+            if side == 1 {
+                cc1.set_source_edge_zone(Some(tol));
+            } else {
+                cc2.set_source_edge_zone(Some(tol));
+            }
+        }
         if seams.is_none() {
             // the other face's caches are its own B-rep's, or this one's for one B-rep
             let [this_caches, other_caches] = &mut face_caches;

@@ -47,7 +47,7 @@ fn render_workspace_shot_and_scene_widgets_fit_inspector_content_width() {
     setups::save(&mut h.app).unwrap();
     let name = h.app.render_workspace.view.name.clone();
     super::super::shot::choose_aspect(&mut h.app, &name, 0).unwrap();
-    h.app.cam.target = solidcore_record::Vec3::new(-18.0, 125.5, -18.0);
+    h.app.cam.target = cad_values::Vec3::new(-18.0, 125.5, -18.0);
     let ctx = crate::fonts::test_context();
     let mut textures = std::collections::HashMap::new();
     for width in [350.0, 320.0] {
@@ -1068,7 +1068,12 @@ fn contextual_scope_notes_wrap_with_native_tokens_instead_of_clipping() {
     let mut h = fixture();
     select_editor(&mut h.app, Editor::Scene);
     h.frames(3);
-    let rect = crate::scenario::rect_of("dialog:note:render.scene_preserves_design").unwrap();
+    let top = "dialog:note:render.scene_preserves_design";
+    let bottom = "dialog:note:render.scene_reminder";
+    for id in [top, bottom] {
+        assert_eq!(crate::scenario::rects(id).iter().filter(|(name, _)| name == id).count(), 1, "{id} has a single publisher");
+    }
+    let rect = crate::scenario::rect_of(top).unwrap();
     let inspector = crate::scenario::rect_of("render:inspector").unwrap();
     assert!(rect.height() > Tokens::get().font_small + Tokens::get().space_8, "long scope notice must have more than one line");
     assert!(inspector.contains_rect(rect));
@@ -2087,7 +2092,7 @@ fn browser_shot_remove_keeps_confirmation_and_rejects_stale_actions() {
 #[test]
 fn appearance_inspector_targets_and_chain_follow_body_face_and_component() {
     use super::selection_appearance::{chains, inspected_look, targets};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
     h.app.run("component.create", json!({"name":"Part"})).unwrap();
@@ -2228,7 +2233,7 @@ fn appearance_inspector_finish_presets_mixed_set_all_and_clear_use_existing_assi
 
 #[test]
 fn appearance_inspector_real_controls_switch_targets_inspect_chain_and_edit_finish() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = fixture();
     h.app.run("appearance.assign", json!({"bodies":["Subject"],"appearance":"ABS - Red"})).unwrap();
@@ -2556,7 +2561,7 @@ fn appearance_inspector_shared_picker_has_no_outer_hex_editor_and_keeps_mixed_va
 
 #[test]
 fn appearance_inspector_component_and_face_overrides_remove_to_material_from_real_controls() {
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Sel;
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1440,"height":1000}));
@@ -2813,7 +2818,7 @@ fn appearance_editor_e2_sections_are_ordered_collapsed_and_expand_for_each_metho
         assert_eq!(h.app.session.doc.to_json(), before);
         assert!(h.app.render_workspace.view.materials.bindings.is_empty(), "opening never installs temporary bindings");
     }
-    for selection in [Sel::Face { body: "Subject".into(), index: 0, point: solidcore_record::Vec3::ZERO }, Sel::Body { name: "Subject".into() }] {
+    for selection in [Sel::Face { body: "Subject".into(), index: 0, point: cad_values::Vec3::ZERO }, Sel::Body { name: "Subject".into() }] {
         h.app.session.selection = vec![selection];
         {
             let selection = super::super::object_selection(&h.app);
@@ -3134,6 +3139,95 @@ mod quality_button_contract {
         h.app.run("view.render_select", json!({"kind":"output"})).unwrap();
         h.frames(3);
         h
+    }
+
+    #[test]
+    fn quick_setup_environment_buttons_open_native_review_without_editing_shot() {
+        for (key, id, hdr) in [
+            ("studio", "NATIVE-STUDIO-001", "HDR-001"),
+            ("workbench", "NATIVE-STUDIO-006", "HDR-013"),
+            ("dark", "NATIVE-STUDIO-005", "HDR-003"),
+            ("overcast", "NATIVE-STUDIO-017", "HDR-015"),
+        ] {
+            let mut h = gpu_fixture();
+            h.call("ui.resize", json!({"width":1440,"height":1600}));
+            h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+            let document = h.app.session.doc.clone();
+            let history = (h.app.session.revision, h.app.session.undo.len());
+            h.frames(3);
+            let target = format!("render:quick:environment:{key}");
+            reveal_inspector_target(&mut h, &target);
+            h.step(&json!({"click":{"handle":target}})).unwrap();
+            let review = h.app.render_workspace.view.library.review.as_ref().unwrap();
+            assert_eq!(review.variant, "studio");
+            assert_eq!(review.plan["source"]["id"], id);
+            assert_eq!(review.plan["source"]["hdr"], hdr);
+            assert!(!review.acknowledged);
+            assert!(Arc::ptr_eq(&document, &h.app.session.doc));
+            assert_eq!(history, (h.app.session.revision, h.app.session.undo.len()));
+            assert!(h.app.render_workspace.view.job.is_none());
+        }
+    }
+
+    #[test]
+    fn quick_setup_quality_buttons_keep_resolution_camera_and_other_shot_settings() {
+        let mut h = gpu_fixture();
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.render_workspace.view.draft.width = 1200;
+        h.app.render_workspace.view.draft.height = 800;
+        h.app.render_workspace.view.draft.exposure_ev = 0.42;
+        h.app.render_workspace.view.studio.intensity = 0.5;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        for (index, (key, samples, depth, denoise)) in
+            [("quick", 64, 4, false), ("standard", 512, 8, true), ("final", 2048, 12, true)].into_iter().enumerate()
+        {
+            h.frames(3);
+            let before = setups::snapshot(&h.app).unwrap();
+            let history = (h.app.session.revision, h.app.session.undo.len());
+            let target = format!("render:quick:quality:{key}");
+            reveal_inspector_target(&mut h, &target);
+            h.step(&json!({"click":{"handle":target}})).unwrap();
+            let mut after = setups::snapshot(&h.app).unwrap();
+            let solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options, .. } = after.job.as_mut().unwrap() else {
+                panic!("quick quality cannot switch job methods");
+            };
+            assert_eq!((options.samples, options.max_depth, options.seed, options.denoise), (samples, depth, 21026, denoise));
+            let solidcraft_engine::doc::render_settings::RenderJob::GpuPath { options: old, .. } = before.job.as_ref().unwrap() else {
+                panic!("GPU fixture");
+            };
+            (options.samples, options.max_depth, options.seed, options.denoise) = (old.samples, old.max_depth, old.seed, old.denoise);
+            assert_eq!(after, before);
+            assert_eq!((after.width, after.height), (1200, 800));
+            assert_eq!(quality_selection_with_size(&h.app, false), index);
+            assert_eq!((h.app.session.revision, h.app.session.undo.len()), (history.0 + 1, history.1 + 1));
+            assert!(h.app.render_workspace.view.library.review.is_none());
+            assert!(h.app.render_workspace.view.job.is_none());
+        }
+    }
+
+    #[test]
+    fn quick_setup_resolution_changes_only_dimensions_and_keeps_quality() {
+        let mut h = gpu_fixture();
+        h.call("ui.resize", json!({"width":1440,"height":1600}));
+        h.app.render_workspace.view.draft.exposure_ev = 0.42;
+        h.app.render_workspace.view.studio.intensity = 0.5;
+        h.app.run("view.render_select", json!({"kind":"nothing"})).unwrap();
+        prepare_quality_choices(&mut h.app);
+        choose_quality_with_size(&mut h.app, 2, false).unwrap();
+        h.frames(3);
+        let before = setups::snapshot(&h.app).unwrap();
+        let target = "render:quick:resolution";
+        reveal_inspector_target(&mut h, target);
+        h.step(&json!({"click":{"handle":target}})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"render:quick:resolution:1080"}})).unwrap();
+        h.frames(3);
+        let mut after = setups::snapshot(&h.app).unwrap();
+        assert_eq!((after.width, after.height), (1920, 1080));
+        (after.width, after.height) = (before.width, before.height);
+        assert_eq!(after, before);
+        assert_eq!(quality_selection_with_size(&h.app, false), 2);
+        assert!(h.app.render_workspace.view.job.is_none());
     }
 
     #[test]
@@ -4653,4 +4747,36 @@ fn output_children_focus_survives_clearing_an_object_pick() {
         assert!(h.app.session.selection.is_empty());
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
     }
+}
+
+#[test]
+fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_window() {
+    let mut h = fixture();
+    h.app.run("render.camera.fit", json!({})).unwrap();
+    h.app.follow_view_request(false);
+
+    let custom = solidcraft_viewport::Camera {
+        target: cad_values::Vec3::new(2.0, -3.0, 4.0),
+        yaw: 0.85,
+        pitch: 0.25,
+        roll: 0.0,
+        distance: 55.0,
+        fov: 0.55,
+        up: solidcraft_viewport::UpAxis::Z,
+        ..Default::default()
+    };
+    h.app.run("render.camera.set", json!({"camera": custom})).unwrap();
+    h.app.follow_view_request(false);
+    assert!(h.app.session.camera.is_none(), "follow_view_request consumes transient viewport camera");
+
+    let got = h.app.run("render.camera.get", json!({})).unwrap();
+    assert_eq!(got["explicit_view"], json!(true));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(got["camera"], json!(custom.captured()));
+
+    let scratch_preflight = h.app.session.scratch().execute("render.preflight", &json!({})).unwrap();
+    assert_eq!(scratch_preflight["request"]["camera"], json!(custom));
+
+    let no_camera_settings = h.app.run("render.preflight", json!({"settings": {"width": 64, "height": 48}})).unwrap();
+    assert_eq!(no_camera_settings["request"]["camera"], json!(custom));
 }

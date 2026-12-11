@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, FRAC_PI_6, PI};
 
 use super::*;
@@ -41,7 +42,7 @@ fn arrow(shape: ArrowShape, length_mm: f64, angle: f64) -> Terminator {
 /// an open one at the tip.
 #[test]
 fn an_arrowhead_by_hand_and_where_it_stops_its_line() {
-    let w = 3.0 * (PI / 12.0).tan();
+    let w = 3.0 * (PI / 12.0).det_tan();
     let (at, from) = (p(10.0, 0.0), p(0.0, 0.0));
     let (filled, stop) = arrow(ArrowShape::Filled, 3.0, FRAC_PI_6).place(at, from, 0.35).unwrap();
     assert_eq!(stop, p(7.0, 0.0));

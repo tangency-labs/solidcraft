@@ -76,7 +76,7 @@ Large intent can be saved and reopened without a render host. Executing Studio o
 
 ## Accounting and responsiveness
 
-The source-capture gate, dimensions, camera-sample bound, BVH construction, film, encoded checkpoints, environment input, retained request and host reservation consume the same selected policy. Ray tracing no longer adds raster projected-triangle lists to its estimate: its own BVH, captured looks and film are charged instead, alongside a conservative pixel/codec allowance.
+The source-capture gate, dimensions, camera-sample bound, BVH construction, film, encoded checkpoints, environment input, retained request and host reservation consume the same selected policy. Ray tracing no longer adds raster projected-triangle lists to its estimate: its own BVH, captured looks and film are charged instead, alongside a conservative pixel/codec allowance. CPU ray-tracing admission also reports `estimated_work_units`, a rough upper-side estimate assuming shaded hits, and `render.preflight` emits an advisory in `warnings` naming the ratio and admitting profile when estimated work exceeds the selected profile's `max_work_units`.
 
 The native CPU host has a finite 256 GiB software reservation pool on 64-bit
 platforms; it does not allocate that amount at startup. Workstation's 128 GiB

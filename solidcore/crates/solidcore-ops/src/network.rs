@@ -613,7 +613,8 @@ mod tests {
             ),
             "{r:?}"
         );
-        // a plane whose axes are not square: the kernel's plane cannot hold it
+        // a plane whose axes are not square: read as its bilinear spline (the same plane), the
+        // edge's face no longer refused, so the surface builds
         let skew = Beside {
             surface: Surface::Plane {
                 origin: [0.0; 3],
@@ -639,16 +640,7 @@ mod tests {
             0.01,
             1e-4,
         );
-        assert!(
-            matches!(
-                r,
-                Err(Error::BoundarySource {
-                    curve: U0,
-                    problem: SourceRefusal::FaceRefused(_)
-                })
-            ),
-            "{r:?}"
-        );
+        assert!(r.is_ok(), "{r:?}");
         let n = sources::MAX_CHAIN_CURVES + 1;
         let step = 10.0 / n as f64;
         let many = (0..n)

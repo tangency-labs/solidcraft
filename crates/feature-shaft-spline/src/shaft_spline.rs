@@ -23,6 +23,7 @@ use crate::master_spline::{self, Form};
 use crate::straight::{self, Serration, StraightSpline, TipCorner};
 use crate::teeth_error::{FILLET_SEPARATION, PlanRefusal, RequiredUnit, SplineQuantity, TeethFailure, Why};
 use crate::{Pair, fit};
+use cad_geom::det::DetMath;
 
 /// The kind of teeth of a shaft spline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -721,7 +722,7 @@ fn chamfer_size(
     };
     let radial = match (distance2, angle) {
         (Some(across), _) => across,
-        (None, Some(degrees)) => size * degrees.to_radians().tan(),
+        (None, Some(degrees)) => size * degrees.to_radians().det_tan(),
         (None, None) => size,
     };
     Ok(Some(ChamferSize { axial: size, radial }))

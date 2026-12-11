@@ -837,6 +837,7 @@ fn draw_cell<S: GridSource>(
     let text = source.text(cell.source_row, col).into_owned();
     let message = source.message(cell.source_row, col).map(|(m, e)| (m.into_owned(), e));
     let refused = state.refused.iter().find(|(k, c, _)| k == cell.key && *c == col).map(|(_, _, m)| m.clone());
+    let mut control = rect;
     let mut response = ui.interact(rect, cell.sid.with(("cell", cell.key, col)), egui::Sense::click_and_drag());
     let error = message.as_ref().is_some_and(|(_, e)| *e) || refused.is_some();
     // What the cell shows: the source's own drawing, a control, or its text.
@@ -866,8 +867,9 @@ fn draw_cell<S: GridSource>(
     if drawn.is_none() {
         let inset = super::table::cell_inset(ui);
         let control_height = super::table::cell_control_height(ui);
+        control = rect.shrink2(vec2(0.0, (rect.height() - control_height).max(0.0) / 2.0));
         if kind.types() {
-            ui.painter().rect_filled(rect.shrink2(vec2(0.0, (rect.height() - control_height).max(0.0) / 2.0)), t.control_radius, t.input_fill());
+            ui.painter().rect_filled(control, t.control_radius, t.input_fill());
         }
         let ink = if error {
             t.form_error
@@ -896,7 +898,7 @@ fn draw_cell<S: GridSource>(
         ui.painter().rect_stroke(rect.shrink(0.5), t.control_radius, egui::Stroke::new(1.0, t.form_error), egui::StrokeKind::Inside);
     }
     if is_cursor && shows_focus && !error && !drawn.as_ref().is_some_and(|r| r.has_focus()) {
-        let focus_rect = drawn.as_ref().map_or(rect, |r| r.rect);
+        let focus_rect = drawn.as_ref().map_or(control, |r| r.rect);
         ui.painter().rect_stroke(focus_rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
     }
     let enabled = ui.is_enabled();

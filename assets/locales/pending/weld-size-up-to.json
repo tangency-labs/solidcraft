@@ -1,0 +1,8 @@
+{
+  "en": { "cmd.weld.size_up_to": "Size Up To" },
+  "ar": { "cmd.weld.size_up_to": "المقاس حتى" },
+  "he": { "cmd.weld.size_up_to": "גודל עד" },
+  "ja": { "cmd.weld.size_up_to": "指定位置までのサイズ" },
+  "vi": { "cmd.weld.size_up_to": "Kích thước đến" },
+  "zh": { "cmd.weld.size_up_to": "尺寸至" }
+}
