@@ -85,16 +85,36 @@ fn nurb(k: &Kernel, surface: &Surface) -> Result<NurbSurface, Error> {
     made.ok_or(Error::Unsupported("a surface without its NURB"))
 }
 
+/// Untouched original rational B-spline control net and exact domain clip captured prior to
+/// floating-point `split_srf` or `c / w` Cartesian projection (used for exact `ExactRat`
+/// coincidence certification with zero floating-point round-trip).
+#[derive(Clone, Debug)]
+pub(crate) struct ExactPatchSource {
+    pub u_degree: usize,
+    pub v_degree: usize,
+    pub u_count: usize,
+    pub v_count: usize,
+    pub u_knots: Vec<f64>,
+    pub v_knots: Vec<f64>,
+    pub hom_poles: Vec<[f64; 4]>,
+    pub clip_domain: Option<[f64; 4]>,
+}
+
 /// A patch paired with its authoritative homogeneous control net and outward
 /// interval enclosures (directly from `NurbSurface` + interval-tracked Boehm
 /// domain restriction, with ZERO Cartesian `c / w` roundtrip).
 pub(crate) struct ExactPatch {
     pub patch: Patch,
-    pub hom_poles: Vec<H>,
-    pub hom_ivls: Vec<HIvl>,
+    pub source: ExactPatchSource,
+    hom_poles: Vec<H>,
+    hom_ivls: Vec<HIvl>,
 }
 
 impl ExactPatch {
+    pub(crate) fn homogeneous(&self) -> (&[H], &[HIvl]) {
+        (&self.hom_poles, &self.hom_ivls)
+    }
+
     pub(crate) fn bezier_pieces(&self, index: usize) -> Result<Vec<Piece>, Error> {
         Ok(self
             .patch
@@ -315,8 +335,21 @@ fn exact_patch_of(net: &NurbSurface, domain: &Extent2d) -> Result<ExactPatch, Er
         v_knots: new_v_knots,
         analytic: None,
     };
+    let natural = [nat_u0, nat_u1, nat_v0, nat_v1];
+    let bounds = [u[0], u[1], v[0], v[1]];
+    let source = ExactPatchSource {
+        u_degree,
+        v_degree,
+        u_count,
+        v_count,
+        u_knots: u_knots_in.to_vec(),
+        v_knots: v_knots_in.to_vec(),
+        hom_poles: hom_in,
+        clip_domain: (bounds != natural).then_some(bounds),
+    };
     Ok(ExactPatch {
         patch,
+        source,
         hom_poles,
         hom_ivls,
     })

@@ -28,6 +28,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord, clippy::needless_range_loop)]
 
 mod algebraic;
+mod bspline_coincide;
 mod coincide;
 mod densify;
 pub mod field;

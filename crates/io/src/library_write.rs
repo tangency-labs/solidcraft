@@ -409,9 +409,9 @@ fn new_library_id(ids: &[&str], name: &str) -> String {
 }
 
 /// A new entry id in `library` from the entry's kind and name: `material-<slug>`, then `-2`, `-3`,
-/// against every id the library lists, refused entries' included, as the built-in ids are made.
+/// against every id its files name, refused entries' included, as the built-in ids are made.
 fn new_entry_id(library: &Library, definition: &Definition) -> String {
-    let taken = |local: &str| library.entries.iter().any(|l| l.entry().is_ok_and(|e| e.id.split_once('/').is_some_and(|(_, id)| id == local)));
+    let taken = |local: &str| library.entries.iter().any(|l| l.named.as_deref().and_then(|id| id.split_once('/')).is_some_and(|(_, id)| id == local));
     unique_id(&format!("{}-", definition.kind()), &super::slug(definition.name()), "entry", taken)
 }
 

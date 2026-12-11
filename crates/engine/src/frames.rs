@@ -28,6 +28,16 @@ enum K {
     ToolPicks,
     /// A point that places new geometry: into the active component's frame.
     Make,
+    /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
+    /// and takes into its sheet's component itself, as the design places the two (a fold's or a
+    /// jog's line and fixed point, `relative_transform` in the doc): into the frame of the body
+    /// under it, where it is shown, then from that body's component into the active one as the
+    /// design places them, so a placement not captured yet or a pose counts once.
+    SheetPoints,
+    /// A direction the feature reads in its own component's frame and turns into the frame of
+    /// the body it works on itself: turned with the active component's frame, not with the
+    /// command's first pick as `Dir`. Split Face's sweep along 3D curves.
+    ActiveDir,
     /// A direction: turned with the command's frame.
     Dir,
     /// A primitive's axis: a direction as `Dir` (including X, Y or Z by name, #21098), or
@@ -50,6 +60,8 @@ enum K {
     Plane,
     /// A body name, or a list of them.
     Body,
+    /// A position in the named body's frame, independent of the frame of any tool picks.
+    BodyPoint,
     /// A point (or a list of picks) for the sketch being made or edited: into that sketch's
     /// component frame, whichever component the geometry under it belongs to (a sketch in the
     /// root on a moved component's face finds the face where it is shown).
@@ -140,6 +152,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
         "solid.scale" => &[("origin", Moved), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
+        // Split Face finds its faces and its tool face where they are shown, and its plane in the
+        // frame of the faces picked. The sketch it may split with is read in the sketch's own
+        // component.
+        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", Picks), ("direction", ActiveDir), ("body", Body)],
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
@@ -159,7 +175,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.mirror" => &[("plane", HerePlane)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
-        "solid.split_body" => &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body)],
+        "solid.split_body" => {
+            &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body), ("keep_name_at", BodyPoint)]
+        }
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
@@ -168,7 +186,12 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
         "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
-        "sheet.fold" | "sheet.jog" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
+        // A fold's line and fixed point are read in the fold's own component, which takes them
+        // into its sheet's frame itself (as it does a sketch line): left in the sheet's frame
+        // here, a fold made with the root active would be moved twice.
+        "sheet.fold" | "sheet.jog" => &[("points", SheetPoints), ("fixed", SheetPoints), ("body", Body)],
+        // The panel that stays is found on the sheet as it is stored.
+        "sheet.unfold" => &[("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
@@ -436,6 +459,42 @@ impl Mapper<'_> {
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
         self.local_point(&m, p)
+    }
+
+    /// [`K::SheetPoints`]: one point, or each point of a list.
+    fn sheet_points(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        match v.as_array() {
+            Some(items) if items.iter().any(|x| x.is_array() || x.is_object()) => {
+                Some(Value::Array(items.iter().map(|x| self.sheet_point(x, body).unwrap_or_else(|| x.clone())).collect()))
+            }
+            _ => self.sheet_point(v, body),
+        }
+    }
+
+    /// A point on a sheet where it is shown, in the active component's frame as the design places
+    /// the sheet's component (see [`K::SheetPoints`]). Off every body: into the active component's
+    /// frame, as `Make`.
+    fn sheet_point(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        let p = crate::params::vec3(v)?;
+        let Some((shown, names)) = frame_at(self.s, self.world, &self.f, p, body, None) else { return self.make(v) };
+        let state = self.s.model.state();
+        let Some(component) = names.first().and_then(|n| state.body(n)).map(|b| self.s.doc.model_body_component(b)) else {
+            return self.make(v);
+        };
+        let doc = &self.s.doc;
+        let into_active = mat_inverse(&doc.component_transform(self.s.active_component))?;
+        let m = solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&into_active, &doc.component_transform(component)), &mat_inverse(&shown)?);
+        if is_identity(&m) {
+            return None;
+        }
+        self.changed = true;
+        Some(pt(apply_point(&m, p)))
+    }
+
+    /// [`K::ActiveDir`]: a direction turned with the active component's frame.
+    fn active_dir(&mut self, v: &Value) -> Option<Value> {
+        let frame = self.f.active;
+        self.local_dir(&frame, v)
     }
 
     /// A new box, given along the world axes (its corner or centre, its length along X, width
@@ -1294,15 +1353,15 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if id == TRANSFORM_FACE {
         return transform_face_local(s, params, None).map(Some);
     }
+    // Resolve the edit target with the same name/id precedence as timeline.redefine.
+    let edit_target = || match params.get("feature") {
+        Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
+        Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
+        None => None,
+    };
     if id == "timeline.redefine" && params.get("command").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(TRANSFORM_FACE)) {
-        // Use the same name/id precedence as timeline.redefine, not the final model:
-        // the existing transform or a later feature can have moved or removed this face.
-        let feature = match params.get("feature") {
-            Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
-            Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
-            None => None,
-        };
-        let (Some(feature), Some(inner)) = (feature, params.get("params")) else { return Ok(None) };
+        // The existing transform or a later feature can have moved or removed this face.
+        let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
         return Ok(Some(out));
@@ -1337,18 +1396,16 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     }
     // Nothing placed: the model is its own world, and only the saved axis is restored.
     let placed = placed(s);
-    // A grouped edit chooses its references before the feature it replaces. Later cuts and
+    // These edits choose their references before the feature they replace. Later cuts and
     // removals must not hide an owner, or force its points into the active component's frame.
-    let thread_input = if grouped_thread.is_some() && id == "timeline.redefine" {
-        params
-            .get("feature")
-            .and_then(|value| value.as_str().map(str::to_string).or_else(|| value.as_u64().map(|id| id.to_string())))
-            .and_then(|key| s.doc.find_feature(&key))
-            .map(|feature| s.model.state_before(feature.id))
+    let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
+        && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
+    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
+        edit_target().map(|feature| s.model.state_before(feature.id))
     } else {
         None
     };
-    let world = match (placed && !active_only, &thread_input) {
+    let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
         (false, Some(input)) => input.clone(),
@@ -1358,7 +1415,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     let normalized;
     let params = if let Some(faces) = grouped_thread {
         let mut copy = params.clone();
-        let input = thread_input.clone().unwrap_or_else(|| s.model.state());
+        let input = pick_input.clone().unwrap_or_else(|| s.model.state());
         let faces = Value::Array(thread_body_picks(s, &input, faces)?);
         if id == "timeline.redefine" {
             copy["params"]["faces"] = faces;
@@ -1376,7 +1433,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         }
         params
     };
-    Ok(map_local_with_input(s, &world, id, params, thread_input.as_deref(), None).or_else(|| has_grouped_thread.then(|| params.clone())))
+    Ok(map_local_with_input(s, &world, id, params, pick_input.as_deref(), None).or_else(|| has_grouped_thread.then(|| params.clone())))
 }
 
 /// A `solid.move` of bodies placed in different frames, as one move per frame (#9660). A Move
@@ -1468,7 +1525,7 @@ fn map_local(s: &Session, world: &solidcraft_doc::ModelState, id: &str, params: 
     map_local_with_input(s, world, id, params, None, None)
 }
 
-/// A grouped Thread edit also maps its picks using the bodies present at its input.
+/// A grouped Thread edit or a Split Body name selector uses the bodies present at the feature's input.
 /// A copied Move keeps the source placements captured by the existing feature.
 fn map_local_with_input(
     s: &Session,
@@ -1803,6 +1860,8 @@ fn map_local_with_input(
                 // A new box's corner or centre went with its sizes.
                 Make if box_done => None,
                 Make => m.make(v),
+                SheetPoints => m.sheet_points(v, body.as_deref()),
+                ActiveDir => m.active_dir(v),
                 Dir => m.dir(v),
                 // An axis holding expressions (#18822), as `[x, y, z]` or `{x, y, z}`, turns with
                 // the frame and stays expressions; an axis named X, Y or Z turns like the unit
@@ -1868,6 +1927,11 @@ fn map_local_with_input(
                 }
                 Plane => m.limit(v, body.as_deref()),
                 Body => m.body(v),
+                BodyPoint => body.as_deref().and_then(|name| {
+                    let point = crate::params::vec3(v)?;
+                    let frame = m.f.bodies(s).iter().find(|(world, _, _)| world == name).map(|(.., frame)| *frame)?;
+                    m.local_point(&frame, point)
+                }),
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;

@@ -6841,7 +6841,7 @@
   "sketch.hint.erase_ink": "Click or drag over strokes to erase them. Choose a color to draw again.",
   "sketch.hint.extend": "Extend: click a curve near the end to extend (Shift: click two curves to extend both to where they meet)",
   "sketch.hint.fallback": "Click in the sketch",
-  "sketch.hint.line": "Line: click points; drag from the last point for a tangent arc; right-click or Esc to finish",
+  "sketch.hint.line": "Line: click points; drag from the last point for a tangent arc; clicking the first point closes the outline and ends the chain; right-click or Esc to finish",
   "sketch.hint.line3d": "3D Line: click world points; right-click or Esc to finish (points may leave the sketch plane)",
   "sketch.hint.open_done": "Open done",
   "sketch.hint.point3d": "3D Point: click where a 3D point goes",

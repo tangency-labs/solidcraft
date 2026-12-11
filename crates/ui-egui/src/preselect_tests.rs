@@ -4353,6 +4353,35 @@ fn split_body_edit_keeps_the_side_names_of_saved_planes_and_surface_tools() {
 }
 
 #[test]
+fn split_body_edit_preserves_the_saved_name_point_in_a_placed_component() {
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Part","grounded":false}},
+        {"command":"solid.box","params":{"length":20,"width":20,"height":20,"body_name":"Target"}},
+        {"command":"construct.plane.offset","params":{"base":"XY","offset":6,"name":"CutPlane"}},
+        {"command":"occurrence.move","params":{"occurrence":"Part:1","translate":[20,30,40]}}
+    ]));
+    let reply = app.session.execute("solid.split_body", &json!({"body":"Target","plane":"CutPlane","keep_name_at":[22,32,42]})).unwrap();
+    let feature = reply["feature"].as_u64().unwrap();
+    let check = |app: &crate::SolveApp| {
+        let solidcraft_engine::doc::FeatureKind::Split { keep_name_at: Some(at), .. } = &app.session.doc.feature(feature).unwrap().kind else {
+            panic!("the split retains its body-local name selector")
+        };
+        assert_eq!(at.0, Vec3::new(2.0, 2.0, 2.0));
+        let state = app.session.model.state();
+        let named = state.body("Target").unwrap();
+        let volume = solidcraft_engine::kernel::measure(&named.body).unwrap().volume;
+        assert!((volume - 2400.0).abs() < 1e-6, "the selected piece keeps the original name: {volume}");
+    };
+    check(&app);
+    app.session.execute("occurrence.move", &json!({"occurrence":"Part:1","translate":[3,4,5]})).unwrap();
+    app.edit_feature(feature);
+    let d = app.dialog.take().unwrap();
+    crate::dialogs::run_dialog(&mut app, &d).unwrap();
+    assert_eq!(app.session.doc.marker, None);
+    check(&app);
+}
+
+#[test]
 fn split_body_by_a_curved_face_sends_it_as_a_tool() {
     let mut app = app_with(json!([
         {"command": "solid.box", "params": {"length": 40, "width": 30, "height": 20}},

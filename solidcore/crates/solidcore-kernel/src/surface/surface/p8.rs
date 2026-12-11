@@ -1070,6 +1070,36 @@ impl Surface {
             return Ok(res);
         }
 
+        // Not upstream (#4547): certified exact B-spline/B-spline algebraic identity
+        // (`X1 W2 - X2 W1 == 0` proved over exact `ExactRat` arithmetic across an explicit affine
+        // map covering the overlap; guarded on exact B-spline definitions, never fitted nets).
+        // Tolerance proximity is kept strictly separate from exact identity (`base_coincidence_check`
+        // falls through to upstream's distance + normal + curvature checks for non-identical pairs).
+        k.check_cancelled(OP_COINC)?;
+        if let (SurfaceKind::BSpline(a), SurfaceKind::BSpline(b)) = (self.kind(), other.kind()) {
+            if crate::surface::bspline_coincide::is_exact_bspline_definition(self)
+                && crate::surface::bspline_coincide::is_exact_bspline_definition(other)
+            {
+                if let (Some(na), Some(nb)) = (a.gw_nurb(), b.gw_nurb()) {
+                    if crate::surface::bspline_coincide::certify_nurbs_full_coincidence(
+                        na,
+                        nb,
+                        whole_surface,
+                    ) == Some(true)
+                    {
+                        res.are_coincident = true;
+                        // Only the whole-surface result carries a measured maximum.
+                        // Keep the overlap-mode sentinel: face intersection uses it
+                        // to distinguish a coincidence result without that measurement.
+                        if whole_surface {
+                            res.max_distance = 0.0;
+                        }
+                        return Ok(res);
+                    }
+                }
+            }
+        }
+
         if whole_surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
         }
@@ -6068,20 +6098,30 @@ mod tests {
         }
     }
 
-    /// Two overlapping bilinear patches in the same plane, the second one shifted.
+    /// Two non-coincident bilinear patches with overlapping bounding boxes so
+    /// `base_coincidence_check(..., false)` reaches `boundary_curves` and populates
+    /// both surfaces' boundary memos (exact coincident B-spline pairs return earlier
+    /// without building boundary curves).
     fn overlapping_pair() -> (Surface, Surface) {
-        let patch = |x: f64| {
-            Surface::from(
-                BSplineSurface::create_bilinear_surface(
-                    Vec3::new(x, 0.0, 0.0),
-                    Vec3::new(x + 2.0, 0.0, 0.0),
-                    Vec3::new(x, 3.0, 0.0),
-                    Vec3::new(x + 2.0, 3.0, 0.0),
-                )
-                .unwrap(),
+        let a = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(2.0, 0.0, 0.0),
+                Vec3::new(0.0, 3.0, 0.0),
+                Vec3::new(2.0, 3.0, 0.0),
             )
-        };
-        (patch(0.0), patch(1.0))
+            .unwrap(),
+        );
+        let b = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(1.0, 0.0, -0.5),
+                Vec3::new(3.0, 0.0, 0.5),
+                Vec3::new(1.0, 3.0, -0.5),
+                Vec3::new(3.0, 3.0, 0.5),
+            )
+            .unwrap(),
+        );
+        (a, b)
     }
 
     #[test]

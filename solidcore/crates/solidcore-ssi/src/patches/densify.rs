@@ -144,9 +144,7 @@ pub fn densify(
     max_turn: f64,
 ) -> Result<(), Error> {
     let (a, b) = (Pieces::new(body_a)?, Pieces::new(body_b)?);
-    for curve in &mut result.curves {
-        *curve = densify_curve(curve, &a, &b, max_turn);
-    }
+    densify_with_pieces(result, a.0, b.0, max_turn);
     Ok(())
 }
 
@@ -159,6 +157,9 @@ pub(crate) fn densify_with_pieces(
 ) {
     let (a, b) = (Pieces(pieces_a), Pieces(pieces_b));
     for curve in &mut result.curves {
+        if curve.exact_certified {
+            continue;
+        }
         *curve = densify_curve(curve, &a, &b, max_turn);
     }
 }
@@ -257,5 +258,6 @@ fn densify_curve(curve: &Curve, a: &Pieces, b: &Pieces, max_turn: f64) -> Curve 
         closed: curve.closed,
         kind: curve.kind,
         points: out,
+        exact_certified: curve.exact_certified,
     }
 }
