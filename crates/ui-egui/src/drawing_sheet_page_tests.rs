@@ -2654,7 +2654,7 @@ fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
 }
 
 /// Esc during a sheet drag shown as a preview ends it with nothing moved and no undo step, and
-/// letting go after it runs nothing.
+/// letting go after it runs nothing; after a rest that moved it, Esc puts it back.
 #[test]
 fn esc_during_a_placed_drag_moves_nothing() {
     let (mut h, _) = plate_sheet();
@@ -2667,10 +2667,18 @@ fn esc_during_a_placed_drag_moves_nothing() {
     drag_in_frames(&mut h, from, by, 30);
     assert!(crate::dim_view::preview().is_some(), "the drag shows where it goes");
     let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-    h.frame_with(vec![esc]);
+    h.frame_with(vec![esc.clone()]);
     assert!(crate::dim_view::dragged().is_none(), "Esc ended the drag");
     release(&mut h, from + by);
-    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "nothing moved, no undo step");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing moved, no undo step");
+
+    // A pointer that rests mid-drag moves the table there; Esc then puts it back where it was.
+    drag_in_frames(&mut h, from, by, 30);
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), original, "the rest moved the table");
+    h.frame_with(vec![esc]);
+    release(&mut h, from + by);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
 }
 
 /// A balloon's arrow tip drags as a view does too: nothing until the pointer lets go, then one
@@ -3174,10 +3182,7 @@ fn navigation_stops_a_live_drawing_drag() {
             h.frame_with(vec![egui::Event::PointerMoved(moved)]);
             h.frames(2);
             assert!(h.ctx.input(|input| input.pointer.primary_down()) && crate::dim_view::dragged().is_some());
-            // A dimension's text moves as the pointer goes; a note or a group shows where it goes and
-            // moves on release (#30731), so navigation leaves it where it was.
-            let live = kind == "dimension";
-            assert_eq!(h.app.session.doc.to_json() != original, live, "{kind}: a live drag has applied a move only for a dimension's text");
+            assert_ne!(h.app.session.doc.to_json(), original, "{kind}: a live drag has applied a move");
             let (doc, undo, revision) = (h.app.session.doc.to_json(), h.app.session.undo.len(), h.app.session.revision);
             h.app.run("view.tool", json!({"tool": tool})).unwrap();
             let release = moved + vec2(16.0, 8.0);
@@ -3192,11 +3197,9 @@ fn navigation_stops_a_live_drawing_drag() {
                 (doc, undo, revision),
                 "{tool}, {kind}: navigation adds no move or undo step"
             );
-            if live {
-                h.app.run("edit.undo", json!({})).unwrap();
-                h.frames(2);
-            }
-            assert_eq!(h.app.session.doc.to_json(), original, "{tool}, {kind}: one Undo restores the earlier live move, or nothing moved");
+            h.app.run("edit.undo", json!({})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.session.doc.to_json(), original, "{tool}, {kind}: one Undo restores the earlier live move");
         }
     }
 }

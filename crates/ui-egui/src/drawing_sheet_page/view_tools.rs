@@ -443,8 +443,8 @@ impl Canvas<'_> {
         }
         if dragging_dimension() {
             if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
-                // Esc leaves what the preview showed where it was: nothing has moved, and nothing runs.
-                crate::dim_view::drag_end();
+                // Esc leaves what the drag moves where it was before the drag.
+                crate::dim_view::drag_cancel(app);
             } else {
                 if let Some(pointer) = self.response.interact_pointer_pos()
                     && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())

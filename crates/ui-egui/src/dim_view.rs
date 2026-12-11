@@ -1578,10 +1578,18 @@ struct Drag {
     depth: usize,
     press: Vec2,
     moved: Vec2,
-    /// Shown where it goes and run once on release ([`begin_preview_drag`]): `moved` is then the
-    /// pointer's whole way, and nothing has moved yet.
+    /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
+    /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
+    /// release.
     preview: bool,
+    applied: Vec2,
+    /// Frames the pointer has stayed where it is.
+    still: u8,
 }
+
+/// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
+/// sheet shows the real result, and while it moves the drag runs nothing.
+const PAUSE: u8 = 2;
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
@@ -1619,7 +1627,8 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, preview }));
+    let depth = app.session.undo.len();
+    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0 }));
 }
 
 /// Is a dimension text being dragged?
@@ -1638,10 +1647,13 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
     if drag.preview {
-        // Only the way: the sheet shows it, and the one command runs on release.
+        // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
+        // moves, in the drag's one undo step.
+        let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
+        let applied = if still == PAUSE && by != drag.applied && move_sheet_items(app, &drag, by, false) { by } else { drag.applied };
         DRAG.with(|g| {
             if let Some(going) = g.borrow_mut().as_mut() {
-                going.moved = by;
+                (going.moved, going.still, going.applied) = (by, still, applied);
             }
         });
         return;
@@ -1728,40 +1740,68 @@ pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
 }
 
-/// What a sheet drag shown as a preview moves, each from where it is, and the pointer's way so far.
+/// What a sheet drag shown as a preview moves, each from where it is, and how much further than the
+/// sheet now draws it the pointer has gone.
 pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2)> {
-    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved)))
+    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved - drag.applied)))
 }
 
-/// Stop dragging where the pointer let go. A sheet drag shown as a preview runs its one command now,
-/// one undo step: `drawing.object.move` by the whole way, or `drawing.balloon.edit` for an arrow tip.
+/// Stop a sheet drag shown as a preview where it began (Esc): what moved while the pointer rested
+/// goes back, by undoing the drag's one step.
+pub(crate) fn drag_cancel(app: &mut SolveApp) {
+    let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    if drag.preview
+        && drag.applied != Vec2::ZERO
+        && app.session.undo.len() > drag.depth
+        && let Err(error) = app.run("edit.undo", json!({}))
+    {
+        app.set_status(error, true);
+    }
+}
+
+/// Stop dragging where the pointer let go. A sheet drag shown as a preview moves the rest of its way
+/// now, in its one undo step: `drawing.object.move`, or `drawing.balloon.edit` for an arrow tip.
 pub(crate) fn drag_finish(app: &mut SolveApp) {
     let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
-    let by = drag.moved;
-    if !drag.preview || (by.x == 0.0 && by.y == 0.0) {
-        return;
+    if drag.preview && drag.moved != drag.applied {
+        move_sheet_items(app, &drag, drag.moved, true);
     }
+}
+
+/// Moves what a sheet drag shown as a preview drags to the pointer's way `to`, from the way already
+/// moved, in the drag's one undo step (true: it moved). `report` puts a refusal in the status bar:
+/// on release, not while the pointer rests.
+fn move_sheet_items(app: &mut SolveApp, drag: &Drag, to: Vec2, report: bool) -> bool {
     let encode = solidcraft_engine::doc::ids::encode;
-    let (mut objects, mut labels) = (Vec::new(), Vec::new());
+    let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
+        Ok(_) => true,
+        Err(error) => {
+            if report {
+                app.set_status(error, true);
+            }
+            false
+        }
+    };
+    let (mut objects, mut labels, mut moved) = (Vec::new(), Vec::new(), true);
     for (item, from) in &drag.items {
         match item {
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
             Dragged::BalloonTip(id) => {
-                let at = *from + by;
-                if let Err(error) = app.run("drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}})) {
-                    app.set_status(error, true);
-                }
+                let at = *from + to;
+                moved &= run(app, "drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
             }
             // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
             Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
         }
     }
-    if (!objects.is_empty() || !labels.is_empty())
-        && let Err(error) = app.run("drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [by.x, by.y]}))
-    {
-        app.set_status(error, true);
+    let step = to - drag.applied;
+    if !objects.is_empty() || !labels.is_empty() {
+        moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
     }
+    // Each move keeps the design as it was before the drag: one undo step for the whole drag.
+    app.session.undo.truncate(drag.depth + 1);
+    moved
 }
 
 /// [`label`] for a dimension drawn as `frame`: an ellipse's minor half-axis is a length, as
