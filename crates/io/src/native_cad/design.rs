@@ -561,6 +561,8 @@ impl Builder {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
+                    blend_copies_together: true,
                 }
             }
             Some("circular") => {
@@ -593,6 +595,8 @@ impl Builder {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
+                    blend_copies_together: true,
                 }
             }
             other => return Err(format!("{name}: a {} pattern is not rebuilt yet", other.unwrap_or("unknown").replace('_', " "))),
@@ -647,6 +651,7 @@ impl Builder {
             join_profile_arcs: false,
             join_profile_curves: false,
             to: None,
+            to_ref: None,
         };
         let id = self.add(kind, name)?;
         self.named(id, made);

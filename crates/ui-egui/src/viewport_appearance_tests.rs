@@ -1110,6 +1110,22 @@ fn a_pbr_appearance_reaches_the_model_palette_and_the_finish_preference_the_shad
     assert_eq!(sky(&app), [0.0, 0.0, 1.0, 0.0], "off: shaded flat, as before");
 }
 
+/// #29067: a satin sphere has a turn axis like a cylinder or cone does. Without one the shader
+/// picks a world axis for the grooves per pixel, and they jump along curves of the sphere.
+#[test]
+fn a_satin_sphere_is_brushed_about_an_axis() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.run("solid.sphere", json!({"center": [0, 0, 0], "diameter": 40, "body_name": "Ball"})).unwrap();
+    app.run("appearance.assign", json!({"bodies": ["Ball"], "appearance": "Steel - Satin PBR"})).unwrap();
+    let scene = build_scene(&app);
+    let slot = app.viewport.palette.lock().unwrap().slots("Ball").unwrap().face(0);
+    let m = scene.palette.materials().get(slot.0 as usize).copied().unwrap_or_default();
+    assert!(m.pbr, "the sphere has the satin finish: {m:?}");
+    let [centre, _] = m.turn.expect("a brushed sphere has a turn axis");
+    assert!(centre.iter().all(|c| c.abs() < 1e-3), "about the sphere's centre: {centre:?}");
+    assert!(m.sphere, "the shader runs its grooves as latitudes, not a cylinder's or a flat face's rule");
+}
+
 /// A part holding 40 x 20 x 10 blocks `Block` (from rectangle `Base`) and `Block2` (at x = 60),
 /// and sketch Outline on a construction plane 30 off XZ projecting both front faces beside a circle;
 /// then the block's front side drawn again, so its face takes a new name and Outline fails for
