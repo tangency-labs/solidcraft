@@ -673,6 +673,7 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
     };
     let connect = matches!(planned, Plan::Connect);
     let target_tab = (tab.active || tab.dedicated_chat || use_shared).then_some(tab.tab_id);
+    super::sync_all_instructions(app);
     let at = with_chat(app, tab, use_shared, |chat, session| place(chat, session, target_tab, &planned, prompt)).ok_or_else(gone)?;
     if connect {
         if tab.active {
@@ -820,6 +821,7 @@ fn clear_conversation(
         chat.state = Some(State::Starting);
         if let Some(b) = chat.backend.as_mut() {
             b.set_instructions(instructions);
+            chat.synced_instructions = Some(instructions.to_owned());
             b.set_allow_paths(allow_paths);
             b.new_session();
         }
@@ -1285,7 +1287,7 @@ mod tests {
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("solidcraft-bridge-{name}-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-bridge-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("the scratch folder is made");
         dir

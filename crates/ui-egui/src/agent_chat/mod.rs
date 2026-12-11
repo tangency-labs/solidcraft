@@ -237,8 +237,8 @@ impl std::fmt::Debug for Picture {
 /// again when the design or the chips change.
 #[derive(Default)]
 pub struct Gone {
-    /// The design (its address) and the chips' version the flags below are for.
-    key: Option<(usize, u64)>,
+    /// The design (its session and address) and the chips' version the flags below are for.
+    key: Option<(u64, usize, u64)>,
     /// Per sent message (its place in the conversation): a flag per chip.
     pub sent: std::collections::HashMap<usize, Vec<bool>>,
     /// A flag per pill in the box (parallel to [`AgentChat::pills`]): one of its items has gone.
@@ -376,7 +376,13 @@ pub struct UndoMark {
 
 impl UndoMark {
     pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        UndoMark { depth: undo.len(), top: undo.last().cloned().map(Box::new) }
+        // Not the model the step goes back to: the history drops that with the step or past its
+        // memory budget, and the chat keeps a mark for every message that changed the design.
+        let top = undo.last().cloned().map(|mut step| {
+            step.evaluated = None;
+            Box::new(step)
+        });
+        UndoMark { depth: undo.len(), top }
     }
 
     /// `undo` as it is now, as the chat keeps it.
@@ -617,8 +623,8 @@ pub struct AgentChat {
     /// Send what is selected in the model with the next message. On unless turned off.
     pub attach_selection: OnByDefault,
     /// How many things the current selection is by clicks, kept while the selection and the design
-    /// stay as they are: (the selection, the design's address, the count).
-    selected_count: Option<(Vec<solidcraft_engine::Sel>, usize, usize)>,
+    /// stay as they are: (the selection, the design's session and address, the count).
+    selected_count: Option<(Vec<solidcraft_engine::Sel>, (u64, usize), usize)>,
     /// What the chip under the pointer stands for, lit up in the model while the pointer is on it.
     pub hover: Vec<solidcraft_engine::Sel>,
     /// The completion card whose changes are shown, and the design revision at the click.
@@ -761,6 +767,8 @@ pub struct AgentChat {
     /// What kind of agent the running backend is (`None`: not known, judged as an endpoint).
     running_kind: Option<agents::Kind>,
     pub(crate) backend: Option<Box<dyn ChatBackend>>,
+    /// The last custom instructions text pushed to `backend` for this chat (#30782).
+    pub(crate) synced_instructions: Option<String>,
     turn: Option<Turn>,
     /// The design as the agent last saw it: at the end of its last turn that it answered or worked
     /// in. The next message tells it when the design is no longer that one (#10854).
@@ -1868,6 +1876,7 @@ pub(crate) fn connect_on(
     match started {
         Ok(mut b) => {
             b.set_instructions(&preferences.agent_instructions);
+            chat.synced_instructions = Some(preferences.agent_instructions.clone());
             let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
                 chat.service_tier(&entry)
             } else {
@@ -2202,6 +2211,12 @@ pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // A model check still running has an agent of its own.
+    app.agent_chat.pending_model_probes.clear();
+    if let Some(mut probe) = app.agent_chat.active_model_probe.take() {
+        probe.backend.cancel();
+        handles.extend(probe.backend.shutdown_async());
+    }
     // Chats disconnected earlier may still be stopping their helpers: the host waits for those
     // with the rest (#23311).
     handles.extend(process::take_cleanups());
@@ -3426,7 +3441,7 @@ fn switched_design_note(prev_name: &str, now_name: &str, now_path: Option<&str>)
 /// Work out again which chips point at things that have left the design, when the design or the
 /// chips changed since last time.
 pub fn refresh_gone(app: &mut SolveApp) {
-    let key = (Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
+    let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
     if app.agent_chat.gone.key == Some(key) {
         return;
     }
@@ -3499,7 +3514,7 @@ pub(crate) fn lit<'a>(
     use std::hash::{Hash, Hasher};
     let entries: Vec<&context::Entry> = entries.collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
+    (session.uid, Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
     for e in &entries {
         // What it stands for too: two entries that read the same can point at different things
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
@@ -3524,7 +3539,7 @@ pub fn selected_count(app: &mut SolveApp) -> usize {
     if app.session.all_bodies_selected() {
         return app.session.selected_count().unwrap_or(0);
     }
-    let doc = Arc::as_ptr(&app.session.doc) as usize;
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
     if let Some((selection, at, count)) = &app.agent_chat.selected_count
         && *at == doc
         && *selection == app.session.selection
@@ -4030,6 +4045,7 @@ pub fn new_chat(app: &mut SolveApp) {
         if let Some(b) = chat.backend.as_mut() {
             // Instructions and allowed folders edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
+            chat.synced_instructions = Some(app.preferences.agent_instructions.clone());
             b.set_allow_paths(&allow_paths);
             b.new_session();
         }
@@ -4086,9 +4102,35 @@ fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, 
 /// files are named after the text (text files in full), and pictures go as images to an agent
 /// that takes them. `at` is the message's place in the conversation, where its picture is kept.
 fn start_turn_with(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>, note: Option<&str>) {
+    if let Some(instructions) = crate::prefs::committed_agent_instructions(app).map(str::to_owned) {
+        sync_chat_instructions(&mut app.agent_chat, &instructions);
+    }
     let view_png = image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1));
     let target_tab = Some(app.docs.active_tab());
     start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, note, view_png);
+}
+
+fn sync_chat_instructions(chat: &mut AgentChat, instructions: &str) {
+    if chat.backend.is_none() || chat.synced_instructions.as_deref() == Some(instructions) {
+        return;
+    }
+    if let Some(b) = chat.backend.as_mut() {
+        b.set_instructions(instructions);
+    }
+    chat.synced_instructions = Some(instructions.to_owned());
+}
+
+fn sync_all_instructions_with(app: &mut SolveApp, instructions: &str) {
+    sync_chat_instructions(&mut app.agent_chat, instructions);
+    for slot in app.docs.background_mut() {
+        sync_chat_instructions(&mut slot.agent_chat, instructions);
+    }
+}
+
+pub(super) fn sync_all_instructions(app: &mut SolveApp) {
+    if let Some(instructions) = crate::prefs::committed_agent_instructions(app).map(str::to_owned) {
+        sync_all_instructions_with(app, &instructions);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5793,6 +5835,16 @@ fn pump_tools_for(
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
+        // The agent's tools watch the design from when they start, a message in progress or not
+        // (#29607): the window answers with the design's id and revision, and the connection is
+        // sent a line on each change. It changes nothing and no message counts it.
+        if req.method == "control.subscribe" {
+            match gate::request(&req.method, &req.params, 0) {
+                gate::Verdict::Refuse(e) => refuse(req, e),
+                _ => foreground_held.as_deref_mut().unwrap_or(&mut *out_held).push_back(req),
+            }
+            continue;
+        }
         let review = req.method == "engine.execute"
             && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
         if !review {
@@ -6479,6 +6531,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     take_loaded(app, ctx);
+    sync_all_instructions(app);
     let events = app.agent_chat.backend.as_mut().map(|b| b.poll()).unwrap_or_default();
     for e in events {
         let ready = matches!(e, Event::Ready { .. });
@@ -7168,7 +7221,9 @@ pub fn control(app: &mut SolveApp, ctx: &egui::Context, p: &Value) -> Result<Val
     }
     if let Some(text) = p.get("instructions") {
         let Some(text) = text.as_str() else { return Err("instructions must be text".into()) };
-        app.preferences.agent_instructions = text.chars().take(acp::INSTRUCTIONS_LIMIT).collect();
+        let capped: String = text.chars().take(acp::INSTRUCTIONS_LIMIT).collect();
+        app.preferences.agent_instructions = capped.clone();
+        sync_all_instructions_with(app, &capped);
     }
     if let Some(m) = p.get("permissions") {
         let Some(mode) = m.as_str().and_then(agents::Mode::parse) else { return Err("permissions must be ask, edits or all".into()) };

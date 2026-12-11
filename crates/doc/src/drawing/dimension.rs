@@ -299,6 +299,10 @@ pub struct Dimension {
     /// Shown instead of the number, which is still worked out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_text: Option<String>,
+    /// The height of its capitals on paper, in millimetres, when it sets its own; otherwise the
+    /// drawing's height ([`super::Drawing::text_height`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_height: Option<f64>,
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
@@ -524,6 +528,9 @@ impl Drawing {
         };
         require(is_paper_coordinate(d.offset_mm) && text, off_paper)?;
         require(d.decimals <= MAX_DECIMALS, || format!("it shows at most {MAX_DECIMALS} decimals"))?;
+        require(d.text_height.is_none_or(|height| super::TEXT_HEIGHT_MM.contains(&height)), || {
+            format!("its text height is {} to {} mm", super::TEXT_HEIGHT_MM.start(), super::TEXT_HEIGHT_MM.end())
+        })?;
         require(d.last_good.is_none_or(is_last_good), || format!("its last good value is from 0 to {MAX_REAL}"))?;
         let name_fits = |model: &ModelDimension| {
             let name = model.name();
@@ -854,6 +861,23 @@ impl Document {
     pub fn edge_is_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> bool {
         let mut picker = Picker::new(self, model, path);
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+    }
+
+    /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
+    /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
+    /// a rounded corner's two end arcs. The length that face's outline shows runs between their
+    /// centres. None unless the face has exactly two.
+    pub fn face_round_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[usize; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, face) = picker.face(pick).ok()?;
+        let edges = solidcraft_kernel::face_edge_indices(&picker.state.bodies.get(body)?.body, face);
+        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
+        round.sort_unstable();
+        round.dedup();
+        match round.as_slice() {
+            [a, b] => Some([*a, *b]),
+            _ => None,
+        }
     }
 
     /// The surface the named `face` lies on, found on `model` as a dimension finds it and read

@@ -17586,3 +17586,117 @@ fn assistant_header_dedicated_assistant_opens_and_toggles_view() {
     assert!(h.app.docs.viewing_dedicated, "clicking header icon again switches back to Dedicated");
     assert!(h.app.agent_chat.dedicated);
 }
+
+#[test]
+fn design_tab_switch_after_tick_keeps_docked_assistant_presented_on_same_frame() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant starts presented on tab 1"
+    );
+
+    // Run `tick_app` on tab 1, then switch to tab 0 later in the same frame
+    // (mirroring an app-bar tab click inside `cad_ui` after `tick_app`).
+    let doc_before = h.app.session.document_id.clone();
+    super::app::tick_app(&mut h.app, &h.ctx);
+    crate::documents::switch(&mut h.app, 0);
+    assert_ne!(h.app.session.document_id, doc_before);
+
+    let domain = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+    let mut prepared = false;
+    h.ctx
+        .run_ui(egui::RawInput { screen_rect: Some(domain), ..Default::default() }, |ui| {
+            prepared = h.app.prepare_workspace_panels(ui, domain, true);
+        })
+        .drop_without_applying_deltas();
+    assert!(prepared);
+    let runtime = h.app.panel_runtime().unwrap();
+    assert_eq!(runtime.layout().availability(&id("assistant")), Availability::Available);
+    assert_eq!(runtime.layout().availability(&id("browser")), Availability::Available);
+    assert!(
+        h.app.universal_panel_frame().unwrap().layout.sections.iter().any(|card| card.instance == id("assistant")),
+        "Assistant must remain presented on the tab-switch frame instead of flickering out"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn design_tab_switch_after_tick_keeps_popped_out_assistant_window_without_suspending() {
+    let mut h = production_content_harness(false, true);
+    crate::documents::new_tab(&mut h.app);
+    h.frames(2);
+
+    // Enable the desktop native adapter via `tick_app` and pop Assistant out to its own window.
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    super::app::tick_app(&mut h.app, &ctx);
+    let desktop = h.app.panel_runtime.as_ref().unwrap().desktop_adapter().expect("desktop native adapter enabled");
+
+    let host = HostId::new("assistant-window").unwrap();
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move {
+                instance: id("assistant"),
+                destination: Destination::NewSection {
+                    section: section("assistant-popout"),
+                    index: 0,
+                    location: SectionLocation::Window {
+                        host: host.clone(),
+                        origin: Point { x: 80.0, y: 80.0 },
+                        return_to: DockReturn {
+                            zone: Zone::Right,
+                            index: 0,
+                            size: Size { width: 360.0, height: 480.0 },
+                            collapsed: false,
+                            join: None,
+                            section: None,
+                            column: None,
+                            column_index: 0,
+                            column_width: None,
+                            weight: 1.0,
+                            preferred_extent: None,
+                            extent_priority: 0,
+                        },
+                    },
+                    size: Size { width: 380.0, height: 520.0 },
+                },
+            }],
+        })
+        .unwrap();
+
+    // Mark the popped-out desktop window as already started so `desktop.suspend`
+    // would rotate its ViewportId if Assistant reported Unavailable.
+    let before_viewport = desktop.viewport_id(&host).expect("popped-out window registered");
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        let builder = desktop
+            .builder(
+                ui.ctx(),
+                &host,
+                &id("assistant"),
+                "Assistant".into(),
+                Size { width: 380.0, height: 520.0 },
+                (Size { width: 240.0, height: 240.0 }, Size { width: 1200.0, height: 1000.0 }),
+            )
+            .expect("window builder");
+        let _ = desktop.ready(ui.ctx(), &host, &builder);
+    })
+    .drop_without_applying_deltas();
+
+    // Tick on tab 1, then switch to tab 0 mid-frame and render desktop windows.
+    super::app::tick_app(&mut h.app, &ctx);
+    crate::documents::switch(&mut h.app, 0);
+    ctx.run_ui(egui::RawInput::default(), |ui| {
+        super::app::show_desktop_windows(&mut h.app, ui.ctx());
+    })
+    .drop_without_applying_deltas();
+
+    assert_eq!(
+        desktop.viewport_id(&host),
+        Some(before_viewport),
+        "switching design tabs must not suspend or recreate the popped-out Assistant window"
+    );
+    assert_eq!(h.app.panel_runtime().unwrap().layout().availability(&id("assistant")), Availability::Available);
+}

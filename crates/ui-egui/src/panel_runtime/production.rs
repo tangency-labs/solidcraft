@@ -715,6 +715,13 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     Ok(())
 }
 
+pub(super) fn document_stale(app: &crate::SolveApp) -> bool {
+    app.panel_runtime
+        .as_ref()
+        .and_then(|integration| integration.production.as_ref())
+        .is_some_and(|state| state.0.try_borrow().is_ok_and(|snapshot| snapshot.document.0 != app.session.document_id))
+}
+
 #[cfg(test)]
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {
     drain_production_actions_with_ctx(app, None)

@@ -1718,7 +1718,7 @@ fn click_feature(app: &mut SolveApp, order: &[u64], id: u64, modifiers: egui::Mo
     } else if modifiers.command || modifiers.ctrl {
         toggle_feature(app, id);
     } else if !modifiers.any() && crate::browser::pick_sketch_into_dialog(app, id) {
-        // Extrude, Revolve or Emboss took every profile of the sketch (#6106).
+        // The open form took every profile of the sketch (#6106, #7381).
     } else {
         select_one(app, id);
     }
@@ -2419,6 +2419,7 @@ mod tests {
             components: Vec::new(),
             occurrences: Vec::new(),
             join: false,
+            blend_copies_together: false,
             pattern: PatternKind::Path {
                 path_sketch: solidcraft_engine::doc::SketchId(0),
                 path: Vec::new(),

@@ -124,9 +124,30 @@ impl DocSlot {
     /// pending edit, open dialog/tool, background job, or Assistant turn targeting it.
     pub(crate) fn release_background_forms_if_idle(&mut self, busy_elsewhere: bool) {
         if !busy_elsewhere && self.is_idle_for_background_release() {
-            self.session.release_background_forms();
+            free_forms_off_window(self.session.release_background_forms());
         }
     }
+}
+
+/// Free a left design's kernel forms on a thread of their own: those of a large import take half
+/// a second to free. The thread rests for as long as it frees, so that the window, which shares
+/// the memory allocator with it, is not held up when the design is gone back to at once. Where no
+/// thread starts (the browser has none) they are freed here, at once.
+fn free_forms_off_window(forms: Vec<solidcraft_kernel::LetGoForm>) {
+    if forms.is_empty() {
+        return;
+    }
+    let _ = solidcraft_kernel::kernel_thread("left design").spawn(move || {
+        let mut began = web_time::Instant::now();
+        for form in forms {
+            drop(form);
+            let freeing = began.elapsed();
+            if freeing >= std::time::Duration::from_millis(1) {
+                std::thread::sleep(freeing);
+                began = web_time::Instant::now();
+            }
+        }
+    });
 }
 
 /// Take the active design's dialog, Parameters and Design Properties windows, tool and toolbar
@@ -148,7 +169,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         crate::command_sketch::forget(app);
         app.tool = None;
         crate::drawing_workspace::close_panel(app);
-        let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
+        let tab = app.preferences.remember_toolbar_tab.then(|| (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
         return DocWork { bom, params, design_properties, tab, ..DocWork::default() };
     }
     DocWork {
@@ -159,7 +180,7 @@ fn take_work(app: &mut SolveApp, presenting: bool) -> DocWork {
         inline_sketch: app.inline_sketch.take(),
         editing_state: app.editing_state.take(),
         tool: app.tool.take(),
-        tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone())),
+        tab: Some((app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone())),
     }
 }
 
@@ -182,7 +203,7 @@ fn put_work(app: &mut SolveApp, work: DocWork) {
         Some((tab, context, back)) => {
             app.ui.tab = tab;
             app.ui.ribbon_context = context;
-            app.ui.sketch_return_tab = back;
+            app.ui.mode_return_tab = back;
         }
         None => {
             app.ui.ribbon_context = None;
@@ -299,6 +320,9 @@ pub struct Documents {
     pub reverting: bool,
     /// Quitting: the tabs answered so far with Don't Save (`None`: not quitting).
     pub quitting: Option<Vec<usize>>,
+    /// The person (or `app.quit`) chose to quit. A close the host forces (a system shutdown, a
+    /// lost GPU) sets only `SolveApp::quit_requested`.
+    pub(crate) quit_chosen: bool,
     /// The "save changes?" button the arrow keys have picked; Enter gives it.
     pub choice: Answer,
     /// A grouped prompt and its save queue; row actions update the remaining tab indices.
@@ -365,6 +389,9 @@ pub struct Documents {
     /// (`agent_chat::with_tool_request`), so foreground command guards see whether Main or a
     /// specific Dedicated owner tab is following.
     pub(crate) active_tool_caller: ActiveToolCaller,
+    /// The last design closed: its picture on the GPU is let go of at the end of the frame
+    /// ([`SolveApp::retain_view_pictures`]).
+    pub(crate) last_closed: bool,
     /// Recently active tab ids, oldest first and current last, so `document.close` returns to
     /// the previously active tab instead of jumping to a neighbour.
     recent_tabs: Vec<u64>,
@@ -738,6 +765,15 @@ pub(crate) fn tab_id_for_uid(app: &mut SolveApp, uid: u64) -> Option<u64> {
 /// Tab strip index for stable `tab` id (without allocating an id for tab 0).
 pub(crate) fn tab_index_for_tab_id(app: &SolveApp, tab: u64) -> Option<usize> {
     app.docs.tab_index(tab)
+}
+
+/// The design shown was closed: what the window kept to draw it goes, so that it is freed. A design
+/// only left for another tab keeps it: what the other one does not replace serves again on the way back.
+pub(crate) fn forget_closed(app: &mut SolveApp) {
+    app.preview.reset();
+    app.viewport.forget_design();
+    crate::point_clouds::forget();
+    crate::model_weld_symbols::forget_ties();
 }
 
 /// Put `slot` into the app and return what was there.
@@ -1626,15 +1662,59 @@ fn apply_recalled_view(app: &mut SolveApp, view: &DesignView) {
     apply_view(app, view);
     (app.ui.perspective, app.ui.up_axis) = projection;
     show_look(app, view);
-    // The remembered camera is shown as it was left. The framing the open asked for, the app's
-    // first one in a new session, and the one the open makes once its parts are meshed would each
-    // keep its direction but change its zoom and centre (#23271).
     if view.kind == ViewKind::Model && view.spec.is_some() {
-        app.pending_fit = None;
-        app.fitted = true;
-        crate::open_meshing::keep_camera(app);
-        app.docs.camera_recalled = true;
+        keep_opened_camera(app);
     }
+}
+
+/// A design just opened from its file comes up at its own Home view (Set Current View as Home,
+/// saved with it), as whoever set it left it for the next person to open it, not at the iso view
+/// (#28968). The views it is remembered with ([`design_opened`]) come after this and win.
+pub(crate) fn show_opened_home(app: &mut SolveApp) {
+    let Some(home) = own_home(&app.session, app.ui.up_axis) else { return };
+    app.cam = home;
+    keep_opened_camera(app);
+}
+
+/// The design's own Home view, when it has one a view can be drawn from, seen as it was set in
+/// the world's up axis `up` of whoever opens it: one set with Y up, opened where Z is up, shows
+/// the same picture instead of being turned to the iso view by the change of up axis, and the
+/// opener's up axis stays theirs.
+fn own_home(session: &Session, up: solidcraft_viewport::UpAxis) -> Option<Camera> {
+    let home = solidcraft_engine::view::home_view(session).filter(Camera::is_valid)?;
+    if home.up == up {
+        return Some(home);
+    }
+    let (right, _, back) = home.basis();
+    let turned = Camera { up, ..home };
+    turned.with_frame(right, back).filter(Camera::is_valid)
+}
+
+/// A design opened in a tab behind the shown one comes up at its own Home view when it is shown,
+/// as one opened in front does ([`show_opened_home`]), instead of being framed then.
+fn home_when_shown(slot: &mut DocSlot, up: solidcraft_viewport::UpAxis) {
+    if let Some(home) = own_home(&slot.session, up) {
+        slot.cam = home;
+        slot.fit = false;
+    }
+}
+
+/// [`home_when_shown`] for the design just opened behind, in the tab of session `uid`.
+pub(crate) fn opened_behind(app: &mut SolveApp, uid: u64) {
+    let up = app.ui.up_axis;
+    if let Some(slot) = app.docs.slots.iter_mut().flatten().find(|slot| slot.session.uid == uid) {
+        home_when_shown(slot, up);
+    }
+}
+
+/// The camera an opened design shows now is shown as it is. The framing the open asked for, the
+/// app's first one in a new session, and the one the open makes once its parts are meshed would
+/// each keep its direction but change its zoom and centre (#23271).
+fn keep_opened_camera(app: &mut SolveApp) {
+    app.pending_fit = None;
+    app.fitted = true;
+    crate::open_meshing::keep_camera(app);
+    app.docs.camera_recalled = true;
 }
 
 /// Run `draw` with the Model view `id` standing in for the shown one: its camera and analyses are
@@ -3130,12 +3210,15 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         open_tab_behind(app, Session::default())?;
         let at = app.docs.active + 1;
         let result = {
-            let SolveApp { docs, personal_materials, preferences, .. } = app;
+            let SolveApp { docs, personal_materials, preferences, ui, .. } = app;
             let Some(slot) = docs.slots.get_mut(at).and_then(Option::as_mut) else {
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
             let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
+            if id == "doc.open" {
+                home_when_shown(slot, ui.up_axis);
+            }
             if id == "file.new"
                 && let Some(obj) = reply.as_object_mut()
             {
@@ -3764,9 +3847,13 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         app.cam = Camera::default();
         app.fit_view();
         put_view(app, DocView::default());
+        // Behind the start page neither the view nor the Browser asks about the blank design, and
+        // what they kept of the closed one would stay.
+        forget_closed(app);
+        crate::browser::forget_model(app);
         // The remembered views stay where they are kept, the closed design's just added.
         let view_memory = std::mem::take(&mut app.docs.view_memory);
-        app.docs = Documents { view_memory, ..Documents::default() };
+        app.docs = Documents { view_memory, last_closed: true, ..Documents::default() };
         if following {
             crate::agent_chat::rebind_turn_tab(app);
         }
@@ -3794,6 +3881,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, next_override: Opt
         // Show `next_override` (if given) or a neighbour first, then drop this one.
         let next = next_override.filter(|&idx| idx < n && idx != i).unwrap_or_else(|| if i + 1 < n { i + 1 } else { i - 1 });
         switch(app, next);
+        forget_closed(app);
     }
     let mut closed = None;
     if let Some(mut slot) = app.docs.slots.remove(i) {
@@ -4147,9 +4235,10 @@ fn quit_step(app: &mut SolveApp) {
             // Don't Save means discard: no recovery copy is kept for the next launch either.
             for i in skip {
                 switch(app, i);
-                app.session.mark_saved();
+                app.session.discard_unsaved();
             }
             app.docs.quitting = None;
+            app.docs.quit_chosen = true;
             app.quit_requested = true;
             for i in 0..app.docs.count() {
                 remember_views(app, i);
@@ -6126,7 +6215,7 @@ mod tests {
         assert!(title_commands(&mut a).is_empty(), "unchanged frames send no command");
         a.session.execute("component.rename", &json!({"component": 0, "name": "Bracket"})).unwrap();
         assert_eq!(title_commands(&mut a), ["Bracket * — SolidCraft"]);
-        let path = std::env::temp_dir().join(format!("solidcraft-window-title-{}.solidcraft", std::process::id()));
+        let path = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-window-title-{}.solidcraft", std::process::id()));
         let path = path.to_string_lossy().into_owned();
         a.session.execute("file.save", &json!({"path": path})).unwrap();
         let saved = a.session.doc.name.clone();
@@ -6199,7 +6288,7 @@ mod tests {
     #[test]
     fn reopening_saved_design_preserves_dirty_session_and_view() {
         let mut a = super::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-        let path = std::env::temp_dir().join(format!("solidcraft-reopen-{}.solidcraft", std::process::id()));
+        let path = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-reopen-{}.solidcraft", std::process::id()));
         let path = path.to_string_lossy().into_owned();
         a.session.execute("file.save", &serde_json::json!({"path": path})).unwrap();
         a.session.execute("solid.box", &serde_json::json!({"length": 10, "width": 12, "height": 14})).unwrap();
@@ -6712,6 +6801,55 @@ mod tests {
         }
     }
 
+    /// What the window keeps to draw a design goes when its tab closes, and the design is freed:
+    /// another design comes in, or the last one leaves the start page, behind which none is drawn.
+    #[test]
+    fn a_closed_design_is_freed() {
+        use std::sync::Arc;
+        for last in [false, true] {
+            let mut h = design_open();
+            h.app.preferences.show_home_on_startup = true;
+            // Scenes are built as for a GPU, though there is none here.
+            h.app.viewport.gpu = Some(crate::gpu::GpuTarget {
+                format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                depth: None,
+                samples: 1,
+                tess: false,
+                oit: false,
+                edges: false,
+            });
+            if !last {
+                open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+            }
+            // Placed, so that the model in place is a state of its own.
+            h.app.run("component.create", json!({"name": "Part"})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            let body = h.app.session.world_state().unwrap().bodies[0].name.clone();
+            // Lit, and its faces looked up: more is kept of it.
+            h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: body.clone() }];
+            h.frames(3);
+            assert!(crate::dialogs::planar_face(&h.app.session, &body, 0).is_some());
+            assert!(!h.app.viewport.blocks.lock().unwrap().is_empty(), "its scene was never built");
+            let s = &h.app.session;
+            let (model, doc, world) = (Arc::downgrade(&s.model.state()), Arc::downgrade(&s.doc), Arc::downgrade(&s.world_state().unwrap()));
+            assert!(!model.ptr_eq(&world));
+            let held = || [model.strong_count(), world.strong_count(), doc.strong_count()];
+            let tab = h.app.docs.active;
+            close(&mut h.app, tab, true);
+            assert_eq!(h.app.home.open, last, "only the last design leaves the start page");
+            // A worker still at it lets go when it is done.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                h.frame();
+                if held() == [0; 3] || std::time::Instant::now() > deadline {
+                    break;
+                }
+            }
+            assert_eq!(held(), [0; 3], "its model, placed model or document is held, last: {last}");
+            assert!(!last || h.app.viewport.blocks.lock().unwrap().is_empty(), "its scene is held");
+        }
+    }
+
     fn app() -> SolveApp {
         SolveApp::new(Session::default(), Services::default())
     }
@@ -6811,7 +6949,7 @@ mod tests {
     /// although it was never saved as a design. Changed, it asks again.
     #[test]
     fn an_opened_step_file_closes_without_asking_until_it_is_changed() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-close-step-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-close-step-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let step = dir.join("Block.step");
         let mut maker = solidcraft_engine_app::session();
@@ -7308,7 +7446,7 @@ mod tests {
     /// one that can't be read says so and opens nothing. Dropped elsewhere they do what they did.
     #[test]
     fn files_dropped_on_the_tab_bar_open_in_new_tabs_there() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-drop-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-tab-drop-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let plate = dir.join("plate.sc");
         let mut saved = solidcraft_engine_app::session();
@@ -7404,7 +7542,7 @@ mod tests {
     /// past the last tab it goes at the end, and a place that is no whole number is refused.
     #[test]
     fn doc_open_with_a_tab_place_opens_a_new_tab_there() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-open-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-tab-open-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut paths = Vec::new();
         for name in ["first", "last"] {
@@ -7441,7 +7579,7 @@ mod tests {
     /// after the active tab where `new_tab` alone would put it.
     #[test]
     fn doc_open_with_a_tab_place_and_new_tab_opens_at_the_place() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-tab-and-new-tab-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-tab-and-new-tab-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("first.sc");
         let mut s = solidcraft_engine_app::session();
@@ -8525,12 +8663,12 @@ mod tests {
     /// preference is off.
     #[test]
     fn a_design_gets_its_remembered_views_back_when_the_preference_is_on() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-documents-views-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-documents-views-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.preferences.show_design_view_switcher = true;
-        let path = std::env::temp_dir().join("solidcraft-remembered.scd").to_string_lossy().into_owned();
+        let path = solidcraft_engine::io::vfs::temp_dir().join("solidcraft-remembered.scd").to_string_lossy().into_owned();
         h.app.session.path = Some(path.clone());
         h.app.run("sketch.create", json!({"plane": "XY", "name": "Sketch1"})).unwrap();
         h.frames(2);
@@ -8932,7 +9070,7 @@ mod tests {
     #[test]
     fn a_scoped_caller_neither_sees_nor_shows_a_design_from_outside_its_folders() {
         use solidcraft_engine::io::vfs::{self, PathScope};
-        let base = std::env::temp_dir().join(format!("solidcraft-doc-list-scope-{}", std::process::id()));
+        let base = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-doc-list-scope-{}", std::process::id()));
         let (inside, outside) = (base.join("inside"), base.join("outside"));
         std::fs::create_dir_all(&inside).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
@@ -8990,7 +9128,7 @@ mod tests {
     /// open, and a failed open leaves the tabs and the shown design as they were.
     #[test]
     fn doc_open_with_new_tab_keeps_the_open_design() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-doc-open-tab-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-doc-open-tab-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("sheet.solidcraft").to_string_lossy().into_owned();
         let mut saved = solidcraft_engine_app::session();
@@ -9075,7 +9213,7 @@ mod tests {
 
         let mut a = app();
         a.preferences.save_prompt_one_at_a_time = true;
-        let file = std::env::temp_dir().join(format!("solidcraft-quit-save-{}.solidcraft", std::process::id()));
+        let file = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-quit-save-{}.solidcraft", std::process::id()));
         let _ = std::fs::remove_file(&file);
         a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
         a.run("file.save_as", json!({"path": file.to_string_lossy()})).unwrap();
@@ -9117,7 +9255,7 @@ mod tests {
     /// reason said, and the launch after that reopens normally again.
     #[test]
     fn reopen_plan_skips_what_killed_the_last_session() {
-        let dir = std::env::temp_dir().join(format!("solidcraft-reopen-plan-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-reopen-plan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("part.solidcraft");
@@ -9160,7 +9298,7 @@ mod tests {
         assert!(!a.quit_requested && a.docs.quitting.is_none() && a.session.is_dirty());
 
         // A picked file: saved, then quit.
-        let file = std::env::temp_dir().join(format!("solidcraft-quit-saveas-{}.solidcraft", std::process::id()));
+        let file = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-quit-saveas-{}.solidcraft", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let to = file.to_string_lossy().to_string();
         a.services.pick_save = Some(Box::new(move |_: &str, _: &[&str]| Box::pin(std::future::ready(Some(to.clone())))));
@@ -10071,6 +10209,23 @@ mod tests {
         assert!(a.docs.quitting.is_none());
     }
 
+    /// The kernel forms a left design lets go of are freed off the window's thread.
+    #[test]
+    fn a_left_designs_kernel_forms_are_freed_off_the_window_thread() {
+        use std::sync::mpsc::{Sender, channel};
+        struct Probe(Sender<std::thread::ThreadId>);
+        impl Drop for Probe {
+            fn drop(&mut self) {
+                let _ = self.0.send(std::thread::current().id());
+            }
+        }
+        let (tx, rx) = channel();
+        let probe: solidcraft_kernel::LetGoForm = std::sync::Arc::new(Probe(tx));
+        free_forms_off_window(vec![probe]);
+        let freed_on = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("freed");
+        assert_ne!(freed_on, std::thread::current().id());
+    }
+
     #[test]
     fn background_forms_wait_until_turn_or_sketch_becomes_idle_and_never_release_active_tab() {
         let mut a = app();
@@ -10184,7 +10339,7 @@ mod tests {
     #[test]
     fn a_closed_tab_is_freed_off_the_window_thread_after_its_autosave_and_work_are_let_go() {
         let timeout = std::time::Duration::from_secs(10);
-        let dir = std::env::temp_dir().join(format!("solidcraft-close-free-{}", std::process::id()));
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-close-free-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut a = app();
         let mut closing = solidcraft_engine_app::session();
