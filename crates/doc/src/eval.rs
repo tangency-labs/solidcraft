@@ -1639,6 +1639,12 @@ impl ModelState {
         self.tab_slots.get(&feature)
     }
 
+    /// What Endplate Connector `feature` found of its mating faces, as it placed its plates and
+    /// before it cut anything: its kinds and check lines; none without a Mating Surface.
+    pub fn mating_report(&self, feature: u64) -> Option<&crate::end_plate_mating::MatingReport> {
+        self.mating.get(&feature).map(|r| &**r)
+    }
+
     /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
     /// for an Endplate Connector, the body-name slots it left empty
     /// ([`crate::Feature::body_name_slots_left_out`]).
@@ -1777,6 +1783,8 @@ pub struct ModelState {
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
     /// What each Tab and Slot did (by feature id), for its result.
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
+    /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
+    pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
@@ -1969,6 +1977,7 @@ impl ModelState {
             cut_splits,
             dogbones,
             tab_slots,
+            mating,
             grown,
         } = self;
         ModelState {
@@ -2001,6 +2010,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
+            mating: mating.clone(),
             grown: grown.clone(),
         }
     }
@@ -2103,12 +2113,14 @@ impl ModelState {
         let feature = f.id;
         let depth = crate::naming::depth_after(before);
         let origin = Arc::new(crate::naming::NamingOrigin { feature: f.clone(), before: before.clone(), depth, mats });
-        // Pieces a cut left are named after their faces, not the kernel's shell order (unless
-        // the feature was saved when they were named in that order).
-        if !f.shell_piece_order {
-            crate::lineage::order_lumps(&mut self.bodies, &origin);
-        } else {
-            crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
+        // An explicitly named split piece already owns the original body slot. Other cuts
+        // order their pieces by face names or, in older designs, the saved shell order.
+        if !matches!(f.kind, FeatureKind::Split { keep_name_at: Some(_), .. }) {
+            if !f.shell_piece_order {
+                crate::lineage::order_lumps(&mut self.bodies, &origin);
+            } else {
+                crate::lineage::order_legacy_lumps(&mut self.bodies, before, doc, f);
+            }
         }
         match crate::lineage::legacy_picks_digest(&self.bodies, before, doc, f) {
             0 => self.legacy_picks.remove(&f.id),
@@ -6684,6 +6696,8 @@ struct ModelChange {
     grown: Option<GrownFaces>,
     /// A Tab and Slot's joints and tool faces.
     tab_slot: Option<tab_slot::TabSlotReport>,
+    /// An Endplate Connector's mating faces.
+    mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
     pattern_body_layout: Option<PatternBodyLayout>,
@@ -7115,6 +7129,7 @@ impl ModelState {
             && others_same(&self.cut_splits, &before.cut_splits, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
+            && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
@@ -7185,6 +7200,7 @@ impl ModelState {
             cut_split: self.cut_splits.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
+            mating: self.mating.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
@@ -7334,6 +7350,10 @@ impl ModelState {
         next.tab_slots.remove(&feature);
         if let Some(r) = &change.tab_slot {
             next.tab_slots.insert(feature, r.clone());
+        }
+        next.mating.remove(&feature);
+        if let Some(r) = &change.mating {
+            next.mating.insert(feature, r.clone());
         }
         next.pattern_left_out.remove(&feature);
         if let Some(l) = &change.pattern_left_out {
@@ -30480,7 +30500,21 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Split { body, plane, tool, tool_plane, tool_sheet, tool_faces, tool_bodies, sketch, line, curves, extend, whole_curves } => {
+        FeatureKind::Split {
+            body,
+            plane,
+            keep_name_at,
+            tool,
+            tool_plane,
+            tool_sheet,
+            tool_faces,
+            tool_bodies,
+            sketch,
+            line,
+            curves,
+            extend,
+            whole_curves,
+        } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
             let input = mb.traced();
@@ -30662,7 +30696,10 @@ fn eval_feature_kind(
             if parts.len() < 2 {
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
-            let parts = split_side_lumps(&mb.body, parts);
+            let mut parts = split_side_lumps(&mb.body, parts);
+            if let Some(point) = keep_name_at {
+                put_named_split_piece_first(&mut parts, point.0)?;
+            }
             let mut it = parts.into_iter();
             if let (Some(first), Some(slot)) = (it.next(), st.bodies.get_mut(i)) {
                 *slot = mb.remade(first);
@@ -34589,6 +34626,25 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
     }
     sides.extend(further);
     sides
+}
+
+/// Put the piece at the saved point first, preserving the order of the other pieces. Inspect
+/// the exact material of each solid, or the exact trimmed faces of an open surface piece.
+fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<()> {
+    let mut matched = None;
+    for (index, part) in parts.iter().enumerate() {
+        let body = &part.body;
+        let contains =
+            if body.is_surface() { body.face_at_point(point)?.is_some() } else { body.classify_point(point)? != kernel::PointClass::Outside };
+        if contains && matched.replace(index).is_some() {
+            return Err(DocError::Invalid("keep_name_at lies on more than one split piece; choose a point on only one piece".into()));
+        }
+    }
+    let ordered = matched.and_then(|index| parts.get_mut(..=index)).ok_or_else(|| {
+        DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into())
+    })?;
+    ordered.rotate_right(1);
+    Ok(())
 }
 
 /// Whether curve `id` of sketch `sketch` is one straight line, which splits as a plane

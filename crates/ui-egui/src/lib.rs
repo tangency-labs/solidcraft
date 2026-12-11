@@ -24,6 +24,7 @@ pub mod agent_chat;
 pub mod agent_cursor;
 pub mod agent_label;
 pub mod ai_connect;
+pub(crate) mod also_export;
 pub use solidcraft_ui_kit::app_bar;
 pub(crate) mod assemble_snap;
 #[cfg(feature = "bench-support")]
@@ -1015,6 +1016,9 @@ pub struct SolveApp {
     pub(crate) import_report: Option<import_report::Shown>,
     /// A Save or Save As being written on a worker (see [`save_job`]).
     saving: Option<save_job::Saving>,
+    /// The files Also save as STL, 3MF and STEP is writing beside designs just saved (see
+    /// [`also_export`]).
+    also_exports: Vec<also_export::Running>,
     host_saves: Vec<save_job::HostSaving>,
     host_save_left_dirty: std::collections::HashSet<u64>,
     /// A signature check running on a worker (see [`verify_job`]).
@@ -1566,6 +1570,7 @@ impl SolveApp {
             workshop: Default::default(),
             import_report: None,
             saving: None,
+            also_exports: Vec::new(),
             host_saves: Vec::new(),
             host_save_left_dirty: Default::default(),
             verifying: None,
@@ -2899,8 +2904,8 @@ impl SolveApp {
                 // A locked view angle (#4581) never moves with the mouse or the arrow keys.
                 let to = crate::view_angles::keep_locked(self, self.cam, to);
                 if v.get("continuous").and_then(Value::as_bool).unwrap_or(false) {
-                    self.cancel_view_animation();
-                    self.cam = to;
+                    // A pan or zoom keeps a view change under way going; an orbit stops it.
+                    self.pan_or_zoom_view(|app| app.cam = to);
                 } else if v.get("fit").and_then(Value::as_bool).unwrap_or(false) {
                     self.animate_to_fitted(to);
                 } else {
@@ -4691,7 +4696,7 @@ impl SolveApp {
 
     /// Where the camera is going: the end of the running camera animation, else where it is.
     pub(crate) fn settled_cam(&self) -> Camera {
-        self.cam_anim.map_or(self.cam, |a| a.to)
+        self.cam_anim.map_or(self.cam, |a| a.end())
     }
 
     /// Pass the original marker to the next editor. Restoring it between editors could finish
@@ -5724,6 +5729,25 @@ impl SolveApp {
         self.cam_anim = None;
     }
 
+    /// Pan or zoom the view with `navigate`, which moves only the camera's target and distance.
+    /// A view change under way (a new sketch turning to face the user, a standard view) keeps
+    /// turning with the pan and zoom carried along, so it still ends exactly on its direction: a
+    /// pan used to stop it half way, leaving the sketch seen at a slant (owner, 2026-12-11). If
+    /// `navigate` turned the view after all, the user took it over and the change stops there, as
+    /// an orbit stops it.
+    pub(crate) fn pan_or_zoom_view(&mut self, navigate: impl FnOnce(&mut Self)) {
+        let animation = self.cam_anim.take();
+        self.cancel_view_animation();
+        let shown = self.cam;
+        navigate(self);
+        if self.cam_anim.is_none()
+            && let Some(mut animation) = animation
+            && animation.carry(&shown, &self.cam)
+        {
+            self.cam_anim = Some(animation);
+        }
+    }
+
     /// Is the 3D view dark? As the window, unless Preferences give the view its own (#4146).
     pub fn viewport_dark(&self) -> bool {
         self.preferences.viewport_theme.dark().unwrap_or(self.ui.dark)
@@ -5792,6 +5816,7 @@ impl SolveApp {
         file_load::tick(self, ctx);
         dialogs_insert_drawing::tick(self);
         save_job::tick(self, false);
+        also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);

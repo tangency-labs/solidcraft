@@ -1,0 +1,1 @@
+exchange: re-anchor far-held imported line edges before pcurve construction so placing a body preserves record agreement instead of amplifying carrier-point rounding

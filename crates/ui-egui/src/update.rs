@@ -154,7 +154,11 @@ pub enum InstallKind {
     Snap {
         store: bool,
     },
-    Deb,
+    /// A `.deb`: installed from SolidCraft's apt repository (`repo`: its source is in
+    /// /etc/apt/sources.list.d, so `apt upgrade` updates it), or from a downloaded file.
+    Deb {
+        repo: bool,
+    },
     Rpm,
     /// The plain `.tar.gz`, unpacked somewhere.
     LinuxTarball,
@@ -214,7 +218,10 @@ pub fn detect(p: &Probe) -> InstallKind {
             if exe.starts_with("/usr") {
                 // nfpm installs both packages under /usr; dpkg keeps a file list per package.
                 if (p.exists)(Path::new("/var/lib/dpkg/info/solidcraft.list")) {
-                    return InstallKind::Deb;
+                    // The source file the install instructions add (one-line or deb822 format).
+                    let repo = (p.exists)(Path::new("/etc/apt/sources.list.d/solidcraft.list"))
+                        || (p.exists)(Path::new("/etc/apt/sources.list.d/solidcraft.sources"));
+                    return InstallKind::Deb { repo };
                 }
                 if (p.exists)(Path::new("/var/lib/rpm")) || (p.exists)(Path::new("/usr/lib/sysimage/rpm")) {
                     return InstallKind::Rpm;
@@ -415,7 +422,7 @@ fn this_managed_by(_kind: &InstallKind) -> Option<String> {
 impl InstallKind {
     /// The package manager updates it: Download isn't the way (the window shows the command).
     pub fn system_managed(&self) -> bool {
-        matches!(self, InstallKind::Flatpak(_) | InstallKind::Snap { store: true })
+        matches!(self, InstallKind::Flatpak(_) | InstallKind::Snap { store: true } | InstallKind::Deb { repo: true })
     }
 
     /// A short name for Preferences and docs.
@@ -427,7 +434,7 @@ impl InstallKind {
             InstallKind::Flatpak(_) => "Flatpak",
             InstallKind::Snap { store: true } => "Snap",
             InstallKind::Snap { store: false } => "Snap (installed from a file)",
-            InstallKind::Deb => ".deb package",
+            InstallKind::Deb { .. } => ".deb package",
             InstallKind::Rpm => ".rpm package",
             InstallKind::LinuxTarball => ".tar.gz",
             InstallKind::WindowsMsi => "Windows installer (.msi)",
@@ -453,7 +460,8 @@ impl InstallKind {
             InstallKind::Snap { store: false } => {
                 Some(format!("sudo snap install --dangerous ./{}", asset.unwrap_or("solidcraft-linux-x86_64.snap")))
             }
-            InstallKind::Deb => Some(format!("sudo apt install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.deb"))),
+            InstallKind::Deb { repo: true } => Some("sudo apt update && sudo apt upgrade".into()),
+            InstallKind::Deb { repo: false } => Some(format!("sudo apt install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.deb"))),
             InstallKind::Rpm => Some(format!("sudo dnf install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.rpm"))),
             _ => None,
         }
@@ -479,7 +487,7 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
         InstallKind::AppImage(_) => format!("solidcraft-linux-{}.AppImage", unix?),
         InstallKind::Flatpak(_) => format!("solidcraft-linux-{}.flatpak", unix?),
         InstallKind::Snap { .. } => format!("solidcraft-linux-{}.snap", unix?),
-        InstallKind::Deb => format!("solidcraft-linux-{}.deb", unix?),
+        InstallKind::Deb { .. } => format!("solidcraft-linux-{}.deb", unix?),
         InstallKind::Rpm => format!("solidcraft-linux-{}.rpm", unix?),
         InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", unix?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
@@ -1152,7 +1160,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::text(ui, &tr!("update.managed", manager = manager), ui_kit::Text::Report("managed", false));
             } else if let Some(cmd) = kind.update_command(asset.as_deref()) {
                 let how = match kind {
-                    InstallKind::Deb | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
+                    InstallKind::Deb { repo: false } | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
                     _ => "update.system_hint",
                 };
                 ui_kit::text(ui, &solidcraft_ui_text::format(how, &[("kind", kind.label())]), ui_kit::Text::Report("how", false));
