@@ -1887,8 +1887,10 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     let turn_normal = loops_turn_normal(k, curves, out.curves_box.sphere_bound().center)?;
 
     let mut plane_base_count: usize = 0;
-    // Not upstream (solidcore#3659): the loops' area vectors summed (below)
+    // Not upstream (solidcore#3659): the loops' area vectors summed, and the sum of
+    // `|p1 - b| |p2 - b|` over their terms, the scale of the sum's rounding (below)
     let mut area_sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut area_scale = 0.0_f64;
 
     // start-next-loop while block: find a curve not yet used in a loop
     while let Some(first) = seen.iter().position(|&s| !s) {
@@ -2023,12 +2025,15 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
         // for every current-loop point pair - gather loop point sum and the normal sum
         // Not upstream (solidcore#3659): beside upstream's Newell sum about the origin,
         // `loop_area` sums `(p1 - b) x (p2 - b)` about the loop's first point `b`. Over
-        // a closed loop both are twice its area vector. Where the loop's ends miss each
-        // other (by up to the larger of the tolerance and a thousandth of the curves'
-        // size), the sum about the origin lacks the closing pair's term, as large as
-        // the miss times its distance from the origin (on the plane `z = c`, x is off
-        // by `2 c` times the miss in y); about `b` every term is square to a plane
-        // through `b`, whatever the miss and wherever the loop lies.
+        // the closed polygon of the loop's chords both are twice its area vector. Where
+        // consecutive curve ends meet only within the matching tolerance (the larger of
+        // the tolerance and a thousandth of the curves' size), the sum about the origin
+        // lacks the term of each such gap, as large as the gap times its distance from
+        // the origin (on the plane `z = c`, x is off by `2 c` times a gap in y); about
+        // `b` every term of points in one plane is square to it, whatever the gaps and
+        // wherever the plane lies. (`loops_turn_normal` sums a like vector, but over
+        // all the curves at once, each term taken the way of the largest; the plane
+        // needs each loop's own vector, taken the way of the loops before it.)
         let base = at(&loop_points, 0)?;
         let mut loop_normal = Vec3::new(0.0, 0.0, 0.0);
         let mut loop_area = Vec3::new(0.0, 0.0, 0.0);
@@ -2041,7 +2046,9 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
                 loop_normal.y + (p1.z - p2.z) * (p1.x + p2.x),
                 loop_normal.z + (p1.x - p2.x) * (p1.y + p2.y),
             );
-            loop_area += (p1 - base).cross(p2 - base);
+            let (d1, d2) = (p1 - base, p2 - base);
+            loop_area += d1.cross(d2);
+            area_scale += d1.length() * d2.length();
             out.plane_point += p1;
             plane_base_count += 1;
             jj += 2;
@@ -2075,12 +2082,23 @@ pub fn order_curves_into_loops(k: &Kernel, curves: &[Curve], tol_3d: f64) -> Res
     // where upstream averages the loops' unit normals pairwise (`out.plane_normal`
     // above). For loops in one plane the sum points along the plane's normal and each
     // loop counts by its area; the average gives a sliver hole of almost no area,
-    // whose normal a sub-tolerance miss can tip, as much weight as the outline. Loops
-    // with no area between them (collinear curves) keep upstream's average, and a
-    // single loop keeps upstream's normal.
+    // whose normal a sub-tolerance gap can tip, as much weight as a loop before it. A
+    // single loop keeps upstream's normal, and so do loops whose summed vector is not
+    // longer than its rounding (collinear curves, no area between them) or not finite.
+    // The rounding: each component of `d1 x d2` is two products of rounded differences
+    // and their difference, within `gamma(4) (|d1.y d2.z| + |d1.z d2.y|)`, at most
+    // `gamma(4) |d1| |d2|`; summing the `n` pairs and the loops' vectors adds
+    // `gamma(n + loops)` of the terms' sizes, so the sum's length is off by at most
+    // `sqrt(3) gamma(n + loops + 4) area_scale`. The factor 2 covers the rounding of
+    // the length and of `area_scale` themselves (each relative, far under 1).
     if out.loop_counts.len() > 1 {
-        if let Ok(n) = area_sum.unitize() {
-            out.plane_normal = n;
+        let rounding = 3.0_f64.sqrt()
+            * crate::nurbs::math::gamma(plane_base_count + out.loop_counts.len() + 4)
+            * area_scale;
+        if area_sum.length() > 2.0 * rounding {
+            if let Ok(n) = area_sum.unitize() {
+                out.plane_normal = n;
+            }
         }
     }
 
