@@ -154,6 +154,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         text: None,
         decimals: None,
         override_text: None,
+        text_height: None,
         tolerance: None,
         choose_diameter: false,
         fit_sheet: false,
