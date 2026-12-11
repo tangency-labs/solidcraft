@@ -618,9 +618,9 @@ fn single_edgeuse_on(b: &Brep, e: EdgeId, fa: FaceId) -> Result<Option<EdgeuseId
 /// and its adjacent exterior interval `adj_interval` stay out of `fe_id`'s interior across a
 /// planar neighbour face `Z` of edge `eid`:
 /// - `E`'s curve lies in `Z`'s plane within `plane_eps <= e_tol`,
-/// - at the free end `p_t`, `curve_3d(p_t)` is strictly outside `Z`'s plane (`s < -round_err`),
 /// - every hull point of `interval` and of `adj_interval` stays at or outside `E`'s tolerance
-///   band (`s <= e_tol + round_err`, so the curve never enters `fe_id` beyond `E`'s zone), and
+///   band (`s <= e_tol + round_err`, so the approximate SSI curve never enters `fe_id` beyond
+///   `E`'s zone), and
 /// - `adj_interval`'s midpoint lies strictly outside `Z`'s tolerance band
 ///   (`s < -(e_tol + round_err)`).
 #[allow(clippy::too_many_arguments)]
@@ -636,7 +636,6 @@ fn proved_outside_planar_neighbour<O: ClassObject>(
     curve_3d_handle: O,
     interval: Extent1d,
     adj_interval: Extent1d,
-    p_t: f64,
 ) -> Result<bool> {
     let Some(curve_3d) = brep.curve(curve_3d_handle) else {
         return Ok(false);
@@ -665,7 +664,6 @@ fn proved_outside_planar_neighbour<O: ClassObject>(
     if e_hull.is_empty() {
         return Ok(false);
     }
-    let q_p = curve_3d.evaluate_point(k, p_t)?;
     let q_adj_mid = curve_3d.evaluate_point(k, 0.5 * (adj_interval.min() + adj_interval.max()))?;
 
     let e_faces = edge::faces(b_e, eid, None)?;
@@ -716,11 +714,6 @@ fn proved_outside_planar_neighbour<O: ClassObject>(
             let d = q - p0;
             plane_eps + 2.0 * err + (d.x.abs() + d.y.abs() + d.z.abs()) * gamma(6)
         };
-        // Free end `P` must already lie strictly outside `Z`'s plane.
-        let s_p = (q_p - p0).dot(n_in);
-        if !s_p.is_finite() || s_p >= -round_err(q_p, 0.0) {
-            continue;
-        }
         // Adjacent interval must move strictly outside `Z`'s tolerance band.
         let s_adj_mid = (q_adj_mid - p0).dot(n_in);
         if !s_adj_mid.is_finite() || s_adj_mid >= -(e_tol + round_err(q_adj_mid, 0.0)) {
@@ -743,7 +736,7 @@ fn proved_outside_planar_neighbour<O: ClassObject>(
 
 /// Certified proof that the intersection curve piece over `interval` (and its adjacent
 /// exterior interval `adj_interval`) stays out of `fe_handle`'s interior across boundary edge
-/// `e_handle` and leaves strictly to the exterior side at the free end `p_t`.
+/// `e_handle` and leaves strictly to the exterior side on `adj_interval`.
 ///
 /// First tries a certified 3D half-space proof against any planar neighbour face `Z` of `E`
 /// ([`proved_outside_planar_neighbour`], which handles curved planar-section boundary edges
@@ -762,7 +755,6 @@ fn proved_outside_trim<O: ClassObject>(
     interval: Extent1d,
     adj_interval: Extent1d,
     v_t: f64,
-    p_t: f64,
     v_pt: Point3,
 ) -> Result<bool> {
     // 1. Evaluate the exact 3D inward binormal of `fe` along `E` near `V` (requires `&mut brep`).
@@ -824,7 +816,6 @@ fn proved_outside_trim<O: ClassObject>(
         curve_3d_handle,
         interval,
         adj_interval,
-        p_t,
     )? {
         return Ok(true);
     }
@@ -896,6 +887,16 @@ fn proved_outside_trim<O: ClassObject>(
     if uv_hull.is_empty() {
         return Ok(false);
     }
+    let Some(adj_uv_hull) = uv_crv.piece_hull_points(&adj_interval) else {
+        return Ok(false);
+    };
+    if adj_uv_hull.is_empty() {
+        return Ok(false);
+    }
+    let uv_tol = e_tol / d_left_len;
+    if !uv_tol.is_finite() {
+        return Ok(false);
+    }
     let signed_inward = |q: Point3| (q.x - a_uv.x) * n_in.0 + (q.y - a_uv.y) * n_in.1;
     let round_err = |q: Point3, err: f64| {
         trim_eps + 2.0 * err + ((q.x - a_uv.x).abs() + (q.y - a_uv.y).abs()) * gamma(6)
@@ -911,31 +912,32 @@ fn proved_outside_trim<O: ClassObject>(
         return Ok(false);
     }
 
-    // Free end `P` must be certified strictly outside `fe`.
-    let q_p = uv_crv.evaluate_point(k, p_t)?;
-    let s_p = signed_inward(q_p);
-    let err_p = round_err(q_p, 0.0);
-    if !s_p.is_finite() || s_p >= -err_p {
+    // Adjacent interval must move strictly outside `fe`'s UV trim band.
+    let q_adj_mid = uv_crv.evaluate_point(k, 0.5 * (adj_interval.min() + adj_interval.max()))?;
+    let s_adj_mid = signed_inward(q_adj_mid);
+    if !s_adj_mid.is_finite() || s_adj_mid >= -(uv_tol + round_err(q_adj_mid, 0.0)) {
         return Ok(false);
     }
 
-    // Every hull point of the piece must stay at or outside `trim_uv` (never entering `fe`).
-    for &(q, qerr) in &uv_hull {
-        let s = signed_inward(q);
-        let err = round_err(q, qerr);
-        if !s.is_finite() || !err.is_finite() || s > err {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    // Neither the stub nor the adjacent interval may enter `fe`'s interior past `E`'s zone.
+    let stays_out_of_interior = |hull: &[(Point3, f64)]| {
+        hull.iter().all(|&(q, qerr)| {
+            let s = signed_inward(q);
+            let err = uv_tol + round_err(q, qerr);
+            s.is_finite() && err.is_finite() && s <= err
+        })
+    };
+    Ok(stays_out_of_interior(&uv_hull) && stays_out_of_interior(&adj_uv_hull))
 }
 
 /// Drops, in each non-coincident face pair `(F1, F2)`, a grazing stub along a boundary edge
 /// `E` of one face (`F_e`) right before an end vertex `V` of `E`, when:
 /// - the adjacent interval across the free end `P` leaves `F_e` (`Unknown`),
-/// - the intersection curve's piece over the stub is certified by convex-hull enclosure
-///   to stay on the exterior side of `E`'s trim on `F_e` (via a planar neighbour face `Z`
-///   in 3D or a straight UV trim line) and strictly outside at `P` ([`proved_outside_trim`]),
+/// - the intersection curve over the stub and its adjacent interval is certified by
+///   convex-hull enclosure to stay out of `F_e`'s interior past `E`'s tolerance band (via a
+///   planar neighbour face `Z` in 3D or a straight UV trim line) and the adjacent interval's
+///   midpoint lies strictly outside `E`'s tolerance band on the exterior side
+///   ([`proved_outside_trim`]),
 /// - `E`'s other faces `Z` have no curve along `E` against the opposite face `F_f`, and
 /// - no other curve interval in the intersection meets `P`.
 ///
@@ -964,7 +966,6 @@ pub(super) fn drop_grazing_edge_spurs<O: ClassObject>(
         interval: Extent1d,
         adj_interval: Extent1d,
         v_t: f64,
-        p_t: f64,
         v_pt: Point3,
     }
     let mut candidates: Vec<Candidate<O>> = Vec::new();
@@ -1179,7 +1180,6 @@ pub(super) fn drop_grazing_edge_spurs<O: ClassObject>(
                             interval: ivl_e.interval,
                             adj_interval,
                             v_t,
-                            p_t,
                             v_pt,
                         });
                         break;
@@ -1203,7 +1203,6 @@ pub(super) fn drop_grazing_edge_spurs<O: ClassObject>(
             cand.interval,
             cand.adj_interval,
             cand.v_t,
-            cand.p_t,
             cand.v_pt,
         )? {
             drops.push((cand.pi, cand.ci, cand.ll, cand.v_pt));
