@@ -1381,6 +1381,7 @@ pub fn seam_angle_within(
         .collect();
     let mut spent = 0_usize;
     while let Some((a, b, depth)) = stack.pop() {
+        k.check_cancelled(OP)?;
         if spent >= budget {
             return Ok(false);
         }
