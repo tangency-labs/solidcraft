@@ -694,6 +694,27 @@ fn robot_export_replies_declare_the_modelled_thread_count() {
     }
 }
 
+/// #30145 review: `model_threads` exports a scratch copy of the design, which has no file of its
+/// own. The linked designs are read only from the folders beside the design's file, so the copy
+/// takes the design's file as its host: a saved design that links others writes the same URDF,
+/// with the same expanded joints, with `model_threads` as without it. Before, the copy had no host
+/// file and the expansion did not find the linked designs.
+#[test]
+fn model_threads_keeps_the_expansion_of_linked_designs() {
+    let mut d = designs("expand-model-threads");
+    run(&mut d.top, "file.save", json!({"path": d.dir.join("top.sc")}));
+    let (a, b) = twin_folders(&d.dir);
+    let plain = run(&mut d.top, "file.export", json!({"path": a.join("robot.urdf"), "expand_linked": true, "mimic": true}));
+    let threaded =
+        run(&mut d.top, "file.export", json!({"path": b.join("robot.urdf"), "expand_linked": true, "mimic": true, "model_threads": "all"}));
+    assert_eq!(threaded["modelled_threads"], json!(0), "{threaded}");
+    assert_eq!(plain["report"]["expanded"].as_array().map(Vec::len), Some(3), "{plain}");
+    assert_eq!(plain["report"], threaded["report"], "the same joints expanded");
+    let read = |p: PathBuf| std::fs::read(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+    assert_eq!(read(a.join("robot.urdf")), read(b.join("robot.urdf")), "the same file");
+    let _ = std::fs::remove_dir_all(&d.dir);
+}
+
 /// A link that keeps its design's components (a linked subassembly, #5526) has them in this design
 /// already: expanding linked designs takes them as they are, and does not read the design again.
 #[test]
