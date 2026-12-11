@@ -2477,3 +2477,50 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+/// Inserting a chamfer before an existing mirror reverses their id order. The old colon
+/// spelling puts the mirror suffix on the blend itself, despite its smaller feature id.
+#[test]
+fn saved_projection_of_a_chamfer_inserted_before_a_mirror_reopens() {
+    let mut s = crate::session();
+    block(&mut s);
+    run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": "YZ", "name": "Mirror"}));
+    run(&mut s, "timeline.roll_to", json!({"feature": "Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[40, 15, 10]], "distance": 1, "name": "Chamfer"}));
+    run(&mut s, "timeline.roll_to", json!({}));
+    assert!(id(&s, "Chamfer") > id(&s, "Mirror"));
+    let profile = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Projection"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": [-40, 15, 9]}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let state = s.model.state();
+    let expected = state.sketch(profile).unwrap().sketch.clone();
+    let block = id(&s, "Block");
+    let chamfer = id(&s, "Chamfer");
+    let mirror = id(&s, "Mirror");
+    let old = format!("F{block}:side:l2@F{mirror}.1|F{chamfer}:blend:F{block}:side:l2|F{block}:top@F{mirror}.1");
+    for on_edge in [true, false] {
+        let mut doc = solidcraft_doc::Document::clone(&s.doc);
+        let solidcraft_doc::FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(profile).unwrap().kind else { panic!("sketch") };
+        sketch.links[0].edge_name = Some(old.clone());
+        if !on_edge {
+            let solidcraft_sketch::LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("edge") };
+            at.z += 3.0;
+        }
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        if !on_edge {
+            assert!(error(&cold, "Projection").is_some());
+            continue;
+        }
+        assert_eq!(error(&cold, "Projection"), None);
+        let reopened = cold.model.state();
+        let actual = &reopened.sketch(profile).unwrap().sketch;
+        assert!(actual.links.iter().all(|link| !link.lost));
+        assert_eq!(actual.curves, expected.curves);
+        assert_eq!(actual.points, expected.points);
+        // Each block loses a triangular prism: (1 * 1 / 2) * 30 = 15 mm³.
+        let volume = run(&mut cold, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - 23970.0).abs() < 1e-5, "{volume}");
+    }
+}
