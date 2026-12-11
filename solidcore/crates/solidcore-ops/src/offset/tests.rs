@@ -13187,7 +13187,7 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
 
     all_fixes();
     // Extrude the section between a straight top and the R5 notch.
-    let extruded = |top_y, top_z| {
+    let extruded = |top_y, top_z, arc_end| {
         let profile = [
             Curve::Line {
                 start: [0.0, top_y, top_z],
@@ -13206,8 +13206,8 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
                 axis: [1.0, 0.0, 0.0],
                 reference: [0.0, 1.0, 0.0],
                 radius: 5.0,
-                start: det::atan2(3.0, 4.0),
-                end: det::atan2(top_z, top_y),
+                start: 0.643_501_108_793_284_4, // atan2(3, 4)
+                end: arc_end,
             },
         ];
         extrude(
@@ -13221,16 +13221,16 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
         .unwrap()
     };
     // At (y, z) = (0, 5) the top and the notch have opposite outward normals.
-    let tool = extruded(0.0, 5.0);
-    // Eight times the area of the 8 by 2 rectangle less the circular segment above z = 3.
-    let expected_volume = 8.0 * (22.0 - 12.5 * det::acos(0.6));
-    for (angle, [x, y], placement) in [
-        (0.0, [0.0, 0.0], "axis-aligned"),
-        (0.35, [0.0, 0.0], "rotated"),
-        (0.35, [10_000.0, -20_000.0], "rotated and translated"),
+    let tool = extruded(0.0, 5.0, PI / 2.0);
+    // Eight times the section area: 8 * (22 - 12.5 * acos(0.6)).
+    let expected_volume = 83.270_478_199_838_78;
+    let turn = [0.342_897_807_455_451_34, 0.939_372_712_847_378_9]; // sin and cos of 0.35 rad
+    for ([sin, cos], [x, y], placement) in [
+        ([0.0, 1.0], [0.0, 0.0], "axis-aligned"),
+        (turn, [0.0, 0.0], "rotated"),
+        (turn, [10_000.0, -20_000.0], "rotated and translated"),
     ] {
         let tool = tool.copy().unwrap();
-        let (sin, cos) = det::sin_cos(angle);
         tool.transform(&[
             [cos, -sin, 0.0, 0.0],
             [sin, cos, 0.0, 0.0],
@@ -13266,16 +13266,13 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
     }
 
     // Clipping the tangent tip brings the moved plane within the smaller cylinder.
-    let trimmed = extruded(3.0, 4.0);
+    let trimmed = extruded(3.0, 4.0, 0.927_295_218_001_612_2); // atan2(4, 3)
     offset_solid(&trimmed, 0.25, false).unwrap();
     assert!(trimmed.is_manifold_solid().unwrap());
     assert_eq!(trimmed.counts().unwrap(), [6, 12, 8]);
     assert_eq!(trimmed.to_record().unwrap().0.shells.len(), 1);
-    // Integrate the circular recess from z = 2.75 to z = 4.25 at radius 4.75.
-    let radius = 4.75;
-    let integral = |z: f64| {
-        (z * det::sqrt(radius * radius - z * z) + radius * radius * det::asin(z / radius)) / 2.0
-    };
-    let expected_trimmed = 8.5 * (8.25 * 1.5 - (integral(4.25) - integral(2.75)));
+    // 8.5 * (8.25 * 1.5 - (F(4.25) - F(2.75))), where for r = 4.75,
+    // F(z) = (z * sqrt(r² - z²) + r² * asin(z / r)) / 2 is the recess integral.
+    let expected_trimmed = 65.111_450_601_958_3;
     assert!(rel(volume(&trimmed), expected_trimmed) < 1e-8);
 }
