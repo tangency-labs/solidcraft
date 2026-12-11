@@ -597,6 +597,13 @@ impl Plane {
             + step_uv.y * self.position.y_axis() * self.uv_scale.y
     }
 
+    /// Not upstream (#29960): the domain [`Plane::evaluate`] clamps `uv` into, the analytic
+    /// domain; `None` where out-of-bounds evaluation is enabled.
+    #[must_use]
+    pub fn evaluation_domain(&self) -> Option<Extent2d> {
+        (!self.base.is_out_of_bounds_enabled()).then_some(self.anal_uv_domain)
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`): `D[i][j]` is the
     /// derivative `i` times in `u` and `j` times in `v`; only the point and the first
     /// derivatives are nonzero. `uv` is clamped as in [`Plane::evaluate_point`].
@@ -627,13 +634,10 @@ impl Plane {
             ));
         }
 
-        // local
-        let mut s_uv = uv;
-
         // when appropriate - clamp uncontained points
-        if !self.base.is_out_of_bounds_enabled() && !self.anal_uv_domain.contains_point(s_uv, 0.0) {
-            s_uv = self.anal_uv_domain.clamp_point(s_uv);
-        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(uv, |domain| domain.clamp_point(uv));
 
         // init output - every entry zero
         let mut d = vec![vec![Vec3::ZERO; highest_v_deriv + 1]; highest_u_deriv + 1];

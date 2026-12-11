@@ -146,6 +146,20 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
     open_found_item_rows(app, component, &path, "sketches", &id.to_string());
 }
 
+/// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
+/// one of the subassembly that holds both its parts, with the placements above it.
+pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
+    let path = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&app.session.doc)).unwrap_or_default();
+    reveal_joints(app);
+    if path.is_empty() {
+        return;
+    }
+    for depth in 1..=path.len() {
+        set_open(app, &occurrence_key(&path[..depth]), true, true);
+    }
+    set_open(app, &format!("{}/own-joints", occurrence_key(&path)), true, true);
+}
+
 /// Show the Browser and open the root Joints folder.
 pub(crate) fn reveal_joints(app: &mut SolveApp) {
     sync_reveals(app);
@@ -306,6 +320,11 @@ fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
 pub(crate) fn forget_found(app: &mut SolveApp) {
     app.tree.found_rows.clear();
     app.tree.found = None;
+}
+
+/// The design the tree was last read from is let go of: the tree reads the one shown again.
+pub(crate) fn forget_model(app: &mut SolveApp) {
+    app.tree.model = None;
 }
 
 /// The placement a body (by its world name) is in: its component, its name in that component and
@@ -684,13 +703,15 @@ fn selected_eye_drag_reuses_its_first_visibility_target() {
 enum Take {
     /// A second click on the same set removes it.
     Toggle,
-    /// A Shift range only adds.
+    /// Bodies already picked stay: a Shift range, and a component's row in As-Built and Rigid
+    /// Group ([`crate::dialogs_assembly::row_picks_bodies`]).
     Add,
 }
 
 /// Put these bodies into the open dialog's active input, the same way as clicking each one
 /// ([`pick_from_browser`]). Returns false when that input does not take bodies, so the click
-/// keeps its ordinary meaning. A Shift range only adds; a group or component toggles.
+/// keeps its ordinary meaning. A Shift range only adds; a group toggles, and so does a component
+/// except in As-Built and Rigid Group, which decide per row.
 fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     let world = crate::open_meshing::session_world(&app.session);
     let picked: Vec<Sel> =
@@ -2394,6 +2415,9 @@ fn component_rows_inner(
     let d = depth + 1;
     let render = crate::render_workspace::active(app);
     if id == 0 && !render {
+        // The design's joints head the tree: in a hybrid design part and assembly features share
+        // one history, so the folder can't sit between them.
+        acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
@@ -2418,9 +2442,6 @@ fn component_rows_inner(
         if let Some(menu) = crate::model_annotations::browser_rows(app, rows, id, d) {
             acts.menu = Some(menu);
         }
-    }
-    if id == 0 && !render {
-        acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
     }
     for path in &root.children {
         occurrence_rows(app, rows, path, d, acts, cache);
@@ -2681,11 +2702,11 @@ fn occurrence_rows_inner(
         }
     } else if r.clicked && !r.double && !rename_here {
         let names = app.session.occurrence_bodies(path, true).unwrap_or_default();
-        let nested_whole = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::row_adds_nested_whole(d, path));
-        if !offer_bodies(app, &names, if nested_whole { Take::Add } else { Take::Toggle }) {
+        let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
+            offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
+        });
+        if !offered {
             click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
-        } else if let Some(d) = app.dialog.as_mut() {
-            crate::dialogs_assembly::picked_whole_component(d, path, &names);
         }
     }
     if rename_here {
@@ -2731,6 +2752,14 @@ fn occurrence_rows_inner(
     }
     let render = crate::render_workspace::active(app);
     if !render {
+        // The joints that attach this placement come first, above its Origin (#9130).
+        if let Some(joint) = crate::dialogs_assembly::component_joints(app, rows, path, key, depth + 1) {
+            acts.hover_joint = Some(joint);
+        }
+        // Then a subassembly's own joints, those between the parts inside it.
+        if let Some(joint) = crate::dialogs_assembly::assembly_joints(app, rows, path, placement.component, key, depth + 1) {
+            acts.hover_joint = Some(joint);
+        }
         origin_rows_at(app, rows, depth + 1, acts, path);
     }
     for (slot, folder) in placement.folders.iter_mut().zip(["bodies", "sketches", "construction"]) {
@@ -2742,10 +2771,6 @@ fn occurrence_rows_inner(
     }
     if !render {
         features::rows(app, rows, placement.component, path, depth + 1, acts);
-        // The joints that attach this placement, as the root's Joints folder lists them (#9130).
-        if let Some(joint) = crate::dialogs_assembly::component_joints(app, rows, path, key, depth + 1) {
-            acts.hover_joint = Some(joint);
-        }
     }
     if path.len() < 64 {
         for child in &placement.children {
@@ -3166,7 +3191,8 @@ pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
 
 /// Save the current camera as a named view.
 pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
-    let cam = serde_json::to_value(app.cam).ok()?;
+    // With its frame always said, so a camera still in another frame saves the view it shows.
+    let cam = serde_json::to_value(app.cam.captured()).ok()?;
     let r = app.run("view.save", json!({ "name": name, "camera": cam })).ok()?;
     app.tree.collapsed.remove("namedviews");
     app.tree.expanded.insert("namedviews".into());
@@ -3482,7 +3508,6 @@ pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// The menu of a canvas.
 pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
-    let visible = canvas.is_some_and(|c| c.visible);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
     let why = locked.then(|| tr!("browser.canvas_locked").to_string());
@@ -3491,6 +3516,17 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         .filter(|c| c.anchor.is_some())
         .map(|c| crate::browser_canvas::lost_frame(&app.session.doc, c).unwrap_or_else(|| tr!("browser.canvas_anchored").to_string()));
     let placed = why.clone().or(follows);
+    // Delete takes every canvas picked when this one is among them; a locked one stays.
+    let picked = &app.tree.picked_canvases;
+    let mut doomed = vec![id];
+    if picked.contains(&id) {
+        doomed = picked.clone();
+    }
+    doomed.retain(|d| app.session.doc.canvases.iter().any(|c| c.id == *d && !c.locked));
+    // Show/Hide and Lock take the same canvases, locked ones with them.
+    let set: Vec<_> = app.session.doc.canvases.iter().filter(|c| c.id == id || picked.contains(&id) && picked.contains(&c.id)).collect();
+    let (show, lock) = (!set.iter().any(|c| c.visible), !set.iter().all(|c| c.locked));
+    let set: Vec<u64> = set.iter().map(|c| c.id).collect();
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3499,11 +3535,11 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::action("canvas.to_sketch", "Canvas to Sketch", "canvas").with(json!({ "canvas": id })),
         Item::action("ui.traceCanvasRegion", "Trace Region...", "canvas").with(json!({ "canvas": id })),
         Item::sep(),
-        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": [id] })).off_because(why),
+        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),
-        Item::action("ui.canvasLocked", if locked { "Unlock" } else { "Lock" }, "ground").with(json!({ "canvas": id, "locked": !locked })),
+        Item::action("ui.canvasLocked", if lock { "Lock" } else { "Unlock" }, "ground").with(json!({ "canvases": set, "locked": lock })),
         Item::sep(),
-        Item::action("ui.canvasVisible", "Show/Hide", "eye").key("V").with(json!({ "canvas": id, "visible": !visible })),
+        Item::action("ui.canvasVisible", "Show/Hide", "eye").key("V").with(json!({ "canvases": set, "visible": show })),
     ]
 }
 
@@ -3612,9 +3648,11 @@ fn dialog_takes_body(app: &SolveApp) -> bool {
     app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::BODIES != 0)
 }
 
-/// A plain click on a sketch (a Browser row or a History item) while Extrude, Revolve or Emboss
-/// is open gives the dialog every profile of that sketch (#6106). False when it is not one: the
-/// click then selects as usual.
+/// A plain click on a sketch (a Browser row or a History item) while a form that takes profiles
+/// is open (Extrude, Revolve, Emboss, Sweep, Loft, and the surface Extrude, Revolve, Sweep and
+/// Loft) gives the dialog every
+/// profile of that sketch (#6106, #7381). False when it is not one: the click then selects as
+/// usual.
 pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     let Some(mut d) = app.dialog.take() else { return false };
     let taken = d.pick_sketch(&app.session, id);
@@ -3919,7 +3957,9 @@ fn set_visible(app: &mut SolveApp, folder: &str, items: &[&Entry], on: bool) {
                 }
             }
             _ => {
-                let _ = app.run("browser.visibility", json!({ "items": [e.label], "visible": on }));
+                // A construction item goes by its feature id: its name may also be a body's (#28152).
+                let item = e.key.parse::<u64>().map_or_else(|_| json!(e.label), |id| json!(id));
+                let _ = app.run("browser.visibility", json!({ "items": [item], "visible": on }));
             }
         }
     }
@@ -4461,7 +4501,7 @@ fn entry_row(
             && let Some(Sel::Feature { id }) = e.sel
             && pick_sketch_into_dialog(app, id)
         {
-            // Extrude, Revolve or Emboss took all the sketch's profiles (#6106).
+            // The open form took all the sketch's profiles (#6106, #7381).
             dialog_pick = true;
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
@@ -4488,6 +4528,11 @@ fn entry_row(
         && let Thing::Plane(name) = &e.thing
     {
         acts.hover_plane = Some(name.clone());
+        // Its feature too, as an axis or point row names its own: the view draws a hidden plane
+        // for this row only, not for another of the same name (#30340).
+        if let Ok(id) = e.key.parse() {
+            acts.hover_feature = Some(id);
+        }
     }
     if r.hovered
         && let Thing::Sketch(id) = &e.thing
