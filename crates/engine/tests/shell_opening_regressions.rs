@@ -56,3 +56,30 @@ fn open_face_flush_with_the_back_keeps_the_wall_past_its_concave_edge() {
 fn open_face_inside_the_footprint_keeps_the_wall_past_its_concave_edge() {
     check(&shelled(15.0, 1.5), shell_volume(15.0, 1.5));
 }
+
+// Refs #3721: shelling a box with all four top edges filleted used to refuse
+// the blend faces. Replay the command recipe supplied in the issue comment.
+#[test]
+fn bottom_opening_on_a_top_filleted_box_builds_a_valid_shell() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [-30, -20, 0], "length": 60, "width": 40, "height": 30}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, -20, 30], [0, 20, 30], [-30, 0, 30], [30, 0, 30]], "radius": 3}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 0]], "thickness": 2, "tangent_chain": true}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    assert_eq!(body.shell_count(), 1);
+    let volume = solidcraft_kernel::measure(body).expect("measurable shell").volume;
+    // The body is convex, so the 2 mm inward offset of the R3 top rounds is
+    // R1 rounds on the 56 x 36 x 28 cavity. Each round removes (1 - pi/4) r²
+    // per unit length along its straight run (176 mm of runs in both cases),
+    // and at each of the four corners two rounds meet over a sharp vertical
+    // edge, leaving 2r³/3 of the r³ corner cube (integral of r² - (r - z)²).
+    let k = 1.0 - std::f64::consts::FRAC_PI_4;
+    let outer = 60.0 * 40.0 * 30.0 - (176.0 * k * 9.0 + 4.0 * 27.0 / 3.0);
+    let inner = 56.0 * 36.0 * 28.0 - (176.0 * k + 4.0 / 3.0);
+    assert!((volume - (outer - inner)).abs() < 1e-6, "shell volume {volume}");
+}
