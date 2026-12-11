@@ -1847,3 +1847,23 @@ fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
     assert_eq!(same_pick(&world, on_first, None), (1, 2), "the placed box is far");
     same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()));
 }
+
+/// Refs #9511: a tangent cylindrical face on another body must not steal this planar pick.
+#[test]
+fn offset_face_beside_a_tangent_round_body_uses_the_reported_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":60,"height":40,"corner":[-30,-30,-20],"body_name":"Body1"}));
+    for x in [-30, 30] {
+        run(&mut s, "solid.cylinder", json!({"radius":20,"height":60,"base":[x,-30,0],"axis":"Y","operation":"join","targets":["Body1"]}));
+    }
+    run(&mut s, "solid.box", json!({"length":100,"width":60,"height":40,"corner":[-50,-30,-20],"body_name":"Body3"}));
+    run(&mut s, "solid.offset_face", json!({"distance":"15 mm","faces":[[-49.99999999994657,-1.3957455442087507,9.267469101761492]]}));
+    let measurement = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measurement["body_count"], 2);
+    for (name, expected) in [("Body1", (60.0 * 40.0 + PI * 400.0) * 60.0), ("Body3", 115.0 * 60.0 * 40.0)] {
+        let body = measurement["bodies"].as_array().unwrap().iter().find(|body| body["name"] == name).unwrap();
+        assert_eq!(body["closed"], true);
+        assert!((body["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6);
+        assert!(s.model.state().body(name).unwrap().body.validity().is_empty());
+    }
+}
