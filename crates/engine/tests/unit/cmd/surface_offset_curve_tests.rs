@@ -315,6 +315,43 @@ fn offset_curve_refusals() {
     assert!(st.sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.is_empty());
 }
 
+/// `link` keeps the frame its source sketch was captured with when that sketch is read again: an
+/// offset curve of a sketch in component Work reads the Mark line of a sketch in component
+/// Skeleton (pinned where Skeleton stood). Skeleton is then moved 3 across the face (x, so the
+/// line stays on it, at x = 23), and the curve changed to a distance of 6 from the same line:
+/// Mark keeps the pin it had, not one taken where Skeleton stands now.
+#[test]
+fn offset_curve_link_edit_keeps_the_pin_of_a_source_it_still_reads() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Rect"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Rect", "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Skeleton", "parent": "root", "grounded": true}));
+    let skeleton = s.doc.occurrence_of(s.doc.find_component("Skeleton").unwrap()).unwrap().id;
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Mark"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[20, 0], [20, 30]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let mark = s.doc.features.iter().find(|f| f.name == "Mark").unwrap().id;
+    run(&mut s, "component.create", json!({"name": "Work", "parent": "root", "grounded": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Offsets"}));
+    let pins = |s: &Session, link: &str| -> Vec<(u64, [[f64; 4]; 4])> {
+        let st = s.model.state();
+        let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+        sk.link(link).unwrap().sketch_placements.iter().map(|p| (p.sketch, p.placement)).collect()
+    };
+    let made =
+        run(&mut s, "surface.offset_curve", json!({"face": [30, 15, 0], "body": "Plate", "from": {"sketch": "Mark", "curve": line}, "distance": 5}));
+    let link = made["link"].as_str().unwrap().to_string();
+    let before = pins(&s, &link);
+    assert_eq!(before.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![mark]);
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": skeleton, "translate": [3, 0, 0], "move_grounded": true}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Offsets"}));
+    run(&mut s, "surface.offset_curve", json!({"face": [30, 15, 0], "from": {"sketch": "Mark", "curve": line}, "distance": 6, "link": link}));
+    assert_eq!(pins(&s, &link), before, "the edit kept Mark's captured frame");
+}
+
 /// `link` in an assembly: an offset curve of a sketch in component Work, changed to read the Mark
 /// line of a sketch in component Skeleton, captures that sketch's placement as a new link does;
 /// changed back to an edge it keeps none (the old pin would no longer match its source).

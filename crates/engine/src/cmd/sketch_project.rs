@@ -1420,10 +1420,16 @@ pub(super) fn relink(s: &mut Session, cmd: &str, link: &str, src: LinkSource, is
             return Err(bad(cmd, format!("{what} makes sketch curves, which this change does not keep")));
         }
         // The new source's captured sketch frames, as a new link gets them (none when it reads no
-        // sketch of another component): the old source's would no longer match it.
+        // sketch of another component). A source sketch the link already read keeps the frame it
+        // was captured with: an edit of the distance alone must not re-pin it to where its
+        // component stands now. Only new source sketches are captured; ones it no longer reads go.
+        let kept: Vec<solidcraft_sketch::SketchPlacement> = sk.link(link).map(|l| l.sketch_placements.clone()).unwrap_or_default();
         let sketch_placements = match &frame {
             Some((author, frame)) => solidcraft_doc::project::capture_link_sketch_placements(&doc, *author, frame, &r.source)
-                .map_err(|e| bad(cmd, format!("{what}: {e}")))?,
+                .map_err(|e| bad(cmd, format!("{what}: {e}")))?
+                .into_iter()
+                .map(|fresh| kept.iter().find(|old| old.sketch == fresh.sketch).cloned().unwrap_or(fresh))
+                .collect(),
             None => Vec::new(),
         };
         sk.set_link_source(link, r.source);
