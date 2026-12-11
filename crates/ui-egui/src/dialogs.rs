@@ -12197,13 +12197,18 @@ fn world_sel(
 /// face there, such as a second placement or a root body at the component's origin, and the
 /// nearest of them could be that other body (#15903).
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
-    faces.iter().filter_map(|p| saved_face_sel(s, body, p.0)).collect()
+    let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
+    faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
 }
 
-/// One of [`body_face_sels`]' picks: the face at `p` on the body the feature names.
+/// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
+/// touching it there, or lying on it), the face on `body` instead.
 pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option<Sel> {
-    let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
-    face_sel_on(s, only, p)
+    let hit = face_sel(s, p);
+    match body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some()) {
+        Some(own) if !matches!(&hit, Some(Sel::Face { body, .. }) if body == own) => face_sel_on(s, Some(own), p),
+        _ => hit,
+    }
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {
