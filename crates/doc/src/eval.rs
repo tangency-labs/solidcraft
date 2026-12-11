@@ -18581,7 +18581,23 @@ fn revolve_profile(
     profiles: &ProfileSel,
     axis: &AxisRef,
 ) -> Result<(SolvedSketch, Vec<Region2>, Vec2, Vec2)> {
-    let ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+    let mut ss = constructor_profile_in_frame(doc, require_sketch(doc, st, sketch.0, "sketch")?, f)?;
+    // Only this Revolve's selected axis can close its profile. Work on the constructor's
+    // private sketch so Extrude and other consumers still exclude construction geometry.
+    // Only when the sketch has no closed profile without it: a sketch that already has
+    // profiles keeps its saved profile numbers, so existing designs revolve as before.
+    if ss.profiles.is_empty()
+        && let AxisRef::SketchLine { curve, sketch: owner } = axis
+        && owner.is_none_or(|owner| owner == sketch.0)
+        && let Some(line) = ss.sketch.curves.iter_mut().find(|c| c.id == *curve)
+        && matches!(line.kind, CurveKind::Line { .. })
+        && (line.centerline || line.construction)
+        && !line.infinite
+    {
+        line.centerline = false;
+        line.construction = false;
+        ss.profiles = find_profiles(&ss.sketch);
+    }
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
     let (o, d) = revolve_axis(
         Some(doc),
