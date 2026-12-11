@@ -5023,7 +5023,8 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     let mut out = export(&mut copy, &rest)?;
     if let Some(stamp) = stamp {
         let path = path_arg(p, cmd)?;
-        let text = std::fs::read_to_string(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+        // Through the file layer the export wrote it to: in the browser that is memory, not disk.
+        let text = solidcraft_io::vfs::read_to_string(path, solidcraft_io::MAX_STEP_BYTES).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         let stamped = stamp.into_step(&text).map_err(|why| bad(cmd, why))?;
         write_export_file(path, stamped.as_bytes())?;
         if let Some(m) = out.as_object_mut() {
