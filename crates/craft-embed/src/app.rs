@@ -71,6 +71,12 @@ pub struct Partner {
 }
 
 impl Partner {
+    /// A known Craft app where [`crate::locate::locate`] finds it on this computer.
+    pub fn installed(app: &crate::locate::Known) -> Option<Partner> {
+        let executable = crate::locate::locate(app)?;
+        Some(Partner { label: app.label.to_owned(), executable, tool_sets: Vec::new(), open_at_start: false })
+    }
+
     /// A partner whose executable sits next to this one (as in a cargo `target` folder).
     pub fn sibling(label: &str, binary: &str) -> Option<Partner> {
         let mut executable = std::env::current_exe().ok()?;
