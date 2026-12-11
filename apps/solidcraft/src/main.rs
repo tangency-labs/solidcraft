@@ -453,7 +453,7 @@ impl eframe::App for App {
         solidcraft_ui_egui::window_chrome::reapply_cursor_on_return(ctx, raw);
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.native_menu {
-            menu.raw_input_hook(&mut self.solve, ctx, raw);
+            menu.raw_input_hook(&mut self.solve, ctx);
         }
         #[cfg(target_os = "macos")]
         macos_fullscreen_title_bar();

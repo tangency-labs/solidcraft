@@ -3,8 +3,11 @@
 //! through the same actions as the application bar's File menu (`toolbar::FileAction`).
 //!
 //! Entries that are control actions use their ids and do the same there: `app.quit`,
-//! `ui.prefs {open}` (Settings and Keyboard Shortcuts), `ui.agent_chat {toggle}`, `ui.help {item}`. Undo and Redo are the commands
-//! `edit.undo` and `edit.redo`. The other entries' ids are defined here: `ui.file.new`,
+//! `ui.prefs {open}` (Settings and Keyboard Shortcuts), `ui.agent_chat {toggle}`, `ui.help {item}`.
+//! The Edit menu has only the system's entries (Undo, Redo, Cut, Copy, Paste, Select All): in
+//! SolidCraft's window each is its key press, as if typed (Cmd+Z runs `edit.undo` through the
+//! keymap, or undoes in a text field), and in a save panel it acts on the panel's name field.
+//! The other entries' ids are defined here: `ui.file.new`,
 //! `ui.file.new_drawing`, `ui.file.open`, `ui.file.open_recent {path}`, `ui.file.clear_recent`, `ui.file.save`,
 //! `ui.file.save_as`, `ui.file.save_all`, `ui.file.revert`, `ui.file.save_json`, `ui.file.export {format}`,
 //! `ui.file.export_mesh {format}`. Menus are `menu.file`, `menu.file.recent`, `menu.edit`,
@@ -18,7 +21,7 @@ use solidcraft_ui_egui::{
     SolveApp,
     toolbar::FileAction,
     ui_kit::Item,
-    window_chrome::native_menu::{self, MenuBar},
+    window_chrome::native_menu::{self, EditLabels, MenuBar},
 };
 
 /// The Open Recent submenu, refilled when the recent designs change.
@@ -69,8 +72,6 @@ const FIXED: &[FileAction] = &[
     FileAction::SaveJson,
     FileAction::VerifySignature,
     DESIGN_PROPERTIES,
-    FileAction::Undo,
-    FileAction::Redo,
     FileAction::AgentChat,
 ];
 
@@ -142,15 +143,13 @@ fn entry_of(id: &str, params: Option<&Value>) -> Option<Entry> {
 }
 
 /// The entries with a key, as menu accelerators.
-const SHORTCUTS: [(FileAction, &str); 8] = [
+const SHORTCUTS: [(FileAction, &str); 6] = [
     (FileAction::Settings, "Cmd+,"),
     (FileAction::Quit, "Cmd+Q"),
     (FileAction::New, "Cmd+N"),
     (FileAction::Open, "Cmd+O"),
     (FileAction::Save, "Cmd+S"),
     (FileAction::SaveAs, "Cmd+Shift+S"),
-    (FileAction::Undo, "Cmd+Z"),
-    (FileAction::Redo, "Cmd+Shift+Z"),
 ];
 
 fn item(label: &str, action: &FileAction) -> Item {
@@ -199,8 +198,6 @@ fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
     ]);
     file.extend(EXPORTS.iter().map(|(label, action)| item(app.tr_label(label), action)));
     file.extend([Item::sep(), item(app.tr_label("Design Properties"), &DESIGN_PROPERTIES)]);
-    let edit =
-        vec![item(solidcraft_ui_egui::tr!(app, "ui.undo"), &FileAction::Undo), item(solidcraft_ui_egui::tr!(app, "ui.redo"), &FileAction::Redo)];
     let window = vec![item(app.tr_label("Agent Chat"), &FileAction::AgentChat)];
     // The Mac App Store build has no Check for Updates (`update::STORE_BUILD`).
     let help = HELP
@@ -215,10 +212,18 @@ fn menu_bar(app: &SolveApp, recent: &[String]) -> MenuBar {
         quit: item(&format!("{} SolidCraft", solidcraft_ui_egui::tr!(app, "ui.quit")), &FileAction::Quit),
         menus: vec![
             submenu("menu.file", solidcraft_ui_egui::tr!(app, "ui.file"), file),
-            submenu("menu.edit", app.tr_label("Edit"), edit),
+            submenu(native_menu::EDIT, app.tr_label("Edit"), Vec::new()),
             submenu(native_menu::WINDOW, "Window", window),
             submenu("menu.help", solidcraft_ui_egui::tr!(app, "ui.help"), help),
         ],
+        edit_labels: EditLabels {
+            undo: solidcraft_ui_egui::tr!(app, "ui.undo").into(),
+            redo: solidcraft_ui_egui::tr!(app, "ui.redo").into(),
+            cut: solidcraft_ui_egui::tr!(app, "ui.cut").into(),
+            copy: solidcraft_ui_egui::tr!(app, "ui.copy").into(),
+            paste: solidcraft_ui_egui::tr!(app, "ui.paste").into(),
+            select_all: app.tr_label("Select All").into(),
+        },
     }
 }
 
@@ -236,25 +241,18 @@ impl NativeMenu {
         // The system's About and Hide entries are labelled here, outside any frame's language.
         let _language = solidcraft_ui_text::scope(&app.preferences.language);
         let menu = native_menu::NativeMenu::new(&menu_bar(app, &recent_paths), ctx)?;
+        // The menu bar's own items are on as set; AppKit asks the first responder about the Edit
+        // menu's, so a save panel's name field and SolidCraft's window each grey what does nothing.
+        winit::platform::macos::validate_edit_menus();
         let native = Self { menu, recent_paths };
         native.update(app, ctx);
         Ok(native)
     }
 
-    pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context, raw: &mut egui::RawInput) {
+    pub fn raw_input_hook(&mut self, app: &mut SolveApp, ctx: &egui::Context) {
         for (id, params) in self.menu.events() {
             match entry_of(&id, params.as_ref()) {
                 Some(Entry::Help(item)) => solidcraft_ui_egui::help::run(app, ctx, item),
-                // A focused text field takes its own Undo and Redo.
-                Some(Entry::File(action @ (FileAction::Undo | FileAction::Redo))) if ctx.egui_wants_keyboard_input() => {
-                    raw.events.push(egui::Event::Key {
-                        key: egui::Key::Z,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers: egui::Modifiers { command: true, mac_cmd: true, shift: matches!(action, FileAction::Redo), ..Default::default() },
-                    });
-                }
                 Some(Entry::File(action)) => action.run(app),
                 None => log::warn!("native menu: no entry `{id}`"),
             }
@@ -267,6 +265,17 @@ impl NativeMenu {
             Some(Entry::File(action)) => action.menu_enabled(app, focus),
             Some(Entry::Help(item)) => solidcraft_ui_egui::help::available(app, item),
             None => false,
+        });
+        // The Edit menu's entries are the system's: winit's view answers them, greyed as here.
+        let edit = solidcraft_ui_egui::edit_clipboard::edit_menu(app, ctx);
+        winit::platform::macos::set_edit_actions(winit::platform::macos::EditActions {
+            undo: FileAction::Undo.menu_enabled(app, focus),
+            redo: FileAction::Redo.menu_enabled(app, focus),
+            cut: edit.cut,
+            copy: edit.copy,
+            paste: edit.paste,
+            paste_text: edit.paste_text,
+            select_all: edit.select_all,
         });
     }
 
@@ -346,8 +355,6 @@ mod tests {
             Accelerator::new(cmd, Code::KeyO),
             Accelerator::new(cmd, Code::KeyS),
             Accelerator::new(shift, Code::KeyS),
-            Accelerator::new(cmd, Code::KeyZ),
-            Accelerator::new(shift, Code::KeyZ),
         ];
         for ((action, key), want) in SHORTCUTS.iter().zip(want) {
             assert_eq!(key.parse::<Accelerator>().ok(), Some(want), "{action:?}");
@@ -371,15 +378,27 @@ mod tests {
         leaves(&bar.app, &mut entries);
         leaves(std::slice::from_ref(&bar.quit), &mut entries);
         leaves(&bar.menus, &mut entries);
-        entries.retain(|i| i.id != "-");
+        // Not separators, nor a menu with no entries of its own (Edit has only the system's).
+        entries.retain(|i| i.id != "-" && !i.id.starts_with("menu."));
         // App menu 2 + Quit; File: New, New Drawing, New Part, New Assembly, New Drawing File, Open,
         // 1 recent, Clear, 3 inserts, Save, Save As, Save All, Revert, JSON, Verify Signature,
-        // 9 exports, Properties; Edit 2; Window 1; Help 7.
-        assert_eq!(entries.len(), 3 + 8 + 3 + 5 + 1 + 9 + 1 + 2 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
+        // 9 exports, Properties; Edit none of its own (the system's); Window 1; Help 7.
+        assert_eq!(entries.len(), 3 + 8 + 3 + 5 + 1 + 9 + 1 + 1 + 7, "{:?}", entries.iter().map(|i| &i.id).collect::<Vec<_>>());
         for item in &entries {
             assert!(entry_of(&item.id, item.params.as_ref()).is_some(), "`{}` {:?} runs nothing", item.id, item.params);
         }
         assert!(bar.menus.iter().all(|m| m.id.starts_with("menu.")), "menu ids are never actions");
+    }
+
+    /// The Edit menu is the one that takes the system's editing entries, named in the app's
+    /// language.
+    #[test]
+    fn the_edit_menu_names_the_system_editing_entries() {
+        let app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        let bar = menu_bar(&app, &[]);
+        assert_eq!(bar.menus.iter().filter(|m| m.id == native_menu::EDIT).count(), 1, "one Edit menu");
+        let l = &bar.edit_labels;
+        assert_eq!([l.undo.as_str(), &l.redo, &l.cut, &l.copy, &l.paste, &l.select_all], ["Undo", "Redo", "Cut", "Copy", "Paste", "Select All"]);
     }
 
     /// The entries whose ids are control actions do over the control channel what they do in

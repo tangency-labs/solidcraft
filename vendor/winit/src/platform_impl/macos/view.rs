@@ -2,12 +2,14 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::ptr;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use objc2::rc::{Retained, WeakId};
 use objc2::runtime::{AnyObject, Sel};
-use objc2::{declare_class, msg_send_id, mutability, sel, ClassType, DeclaredClass};
+use objc2::{declare_class, msg_send, msg_send_id, mutability, sel, ClassType, DeclaredClass};
 use objc2_app_kit::{
-    NSApplication, NSCursor, NSEvent, NSEventPhase, NSResponder, NSTextInputClient,
+    NSApplication, NSCursor, NSEvent, NSEventModifierFlags, NSEventPhase, NSEventType,
+    NSMenuItem, NSPasteboard, NSPasteboardTypeString, NSResponder, NSTextInputClient,
     NSTrackingRectTag, NSView, NSViewFrameDidChangeNotification,
 };
 use objc2_foundation::{
@@ -546,6 +548,62 @@ declare_class!(
             }
         }
 
+        // SolidCraft: the Edit menu's standard actions. A menu bar's Undo, Redo, Cut, Copy, Paste
+        // and Select All send these to the key window's first responder: a native text field
+        // (a save panel's name) takes them itself, and the window's view answers them here with
+        // the key press they stand for, so the application sees the same `KeyboardInput` as with
+        // no such menu item. This is how Chromium's views (BridgedContentView) answer them.
+        #[method(undo:)]
+        fn undo(&self, _sender: Option<&AnyObject>) {
+            self.edit_action("z", 6, false);
+        }
+
+        #[method(redo:)]
+        fn redo(&self, _sender: Option<&AnyObject>) {
+            self.edit_action("z", 6, true);
+        }
+
+        #[method(cut:)]
+        fn cut(&self, _sender: Option<&AnyObject>) {
+            self.edit_action("x", 7, false);
+        }
+
+        #[method(copy:)]
+        fn copy(&self, _sender: Option<&AnyObject>) {
+            self.edit_action("c", 8, false);
+        }
+
+        #[method(paste:)]
+        fn paste(&self, _sender: Option<&AnyObject>) {
+            self.edit_action("v", 9, false);
+        }
+
+        #[method(selectAll:)]
+        fn select_all(&self, _sender: Option<&AnyObject>) {
+            self.edit_action("a", 0, false);
+        }
+
+        // SolidCraft: each Edit action is on as the application last said (`set_edit_actions`),
+        // so the menu greys what would do nothing. A key press that chose an item always gets
+        // through to `keyDown:`, as with no such item: the application decides what it does.
+        #[method(validateMenuItem:)]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            let mtm = MainThreadMarker::from(self);
+            let on = |flag: u8| EDIT_ACTIONS.load(Ordering::Relaxed) & flag != 0;
+            command_key_down(&NSApplication::sharedApplication(mtm))
+                || match unsafe { item.action() } {
+                    Some(action) if action == sel!(undo:) => on(UNDO),
+                    Some(action) if action == sel!(redo:) => on(REDO),
+                    Some(action) if action == sel!(cut:) => on(CUT),
+                    Some(action) if action == sel!(copy:) => on(COPY),
+                    Some(action) if action == sel!(paste:) => {
+                        on(PASTE) || (on(PASTE_TEXT) && pasteboard_has_text())
+                    }
+                    Some(action) if action == sel!(selectAll:) => on(SELECT_ALL),
+                    _ => true,
+                }
+        }
+
         // Allows us to receive Cmd-. (the shortcut for closing a dialog)
         // https://bugs.eclipse.org/bugs/show_bug.cgi?id=300620#c6
         #[method(cancelOperation:)]
@@ -796,7 +854,105 @@ declare_class!(
     }
 );
 
+/// SolidCraft: which Edit actions are on while a winit window is key (`platform::macos::EditActions`),
+/// one bit each. All are on until the application says.
+static EDIT_ACTIONS: AtomicU8 = AtomicU8::new(u8::MAX);
+const UNDO: u8 = 1;
+const REDO: u8 = 1 << 1;
+const CUT: u8 = 1 << 2;
+const COPY: u8 = 1 << 3;
+const PASTE: u8 = 1 << 4;
+const PASTE_TEXT: u8 = 1 << 5;
+const SELECT_ALL: u8 = 1 << 6;
+
+/// SolidCraft: see `platform::macos::set_edit_actions`.
+pub(crate) fn set_edit_actions(actions: crate::platform::macos::EditActions) {
+    let bit = |on: bool, flag: u8| if on { flag } else { 0 };
+    let bits = bit(actions.undo, UNDO)
+        | bit(actions.redo, REDO)
+        | bit(actions.cut, CUT)
+        | bit(actions.copy, COPY)
+        | bit(actions.paste, PASTE)
+        | bit(actions.paste_text, PASTE_TEXT)
+        | bit(actions.select_all, SELECT_ALL);
+    EDIT_ACTIONS.store(bits, Ordering::Relaxed);
+}
+
+/// SolidCraft: see `platform::macos::validate_edit_menus`.
+pub(crate) fn validate_edit_menus() {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let app = NSApplication::sharedApplication(mtm);
+    let Some(bar) = (unsafe { app.mainMenu() }) else { return };
+    for item in unsafe { bar.itemArray() }.iter() {
+        let Some(menu) = (unsafe { item.submenu() }) else { continue };
+        let edits = unsafe { menu.itemArray() }
+            .iter()
+            .any(|i| unsafe { i.action() }.is_some_and(|a| a == sel!(copy:) || a == sel!(paste:)));
+        if edits {
+            unsafe { menu.setAutoenablesItems(true) };
+        }
+    }
+}
+
+/// SolidCraft: is the event being handled Cmd and a key: a key press that chose a menu item?
+fn command_key_down(app: &NSApplication) -> bool {
+    let command = NSEventModifierFlags::NSEventModifierFlagCommand;
+    app.currentEvent().is_some_and(|e| unsafe {
+        e.r#type() == NSEventType::KeyDown && e.modifierFlags().contains(command)
+    })
+}
+
+/// SolidCraft: does the general pasteboard hold text, for a text field's Paste?
+fn pasteboard_has_text() -> bool {
+    unsafe {
+        let types = NSArray::from_vec(vec![NSPasteboardTypeString.copy()]);
+        NSPasteboard::generalPasteboard().availableTypeFromArray(&types).is_some()
+    }
+}
+
 impl WinitView {
+    /// SolidCraft: answers an Edit menu action with its key press: the key press that chose the
+    /// menu item (Cmd and the key, on any keyboard layout), or, for a click on the item, Cmd (with
+    /// Shift for `shift`) and the key `characters` at the US layout's `key_code`, pressed and
+    /// released.
+    fn edit_action(&self, characters: &str, key_code: u16, shift: bool) {
+        let mtm = MainThreadMarker::from(self);
+        let app = NSApplication::sharedApplication(mtm);
+        if command_key_down(&app) {
+            if let Some(event) = app.currentEvent() {
+                let _: () = unsafe { msg_send![self, keyDown: &*event] };
+            }
+            return;
+        }
+        let mut flags = NSEventModifierFlags::NSEventModifierFlagCommand;
+        if shift {
+            flags |= NSEventModifierFlags::NSEventModifierFlagShift;
+        }
+        let characters = NSString::from_str(characters);
+        let window_number = unsafe { self.window().windowNumber() };
+        let key = |kind: NSEventType, flags: NSEventModifierFlags| unsafe {
+            NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+                kind,
+                NSPoint::new(0.0, 0.0),
+                flags,
+                0.0,
+                window_number,
+                None,
+                &characters,
+                &characters,
+                false,
+                key_code,
+            )
+        };
+        if let Some(down) = key(NSEventType::KeyDown, flags) {
+            let _: () = unsafe { msg_send![self, keyDown: &*down] };
+        }
+        // Released with the modifiers actually held, so none stays down.
+        if let Some(up) = key(NSEventType::KeyUp, unsafe { NSEvent::modifierFlags_class() }) {
+            let _: () = unsafe { msg_send![self, keyUp: &*up] };
+        }
+    }
+
     pub(super) fn new(
         app_delegate: &ApplicationDelegate,
         window: &WinitWindow,

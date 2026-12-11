@@ -140,6 +140,32 @@ fn keyboard_paste_still_works_with_and_without_middle_button() {
     }
 }
 
+/// The macOS menu bar's Edit menu greys what would do nothing: the sketch's selection cuts and
+/// copies, Paste waits for a copy, nothing selected cuts nothing; a text field with the keyboard
+/// takes them for its own selection, and pastes clipboard text.
+#[test]
+fn the_edit_menu_offers_what_would_act() {
+    let (mut h, _) = rectangle();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && !menu.paste && !menu.paste_text && menu.select_all, "{menu:?}");
+    assert!(super::copy(&mut h.app));
+    assert!(super::edit_menu(&h.app, &h.ctx).paste, "a copy pastes");
+    h.app.run("select.clear", json!({})).unwrap();
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(!menu.cut && !menu.copy && menu.paste, "{menu:?}");
+
+    let field = egui::Id::unique("edit menu field");
+    egui::text_edit::TextEditState::default().store(&h.ctx, field);
+    h.ctx.memory_mut(|m| m.request_focus(field));
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert_eq!(menu, super::EditMenu { cut: false, copy: false, paste: false, paste_text: true, select_all: true }, "no text selected");
+    let mut state = egui::text_edit::TextEditState::default();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(3))));
+    state.store(&h.ctx, field);
+    let menu = super::edit_menu(&h.app, &h.ctx);
+    assert!(menu.cut && menu.copy && menu.paste_text && !menu.paste, "{menu:?}");
+}
+
 #[test]
 fn ctrl_c_ctrl_v_pastes_the_sketch_selection_at_the_cursor_selected_in_one_undo_step() {
     let (mut h, rect) = rectangle();

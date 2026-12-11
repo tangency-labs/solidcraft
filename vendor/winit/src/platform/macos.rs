@@ -518,6 +518,38 @@ impl ActiveEventLoopExtMacOS for ActiveEventLoop {
     }
 }
 
+/// SolidCraft: which of a menu bar's standard Edit items are on while a winit window is key.
+///
+/// A winit window's view answers the standard Edit actions (`undo:`, `redo:`, `cut:`, `copy:`,
+/// `paste:`, `selectAll:`, sent to the first responder) with the key press they stand for, so an
+/// application can have the standard Edit items, which the text fields of native panels (a save
+/// panel's name) need for their keys, and still see those keys as `KeyboardInput`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditActions {
+    pub undo: bool,
+    pub redo: bool,
+    pub cut: bool,
+    pub copy: bool,
+    pub paste: bool,
+    /// Paste is on when the pasteboard holds text (a text field has the keyboard).
+    pub paste_text: bool,
+    pub select_all: bool,
+}
+
+/// SolidCraft: the Edit items that would do something now, greyed otherwise. A key press that
+/// chooses an item reaches the window whatever this says. All are on until this is called.
+pub fn set_edit_actions(actions: EditActions) {
+    crate::platform_impl::set_edit_actions(actions)
+}
+
+/// SolidCraft: lets AppKit ask the key window's first responder which Edit items are on (a native
+/// panel's text field, or a winit view, which answers from `set_edit_actions`). Call it once the
+/// application's main menu is set: menus that hold the standard Copy or Paste get their items
+/// validated (`autoenablesItems`). Does nothing off the main thread.
+pub fn validate_edit_menus() {
+    crate::platform_impl::validate_edit_menus()
+}
+
 /// Option as alt behavior.
 ///
 /// The default is `None`.

@@ -820,6 +820,40 @@ fn paste_placements(app: &mut SolveApp, new_copy: bool, (active, base): (u64, Ve
     true
 }
 
+/// Which of the window's Edit actions would do something now, for a menu bar that greys the rest.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EditMenu {
+    pub cut: bool,
+    pub copy: bool,
+    pub paste: bool,
+    /// Paste would take text from the clipboard, when it holds some (a text field has the keyboard).
+    pub paste_text: bool,
+    pub select_all: bool,
+}
+
+/// What Cut, Copy, Paste and Select All would act on now: the text field with the keyboard (its
+/// selection), another widget with it (a table, which takes them all), selected label text, or the
+/// design (as the global shortcuts handle them).
+pub fn edit_menu(app: &SolveApp, ctx: &egui::Context) -> EditMenu {
+    if app.file_picker_busy() || app.file_load_holds() {
+        return EditMenu::default();
+    }
+    if let Some(id) = ctx.memory(|m| m.focused()) {
+        let selected = egui::text_edit::TextEditState::load(ctx, id).map(|state| state.cursor.char_range().is_some_and(|r| !r.is_empty()));
+        let selected = selected.unwrap_or(true);
+        return EditMenu { cut: selected, copy: selected, paste: false, paste_text: true, select_all: true };
+    }
+    let labels = ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+    let design = crate::toolbar::design_shown(app);
+    EditMenu {
+        cut: design && can_cut(app),
+        copy: labels || (design && something_to_copy(app)),
+        paste: design && can_paste(app),
+        paste_text: false,
+        select_all: design && crate::keymap::command_for(app, "Ctrl+A").is_some(),
+    }
+}
+
 /// How long after a middle release a plain Paste still counts as the browser's PRIMARY paste.
 const MIDDLE_PASTE_WINDOW: f64 = 0.3;
 
