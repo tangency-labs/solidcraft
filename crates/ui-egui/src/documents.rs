@@ -3742,7 +3742,7 @@ fn quit_step(app: &mut SolveApp) {
             // Don't Save means discard: no recovery copy is kept for the next launch either.
             for i in skip {
                 switch(app, i);
-                app.session.mark_saved();
+                app.session.discard_unsaved();
             }
             app.docs.quitting = None;
             app.quit_requested = true;
