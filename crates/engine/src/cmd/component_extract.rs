@@ -1563,6 +1563,14 @@ fn open_linked(
         }
         part.execute("config.activate", &json!({"row": row})).map_err(|e| format!("{shown}: {e}"))?;
     }
+    if !link.parameters.is_empty() {
+        // The link's own values on top of the row, as the linked part is built.
+        let values: Vec<(String, String)> = link.parameters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut next = (*part.doc).clone();
+        next.set_parameters_within_limits(&values).map_err(|e| format!("{shown}: {e}"))?;
+        *part.doc_mut() = next;
+        part.refresh();
+    }
     stack.push(absolute(&file));
     let nested: Vec<(u64, DesignLink)> = part.doc.links.iter().map(|(c, l)| (*c, l.clone())).collect();
     for (c, inner) in nested {
@@ -2481,6 +2489,26 @@ mod tests {
         assert_eq!(out["parameters"], json!(["w"]), "{out}");
         run(&mut s, "parameters.change", json!({"name": "w", "expression": "30 mm"}));
         assert!((total_volume(&s) - (64.0 + 1500.0)).abs() < 1e-6, "{}", total_volume(&s));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn break_link_keeps_history_with_the_links_own_parameters() {
+        let dir = folder("break-parameters");
+        let wheel = dir.join("wheel.sc");
+        let mut part = Session::default();
+        run(&mut part, "parameters.add", json!({"name": "diameter", "expression": "40 mm"}));
+        run(&mut part, "solid.cylinder", json!({"diameter": "diameter", "height": 10, "name": "Rim", "body_name": "Wheel"}));
+        run(&mut part, "file.save", json!({"path": wheel.to_str().unwrap()}));
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": wheel.to_str().unwrap()}))["component"].as_u64().unwrap();
+        run(&mut s, "component.set_link_parameters", json!({"component": comp, "parameters": {"diameter": "50 mm"}}));
+        let linked = shapes(&s);
+        let r = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(r["history"], json!(true), "{r}");
+        assert_eq!(shapes(&s), linked);
+        let d = s.doc.params.iter().find(|p| p.name == "diameter").unwrap();
+        assert_eq!(d.expr, "50 mm");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3483,6 +3511,92 @@ mod tests {
         assert!(packed.doc.links.is_empty());
         assert!(packed.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Box { .. })), "the parts' history came in");
         assert_eq!((shapes(&packed), mass(&packed)), (before, weight));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Split into Part Files names each part's file as Insert STEP's split names its files: a
+    /// component named like a Windows device (`AUX`, `nul`) gets a leading `_`, and a long name is
+    /// cut short, so every part file is written and the design opens on any system.
+    #[test]
+    fn split_all_names_part_files_every_file_system_takes() {
+        let dir = folder("split-names");
+        let long = "\u{1D538}".repeat(128);
+        let mut s = Session::default();
+        for (name, x) in [("AUX", 0), ("nul", 20), (long.as_str(), 40)] {
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "component.create", json!({"name": name}));
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+        }
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let out = s.execute("component.split_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<String> = out["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| std::path::Path::new(p["path"].as_str().unwrap()).file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 3, "{out}");
+        for name in &names {
+            assert!(!solidcraft_io::vfs::is_windows_device_name(name), "{name} is a Windows device");
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(dir.join(name).is_file(), "{name}");
+        }
+        assert_eq!(names[..2], ["_AUX.scprt", "_nul.scprt"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Split into Part Files whose second part file can't be written: the design is as it was, and
+    /// so is its folder. The first part file written goes too, so trying again is not refused as
+    /// "already there". A folder holding the second part file's name makes its write fail.
+    #[test]
+    fn split_all_that_fails_part_way_leaves_no_part_files() {
+        let dir = folder("split-fails");
+        let mut s = slider_design();
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let taken = dir.join("B.scprt");
+        std::fs::create_dir(&taken).unwrap();
+        let names = || {
+            let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+            names.sort();
+            names
+        };
+        for _ in 0..2 {
+            let e = s.execute("component.split_all", &json!({"overwrite": true})).unwrap_err().to_string();
+            // Only the design, and the folder that was there before the split.
+            assert_eq!(names(), ["B.scprt", "rig.sc"], "{e}");
+            assert!(!e.contains("already there"), "{e}");
+            assert!(e.contains("A.scprt"), "the reply names the file taken back: {e}");
+            assert!(s.doc.links.is_empty());
+        }
+        std::fs::remove_dir(&taken).unwrap();
+        run(&mut s, "component.split_all", json!({}));
+        assert_eq!(names(), ["A.scprt", "B.scprt", "rig.sc"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Split into Part Files over a part file that is a link to a folder that is gone: the save
+    /// through the link fails, and the link, there before the run, is left as it was, not taken
+    /// back as a file the run made.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn split_all_that_fails_keeps_a_link_that_was_there() {
+        let dir = folder("split-fails-link");
+        let mut s = slider_design();
+        run(&mut s, "file.save", json!({"path": dir.join("rig.sc")}));
+        let link = dir.join("A.scprt");
+        let target = dir.join("missing").join("target.scprt");
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, &link);
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &link);
+        // Making links may need rights this account lacks (Windows without Developer Mode).
+        if made.is_err() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let e = s.execute("component.split_all", &json!({"overwrite": true})).unwrap_err().to_string();
+        assert!(std::fs::symlink_metadata(&link).is_ok(), "the link is still there: {e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

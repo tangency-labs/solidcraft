@@ -294,12 +294,11 @@ pub enum LinearAxis {
 pub fn linear_axis(a: Vec2, b: Vec2, text_at: Vec2) -> LinearAxis {
     let d = b - a;
     let len = d.len();
-    let along = (text_at - a).dot(d) / len;
-    let margin = len / 10.0;
-    if d.x.abs() <= 1e-9 * len || d.y.abs() <= 1e-9 * len || !along.is_finite() || (-margin..=len + margin).contains(&along) {
+    if d.x.abs() <= 1e-9 * len || d.y.abs() <= 1e-9 * len {
         return LinearAxis::Aligned;
     }
-    let pull = text_at - if along < 0.0 { a } else { b };
+    let Some(end) = cad_geom::sketch::end_passed(a, b, text_at) else { return LinearAxis::Aligned };
+    let pull = text_at - end;
     if pull.y.abs() >= pull.x.abs() { LinearAxis::Horizontal } else { LinearAxis::Vertical }
 }
 

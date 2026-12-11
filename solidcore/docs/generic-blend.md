@@ -600,7 +600,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 
 | event | when | construction |
 |---|---|---|
-| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
+| **End** | one blend ends at the vertex | the end rib on the end face, S ∩ E; a tangent side is the tangent end of §3.1. Where the edge runs on smoothly into one not blended, the round is cut square to its edge at the vertex: the rails end on that plane, the end rib is S's section in it and the cap is its planar face. Not where a face of the edge closes to a point at the vertex against a face E that also meets the round's other face there (a chamfer narrowing to nothing where its top edge runs tangent into a cone's circle, E the cone): the rail on the closing face crosses onto E before the plane, and the round ends on E at the crest below. Without such an E (a ball's rim touching the face beyond at a point) the End stays at the smooth vertex. Where a rail never reaches its side edge (the edge dips towards the round and turns back short of the rail, so S ∩ E is an arch that never closes the trim) the round runs on past the vertex trimmed on E as far as the arch's crest, where E's edge is nearest the rail, and is cut square to the rail there: the rib S ∩ E ends at the crest, the rail on that plane, and the cap is the planar face between them and E's edge. The side edge is the one at the vertex, though the rail's end is looked for past its far end too. A run-on of E past that far end ends the round in the global merge only where the rail runs past it. The volume removed is continuous with the End whose rail reaches the edge; an edge that misses the rail by less than the cap can be built from is refused naming the radius whose rail it reaches |
 | **Join** | two blends meeting G1 and continuing each other, or one closed blend meeting itself G1, every other edge at the vertex tangent, its faces meeting so closely that the two balls are one within the corner's tolerance (faces meeting at an angle a put balls of radius r a distance r a apart), so an upright edge a degree or two off tangent between them makes a Turn | one shared section, the first blend's. Where it lies over the second blend (the edges turning towards the face they share), it crosses that blend short of its end, and the blend is cut there, not moved onto it: its trim is the section lifted onto the blend, proved within the corner's tolerance of the section over its whole length, or the Join is refused (`blend_corner/proved_trim.rs`) |
 | **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | three equal rounds of one convexity at a vertex of three faces, the vertex not set back | the corner ball's sphere |
@@ -624,6 +624,12 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   such a pair (`FilletSession::bands_crossing_past_ends`) where it is all that refuses, and ops
   builds the rounds in turns, so the later one runs on into the earlier one's face and the two are
   trimmed on their crossing, a mitre that ends on the face beyond (SolidCraft #22798).
+  Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
+  vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
+  cutting into the chamfer), the face between that edge and the side edge closes to a point
+  there. That round has no face to run on along past the vertex, while the other runs on over
+  the side edge, so the mitre starts where the rails cross ahead of the vertex along the
+  closing round's rail, not ahead along both (`rails_crossing`, `fillet_geom/p2.rs`).
   Where four edges meet at the vertex, the two rounds' other faces do not meet in one side edge:
   an end face lies between them, bounded by the two side edges. The mitre is the same crease,
   from the rails' crossing on the shared face to where it meets the end face, and each round
@@ -669,7 +675,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (`blend/touching_faces.rs`); ops cuts and rounds. Where the cut does
   not leave the cylinder (the difference fails at an end of the cylinder, where it touches a
   plane on an edge of the body), the corner is refused, naming the vertex; the rounds are
-  not built together there. Rails that cross only
+  not built together there. A second such vertex is built: the side wall of a rounded edge
+  has no height there, because a ridge joined in front of the wall just reaches the edge's
+  other face (a ring whose lip touches the face it stands on). The wall is left as plane
+  faces in one plane that only touch at the vertex, the edge is in two pieces that run on
+  into each other there, and the ridge's two faces and its line make five edges. The round
+  on each side has no wall at the vertex to roll on at any radius, so it ends there as it
+  ends alone: on the ridge's face on its side, carried on behind the wall. The plan is the
+  kernel's (`blend/pinched_wall.rs`); ops rounds the two sides in turns, in either order.
+  Where neither order builds, a side refused alone as too large gives that refusal (of the
+  two sides', the one naming the smaller size), else a side refused alone for want of room
+  gives that one, which names no place; only where neither side is refused so is the corner
+  refused as unsupported, naming the vertex. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
@@ -731,6 +748,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
+  three edges are of one convexity and the odd one of the other (an L block's inner top corner,
+  or a pillar's foot); the odd edge is chamfered with one of the pair. The two chamfers meet in
+  one point, X, where their rails cross on the face they share. The corner is the plane through
+  X and the sharp edge's line: a triangle between X, the point where one chamfer's rail meets
+  the sharp edge, and the point where the other's meets its continuation past the vertex. These
+  are the rails' crossings of three chamfers as the third's size goes to 0, so it is the Facet's
+  limit. Neither chamfer runs on over the other, so the order of the picks does not matter and
+  two such corners on one short edge do not meet before its chamfers do. The topology is the 3x2
+  mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`); faces
+  that are not planes are not built (SolidCraft #23136).
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an
