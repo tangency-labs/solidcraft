@@ -143,8 +143,9 @@ fn indexed(m: &MeshObject) -> (Vec<[f64; 3]>, Vec<Tri>) {
     (verts, tris)
 }
 
-/// Make a tessellation watertight: merge vertices closer than `eps` and split triangles at
-/// vertices lying on their open sides (T-junctions between separately meshed faces).
+/// Make a tessellation watertight: merge vertices closer than `eps` (or bit-equal vertices
+/// including `-0.0` / `+0.0` when `eps <= 0.0` or non-finite) and split triangles at vertices
+/// lying on their open sides (T-junctions between separately meshed faces, when `eps > 0.0`).
 pub fn weld(positions: &[Vec3], triangles: &[[u32; 3]], eps: f64) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let (v, t, _) = weld_tagged(positions, triangles, &[], eps);
     (v, t)
@@ -167,54 +168,71 @@ pub fn weld_tagged_lines(
     eps: f64,
     lines: &[Vec<Vec3>],
 ) -> (Vec<Vec3>, Vec<[u32; 3]>, Vec<u32>, Vec<Vec<u32>>) {
-    // Merge on a grid of cell `eps` (a vertex joins one already in its own or a neighbour cell).
-    let cell = |p: Vec3| [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64];
-    let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+    let spatial = eps.is_finite() && eps > 0.0;
     let mut verts: Vec<Vec3> = Vec::new();
     let mut remap = Vec::with_capacity(positions.len());
-    for p in positions {
-        let c = cell(*p);
-        let mut found = None;
-        'search: for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
-                        if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
-                            found = Some(i);
-                            break 'search;
+    let mut paths: Vec<Vec<u32>>;
+    if spatial {
+        // Merge on a grid of cell `eps` (a vertex joins one already in its own or a neighbour cell).
+        let cell = |p: Vec3| [(p.x / eps).round() as i64, (p.y / eps).round() as i64, (p.z / eps).round() as i64];
+        let mut grid: HashMap<[i64; 3], Vec<u32>> = HashMap::new();
+        for p in positions {
+            let c = cell(*p);
+            let mut found = None;
+            'search: for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
+                            if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
+                                found = Some(i);
+                                break 'search;
+                            }
                         }
                     }
                 }
             }
+            let i = match found {
+                Some(i) => i,
+                None => {
+                    let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
+                    verts.push(*p);
+                    grid.entry(c).or_default().push(i);
+                    i
+                }
+            };
+            remap.push(i);
         }
-        let i = match found {
-            Some(i) => i,
-            None => {
-                let i = u32::try_from(verts.len()).unwrap_or(u32::MAX);
-                verts.push(*p);
-                grid.entry(c).or_default().push(i);
-                i
+        // The lines' points: the vertex each was welded to.
+        let find = |p: &Vec3| -> Option<u32> {
+            let c = cell(*p);
+            for dx in -1..=1 {
+                for dy in -1..=1 {
+                    for dz in -1..=1 {
+                        for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
+                            if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
+                                return Some(i);
+                            }
+                        }
+                    }
+                }
             }
+            None
         };
-        remap.push(i);
-    }
-    // The lines' points: the vertex each was welded to.
-    let find = |p: &Vec3| -> Option<u32> {
-        let c = cell(*p);
-        for dx in -1..=1 {
-            for dy in -1..=1 {
-                for dz in -1..=1 {
-                    for &i in grid.get(&[c[0].saturating_add(dx), c[1].saturating_add(dy), c[2].saturating_add(dz)]).into_iter().flatten() {
-                        if verts.get(i as usize).is_some_and(|q| q.dist(*p) <= eps) {
-                            return Some(i);
-                        }
-                    }
-                }
-            }
+        paths = lines.iter().map(|l| l.iter().map(find).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+    } else {
+        // Exact bit-equality merge (`+ 0.0` normalizes -0.0 to 0.0).
+        let key = |p: Vec3| [(p.x + 0.0).to_bits(), (p.y + 0.0).to_bits(), (p.z + 0.0).to_bits()];
+        let mut seen: HashMap<[u64; 3], u32> = HashMap::with_capacity(positions.len());
+        for p in positions {
+            let next = u32::try_from(verts.len()).unwrap_or(u32::MAX);
+            let i = *seen.entry(key(*p)).or_insert_with(|| {
+                verts.push(*p);
+                next
+            });
+            remap.push(i);
         }
-        None
-    };
-    let mut paths: Vec<Vec<u32>> = lines.iter().map(|l| l.iter().map(find).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+        paths = lines.iter().map(|l| l.iter().map(|p| seen.get(&key(*p)).copied()).collect::<Option<Vec<u32>>>().unwrap_or_default()).collect();
+    }
     for path in &mut paths {
         path.dedup();
     }
@@ -232,88 +250,94 @@ pub fn weld_tagged_lines(
     // it would not be split at the vertices on it and would stay open once the fold goes.
     let (mut tris, mut tags) = cancel_folds(tris, tags);
     // T-junctions: split open sides at open-side vertices lying on them.
-    for pass in 0..8 {
-        // A split can make a fold too (a piece of a split triangle on the same vertices as another,
-        // the other way round): drop it before the next search, for the same reason as above.
-        if pass > 0 {
-            (tris, tags) = cancel_folds(tris, tags);
-        }
-        let mut half: HashMap<(u32, u32), usize> = HashMap::new();
-        for t in &tris {
-            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-                *half.entry((a, b)).or_default() += 1;
+    if spatial {
+        for pass in 0..8 {
+            // A split can make a fold too (a piece of a split triangle on the same vertices as another,
+            // the other way round): drop it before the next search, for the same reason as above.
+            if pass > 0 {
+                (tris, tags) = cancel_folds(tris, tags);
             }
-        }
-        let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
-        if open.is_empty() || open.len() > 200_000 {
-            break;
-        }
-        let mut cand: Vec<u32> = open.iter().flat_map(|(a, b)| [*a, *b]).collect();
-        cand.sort_unstable();
-        cand.dedup();
-        let near = SideGrid::new(&cand, &verts, &open, eps);
-        let mut around = Vec::new();
-        // Vertices on each open side, ordered from its start.
-        let mut splits: HashMap<(u32, u32), Vec<(f64, u32)>> = HashMap::new();
-        for &(a, b) in &open {
-            let (Some(pa), Some(pb)) = (verts.get(a as usize), verts.get(b as usize)) else { continue };
-            let d = *pb - *pa;
-            let l2 = d.dot(d);
-            if !(l2 > 0.0) {
-                continue;
+            let mut half: HashMap<(u32, u32), usize> = HashMap::new();
+            for t in &tris {
+                for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                    *half.entry((a, b)).or_default() += 1;
+                }
             }
-            // The open-side vertices near the side, in the order of `cand`; all of them when the
-            // grid cannot narrow it down.
-            let looked = near.as_ref().is_some_and(|g| g.around(*pa, *pb, cand.len(), &mut around));
-            let mut on: Vec<(f64, u32)> = if looked { around.as_slice() } else { cand.as_slice() }
-                .iter()
-                .filter(|v| **v != a && **v != b)
-                .filter_map(|v| {
-                    let p = *verts.get(*v as usize)?;
-                    let t = (p - *pa).dot(d) / l2;
-                    (t > 1e-9 && t < 1.0 - 1e-9 && (*pa + d * t).dist(p) <= eps * 4.0).then_some((t, *v))
-                })
-                .collect();
-            if !on.is_empty() {
-                on.sort_by(|x, y| x.0.total_cmp(&y.0));
-                splits.insert((a, b), on);
+            let open: Vec<(u32, u32)> = half.keys().filter(|(a, b)| !half.contains_key(&(*b, *a))).copied().collect();
+            if open.is_empty() || open.len() > 200_000 {
+                break;
             }
-        }
-        if splits.is_empty() {
-            break;
-        }
-        for (side, on) in &splits {
-            split_sides.insert(*side, on.iter().map(|(_, v)| *v).collect());
-        }
-        let mut next = Vec::with_capacity(tris.len() + splits.len() * 2);
-        let mut next_tags = Vec::with_capacity(next.capacity());
-        for (t, tag) in tris.iter().zip(&tags) {
-            // Rotate so the split side (if any) is (t0, t1); split one side per pass.
-            let rot = [[t[0], t[1], t[2]], [t[1], t[2], t[0]], [t[2], t[0], t[1]]];
-            match rot.iter().find_map(|r| splits.get(&(r[0], r[1])).map(|s| (r, s))) {
-                Some((r, s)) => {
-                    let mut prev = r[0];
-                    for (_, v) in s {
-                        next.push([prev, *v, r[2]]);
-                        next_tags.push(*tag);
-                        prev = *v;
+            let mut cand: Vec<u32> = open.iter().flat_map(|(a, b)| [*a, *b]).collect();
+            cand.sort_unstable();
+            cand.dedup();
+            let near = SideGrid::new(&cand, &verts, &open, eps);
+            let mut around = Vec::new();
+            // Vertices on each open side, ordered from its start.
+            let mut splits: HashMap<(u32, u32), Vec<(f64, u32)>> = HashMap::new();
+            for &(a, b) in &open {
+                let (Some(pa), Some(pb)) = (verts.get(a as usize), verts.get(b as usize)) else { continue };
+                let d = *pb - *pa;
+                let l2 = d.dot(d);
+                if !(l2 > 0.0) {
+                    continue;
+                }
+                // The open-side vertices near the side, in the order of `cand`; all of them when the
+                // grid cannot narrow it down.
+                let looked = near.as_ref().is_some_and(|g| g.around(*pa, *pb, cand.len(), &mut around));
+                let mut on: Vec<(f64, u32)> = if looked { around.as_slice() } else { cand.as_slice() }
+                    .iter()
+                    .filter(|v| **v != a && **v != b)
+                    .filter_map(|v| {
+                        let p = *verts.get(*v as usize)?;
+                        let t = (p - *pa).dot(d) / l2;
+                        (t > 1e-9 && t < 1.0 - 1e-9 && (*pa + d * t).dist(p) <= eps * 4.0).then_some((t, *v))
+                    })
+                    .collect();
+                if !on.is_empty() {
+                    on.sort_by(|x, y| x.0.total_cmp(&y.0));
+                    splits.insert((a, b), on);
+                }
+            }
+            if splits.is_empty() {
+                break;
+            }
+            for (side, on) in &splits {
+                split_sides.insert(*side, on.iter().map(|(_, v)| *v).collect());
+            }
+            let mut next = Vec::with_capacity(tris.len() + splits.len() * 2);
+            let mut next_tags = Vec::with_capacity(next.capacity());
+            for (t, tag) in tris.iter().zip(&tags) {
+                // Rotate so the split side (if any) is (t0, t1); split one side per pass.
+                let rot = [[t[0], t[1], t[2]], [t[1], t[2], t[0]], [t[2], t[0], t[1]]];
+                match rot.iter().find_map(|r| splits.get(&(r[0], r[1])).map(|s| (r, s))) {
+                    Some((r, s)) => {
+                        let mut prev = r[0];
+                        for (_, v) in s {
+                            if prev != *v && *v != r[2] && r[2] != prev {
+                                next.push([prev, *v, r[2]]);
+                                next_tags.push(*tag);
+                            }
+                            prev = *v;
+                        }
+                        if prev != r[1] && r[1] != r[2] && r[2] != prev {
+                            next.push([prev, r[1], r[2]]);
+                            next_tags.push(*tag);
+                        }
                     }
-                    next.push([prev, r[1], r[2]]);
-                    next_tags.push(*tag);
-                }
-                None => {
-                    next.push(*t);
-                    next_tags.push(*tag);
+                    None => {
+                        next.push(*t);
+                        next_tags.push(*tag);
+                    }
                 }
             }
+            tris = next;
+            tags = next_tags;
         }
-        tris = next;
-        tags = next_tags;
-    }
-    let (tris, tags) = cancel_folds(tris, tags);
-    if !split_sides.is_empty() {
-        for path in &mut paths {
-            *path = expand_splits(path, &split_sides);
+        (tris, tags) = cancel_folds(tris, tags);
+        if !split_sides.is_empty() {
+            for path in &mut paths {
+                *path = expand_splits(path, &split_sides);
+            }
         }
     }
     (verts, tris, tags, paths)
@@ -2322,12 +2346,16 @@ pub(crate) mod tests {
                     Some((r, s)) => {
                         let mut prev = r[0];
                         for (_, v) in s {
-                            next.push([prev, *v, r[2]]);
-                            next_tags.push(*tag);
+                            if prev != *v && *v != r[2] && r[2] != prev {
+                                next.push([prev, *v, r[2]]);
+                                next_tags.push(*tag);
+                            }
                             prev = *v;
                         }
-                        next.push([prev, r[1], r[2]]);
-                        next_tags.push(*tag);
+                        if prev != r[1] && r[1] != r[2] && r[2] != prev {
+                            next.push([prev, r[1], r[2]]);
+                            next_tags.push(*tag);
+                        }
                     }
                     None => {
                         next.push(*t);
@@ -2693,5 +2721,63 @@ pub(crate) mod tests {
             parse_ms / ITERS as f64,
             read_ms / ITERS as f64,
         );
+    }
+
+    /// #20804: `weld_tagged_lines` at `0.0` merges bit-equal coordinates (including `-0.0` /
+    /// `+0.0`) without collapsing arbitrarily close distinct vertices, drops degenerate triangles,
+    /// cancels opposite-winding folds, and remaps tracked polylines cleanly.
+    #[test]
+    fn weld_at_zero_distance_merges_exact_bits_and_cancels_folds() {
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),   // 0
+            Vec3::new(-0.0, 0.0, -0.0), // 1 -> bit-equal to 0 after + 0.0
+            Vec3::new(1e-12, 0.0, 0.0), // 2 -> distinct at eps = 0.0
+            Vec3::new(1.0, 0.0, 0.0),   // 3
+            Vec3::new(0.0, 1.0, 0.0),   // 4
+            Vec3::new(1.0, 0.0, 0.0),   // 5 -> bit-equal to 3
+            Vec3::new(0.0, 0.0, 1.0),   // 6
+        ];
+        let triangles = vec![
+            [0, 1, 4], // becomes degenerate after 0 == 1
+            [0, 3, 4], // kept (tag 10)
+            [2, 5, 6], // kept with distinct vertex 2 (tag 20)
+            [1, 6, 4], // opposite-winding pair (tag 30)
+            [0, 4, 6], // cancels [1, 6, 4] (tag 40)
+        ];
+        let tags = vec![1, 10, 20, 30, 40];
+        let lines = vec![vec![Vec3::new(-0.0, 0.0, -0.0), Vec3::new(0.0, 0.0, 0.0), Vec3::new(1e-12, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)]];
+        let (verts, tris, out_tags, paths) = weld_tagged_lines(&positions, &triangles, &tags, 0.0, &lines);
+        assert_eq!(verts.len(), 5);
+        assert_eq!(tris.len(), 2);
+        assert_eq!(out_tags, vec![10, 20]);
+        assert_eq!(paths.len(), 1);
+        assert_eq!(paths[0].len(), 3, "duplicate -0.0/+0.0 point in path should dedup: {:?}", paths[0]);
+        assert_ne!(verts[paths[0][0] as usize], verts[paths[0][1] as usize]);
+        assert_eq!(verts[tris[1][0] as usize], Vec3::new(1e-12, 0.0, 0.0));
+    }
+
+    /// #20804: T-junction splitting along side `(r[0], r[1])` must skip emitting degenerate pieces
+    /// when an open-side vertex on the split matches `r[2]` (the triangle's opposite corner),
+    /// while still splitting non-degenerate open sides normally.
+    #[test]
+    fn weld_t_junction_split_skips_degenerate_pieces_at_third_vertex() {
+        let positions = vec![
+            Vec3::new(0.0, 0.0, 0.0),  // 0
+            Vec3::new(2.0, 0.0, 0.0),  // 1
+            Vec3::new(1.0, 0.02, 0.0), // 2 (sliver vertex within 4*eps of side 0-1)
+            Vec3::new(0.0, 1.0, 0.0),  // 3
+            Vec3::new(2.0, 1.0, 0.0),  // 4
+            Vec3::new(1.0, 3.0, 0.0),  // 5
+            Vec3::new(1.0, 1.02, 0.0), // 6 (valid split vertex within 4*eps of side 3-4)
+            Vec3::new(1.0, 5.0, 0.0),  // 7
+            Vec3::new(3.0, 5.0, 0.0),  // 8
+        ];
+        let triangles = vec![[0, 1, 2], [3, 4, 5], [6, 7, 8]];
+        let tags = vec![7, 8, 9];
+        let (_, tris, out_tags, _) = weld_tagged_lines(&positions, &triangles, &tags, 0.01, &[]);
+        assert!(tris.iter().all(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]), "degenerate split emitted: {tris:?}");
+        assert_eq!(tris.len(), out_tags.len());
+        assert_eq!(out_tags.iter().filter(|&&t| t == 8).count(), 2, "side 3-4 splits cleanly into 2 triangles: {out_tags:?}");
+        assert!(out_tags.contains(&9));
     }
 }

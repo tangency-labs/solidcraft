@@ -23,7 +23,7 @@ use solidcraft_doc::{
 use solidcraft_geom::Mesh;
 use solidcraft_geom::inertia::principal;
 
-use crate::{IoError, Result, export_mesh_noted, stl_binary, weld, weld_eps};
+use crate::{IoError, Result, export_mesh_noted, stl_binary, weld_body_mesh};
 
 /// Mass (kg) and inertia (kg m²) of a link with no massive body: Gazebo drops massless links.
 const TOKEN_MASS: f64 = 1e-6;
@@ -728,7 +728,7 @@ fn parts(
                     *p = apply_point(o, *p);
                 }
             }
-            let (positions, triangles) = weld(&m.positions, &m.triangles, weld_eps(&b.body));
+            let (positions, triangles, _) = weld_body_mesh(&b.body, &m.positions, &m.triangles, false);
             let welded = Mesh { positions, triangles, ..Mesh::default() };
             let opacity = b.body.paint().map(|p| p.opacity).filter(|o| o.is_finite()).map_or(1.0, |o| o.clamp(0.0, 1.0));
             color = color.or(b.body.color().map(|[r, g, b]| [r, g, b, opacity]));

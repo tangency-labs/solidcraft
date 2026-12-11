@@ -184,7 +184,7 @@ pub fn sdf_model(doc: &Document, world: &ModelState, options: &SdfOptions) -> Re
     let mut visuals = String::new();
     let mut masses: Vec<BodyMass> = Vec::new();
     for (b, mesh) in &meshed {
-        let (positions, triangles) = crate::weld(&mesh.positions, &mesh.triangles, crate::weld_eps(&b.body));
+        let (positions, triangles, _) = crate::weld_body_mesh(&b.body, &mesh.positions, &mesh.triangles, false);
         let welded = Mesh { positions, triangles, ..Mesh::default() };
         if welded.triangles.is_empty() {
             warnings.push(format!("body `{}` has nothing to draw: left out", b.name));
