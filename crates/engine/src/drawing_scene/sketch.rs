@@ -35,7 +35,7 @@ pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
         check_arc_sweep(solved, curve)?;
         let mut path = match curve.kind {
             CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. } => solved.sketch.exact_pieces(index),
-            CurveKind::Ellipse { .. } | CurveKind::Spline { .. } | CurveKind::Conic { .. } => {
+            CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } | CurveKind::Spline { .. } | CurveKind::Conic { .. } => {
                 solved.sketch.exact_segs(index).ok_or_else(|| error(solved, Some(&curve.id), "exact curve pieces are unavailable"))?
             }
         };
@@ -59,7 +59,7 @@ pub fn paper_group(solved: &SolvedSheetSketch, width_mm: f64) -> Result<Group> {
             CurveKind::Line { .. } => false,
             CurveKind::Circle { .. } | CurveKind::Ellipse { .. } => true,
             CurveKind::Spline { periodic, .. } => periodic || same_ends(),
-            CurveKind::Arc { .. } | CurveKind::Conic { .. } => same_ends(),
+            CurveKind::Arc { .. } | CurveKind::EllipticalArc { .. } | CurveKind::Conic { .. } => same_ends(),
         };
         let item = Item::Stroke { path, closed, width_mm, pattern: None };
         // Validate each curve separately so range, degeneracy and continuity errors name its
@@ -243,12 +243,12 @@ fn pieces(solved: &SolvedSheetSketch, curve: &Curve, sk: &Sketch, entities: &mut
             }
             Ok(1)
         }
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => {
             if !r.is_finite() || *r <= 0.0 || *r >= MAX_COORD {
                 return Err(fail("curve radius is nonfinite or out of range"));
             }
             // Loop2::circle is one exact full-turn arc on the current record model.
-            Ok(if matches!(curve.kind, CurveKind::Ellipse { .. }) { 4 } else { 1 })
+            Ok(if matches!(curve.kind, CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) { 4 } else { 1 })
         }
         CurveKind::Arc { .. } => Ok(1),
         CurveKind::Conic { rho, .. } => {

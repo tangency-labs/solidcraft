@@ -212,12 +212,14 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             DimFrame::Linear { p0, p1, dir: u }
         }
         Radius { c, .. } | Diameter { c, .. } => {
-            if let (Radius { .. }, CurveKind::Ellipse { c: centre, m, r }) = (k, &sk.curves.get(c)?.kind) {
+            if let (Radius { .. }, CurveKind::Ellipse { c: centre, m, r } | CurveKind::EllipticalArc { c: centre, m, r, .. }) =
+                (k, &sk.curves.get(c)?.kind)
+            {
                 let center = sk.point(*centre)?;
                 return Some(DimFrame::HalfAxis { center, dir: unit(sk.point(*m)? - center, Vec2::X).perp(), len: *r });
             }
             let (radius, arc) = match sk.curves.get(c)?.kind {
-                CurveKind::Ellipse { r, .. } => (r, None),
+                CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => (r, None),
                 CurveKind::Arc { .. } => match sk.segs(c).first()? {
                     cad_values::Seg2::Arc { radius, start, sweep, .. } => (*radius, Some((*start, *sweep))),
                     _ => return None,

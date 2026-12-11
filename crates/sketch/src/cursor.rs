@@ -271,7 +271,7 @@ fn in_range(sk: &Sketch) -> bool {
         && sk
             .curves
             .iter()
-            .all(|c| !matches!(c.kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if !crate::model::radius_in_range(r)))
+            .all(|c| !matches!(c.kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } if !crate::model::radius_in_range(r)))
 }
 
 fn null_space(j: Mat, budget: &mut Option<&mut Budget>) -> Option<Vec<Vec<f64>>> {
@@ -392,7 +392,7 @@ fn apply(sk: &mut Sketch, lay: &Layout, x: &[f64]) {
     for (i, c) in sk.curves.iter_mut().enumerate() {
         if let Some(v) = lay.rvar.get(i).copied().flatten()
             && let Some(value) = x.get(v)
-            && let CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } = &mut c.kind
+            && let CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } = &mut c.kind
         {
             *r = *value;
         }

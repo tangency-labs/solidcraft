@@ -4234,6 +4234,12 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
             }
             _ => Vec::new(),
         },
+        Some(CurveKind::EllipticalArc { .. }) => match sk.curve_link_geom(ci) {
+            Some(LinkGeom::Spline { pts, control, degree, periodic, nurbs }) => {
+                vec![LinkGeom::Spline { pts: pts.into_iter().map(map).collect(), control, degree, periodic, nurbs }]
+            }
+            _ => Vec::new(),
+        },
         // Free-form curves in a parallel plane map exactly through their defining points.
         Some(CurveKind::Ellipse { c, m, r }) if parallel => match (sk.point(*c), sk.point(*m)) {
             (Some(c), Some(m)) => vec![LinkGeom::Ellipse { c: map(c), major: map(m), minor: *r }],

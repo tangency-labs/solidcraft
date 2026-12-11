@@ -9206,3 +9206,24 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         vec![solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside]
     );
 }
+
+#[test]
+fn elliptical_arc_format_round_trip_keeps_legacy_splines() {
+    use solidcraft_sketch::CurveKind;
+    let mut doc = Document::new("Ellipse arc");
+    let mut sk = Sketch::new();
+    let c = sk.add_point(Vec2::new(0.0, 0.0), None).unwrap();
+    let m = sk.add_point(Vec2::new(15.0, 0.0), None).unwrap();
+    let a = sk.add_point(Vec2::new(15.0, 0.0), None).unwrap();
+    let b = sk.add_point(Vec2::new(0.0, 10.0), None).unwrap();
+    sk.add_curve(CurveKind::EllipticalArc { c, m, r: 10.0, a, b }, Some("arc")).unwrap();
+    let legacy = CurveKind::Spline { pts: vec![a, b], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+    sk.add_curve(legacy.clone(), Some("legacy")).unwrap();
+    let id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk.clone() }, None).unwrap();
+    let saved = doc.to_json();
+    let loaded = crate::format::read(&saved).unwrap();
+    assert_eq!(loaded.to_json(), saved);
+    let back = loaded.sketch(id).unwrap();
+    assert_eq!(back.curves[back.curve_index("arc").unwrap()].kind, sk.curves[sk.curve_index("arc").unwrap()].kind);
+    assert_eq!(back.curves[back.curve_index("legacy").unwrap()].kind, legacy);
+}

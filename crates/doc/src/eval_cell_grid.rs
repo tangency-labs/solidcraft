@@ -340,7 +340,7 @@ fn refuse_free_form_cell(ss: &SolvedSketch) -> Result<()> {
     for id in bounding {
         let Some(curve) = ss.sketch.curves.iter().find(|c| &c.id == id) else { continue };
         let kind = match curve.kind {
-            solidcraft_sketch::CurveKind::Ellipse { .. } => "an ellipse",
+            solidcraft_sketch::CurveKind::Ellipse { .. } | solidcraft_sketch::CurveKind::EllipticalArc { .. } => "an ellipse",
             solidcraft_sketch::CurveKind::Spline { .. } => "a spline",
             solidcraft_sketch::CurveKind::Conic { .. } => "a conic",
             _ => continue,

@@ -294,7 +294,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit], at: Option<(V
                     match mode {
                         "parallel" | "perpendicular" | "bisector" => matches!(c.kind, CurveKind::Line { .. }),
                         "tangent_external" | "tangent_two" => matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }),
-                        "tangent_at" => !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Ellipse { .. }),
+                        "tangent_at" => !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }),
                         _ => false,
                     }
                 })

@@ -806,3 +806,149 @@ mod tests {
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
     }
 }
+
+/// Parameters of the counter-clockwise ellipse interval from `a` to `b`.
+/// The major-axis endpoint encodes both its radius and rotation.
+#[must_use]
+pub fn ellipse_interval(c: Vec2, m: Vec2, r: f64, a: Vec2, b: Vec2) -> Option<[f64; 2]> {
+    let u = m - c;
+    let length = len2d(u);
+    if !length.is_finite() || length <= 0.0 || !r.is_finite() || r <= 0.0 {
+        return None;
+    }
+    let angle = |p: Vec2| {
+        let d = p - c;
+        crate::det::atan2(
+            (u.x * d.y - u.y * d.x) / (length * r),
+            (u.x * d.x + u.y * d.y) / (length * length),
+        )
+    };
+    let start = angle(a).rem_euclid(std::f64::consts::TAU);
+    let sweep = (angle(b) - start).rem_euclid(std::f64::consts::TAU);
+    let sweep = if sweep == 0.0 {
+        std::f64::consts::TAU
+    } else {
+        sweep
+    };
+    Some([start, start + sweep])
+}
+
+/// Exact rational quadratic spans of an ellipse interval. Splitting at quarter turns
+/// keeps every weight positive and includes the principal extrema as span endpoints.
+#[must_use]
+pub fn ellipse_spans(c: Vec2, m: Vec2, r: f64, [start, end]: [f64; 2]) -> Vec<Seg2> {
+    let u = m - c;
+    let length = len2d(u);
+    if !length.is_finite()
+        || length <= 0.0
+        || !r.is_finite()
+        || r <= 0.0
+        || !start.is_finite()
+        || !end.is_finite()
+        || end <= start
+        || end > start + std::f64::consts::TAU
+    {
+        return Vec::new();
+    }
+    let v = perp(u) * (r / length);
+    let on = |t: f64| c + u * crate::det::cos(t) + v * crate::det::sin(t);
+    let quarter = std::f64::consts::FRAC_PI_2;
+    let mut cuts = vec![start];
+    let next = (start / quarter).floor() + 1.0;
+    for i in 0..4 {
+        let t = (next + f64::from(i)) * quarter;
+        if t < end {
+            cuts.push(t);
+        }
+    }
+    cuts.push(end);
+    cuts.windows(2)
+        .filter_map(|pair| {
+            let [a, b] = *pair else { return None };
+            let half = (b - a) * 0.5;
+            let middle = a + half;
+            let w = crate::det::cos(half);
+            Some(Seg2::Conic {
+                a: on(a),
+                apex: c + (u * crate::det::cos(middle) + v * crate::det::sin(middle)) / w,
+                b: on(b),
+                w,
+            })
+        })
+        .collect()
+}
+
+/// Clamped quadratic NURBS data for the exact conic spans of an ellipse interval.
+#[must_use]
+pub fn ellipse_nurbs(
+    c: Vec2,
+    m: Vec2,
+    r: f64,
+    interval: [f64; 2],
+) -> Option<(Vec<Vec2>, Vec<f64>, Vec<f64>)> {
+    let spans = ellipse_spans(c, m, r, interval);
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    let mut knots = vec![0.0; 3];
+    for (i, span) in spans.iter().enumerate() {
+        let Seg2::Conic { a, apex, b, w } = *span else {
+            return None;
+        };
+        if i == 0 {
+            points.push(a);
+            weights.push(1.0);
+        }
+        points.extend([apex, b]);
+        weights.extend([w, 1.0]);
+        if i + 1 < spans.len() {
+            knots.extend([(i + 1) as f64; 2]);
+        }
+    }
+    if points.is_empty() {
+        return None;
+    }
+    knots.extend([spans.len() as f64; 3]);
+    Some((points, knots, weights))
+}
+
+/// The chosen extension end, first candidate ahead inside the ellipse's missing interval,
+/// and the exact target. With no intervening candidate, grow halfway across that gap.
+#[must_use]
+pub fn ellipse_extension(
+    c: Vec2,
+    m: Vec2,
+    r: f64,
+    a: Vec2,
+    b: Vec2,
+    pick: Vec2,
+    candidates: &[Vec2],
+) -> Option<(bool, Vec2, Option<usize>)> {
+    let [start, end] = ellipse_interval(c, m, r, a, b)?;
+    let at_end = len2d(pick - b) <= len2d(pick - a);
+    let gap = std::f64::consts::TAU - (end - start);
+    let origin = if at_end { end } else { start };
+    let mut best = None;
+    for (i, &q) in candidates.iter().enumerate() {
+        if q == a || q == b {
+            continue;
+        }
+        let [t, _] = ellipse_interval(c, m, r, q, q)?;
+        let travel = if at_end { t - origin } else { origin - t }.rem_euclid(std::f64::consts::TAU);
+        if travel > 0.0 && travel < gap && best.is_none_or(|(_, old)| travel < old) {
+            best = Some((i, travel));
+        }
+    }
+    let travel = best.map_or(gap * 0.5, |(_, travel)| travel);
+    let t = if at_end {
+        origin + travel
+    } else {
+        origin - travel
+    };
+    let u = m - c;
+    let v = perp(u) * (r / len2d(u));
+    Some((
+        at_end,
+        c + u * crate::det::cos(t) + v * crate::det::sin(t),
+        best.map(|(i, _)| i),
+    ))
+}

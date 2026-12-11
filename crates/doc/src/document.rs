@@ -1281,7 +1281,9 @@ impl AlignFrame {
                 let ss = sketch(id)?;
                 let kind = ss.sketch.curve_index(curve).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind);
                 let centre = match kind.ok_or_else(|| DocError::Unknown(format!("sketch curve `{curve}`")))? {
-                    CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } | CurveKind::Ellipse { c, .. } => ss.sketch.point(*c),
+                    CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } | CurveKind::Ellipse { c, .. } | CurveKind::EllipticalArc { c, .. } => {
+                        ss.sketch.point(*c)
+                    }
                     _ => return Err(DocError::Invalid(format!("sketch curve `{curve}` is not a circle, arc or ellipse"))),
                 };
                 (ss.plane.to_world(centre.ok_or_else(|| DocError::Invalid(format!("sketch curve `{curve}` has no centre")))?), ss.plane.normal())
@@ -9607,7 +9609,9 @@ impl Document {
 /// A circle's or ellipse's radius, which a linked one keeps as a constant (other curves: none).
 fn linked_radius(c: &solidcraft_sketch::Curve) -> Option<f64> {
     match c.kind {
-        solidcraft_sketch::CurveKind::Circle { r, .. } | solidcraft_sketch::CurveKind::Ellipse { r, .. } => Some(r),
+        solidcraft_sketch::CurveKind::Circle { r, .. }
+        | solidcraft_sketch::CurveKind::Ellipse { r, .. }
+        | solidcraft_sketch::CurveKind::EllipticalArc { r, .. } => Some(r),
         _ => None,
     }
 }

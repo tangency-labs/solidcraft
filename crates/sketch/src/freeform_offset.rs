@@ -546,7 +546,10 @@ impl Sketch {
                 return Err(bad("invalid cyclic or unbounded offset association"));
             }
             let source = self.curve_index(&record.source).ok_or_else(|| bad("offset source vanished"))?;
-            if !matches!(self.curves[source].kind, CurveKind::Ellipse { .. } | CurveKind::Conic { .. } | CurveKind::Spline { .. }) {
+            if !matches!(
+                self.curves[source].kind,
+                CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { .. }
+            ) {
                 return Err(bad("offset source changed shape"));
             }
             let output = self.curve_index(&record.output).ok_or_else(|| bad("offset output vanished"))?;

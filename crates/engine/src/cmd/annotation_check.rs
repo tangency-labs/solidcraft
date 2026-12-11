@@ -195,7 +195,7 @@ fn not_a_size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: 
     let c = sketch.constraints.iter().find(|c| c.id == constraint)?;
     let centre = |p: &usize| {
         sketch.curves.iter().any(
-            |cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } if at == *p),
+            |cu| matches!(cu.kind, CurveKind::Circle { c: at, .. } | CurveKind::Arc { c: at, .. } | CurveKind::Ellipse { c: at, .. } | CurveKind::EllipticalArc { c: at, .. } if at == *p),
         )
     };
     let (points, _) = c.kind.indices();

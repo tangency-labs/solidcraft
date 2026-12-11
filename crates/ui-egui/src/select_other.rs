@@ -655,7 +655,7 @@ fn curve_kind_name(k: &CurveKind) -> &'static str {
         CurveKind::Line { .. } => "Line",
         CurveKind::Circle { .. } => "Circle",
         CurveKind::Arc { .. } => "Arc",
-        CurveKind::Ellipse { .. } => "Ellipse",
+        CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "Ellipse",
         CurveKind::Spline { .. } => "Spline",
         CurveKind::Conic { .. } => "Conic",
     }
@@ -694,8 +694,12 @@ pub(crate) fn point_label(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> S
         let role = match &c.kind {
             CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } | CurveKind::Conic { a, b, .. } if *a == pi => Some(start.to_string()),
             CurveKind::Line { b, .. } | CurveKind::Arc { b, .. } | CurveKind::Conic { b, .. } if *b == pi => Some(end.to_string()),
-            CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } | CurveKind::Ellipse { c, .. } if *c == pi => Some("centre".to_string()),
-            CurveKind::Ellipse { m, .. } if *m == pi => Some("major axis end".to_string()),
+            CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } | CurveKind::Ellipse { c, .. } | CurveKind::EllipticalArc { c, .. }
+                if *c == pi =>
+            {
+                Some("centre".to_string())
+            }
+            CurveKind::Ellipse { m, .. } | CurveKind::EllipticalArc { m, .. } if *m == pi => Some("major axis end".to_string()),
             CurveKind::Conic { apex, .. } if *apex == pi => Some("apex".to_string()),
             CurveKind::Spline { pts, .. } => pts.iter().position(|p| *p == pi).map(|k| format!("point {}", k + 1)),
             _ => None,
@@ -757,7 +761,7 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         match kind {
             Some(CurveKind::Circle { .. }) => "circle",
             Some(CurveKind::Arc { .. }) => "arc_tangent",
-            Some(CurveKind::Ellipse { .. }) => "ellipse",
+            Some(CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) => "ellipse",
             Some(CurveKind::Spline { .. }) => "spline",
             Some(CurveKind::Conic { .. }) => "conic",
             _ => "line",

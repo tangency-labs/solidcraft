@@ -4660,7 +4660,7 @@ fn equal_kinds(sk: &Sketch, (a, b): (usize, usize), cmd: &str) -> Result<(usize,
     let size = |c: usize| match sk.curves.get(c).map(|c| &c.kind) {
         Some(CurveKind::Line { .. }) => Some(Size::Length),
         Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }) => Some(Size::Radius),
-        Some(CurveKind::Ellipse { .. }) => Some(Size::HalfAxes),
+        Some(CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) => Some(Size::HalfAxes),
         _ => None,
     };
     match (size(a), size(b)) {
@@ -5488,9 +5488,13 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                 let len = arc_len(sk, c).ok_or_else(|| bad(cmd, "arc length needs an arc"))?;
                 (ConstraintKind::ArcLength { c, value: len }, len)
             }
-            ((None, Some(c)), None) if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Ellipse { .. })) => {
+            ((None, Some(c)), None)
+                if matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. })) =>
+            {
                 // Ellipse: the major radius is the centre–axis-end distance, the minor its own.
-                let Some(CurveKind::Ellipse { c: cp, m, r }) = sk.curves.get(c).map(|x| x.kind.clone()) else {
+                let Some(CurveKind::Ellipse { c: cp, m, r } | CurveKind::EllipticalArc { c: cp, m, r, .. }) =
+                    sk.curves.get(c).map(|x| x.kind.clone())
+                else {
                     return Err(bad(cmd, "ellipse"));
                 };
                 // A half-axis, chosen by where the text is: the distance from the centre to an

@@ -417,7 +417,10 @@ impl Sketch {
                     );
                 }
                 for (a, b) in cs.iter().zip(&made) {
-                    if matches!(self.curves.get(*a).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
+                    if matches!(
+                        self.curves.get(*a).map(|c| &c.kind),
+                        Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. })
+                    ) {
                         cons.push(self.add_constraint(ConstraintKind::PatternRadius { a: *a, b: *b }, None)?);
                     }
                 }
@@ -466,11 +469,15 @@ impl Sketch {
                         }
                         crate::ConstraintKind::PatternRadius { a, b } => {
                             let r = match self.curves.get(a).map(|c| &c.kind) {
-                                Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }) => Some(*r),
+                                Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }) => Some(*r),
                                 _ => None,
                             };
-                            if let (Some(r), Some(CurveKind::Circle { r: copy, .. } | CurveKind::Ellipse { r: copy, .. })) =
-                                (r, self.curves.get_mut(b).map(|c| &mut c.kind))
+                            if let (
+                                Some(r),
+                                Some(
+                                    CurveKind::Circle { r: copy, .. } | CurveKind::Ellipse { r: copy, .. } | CurveKind::EllipticalArc { r: copy, .. },
+                                ),
+                            ) = (r, self.curves.get_mut(b).map(|c| &mut c.kind))
                             {
                                 *copy = r;
                             }
@@ -785,7 +792,7 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
             "h"
         } else {
             match &kind {
-                CurveKind::Ellipse { .. } => "e",
+                CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "e",
                 CurveKind::Spline { .. } => "s",
                 CurveKind::Conic { .. } => "n",
                 CurveKind::Line { .. } => "l",
