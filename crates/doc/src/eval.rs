@@ -2161,13 +2161,7 @@ impl ModelState {
                     }
                     if !saved && !matches!(f.kind, FeatureKind::BodyTransfer { .. }) {
                         let mut cell = crate::naming::NameCell::traced(Some(origin.clone()), b.lineage());
-                        if f.id == b.feature
-                            && matches!(
-                                &f.kind,
-                                FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
-                            )
-                            && olds.is_empty()
-                        {
+                        if f.id == b.feature && crate::naming::makes_body_alone(&f.kind) && olds.is_empty() {
                             cell.cached_construction = Some(f.id);
                         }
                         b.names = cell;
@@ -2424,11 +2418,10 @@ impl StampedBy {
     }
 }
 
-/// The features whose preview build an `each_feature` evaluation takes ([`UncheckedBuild`]):
-/// rounds and chamfers, the builds that take seconds on splines (#27101). The rest are built
-/// again on OK, as before.
+/// Features whose recorded preview build an `each_feature` evaluation can check and adopt
+/// ([`UncheckedBuild`]): rounds, chamfers and face offsets.
 fn takes_unchecked_build(f: &Feature) -> bool {
-    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. })
+    matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::OffsetFace { .. })
 }
 
 impl EvalCache {
@@ -3521,7 +3514,7 @@ pub struct FeatureResult {
     pub(crate) fingerprint: u64,
     /// The kernel families evaluating it used, which its saved result keeps as its tag
     /// ([`kernel::result_versions`]). `None` when that is not known: taken from a saved model that
-    /// kept no tag, or from a preview's build.
+    /// kept no tag.
     #[serde(skip)]
     pub(crate) results: Option<kernel::result_versions::Used>,
     /// Taken from a saved model that did not keep this feature's state (#3220): `state` only
@@ -3831,6 +3824,19 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // And lofts predating a small section far from its sketch's origin being paired as it is
         // near it (#30288).
         "loft-far-section-30288".hash(&mut h);
+    }
+    if let FeatureKind::Loft { rails, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        // Saved solid lofts along three or more rails predating each drawn curve going to the
+        // railed skin as one curve (#25084), rebuild once.
+        "loft-many-rails-joined-25084".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceRevolve { .. }) {
+        // Saved lofts and surface revolves predating the plane of a flat face with several loops
+        // taken from the loops' summed area (solidcore#3659) rebuild once: neither calls a
+        // numbered kernel family, so no result number covers them.
+        "planar-loops-area-3659".hash(&mut h);
     }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
@@ -9460,7 +9466,14 @@ impl Model {
     /// stand for the updated document: the solved sketch is what evaluating it gives.
     /// Returns how many sketches were stored.
     pub fn adopt_solved_sketches(&mut self, doc: &mut Document) -> usize {
-        let solved: Vec<SolvedSketch> = self.edited_sketches(doc).cloned().collect();
+        self.adopt_solved_sketches_except(doc, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Model::adopt_solved_sketches`], leaving the sketches `kept` names as they are stored:
+    /// solved in a shape that must not become the one the next edit continues from, such as a
+    /// curve squeezed away by a configuration's values (#28994).
+    pub fn adopt_solved_sketches_except(&mut self, doc: &mut Document, kept: &std::collections::BTreeSet<u64>) -> usize {
+        let solved: Vec<SolvedSketch> = self.edited_sketches(doc).filter(|s| !kept.contains(&s.feature)).cloned().collect();
         let Some(first) = solved.iter().filter_map(|s| doc.features.iter().position(|f| f.id == s.feature)).min() else { return 0 };
         // A Pattern or Mirror of features before the sketch reads its definition wherever it is
         // in the timeline: fingerprint from the first one that replays an adopted sketch.
@@ -9530,7 +9543,14 @@ impl Model {
     /// are this document's: the stored points are exactly what the model built, so nothing after
     /// them needs evaluating again.
     pub fn adopt_solved_sketches_shared(&mut self, doc: &mut Arc<Document>) -> usize {
-        let adopted = self.adopt_solved_sketches(Arc::make_mut(doc));
+        self.adopt_solved_sketches_shared_except(doc, &std::collections::BTreeSet::new())
+    }
+
+    /// [`Self::adopt_solved_sketches_shared`], leaving the sketches `kept` names as they are
+    /// stored ([`Self::adopt_solved_sketches_except`]). The results still are the document's: a
+    /// kept sketch evaluates again from what it stores to the same solve.
+    pub fn adopt_solved_sketches_shared_except(&mut self, doc: &mut Arc<Document>, kept: &std::collections::BTreeSet<u64>) -> usize {
+        let adopted = self.adopt_solved_sketches_except(Arc::make_mut(doc), kept);
         if adopted > 0 {
             self.mark_fingerprinted(doc);
         }
@@ -10354,7 +10374,7 @@ impl Model {
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
-                                results: None,
+                                results: r.results,
                             };
                             // Held while a check before it, or its own, runs.
                             let entry = CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), whole, change: None };
@@ -10379,7 +10399,7 @@ impl Model {
                             skipped: false,
                             stale: false,
                             fingerprint: fp,
-                            results: None,
+                            results: r.results,
                             unkept: false,
                             unkept_error: false,
                             state: state.clone(),
@@ -10515,7 +10535,7 @@ impl Model {
                 let mut kernel_error_code = None;
                 // A fast run's refusal a preview did not run again certified: not cached.
                 let mut unretried = false;
-                // A live preview's round or chamfer, recorded for an `each_feature` evaluation
+                // A live preview recorded for an `each_feature` evaluation
                 // to take and only check ([`UncheckedBuild`]), and what its steps left.
                 let records = validation == kernel::Validation::Off && self.records_unchecked && takes_unchecked_build(f);
                 let mut recorded: Option<kernel::Recorded> = None;
@@ -18589,6 +18609,9 @@ pub fn revolve_extent(
     revolve_extent_with_convention(st, plane, regions, (origin, axis), (angle, angle2), symmetric, to, crate::RevolveConvention::LegacyAxisStart)
 }
 
+/// The refusal of a revolve turn out of range: a negative turn is in range and goes the other way.
+const REVOLVE_ANGLE_RANGE: &str = "the size of the revolve angle must be more than 0 and at most 360°; a negative angle turns the other way";
+
 #[allow(clippy::too_many_arguments)]
 pub fn revolve_extent_with_convention(
     st: &ModelState,
@@ -18604,7 +18627,7 @@ pub fn revolve_extent_with_convention(
     // A solid needs an open sweep inside one full turn. Zero and a turn past 360° keep a
     // handle frame (`revolve_extent_for_handle`) and still fail here, with the same message.
     if !(extent.sweep.abs() > 1e-9 && extent.sweep.abs() <= std::f64::consts::TAU + 1e-9) {
-        return Err(DocError::Invalid("the revolve angle must be more than 0 and at most 360°".into()));
+        return Err(DocError::Invalid(REVOLVE_ANGLE_RANGE.into()));
     }
     Ok(extent)
 }
@@ -18736,7 +18759,7 @@ pub fn revolve_extent_for_handle(
         (None, None, false) => (0.0, angle),
     };
     if !(sweep.is_finite() && start.is_finite()) {
-        return Err(DocError::Invalid("the revolve angle must be more than 0 and at most 360°".into()));
+        return Err(DocError::Invalid(REVOLVE_ANGLE_RANGE.into()));
     }
     let points: Vec<Vec2> = regions.iter().flat_map(|r| r.outer.polyline(1e-2)).collect();
     let centre = plane.to_world(points.iter().fold(Vec2::default(), |sum, point| sum + *point) * (1.0 / points.len().max(1) as f64));
@@ -29353,6 +29376,29 @@ fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName]) -> Result<Vec3> {
     bb.map(|(lo, hi)| (lo + hi) * 0.5).filter(|c| c.is_finite()).ok_or_else(|| DocError::Invalid("the bodies have no centre to scale about".into()))
 }
 
+/// The warning of a fillet that could not keep the edges past its faces and rolled past them
+/// instead (#30466).
+pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the round rolls past it.";
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a fillet keeping its edges fails before the kernel is asked, as one the kernel
+    /// cannot build keeping them would.
+    pub(crate) static KEEP_EDGES_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether a test forces a fillet keeping its edges to fail ([`KEEP_EDGES_FAIL`]).
+fn keep_edges_forced_to_fail() -> bool {
+    #[cfg(test)]
+    {
+        KEEP_EDGES_FAIL.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 /// Evaluate one feature into its scratch state; the caller commits it only after validation.
 #[allow(clippy::too_many_arguments)]
 fn eval_feature(
@@ -29372,23 +29418,58 @@ fn eval_feature(
 ) -> Result<()> {
     JOINED_TARGETS.with(|n| n.borrow_mut().clear());
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
+    // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
+    // or roll past it, as the feature says, for a constant round of the radius asked (a radius
+    // reduced or tapered to fit rolls past, as before); every other feature's blends roll past.
+    let _overflow = match &f.kind {
+        FeatureKind::Fillet { overflow, fit, style, .. } => Some(kernel::fillet_overflow_scope(if fit.is_exact() && style.is_constant() {
+            overflow.kernel()
+        } else {
+            kernel::FilletOverflow::RollPast
+        })),
+        _ => None,
+    };
     // The bodies there were before a cut, to tell which of them it split (#29302).
     let names_before: Option<Vec<String>> = takes_material(doc, f, 0).then(|| st.bodies.iter().map(|b| b.name.clone()).collect());
-    let result = eval_feature_kind(
-        doc,
-        vals,
-        f,
-        st,
-        warning,
-        import_report,
-        repair,
-        heal,
-        prepared_meshes,
-        prepared_import,
-        previous_import,
-        history,
-        sources,
-    );
+    // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
+    // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
+    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
+    // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
+    // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
+    // fillets beside 400 bodies time the same with and without it, within the run's noise).
+    let before_keeping = keeping_edges.then(|| (st.clone(), warning.clone()));
+    let mut result = if keeping_edges && keep_edges_forced_to_fail() {
+        Err(DocError::Invalid("keeping the edge failed (forced by a test)".into()))
+    } else {
+        eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
+    };
+    // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)
+    if let (Err(_), Some((st0, warning0))) = (&result, before_keeping) {
+        let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
+        let (mut rolled_st, mut rolled_warning) = (st0, warning0);
+        JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+        let rolled = eval_feature_kind(
+            doc,
+            vals,
+            f,
+            &mut rolled_st,
+            &mut rolled_warning,
+            import_report,
+            repair,
+            heal,
+            prepared_meshes,
+            prepared_import,
+            previous_import,
+            history,
+            sources,
+        );
+        if rolled.is_ok() {
+            *st = rolled_st;
+            *warning = rolled_warning;
+            append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
+            result = rolled;
+        }
+    }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
     }
@@ -33881,6 +33962,7 @@ mod chain_tests {
                 turn: Default::default(),
                 tangent_chain: true,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             None,
         )
@@ -33958,6 +34040,7 @@ mod chain_tests {
             turn: Default::default(),
             tangent_chain,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         }
     }
 

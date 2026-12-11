@@ -256,6 +256,16 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
     }
 }
 
+/// Whether Keep Edges changes what the fillet `extra` asks for builds today (#30466): a constant
+/// round of the radius asked, whichever way it turns (convex, or concave once a concave round
+/// keeps its edges too). A variable, chord-width or curvature fillet, or a radius reduced or
+/// tapered to fit, rolls past the edge whatever it says (#30612). The one place that decides
+/// where the toggle is live: a kind of fillet that learns to keep its edges is added here.
+pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant")
+        && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
+}
+
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
 /// distance for every corner), for a Constant radius fillet. Shown only while the edges have a
 /// corner where three or more rounded edges meet, or the fillet already has a smooth patch.
@@ -1271,20 +1281,32 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer && *ctype > 0 {
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
-            render(
-                host,
-                [Field::section(
-                    "fillet_options",
-                    "Options",
-                    true,
-                    vec![
-                        Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
-                            .with_help(tr!("ui.fillet_color_edges_tip")),
-                    ],
-                )],
+            // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
+            // default for a new fillet; off, it rolls past it, as a fillet saved before the
+            // option does. Kept in `extra` as solid.fillet's `overflow`.
+            let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
+            let mut keep_edges = kept_edges;
+            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if !*chamfer {
+                // Greyed where it has no effect yet: a fillet other than a constant round of the
+                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
+                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
+                // always sent, so editing it never changes its choice)
+                let lone = d.inputs.first().is_none_or(|i| i.items.len() <= 1);
+                let applies = keep_edges_applies(&d.extra) && lone;
+                let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
+                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
+            }
+            options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
+            options.push(
+                Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
+                    .with_help(tr!("ui.fillet_color_edges_tip")),
             );
+            render(host, [Field::section("fillet_options", "Options", true, options)]);
+            if keep_edges != kept_edges {
+                d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
+            }
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
@@ -3602,6 +3624,28 @@ mod tests {
                     check(&h, &what);
                 }
             }
+        }
+    }
+
+    /// Keep Edges is live for a constant round of the radius asked and greyed for the fillets that
+    /// roll past whatever it says (#30612): variable, chord-width, curvature, spline and two
+    /// distances, and a reduced or tapered radius.
+    #[test]
+    fn keep_edges_is_live_only_where_it_has_an_effect() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut extra = serde_json::Map::new();
+            for (k, v) in pairs {
+                extra.insert((*k).into(), json!(v));
+            }
+            keep_edges_applies(&extra)
+        };
+        assert!(with(&[]));
+        assert!(with(&[("type", "constant"), ("fit", "exact")]));
+        for t in ["variable", "chord", "curvature", "spline", "two_distance"] {
+            assert!(!with(&[("type", t)]), "{t}");
+        }
+        for fit in ["reduce", "taper"] {
+            assert!(!with(&[("fit", fit)]), "{fit}");
         }
     }
 

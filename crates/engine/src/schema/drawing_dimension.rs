@@ -544,6 +544,10 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "u8")]
     pub decimals: Option<u8>,
+    /// The height its text is set at, in millimetres, 1 to 50; the drawing's when not given.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<f64>,
     /// Shown instead of the number, which is still worked out.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -606,6 +610,11 @@ pub struct DimensionSet {
     /// Text shown instead of the number, or `null` to show the number again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub override_text: Option<Option<String>>,
+    /// The height its text is set at, in millimetres, 1 to 50, or `null` to set it at the drawing's
+    /// text height again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_height: Option<Option<f64>>,
     /// Tolerance or ISO 286 fit code (`{plus, minus}`, `{upper, lower}`, or `{fit: "H7"}`), or
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

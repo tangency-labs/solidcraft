@@ -414,6 +414,15 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   runs along the seam there, the solve is run again to rounding, and a root inside the domain is
   the trace's point (`root_beside_seam`, `p3.rs`): the curve reaches a seam only where the
   intersection does, and does not end at one it runs beside.
+- **At a cylinder's tangent rim.** A cylinder of radius `r` and a ring torus of minor radius
+  `r` and major radius `R`, with perpendicular axes `R` apart, meet along the rim `z = 0`
+  and the crossing arch `z² = -4Rx`. Here `z` is height along the cylinder and `x` points
+  away from the torus axis. The normals are parallel along the whole rim, not just at the
+  two junctions `x = z = 0`, `y = ±r`. On the arch the corrector solves the arch factor
+  using the predicted height near the rim and `y` near the apex, where height is stationary.
+  It inverts the point on each surface separately, within the trace's domains, and tests the span as usual
+  (`step_on_tangent_rim_arch`, `p3.rs`). This keeps a shallow crossing from
+  turning onto the rim and overlapping the rim edge.
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.
