@@ -1167,7 +1167,8 @@ fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
             key_of: &key_of,
         };
         let v = brep_volume(&k, &mut brep, 1e-7, &attrs).unwrap();
-        let want = 4.0 / 3.0 * PI * radius.powi(3) - 2.0 * PI * PI * 30_000.0 * 8_000.0_f64.powi(2);
+        let want = 4.0 / 3.0 * PI * det::powi(radius, 3)
+            - 2.0 * PI * PI * 30_000.0 * det::powi(8_000.0_f64, 2);
         let rel = (v - want).abs() / want;
         assert!(
             rel <= VOLUME_REL_TOL,
