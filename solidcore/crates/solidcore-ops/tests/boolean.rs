@@ -8752,6 +8752,7 @@ fn rim_notch(x: f64, y: f64) -> Body {
 }
 
 /// `body` turned by `angle` about the z axis.
+#[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
 fn turned(body: Body, angle: f64) -> Body {
     let (s, c) = det::sin_cos(angle);
     body.transform(&[
@@ -8766,9 +8767,9 @@ fn turned(body: Body, angle: f64) -> Body {
 
 /// `a` less `b`, one valid solid: its face count and volume.
 fn cut_counted(a: Body, b: Body, what: &str) -> (usize, f64) {
-    let cut = boolean(a, b, BooleanOp::Subtract)
-        .unwrap_or_else(|e| panic!("{what}: {e:?}"))
-        .unwrap();
+    let cut = boolean(a, b, BooleanOp::Subtract);
+    assert!(cut.is_ok(), "{what}: {:?}", cut.as_ref().err());
+    let cut = cut.unwrap().unwrap();
     let report = cut.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{what}: {}", report.text);
     assert_eq!(cut.solid_count().unwrap(), 1, "{what}");
