@@ -1686,8 +1686,7 @@ fn keeps_sector(kind: &ConstraintKind, sector: Option<DimFrame>, spot: Vec2) -> 
         return true;
     }
     let Some(DimFrame::Angular { d0, sweep, .. }) = sector else { return false };
-    let off = (spot.angle() - d0.angle()).rem_euclid(std::f64::consts::TAU);
-    spot.len() > 1e-12 && spot.is_finite() && off >= 0.1 * sweep && off <= 0.9 * sweep
+    cad_geom::label_place::in_sector_middle(d0, sweep, spot)
 }
 
 /// See `AUTO_SPOT`: the parameter, the spot in its stored form, the dimension, the measurement
@@ -1759,7 +1758,7 @@ fn keeps_half_axis_end(sk: &solidcraft_engine::sketch::Sketch, kind: &Constraint
         return true;
     }
     let (Some(centre), Some(end)) = (sk.point(p), sk.point(q)) else { return true };
-    (at - centre).dot(end - centre) > 0.0
+    cad_geom::label_place::on_end_side(centre, end, at)
 }
 
 /// The orientation that keeps a linear dimension measuring as `kind` does, for
@@ -2326,9 +2325,10 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         for (tip, dir) in &lay.arrows {
             if let (Some(t), Some(back)) = (to(*tip), to(*tip - *dir * px)) {
                 // The arrowhead's two sides, so a value placed later keeps clear of it too.
-                let along = (back - t).normalized() * 9.0;
-                let across = along.rot90().normalized() * 3.0;
-                segs.extend([[t, t + along + across], [t, t + along - across]]);
+                let at = |p: Pos2| Vec2::new(f64::from(p.x), f64::from(p.y));
+                let screen = |v: Vec2| egui::pos2(v.x as f32, v.y as f32);
+                let sides = cad_geom::label_place::arrowhead_sides(at(t), at(back), 9.0, 3.0);
+                segs.extend(sides.map(|[a, b]| [screen(a), screen(b)]));
                 match rim {
                     Some(rim) => crate::icons::markers::dimension_arrow_rimmed(painter, t, back, col, rim),
                     None => crate::icons::markers::dimension_arrow(painter, t, back, col),

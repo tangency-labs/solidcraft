@@ -5628,25 +5628,36 @@ pub(crate) fn hovered_hidden_origin(app: &SolveApp) -> Option<(String, HoveredOr
     Some((name.to_string(), hidden))
 }
 
-/// Where the Primary press now held, or released this frame, began (screen space): egui's press
-/// origin, remembered while Primary is held, since the release clears it.
-fn remembered_primary_press(ui: &egui::Ui) -> Option<Pos2> {
+/// Where the Primary press now held, or released this frame, in this window began (screen
+/// space), when it began on the canvas: egui's press origin, remembered while Primary is held,
+/// since the release clears it. `on_canvas` says whether the canvas holds the press this frame;
+/// it is read when the press begins and kept, so a press on a popup or panel over the canvas is
+/// none, and a canvas drag that crosses a panel stays the canvas's. Each window keeps its own, so
+/// another window's paint never clears it (#29994 review).
+fn remembered_primary_press(ui: &egui::Ui, on_canvas: bool) -> Option<Pos2> {
     std::thread_local! {
-        static PRESS: std::cell::Cell<Option<Pos2>> = const { std::cell::Cell::new(None) };
+        static PRESS: std::cell::RefCell<Vec<(egui::ViewportId, Pos2, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    let window = ui.ctx().viewport_id();
     let (down, released, origin) = ui.input(|i| (i.pointer.primary_down(), i.pointer.primary_released(), i.pointer.press_origin()));
-    if down {
-        if let Some(o) = origin {
-            PRESS.with(|p| p.set(Some(o)));
+    PRESS.with(|presses| {
+        let mut presses = presses.borrow_mut();
+        let mine = presses.iter().position(|(w, ..)| *w == window);
+        if down {
+            if let Some(o) = origin {
+                match mine.and_then(|i| presses.get_mut(i)) {
+                    // the press already remembered keeps the canvas it began on
+                    Some(press) if press.1 == o => {}
+                    Some(press) => *press = (window, o, on_canvas),
+                    None => presses.push((window, o, on_canvas)),
+                }
+            }
+        } else if !released {
+            presses.retain(|(w, ..)| *w != window);
+            return None;
         }
-        return PRESS.with(std::cell::Cell::get);
-    }
-    let held = PRESS.with(std::cell::Cell::get);
-    if !released {
-        PRESS.with(|p| p.set(None));
-        return None;
-    }
-    held
+        presses.iter().find(|(w, ..)| *w == window).and_then(|&(_, o, canvas)| canvas.then_some(o))
+    })
 }
 
 /// Where Primary was last released this frame, from its release event: egui's pointer position
@@ -12856,7 +12867,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // origin), so the press is remembered while it is held and the whole drag is done on the
     // release (#29994 review).
     let released_at = primary_released_at(ui);
-    let held_from = remembered_primary_press(ui);
+    let held_from = remembered_primary_press(ui, resp.is_pointer_button_down_on());
     if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
         && app.dialog.is_none()
         && !ink_drag

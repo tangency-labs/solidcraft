@@ -831,9 +831,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
         let mut auto_row = None;
         construction =
             crate::ui_kit::checkbox_row(ui, "construction_mode", tr!("ui.palette_construction_mode"), row_types.get(1).copied().unwrap_or(false));
+        let fold_top = ui.next_widget_position().y;
+        let mut content_top = None;
         crate::ui_kit::section(ui, "more", more, false, |ui| {
             // Keep the normal palette height and canvas click area unchanged.
             let top = ui.next_widget_position().y;
+            content_top = Some(top);
             dim_auto_clicked = crate::ui_kit::checkbox_row_with_help(
                 ui,
                 "dimension_auto_place",
@@ -879,10 +882,12 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
         section_alias("sketch_palette:options_fold", more);
-        crate::dim_view::set_palette_orientation_rect(match (dim_controls, auto_row) {
-            (Some(area), Some(row)) => Some(area.union(row)),
-            (area, row) => area.or(row),
-        });
+        // More's own header, folded or open: the click that opens it leaves a value being typed
+        // open too, so Automatic placement under it is reached with the value kept (#29994
+        // review). Its width is the palette's rows' (`min_rect`), not the window's.
+        let fold_bottom = content_top.unwrap_or_else(|| ui.min_rect().bottom());
+        let fold = egui::Rect::from_x_y_ranges(ui.min_rect().x_range(), fold_top..=fold_bottom);
+        crate::dim_view::set_palette_orientation_rect([dim_controls, auto_row, Some(fold)].into_iter().flatten().reduce(|a, b| a.union(b)));
     };
     let mut draw_footer = |ui: &mut egui::Ui| {
         // A detected pen gets a way out of the tool without a keyboard. Mouse-only sessions

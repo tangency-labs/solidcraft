@@ -80,12 +80,94 @@ pub fn from_frame(origin: Vec2, dir: Vec2, local: Vec2) -> Vec2 {
     origin + dir * local.x + dir.perp() * local.y
 }
 
+/// Whether `spot` (from an angle's vertex) lies in the middle of the angle that opens at
+/// direction `start` and turns counter-clockwise by `sweep` (radians): between a tenth and nine
+/// tenths of it, so a value put there reads as that angle's, not as a neighbour's or the reflex
+/// one's. No for a spot at the vertex or not finite.
+#[must_use]
+pub fn in_sector_middle(start: Vec2, sweep: f64, spot: Vec2) -> bool {
+    let off = (spot.angle() - start.angle()).rem_euclid(core::f64::consts::TAU);
+    spot.len() > 1e-12 && spot.is_finite() && off >= 0.1 * sweep && off <= 0.9 * sweep
+}
+
+/// The two sides of an arrowhead whose tip is `tip` and whose shaft runs back to `back`: each
+/// from the tip to a point `length` back along the shaft and `half_width` to one side, so a value
+/// placed later keeps clear of the head too. Both collapse onto the tip when `back` is the tip.
+#[must_use]
+pub fn arrowhead_sides(tip: Vec2, back: Vec2, length: f64, half_width: f64) -> [[Vec2; 2]; 2] {
+    let along = (back - tip).normalized().unwrap_or(Vec2::ZERO);
+    let (shaft, across) = (along * length, along.perp() * half_width);
+    [[tip, tip + shaft + across], [tip, tip + shaft - across]]
+}
+
+/// Whether `at` lies on `end`'s side of `centre`: ahead of the line through `centre` square to
+/// the direction from `centre` to `end` (as a half-axis's value sits by the end it measures to).
+#[must_use]
+pub fn on_end_side(centre: Vec2, end: Vec2, at: Vec2) -> bool {
+    (at - centre).dot(end - centre) > 0.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn v(x: f64, y: f64) -> Vec2 {
         Vec2::new(x, y)
+    }
+
+    /// The middle of a 90 degree angle from +x is its own; a spot near either side, outside it,
+    /// at the vertex or not finite is not (#29994).
+    #[test]
+    fn a_spot_is_in_the_sector_middle_only_well_inside_the_angle() {
+        let quarter = core::f64::consts::FRAC_PI_2;
+        assert!(in_sector_middle(v(1.0, 0.0), quarter, v(1.0, 1.0)));
+        assert!(
+            !in_sector_middle(v(1.0, 0.0), quarter, v(1.0, 0.05)),
+            "by the start side"
+        );
+        assert!(
+            !in_sector_middle(v(1.0, 0.0), quarter, v(0.05, 1.0)),
+            "by the end side"
+        );
+        assert!(
+            !in_sector_middle(v(1.0, 0.0), quarter, v(-1.0, -1.0)),
+            "the reflex angle"
+        );
+        assert!(
+            !in_sector_middle(v(1.0, 0.0), quarter, v(0.0, 0.0)),
+            "the vertex"
+        );
+        assert!(
+            !in_sector_middle(v(1.0, 0.0), quarter, v(f64::NAN, 1.0)),
+            "not finite"
+        );
+        // an angle starting past the x axis, its middle across it
+        assert!(in_sector_middle(v(1.0, -1.0), quarter, v(1.0, 0.0)));
+    }
+
+    /// A point ahead of the centre toward the end is on the end's side; one behind or square
+    /// to it is not (#29994).
+    #[test]
+    fn a_point_is_on_the_end_side_only_ahead_of_the_centre() {
+        let (centre, end) = (v(2.0, 1.0), v(6.0, 1.0));
+        assert!(on_end_side(centre, end, v(3.0, 5.0)));
+        assert!(!on_end_side(centre, end, v(1.0, -5.0)));
+        assert!(!on_end_side(centre, end, v(2.0, 9.0)), "square to it");
+    }
+
+    /// An arrowhead pointing left from a shaft along +x has its sides 9 back along the shaft
+    /// and 3 to either side; a shaft of no length leaves both on the tip.
+    #[test]
+    fn an_arrowheads_sides_run_back_along_the_shaft_and_out_to_each_side() {
+        let [a, b] = arrowhead_sides(v(1.0, 2.0), v(21.0, 2.0), 9.0, 3.0);
+        assert_eq!((a[0], b[0]), (v(1.0, 2.0), v(1.0, 2.0)));
+        let mut ends = [a[1], b[1]].map(|p| (p.x, p.y));
+        ends.sort_by(|p, q| p.1.total_cmp(&q.1));
+        assert_eq!(ends, [(10.0, -1.0), (10.0, 5.0)]);
+        assert_eq!(
+            arrowhead_sides(v(1.0, 2.0), v(1.0, 2.0), 9.0, 3.0),
+            [[v(1.0, 2.0); 2]; 2]
+        );
     }
 
     /// Crossing segments meet; parallel and apart ones do not; an end on the other segment and a

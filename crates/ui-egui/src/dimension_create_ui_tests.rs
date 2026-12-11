@@ -4888,6 +4888,48 @@ fn automatic_placement_is_always_the_first_row_under_more() {
     first_under_more();
 }
 
+/// #29994 review: with More folded, a value being typed survives the click that opens More, past
+/// the editor's first frames (`FRESH`, which forgive a lost focus), and the click on Automatic
+/// placement under it: Enter then adds the dimension with the typed value. (Before, the click on
+/// More's folded header lost the focus and cancelled the draft.)
+#[test]
+fn opening_more_keeps_a_value_being_typed() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [20, 15], "radius": 5})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.cam.distance = 260.0;
+    h.app.cam.target = cad_values::Vec3::new(20.0, 15.0, 0.0);
+    h.settle();
+    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+    h.step(&json!({"start": "sketch.dimension"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [25, 15, 0]}})).unwrap();
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "picking the circle opens its value");
+    h.step(&json!({"text": "12"})).unwrap();
+    h.frames(8);
+    assert!(crate::dim_view::editing(), "the typed value is open past its first frames");
+    assert!(crate::scenario::handle_at("sketch_palette:toggle:dimension_auto_place").is_none(), "More is folded");
+    let more = crate::scenario::handle_at("sketch_palette:options_fold").expect("palette's More fold");
+    h.call("ui.click", json!({"x": more.x, "y": more.y}));
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "opening More keeps the value");
+    let row = crate::scenario::rect_of("sketch_palette:toggle:dimension_auto_place").expect("Automatic placement under More");
+    h.call("ui.click", json!({"x": row.center().x, "y": row.center().y}));
+    h.frames(2);
+    assert!(crate::dim_view::editing(), "turning placement on keeps the value");
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(3);
+    let sketch = h.app.session.doc.sketch(h.app.session.active_sketch.unwrap()).unwrap();
+    let typed =
+        sketch.constraints.iter().filter_map(|c| c.param.as_deref()).filter(|p| h.app.session.doc.param(p).is_some_and(|x| x.expr == "12")).count();
+    assert_eq!(typed, 1, "Enter adds the dimension with the typed 12");
+    h.call("ui.prefs", json!({"dimension_auto_place": false}));
+}
+
 /// #29994: with Automatic placement the value of a dimension being typed sits at the chosen
 /// spot, not under the pointer, so the click that places it lands outside the value's box. That
 /// click places the value; it must not close it. A circle picked for its diameter, then a click
