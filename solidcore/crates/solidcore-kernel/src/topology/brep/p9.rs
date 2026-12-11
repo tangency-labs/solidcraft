@@ -3518,12 +3518,11 @@ mod tests {
     }
 
     /// #28923 review: an earlier edge whose seam query fails, a later edge with no curve and a
-    /// nearer clean sample. A cylinder whose top cap is cut off its face use: the rim on it
-    /// samples fine but cannot be ranked (`IsSeam` meets an edge use without face), the seam
-    /// has no curve, and the start lies next to the clean bottom rim, which is aimed in the
-    /// first pass. The aiming then ranks the curveless seam among the failed edges, and must
-    /// report what upstream's first pass meets first, the rim's seam-query error, not the
-    /// seam's missing curve (before, the failed edge's own ranking error was returned).
+    /// nearer clean sample. A cylinder whose first rim's cap is cut off its face use: that rim
+    /// samples fine but cannot be ranked (`IsSeam` meets an edge use without face), the last
+    /// other edge has no curve, and the start lies next to the remaining edge. The aiming must
+    /// report what upstream's first pass meets first, the rim's seam-query error, not the later
+    /// edge's missing curve (before, the curveless edge's own ranking error was returned).
     #[test]
     fn aiming_nearest_first_reports_an_earlier_seam_query_failure() {
         use crate::primitive::api_primitives as prim;
@@ -3533,45 +3532,42 @@ mod tests {
         let mut b = prim::create_cylinder(&mut k, Point3::ZERO, 5.0, 12.0).unwrap();
         let edges = brep_edges(&b).unwrap();
         let faces = |b: &Brep, e: EdgeId| edge::faces(b, e, None).unwrap();
-        let (rims, seams): (Vec<(usize, EdgeId)>, Vec<(usize, EdgeId)>) = edges
+        // the roles follow the edge order: the first rim is the broken one, the last other edge
+        // has no curve, and the start lies by the remaining one (the other rim, or the seam)
+        let broken = *edges
             .iter()
-            .copied()
-            .enumerate()
-            .partition(|(_, e)| faces(&b, *e).len() == 2);
-        let (&[(_, low), (_, high)], &[(seam_index, seam)]) = (rims.as_slice(), seams.as_slice())
-        else {
-            panic!("a cylinder has two rims and a seam: {rims:?} {seams:?}");
+            .find(|e| faces(&b, **e).len() == 2)
+            .expect("a cylinder has a rim");
+        let others: Vec<EdgeId> = edges.iter().copied().filter(|e| *e != broken).collect();
+        let (&[near, curveless], true) = (others.as_slice(), edges.len() == 3) else {
+            panic!("a cylinder has two rims and a seam: {edges:?}");
         };
-        let z = |b: &Brep, e: EdgeId| {
-            let record = b.edge(e).unwrap();
-            let curve = record.curve.as_ref().unwrap();
-            curve
-                .evaluate_point(&k, record.interval.evaluate(0.5))
-                .unwrap()
-                .z
-        };
-        let (top, bottom) = if z(&b, low) > z(&b, high) {
-            (low, high)
-        } else {
-            (high, low)
-        };
-        let top_index = edges.iter().position(|e| *e == top).unwrap();
         assert!(
-            top_index < seam_index,
-            "the broken rim comes before the seam: {edges:?}"
+            edges.iter().position(|e| *e == broken) < edges.iter().position(|e| *e == curveless),
+            "the broken rim comes before the curveless edge: {edges:?}"
         );
-        // cut the top cap off its face use: the rim's other use is then on no face
-        let lateral = faces(&b, seam)[0];
-        for eu in edge::edgeuses(&b, top, None, None).unwrap() {
+        // a point on `near` and one just off it, away from the axis
+        let record = b.edge(near).unwrap();
+        let on = record
+            .curve
+            .as_ref()
+            .unwrap()
+            .evaluate_point(&k, record.interval.evaluate(0.5))
+            .unwrap();
+        let start = Point3::new(on.x * 1.8, on.y * 1.8, on.z);
+        // cut the broken rim's other face off its face use: the rim's use there is on no face
+        let lateral = faces(&b, broken)
+            .into_iter()
+            .find(|f| faces(&b, near).contains(f) || faces(&b, curveless).contains(f))
+            .expect("the rims share the lateral face");
+        for eu in edge::edgeuses(&b, broken, None, None).unwrap() {
             let lu = eu1::loopuse(&b, eu).unwrap().unwrap();
             let fu = b.loopuse(lu).unwrap().faceuse.unwrap();
             if b.faceuse(fu).unwrap().face != Some(lateral) {
                 b.faceuse_mut(fu).unwrap().face = None;
             }
         }
-        b.edge_mut(seam).unwrap().curve = None;
-        let start = Point3::new(9.0, 0.0, -1.0);
-        assert!(z(&b, bottom) < 1.0, "the start lies by the bottom rim");
+        b.edge_mut(curveless).unwrap().curve = None;
         // Upstream's loop: each pass ranks every edge in order and samples those of its round.
         let mut upstream = || -> Result<Vec3> {
             let mut aimed = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
