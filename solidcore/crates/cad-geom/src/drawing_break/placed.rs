@@ -108,17 +108,14 @@ fn straight_step(
     let mut cuts = Vec::new();
     if delta.len() <= EPS {
         let middle = (from + delta * 0.5).dot(normal);
-        return match map.shift_at(middle) {
-            Some(shift) => {
-                let moved = map.axis * (shift / map.projection);
-                Ok((vec![[a - moved, b - moved]], cuts))
+        return if let Some(shift) = map.shift_at(middle) {
+            let moved = map.axis * (shift / map.projection);
+            Ok((vec![[a - moved, b - moved]], cuts))
+        } else {
+            for end in [from, to] {
+                cuts.extend(cut_point(frame, map, end)?);
             }
-            None => {
-                for end in [from, to] {
-                    cuts.extend(cut_point(frame, map, end)?);
-                }
-                Ok((Vec::new(), cuts))
-            }
+            Ok((Vec::new(), cuts))
         };
     }
     // Where the step crosses a break line, as `BreakMap::line` finds it, and which of the
