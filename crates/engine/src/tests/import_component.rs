@@ -37,12 +37,16 @@ fn rig_file(dir: &std::path::Path) -> String {
     let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: name.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Rig".into(),
             bodies: Vec::new(),
             children: vec![
@@ -54,6 +58,8 @@ fn rig_file(dir: &std::path::Path) -> String {
         },
         part("Base", &plate),
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Arm".into(),
             bodies: Vec::new(),
             children: vec![(3, at(0.0, 0.0, 0.0), "Beam-1".into()), (4, at(18.0, 1.0, 4.0), "Pin-1".into())],
@@ -364,12 +370,16 @@ fn alike_subassemblies_keep_the_names_of_their_own_placements() {
     let dir = temp_dir("alike-modules");
     let res = box_solid(Vec3::ZERO, Vec3::new(2.0, 1.0, 1.0)).unwrap();
     let module = |name: &str, placement: &str| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: Vec::new(),
         children: vec![(3, at(0.0, 0.0, 0.0), placement.into())],
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Board".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "Module-1".into()), (2, at(10.0, 0.0, 0.0), "Module-2".into())],
@@ -378,7 +388,13 @@ fn alike_subassemblies_keep_the_names_of_their_own_placements() {
         // Written under another name, then renamed in the text: the writer keeps one product per
         // name.
         module("Twin", "R2"),
-        ExportProduct { name: "resistor".into(), bodies: vec![ExportBody { name: "Res".into(), body: &res, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "resistor".into(),
+            bodies: vec![ExportBody { name: "Res".into(), body: &res, color: None }],
+            children: Vec::new(),
+        },
     ];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap().replace("'Twin'", "'Module'");
     assert!(!text.contains("Twin"), "{text}");
@@ -459,12 +475,22 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Board".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "U1".into()), (1, at(5.0, 0.0, 0.0), "U2".into())],
         },
-        ExportProduct { name: "U1".into(), bodies: Vec::new(), children: vec![(2, at(0.0, 0.0, 0.0), "Shape".into())] },
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "U1".into(),
+            bodies: Vec::new(),
+            children: vec![(2, at(0.0, 0.0, 0.0), "Shape".into())],
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Open CASCADE STEP translator 7.5 1.1".into(),
             bodies: vec![ExportBody { name: String::new(), body: &pin, color: None }],
             children: Vec::new(),
@@ -1040,12 +1066,16 @@ fn a_joint_on_an_imported_part_takes_its_own_hole() {
     };
     let (a, b) = (plate(28.0, 20.0), plate(10.0, 10.0));
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: name.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Pair".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "A-1".into()), (2, at(60.0, 0.0, 0.0), "B-1".into())],
@@ -1317,12 +1347,16 @@ fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
     let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
     let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
     let part = |name: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "TwoParts".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "Plate-1".into()), (2, at(40.0, 0.0, 0.0), "Pin-1".into())],
@@ -1533,6 +1567,8 @@ fn split_to_files_structure_false_flattens_a_linked_subassembly() {
 fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
     let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Bracket".into(),
         bodies: vec![ExportBody { name: "Bracket".into(), body: &body, color: None }],
         children: Vec::new(),
@@ -1548,7 +1584,7 @@ fn bracket_step(dir: &std::path::Path, header: StepHeader) -> String {
 fn patch_product(path: &str, product: &str, definition: &str, formation: &str, properties: &str) {
     let text = std::fs::read_to_string(path).unwrap();
     let text = text
-        .replace("PRODUCT('Bracket','Bracket','',", &format!("PRODUCT('{product}','{product}','',"))
+        .replace("PRODUCT('Bracket','Bracket','',", &format!("PRODUCT('{definition}','{product}','',"))
         .replace("PRODUCT_DEFINITION_FORMATION('','',", &format!("PRODUCT_DEFINITION_FORMATION('{formation}','',"))
         .replace("PRODUCT_DEFINITION('design','',", &format!("PRODUCT_DEFINITION('{definition}','Wspornik',"));
     let pds = text
@@ -1580,6 +1616,8 @@ fn split_to_files_writes_metadata_from_step() {
     let path = bracket_step(
         &dir,
         StepHeader {
+            part_number: String::new(),
+            revision: String::new(),
             file_name: "bracket.step".into(),
             time_stamp: "2026-12-03T10:00:00".into(),
             author: "Jane Doe".into(),
@@ -1716,6 +1754,8 @@ fn split_to_files_keeps_a_multi_body_part_as_one_file() {
     let a = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let b = box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 5.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Block".into(),
         bodies: vec![ExportBody { name: "A".into(), body: &a, color: None }, ExportBody { name: "B".into(), body: &b, color: None }],
         children: Vec::new(),
@@ -1752,17 +1792,27 @@ fn split_to_files_keeps_bodies_owned_by_an_assembly_with_children() {
     let bracket = box_solid(Vec3::ZERO, Vec3::new(10.0, 6.0, 4.0)).unwrap();
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: vec![ExportBody { name: "Deck".into(), body: &deck, color: None }],
             // Indices into `products`: 1 = Arm, 2 = Pin.
             children: vec![(1, at(5.0, 5.0, 3.0), "Arm-1".into()), (2, at(30.0, 5.0, 3.0), "Pin-2".into())],
         },
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Arm".into(),
             bodies: vec![ExportBody { name: "Bracket".into(), body: &bracket, color: None }],
             children: vec![(2, at(0.0, 0.0, 0.0), "Pin-1".into())],
         },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        },
     ];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("frame.step");
@@ -1863,12 +1913,26 @@ fn split_to_files_keeps_pin_and_pin_distinct() {
     let b = box_solid(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Asm".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0, 0.0, 0.0), "p1".into()), (2, at(10.0, 0.0, 0.0), "p2".into())],
         },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &a, color: None }], children: Vec::new() },
-        ExportProduct { name: "PIN".into(), bodies: vec![ExportBody { name: "PIN".into(), body: &b, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &a, color: None }],
+            children: Vec::new(),
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "PIN".into(),
+            bodies: vec![ExportBody { name: "PIN".into(), body: &b, color: None }],
+            children: Vec::new(),
+        },
     ];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("case.step");
@@ -1917,8 +1981,13 @@ fn split_to_files_keeps_pin_and_pin_distinct() {
 fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
     let dir = temp_dir("split-case-disk");
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
-    let products =
-        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Pin".into(),
+        bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+        children: Vec::new(),
+    }];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("pin.step");
     std::fs::write(&path, text).unwrap();
@@ -1948,8 +2017,13 @@ fn split_to_files_case_clash_on_disk_takes_suffix_with_overwrite() {
 fn split_to_files_refuses_case_clash_on_disk_without_overwrite() {
     let dir = temp_dir("split-case-refuse");
     let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
-    let products =
-        vec![ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Pin".into(),
+        bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+        children: Vec::new(),
+    }];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     let path = dir.join("pin.step");
     std::fs::write(&path, text).unwrap();
@@ -1984,12 +2058,16 @@ fn split_to_files_hostile_names_stay_in_the_folder() {
     let hostile = ["../../x", "a/b", "a\\b", "C:\\x", "\\\\host\\share\\x", "CON", "nul", "bellx", long.as_str(), "name.", "...", "Pin", "PIN"];
     let bodies: Vec<_> = hostile.iter().enumerate().map(|(i, _)| box_solid(Vec3::ZERO, Vec3::new(1.0 + i as f64, 1.0, 1.0)).unwrap()).collect();
     let mut products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Hostile".into(),
         bodies: Vec::new(),
         children: hostile.iter().enumerate().map(|(i, _)| (i + 1, at(i as f64 * 2.0, 0.0, 0.0), format!("c{i}"))).collect(),
     }];
     for (i, name) in hostile.iter().enumerate() {
         products.push(ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: (*name).into(),
             bodies: vec![ExportBody { name: (*name).into(), body: &bodies[i], color: None }],
             children: Vec::new(),
@@ -2076,8 +2154,13 @@ fn split_to_files_refuses_a_dangling_symlink_target() {
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
 
     let gear = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
-    let products =
-        vec![ExportProduct { name: "Gear".into(), bodies: vec![ExportBody { name: "Gear".into(), body: &gear, color: None }], children: Vec::new() }];
+    let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: "Gear".into(),
+        bodies: vec![ExportBody { name: "Gear".into(), body: &gear, color: None }],
+        children: Vec::new(),
+    }];
     let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
     // File stem `Gear` so the planned path is exactly the dangling link.
     let path = dir.join("Gear.step");
@@ -2119,6 +2202,8 @@ fn split_to_files_refuses_a_dangling_symlink_target() {
 fn block_file(dir: &std::path::Path) -> String {
     let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let products = vec![ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: "Block".into(),
         bodies: vec![ExportBody { name: "Block".into(), body: &block, color: None }],
         children: Vec::new(),
@@ -2191,4 +2276,42 @@ fn an_older_insert_mark_records_the_component_it_is_in_and_still_deletes_it() {
     assert_eq!(old.doc.occurrences, [kept_placement]);
     assert!(old.model.state().bodies.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn step_metadata_roundtrip_split_parts_and_assemblies() {
+    let dir = temp_dir("step-metadata-roundtrip");
+    let body = box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let names = ["TOP", "A", "S1", "P", "Q"];
+    let children = [vec![1, 2], vec![3, 4], vec![3], vec![], vec![]];
+    let products: Vec<_> = names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| ExportProduct {
+            name: (*name).into(),
+            part_number: format!("PN-{name}-001"),
+            revision: "B".into(),
+            bodies: if i >= 3 { vec![ExportBody { name: (*name).into(), body: &body, color: None }] } else { vec![] },
+            children: children[i].iter().map(|c| (*c, at(0.0, 0.0, 0.0), names[*c].into())).collect(),
+        })
+        .collect();
+    let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+    let path = dir.join("roundtrip.step");
+    std::fs::write(&path, text).unwrap();
+    let out = dir.join("parts");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut s = Session::default();
+    let result = run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "split_to_files": true, "split_folder": out.to_string_lossy()}));
+    let mut found = std::collections::BTreeSet::new();
+    for file in result["split_files"].as_array().unwrap() {
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": file.as_str().unwrap()}));
+        let pn = part.doc.metadata.part_number().unwrap().to_string();
+        assert_eq!(part.doc.metadata.revision(), Some("B"));
+        found.insert(pn);
+    }
+    for name in names {
+        assert!(found.contains(&format!("PN-{name}-001")), "{found:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
 }

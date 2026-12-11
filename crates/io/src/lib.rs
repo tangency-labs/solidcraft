@@ -2115,6 +2115,8 @@ pub fn export(state: &ModelState, bodies: &[String], format: Format, name: &str)
 /// and description (#1015).
 fn step_header(file_name: String, meta: &Metadata) -> solidcraft_kernel::StepHeader {
     solidcraft_kernel::StepHeader {
+        part_number: meta.part_number().unwrap_or_default().into(),
+        revision: meta.revision().unwrap_or_default().into(),
         file_name,
         author: header_line(meta.author()),
         organization: header_line(meta.organization()),
@@ -2405,10 +2407,22 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     index.insert(0, 0);
-    let mut products = vec![ExportProduct { name: doc.name.clone(), bodies: Vec::new(), children: Vec::new() }];
+    let mut products = vec![ExportProduct {
+        part_number: doc.metadata.part_number().unwrap_or_default().into(),
+        revision: doc.metadata.revision().unwrap_or_default().into(),
+        name: doc.name.clone(),
+        bodies: Vec::new(),
+        children: Vec::new(),
+    }];
     for c in &doc.components {
         index.insert(c.id, products.len());
-        products.push(ExportProduct { name: c.name.clone(), bodies: Vec::new(), children: Vec::new() });
+        products.push(ExportProduct {
+            part_number: c.metadata.part_number().unwrap_or_default().into(),
+            revision: c.metadata.revision().unwrap_or_default().into(),
+            name: c.name.clone(),
+            bodies: Vec::new(),
+            children: Vec::new(),
+        });
     }
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
@@ -2544,15 +2558,15 @@ impl<'d> Posed<'d> {
                 "the design has more posed arrangements than a STEP assembly can hold: make fewer occurrences flexible".into(),
             ));
         }
-        let (name, bodies) = {
+        let (name, bodies, part_number, revision) = {
             let plain = products.get(shared).ok_or_else(lost)?;
             let of =
                 matter.first().and_then(|posed| self.doc.occurrences.iter().find(|o| o.id == *posed)).map(|o| o.name.as_str()).unwrap_or_default();
             let bodies = plain.bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: b.body, color: b.color }).collect();
-            (format!("{} ({of})", plain.name), bodies)
+            (format!("{} ({of})", plain.name), bodies, plain.part_number.clone(), plain.revision.clone())
         };
         let at = products.len();
-        products.push(solidcraft_kernel::ExportProduct { name, bodies, children: Vec::new() });
+        products.push(solidcraft_kernel::ExportProduct { part_number, revision, name, bodies, children: Vec::new() });
         self.made.insert((component, key), at);
         let inner: Vec<&'d solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
         let mut children = Vec::with_capacity(inner.len());
@@ -3457,12 +3471,16 @@ mod tests {
         let post = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
         let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
         let part = |name: &str, label: &str, body| ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: name.into(),
             bodies: vec![ExportBody { name: label.into(), body, color: None }],
             children: Vec::new(),
         };
         let products = vec![
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Frame".into(),
                 bodies: Vec::new(),
                 children: vec![(1, at(0.0), "Plate-1".into()), (2, at(20.0), "Post-1".into()), (2, at(30.0), "Post-2".into())],

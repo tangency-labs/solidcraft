@@ -374,13 +374,23 @@ fn step_export_keeps_its_bytes_and_reads_back() {
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 5.0, 1.0]];
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Root Ä".into(),
             bodies: vec![ExportBody { name: "Base".into(), body: &bx, color: Some([1.0, 0.0, 0.0]) }],
             children: vec![(1, shift, "Pin:1".into()), (1, rot90, String::new())],
         },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }], children: vec![] },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }],
+            children: vec![],
+        },
     ];
     let header = StepHeader {
+        part_number: String::new(),
+        revision: String::new(),
         file_name: "assembly.step".into(),
         time_stamp: "2026-11-12T00:00:00".into(),
         author: "a".into(),

@@ -1675,7 +1675,6 @@ impl Reader {
         let mut fields = ProductFields::default();
         let Some(pd_e) = self.ex.get(pd) else { return fields };
         let p = pd_e.params();
-        fields.pd_id = text_param(p.first());
         fields.pd_description = text_param(p.get(1));
         let Some(pdf) = p.get(2).and_then(Param::as_ref_id).and_then(|id| self.ex.get(id)) else { return fields };
         let pp = pdf.params();
@@ -1708,7 +1707,6 @@ impl Reader {
             props.insert(key, value);
         }
         let part_number = [
-            fields.pd_id.as_str(),
             fields.product_id.as_str(),
             props.get("part_number").map(String::as_str).unwrap_or(""),
             props.get("drawing_number").map(String::as_str).unwrap_or(""),
@@ -1727,7 +1725,7 @@ impl Reader {
         .map(str::to_string);
         let revision = props.get("revision").filter(|v| usable_identifier(v) && metadata_text_ok(v)).cloned().or_else(|| {
             let id = fields.formation_id.trim();
-            (usable_identifier(id) && metadata_text_ok(id) && Some(id) != part_number.as_deref()).then(|| id.to_string())
+            (usable_identifier(id) && metadata_text_ok(id)).then(|| id.to_string())
         });
         let material = props.get("material").filter(|v| !v.trim().is_empty()).cloned();
         let finish = props.get("finish").filter(|v| !v.trim().is_empty()).cloned();
@@ -1959,7 +1957,6 @@ impl Reader {
 /// The product definition's own fields, as the file gives them.
 #[derive(Default)]
 struct ProductFields {
-    pd_id: String,
     pd_description: String,
     formation_id: String,
     formation_description: String,
@@ -2037,7 +2034,10 @@ fn usable(text: &str) -> bool {
 fn placeholder_identifier(n: &str) -> bool {
     let n = n.trim();
     let lower = n.to_ascii_lowercase();
-    generic_name(n) || lower.contains("step translator") || lower.contains("step processor") || n.eq_ignore_ascii_case("none")
+    generic_name(n)
+        || lower.contains("step translator")
+        || lower.contains("step processor")
+        || ["none", "unknown", "any"].iter().any(|v| n.eq_ignore_ascii_case(v))
 }
 
 fn usable_identifier(text: &str) -> bool {

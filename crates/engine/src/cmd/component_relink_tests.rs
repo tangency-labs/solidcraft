@@ -3402,8 +3402,20 @@ fn step_board(path: &Path, second: f64) {
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
     let pin = box_solid(cad_values::Vec3::ZERO, cad_values::Vec3::new(2.0, 2.0, 10.0)).unwrap();
     let products = vec![
-        ExportProduct { name: "Board".into(), bodies: Vec::new(), children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())] },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }], children: Vec::new() },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Board".into(),
+            bodies: Vec::new(),
+            children: vec![(1, at(0.0), "U1".into()), (1, at(second), "U2".into())],
+        },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Pin".into(), body: &pin, color: None }],
+            children: Vec::new(),
+        },
     ];
     std::fs::write(path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
 }
