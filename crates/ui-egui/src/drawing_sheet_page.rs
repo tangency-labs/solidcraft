@@ -726,6 +726,17 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_note && let Some(point) = on_paper {
         crate::drawing_workspace::note::on_sheet(app, &placement_painter, at, point, sheet, response.clicked());
     }
+    // Read before the tool runs, as the note's: the click that places a list opens its panel, and
+    // isn't the sheet's own click too.
+    let placing_parts_list = owns_tools && crate::drawing_workspace::placing_parts_list(app);
+    if placing_parts_list
+        && let Some(point) = on_paper
+        && let Some(record) = drawing.sheets.iter().find(|record| record.id == sheet)
+    {
+        // Twice the hover band: a corner is easier to reach than an edge.
+        let band = 2.0 * HOVER_BAND / at.scale;
+        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, record, point, band, response.clicked());
+    }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
     let gdt_clicks = gdt_open && crate::drawing_workspace::gdt_takes_clicks(app);
@@ -763,8 +774,13 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         crate::drawing_workspace::edit_in_place(app, hit.object, pointer);
     }
-    let placing =
-        placing || placing_break || placing_note || placing_dimension || gdt_clicks || (owns_tools && crate::drawing_workspace::placing_detail(app));
+    let placing = placing
+        || placing_break
+        || placing_note
+        || placing_parts_list
+        || placing_dimension
+        || gdt_clicks
+        || (owns_tools && crate::drawing_workspace::placing_detail(app));
     view_tools::Canvas {
         interactive: owns_tools,
         at,

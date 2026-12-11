@@ -630,6 +630,103 @@ fn ordinary_thread_face_clicks_replace_the_previous_face() {
     }
 }
 
+/// Three 8 mm shafts along x (0, 30, 60), the view fitted, and the Thread window open with no
+/// face in it.
+fn three_shafts_thread() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("First", 0.0), ("Second", 30.0), ("Third", 60.0)] {
+        h.app.run("solid.cylinder", json!({"base":[x,0,0],"radius":4,"height":10,"body_name":name})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.session.selection.clear();
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    h
+}
+
+/// The bodies of the Thread window's faces, and whether the input takes several.
+fn thread_faces(h: &Harness) -> (Vec<String>, bool) {
+    let d = h.app.dialog.as_ref().unwrap();
+    let bodies = d.inputs[0]
+        .items
+        .iter()
+        .map(|s| match s {
+            Sel::Face { body, .. } => body.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (bodies, d.inputs[0].multi)
+}
+
+/// A click in the view on the side of the shaft at `x`, with `modifier` held.
+fn click_shaft(h: &mut Harness, x: f64, modifier: Option<&str>) -> (Vec<String>, bool) {
+    let mut step = json!({"click": {"world": [x, -4.0, 5.0]}});
+    if let Some(m) = modifier {
+        step[m] = json!(true);
+    }
+    h.step(&step).unwrap();
+    thread_faces(h)
+}
+
+fn names(bodies: &[&str]) -> Vec<String> {
+    bodies.iter().map(|b| b.to_string()).collect()
+}
+
+/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
+/// window, as a box with the add key does, so one Thread threads them all; a plain click still
+/// replaces the one face (#29692). An add click of the first face, or of the face already in,
+/// keeps a single-face thread.
+#[test]
+fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the first face, even with Ctrl");
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the same face stays");
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false), "a plain click replaces the face");
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["single_face_selection"], true);
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "First"]), true));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("shift")), (names(&["Second", "First", "Third"]), true));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let bodies: Vec<&str> = commands[0].1["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["Second", "First", "Third"]);
+    assert!(commands[0].1.get("single_face_selection").is_none());
+    // A face already in comes out again on an add click.
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// An add pick the face input refuses (an edge) leaves the one face single, so the next plain
+/// click still replaces it (#29692).
+#[test]
+fn a_refused_add_pick_keeps_the_thread_to_one_face() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    let edge = edge_sel(&h.app.session, Vec3::new(34.0, 0.0, 10.0)).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.add_thread_face(&h.app.session, &edge);
+    h.app.dialog = Some(d);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// A face chosen with the add key from the Select Other list adds to Thread's faces, as an add
+/// click in the view does (#29692).
+#[test]
+fn a_face_added_from_select_other_joins_the_threads_faces() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    h.step(&json!({"hold": {"world": [30.0, -4.0, 5.0]}})).unwrap();
+    let rows = crate::select_other::describe(&h.app)["rows"].clone();
+    let row =
+        rows.as_array().unwrap().iter().position(|r| r["sel"]["type"] == "face" && r["sel"]["body"] == "Second").unwrap_or_else(|| panic!("{rows}"));
+    crate::select_other::choose(&mut h.app, row, true, false).unwrap();
+    assert_eq!(thread_faces(&h), (names(&["First", "Second"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// A Ø150 shaft, past ISO metric coarse's last size, takes the size the thread service fits to it
 /// automatically, as any face does: ISO 261's 150 mm size at its coarsest pitch, 8 mm (ISO 261
 /// lists 8, 6, 4, 3 and 2 mm at 150 mm), M150x8. The next face's automatic size replaces it, while
@@ -1645,6 +1742,182 @@ fn thread_dialog_sends_the_original_expression_and_leaves_validation_to_the_comm
             assert!(error.contains("unknown thread `unknown_size`"), "{error}");
         }
     }
+}
+
+/// Regression for #29900: entering a length parameter (`ScrewDiameter`) in the Custom Diameter
+/// field of a custom tapped hole must keep the parameter expression on apply, recompute the
+/// designation, tap drill and modeled thread when `ScrewDiameter` changes, survive parameter
+/// renames and save/reload, and reopen with the parameter expression intact (even when the
+/// parameter is later changed to a value the thread service refuses).
+#[test]
+fn custom_tapped_hole_keeps_diameter_parameter_expression_through_apply_change_and_reopen() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.app.home.open = false;
+    h.app.run("parameters.add", json!({"name":"ScrewDiameter","expression":"15 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":40,"height":12,"body_name":"Plate"})).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Plate".into(), index: 5, point: Vec3::new(20.0, 20.0, 12.0) }];
+    h.app.dialog = crate::dialogs::Dialog::for_command(&h.app, "solid.hole");
+    h.frames(3);
+    choose(&mut h, "Hole Tap Type", "Tapped");
+    if let Some(Kind::Hole { opts, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+        opts.modeled = true;
+    }
+    h.frames(2);
+
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    type_in(&mut h, "thread.pitch", "2 mm");
+    type_in(&mut h, "thread.diameter", "ScrewDiameter");
+
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let authored = p["thread"].as_str().expect("thread param").to_string();
+    assert!(authored.contains("ScrewDiameter"), "expected parameter reference in thread designation, got `{authored}`");
+    assert_eq!(p["modeled"], json!(true));
+    let hole_cmd = cmd.clone();
+    let mut drill_p = p.clone();
+    let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
+
+    let check_hole = |h: &Harness, want_desig: &str, want_param: &str| -> f64 {
+        let FeatureKind::Hole { thread: Some(source), modeled: true, .. } = &h.app.session.doc.feature(id).unwrap().kind else {
+            panic!("expected modeled tapped hole");
+        };
+        assert!(source.contains(want_param), "expected `{want_param}` in `{source}`");
+        let evaluated = h.app.session.doc.eval_thread_designation(source, &h.app.session.doc.param_values().0);
+        let parsed = threads::read_thread(&evaluated).expect("valid custom thread");
+        assert_eq!(parsed.designation, want_desig);
+        let world = crate::open_meshing::session_world(&h.app.session);
+        assert!(world.threads.is_empty(), "modeled tapped hole cuts helical geometry instead of a cosmetic marking");
+        solidcraft_engine::kernel::measure(&world.bodies[0].body).unwrap().volume
+    };
+    let vol_15 = check_hole(&h, "Custom 15x2x60", "ScrewDiameter");
+
+    // Changing ScrewDiameter recomputes the custom designation and modeled thread.
+    h.app.run("parameters.change", json!({"name":"ScrewDiameter","expression":"20 mm"})).unwrap();
+    let vol_20 = check_hole(&h, "Custom 20x2x60", "ScrewDiameter");
+    assert!(vol_20 < vol_15 - 1000.0, "larger tapped hole should remove more material: vol_20={vol_20}, vol_15={vol_15}");
+
+    // Drill-only control at the same 20 mm custom size proves the modeled helical groove was
+    // actually cut on rebuild, not only the larger tap drill.
+    let mut control = Harness::new();
+    control.app.run("solid.box", json!({"length":40,"width":40,"height":12,"body_name":"Plate"})).unwrap();
+    drill_p["modeled"] = json!(false);
+    drill_p["thread"] = json!("Custom 20x2x60");
+    control.app.run(&hole_cmd, drill_p).unwrap();
+    let control_world = crate::open_meshing::session_world(&control.app.session);
+    let vol_20_drill_only = solidcraft_engine::kernel::measure(&control_world.bodies[0].body).unwrap().volume;
+    assert!(
+        vol_20 < vol_20_drill_only - 10.0,
+        "modeled thread groove must remove more material than a drill-only control: modeled={vol_20}, drill_only={vol_20_drill_only}"
+    );
+
+    // Reopening the hole preserves the Custom series and the ScrewDiameter expression.
+    let rows = |h: &Harness| match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Hole { opts, .. } => (opts.thread_series, opts.custom_rows.clone()),
+        k => panic!("{k:?}"),
+    };
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let (series, custom) = rows(&h);
+    let custom = custom.expect("custom rows on reopen");
+    assert_eq!(series, ThreadItem::Custom);
+    assert_eq!((custom.profile, custom.diameter.as_str(), custom.pitch.as_str()), (0, "ScrewDiameter", "2 mm"));
+
+    // Renaming the parameter rewrites the stored expression and reopens with the new name.
+    h.app.dialog = None;
+    h.app.run("parameters.rename", json!({"name":"ScrewDiameter","new_name":"BoltDiameter"})).unwrap();
+    let _ = check_hole(&h, "Custom 20x2x60", "BoltDiameter");
+    h.app.edit_feature(id);
+    h.frames(2);
+    let custom = rows(&h).1.expect("custom rows after rename");
+    assert_eq!(custom.diameter.as_str(), "BoltDiameter");
+
+    // Even if the parameter changes to a value refused by the thread service, reopening keeps
+    // Series = Custom and the parameter name so the user can see and fix it, and fixing the
+    // parameter while the dialog stays open clears the refusal warning live.
+    h.app.dialog = None;
+    h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"1 mm"})).unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    let (series, custom) = rows(&h);
+    let custom = custom.expect("custom rows when parameter is refused");
+    assert_eq!(series, ThreadItem::Custom);
+    assert_eq!(custom.diameter.as_str(), "BoltDiameter");
+    assert!(custom.refusal.is_some(), "expected thread service refusal for 1 mm x 2 mm");
+
+    h.app.run("parameters.change", json!({"name":"BoltDiameter","expression":"20 mm"})).unwrap();
+    h.frames(2);
+    let custom = rows(&h).1.expect("custom rows after live parameter fix");
+    assert!(custom.refusal.is_none(), "refusal warning should clear live when parameter becomes valid: {:?}", custom.refusal);
+}
+
+/// Custom thread rows keep parameter expressions in inch designs (evaluating lengths in mm), for
+/// compound expressions in diameter, pitch and V angle, for leading `=` formulas, spaced inch
+/// marks (`ShaftD + 0.01 "`), unitless parameters later changed to lengths, buttress profiles, and
+/// leave hand-authored non-6-place `number(...)` designations untouched.
+#[test]
+fn custom_thread_rows_preserve_expressions_across_units_profiles_and_thread_dialog() {
+    let mut h = shaft();
+    h.app.run("parameters.add", json!({"name":"ShaftD","expression":"8 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"UnitlessD","expression":"8"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"ThreadPitch","expression":"1.25 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name":"FlankAngle","expression":"45 deg"})).unwrap();
+
+    // Switch design units to inches and verify Custom Diameter still resolves in mm.
+    h.app.session.doc_mut().units = "in".into();
+    choose_listed(&mut h, "thread.series", "thread.series.custom");
+    choose(&mut h, "thread.profile", "thread.profile.v_angle");
+    type_in(&mut h, "thread.diameter", "ShaftD + 0 mm");
+    type_in(&mut h, "thread.pitch", "ThreadPitch");
+    type_in(&mut h, "thread.angle", "FlankAngle");
+
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    let desig = p["designation"].as_str().expect("designation").to_string();
+    assert!(desig.contains("ShaftD") && desig.contains("ThreadPitch") && desig.contains("FlankAngle"), "{desig}");
+    let id = h.app.run(&cmd, p).unwrap()["feature"].as_u64().unwrap();
+    let t = &h.app.session.model.state().threads[0];
+    assert_eq!(t.designation, "Custom 8x1.25x45");
+    assert!((t.major_diameter - 8.0).abs() < 1e-9);
+    assert!((t.pitch - 1.25).abs() < 1e-9);
+
+    // Reopening recovers all three expressions intact.
+    h.app.dialog = None;
+    h.app.edit_feature(id);
+    h.frames(2);
+    let rows = options(&h).custom.expect("custom rows on thread reopen");
+    assert_eq!(
+        (rows.profile, rows.diameter.as_str(), rows.pitch.as_str(), rows.angle.as_str()),
+        (V_AT_AN_ANGLE, "ShaftD + 0 mm", "ThreadPitch", "FlankAngle")
+    );
+
+    // Leading formula marker (`=ShaftD`) and spaced inch mark (`ShaftD + 0.01 "`) compose into
+    // valid words expressions that evaluate cleanly in Apply.
+    type_in(&mut h, "thread.diameter", "=ShaftD");
+    let eq_desig = params(&h)["params"]["designation"].as_str().expect("eq designation").to_string();
+    assert!(!eq_desig.contains("=ShaftD"), "leading `=` must not be embedded in number(): {eq_desig}");
+    assert_eq!(threads::read_thread(&evaluated_designation(&h.app.session.doc, &eq_desig)).unwrap().designation, "Custom 8x1.25x45");
+
+    type_in(&mut h, "thread.diameter", "ShaftD + 0.01 \"");
+    let in_desig = params(&h)["params"]["designation"].as_str().expect("spaced inch designation").to_string();
+    let parsed_in = threads::read_thread(&evaluated_designation(&h.app.session.doc, &in_desig)).unwrap();
+    assert!((parsed_in.major_diameter - 8.254).abs() < 1e-6, "expected 8.254 mm, got {}", parsed_in.major_diameter);
+
+    // A unitless parameter (`UnitlessD = 8`) stored from a length row stays in mm even when it
+    // later becomes a length (`0.5 in` -> 12.7 mm, not 0.5 mm) in an inch design.
+    type_in(&mut h, "thread.diameter", "UnitlessD");
+    let ul_desig = params(&h)["params"]["designation"].as_str().expect("unitless designation").to_string();
+    assert_eq!(threads::read_thread(&evaluated_designation(&h.app.session.doc, &ul_desig)).unwrap().designation, "Custom 8x1.25x45");
+    h.app.run("parameters.change", json!({"name":"UnitlessD","expression":"0.5 in"})).unwrap();
+    let parsed_len = threads::read_thread(&evaluated_designation(&h.app.session.doc, &ul_desig)).unwrap();
+    assert!((parsed_len.major_diameter - 12.7).abs() < 1e-6, "expected 12.7 mm, got {}", parsed_len.major_diameter);
+
+    // Hand-authored custom expressions with non-6-place precision (e.g. `number(D, 0)`) are not
+    // parsed into CustomRows so their precision is never silently rewritten to 6 places.
+    assert!(CustomRows::of("'Custom ' + number(UnitlessD, 0) + 'x1x60'").is_none());
+
+    // Parametric custom buttress thread still shows the Steep Flank row.
+    choose(&mut h, "thread.profile", "thread.profile.buttress_3_30");
+    assert!(shown("Steep Flank"), "parametric custom buttress must show Steep Flank");
 }
 
 #[test]

@@ -1318,6 +1318,81 @@ mod tests {
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
     }
 
+    /// #29393: two cuts that keep what they remove, both asked to name it Slug, are configuration
+    /// alternatives. Created while both are active, the second's kept body gets another name;
+    /// with only the second active it is Slug, the 2 × 2 × 10 core it took at x 26..28.
+    #[test]
+    fn a_kept_body_name_request_returns_when_its_configuration_alternative_is_suppressed() {
+        use solidcraft_geom::MeshGeom as _;
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "Plate", "body_name": "Plate", "length": 40, "width": 10, "height": 10, "operation": "new"}));
+        let core = |s: &mut Session, name: &str, x: f64| {
+            let sketch = format!("{name} hole");
+            run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [x, 4], "p1": [x + 2.0, 6]}));
+            run(s, "sketch.finish", json!({}));
+            run(
+                s,
+                "solid.extrude",
+                json!({"sketch": sketch, "distance": 10, "operation": "cut", "targets": ["Plate"], "name": name, "keep_removed": true, "body_name": "Slug"}),
+            );
+        };
+        core(&mut s, "First", 6.0);
+        core(&mut s, "Second", 26.0);
+        assert!(s.model.state().body("Slug").is_some());
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+        run(&mut s, "config.row", json!({"name": "First only", "values": {"suppress:First": false, "suppress:Second": true}}));
+        run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+        run(&mut s, "config.activate", json!({"row": "Second only"}));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        let world = s.world_state().unwrap();
+        let slug = world.body("Slug").unwrap_or_else(|| panic!("no Slug: {names:?}")).mesh().bounds();
+        assert_eq!([slug.min.x, slug.max.x].map(|x| (x * 1e6).round() / 1e6), [26.0, 28.0]);
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    }
+
+    /// #29393: as above, but a box outside the table took Slug while the first cut was
+    /// suppressed. The second cut's kept body cannot have Slug back while the box holds it, so it
+    /// keeps the name it has, that is the name saved for it, and no pass tries to restore Slug.
+    #[test]
+    fn a_kept_body_name_request_held_by_an_active_body_outside_the_table_is_not_restored() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"name": "Plate", "body_name": "Plate", "length": 40, "width": 10, "height": 10, "operation": "new"}));
+        let core = |s: &mut Session, name: &str, x: f64| {
+            let sketch = format!("{name} hole");
+            run(s, "sketch.create", json!({"plane": "XY", "name": sketch}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [x, 4], "p1": [x + 2.0, 6]}));
+            run(s, "sketch.finish", json!({}));
+            run(
+                s,
+                "solid.extrude",
+                json!({"sketch": sketch, "distance": 10, "operation": "cut", "targets": ["Plate"], "name": name, "keep_removed": true, "body_name": "Slug"}),
+            );
+        };
+        core(&mut s, "First", 6.0);
+        run(&mut s, "timeline.suppress", json!({"feature": "First", "suppressed": true}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"name": "Tag", "body_name": "Slug", "corner": [0, 20, 0], "length": 5, "width": 5, "height": 5, "operation": "new"}),
+        );
+        core(&mut s, "Second", 26.0);
+        run(&mut s, "config.configure", json!({"params": [], "features": ["First", "Second"]}));
+        run(&mut s, "config.row", json!({"name": "First only", "values": {"suppress:First": false, "suppress:Second": true}}));
+        run(&mut s, "config.row", json!({"name": "Second only", "values": {"suppress:First": true, "suppress:Second": false}}));
+        run(&mut s, "config.activate", json!({"row": "Second only"}));
+        let second = s.doc.features.iter().find(|f| f.name == "Second").unwrap().kept_names.clone();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_ne!(second[0], "Slug", "bodies {names:?}");
+        assert!(names.contains(&second[0]), "saved {second:?}, bodies {names:?}");
+        assert!(names.contains(&"Slug".to_string()), "{names:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        // Nothing is left to restore, so opening the design does not rebuild it to restore Slug.
+        assert!(!Session::doc_needs_configuration_body_name_restoration(&s.doc));
+    }
+
     /// Regression (#25969): two features created unsuppressed with the same `body_name` can be
     /// switched by configuration rows even when the auto-created `Default` row keeps both active,
     /// including after saving/reopening, previewing, switching back through `Default`, and driving

@@ -1,0 +1,1 @@
+blend: Delete Face restores the sharp circle when a ring chamfer's imported supports end at its rails (solidcore#3656)

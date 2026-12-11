@@ -1643,7 +1643,6 @@ crates/kernel-solidcore/src/meshbody.rs:weld_mesh normalized=1,triangles=2
 crates/kernel-solidcore/src/native/preview.rs:native_preview_mesh triangles=2
 crates/kernel-solidcore/src/offset_backend.rs:area cross=1
 crates/kernel-solidcore/src/offset_backend.rs:draft dot=1,normalized=2
-crates/kernel-solidcore/src/offset_backend.rs:faces_under closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/offset_backend.rs:with_offsets closest_on_triangle=1,triangles=1
 crates/kernel-solidcore/src/ops.rs:transform components=21,normalized=1
 crates/kernel-solidcore/src/placement.rs:Affine::conic atan2=1
@@ -2429,7 +2428,6 @@ crates/ui-egui/src/navigation.rs:snapped_quarter_roll components=2,dot=3
 crates/ui-egui/src/navigation.rs:view_middle distance=1,dot=2
 crates/ui-egui/src/navigation.rs:zoom_point dot=2
 crates/ui-egui/src/occurrence_drag.rs:to dot=2
-crates/ui-egui/src/occurrence_rotate.rs:turn_to components=1
 crates/ui-egui/src/operations.rs:paint_row components=1
 crates/ui-egui/src/pencil.rs:filter distance=1
 crates/ui-egui/src/pencil.rs:is_pen_release distance=1
@@ -2445,7 +2443,7 @@ crates/ui-egui/src/place_gizmo.rs:input_frame normalized=1
 crates/ui-egui/src/place_gizmo.rs:on_plane dot=1
 crates/ui-egui/src/place_gizmo.rs:rect cross=1
 crates/ui-egui/src/place_gizmo.rs:ring_radius dot=1
-crates/ui-egui/src/place_gizmo.rs:show atan2=1,distance=2,dot=2
+crates/ui-egui/src/place_gizmo.rs:show distance=2
 crates/ui-egui/src/place_gizmo.rs:yield_box_to components=4
 crates/ui-egui/src/place_gizmo/emboss.rs:Picked::land components=1,sin_cos=1
 crates/ui-egui/src/place_gizmo/emboss.rs:Picked::lift components=1
