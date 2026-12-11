@@ -284,17 +284,39 @@ fn an_import_with_a_sealed_void_reuses_its_proven_shell_order() {
     assert!(rel(prepared.volume(1e-9).unwrap(), SEALED_VOID_VOLUME) < 1e-9);
 }
 
+/// The containment tests made so far, each a ray cast through every face of the body.
+fn tests() -> usize {
+    super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get)
+}
+
+/// A body SMLib wrote lists its enclosing shell first, and that shell's box holds the others':
+/// it comes back without a containment test. In any other order, or from another modeller, its
+/// order is tested, and the body is the same.
+#[test]
+fn a_body_smlib_wrote_outer_shell_first_is_read_without_a_containment_test() {
+    let written = to_arrays(&sealed_void()).unwrap();
+    let reversed = shells_reversed(&written);
+    let mut foreign = written.clone();
+    foreign.ints.insert(crate::flat::SOURCE, vec![0]);
+    for (arrays, expected, at) in [(&written, 0, "written"), (&reversed, 1, "inner first"), (&foreign, 1, "foreign")] {
+        let before = tests();
+        let body = crate::Brep::from_arrays(arrays).unwrap();
+        assert_eq!(tests() - before, expected, "{at}");
+        assert!(body.enclosing_shell_order_proven(), "{at}");
+        outer_first(&to_arrays(body.core()).unwrap(), at);
+    }
+}
+
 /// A record whose region lists its enclosing shell first, imported keeping that order: the same
 /// body as one whose order SMLib proved, and said to be proven, so its export prepares the form
 /// a saved design rebuilds, without a single containment test (each a ray cast through the
 /// shells, the cost of a STEP part with many voids).
 #[test]
 fn a_record_with_its_enclosing_shell_first_keeps_its_order_proven() {
-    let tests = || super::convert::CONTAINMENT_TESTS.with(std::cell::Cell::get);
     let (record, _, _, _) = crate::Brep::from_arrays(&to_arrays(&sealed_void()).unwrap()).unwrap().to_native_prepared().unwrap();
     let before = tests();
-    let proved = crate::Brep::from_record(&record, true).unwrap();
-    assert!(tests() > before, "SMLib proves the order of a record it is not told");
+    let proved = crate::Brep::from_record(&record, false).unwrap();
+    assert!(tests() > before, "SMLib proves the order of another modeller's record it is not told");
     let before = tests();
     let kept = crate::Brep::from_record_enclosing_first(&record, true).unwrap();
     assert_eq!(tests(), before, "no containment test for an order given as proven");
