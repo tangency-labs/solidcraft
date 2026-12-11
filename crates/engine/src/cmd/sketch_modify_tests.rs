@@ -10015,3 +10015,35 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// Refs #10830: the posted ellipse-offset band must keep whole walls and accept its
+/// outer top edge's 1 mm chamfer, rather than splitting it into hundreds of edges.
+#[test]
+fn ellipse_offset_band_keeps_whole_walls_and_chamfers() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[100,0],"minor_radius":60}));
+    run(&mut s, "sketch.offset", json!({"curves":["e1"],"distance":6,"side":[110,0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"10 mm","profiles":[{"point":[103,0]}]}));
+
+    // P = integral_0^2pi hypot(100 sin(t), 60 cos(t)) dt = 510.539977268 mm
+    // (composite Simpson quadrature, 100000 intervals). Steiner's parallel-area
+    // formula gives band area 6P + pi*6². A 1x1 chamfer removes
+    // integral_0^1 (P + 2pi*(6-u))*(1-u) du = (P+12pi)/2 - pi/3.
+    // Allow 0.1 mm³ for the spline approximation to the true ellipse offset.
+    let pi = std::f64::consts::PI;
+    let perimeter = 510.539977268;
+    let band_volume = 10.0 * (6.0 * perimeter + 36.0 * pi);
+    let check = |s: &mut Session, faces: u64, expected: f64| {
+        let m = run(s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 1);
+        assert_eq!(bodies[0]["closed"], true);
+        assert_eq!(bodies[0]["faces"].as_u64(), Some(faces));
+        let volume = bodies[0]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - expected).abs() < 0.1, "{volume} versus {expected}");
+    };
+    check(&mut s, 4, band_volume);
+    run(&mut s, "solid.chamfer", json!({"edges":[[106,0,10]],"distance":"1 mm"}));
+    check(&mut s, 5, band_volume - ((perimeter + 12.0 * pi) / 2.0 - pi / 3.0));
+}
