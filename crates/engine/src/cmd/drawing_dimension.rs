@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
@@ -1204,15 +1204,53 @@ impl Outline {
 /// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner: of the
 /// silhouettes of the cylinder the face lies on that lie on the body's faces, the one on that side
 /// of the axis, or the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
-pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+#[cfg(test)]
+fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+    picked_outline(s, view, body, face, path, at_mm)?.outline
+}
+
+/// What a picked outline is: the surface its face lies on and, on a cylinder, its [`Outline`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickedOutline {
+    pub round: RoundFace,
+    pub outline: Option<Outline>,
+    /// The face's two round edges, by their index among the picked body's edges on the placed
+    /// design ([`solidcraft_doc::Document::face_round_ends`]): a whole cylinder's rims or a rounded
+    /// corner's end arcs, between whose centres the outline's length runs. None unless it has two.
+    pub ends: Option<[usize; 2]>,
+}
+
+/// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
+/// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner. The face
+/// is named once, on the placed design, as `drawing.dimension.add` names a picked face, then read on
+/// the session its view draws, where the surface it lies on and, on a cylinder, which of its
+/// silhouettes on the body's faces the stroke is (the one on `at_mm`'s side of the axis, or the
+/// only one) are found. None when the face can't be named or read there (a lost or mesh body), or
+/// the view can't be placed.
+pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<PickedOutline> {
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
     let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
-    // Named as `drawing.dimension.add` names a picked face, then read on the session its view draws.
-    let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: body.to_owned(), index: face }, path).ok()?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: face };
+    let ends = s.doc.face_round_ends(&s.model, &pick, path);
+    let face = s.doc.face_reference(&s.model, &pick, path).ok()?;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let from = sessions.of_view(d, view);
-    let seen = from.doc.seen_cylinder(&from.model, &face, &basis).ok()?;
+    let round = from.doc.face_round(&from.model, &face)?;
+    let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
+    Some(PickedOutline { round, outline, ends })
+}
+
+/// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
+/// `on` its sheet, draws through `at_mm` ([`picked_outline`]).
+fn cylinder_outline(
+    from: &Session,
+    face: &ModelFace,
+    basis: &cad_values::Plane,
+    on: &crate::drawing_view::ViewOnSheet,
+    at_mm: Vec2,
+) -> Option<Outline> {
+    let seen = from.doc.seen_cylinder(&from.model, face, basis).ok()?;
     let c = seen.cylinder;
     let way = match seen.on {
         [true, false] => seen.way,

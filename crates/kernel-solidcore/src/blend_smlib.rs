@@ -807,16 +807,6 @@ mod imp {
             }))?;
             let step = crate::validation::step();
             let (out, result_order) = body_from_smlib_ordered(&r)?;
-            // Checked here when the evaluation's validation mode checks each step
-            // (`crate::validation`), on the decoded record every later operation imports (#22138).
-            if step == crate::validation::Step::Check
-                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
-            {
-                let input = [sb.check(CheckLevel::All)];
-                if !crate::validation::inherited(&detail, &input) {
-                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
-                }
-            }
             let history = match (order, &result_order) {
                 (Some(o), Some(ro)) => match r.history().map_err(|e| failed(what, "history", e))?.history(&[o], ro) {
                     Ok(mut h) => {
@@ -833,6 +823,18 @@ mod imp {
                 _ => None,
             };
             let out = out.with_checked_history(history, &record::counts(&[body])).inherit_regularization_protection(body);
+            // Checked here when the evaluation's validation mode checks each step
+            // (`crate::validation`), on the decoded record every later operation imports (#22138),
+            // with its history: what the blend carried over untouched may keep the warnings its
+            // input came with (solidcore#3653).
+            if step == crate::validation::Step::Check
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), out.record())?
+            {
+                let input = [sb.check(CheckLevel::All)];
+                if !crate::validation::accepts_inherited(Some(&out), &detail, &input, &[body]) {
+                    return Err(failed(what, &crate::validation::refuses(input.into_iter()), detail));
+                }
+            }
             let out = if step == crate::validation::Step::Defer { out.left_unchecked(&format!("SMLib {what}"), &[body]) } else { out };
             Ok((out, extra, result_order))
         })
@@ -1102,8 +1104,10 @@ mod tests {
         let clear = on_base(6.5);
         let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 0.99, solidcore's estimate, as a radius it built the round at
-        assert!(text.contains("it builds at a radius of 0.99 mm"), "{text}");
+        // 0.999, a radius solidcore built the round at: the one next under the 1 mm the rim
+        // leaves that "reduce to fit" takes (it steps by 0.001 for a 2 mm round), not
+        // solidcore's estimate, 0.99 (1 less its margin), which reduce then passed (#27832)
+        assert!(text.contains("it builds at a radius of 0.999 mm"), "{text}");
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first
