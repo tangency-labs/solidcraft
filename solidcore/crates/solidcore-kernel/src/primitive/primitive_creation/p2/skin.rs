@@ -22,9 +22,10 @@
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::extent1d::Extent1d;
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO_DEG, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
@@ -335,6 +336,15 @@ fn skin_with_scratch(
     let mut faces: Vec<FaceRef> = Vec::new();
     let mut profile_faces: Vec<FaceId> = Vec::new();
     let mut nurbs = Vec::new();
+
+    // The composite join retains each segment's parameter width. Give every input
+    // spline the same width as the analytic segments before joining, so a knot
+    // span chosen by the caller cannot move the corresponding section corners.
+    for curve in curves.iter_mut().flatten() {
+        if let CurveKind::BSpline(spline) = curve.kind_mut() {
+            spline.edit_parameterization(&Extent1d::from_min_max(0.0, 1.0))?;
+        }
+    }
 
     let wire_profiles = has_nonplanar_wire(a.kernel(brep)?, curves_in_each_profile, curves, tol)?;
 
