@@ -2278,6 +2278,40 @@ fn a_symmetric_part_is_mirrored_as_another_placement_of_itself() {
     run(&mut s, "occurrence.move", json!({"occurrence": mirror, "translate": [1, 0, 0]}));
 }
 
+/// #21316: a mirror whose copies follow is a Mirror feature in the timeline that owns them, as a
+/// Pattern of components owns its copies: suppressed, the copy is inactive; deleted, it goes.
+#[test]
+fn a_mirror_of_components_is_a_timeline_feature_that_owns_its_copies() {
+    let (mut s, plate, _) = mirror_parts();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ"}));
+    let feature = r["feature"].as_u64().expect("a Mirror feature");
+    let copy = r["occurrences"][0].as_u64().unwrap();
+    let kind = &s.doc.feature(feature).unwrap().kind;
+    assert!(
+        matches!(kind, solidcraft_doc::FeatureKind::Mirror { components, occurrences, .. } if *components == [plate] && *occurrences == [copy]),
+        "{kind:?}"
+    );
+    assert_eq!(
+        s.doc.component_copies().iter().map(|c| (c.feature, c.occurrence, c.seed, c.mirror)).collect::<Vec<_>>(),
+        [(feature, copy, plate, true)]
+    );
+    assert!(s.doc.pattern_occurrence_seeds().is_empty(), "a mirror's copy is placed by its relation, not from a seed");
+    let (bbox, _) = placed(&mut s, copy);
+    near(&bbox["min"][0], -70.0);
+
+    run(&mut s, "timeline.suppress", json!({"feature": feature.to_string(), "suppressed": true}));
+    assert!(s.doc.inactive_pattern_occurrences().contains(&copy));
+    run(&mut s, "timeline.suppress", json!({"feature": feature.to_string(), "suppressed": false}));
+    assert!(s.doc.active_occurrences().any(|o| o.id == copy));
+
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
+    assert!(!s.doc.occurrences.iter().any(|o| o.id == copy), "the copy goes with its feature");
+    assert!(s.doc.assembly.mirrors.is_empty(), "and so does its relation");
+    // A mirror that does not follow places a free copy, with no feature.
+    let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": "YZ", "follow": false}));
+    assert!(r.get("feature").is_none(), "{r}");
+}
+
 #[test]
 fn a_part_that_is_not_symmetric_is_refused_as_an_instance_and_mirrored_as_an_opposite_hand() {
     let (mut s, _, bracket) = mirror_parts();
@@ -2430,9 +2464,11 @@ fn a_mirror_plane_follows_a_renamed_parameter() {
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "5 mm"}));
     let r = run(&mut s, "component.mirror", json!({"components": ["Plate"], "plane": {"origin": ["gap", 0, 0], "normal": [1, 0, 0]}}));
     let mirror = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    // The relation that places the copy uses it, and so does the Mirror feature that owns the copy.
     let users = run(&mut s, "parameters.users", json!({"name": "gap"}));
-    assert_eq!(users["users"][0]["type"], "mirror", "{users}");
-    assert_eq!(users["users"][0]["occurrence"], mirror, "{users}");
+    let of_type = |kind: &str| users["users"].as_array().into_iter().flatten().find(|user| user["type"] == kind).cloned();
+    assert_eq!(of_type("mirror").map(|user| user["occurrence"].clone()), Some(json!(mirror)), "{users}");
+    assert_eq!(of_type("feature").map(|user| user["feature"].clone()), Some(r["feature"].clone()), "{users}");
     assert!(s.execute("parameters.delete", &json!({"name": "gap"})).is_err(), "a parameter a mirror plane uses can't be deleted");
     run(&mut s, "parameters.rename", json!({"name": "gap", "new_name": "offset"}));
     run(&mut s, "parameters.change", json!({"name": "offset", "expression": "10 mm"}));

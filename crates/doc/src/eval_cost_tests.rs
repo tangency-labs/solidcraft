@@ -2967,6 +2967,8 @@ fn mirror_of(doc: &mut Document, features: &[u64], plane: PlaneRef) -> u64 {
         bodies: Vec::new(),
         combine: false,
         placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -3979,6 +3981,7 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             None,
@@ -4045,6 +4048,7 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             None,
@@ -4146,6 +4150,7 @@ fn pattern_along_x(feature: u64) -> FeatureKind {
         components: Vec::new(),
         occurrences: Vec::new(),
         join: false,
+        assembly: false,
         blend_copies_together: false,
     }
 }
@@ -7686,6 +7691,7 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             Some("PatternB"),
@@ -7844,6 +7850,8 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 bodies: vec!["BlockB".into()],
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             Some("MirrorB"),
         )
@@ -7932,6 +7940,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             Some("PatternC"),
@@ -8064,6 +8073,7 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         components: Vec::new(),
         occurrences: Vec::new(),
         join: false,
+        assembly: false,
         blend_copies_together: false,
     };
 
@@ -9240,6 +9250,8 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             bodies: vec![BodyName("M0".into()), BodyName("M1".into()), BodyName("M2".into())],
             combine: false,
             placements: Vec::new(),
+            components: Vec::new(),
+            occurrences: Vec::new(),
         },
         None,
     )
@@ -10854,6 +10866,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             Some("BaseHolePattern"),
@@ -11067,6 +11080,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 bodies: vec!["ArmCopyBody".into()],
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             Some("ArmMirror"),
         )
@@ -11354,6 +11369,8 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                 bodies: vec!["Cube".into()],
                 combine: false,
                 placements: vec![vec![occ]],
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -11403,6 +11420,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    assembly: false,
                     blend_copies_together: false,
                 },
                 None,
@@ -11491,6 +11509,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    assembly: false,
                     blend_copies_together: false,
                 },
                 None,
@@ -12230,6 +12249,8 @@ fn cosmetic_threads_follow_body_patterns_and_mirrors() {
                 bodies: vec!["Plate".into()],
                 combine: join,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             }
         } else {
             let mut kind = pattern_along_x(0);
@@ -12360,6 +12381,8 @@ fn saved_body_copies_without_thread_marker_rebuild() {
                 bodies: vec!["Plate".into()],
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             }
         } else {
             let mut kind = pattern_along_x(0);
@@ -12532,6 +12555,8 @@ fn mirrored_threads_follow_occurrence_past_unrelated_feature() {
                 bodies: vec!["Plate".into()],
                 combine: false,
                 placements: vec![vec![occurrence]],
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -12561,6 +12586,8 @@ fn repeated_combined_mirror_has_no_duplicate_threads() {
             bodies: vec!["Plate".into(), "Plate".into()],
             combine: true,
             placements: Vec::new(),
+            components: Vec::new(),
+            occurrences: Vec::new(),
         },
         None,
     )
@@ -13048,6 +13075,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    assembly: false,
                     blend_copies_together: false,
                 },
                 Some("Pat"),
@@ -13323,6 +13351,7 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    assembly: false,
                     blend_copies_together: false,
                 },
                 Some("Pat"),
@@ -17235,6 +17264,8 @@ fn a_replay_before_an_adopted_sketch_moves_the_fingerprint_start_back() {
                 bodies: Vec::new(),
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             Some("M"),
         )

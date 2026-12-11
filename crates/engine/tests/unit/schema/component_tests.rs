@@ -679,7 +679,9 @@ fn a_mirror_plane_user_matches_the_parameter_users_schema() {
     s.execute("parameters.add", &json!({"name": "gap", "expression": "5 mm"})).unwrap();
     s.execute("component.mirror", &json!({"components": ["Part"], "plane": {"origin": ["gap", 0, 0], "normal": [1, 0, 0]}})).unwrap();
     let users = s.execute("parameters.users", &json!({"name": "gap"})).unwrap();
-    assert_eq!(users["users"][0]["type"], "mirror", "{users}");
+    // The relation that places the copy, and the Mirror feature that owns it (#21316).
+    let types: Vec<&Value> = users["users"].as_array().into_iter().flatten().map(|user| &user["type"]).collect();
+    assert_eq!(types, ["feature", "mirror"], "{users}");
     assert!(conforms(schema, schema, &users), "{users} doesn't match {schema}");
 }
 

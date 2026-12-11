@@ -2437,6 +2437,7 @@ mod tests {
                 skip: Vec::new(),
                 skip_members: Vec::new(),
             },
+            assembly: false,
         };
         assert_eq!(super::icon_of(&feature), solidcraft_engine_app::find_command("solid.pattern.path").unwrap().icon);
     }

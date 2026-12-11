@@ -1192,6 +1192,39 @@ fn patterns_of_components_place_occurrences() {
     assert!(s.execute("solid.pattern.circular", &json!({"components": ["Nope"], "axis": "Z", "count": 2})).is_err());
 }
 
+/// #21316: the Assemble tab's Pattern places components as Model › Pattern does, the same
+/// Pattern feature marked as the Assemble tab's (its copies listed under it), and refuses
+/// features and bodies.
+#[test]
+fn component_patterns_place_components_only() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Peg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let r = run(&mut s, "component.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 0, 1], "count1": 3, "spacing1": 20}));
+    let feature = r["feature"].as_u64().expect("a Pattern feature");
+    let copies: Vec<u64> = r["occurrences"].as_array().expect("copies").iter().filter_map(Value::as_u64).collect();
+    assert_eq!(copies.len(), 2, "{r}");
+    let listed: Vec<(u64, u64)> = s.doc.component_copies().iter().map(|c| (c.feature, c.occurrence)).collect();
+    assert_eq!(listed, copies.iter().map(|c| (feature, *c)).collect::<Vec<_>>());
+    assert!(s.doc.feature(feature).is_some_and(|f| f.kind.lists_copies()), "the Assemble tab's pattern lists its copies");
+    let model = run(&mut s, "solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20}));
+    let model = model["feature"].as_u64().expect("a Pattern feature");
+    assert!(s.doc.feature(model).is_some_and(|f| !f.kind.lists_copies()), "Model › Pattern leaves its copies with the others");
+    let r = run(&mut s, "component.pattern.circular", json!({"components": ["Peg"], "axis": "Z", "count": 4}));
+    assert_eq!(r["occurrences"].as_array().map(Vec::len), Some(3), "{r}");
+    for (id, p) in [
+        ("component.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})),
+        ("component.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 20})),
+        ("component.pattern.circular", json!({"features": ["Box1"], "components": ["Peg"], "axis": "Z", "count": 2})),
+    ] {
+        let features = s.doc.features.len();
+        let refused = s.execute(id, &p).expect_err("components only").to_string();
+        assert!(refused.contains("components"), "{id} {p}: {refused}");
+        assert_eq!(s.doc.features.len(), features, "{id} {p}");
+    }
+}
+
 /// A component inside a subassembly that is turned in the design is patterned along the
 /// direction given, in the design's axes: its copies are not laid out along the subassembly's
 /// own turned axes instead.

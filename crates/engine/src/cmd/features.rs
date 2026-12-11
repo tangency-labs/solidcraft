@@ -323,6 +323,32 @@ pub static COMMANDS: &[CommandSpec] = &[
             "join?: bool (join the bodies copied from and their copies where they touch or overlap; copies that touch nothing stay bodies of their own; default false); ",
             "skip?: [instance numbers] omits whole placements; skip_members?: [[instance, feature name or ID, zero-based member]] omits individual openings (features and bodies only; 1 is the original and always stays, 2 is the first copy). Saved placement steps and stable member identities can be sent back unchanged",
         )),
+    CommandSpec::new(
+        "component.pattern.rectangular",
+        "Rectangular Component Pattern",
+        crate::checked!("component.pattern.rectangular", component_pattern_rect),
+    )
+    .begins_edit()
+    .icon("pattern_rect")
+    .contract(&PATTERN_RECTANGULAR_CONTRACT)
+    .output(output_schema_for::<PatternResult>)
+    .params(
+        "solid.pattern.rectangular for components only: components: [names] | occurrences: [[placement paths]], with its directions, counts \
+         and spacings; features and bodies are refused",
+    ),
+    CommandSpec::new(
+        "component.pattern.circular",
+        "Circular Component Pattern",
+        crate::checked!("component.pattern.circular", component_pattern_circ),
+    )
+    .begins_edit()
+    .icon("pattern_circ")
+    .contract(&PATTERN_CIRCULAR_CONTRACT)
+    .output(output_schema_for::<PatternResult>)
+    .params(
+        "solid.pattern.circular for components only: components: [names] | occurrences: [[placement paths]], with its axis, count and angle; \
+         features and bodies are refused",
+    ),
     CommandSpec::new("solid.pattern.path", "Pattern on Path", crate::checked!("solid.pattern.path", pattern_path)).begins_edit()
         .at("SOLID", "CREATE")
         .icon("pattern_path")
@@ -4887,6 +4913,7 @@ fn finish_pattern(
             components: Vec::new(),
             occurrences: Vec::new(),
             join,
+            assembly: false,
             blend_copies_together,
         };
         let command = match &kind {
@@ -4965,6 +4992,7 @@ fn finish_pattern(
                 components,
                 occurrences: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together,
             },
         )?;
@@ -5077,6 +5105,43 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     // world coordinates because this command has no frame mapping table entry.
     let _world = crate::frames::world_geometry();
     finish_pattern(s, p, features, pattern, bodies)
+}
+
+/// `component.pattern.rectangular`: the Assemble tab's Pattern, which places components only.
+fn component_pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
+    components_only("component.pattern.rectangular", p)?;
+    let reply = pattern_rect(s, p)?;
+    mark_assembly_pattern(s, &reply);
+    Ok(reply)
+}
+
+/// `component.pattern.circular`: the Assemble tab's Circular Pattern, of components only.
+fn component_pattern_circ(s: &mut Session, p: &Value) -> Result<Value> {
+    components_only("component.pattern.circular", p)?;
+    let reply = pattern_circ(s, p)?;
+    mark_assembly_pattern(s, &reply);
+    Ok(reply)
+}
+
+/// Mark the Pattern a component pattern command made as the Assemble tab's: the Browser lists its
+/// copies under it (#21316). A pattern of picked placements makes no feature, and nothing is marked.
+fn mark_assembly_pattern(s: &mut Session, reply: &Value) {
+    let Some(id) = reply.get("feature").and_then(Value::as_u64) else { return };
+    if let Some(FeatureKind::Pattern { assembly, .. }) = s.doc_mut().feature_mut(id).map(|f| &mut f.kind) {
+        *assembly = true;
+    }
+}
+
+/// Refuse a component pattern call that names features or bodies, or no components.
+fn components_only(cmd: &str, p: &Value) -> Result<()> {
+    let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null() && v.as_array().is_none_or(|list| !list.is_empty()));
+    if given("features") || given("bodies") {
+        return Err(bad(cmd, "patterns components only: give `components` or `occurrences` (Model › Pattern copies features and bodies)"));
+    }
+    if !given("components") && !given("occurrences") {
+        return Err(bad(cmd, "`components` or `occurrences` is required"));
+    }
+    Ok(())
 }
 
 const RECTANGULAR_PATTERN: &str = "solid.pattern.rectangular";
@@ -5332,6 +5397,7 @@ impl Session {
             blend_copies_together: false,
             body_name_template: None,
             body_name_start: None,
+            assembly: false,
         };
         let frame = self.active_component_frame();
         if !solidcraft_doc::is_identity(&frame) {
@@ -5692,7 +5758,15 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         super::sketch::face::capture_positions(s, &plane)?;
     }
     let sources = features.clone();
-    let kind = FeatureKind::Mirror { features, plane, bodies: bodies.iter().cloned().map(BodyName).collect(), combine, placements };
+    let kind = FeatureKind::Mirror {
+        features,
+        plane,
+        bodies: bodies.iter().cloned().map(BodyName).collect(),
+        combine,
+        placements,
+        components: Vec::new(),
+        occurrences: Vec::new(),
+    };
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);

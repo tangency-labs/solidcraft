@@ -1182,3 +1182,48 @@ fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
     h.frames(2);
     assert!(h.app.tree.reveal_occurrence.is_none());
 }
+
+/// #21316: the copies of a Pattern made on the Assemble tab are listed under the pattern's row in
+/// the Features folder, not with the other placements, and Find in Browser on a copy opens the rows
+/// to it. A Pattern of components made on the Model tab leaves its copies with the others.
+#[test]
+fn a_component_patterns_copies_are_listed_under_the_pattern() {
+    let mut h = Harness::new();
+    h.app.preferences.history_in_browser = false;
+    h.app.run("component.create", json!({"name": "Peg"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let seed = h.app.session.doc.occurrences.iter().find(|o| o.component != 0).map(|o| o.id).unwrap();
+    let r = h.app.run("component.pattern.rectangular", json!({"components": ["Peg"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20})).unwrap();
+    let pattern = r["feature"].as_u64().unwrap();
+    let copies: Vec<String> = r["occurrences"].as_array().unwrap().iter().map(|c| super::occurrence_key(&[c.as_u64().unwrap()])).collect();
+    let model = h.app.run("solid.pattern.rectangular", json!({"components": ["Peg"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20})).unwrap();
+    let model_copy = super::occurrence_key(&[model["occurrences"][0].as_u64().unwrap()]);
+    h.app.ui.show_browser = true;
+    let order = |h: &mut Harness| {
+        h.frames(2);
+        h.app.tree.content.owner(crate::semantic_content::ContentOwner::BROWSER).unwrap().order.clone()
+    };
+    let at = |order: &[String], key: &str| order.iter().position(|row| row == key);
+
+    // With the Features folder closed, the seed is listed and its copies are not.
+    let rows = order(&mut h);
+    assert!(at(&rows, &super::occurrence_key(&[seed])).is_some(), "{rows:?}");
+    assert!(copies.iter().all(|copy| at(&rows, copy).is_none()), "{rows:?}");
+    assert!(at(&rows, &model_copy).is_some(), "Model › Pattern's copy stays with the others: {rows:?}");
+
+    // Opened, the pattern's row lists them, each right after the one before.
+    h.app.tree.expanded.extend(["c0/features".to_string(), super::copies_key("c0", pattern)]);
+    let rows = order(&mut h);
+    let row = at(&rows, &format!("f:{pattern}")).expect("the pattern's row");
+    for (i, copy) in copies.iter().enumerate() {
+        assert!(at(&rows, copy).is_some_and(|place| place > row + i), "{copy} under the pattern: {rows:?}");
+    }
+
+    // Closed again, Find in Browser on a copy opens the folder and the pattern's row.
+    h.app.tree.expanded.clear();
+    let copy = r["occurrences"][1].as_u64().unwrap();
+    super::reveal_occurrence(&mut h.app, &[copy]);
+    let rows = order(&mut h);
+    assert!(at(&rows, &super::occurrence_key(&[copy])).is_some(), "{rows:?}");
+}

@@ -95,7 +95,15 @@ fn shown_features(app: &SolveApp, compact: bool) -> usize {
     if !compact && app.dialog.as_ref().is_some_and(|d| d.editing.is_some()) { app.session.doc.marker.unwrap_or(n) } else { n }
 }
 
-pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path: &[u64], depth: usize, acts: &mut Actions) {
+pub(super) fn rows(
+    app: &mut SolveApp,
+    rows: &mut Rows<'_>,
+    component: u64,
+    path: &[u64],
+    depth: usize,
+    acts: &mut Actions,
+    cache: &mut super::cache::Cache,
+) {
     // Keep search results flat inside their own Features folder, even when the
     // normal browser shows the combined History. The history marker and its
     // drag targets belong to the unfiltered history, not the result list.
@@ -229,12 +237,21 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     let mut key = String::new();
     if !compact {
         for index in indices.into_iter().take_while(|&index| index < shown) {
+            let copies = feature_copies(app, &scope, index);
+            let fold = copies.as_ref().map(|(key, _)| is_open(app, key, false));
             if window.builds() {
                 window.catch_up(rows.ui());
-                let _ = feature_row(app, rows, acts, &here, index, depth + 1, None, mark(app, index), None);
+                if feature_row(app, rows, acts, &here, index, depth + 1, fold, mark(app, index), None)
+                    && let Some((key, _)) = &copies
+                {
+                    toggle(app, key, false);
+                }
                 window.catch_up(rows.ui());
             } else {
                 pass_over(app, rows, &here, index, &mut window, &mut key);
+            }
+            if let Some((_, copies)) = copies.filter(|_| fold == Some(true)) {
+                copy_rows(app, rows, acts, path, &copies, depth + 2, cache, &mut window);
             }
         }
         window.catch_up(rows.ui());
@@ -315,12 +332,20 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
         slots.push((window.top, global(row.slot)));
         drops.push(DropSlot { y: window.top, ..drop });
         // The same fold as in the vertical History, so it stays open when the layout changes; a
-        // row without sketches listed under it has none.
-        let fold = row.listed.iter().any(|listed| !listed.reference).then(|| is_open(app, &crate::timeline_left::sketches_key(row.feature), false));
+        // row with neither sketches nor copies listed under it has none.
+        let copies = feature_copies(app, &scope, index);
+        let fold_key = if row.listed.iter().any(|listed| !listed.reference) {
+            Some(crate::timeline_left::sketches_key(row.feature))
+        } else {
+            copies.as_ref().map(|(key, _)| key.clone())
+        };
+        let fold = fold_key.as_ref().map(|key| is_open(app, key, false));
         if window.builds() {
             window.catch_up(rows.ui());
-            if feature_row(app, rows, acts, &here, index, depth + 1, fold, mark(app, index), Some(&mut dragged)) {
-                toggle(app, &crate::timeline_left::sketches_key(row.feature), false);
+            if feature_row(app, rows, acts, &here, index, depth + 1, fold, mark(app, index), Some(&mut dragged))
+                && let Some(key) = &fold_key
+            {
+                toggle(app, key, false);
             }
             window.catch_up(rows.ui());
         } else {
@@ -328,6 +353,9 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
         }
         if fold != Some(true) {
             continue;
+        }
+        if let Some((_, copies)) = &copies {
+            copy_rows(app, rows, acts, path, copies, depth + 2, cache, &mut window);
         }
         for listed in row.listed.iter().filter(|listed| !listed.reference) {
             let index = global(listed.index);
@@ -353,6 +381,36 @@ pub(super) fn rows(app: &mut SolveApp, rows: &mut Rows<'_>, component: u64, path
     }
     drag_marker(app, rows.ui(), &resp, &slots, marker);
     drag_rows(app, rows.ui(), &plan, drag_id, dragged, &drops, resp.rect.center().y);
+}
+
+/// The placements the Pattern or Mirror of components at `index` in the history lists under its
+/// row (#21316), with the key of the row's fold; `None` for any other feature.
+fn feature_copies(app: &SolveApp, scope: &str, index: usize) -> Option<(String, Vec<u64>)> {
+    let id = app.session.doc.features.get(index)?.id;
+    let copies = current_model(app)?.feature_copies.get(&id)?;
+    Some((super::copies_key(scope, id), copies.clone()))
+}
+
+/// The rows of a feature's copies, under its row: each a placement row, as with the others.
+#[allow(clippy::too_many_arguments)]
+fn copy_rows(
+    app: &mut SolveApp,
+    rows: &mut Rows<'_>,
+    acts: &mut Actions,
+    path: &[u64],
+    copies: &[u64],
+    depth: usize,
+    cache: &mut super::cache::Cache,
+    window: &mut Window,
+) {
+    window.catch_up(rows.ui());
+    for copy in copies {
+        let mut at = Vec::with_capacity(path.len() + 1);
+        at.extend_from_slice(path);
+        at.push(*copy);
+        super::occurrence_rows(app, rows, &at, depth, acts, cache);
+    }
+    window.catch_up(rows.ui());
 }
 
 /// The Browser's model of the design as it is now: `None` while it is missing or made for
@@ -989,7 +1047,9 @@ mod tests {
                 semantic_content::begin(&mut h.app, ui.ctx());
                 semantic_content::render_scope(&mut h.app, ui, ContentOwner::BROWSER, ContentRequest::Browser { shrink_height: false }, |app, ui| {
                     let mut actions = Actions::default();
-                    present(app, ui, &mut actions, (false, true), |app, panel, actions| rows(app, panel, 0, &[], 0, actions));
+                    present(app, ui, &mut actions, (false, true), |app, panel, actions| {
+                        rows(app, panel, 0, &[], 0, actions, &mut Default::default())
+                    });
                     actions
                 });
                 semantic_content::finalize(&mut h.app, ui.ctx());
@@ -1029,7 +1089,9 @@ mod tests {
                     prepare_model(app);
                     let mut actions = Actions::default();
                     let scrolled = egui::ScrollArea::vertical().max_height(300.0).vertical_scroll_offset(offset).show(ui, |ui| {
-                        present(app, ui, &mut actions, (false, true), |app, panel, actions| rows(app, panel, 0, &[], 0, actions));
+                        present(app, ui, &mut actions, (false, true), |app, panel, actions| {
+                            rows(app, panel, 0, &[], 0, actions, &mut Default::default())
+                        });
                     });
                     height = scrolled.content_size.y;
                     actions

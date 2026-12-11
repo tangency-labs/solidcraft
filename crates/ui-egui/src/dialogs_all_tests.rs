@@ -5289,6 +5289,34 @@ fn a_pattern_opened_on_a_selected_component_patterns_the_component() {
     assert!(commands[0].1.get("as").is_none() && commands[0].1.get("components").is_none());
 }
 
+/// #21316: the Assemble tab's Pattern and Mirror open the Model tab's windows with their objects
+/// locked to Components: a selected body is taken as its placement, there is no Object Type row,
+/// and Pattern offers only the types that place components.
+#[test]
+fn the_assemble_tabs_pattern_and_mirror_take_components_only() {
+    let mut h = Harness::new();
+    let comp = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 4, "body_name": "Base"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let component = vec![Sel::Occurrence { path: vec![h.app.session.doc.occurrence_of(comp).unwrap().id] }];
+    let body = crate::open_meshing::session_world(&h.app.session).bodies.iter().map(|b| Sel::Body { name: b.name.clone() }).next().unwrap();
+    for command in ["component.pattern.rectangular", "component.pattern.circular", "component.mirror"] {
+        h.app.session.selection = vec![body.clone()];
+        h.app.start(command);
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.components_only, "{command}");
+        assert_eq!(d.inputs[0].accept, crate::selection::OCCURRENCES, "{command}");
+        assert_eq!(d.inputs[0].items, component, "{command}");
+        assert!(h.step(&json!({"click": {"handle": "dialog:Object Type"}})).is_err(), "{command} has no Object Type row");
+        if command != "component.mirror" {
+            h.step(&json!({"click": {"handle": "dialog:Type"}})).unwrap();
+            assert!(h.step(&json!({"click": {"handle": "dialog:Type:Path"}})).is_err(), "{command} offers no Path");
+        }
+        h.app.dialog = None;
+    }
+}
+
 /// #22513: Delete offers Bodies and Faces side by side. Modify ▸ Delete with nothing selected opens
 /// it in its Bodies mode (Remove); Faces turns it into Delete Face, which heals the gap, its pick
 /// taking faces; Bodies turns it back. Repeat repeats the mode the dialog is in.
