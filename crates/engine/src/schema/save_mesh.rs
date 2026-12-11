@@ -66,6 +66,10 @@ pub struct SaveMeshKeys {
     /// or `finest`, a chord tolerance of 2e-4, 5e-5 or 1e-5 of each body's size. Default: standard.
     #[serde(default)]
     pub quality: Option<MeshQualityParam>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<super::file::FlatFacesParam>,
     /// 3MF only: `body` is one object per body; `component` is one object for each placed
     /// component with two or more bodies, with those bodies as its parts, so a slicer loads them as
     /// one object with parts (other bodies stay objects of their own). `component` is refused for

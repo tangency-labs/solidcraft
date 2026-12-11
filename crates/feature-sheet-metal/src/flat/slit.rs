@@ -22,6 +22,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::{Anchor, Bend, Rigid2};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
 use solidcraft_kernel::affine::loop_holds;
@@ -74,7 +75,7 @@ const MIN_HALF_SINE: f64 = 1e-3;
 /// wholly outside the panel the slit still parts the flat flanges by its gap-length end.
 #[must_use]
 pub fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
-    ((radius + thickness) * (angle / 2.0).tan() + thickness - offset).max(0.0)
+    ((radius + thickness) * (angle / 2.0).det_tan() + thickness - offset).max(0.0)
 }
 
 /// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
@@ -372,7 +373,7 @@ mod tests {
     /// y = 5.
     fn flange() -> (Anchor, Loop2, Rigid2) {
         let ends = Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::new(1.0, 0.0) };
-        let place = Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, 5.0) };
+        let place = Rigid2::shifted(Vec2::new(0.0, 5.0));
         (ends, rect(0.0, 0.0, 30.0, 20.0), place)
     }
 
@@ -393,7 +394,7 @@ mod tests {
     fn a_tear_slit_is_as_the_application_cut_it() {
         // Off the axes: the same sums, in the order the application made them.
         let (ends, outline, _) = flange();
-        let place = Rigid2 { cos: 0.6, sin: 0.8, shift: Vec2::new(1.25, -3.5) };
+        let place = Rigid2::along_unit(Vec2::new(0.6, 0.8), Vec2::new(1.25, -3.5));
         let (from, to, depth, at) = (Vec2::new(17.0, -9.0), Vec2::new(14.0, -5.0), 0.75, 30.0);
         let n = (to - from).normalized().unwrap();
         let reach = [Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0)].map(|v| place.point(v).dot(n)).into_iter().reduce(f64::max).unwrap();

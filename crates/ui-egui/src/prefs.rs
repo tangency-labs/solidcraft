@@ -2,6 +2,7 @@
 //! restores the opening snapshot, Apply keeps editing, and Defaults affects the current page.
 
 use crate::ui_kit::BackingTooltipExt as _;
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::collections::BTreeMap;
 
@@ -22,6 +23,9 @@ pub fn stored(get: impl Fn(&str) -> Option<String>) -> Option<String> {
     get(STORAGE_KEY)
 }
 
+#[cfg(test)]
+#[path = "prefs_button_job_lists_tests.rs"]
+mod button_job_lists_tests;
 mod design;
 #[macro_use]
 mod fields;
@@ -1152,7 +1156,7 @@ impl SketchExitView {
 /// Whether two cameras look the same way: pans and zooms move a camera without turning it.
 /// Half a degree absorbs rounding in the animation that turned the view to face the sketch.
 fn same_orientation(a: Camera, b: Camera) -> bool {
-    let near = 0.5_f64.to_radians().cos();
+    let near = 0.5_f64.to_radians().det_cos();
     let ((ar, au, ab), (br, bu, bb)) = (a.basis(), b.basis());
     ar.dot(br) > near && au.dot(bu) > near && ab.dot(bb) > near
 }
@@ -1543,7 +1547,7 @@ pub(crate) fn follow_view_fov(app: &mut SolveApp) {
     }
     let old = std::mem::replace(&mut app.prefs_window.drawn_fov, fov);
     if old > 0.0 && old != fov {
-        let k = (old * 0.5).tan() / (fov * 0.5).tan();
+        let k = (old * 0.5).det_tan() / (fov * 0.5).det_tan();
         app.cam.distance *= k;
         if let Some(anim) = &mut app.cam_anim {
             anim.from.distance *= k;
@@ -2660,19 +2664,22 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
+/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
+    use crate::viewport::Hit;
+    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
+        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+        _ => None,
+    })
+}
+
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
 /// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
 /// the view's centre when nothing is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
-    use crate::viewport::Hit;
-    for h in crate::viewport::pick(app, proj, at) {
-        match h {
-            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => {
-                return point;
-            }
-            _ => {}
-        }
+    if let Some(point) = model_point_under(app, proj, at) {
+        return point;
     }
     // Over empty space: the middle of the bodies in view, not of everything shown (#2616).
     if let Some(c) = crate::viewport::in_view_centre(app, proj) {
@@ -2706,7 +2713,7 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
         3 => "³",
         _ => "",
     };
-    let value = v * k.powi(power);
+    let value = v * k.det_powi(power);
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
@@ -2720,7 +2727,7 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
     let (_, unit) = unit_scale(&app.session.doc.units);
     let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
     let (scale, suffix) = unit_scale(secondary);
-    let value = v * scale.powi(power);
+    let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
     let sup = match power {
         2 => "²",
@@ -3424,6 +3431,7 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
         columns.push(ui_kit::Column::new(tr!("ui.3d_mouse_buttons_held"), 2.0).flex());
     }
     let mut shown = Vec::new();
+    let job_lists = ButtonJobLists::default();
     ui_kit::table_fitted(ui, "space_mouse_buttons", &columns, tr!("ui.3d_mouse_buttons_hint"), |ui, table| {
         if !ui_kit::settings_search::suppress_chrome(ui) {
             table.headers(ui, |_, _| false);
@@ -3454,17 +3462,18 @@ fn space_mouse_buttons(app: &mut SolveApp, ui: &mut egui::Ui) {
                 let (mut choice, mut long_choice) = (None, None);
                 let response = table.row(ui, &number.to_string(), false, |row| {
                     row.cell(|ui| ui_kit::text(ui, &name, ui_kit::Text::Cell));
-                    choice = row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, number, false, current.as_ref())));
+                    choice =
+                        row.cell(|ui| ui_kit::named_control(ui, &name, |ui| button_job_picker(app, ui, &job_lists, number, false, current.as_ref())));
                     if has_held {
                         long_choice = row.cell(|ui| {
                             ui_kit::named_control(ui, &long_name, |ui| {
                                 if locked {
-                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, number, true, None))
+                                    ui.add_enabled_ui(false, |ui| button_job_picker(app, ui, &job_lists, number, true, None))
                                         .response
                                         .backing_on_disabled_hover_text(tr!("ui.3d_mouse_buttons_held_modifier"));
                                     None
                                 } else {
-                                    button_job_picker(app, ui, number, true, current_long.as_ref())
+                                    button_job_picker(app, ui, &job_lists, number, true, current_long.as_ref())
                                 }
                             })
                         });
@@ -3597,10 +3606,39 @@ fn picked_label(entries: &[(String, String)], current: &str, fallback: impl FnOn
     entries.iter().find(|(value, _)| value == current).map_or_else(fallback, |(_, label)| label.clone())
 }
 
+/// A button picker's jobs with each job's (value, label), as `button_job_entries` lists them.
+type ButtonJobList = (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>);
+
+#[cfg(test)]
+thread_local! {
+    /// How often a picker's rows were built, and how many pickers were drawn (the tests count both).
+    static BUTTON_JOB_LISTS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static BUTTON_JOB_PICKERS_DRAWN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The pickers' rows for one Buttons table, built on first use and shared by all its pickers: one
+/// list for the press column and one for the held column, instead of one per picker each frame
+/// (#28119). The rows depend only on `long`, on `app`, which the table only reads while it draws,
+/// and on the fixed command list, so each picker gets the very rows it used to build itself.
+#[derive(Default)]
+struct ButtonJobLists {
+    press: std::cell::OnceCell<ButtonJobList>,
+    held: std::cell::OnceCell<ButtonJobList>,
+}
+
+impl ButtonJobLists {
+    fn get(&self, app: &SolveApp, long: bool) -> &ButtonJobList {
+        let cell = if long { &self.held } else { &self.press };
+        cell.get_or_init(|| button_job_entries(app, long))
+    }
+}
+
 /// A button's jobs, in the order its picker offers them (nothing, the 3D mouse settings, the
 /// views, the keys, then any command), with each job's (value, label).
-fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mouse::ButtonJob>>, Vec<(String, String)>) {
+fn button_job_entries(app: &SolveApp, long: bool) -> ButtonJobList {
     use crate::space_mouse::{ButtonJob, ButtonKey};
+    #[cfg(test)]
+    BUTTON_JOB_LISTS_BUILT.with(|built| built.set(built.get() + 1));
     let views = ["home", "fit", "top", "front", "right", "left", "back", "bottom", "iso"].map(|view| ButtonJob::View(view.into()));
     let keys =
         [ButtonKey::Esc, ButtonKey::Shift, ButtonKey::Ctrl, ButtonKey::Alt, ButtonKey::Enter, ButtonKey::Delete, ButtonKey::Tab, ButtonKey::Space]
@@ -3612,25 +3650,34 @@ fn button_job_entries(app: &SolveApp, long: bool) -> (Vec<Option<crate::space_mo
     (jobs, distinct_job_labels(app, entries))
 }
 
-/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`. `Some` with
-/// the new job when one is picked.
+/// The job a picker's chosen `value` names: the first of `jobs` whose `button_job_value` it is,
+/// else `None`.
+fn picked_job(jobs: &[Option<crate::space_mouse::ButtonJob>], value: &str) -> Option<Option<crate::space_mouse::ButtonJob>> {
+    jobs.iter().find(|job| button_job_value(job.as_ref()) == value).cloned()
+}
+
+/// A button's job, chosen in the kit's searchable dropdown from `button_job_entries`, shared
+/// through `lists`. `Some` with the new job when one is picked.
 fn button_job_picker(
     app: &SolveApp,
     ui: &mut egui::Ui,
+    lists: &ButtonJobLists,
     number: u8,
     long: bool,
     current: Option<&crate::space_mouse::ButtonJob>,
 ) -> Option<Option<crate::space_mouse::ButtonJob>> {
-    let (jobs, entries) = button_job_entries(app, long);
+    #[cfg(test)]
+    BUTTON_JOB_PICKERS_DRAWN.with(|drawn| drawn.set(drawn.get() + 1));
+    let (jobs, entries) = lists.get(app, long);
     let options: Vec<_> = entries.iter().map(|(value, label)| ui_kit::SearchOption { value, label, handle: None }).collect();
     let filter_id = egui::Id::unique(("sc_space_mouse_button_filter", number, long));
     let mut filter: String = ui.data_mut(|data| data.get_temp(filter_id).unwrap_or_default());
     let id = if long { format!("sc_space_mouse_button_{number}_long") } else { format!("sc_space_mouse_button_{number}") };
-    let shown = picked_label(&entries, &button_job_value(current), || button_job_label(app, long, current));
+    let shown = picked_label(entries, &button_job_value(current), || button_job_label(app, long, current));
     let chosen = ui_kit::searchable_dropdown(ui, &id, &shown, &mut filter, &options, None, None);
     ui.data_mut(|data| data.insert_temp(filter_id, filter));
     let chosen = chosen?;
-    jobs.into_iter().find(|job| button_job_value(job.as_ref()) == chosen)
+    picked_job(jobs, &chosen)
 }
 
 /// The control channel's `ui.prefs`: `open` (a page name) opens the dialog there, `button`
@@ -4633,6 +4680,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
     if !accepted::wheel_zoom_speed(&p) {
         p.wheel_zoom_speed = Prefs::default().wheel_zoom_speed;
     }
+    if !accepted::look_at_speed(&p) {
+        p.look_at_speed = Prefs::default().look_at_speed;
+    }
     if !accepted::home_fit_size(&p) {
         p.home_fit_size = Prefs::default().home_fit_size;
     }
@@ -4772,6 +4822,12 @@ fn limit_toolbar_tabs(mut p: Prefs) -> Prefs {
 /// Whether `name` is one of the built-in templates of an assembly's drawings (`assembly`) or a part's.
 pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
+}
+
+/// The built-in templates of an assembly's drawings (`assembly`) or a part's, smallest paper first:
+/// the ones Preferences and Apply Drawing Template list.
+pub(crate) fn templates_for(assembly: bool) -> Vec<&'static str> {
+    template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect()
 }
 
 /// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
@@ -4949,13 +5005,15 @@ fn prepare_preferences(
     if !accepted::wheel_zoom_speed(&new) {
         return Err("`wheel_zoom_speed` must be 0.25…4".into());
     }
+    if !accepted::arcball_sensitivity(&new) {
+        return Err("`arcball_sensitivity` must be 0.25…4".into());
+    }
     // Before `migrate`, which puts a template this version doesn't have back to the default.
     for (key, chosen, assembly) in
         [("part_drawing_template", &new.part_drawing_template, false), ("assembly_drawing_template", &new.assembly_drawing_template, true)]
     {
         if !is_new_drawing_template(chosen, assembly) {
-            let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", templates_for(assembly).join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
@@ -4978,6 +5036,10 @@ fn prepare_preferences(
     }
     if !accepted::mass_decimals(&new) {
         return Err(format!("`mass_decimals` must be 0…{}", solidcraft_engine::doc::display_units::MAX_DECIMALS));
+    }
+    // Before `migrate`, which puts a saved speed out of range back to the default.
+    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
+        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     // A saved unit that isn't a mass reads as kilograms (`show_mass`); one asked for is refused.
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
@@ -5095,9 +5157,6 @@ fn prepare_preferences(
     let allowed: Vec<&str> = crate::workspace::choosable_tabs().collect();
     if !once(&new.hidden_toolbar_tabs, &allowed) {
         return Err(format!("`hidden_toolbar_tabs` lists toolbar tabs, each once: {}", allowed.join(", ")));
-    }
-    if !accepted::ui_scale(&new) || !accepted::look_at_speed(&new) {
-        return Err("`ui_scale` must be 0.5…2.5 and `look_at_speed` 0.25…4".into());
     }
     if !accepted::print_face_highlight(&new) {
         return Err("`print_face_highlight` must be 0…1".into());
@@ -5254,6 +5313,18 @@ mod tests {
         match page {
             prefs_window::Page::Host(page) => page,
         }
+    }
+
+    /// The Encryption note wraps inside the window instead of running past its edge (#29070).
+    #[test]
+    fn the_encryption_note_stays_inside_the_preferences_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        super::control(&mut h.app, &serde_json::json!({"open": "Security"})).unwrap();
+        h.frames(5);
+        let window = crate::scenario::rect_of("prefs:window").unwrap();
+        let note = crate::scenario::rect_of("prefs:security:encryption_note").unwrap();
+        assert!(note.left() >= window.left() && note.right() <= window.right(), "{note:?} outside {window:?}");
     }
 
     #[test]
@@ -5991,8 +6062,8 @@ mod tests {
             json!({"open":"Interface/Navigation bar", "navigation_bar":{"slots":["fit","visual_style","selection_mode","display","spin"]}}),
         );
         navbar_click(&mut h, "prefs:navbar:slot:selection_mode");
-        navbar_click(&mut h, "prefs:navbar:shows:1");
-        assert_eq!(h.app.preferences.navigation_bar.menu_display("selection_mode"), MenuDisplay::IconOnly);
+        navbar_click(&mut h, "prefs:navbar:shows:0");
+        assert_eq!(h.app.preferences.navigation_bar.menu_display("selection_mode"), MenuDisplay::IconAndValue);
         navbar_click(&mut h, "prefs:navbar:anchor:0");
         assert_eq!(h.app.preferences.navigation_bar.position, Position::Left);
         assert_eq!(h.app.preferences.navigation_bar.edge, crate::ui_kit::NavigationEdge::Top);
@@ -6531,6 +6602,23 @@ mod tests {
                 output.textures_delta.clear();
             }
         }
+    }
+
+    /// A long checkbox label on the General page wraps inside the page: it takes more than one
+    /// line and stays within the page's width (#29066).
+    #[test]
+    fn a_long_label_on_the_general_page_wraps_inside_the_page() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1000,"height":720}));
+        open_at(&mut h.app, PAGE_GENERAL);
+        h.frames(6);
+        reveal_preference(&mut h, "prefs:cadmpeg_import");
+        let rect = |handle: &str| crate::scenario::rect_of(handle).unwrap();
+        // "Export STEP and IGES with cadmpeg" below it has a label short enough for one line.
+        let (long, short, page) = (rect("prefs:cadmpeg_import"), rect("prefs:cadmpeg_export"), rect("dialog:page_body"));
+        assert!(long.left() >= page.left() && long.right() <= page.right() + 0.5, "the label stays inside the page: {long:?} in {page:?}");
+        assert!(long.height() > short.height() + 1.0, "the label takes a second line: {long:?}, one line is {short:?}");
     }
 
     #[test]
@@ -12686,7 +12774,7 @@ mod tests {
         h.call("ui.start", json!({"command":"construct.plane.offset"}));
         h.step(&json!({"click":{"browser":"Front"}})).unwrap();
         let picked = h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone());
-        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into() }]));
+        assert_eq!(picked, Some(vec![solidcraft_engine::Sel::Plane { name: "XZ".into(), feature: None }]));
         assert!(painted_texts(&mut h).iter().any(|t| t == "Front"), "the chip shows the plane's name");
         h.step(&json!({"widget":"OK"})).unwrap();
         h.frames(2);
@@ -13254,6 +13342,27 @@ mod tests {
         assert!(h.app.preferences.mark_orbit_point);
         h.call("ui.prefs", json!({"mark_orbit_point":false,"button":"apply"}));
         assert!(!h.app.preferences.mark_orbit_point);
+    }
+
+    #[test]
+    fn orbit_around_selection_is_off_by_default_and_can_be_turned_on() {
+        let old: Prefs = serde_json::from_value(json!({"nav":"solidworks"})).unwrap();
+        assert!(!old.orbit_around_selection, "saved preferences from before the option keep the old orbit point");
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_around_selection");
+        assert!(h.app.preferences.orbit_around_selection);
+        h.call("ui.prefs", json!({"button":"apply"}));
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(restored.preferences.orbit_around_selection);
+        assert!(!old.orbit_keep_selection_centre, "Keep the orbit center is off by default");
+        h.call("ui.prefs", json!({"open":"Navigation"}));
+        scroll_to_and_click(&mut h, "prefs:orbit_keep_selection_centre");
+        assert!(h.app.preferences.orbit_keep_selection_centre);
+        h.call("ui.prefs", json!({"button":"defaults"}));
+        assert!(!h.app.preferences.orbit_around_selection);
+        assert!(!h.app.preferences.orbit_keep_selection_centre);
     }
 
     /// An agent's slow commands compute off the window thread unless a person turned that off:
@@ -14823,6 +14932,36 @@ mod tests {
         assert_eq!(migrate(lenient(&json!({"constraint_glyph_scale": 40.0}))).constraint_glyph_scale, 1.0);
     }
 
+    /// A hand-edited view animation speed out of 0.25…4 reads as the default, as the wheel zoom
+    /// speed does, so a view change never takes minutes.
+    #[test]
+    fn a_saved_look_at_speed_out_of_range_reads_as_the_default() {
+        for bad in [0.001, 0.1, 40.0] {
+            assert_eq!(lenient(&json!({"look_at_speed": bad})).look_at_speed, 1.0, "{bad}");
+        }
+        assert_eq!(lenient(&json!({"look_at_speed": 2.5})).look_at_speed, 2.5, "a value in range is kept");
+        // `ui.prefs` still refuses one out of range, and keeps the value it had.
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"look_at_speed": 2.5})).unwrap();
+        for bad in [0.1, 40.0] {
+            assert!(set(&mut app, &json!({"look_at_speed": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.look_at_speed, 2.5, "a refused value changes nothing");
+    }
+
+    /// The Rounded Arcball's speed takes only 0.25…4 through `ui.prefs`, as the wheel zoom speed
+    /// does: a value out of range is refused and changes nothing.
+    #[test]
+    fn arcball_sensitivity_out_of_range_is_refused() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        set(&mut app, &json!({"arcball_sensitivity": 3.0})).unwrap();
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0);
+        for bad in [0.1, 4.5, -1.0, 100.0] {
+            assert!(set(&mut app, &json!({"arcball_sensitivity": bad})).is_err(), "{bad} is refused");
+        }
+        assert_eq!(app.preferences.arcball_sensitivity, 3.0, "a refused value changes nothing");
+    }
+
     #[test]
     fn the_custom_navigator_starts_modeled_and_keeps_themed_once_chosen() {
         // A fresh profile, and a file with no texture.
@@ -15571,6 +15710,7 @@ mod graphics_preset_tests {
 #[cfg(test)]
 mod perspective_fov_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use egui::{Event, Key, Modifiers, PointerButton, pos2};
 
     fn press(h: &mut crate::scenario::Harness, at: egui::Pos2, pressed: bool) {
@@ -15729,7 +15869,7 @@ mod perspective_fov_tests {
         h.app.cam_anim = Some(solidcraft_viewport::CameraAnim::new(h.app.cam, to, h.app.now));
         let from = h.app.cam;
         set(&mut h.app, &json!({"perspective_fov": 1.0})).unwrap();
-        let k = (0.6f64 * 0.5).tan() / 0.5f64.tan();
+        let k = (0.6f64 * 0.5).det_tan() / 0.5f64.det_tan();
         let anim = h.app.cam_anim.as_ref().expect("still animating");
         assert!((anim.to.distance - 300.0 * k).abs() < 1e-9 && (anim.from.distance - from.distance * k).abs() < 1e-9, "{:?}", (anim.from, anim.to));
     }
@@ -16304,6 +16444,7 @@ mod settings_search_tests {
                 ("Orbit around", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:View center"),
                 ("Under the cursor", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Under the cursor"),
                 ("Origin", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around:Origin"),
+                ("Orbit around the selection", crate::prefs::PAGE_NAVIGATION, "prefs:orbit_around_selection"),
                 ("View navigator", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Axes", crate::prefs::PAGE_NAVIGATION, "prefs:navigator:Signed axes"),
                 ("Turn Around button", crate::prefs::PAGE_NAVIGATION, "prefs:navigator_turn_around"),
@@ -16322,8 +16463,9 @@ mod settings_search_tests {
                 h.frames(5);
                 let (_, _, hits) = nav(&h.ctx);
                 let matching: Vec<_> = hits.iter().enumerate().filter(|(_, hit)| hit.page == page).collect();
-                // Axes matches both the navigator's choice and the Turn Around checkbox's label.
-                let expected = if query == "Axes" { 2 } else { 1 };
+                // Axes matches both the navigator's choice and the Turn Around checkbox's label;
+                // Orbit around matches both its choice and the Orbit around the selection checkbox.
+                let expected = if matches!(query, "Axes" | "Orbit around") { 2 } else { 1 };
                 assert_eq!(matching.len(), expected, "{theme}: {query} has the expected indexed settings");
                 let cursor = if query == "Axes" {
                     assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "prefs.navigator_turn_around")));
@@ -16331,6 +16473,13 @@ mod settings_search_tests {
                         .iter()
                         .find(|(_, hit)| hit.label == tr!(h.app, "prefs.navigation.axes_signed"))
                         .expect("the signed-axes choice matches Axes")
+                        .0
+                } else if query == "Orbit around" {
+                    assert!(matching.iter().any(|(_, hit)| hit.label == tr!(h.app, "nav.orbit_around_selection.label")));
+                    matching
+                        .iter()
+                        .find(|(_, hit)| hit.label != tr!(h.app, "nav.orbit_around_selection.label"))
+                        .expect("the Orbit around choice matches Orbit around")
                         .0
                 } else {
                     matching[0].0

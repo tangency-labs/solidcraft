@@ -630,8 +630,9 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub text_to_mm: Option<Point2>,
-    /// A drag: a point the dimension line passes through, as `text_to_mm`. It sets `offset_mm`, or a
-    /// radial one's `text`, which turns with its leader.
+    /// A drag: a point the dimension line passes through, as `text_to_mm` (a baseline set's nearest
+    /// line, or the end of an ordinate set's leaders). It sets `offset_mm`, or a radial one's `text`,
+    /// which turns with its leader.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Point2")]
     pub line_through_mm: Option<Point2>,
@@ -689,7 +690,7 @@ pub enum CandidateResult {
 /// One of a chain's or a set's members as the model has it now.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MemberResult {
-    /// Model millimetres.
+    /// Model millimetres: an ordinate set's negative for a target before its origin.
     pub value: f64,
     pub text: String,
 }
@@ -731,7 +732,7 @@ pub struct DimensionResult {
     /// Why it failed, is lost or is unmeasurable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    /// What it reads: model millimetres, or degrees for an angle; a chain's overall, a set's farthest target.
+    /// What it reads: model millimetres, or degrees for an angle; a chain's overall, how far a set's farthest target is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub value: Option<f64>,
     /// Whether a measured line leaves the view's plane, so the view shows it shorter.

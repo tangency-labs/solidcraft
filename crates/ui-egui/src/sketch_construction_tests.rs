@@ -58,7 +58,7 @@ fn world_axes_are_not_mistaken_for_sketch_axes() {
     h.app.run("sketch.create", json!({"plane":"YZ"})).unwrap();
     for id in ["sketch.construction_line.parallel", "sketch.construction_line.perpendicular", "sketch.construction_line.bisector"] {
         let mut tool = crate::sketch_tools::tool_for(id).unwrap();
-        super::on_click(&mut h.app, &mut tool, &[crate::viewport::Hit::Axis { name: "Y".into() }], None);
+        super::on_click(&mut h.app, &mut tool, &[crate::viewport::Hit::Axis { name: "Y".into(), feature: None }], None);
         assert!(tool.picks.is_empty(), "{id} must not reinterpret a world axis as a local axis");
     }
 }

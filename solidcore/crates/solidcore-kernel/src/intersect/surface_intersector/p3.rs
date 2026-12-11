@@ -1525,8 +1525,11 @@ impl SurfaceIntersector<'_> {
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
-        // previous point)
+        // previous point). Reset `point_type` to `Unknown` before evaluating a freshly
+        // refined point so a reused `next` slot cannot inherit a stale `Singularity`
+        // flag (and frozen tangent) from an earlier trial step.
         let mut next_tsp = self.point(next)?.clone();
+        next_tsp.point_type = IntersectionPointType::Unknown;
         let r =
             self.compute_point_values(k, next_uvs, &mut next_tsp, Some(&prev_tsp), Some(step_size));
         *self.point_mut(next)? = next_tsp.clone();
@@ -2308,8 +2311,10 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         }
     }
 
-    // If we have a start point check for a closed curve situation
-    if let Some(sp) = v.intersector().start_point {
+    // If we have a start point check for a closed curve situation (not upstream: a boundary
+    // start point too)
+    let start_point = v.intersector().start_point;
+    if let Some(sp) = start_point.or_else(|| v.intersector().boundary_start) {
         // Don't check if we are only starting the curve
         if prev1 != Some(sp) {
             let p1 = need_prev()?;
@@ -2320,14 +2325,29 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 .curve_points
                 .get(n.saturating_sub(2))
                 .copied();
+            // Not upstream: a step that lands on the boundary start point is back at it. A
+            // curve that touches the boundary there is clipped to the boundary at the touch, so
+            // its step lands on the point exactly, and the span test leaves a span's ends out.
+            let landed = start_point.is_none() && {
+                let i = v.intersector();
+                let (a, b) = (i.point(sp)?, i.point(next)?);
+                let same_uv = |s: SrfIndex, d: usize| {
+                    let domain = i.uv_domains.get(d).map_or(0.0, Extent2d::max_dimension);
+                    a.uv_pos(s).distance(b.uv_pos(s)) < EFF_ZERO * (1.0 + domain)
+                };
+                a.crv_pos().distance(b.crv_pos()) < tol
+                    && same_uv(SrfIndex::First, 0)
+                    && same_uv(SrfIndex::Second, 1)
+            };
             if prev2 != Some(sp)
-                && is_point_on_tsect_curve(
-                    k,
-                    v.intersector().point(sp)?,
-                    v.intersector().point(p1)?,
-                    v.intersector().point(next)?,
-                    tol,
-                )?
+                && (landed
+                    || is_point_on_tsect_curve(
+                        k,
+                        v.intersector().point(sp)?,
+                        v.intersector().point(p1)?,
+                        v.intersector().point(next)?,
+                        tol,
+                    )?)
             {
                 // Have found loop around
                 update_tsect_point_with(v, k, p1, next, sp)?;

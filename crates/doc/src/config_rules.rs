@@ -424,37 +424,42 @@ impl Document {
 }
 
 impl ConfigRule {
-    pub(super) fn preserve_length_units(&mut self, parameters: &BTreeSet<String>, unit: &str) {
-        if self.length_unit.is_none() {
-            self.length_unit = Some(unit.to_string());
-        }
-        fn annotate(parameter: &str, expression: &mut String, parameters: &BTreeSet<String>, unit: &str) {
-            if parameters.contains(parameter) && expression.trim().parse::<f64>().is_ok() {
+    /// Before the design's unit changes from `unit`: write out the unit each bare number about a
+    /// length is read in. A feature length's number is read in the rule's own `length_unit`
+    /// (`features`), a kept user parameter's in `unit`, the unit it keeps (`kept`).
+    pub(super) fn preserve_length_units(&mut self, features: &BTreeSet<String>, kept: &BTreeSet<String>, unit: &str) {
+        let own = self.length_unit.get_or_insert_with(|| unit.to_string()).clone();
+        let units: BTreeMap<&str, &str> =
+            features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect();
+        fn annotate(parameter: &str, expression: &mut String, unit_of: &BTreeMap<&str, &str>) {
+            if let Some(unit) = unit_of.get(parameter)
+                && expression.trim().parse::<f64>().is_ok()
+            {
                 *expression = format!("{} {unit}", expression.trim());
             }
         }
-        fn walk(condition: &mut RuleCondition, parameters: &BTreeSet<String>, unit: &str) {
+        fn walk(condition: &mut RuleCondition, unit_of: &BTreeMap<&str, &str>) {
             match condition {
-                RuleCondition::Parameter { parameter, expression, .. } => annotate(parameter, expression, parameters, unit),
+                RuleCondition::Parameter { parameter, expression, .. } => annotate(parameter, expression, unit_of),
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        walk(condition, parameters, unit);
+                        walk(condition, unit_of);
                     }
                 }
-                RuleCondition::Not { condition } => walk(condition, parameters, unit),
+                RuleCondition::Not { condition } => walk(condition, unit_of),
                 _ => {}
             }
         }
-        walk(&mut self.condition, parameters, unit);
+        walk(&mut self.condition, &units);
         match &mut self.effect {
-            RuleEffect::DriveParameter { parameter, expression } => annotate(parameter, expression, parameters, unit),
+            RuleEffect::DriveParameter { parameter, expression } => annotate(parameter, expression, &units),
             RuleEffect::ParameterRange { parameter, minimum, maximum } => {
-                annotate(parameter, minimum, parameters, unit);
-                annotate(parameter, maximum, parameters, unit);
+                annotate(parameter, minimum, &units);
+                annotate(parameter, maximum, &units);
             }
             RuleEffect::AllowParameterValues { parameter, expressions } => {
                 for expression in expressions {
-                    annotate(parameter, expression, parameters, unit);
+                    annotate(parameter, expression, &units);
                 }
             }
             _ => {}
