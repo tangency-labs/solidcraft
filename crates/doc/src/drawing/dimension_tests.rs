@@ -219,6 +219,20 @@ fn the_dimensions_rules_are_kept_on_reading() {
     };
     let meet = rule(&linear_id, "a corner is where 2 to 16 named edges meet");
     assert_eq!([edges(0), edges(1), edges(2), edges(16), edges(17)], [meet.clone(), meet.clone(), "read".into(), "read".into(), meet]);
+    // One named edge with `end_of_first` alone: the end of it no other edge reaches (#30320).
+    let alone = |n: usize, centre: bool| {
+        refused(&d, |v| {
+            let b = &mut dim(v, &linear_id)["kind"]["linear"]["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F1:e{i}")).collect::<Vec<_>>());
+            b["end_of_first"] = json!("alone");
+            if centre {
+                b["centre"] = json!(true);
+            }
+        })
+    };
+    let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
+    let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
+    assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);
@@ -1350,4 +1364,18 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         refused(&d, |v| dim(v, &dim_id)["kind"]["linear"]["a"]["extra"] = json!(1)).starts_with("damaged drawing:"),
         "unknown field beside intersection"
     );
+}
+
+/// Where one edge ends alone (#30320): a cone with its apex 20 above its base of radius 10,
+/// revolved about z as a design's cone is. Its apex is the end of the seam alone; every other
+/// end has another edge, and the base circle is closed.
+#[test]
+fn a_cones_apex_is_the_end_of_its_seam_alone() {
+    let cone = cone_solid(10.0, 0.0, 20.0);
+    let alone: Vec<(usize, Vec<Vec3>)> = (0..cone.edge_count())
+        .map(|e| (e, lone_vertices(&cone, &[e]).into_iter().filter_map(|v| cone.vertex_point(v)).collect::<Vec<_>>()))
+        .filter(|(_, ends)| !ends.is_empty())
+        .collect();
+    assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
+    assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
