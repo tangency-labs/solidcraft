@@ -2307,6 +2307,34 @@ fn a_piece_half_way_round_the_axis_is_halved_for_its_arcs() {
     assert!((TAU..TAU + 0.1).contains(&turn), "{turn}");
 }
 
+/// A piece that stops a little short of half a turn (a cubic from angle 0 to π − 1e-9 at radius 1,
+/// as a half-turn piece of a file reads when its end angle is a rounding short): its hull is clear
+/// of the axis by 5e-10 only, less than the tolerance, where the tolerance is every angle. It was
+/// given an arc of its own widened by `tol / r` = 2000 rad, the whole turn, so its edge blocked
+/// every angle of a band's seam ("a band whose other loops leave its seam no angle"). It has no
+/// arc of its own, as a piece that reaches half a turn has none: halved, each part has.
+#[test]
+fn a_piece_within_the_tolerance_of_half_a_turn_is_halved_for_its_arcs() {
+    let frame = seams::Perpendicular::about(Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    let tol = 1e-6;
+    let short = PI - 1e-9;
+    let end = [det::cos(short), det::sin(short), 0.0];
+    assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(end[0], end[1], 0.0)], 0.0).is_some(), "under half a turn");
+    assert!(frame.span(&[Vec3::new(1.0, 0.0, 0.0), Vec3::new(end[0], end[1], 0.0)], tol).is_none(), "within the tolerance of the axis");
+    let piece =
+        BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], points: vec![[1.0, 0.0, 0.0], [1.0, 1.3, 0.0], [-1.0, 1.3, 0.0], end] };
+    let pieces = frame.pieces(&piece, [0.0, 1.0], tol);
+    assert_eq!(pieces.len(), 2, "halved once");
+    let mut turn = 0.0;
+    for p in &pieces {
+        let [a, b] = p.blocked();
+        assert!(b - a < PI, "an arc of {} rad", b - a);
+        turn += b - a;
+    }
+    // The two arcs cover the half turn between them (each a little wider than its part).
+    assert!((short..short + 0.1).contains(&turn), "{turn}");
+}
+
 /// A control point that is not a number gives no arc (the whole turn is blocked), never one
 /// that leaves it out.
 #[test]

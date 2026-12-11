@@ -5082,6 +5082,29 @@ fn a_cylinder_whose_rim_lies_a_little_off_its_wall_keeps_its_wall() {
     assert!(m.volume > low * (1.0 - 1e-6) && m.volume < high * (1.0 + 1e-6), "volume {} outside {low}..{high}", m.volume);
 }
 
+/// `bar_stepped_end_sloped` (tests/step-regressions): a round bar of radius 10 and top at z = 20
+/// whose lower end is two flat cuts meeting along a diameter, one 0.05 mm above the other, each
+/// sloping away from the diameter by 0.05 mm per mm. The wall's lower rim is two half ellipses,
+/// each one rational cubic piece going exactly half way round the axis, and the two short
+/// straight edges of the step. One piece's end angle read a rounding short of half a turn, so it
+/// was not halved: its arc was widened by the tolerance over its hull's distance from the axis,
+/// a rounding, to the whole turn, and the wall, left no angle for its seam, was left out ("a band
+/// whose other loops leave its seam no angle, and no ruling that crosses each of them once"), the
+/// part coming in open. It reads whole, with its closed-form volume.
+#[test]
+fn a_bar_whose_stepped_end_has_sloped_half_turn_spline_rims_keeps_its_wall() {
+    let text = include_str!("../../../../tests/step-regressions/bar_stepped_end_sloped.step");
+    let imp = step_import(text).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!imp.warnings.iter().any(|w| w.contains("left out") || w.contains("not imported") || w.contains("as surfaces")), "{:?}", imp.warnings);
+    assert_eq!(imp.bodies.len(), 1);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert_eq!(m.faces, 5);
+    // The bar down to z = 0, less the half disc of the step, plus the two wedges under the slopes.
+    let (r, step, slope) = (10.0_f64, 0.05, 0.05);
+    let volume = std::f64::consts::PI * r * r * (20.0 - step / 2.0) + 4.0 * slope * r * r * r / 3.0;
+    assert!(rel(m.volume, volume) < 1e-6, "volume {} vs {volume}", m.volume);
+}
+
 /// `cylinder_rim_two_edges_at_spline_seam` (tests/step-regressions): a cylinder of radius 10
 /// about z from z = 0 up to the plane z = 20 + x / 2, whose upper rim (an ellipse, a closed
 /// rational cubic spline) is two edges between two vertices 1.1 µm and 3.3 µm before the
