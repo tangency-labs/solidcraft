@@ -134,6 +134,7 @@ const PROFILE_KEYS: &[&str] = &[
     "sketch_recent_snap",
     "sketch_snap_to_visible_grid",
     "sketch_state_icons",
+    "sketch_state_marks",
     "sketch_tab_always",
     "sketch_tracking_guides",
     "sketch_tracking_points",

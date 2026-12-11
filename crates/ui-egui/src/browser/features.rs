@@ -787,6 +787,14 @@ fn feature_row(
     // A body transfer says what it moves and from where to where (#26732).
     let state_tip = sketch_state.map(crate::sketch_state::SketchState::text).or(transfer_tip);
     let ink = is_sketch.then(|| crate::sketch_state::icon_ink(app, id, sketch_state, &Tokens::get())).flatten();
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    // Scripts and the rename box keep the name alone.
+    let marked = (is_sketch && app.preferences.sketch_state_marks)
+        .then(|| {
+            crate::sketch_state::SketchState::marked(app.session.model.state().sketch(id).map(crate::sketch_state::SketchState::of), true, &label)
+        })
+        .flatten();
+    let shift = marked.as_ref().map_or(0, |shown| shown.len().saturating_sub(label.len()));
     // A cut feature has a dashed outline until Paste moves it.
     let cut = app.cut.features.contains(&id);
     let r = node_row(
@@ -799,11 +807,18 @@ fn feature_row(
             icon,
             icon_ink: ink,
             tip: state_tip.as_deref(),
-            label: &label,
+            label: marked.as_deref().unwrap_or(&label),
+            handle: marked.is_some().then_some(label.as_str()),
             name: true,
             rename: true,
             selected,
-            emphasis: app.tree.search.hits().filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id))).and_then(|h| h.span(&label)),
+            emphasis: app
+                .tree
+                .search
+                .hits()
+                .filter(|h| h.feature_ids(path).is_some_and(|ids| ids.contains(&id)))
+                .and_then(|h| h.span(&label))
+                .map(|span| span.start + shift..span.end + shift),
             dim: dim || (!is_sketch && eye == Some(false)),
             cut,
             action,
@@ -2278,6 +2293,52 @@ mod tests {
 
     fn fold_of(label: &str) -> Option<bool> {
         drawn_rows().into_iter().find(|(l, ..)| l == label).and_then(|(.., open)| open)
+    }
+
+    /// With `sketch_state_marks` on, an under constrained sketch's row reads `(-) Name` in the
+    /// browser's history and in its Sketches folder, as the History's chip does; its handles,
+    /// search and rename keep the name. A fully constrained sketch keeps its name alone.
+    #[test]
+    fn sketch_state_marks_go_before_under_constrained_sketch_names() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Loose"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,15]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance":10,"name":"Pad","body_name":"Plate"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XZ","name":"Empty"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("view.history_layout", json!({"dock":"browser"})).unwrap();
+        h.app.preferences.history_sketches = crate::prefs::HistorySketches::UnderFeature;
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "fold:Pad"}})).unwrap();
+        h.frames(2);
+        assert_eq!(count("Loose"), 1, "marks off: the name alone");
+        assert_eq!(count("(-) Loose"), 0);
+
+        assert!(h.call("ui.prefs", json!({"sketch_state_marks": true}))["error"].is_null());
+        h.frames(3);
+        assert_eq!(count("(-) Loose"), 1, "under constrained: (-) before the name");
+        assert_eq!(count("Loose"), 0);
+        assert_eq!(count("Empty"), 1, "nothing drawn: no mark");
+        assert!(crate::scenario::handle_at("row:Loose").is_some(), "the row's handle keeps the name");
+        let doc = &h.app.session.doc;
+        let state = h
+            .app
+            .session
+            .model
+            .state()
+            .sketches
+            .iter()
+            .find(|ss| doc.feature(ss.feature).is_some_and(|f| f.name == "Loose"))
+            .map(|ss| crate::sketch_state::SketchState::of(ss));
+        assert!(matches!(state, Some(crate::sketch_state::SketchState::Under(_))), "{state:?}");
+        assert_eq!(crate::sketch_state::SketchState::Full.mark(), None);
+        assert_eq!(crate::sketch_state::SketchState::Conflict.mark(), Some("(+)"));
+        assert_eq!(crate::sketch_state::SketchState::marked(state, false, "Loose"), None, "off: no mark");
+
+        h.app.preferences.sketch_state_icons = false;
+        h.frames(2);
+        assert_eq!(count("(-) Loose"), 1, "the marks don't need the state icons");
     }
 
     /// History in the browser: no timeline; with Sketches: Under their feature a sketch sits

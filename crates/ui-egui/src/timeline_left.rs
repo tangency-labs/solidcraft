@@ -1220,6 +1220,8 @@ fn feature_row_body(
     let dragged = matches!(&rows.drag, Some(Drag::Items(items)) if items.features.contains(&id)
         || (row_kind == RowKind::Nested && plan.host(id).is_some_and(|host| items.features.contains(&host))));
     let display_name = crate::i18n::tr_name(name);
+    // With marks on (Preferences › Sketch), a sketch's name follows its state's mark: (-) or (+).
+    let display_name = matches!(kind, TimelineKind::Sketch).then(|| rows.sketch_states.marked(id, &display_name)).flatten().unwrap_or(display_name);
     crate::ui_kit::HistoryChip {
         icon,
         name: &display_name,
