@@ -586,6 +586,14 @@ fn reach(s: &Seg2) -> f64 {
         Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
         Seg2::Cubic { p0, p1, p2, p3 } => dist(p0, p1) + dist(p1, p2) + dist(p2, p3),
         Seg2::Conic { a, apex, b, .. } => dist(a, apex) + dist(apex, b),
+        Seg2::Bezier { n, p } => p
+            .windows(2)
+            .take(usize::from(n))
+            .map(|w| match *w {
+                [a, b] => dist(a, b),
+                _ => 0.0,
+            })
+            .sum(),
     }
 }
 
