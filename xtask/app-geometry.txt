@@ -22,6 +22,14 @@ apps/solidcraft-cli/src/recipe.rs:helix_path atan2=2,hypot=1
 apps/solidcraft/src/winit_pointers.rs:WinitPointers::note normalized=1
 crates/cadmpeg/src/export_textures.rs:coordinates components=5
 crates/cadmpeg/src/usd_meshes.rs:Reader::body_meshes triangles=2
+crates/cam/src/adaptive/entry.rs:boundary_point normalized=1
+crates/cam/src/adaptive/entry.rs:centroid components=5
+crates/cam/src/adaptive/entry.rs:pole components=4,dot=1,normalized=1
+crates/cam/src/adaptive/mod.rs:Planner::loop_at normalized=1
+crates/cam/src/adaptive/mod.rs:shifted components=2
+crates/cam/src/adaptive/mod.rs:start_near_stable components=2
+crates/cam/src/engagement.rs:engagement components=3
+crates/cam/src/engagement.rs:line_angles dot=1
 crates/cam/src/gcode.rs:Writer::arc components=4
 crates/cam/src/ops.rs:corner_spur normalized=1
 crates/cam/src/ops.rs:face components=2
@@ -33,6 +41,9 @@ crates/cam/src/piece.rs:Piece::intersections cross=3
 crates/cam/src/piece.rs:Piece::tangent_at normalized=1
 crates/cam/src/piece.rs:line_circle cross=1,dot=1
 crates/cam/src/piece.rs:turn atan2=1,cross=1,dot=1
+crates/cam/src/region.rs:classify dot=1
+crates/cam/src/region.rs:crossings components=6
+crates/cam/src/region.rs:param_on dot=1
 crates/cam/src/sim.rs:HeightField::block components=2
 crates/cam/src/sim.rs:HeightField::range components=4
 crates/cam/src/sim.rs:simulate components=2,dot=1
