@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use serde_json::json;
@@ -458,7 +459,7 @@ fn text_past_the_grids_pieces_is_refused() {
     let ring: Vec<Vec2> = (0..text::MAX_GLYPH_PIECES)
         .map(|i| {
             let a = i as f64 * TAU / text::MAX_GLYPH_PIECES as f64;
-            p(250.0 + 250.0 * a.cos(), 350.0 + 250.0 * a.sin())
+            p(250.0 + 250.0 * a.det_cos(), 350.0 + 250.0 * a.det_sin())
         })
         .collect();
     font.glyphs.insert(1, text::FontGlyph { advance: 600, outline: vec![Loop2::polygon(&ring)] });
@@ -552,7 +553,7 @@ fn slivers_and_radii_are_in_the_grids_own_steps() {
 }
 
 fn picture(x0: f64, y0: f64, x1: f64, y1: f64, opacity: f64) -> Item {
-    Item::Picture(Picture { source: 9, rect: Aabb2 { min: p(x0, y0), max: p(x1, y1) }, opacity })
+    Item::Picture(Picture { source: 9, rect: Aabb2 { min: p(x0, y0), max: p(x1, y1) }, opacity, clip: None })
 }
 
 /// A picture is its rectangle, the name of its pixels and its opacity, read and written as such.
@@ -600,7 +601,7 @@ fn a_pictures_rectangle_has_area_within_the_bound_and_its_opacity_is_above_0_and
     ] {
         assert_eq!(sheet(vec![picture(x0, y0, x1, y1, 1.0)]).validate(), Err(RECTANGLE), "{x0} {y0} {x1} {y1}");
     }
-    assert_eq!(sheet(vec![Item::Picture(Picture { source: 1, rect: Aabb2::EMPTY, opacity: 1.0 })]).validate(), Err(RECTANGLE));
+    assert_eq!(sheet(vec![Item::Picture(Picture { source: 1, rect: Aabb2::EMPTY, opacity: 1.0, clip: None })]).validate(), Err(RECTANGLE));
     for opacity in [0.0, -0.0, -0.5, 1f64.next_up(), 2.0, f64::NAN, f64::INFINITY] {
         assert_eq!(sheet(vec![picture(10.0, 10.0, 20.0, 20.0, opacity)]).validate(), Err(OPACITY), "{opacity}");
     }
@@ -610,6 +611,19 @@ fn a_pictures_rectangle_has_area_within_the_bound_and_its_opacity_is_above_0_and
     let mut over = group;
     over.items.push(picture(10.0, 10.0, 20.0, 20.0, 1.0));
     assert_eq!(Scene::new(p(420.0, 297.0), vec![over]).validate(), Err(Invalid("more than 100,000 groups, items, loops and pieces")));
+}
+
+/// A picture's own clip, a detail view's window (#25425), is read and written with it, and checked
+/// as the scene's clips are.
+#[test]
+fn a_pictures_own_clip_is_read_written_and_checked() {
+    let rect = Aabb2 { min: p(20.0, 20.0), max: p(30.0, 30.0) };
+    let cut = |clip: Clip| sheet(vec![Item::Picture(Picture { source: 9, rect, opacity: 1.0, clip: Some(clip) })]);
+    let scene = cut(Clip::Circle { center: p(25.0, 25.0), radius: 2.0 });
+    let value = serde_json::to_value(&scene).unwrap();
+    assert_eq!(value["groups"][0]["items"][0]["clip"], json!({"circle": {"center": [25.0, 25.0], "radius": 2.0}}));
+    assert_eq!(serde_json::from_value::<Scene>(value).unwrap(), scene);
+    assert!(cut(Clip::Rect { min: p(30.0, 30.0), max: p(20.0, 20.0) }).validate().is_err());
 }
 
 fn dashed(path: Vec<Seg2>, closed: bool, lengths_mm: &[f64], phase_mm: f64) -> Scene {
@@ -648,7 +662,7 @@ fn a_dash_pattern_is_an_even_2_to_12_lengths_with_its_phase_inside_it() {
 #[test]
 fn a_dashed_line_needs_at_most_a_million_dashes() {
     const TOO_MANY: Invalid = Invalid("a dashed line needs at most 1,000,000 dashes");
-    let half = 2f64.powi(-14);
+    let half = 2f64.det_powi(-14);
     let along = |x: f64, lengths: &[f64]| dashed(vec![line(p(0.0, 0.0), p(x, 0.0))], false, lengths, 0.0).validate();
     along(122.0703125, &[half, half]).unwrap();
     assert_eq!(along(122.0703125f64.next_up(), &[half, half]), Err(TOO_MANY));

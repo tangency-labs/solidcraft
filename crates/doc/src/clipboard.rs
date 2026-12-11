@@ -382,13 +382,7 @@ fn remap_occurrence_path(path: &mut Vec<u64>, placements: Option<&ClonePlacement
     Ok(())
 }
 
-pub(crate) fn remap_link(
-    source: &mut solidcraft_sketch::LinkSource,
-    ids: &BTreeMap<u64, u64>,
-    names: &BTreeMap<String, String>,
-    bodies: &BTreeMap<String, String>,
-    depth: usize,
-) {
+pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>, depth: usize) {
     use solidcraft_sketch::LinkSource;
     if depth > 64 {
         return;
@@ -412,16 +406,20 @@ pub(crate) fn remap_link(
             mapped_name(body, bodies);
         }
         LinkSource::Intersection { a, b } => {
-            remap_link(a, ids, names, bodies, depth + 1);
-            remap_link(b, ids, names, bodies, depth + 1);
+            remap_link(a, ids, bodies, depth + 1);
+            remap_link(b, ids, bodies, depth + 1);
         }
         LinkSource::FaceOffset { body, from, .. } => {
             mapped_name(body, bodies);
-            remap_link(from, ids, names, bodies, depth + 1);
+            remap_link(from, ids, bodies, depth + 1);
         }
-        LinkSource::Plane { name } | LinkSource::ConstructionPoint { name } => mapped_name(name, names),
-        // A construction axis, by name (#9324); the origin axes are no feature's.
-        LinkSource::Axis { name } if !matches!(name.as_str(), "X" | "Y" | "Z") => mapped_name(name, names),
+        // A construction point, axis or plane, by id (#28953). Origin axes and planes and a
+        // component origin's datum keys are no feature's.
+        LinkSource::ConstructionPoint { feature } | LinkSource::ConstructionAxis { feature } | LinkSource::ConstructionPlane { feature } => {
+            if let Some(new) = ids.get(feature) {
+                *feature = *new;
+            }
+        }
         _ => {}
     }
 }
@@ -582,8 +580,18 @@ impl crate::Feature {
                         parameters.iter().filter(|(old, _)| old.as_str() != variable).map(|(o, n)| (o.clone(), n.clone())).collect();
                     *e = clone_expression(e, &others);
                 }
+                // A 3D constraint held to a construction plane holds the copy's (#28953); one held
+                // to a face, the copy's face, by its body and its face's name together.
+                for constraint in &mut sketch.wire_constraints {
+                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut() {
+                        remap_link(&mut plane.source, ids, bodies, 0);
+                        if let Some(n) = plane.face_name.as_mut() {
+                            *n = remap_topology(n, ids, bodies);
+                        }
+                    }
+                }
                 for link in &mut sketch.links {
-                    remap_link(&mut link.source, ids, names, bodies, 0);
+                    remap_link(&mut link.source, ids, bodies, 0);
                     for pin in &mut link.sketch_placements {
                         if let Some(id) = ids.get(&pin.sketch) {
                             pin.sketch = *id;
@@ -675,6 +683,22 @@ impl crate::Feature {
             }
             K::CapturePosition { moves, joints } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
+                    // A move's inputs are named in the order of the moves: the names of a move
+                    // left out (a placement outside the copy) go with it.
+                    let mut dropped = Vec::new();
+                    let mut start = 0;
+                    for m in moves.iter() {
+                        let count = K::CapturePosition { moves: vec![m.clone()], joints: Vec::new() }.inputs().len();
+                        if !clone.occurrences.contains_key(&m.occurrence) {
+                            dropped.push(start..start + count);
+                        }
+                        start += count;
+                    }
+                    if !dropped.is_empty() {
+                        let names = std::mem::take(&mut self.param_names);
+                        self.param_names =
+                            names.into_iter().enumerate().filter(|(k, _)| !dropped.iter().any(|r| r.contains(k))).map(|(_, n)| n).collect();
+                    }
                     moves.retain(|m| clone.occurrences.contains_key(&m.occurrence));
                     for m in moves {
                         if let Some(&mapped) = clone.occurrences.get(&m.occurrence) {
@@ -694,6 +718,32 @@ impl crate::Feature {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl crate::FeatureKind {
+    /// Point a pasted feature's picks at what the same paste copied: sketch points, curves and
+    /// planes by the copied sketch's id, faces and edges by their names on the copied bodies, as
+    /// a copy into a new component does. A pick of something the paste left behind stays on it.
+    /// A plane with an exact face attachment and a placed edge are left out: paste maps those
+    /// itself (`AnchorPaste`, a Coil's axis), and a second mapping would carry a copy's name on
+    /// to the copy of a body that had that name (`X` -> `X (2)` -> `X (2)(2)`).
+    pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+        use crate::feature_geometry::Geo;
+        use crate::walk::Walk;
+        let mut result = Ok(());
+        self.walk_geometry_mut(&mut |g| {
+            if result.is_ok() {
+                result = match g {
+                    Geo::Construct(crate::construct::GeoRef::PlacedEdge { .. }) => Ok(()),
+                    Geo::Plane(p) if crate::face_anchor::plane_face_anchor(p).is_some() => Ok(()),
+                    Geo::Construct(r) => remap_geo(r, ids, bodies, 0, PlacementRemap::InPlace),
+                    Geo::Plane(p) => remap_plane(p, ids, bodies, 0, PlacementRemap::InPlace),
+                    _ => Ok(()),
+                };
+            }
+        });
+        result
     }
 }
 
@@ -840,25 +890,24 @@ mod clone_tests {
     }
 
     #[test]
-    fn construction_feature_names_are_remapped_only_once_when_copied() {
+    fn construction_feature_ids_are_remapped_only_once_when_copied() {
         use serde_json::json;
 
-        let names = BTreeMap::from([("Old".into(), "New".into()), ("New".into(), "Wrong".into())]);
-        // Construction plane references are keyed by id (#1134): a copy remap moves the id map,
-        // not this one; the axis and point names below are what a rename and a copy rewrite.
+        // Construction references are keyed by id (#1134, #28953): a copy maps each once.
+        let ids = BTreeMap::from([(5, 6), (6, 9)]);
         let origin = json!({"type": "plane", "plane": {"type": "construction", "feature": 7}});
         for kind in [
-            json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "name": "Old"}, "b": {"type": "point", "p": [1, 2, 3]}}}),
-            json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "name": "Old"}, "plane": origin}}),
-            json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "name": "Old"}}}),
+            json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "feature": 5}, "b": {"type": "point", "p": [1, 2, 3]}}}),
+            json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "feature": 5}, "plane": origin}}),
+            json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "feature": 5}}}),
         ] {
             let mut value = kind;
             value["id"] = json!(1);
             value["name"] = json!("Copy");
             let mut feature: crate::Feature = serde_json::from_value(value).unwrap();
             let before = serde_json::to_string(&feature).unwrap();
-            feature.remap_clone(&BTreeMap::new(), &names, &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
-            assert_eq!(serde_json::to_string(&feature).unwrap(), before.replace("\"Old\"", "\"New\""));
+            feature.remap_clone(&ids, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(), None).unwrap();
+            assert_eq!(serde_json::to_string(&feature).unwrap(), before.replace("\"feature\":5", "\"feature\":6"));
         }
     }
 

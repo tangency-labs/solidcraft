@@ -808,6 +808,7 @@ fn state() -> FilletExecutive<Handle> {
         self_intersection_handler: None,
         mark_corner_patches: false,
         cliff_overflow: false,
+        end_runs: Vec::new(),
         continued_cliffs: BTreeMap::new(),
         open_ends: Vec::new(),
         overflow_first: false,
@@ -823,6 +824,7 @@ fn state() -> FilletExecutive<Handle> {
         fit_radius: -1.0,
         fit_edge: None,
         fit_kind: FitKind::Radius,
+        fit_open_limit: -1.0,
         fit_setback: -1.0,
         rollover_adjusting: false,
     }

@@ -36,6 +36,17 @@ pub fn tab_name(tab: &str) -> String {
 
 pub const TABS: &[&str] = &["MODEL", "SURFACE", "ASSEMBLE", "INSERT", "INSPECT", "ANNOTATE", "MANAGE", "VIEW"];
 
+/// The contextual tab Assemble mode opens while it runs, as a sketch opens SKETCH.
+pub const ASSEMBLE_MODE_TAB: &str = "ASSEMBLE MODE";
+
+/// The ribbon context Assemble mode holds while its tab is up ([`sync_context`]).
+const ASSEMBLE_CONTEXT: &str = "assemble";
+
+/// Whether Assemble mode is open in the design shown, so its tab is up.
+pub(crate) fn assemble_mode_tab(app: &crate::SolveApp) -> bool {
+    app.session.assembling() && focused_sketch(app).is_none()
+}
+
 pub const DRAWING_TABS: &[&str] = &["DRAWING LAYOUT", "DRAWING ANNOTATE", "DRAWING PARTS", "DRAWING REVIEW"];
 
 pub fn drawing_tab(tab: &str) -> bool {
@@ -120,7 +131,7 @@ pub(crate) fn tool_receives_input(app: &crate::SolveApp) -> bool {
 
 pub(crate) fn remember_view(app: &mut crate::SolveApp, view: u64) {
     if app.preferences.workspace_follows_view {
-        app.view_ribbons.insert((app.session.uid, view), (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.sketch_return_tab.clone()));
+        app.view_ribbons.insert((app.session.uid, view), (app.ui.tab.clone(), app.ui.ribbon_context.clone(), app.ui.mode_return_tab.clone()));
     }
 }
 
@@ -152,11 +163,11 @@ pub(crate) fn apply_focused_view(app: &mut crate::SolveApp, view: &solidcraft_vi
     }) {
         app.ui.tab = tab;
         app.ui.ribbon_context = context;
-        app.ui.sketch_return_tab = back;
+        app.ui.mode_return_tab = back;
     } else if current_workspace != home {
         app.ui.tab = home.into();
         app.ui.ribbon_context = None;
-        app.ui.sketch_return_tab = None;
+        app.ui.mode_return_tab = None;
     }
     crate::drawing_workspace::swap_selection(app);
     sync_history(app);
@@ -379,6 +390,7 @@ pub const TAB_ACCENTS: TabTable = TabTable::new(&[
     tab_style("SHEET METAL", AccentRamp::Sheet, None),
     tab_style("WELDMENTS", AccentRamp::Main, None),
     tab_style("ASSEMBLE", AccentRamp::Main, None),
+    tab_style(ASSEMBLE_MODE_TAB, AccentRamp::Main, None),
     tab_style("INSERT", AccentRamp::Main, None),
     tab_style("INSPECT", AccentRamp::Main, None),
     tab_style("ANNOTATE", AccentRamp::Main, None),
@@ -683,8 +695,16 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
 /// Offset Curve has no dialog yet to pick its face, source and distance, so a ribbon button could
-/// only fail; it goes on the ribbon with its dialog. [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "surface.offset_curve", "view.toolbar_reset_all"];
+/// only fail; it goes on the ribbon with its dialog. The bulk fit and explicit-knot spline
+/// commands also need data the Sketch tools cannot collect. [`destination`] gives none of these a place.
+pub const AGENT_ONLY: &[&str] = &[
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "surface.offset_curve",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -828,8 +848,8 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["mesh.reduce", "mesh.convert", "mesh.section_stack", "file.insert_mesh", "file.save_mesh"],
     },
-    // Assemble mode (#28099): drag parts into place, and spin free ones, until Finish.
-    Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 2, ids: &["assemble.begin", "assemble.finish"] },
+    // Assemble mode (#28099): Start opens its own tab, as Create Sketch opens SKETCH.
+    Section { tab: "ASSEMBLE", panel: "ASSEMBLE MODE", promoted: 1, ids: &["assemble.begin"] },
     Section {
         tab: "ASSEMBLE",
         panel: "COMPONENTS",
@@ -872,11 +892,31 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["contact.enable_sets", "contact.check", "contact.enable_all", "contact.disable_all", "contact.create", "contact.edit", "contact.list"],
     },
+    // The tab Assemble mode opens while it runs, as SKETCH opens for a sketch: the tools that
+    // put parts together, and Finish and Cancel pinned at the right as on SKETCH. After the
+    // ASSEMBLE sections, so every command keeps its home there.
+    Section {
+        tab: ASSEMBLE_MODE_TAB,
+        panel: "JOINTS",
+        promoted: 3,
+        ids: &["joint.create", "joint.rigid_group", "joint.as_built", "assembly.constraint.create"],
+    },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "POSITION", promoted: 2, ids: &["occurrence.ground", "occurrence.move"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "MOTION", promoted: 2, ids: &["explode.create", "joint.drive"] },
+    Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
     Section {
         tab: "INSERT",
         panel: "FILES",
         promoted: 3,
-        ids: &["file.insert_step", "file.insert_mesh", "pointcloud.insert", "component.insert_design", "file.save_mesh", "file.send_to_slicer"],
+        ids: &[
+            "file.insert_step",
+            "file.insert_mesh",
+            "pointcloud.insert",
+            "component.insert_design",
+            "file.save_mesh",
+            "file.send_to_slicer",
+            "file.send_to_app",
+        ],
     },
     Section { tab: "INSERT", panel: "IMAGES", promoted: 3, ids: &["canvas.insert", "canvas.decal", "canvas.edit"] },
     Section { tab: "INSERT", panel: "2D", promoted: 2, ids: &["sketch.insert_dxf", "sketch.insert_svg", "sketch.insert_airfoil"] },
@@ -1169,6 +1209,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("annotation.plane.add", "Plane"),
     ("appearance.assign", "Appearance"),
     ("assemble.begin", "Start"),
+    ("assemble.cancel", "Cancel"),
     ("assemble.finish", "Finish"),
     ("component.activate.parent", "Parent"),
     ("component.capture_position", "Capture Pos."),
@@ -1204,6 +1245,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("drawing.view.flat_pattern", "Flat Pattern"),
     ("drawing.view.section.planned", "Section View"),
     ("document.units", "Units"),
+    ("explode.create", "Explode"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
@@ -1528,6 +1570,9 @@ pub fn visible_tabs(app: &crate::SolveApp) -> Vec<&'static str> {
     } else if focused_sketch(app).is_some() {
         tabs.push("SKETCH");
     }
+    if assemble_mode_tab(app) {
+        tabs.push(ASSEMBLE_MODE_TAB);
+    }
     tabs.extend(SPECIALTY_TABS.iter().map(|o| o.tab).filter(|tab| tab_turned_on(app, tab)));
     tabs
 }
@@ -1567,12 +1612,12 @@ pub fn sync_context(app: &mut crate::SolveApp) {
             .map(|entry| format!("sheet_sketch:{}:{}", entry.drawing, entry.sketch));
         if let Some(context) = context {
             if app.ui.ribbon_context.as_deref() != Some(context.as_str()) {
-                app.ui.sketch_return_tab = Some(if drawing_tab(&app.ui.tab) { app.ui.tab.clone() } else { "DRAWING LAYOUT".into() });
+                app.ui.mode_return_tab = Some(if drawing_tab(&app.ui.tab) { app.ui.tab.clone() } else { "DRAWING LAYOUT".into() });
                 app.ui.tab = "SKETCH".into();
                 app.ui.ribbon_context = Some(context);
             }
         } else if app.ui.ribbon_context.as_deref().is_some_and(|context| context.starts_with("sheet_sketch:")) {
-            app.ui.tab = app.ui.sketch_return_tab.take().filter(|tab| drawing_tab(tab)).unwrap_or_else(|| "DRAWING LAYOUT".into());
+            app.ui.tab = app.ui.mode_return_tab.take().filter(|tab| drawing_tab(tab)).unwrap_or_else(|| "DRAWING LAYOUT".into());
             app.ui.ribbon_context = None;
         }
         sync_history(app);
@@ -1583,18 +1628,21 @@ pub fn sync_context(app: &mut crate::SolveApp) {
     }
     let context = focused_sketch(app)
         .map(|id| format!("sketch:{id}"))
+        .or_else(|| assemble_mode_tab(app).then(|| ASSEMBLE_CONTEXT.to_string()))
         .or_else(|| sheet_body(app).map(|body| format!("sheet:{body}")))
         .or_else(|| frame_body(app).map(|body| format!("frame:{body}")));
     if app.ui.ribbon_context != context {
-        let was_sketch = app.ui.ribbon_context.as_deref().is_some_and(|c| c.starts_with("sketch:"));
-        let back = if focused_sketch(app).is_some() {
-            // Remember the tab the sketch was started from (#3250).
-            if !was_sketch && app.ui.tab != "SKETCH" {
-                app.ui.sketch_return_tab = Some(app.ui.tab.clone());
+        // A sketch and Assemble mode each open their own tab, and leaving goes back to the tab
+        // the mode was started from (#3250). One mode follows another without changing it.
+        let mode = |c: Option<&str>| c.is_some_and(|c| c.starts_with("sketch:") || c == ASSEMBLE_CONTEXT);
+        let was_mode = mode(app.ui.ribbon_context.as_deref());
+        let back = if mode(context.as_deref()) {
+            if !was_mode && !matches!(app.ui.tab.as_str(), "SKETCH" | ASSEMBLE_MODE_TAB) {
+                app.ui.mode_return_tab = Some(app.ui.tab.clone());
             }
             None
-        } else if was_sketch {
-            app.ui.sketch_return_tab.take()
+        } else if was_mode {
+            app.ui.mode_return_tab.take()
         } else {
             None
         };
@@ -1602,7 +1650,9 @@ pub fn sync_context(app: &mut crate::SolveApp) {
             // The 3D Brush's own ink sketch keeps the Annotate tab it is on (owner 2026-12-07: the
             // brush moves out of sketch); its panel has Done, and Esc finishes it.
             if brush_on_annotate(app) { "ANNOTATE" } else { "SKETCH" }
-        } else if let Some(back) = back.as_deref().filter(|t| *t != "SKETCH" && visible_tabs(app).contains(t)) {
+        } else if context.as_deref() == Some(ASSEMBLE_CONTEXT) {
+            ASSEMBLE_MODE_TAB
+        } else if let Some(back) = back.as_deref().filter(|t| !matches!(*t, "SKETCH" | ASSEMBLE_MODE_TAB) && visible_tabs(app).contains(t)) {
             // Finishing a sketch goes back to the tab it came from (#3250).
             visible_tabs(app).into_iter().find(|t| t == &back).unwrap_or_else(|| home_tab(app))
         } else if context.as_deref().is_some_and(|c| c.starts_with("frame:")) {
@@ -2244,7 +2294,7 @@ mod tests {
         type Slots = fn(&Tokens) -> [egui::Color32; 3];
         let main: Slots = |t| [t.accent, t.selected_ink, t.accent_soft];
         let render: Slots = |t| [t.render_fill, t.render_ink, t.render_soft];
-        let tabs: [(&str, Slots, Option<&str>); 17] = [
+        let tabs: [(&str, Slots, Option<&str>); 18] = [
             ("MODEL", main, None),
             ("SKETCH", |t| [t.sketch_accent, t.sketch_ink, t.sketch_soft], Some("sketch")),
             ("SURFACE", |t| [t.surface_fill, t.surface_ink, t.surface_soft], Some("surface")),
@@ -2253,6 +2303,7 @@ mod tests {
             ("SHEET METAL", |t| [t.sheet_fill, t.sheet_ink, t.sheet_soft], None),
             ("WELDMENTS", main, None),
             ("ASSEMBLE", main, None),
+            (ASSEMBLE_MODE_TAB, main, None),
             ("INSERT", main, None),
             ("INSPECT", main, None),
             ("ANNOTATE", main, None),

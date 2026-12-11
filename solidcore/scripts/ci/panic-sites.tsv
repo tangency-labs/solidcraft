@@ -101,6 +101,7 @@ crates/solidcore-step/src/write/topology.rs	signed_area	int-rem	1	proven	(i + 1)
 crates/solidcore-step/src/write/topology.rs	surface	with_capacity	1	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write/topology.rs	surface	with_capacity	2	proven	Vec::with_capacity(homogeneous.len())	the length of a collection already in memory
 crates/solidcore-step/src/write.rs	RealText::write_str	copy_from_slice	1	proven	copy_from_slice(s.as_bytes())	slot is bytes.get_mut(self.len..end) with end = self.len + s.len(), so the slice lengths match
+crates/solidcore-step/src/write.rs	Writer::end_shared	String::truncate	1	proven	truncate(line)	line is the text's length when the line was started, the text only added to since, so it is at most the length and on a character boundary
 crates/solidcore-step/src/write.rs	real	with_capacity	1	proven	String::with_capacity(REAL_MAX)	REAL_MAX is the constant 32
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	with_capacity	1	proven	Vec::with_capacity(n)	n = contacts.len(), an in-memory collection
@@ -632,9 +633,9 @@ crates/solidcore-kernel/src/heal/heal_data/p3.rs	HealData::fix_coin_vertices	int
 crates/solidcore-kernel/src/heal/stitch/p1.rs	sort_by_param	Vec::insert	1	proven	insert(0, ii)	index 0 is never past the end
 crates/solidcore-kernel/src/heal/stitch/p1.rs	sort_by_param	Vec::insert	2	proven	insert(lmax, ii)	returns Err when lmax > sorted.len()
 crates/solidcore-kernel/src/heal/stitch/p1.rs	sort_by_param	int-div	1	proven	(lmin + lmax) / 2	constant non-zero divisor
-crates/solidcore-kernel/src/hlr.rs	context	Ord::clamp	1	proven	clamp(1, MAX_THREADS)	constant bounds, 1 <= MAX_THREADS
-crates/solidcore-kernel/src/hlr/curve.rs	on_both_surfaces	step_by	1	proven	step_by(stride)	stride is at least 1: (samples.len() / MAX_SAMPLES).max(1) just above
-crates/solidcore-kernel/src/hlr/surface.rs	sampled_box	chunks	1	proven	chunks(FORM_STEPS + 1)	constant non-zero size
+crates/solidcore-hlr/src/hlr.rs	context	Ord::clamp	1	proven	clamp(1, MAX_THREADS)	constant bounds, 1 <= MAX_THREADS
+crates/solidcore-hlr/src/hlr/curve.rs	on_both_surfaces	step_by	1	proven	step_by(stride)	stride is at least 1: (samples.len() / MAX_SAMPLES).max(1) just above
+crates/solidcore-hlr/src/hlr/surface.rs	sampled_box	chunks	1	proven	chunks(FORM_STEPS + 1)	constant non-zero size
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	1	proven	copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z, 1.0])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	2	proven	copy_from_slice(&[a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage
 crates/solidcore-kernel/src/intersect/adv_surface_intersector.rs	AdvSurfaceIntersector::local_solve	copy_from_slice	3	proven	copy_from_slice(&[mn.x, mn.y, mn.z, mx.x, mx.y, mx.z])	destination prefix and source array have identical literal lengths in fixed MAX_PARAMS = 10 storage

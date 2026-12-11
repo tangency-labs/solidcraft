@@ -308,6 +308,11 @@ pub(crate) fn forget_found(app: &mut SolveApp) {
     app.tree.found = None;
 }
 
+/// The design the tree was last read from is let go of: the tree reads the one shown again.
+pub(crate) fn forget_model(app: &mut SolveApp) {
+    app.tree.model = None;
+}
+
 /// The placement a body (by its world name) is in: its component, its name in that component and
 /// the placement's path. One look through the placements.
 fn body_placement(app: &SolveApp, body: &str) -> Option<(u64, String, Vec<u64>)> {
@@ -771,6 +776,27 @@ pub fn toggle_group_contents(app: &mut SolveApp, id: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/g{id}")], "contents": true, "visible": show }));
 }
 
+/// Whether a component's Sketches folder, its groups and every sketch it lists all show. If they
+/// do, Alt-click on the folder's eye and the folder's menu hide them all. If not, they show them
+/// all (#29117).
+pub(crate) fn sketches_folder_shown(app: &SolveApp, component: u64, scope: &str) -> bool {
+    let doc = &app.session.doc;
+    !app.session.folder_hidden(&format!("{scope}/sketches"))
+        && doc
+            .browser_groups
+            .iter()
+            .filter(|g| g.component == component && g.folder == "sketches")
+            .all(|g| !app.session.folder_hidden(&format!("{scope}/g{}", g.id)))
+        && model_feature_indices(app, component, true).into_iter().filter_map(|i| doc.features.get(i)).all(|f| sketch_visible(app, f.id))
+}
+
+/// Show every sketch in a Sketches folder, or hide them all when all of them show, as one undo
+/// step (#29117).
+pub fn toggle_sketches_folder(app: &mut SolveApp, component: u64, scope: &str) {
+    let show = !sketches_folder_shown(app, component, scope);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/sketches")], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: u64) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -880,6 +906,13 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
     }
     v.push(Item::sep());
     v.push(Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/{folder}") })));
+    if folder == "sketches" {
+        // Every sketch in the folder at once; Alt-click on the folder's eye does the same (#29117).
+        let label = if sketches_folder_shown(app, component, scope) { tr!("browser.sketches_hide_all") } else { tr!("browser.sketches_show_all") };
+        let mut contents = Item::action("ui.sketchesFolderVisible", label, "eye").with(json!({ "component": component, "scope": scope }));
+        contents.tip = Some(tr!("browser.sketches_all_tip").into());
+        v.push(contents);
+    }
     v.push(Item::action("ui.showAll", "Show All", "eye"));
     if matches!(folder, "bodies" | "sketches" | "construction") {
         let fold_params =
@@ -1136,9 +1169,11 @@ pub(crate) fn node_id(key: &str) -> NodeId {
     egui::Id::unique(("sc_browser_row", key)).value()
 }
 
-/// The kinds of rows the Browser drags: a folder's items or groups, and placements.
+/// The kinds of rows the Browser drags, one number each: a folder's items or groups, placements,
+/// and a drawing's sheets (`drawing_workspace::browser`).
 const DRAG_ITEMS: u32 = 0;
 const DRAG_PLACEMENTS: u32 = 1;
+pub(crate) const DRAG_SHEETS: u32 = 2;
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
 /// (in the order a Shift range spans), the kind it drags as, the drops it takes and its rule for
@@ -1307,7 +1342,7 @@ pub(crate) fn present(
 }
 
 /// Whether rows dragged in the panel come from this document.
-fn same_document(app: &SolveApp, dragged: &Dragged) -> bool {
+pub(crate) fn same_document(app: &SolveApp, dragged: &Dragged) -> bool {
     dragged.source.scope == app.session.uid
 }
 
@@ -1363,16 +1398,16 @@ fn sel_of_key(k: &str) -> Option<Sel> {
     if let Some(name) = k.strip_prefix("origin:") {
         return match name {
             "O" => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
-            "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string() }),
-            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string() }),
+            "X" | "Y" | "Z" => Some(Sel::Axis { name: name.to_string(), feature: None }),
+            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: name.to_string(), feature: None }),
             _ => None,
         };
     }
     if let Some((_, item)) = solidcraft_engine::origins::item(k) {
         return match item {
-            "O" => Some(Sel::ConstructionPoint { name: k.to_string() }),
-            "X" | "Y" | "Z" => Some(Sel::Axis { name: k.to_string() }),
-            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: k.to_string() }),
+            "O" => Some(Sel::ConstructionPoint { name: k.to_string(), feature: None }),
+            "X" | "Y" | "Z" => Some(Sel::Axis { name: k.to_string(), feature: None }),
+            "XY" | "XZ" | "YZ" => Some(Sel::Plane { name: k.to_string(), feature: None }),
             _ => None,
         };
     }
@@ -1547,6 +1582,11 @@ impl Actions {
     fn drop_from(&mut self, source: crate::semantic_content::ContentSource, action: DropAction) {
         self.drop = Some((source, action));
     }
+
+    /// A drawing's sheets dropped into a new `order` (every sheet's id), from the drag's `source`.
+    pub(crate) fn drop_sheets(&mut self, source: panel::Source, order: Vec<u64>) {
+        self.drop_from(crate::semantic_content::content_source(source), DropAction::SheetOrder { order });
+    }
 }
 
 /// Something in the 3D view with a row in the tree.
@@ -1643,9 +1683,9 @@ impl Lit {
                         None => continue,
                     }
                 }
-                Sel::Plane { name } => Thing::Plane(name.clone()),
-                Sel::Axis { name } => Thing::Axis(name.clone()),
-                Sel::ConstructionPoint { name } => Thing::Point(name.clone()),
+                Sel::Plane { name, .. } => Thing::Plane(name.clone()),
+                Sel::Axis { name, .. } => Thing::Axis(name.clone()),
+                Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
                 Sel::Occurrence { path } if !path.is_empty() => {
                     if follows {
                         paths.push(path.clone());
@@ -1667,8 +1707,8 @@ impl Lit {
                 | Hit::Profile { sketch, .. },
             ) => Some(Thing::Sketch(*sketch)),
             Some(Hit::Plane { name, .. }) => Some(Thing::Plane(name.clone())),
-            Some(Hit::Axis { name }) => Some(Thing::Axis(name.clone())),
-            Some(Hit::ConstructionPoint { name }) => Some(Thing::Point(name.clone())),
+            Some(Hit::Axis { name, .. }) => Some(Thing::Axis(name.clone())),
+            Some(Hit::ConstructionPoint { name, .. }) => Some(Thing::Point(name.clone())),
             Some(Hit::PointCloudPoint { .. }) => None,
             Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. }) => None,
             None => {
@@ -2010,8 +2050,8 @@ fn rows_scrolling(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Actions, shr
         let output = egui::Frame::NONE
             .inner_margin(inset)
             .show(ui, |ui| {
-                present(app, ui, acts, (true, shrink_height), |app, rows, _| {
-                    crate::drawing_workspace::browser::show(app, rows);
+                present(app, ui, acts, (true, shrink_height), |app, rows, acts| {
+                    crate::drawing_workspace::browser::show(app, rows, acts);
                 })
             })
             .inner;
@@ -2904,9 +2944,9 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         let label = app.preferences.origin_plane_names.label(k);
         let visible = !app.session.visibility.hidden_origin.contains(&name);
         let sel = match icon {
-            "plane" => Some(Sel::Plane { name: name.clone() }),
-            "axis" => Some(Sel::Axis { name: name.clone() }),
-            _ if component => Some(Sel::ConstructionPoint { name: name.clone() }),
+            "plane" => Some(Sel::Plane { name: name.clone(), feature: None }),
+            "axis" => Some(Sel::Axis { name: name.clone(), feature: None }),
+            _ if component => Some(Sel::ConstructionPoint { name: name.clone(), feature: None }),
             _ => Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::ZERO }),
         };
         let (selected, mark) = lit_row(lit(&thing));
@@ -3609,16 +3649,16 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
         app.dialog = Some(d);
         return;
     }
-    if let Sel::Axis { name } = &x
+    if let Sel::Axis { name, .. } = &x
         && app.dialog.is_none()
         && crate::tools::pick_axis_from_browser(app, name)
     {
         return;
     }
     let hit = match &x {
-        Sel::Plane { name } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO },
-        Sel::Axis { name } => crate::viewport::Hit::Axis { name: name.clone() },
-        Sel::ConstructionPoint { name } => crate::viewport::Hit::ConstructionPoint { name: name.clone() },
+        Sel::Plane { name, feature } => crate::viewport::Hit::Plane { name: name.clone(), point: cad_values::Vec3::ZERO, feature: *feature },
+        Sel::Axis { name, feature } => crate::viewport::Hit::Axis { name: name.clone(), feature: *feature },
+        Sel::ConstructionPoint { name, feature } => crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: *feature },
         Sel::Vertex { body, point } if body.is_empty() => crate::viewport::Hit::Vertex { body: String::new(), point: *point },
         _ => return,
     };
@@ -3730,8 +3770,8 @@ impl Entry {
     fn plane(app: &SolveApp, f: &solidcraft_engine::doc::Feature) -> Self {
         let sel = solidcraft_engine::browser_find::construction_sel(f);
         let thing = match &sel {
-            Sel::Axis { name } => Thing::Axis(name.clone()),
-            Sel::ConstructionPoint { name } => Thing::Point(name.clone()),
+            Sel::Axis { name, .. } => Thing::Axis(name.clone()),
+            Sel::ConstructionPoint { name, .. } => Thing::Point(name.clone()),
             _ => Thing::Plane(f.name.clone()),
         };
         Self {
@@ -3760,7 +3800,9 @@ impl Entry {
             Some(Sel::Feature { id }) => sketch_visible(app, *id),
             // Construction planes, axes and points alike: the rows are cached per evaluation, and a
             // visibility change (an eye, Show/Hide Reference Geometry) evaluates nothing.
-            Some(Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name }) => !app.session.visibility.hidden_origin.contains(name),
+            Some(Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. }) => {
+                !app.session.visibility.hidden_origin.contains(name)
+            }
             _ => self.visible,
         }
     }
@@ -4013,7 +4055,12 @@ fn folder_rows_at(
             }
         }
         if r.eye {
-            toggle_folder(app, key);
+            // Alt-click (Option on macOS) shows or hides every sketch in the folder (#29117).
+            if fstatic == "sketches" && rows.ui().input(|i| i.modifiers.alt) {
+                toggle_sketches_folder(app, comp, prefix);
+            } else {
+                toggle_folder(app, key);
+            }
         }
         if r.hovered {
             acts.hover(data.entries().flat_map(|e| &e.bodies));
@@ -4446,6 +4493,11 @@ fn entry_row(
         && let Thing::Plane(name) = &e.thing
     {
         acts.hover_plane = Some(name.clone());
+        // Its feature too, as an axis or point row names its own: the view draws a hidden plane
+        // for this row only, not for another of the same name (#30340).
+        if let Ok(id) = e.key.parse() {
+            acts.hover_feature = Some(id);
+        }
     }
     if r.hovered
         && let Thing::Sketch(id) = &e.thing
@@ -4576,6 +4628,10 @@ enum DropAction {
         parent: u64,
         parent_path: Vec<u64>,
     },
+    /// A drawing's sheets, every one's id in the new order.
+    SheetOrder {
+        order: Vec<u64>,
+    },
 }
 
 fn entry_json(e: &BrowserEntry) -> Value {
@@ -4635,6 +4691,7 @@ fn apply_drop(app: &mut SolveApp, d: DropAction) {
                 Err(e) => app.set_status(e, true),
             }
         }
+        DropAction::SheetOrder { order } => crate::drawing_workspace::reorder_sheets(app, &order),
     }
 }
 
@@ -4818,7 +4875,8 @@ pub fn save_as_question(name: &str, extension: &str) -> String {
 
 /// Does starting `what` (a command id or [`SAVE`]) need the Capture Position question first?
 /// Yes while components were moved without capturing their positions, except for the commands
-/// that capture, revert or keep moving.
+/// that capture, revert or keep moving, and the ones that join, ground or unjoin parts: putting
+/// an assembly together moves parts, and asking at every joint only got in the way (#26617).
 pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
     app.session.has_uncaptured_positions()
         && !matches!(
@@ -4828,6 +4886,13 @@ pub fn needs_capture(app: &SolveApp, what: &str) -> bool {
                 | "occurrence.move"
                 | "occurrence.align"
                 | "occurrence.drag"
+                | "occurrence.ground"
+                | "joint.create"
+                | "joint.as_built"
+                | "joint.edit"
+                | "joint.limits"
+                | "joint.rigid_group"
+                | "joint.delete"
                 | "joint.drive"
                 | "joint.reach"
                 | "joint.gear"

@@ -79,6 +79,32 @@ pub(crate) struct Stage {
     pub body: crate::ModelBody,
     pub lineage: Lineage,
     pub names: OnceLock<Arc<crate::history_names::Names>>,
+    /// Its edges are named after its faces' names (`F2:bore:base|F2:bore:side:0`), so that a blend
+    /// of one is named after the edge it rounds: set by [`Traced::then`] in a pattern that blends
+    /// its copies together (#27889). Otherwise its edges keep the names they had, as before.
+    pub edge_names: bool,
+}
+
+thread_local! {
+    /// Whether [`Traced::then`] names the blends of copied edges after those edges: while a pattern
+    /// that blends its copies together (#27889) replays a fillet or chamfer, see [`CopiedBlendNames`].
+    static NAME_COPIED_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While it lives, [`Traced::then`] names the blends of edges a pattern copied after the edges they
+/// round (`on`), or as before; dropped, it puts back what was set.
+pub(crate) struct CopiedBlendNames(bool);
+
+impl CopiedBlendNames {
+    pub(crate) fn on(on: bool) -> Self {
+        Self(NAME_COPIED_BLENDS.with(|c| c.replace(on)))
+    }
+}
+
+impl Drop for CopiedBlendNames {
+    fn drop(&mut self) {
+        NAME_COPIED_BLENDS.with(|c| c.set(self.0));
+    }
 }
 
 /// The history of a body over operands that can be named.
@@ -100,6 +126,17 @@ pub(crate) struct Lineage {
 }
 
 impl Lineage {
+    /// Whether every face this history made in place of an edge has an operand that names that
+    /// edge ([`crate::history_names`] names edges of bodies, historical bodies and stages only).
+    fn names_its_blended_edges(&self) -> bool {
+        self.history.faces.iter().flat_map(|f| &f.origins).all(|o| match *o {
+            FaceOrigin::Edge { operand, .. } => {
+                self.operands.get(operand).is_some_and(|op| matches!(op.as_ref(), Operand::Body(_) | Operand::Historical(_) | Operand::Stage(_)))
+            }
+            _ => true,
+        })
+    }
+
     /// `body` as it is: every face and edge its own, named as `operand` names them.
     pub(crate) fn of(body: &Body, operand: Operand) -> Lineage {
         Lineage { history: History::identity(body), operands: vec![Arc::new(operand)], cap_pieces: Vec::new(), pieces: None }
@@ -191,7 +228,7 @@ impl Lineage {
             return vec![Some(lineage.clone()); pieces.len()];
         }
         let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
-        let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new() })));
+        let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
         pieces
             .iter()
             .map(|piece| {
@@ -211,7 +248,7 @@ impl Lineage {
             .map(|piece| {
                 let history = piece.history()?.clone();
                 let body = crate::ModelBody::new(String::new(), whole.clone(), 0);
-                let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new() })));
+                let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: lineage.clone(), names: OnceLock::new(), edge_names: false })));
                 (history.operands == 1).then(|| Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
             })
             .collect()
@@ -229,7 +266,12 @@ impl Lineage {
                 Operand::Stage(stage) => {
                     let mut lineage = stage.lineage.clone();
                     lineage.prefix_roles(prefix);
-                    *operand = Arc::new(Operand::Stage(Box::new(Stage { body: stage.body.clone(), lineage, names: OnceLock::new() })));
+                    *operand = Arc::new(Operand::Stage(Box::new(Stage {
+                        body: stage.body.clone(),
+                        lineage,
+                        names: OnceLock::new(),
+                        edge_names: stage.edge_names,
+                    })));
                 }
                 _ => {}
             }
@@ -375,23 +417,29 @@ impl Traced {
 
     /// `result`, made by one kernel operation from this body alone. Where that operation's
     /// history can't be composed with this body's (it blends an edge the same feature made: a
-    /// boss's root fillet), this body is a stage of the feature, its faces and edges named as a
-    /// whole first.
+    /// boss's root fillet), or it blends an edge whose name the composed history has no way to
+    /// give (an edge of a tool the feature copied: a pattern's copy of a hole's round, #27889),
+    /// this body is a stage of the feature, its faces and edges named as a whole first. Its blends
+    /// are then named after the edges they round, as any blend is, not by their place in the
+    /// body's face order, which the order of the blends changes. The second case only in a pattern
+    /// that blends its copies together ([`CopiedBlendNames`]): an older pattern's copies keep the
+    /// names by place they were saved with.
     pub fn then(&self, result: Body) -> Traced {
+        let named = NAME_COPIED_BLENDS.with(std::cell::Cell::get);
         let step = Traced::step(result.clone(), &[self]);
-        if step.lineage.is_some() {
+        if step.lineage.as_ref().is_some_and(|l| !named || l.names_its_blended_edges()) {
             return step;
         }
-        let lineage = self.lineage.as_ref().and_then(|l| {
+        let staged = self.lineage.as_ref().and_then(|l| {
             let history = result.history()?.clone();
             if history.operands != 1 {
                 return None;
             }
             let body = crate::ModelBody::new(String::new(), self.body.clone(), 0);
-            let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new() })));
+            let stage = Arc::new(Operand::Stage(Box::new(Stage { body, lineage: l.clone(), names: OnceLock::new(), edge_names: named })));
             Some(Lineage { history, operands: vec![stage], cap_pieces: Vec::new(), pieces: None })
         });
-        Traced { body: result, lineage, recipe: None }
+        Traced { body: result, lineage: staged.or(step.lineage), recipe: None }
     }
 }
 
@@ -1322,6 +1370,7 @@ impl crate::ModelBody {
         let mut remade = Self::traced_new(self.name.clone(), made, self.feature);
         remade.component = self.component;
         remade.transferred = self.transferred;
+        remade.kept_removed = self.kept_removed;
         remade.source_name = self.source_name.clone();
         remade.source_transform = self.source_transform.clone();
         remade.support_frame = self.support_frame.clone();
@@ -1513,11 +1562,13 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
         return;
     }
     // The body a name past the first was split off moves with the name (see `order_lumps`).
-    let split_from: Vec<Option<String>> = members.iter().map(|i| bodies.get(*i).and_then(|b| b.split_from.clone())).collect();
-    for ((name, from), piece) in names.into_iter().zip(split_from).zip(order) {
+    let split_from: Vec<(Option<String>, bool)> =
+        members.iter().map(|i| bodies.get(*i).map(|b| (b.split_from.clone(), b.kept_removed)).unwrap_or_default()).collect();
+    for ((name, (from, kept_removed)), piece) in names.into_iter().zip(split_from).zip(order) {
         if let Some(b) = members.get(piece).and_then(|i| bodies.get_mut(*i)) {
             b.name = name;
             b.split_from = from;
+            b.kept_removed = kept_removed;
         }
     }
 }
@@ -1576,8 +1627,10 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         // past the first was split off, which gives that piece its material and look, and whether
         // the name's owner is the body's component rather than its feature's (a root cut's piece
         // of a placed part's body, #21156).
-        let names: Vec<(String, u64, Option<String>, bool)> =
-            members.iter().filter_map(|i| bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.transferred))).collect();
+        let names: Vec<(String, u64, Option<String>, bool, bool)> = members
+            .iter()
+            .filter_map(|i| bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.transferred, b.kept_removed)))
+            .collect();
         // The pieces take the family's places in that order too, so the state lists them as
         // their names run. The session pins a feature's body names in state order, and the next
         // evaluation hands them out in this order: listed in the kernel's order, the pieces
@@ -1586,11 +1639,12 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         if moved.len() != members.len() || names.len() != members.len() {
             continue;
         }
-        for ((mut b, (name, feature, split_from, transferred)), place) in moved.into_iter().zip(names).zip(&members) {
+        for ((mut b, (name, feature, split_from, transferred, kept_removed)), place) in moved.into_iter().zip(names).zip(&members) {
             b.name = name;
             b.feature = feature;
             b.split_from = split_from;
             b.transferred = transferred;
+            b.kept_removed = kept_removed;
             if let Some(slot) = bodies.get_mut(*place) {
                 *slot = b;
             }

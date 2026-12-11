@@ -277,6 +277,10 @@ impl NameCell {
     pub(crate) fn retains_ancestors(&self) -> bool {
         self.origin.is_some() || self.copy_of.is_some()
     }
+    /// The model state before the feature that made this body, if retained for naming.
+    pub(crate) fn origin_before(&self) -> Option<&Arc<ModelState>> {
+        self.origin.as_ref().map(|origin| &origin.before)
+    }
     /// The body this cell copies its names from, if any.
     pub(crate) fn copy_source(&self) -> Option<&Arc<ModelBody>> {
         self.copy_of.as_ref()
@@ -1439,7 +1443,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 }
 
 /// Names of a body's edges from its faces' names `faces`.
-fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
+pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
         n.sort();

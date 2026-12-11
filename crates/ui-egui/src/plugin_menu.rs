@@ -162,6 +162,10 @@ pub(crate) struct Field {
     pub(crate) kind: Kind,
     /// Installed-family picker for an otherwise ordinary string.
     pub(crate) font: bool,
+    /// A string whose choices the dialog hook lists, each with its title
+    /// (`craft_plugin::HOOK_CHOICES_KEY`): a dropdown while the hook's reply lists some, else a
+    /// text box. The value stays the string sent.
+    pub(crate) listed: bool,
     /// A choice's pictures, one package image path (`x-solidcraft-icon`) per option in order;
     /// empty unless every option names one.
     pub(crate) images: Vec<String>,
@@ -350,6 +354,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     // Only keywords the dialog draws or checks before Run turns on; any other constraint
     // (`pattern`, `const`, `items`, `oneOf`, ...) would let an invalid value through.
     let font = craft_plugin::font_field(property).ok()?;
+    let listed = craft_plugin::hook_choices_field(property).ok()?;
     let kind = p.get("type")?.as_str()?;
     if kind == "array" {
         return selection_field(key, p, required);
@@ -361,7 +366,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         ("boolean", false) => &[],
         // A list of values, or of `{"const": value, "title": shown}` options; not both.
         ("string", true) if p.contains_key("enum") != p.contains_key("oneOf") => &["enum", "oneOf", "minLength", "maxLength", "format"],
-        ("string", false) => &["minLength", "maxLength", "format", craft_plugin::FONT_KEY],
+        ("string", false) => &["minLength", "maxLength", "format", craft_plugin::FONT_KEY, craft_plugin::HOOK_CHOICES_KEY],
         _ => return None,
     };
     const ANNOTATIONS: &[&str] = &[
@@ -498,6 +503,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             required,
             kind,
             font,
+            listed,
             images,
             swatches,
             pictures,
@@ -584,6 +590,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             required,
             kind,
             font: false,
+            listed: false,
             images: Vec::new(),
             swatches: Vec::new(),
             pictures: Vec::new(),
@@ -678,6 +685,31 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
+/// The choices the dialog hook's standing reply lists for a [`Field::listed`] field: each value
+/// sent and the title shown for it (the value itself when the hook gives no title). Empty when the
+/// field isn't listed or the reply lists none.
+fn listed_choices(field: &Field) -> Vec<(String, String)> {
+    if !field.listed {
+        return Vec::new();
+    }
+    let choices = field.hook.as_ref().and_then(|patch| patch.get("choices")).and_then(Value::as_array);
+    choices
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| {
+            let value = solidcraft_engine::plugin::dialog::choice_value(choice).as_str()?;
+            let title = choice.get("title").and_then(Value::as_str).unwrap_or(value);
+            Some((value.to_owned(), title.to_owned()))
+        })
+        .collect()
+}
+
+/// Whether the hook lists an empty value for this field: then an empty field shows that choice
+/// as chosen, and sends it, as a declared `""` const does.
+fn lists_empty(field: &Field) -> bool {
+    listed_choices(field).iter().any(|(value, _)| value.is_empty())
+}
+
 /// A number typed into a field that has none yet: a length in the design's units (millimetres
 /// for the plugin), else a plain number.
 fn typed_number(field: &Field, text: &str) -> Option<f64> {
@@ -693,7 +725,7 @@ fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
         Input::Number(n) => Some(json!(n)),
         Input::Integer(n) => Some(json!(n)),
         Input::Boolean(b) => Some(json!(b)),
-        Input::Text(s) if !s.is_empty() || field.prefilled => Some(json!(s)),
+        Input::Text(s) if !s.is_empty() || field.prefilled || lists_empty(field) => Some(json!(s)),
         Input::Typed(s) => match field.kind {
             Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
             _ => typed_number(field, s).map(|n| json!(n)),
@@ -825,7 +857,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 }
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
-            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled => None,
+            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled && !lists_empty(field) => None,
             (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.
@@ -3081,9 +3113,14 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_picks(app);
     poll_hooks(app, ctx);
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
+    // The first dialog takes the docked feature card, like a built-in tool, unless a built-in
+    // tool's dialog holds it; any other open dialog floats.
+    // Redefine Sketch Plane's card sits there too, outside `app.dialog`.
+    let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
         let id = dialog.id;
-        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog);
+        let docked = std::mem::take(&mut dock_free);
+        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog, docked);
         if !stays {
             continue;
         }
@@ -3116,9 +3153,39 @@ fn dialog_window_id(dialog: &EntryDialog, remember_position: bool) -> egui::Id {
     if remember_position { id.with((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.session)) } else { id.with(dialog.id) }
 }
 
+/// The docked feature card a dialog is drawn in, where built-in tools draw theirs: the card, its
+/// drag key, how far it was dragged and where it docks. None when the view has no room for one.
+/// The drag belongs to the window: with "remember position" a reopened entry keeps it.
+fn docked_card<'a>(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    window_id: egui::Id,
+    title: &'a str,
+) -> Option<(ui_kit::Panel<'a>, String, egui::Vec2, egui::Pos2)> {
+    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    if !vp.is_finite() || !vp.is_positive() {
+        return None;
+    }
+    let placement = crate::shell::editor_space(app, vp);
+    let side = crate::frame::Side::Right;
+    let docked = egui::pos2(side.anchor_x(placement), crate::shell::panel_top(app, placement, placement.bottom(), side));
+    let drag_key = format!("sc_plugin_dialog_{:x}", window_id.value());
+    let moved = crate::frame::dock_offset_of(ctx, &drag_key, window_id.value());
+    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
+    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    let t = solidcraft_theme::Tokens::get();
+    let grow_key = window_id.with("label_grow");
+    let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
+    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
+        .width((t.form_card_width + label_grow).min(max_width))
+        .grow_label(grow_key);
+    Some((panel, drag_key, moved, docked))
+}
+
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
 /// that asks for the viewport's picks.
-fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog) -> (bool, bool, Claim) {
+fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog, docked: bool) -> (bool, bool, Claim) {
     if dialog.session != app.session.uid
         && let Ok(mut validation) = dialog.validation.lock()
     {
@@ -3175,7 +3242,9 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         valid: ready.is_ok(),
         applying: running,
     };
-    let (closed, action) = ToolHost::window(ctx, dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position), header, actions, |ui| {
+    let window_id = dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position);
+    let docked_card = docked.then(|| docked_card(app, ctx, window_id, &title)).flatten();
+    let mut draw = |ui: &mut egui::Ui| {
         if let Some(source) = &dialog.source {
             let name = dialog
                 .file
@@ -3219,7 +3288,26 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                 restore_defaults(dialog);
             }
         }
-    });
+    };
+    let (closed, action) = match docked_card {
+        Some((panel, drag_key, moved, docked)) => {
+            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
+            let mut shown = (false, ui_kit::Action::None);
+            let mut open = true;
+            let card = host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
+                shown = host.show(ui, None, |ui| {
+                    draw(ui);
+                    ui_kit::ComputeStatus { text: None, busy: false, applying: running }
+                });
+            });
+            // Under the name a built-in tool's docked card goes by.
+            if let Some(card) = card {
+                crate::scenario::publish_rect("dialog:outer", card.response.rect);
+            }
+            (shown.0 || !open, shown.1)
+        }
+        None => ToolHost::window(ctx, window_id, header, actions, draw),
+    };
     if let Some(mut picker) = picker {
         take_picks(dialog, &picker, &app.session.doc.clone());
         if dialog.picker_fields != dialog.selection_keys() {

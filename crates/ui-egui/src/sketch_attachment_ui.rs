@@ -135,6 +135,11 @@ impl Draft {
     }
 }
 
+/// The Offset field's hint while it is empty: zero in the design's unit, "0 mm" or "0 in".
+pub(crate) fn offset_hint(doc: &Document) -> String {
+    crate::length_input::default(doc, "0")
+}
+
 pub fn clear(app: &mut SolveApp) {
     app.viewport.dialog_rect = None;
     app.tree.redefine = None;
@@ -176,10 +181,12 @@ fn picked_plane(app: &SolveApp) -> Option<Sel> {
 fn pick(app: &SolveApp, selection: &Sel) -> Option<(Value, String)> {
     match selection {
         Sel::Face { .. } => Some((face_plane(app, selection)?, face_label(app, selection))),
-        Sel::Plane { name } => {
-            let known = Plane::named(name).is_some()
-                || app.session.doc.find_feature(name).is_some_and(|feature| matches!(feature.kind, FeatureKind::ConstructionPlane { .. }));
-            known.then(|| (json!(name), app.preferences.origin_plane_names.label(name).to_owned()))
+        Sel::Plane { name, feature } => {
+            // A construction plane by its id when the pick carries one: another can share its name (#28984).
+            let key = Sel::pick_key(name, *feature);
+            let known = (feature.is_none() && Plane::named(name).is_some())
+                || app.session.doc.find_feature(&key).is_some_and(|feature| matches!(feature.kind, FeatureKind::ConstructionPlane { .. }));
+            known.then(|| (json!(key), app.preferences.origin_plane_names.label(name).to_owned()))
         }
         _ => None,
     }
@@ -424,7 +431,10 @@ pub(crate) fn fields(app: &SolveApp, draft: &mut Draft, host: &mut impl ToolBody
         }
     }
     let before = draft.offset.clone();
-    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, "")]);
+    // Empty is no offset; the hint says so in the design's unit, as other offset fields read
+    // (#30098), without changing what the field holds.
+    let no_offset = offset_hint(&app.session.doc);
+    host.show([Field::expr("redefine_offset", tr!("constrain.offset"), &mut draft.offset, &no_offset)]);
     if draft.offset != before {
         draft.error = None;
     }
