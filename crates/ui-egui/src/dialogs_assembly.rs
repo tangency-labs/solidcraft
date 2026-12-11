@@ -4886,7 +4886,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, picks: true, class: crate::browser::class::JOINT, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -4943,7 +4943,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let link_key = format!("link:{index}");
         let r = node_row(
             rows,
-            Spec { key: &link_key, picks: true, class: crate::browser::class::LINK, ..Default::default() },
+            Spec { key: &link_key, item: true, class: crate::browser::class::LINK, ..Default::default() },
             Row { depth: depth + 1, icon, label: &label, name: true, selected, dim: !folder_shown, ..Default::default() },
         );
         if let (Some(resp), Some(tip)) = (&r.resp, &tip) {
@@ -5084,10 +5084,12 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
-/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone. Unlike a
-/// plain click, it never unpicks the joint already picked alone.
+/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
+/// picked before is let go too). Unlike a plain click, it never unpicks the joint already picked
+/// alone.
 pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
     app.tree.picked_joints.clear();
+    app.tree.picked_links.clear();
     pick_joint(app, id, false);
 }
 
@@ -5191,7 +5193,7 @@ fn joint_group(
         let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, picks: true, class: crate::browser::class::JOINT, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),

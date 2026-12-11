@@ -2328,3 +2328,44 @@ fn mirror_takes_the_picked_one_of_two_construction_axes_of_a_name() {
     let (a, b) = (at(&format!("{copy}.end")), at(&format!("{copy}.start")));
     assert!(a.dist(cad_values::Vec2::new(50.0, 3.0)) < 1e-6 && b.dist(cad_values::Vec2::new(45.0, 8.0)) < 1e-6, "{a:?} {b:?}");
 }
+
+/// With every row a stop, Shift+Down from one group's Browser row to the next selects the members
+/// of both groups, as a Shift range over bodies selects every body in it (#30934).
+#[test]
+fn shift_down_over_group_rows_selects_the_members_of_every_group_in_the_range() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Groups"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["g1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,0],[30,0]],"ids":["g2"]})).unwrap();
+    h.app.run("sketch.group.make", json!({"curves":["g1"]})).unwrap();
+    h.app.run("sketch.group.make", json!({"curves":["g2"]})).unwrap();
+    h.frames(6);
+    let groups: Vec<String> = h.app.session.doc.sketch(sid).unwrap().groups.iter().map(|g| g.id.clone()).collect();
+    assert_eq!(groups.len(), 2, "two groups");
+    let curves = |h: &Harness| {
+        let mut ids: Vec<String> = h
+            .app
+            .session
+            .selection
+            .iter()
+            .filter_map(|s| match s {
+                Sel::SketchCurve { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        ids.sort();
+        ids
+    };
+    h.step(&json!({"click":{"handle":format!("browser:sketch-group:{sid}:{}", groups[0])}})).unwrap();
+    h.frames(3);
+    assert_eq!(curves(&h), ["g1"], "a click selects the first group's members");
+    h.step(&json!({"key":"ArrowDown","shift":true})).unwrap();
+    h.frames(3);
+    assert_eq!(curves(&h), ["g1", "g2"], "Shift+Down takes both groups' members");
+    h.step(&json!({"key":"ArrowUp"})).unwrap();
+    h.frames(3);
+    assert_eq!(curves(&h), ["g1"], "a plain key selects the one group's members");
+}

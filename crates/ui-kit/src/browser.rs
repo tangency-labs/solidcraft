@@ -20,9 +20,9 @@
 //!
 //! Selection follows the platform: a click selects that row only, Cmd/Ctrl toggles it, Shift takes
 //! the rows from the anchor (Shift with Cmd/Ctrl adds them). Rows that are no item
-//! ([`Selectable::No`]) only report a click. With the keyboard on, the arrow keys step over items;
-//! with [`Browser::every_row`] too, they stop on every row, and a row that is no item (a folder)
-//! takes the keyboard without selecting anything.
+//! ([`Selectable::No`]) only report a click. With the keyboard on, the arrow keys stop on every
+//! row: an item is selected, and a row that is no item (a folder) takes the keyboard without
+//! selecting anything.
 
 use std::collections::{BTreeSet, HashSet};
 
@@ -511,7 +511,6 @@ pub struct Browser<'s> {
     accept: Option<Accept<'s>>,
     header: Option<Header<'s>>,
     keyboard: bool,
-    every_row: bool,
     shrink: bool,
     scroll: bool,
     active: bool,
@@ -529,7 +528,6 @@ impl<'s> Browser<'s> {
             accept: None,
             header: None,
             keyboard: false,
-            every_row: false,
             shrink: true,
             scroll: true,
             active: true,
@@ -575,18 +573,11 @@ impl<'s> Browser<'s> {
     }
 
     /// Arrow keys move the selection, Left and Right fold or go out of and into a row, Enter opens
-    /// and F2 renames, while the panel has the keyboard.
+    /// and F2 renames, while the panel has the keyboard. The keys stop on every row, folders and
+    /// rows that are no item included: such a row takes the keyboard (a click on it does too) and
+    /// selects nothing.
     pub fn keyboard(mut self, on: bool) -> Self {
         self.keyboard = on;
-        self
-    }
-
-    /// With the keyboard on, the arrow keys stop on every row, not only on items: Up and Down step
-    /// to the next row, Left goes out to the row holding it and Right in to its first row, folders
-    /// and rows that are no item included. Such a row takes the keyboard (a click on it does too)
-    /// and selects nothing. Off (the default), the keys pass over rows that are no item.
-    pub fn every_row(mut self, on: bool) -> Self {
-        self.every_row = on;
         self
     }
 
@@ -600,7 +591,7 @@ impl<'s> Browser<'s> {
     /// id, stable from frame to frame: a host showing two presentations in one scope gives each its
     /// own (`ui.push_id`).
     pub fn show(self, ui: &mut egui::Ui, rows: impl FnOnce(&mut Rows<'_>)) -> Output {
-        let Browser { state, style, scope, presentation, accept, header, keyboard, every_row, shrink, scroll, active, per_row } = self;
+        let Browser { state, style, scope, presentation, accept, header, keyboard, shrink, scroll, active, per_row } = self;
         let source = Source { scope, presentation };
         if !active {
             return inactive(ui, state, source);
@@ -629,8 +620,8 @@ impl<'s> Browser<'s> {
         if !state.order.is_empty() {
             state.previous = std::mem::take(&mut state.order);
         }
-        let mut events = if keyboard { keys(ui, state, every_row) } else { Vec::new() };
-        if per_row && every_row {
+        let mut events = if keyboard { keys(ui, state) } else { Vec::new() };
+        if per_row {
             // A key's event waits for its row to be drawn. A row the host only lays out out of view
             // (`skip`, `pass`) is drawn once the key's scroll brings it in, a few frames later; an
             // event still waiting after HELD_FOR, or when the pointer is pressed, is dropped, so
@@ -642,9 +633,6 @@ impl<'s> Browser<'s> {
             } else if pressed || !(now - state.held_since <= HELD_FOR) {
                 state.held.clear();
             }
-        } else if per_row {
-            // The keys pass over rows out of view: their events are for this frame's rows only.
-            state.held = std::mem::take(&mut events);
         }
         let eye_before = ui.data(|d| d.get_temp::<bool>(eye_drag_id())).is_some();
         let eye_foreign = eye_before && !state.eye_gesture;
@@ -662,7 +650,6 @@ impl<'s> Browser<'s> {
                 style,
                 query,
                 keyboard,
-                every_row,
                 per_row,
                 now,
                 mods,
@@ -791,7 +778,6 @@ pub struct Rows<'r> {
     style: Style,
     query: Option<String>,
     keyboard: bool,
-    every_row: bool,
     per_row: bool,
     now: f64,
     mods: Modifiers,
@@ -815,8 +801,8 @@ impl Rows<'_> {
         self.ui.is_rect_visible(tree_row_rect(&*self.ui, &Row { compact: self.style.compact, ..Default::default() }))
     }
 
-    /// Take an off-screen row's place without drawing it, `depth` levels in; with
-    /// [`Browser::every_row`] the keyboard still moves over it. Ignored while searching.
+    /// Take an off-screen row's place without drawing it, `depth` levels in; the keyboard still
+    /// moves over it. Ignored while searching.
     pub fn skip(&mut self, id: NodeId, depth: usize, select: Selectable) {
         if self.query.is_some() {
             return;
@@ -840,9 +826,8 @@ impl Rows<'_> {
     }
 
     /// A row the host lays out itself out of view at `rect` (it takes the row's place): kept in the
-    /// rows' order, so a Shift range across it is whole. With [`Browser::every_row`] the keyboard
-    /// moves over it too, `depth` levels in, and a key moving onto it scrolls to `rect`. Ignored
-    /// while searching.
+    /// rows' order, so a Shift range across it is whole, and the keyboard moves over it, `depth`
+    /// levels in; a key moving onto it scrolls to `rect`. Ignored while searching.
     pub fn pass(&mut self, id: NodeId, depth: usize, select: Selectable, rect: Rect) {
         if self.query.is_some() {
             return;
@@ -851,25 +836,18 @@ impl Rows<'_> {
             self.state.order.push((id, class));
         }
         self.key_row_out_of_view(id, depth, select);
-        if self.every_row && self.state.scroll_to == Some(id) {
+        if self.state.scroll_to == Some(id) {
             self.ui.scroll_to_rect(rect, None);
             self.state.scroll_to = None;
         }
     }
 
-    /// An undrawn row for the keyboard, with [`Browser::every_row`]: where it sits in the tree and
-    /// whether it is an item. Its fold and name are read once a key brings it into view and it is
-    /// drawn.
+    /// An undrawn row for the keyboard: where it sits in the tree and whether it is an item. Its
+    /// fold and name are read once a key brings it into view and it is drawn.
     fn key_row_out_of_view(&mut self, id: NodeId, depth: usize, select: Selectable) {
-        if self.keyboard && self.every_row {
+        if self.keyboard {
             self.done.keys.push(KeyRow { id, depth, select, fold: None, rename: Rename::Never, name: String::new() });
         }
-    }
-
-    /// Whether the arrow keys stop on every row ([`Browser::every_row`]), so a host can make a row an
-    /// item for them.
-    pub fn every_row(&self) -> bool {
-        self.every_row
     }
 
     /// The UI the rows are drawn in, for a host's own lines between rows.
@@ -891,9 +869,6 @@ impl Rows<'_> {
         if selected {
             self.done.selected.push((id, drag));
         }
-        if self.keyboard && !self.every_row {
-            self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
-        }
         if let Some(query) = self.query.as_deref() {
             let matches = label.to_lowercase().contains(query) || secondary.to_lowercase().contains(query);
             self.done.matches.push((id, depth, matches));
@@ -903,9 +878,9 @@ impl Rows<'_> {
         }
         // While searching every branch with a match is shown open.
         let open = if self.query.is_some() { fold.map(|_| true) } else { fold };
-        // With every row a stop, the keyboard moves over the rows as shown, not over rows the search
-        // hides. A branch keeps its own fold: the search shows it open whatever Left does to it.
-        if self.keyboard && self.every_row {
+        // The keyboard moves over the rows as shown, not over rows the search hides. A branch keeps
+        // its own fold: the search shows it open whatever Left does to it.
+        if self.keyboard {
             self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
         }
         let widget = self.base.with(id);
@@ -914,7 +889,6 @@ impl Rows<'_> {
         // A row the keys put the keyboard on that is not drawn selected (a folder, or an item its
         // host shows no selection for) gets an outline to show where the keys act.
         if self.keyboard
-            && self.every_row
             && self.state.focused
             && self.state.keyed
             && self.state.cursor == Some(id)
@@ -1130,10 +1104,8 @@ impl Rows<'_> {
         self.state.keyed = false;
         match select {
             Selectable::No => {
-                // With every row a stop, the keys go on from the row clicked.
-                if self.every_row {
-                    self.state.cursor = Some(id);
-                }
+                // The keys go on from the row clicked.
+                self.state.cursor = Some(id);
                 self.done.events.push(Event::Click(id));
             }
             Selectable::Yes(class) => {
@@ -1260,7 +1232,7 @@ fn search_shown(rows: &[(NodeId, usize, bool)]) -> HashSet<NodeId> {
 }
 
 /// The arrow keys, Enter and F2 while the panel has the keyboard, over the last frame's rows.
-fn keys(ui: &mut egui::Ui, state: &mut BrowserState, every_row: bool) -> Vec<Event> {
+fn keys(ui: &mut egui::Ui, state: &mut BrowserState) -> Vec<Event> {
     let mut out = Vec::new();
     // A modal card (a delete confirmation, a dialog) answers its own keys: Enter is its default
     // button, not Open on the row the panel last had (#26051).
@@ -1286,7 +1258,7 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, every_row: bool) -> Vec<Eve
     };
     if let Some(down) = step {
         let at = state.cursor.and_then(|c| state.keys.iter().position(|r| r.id == c));
-        if let Some(to) = next_stop(&state.keys, at, down, every_row) {
+        if let Some(to) = next_stop(&state.keys, at, down) {
             // Shift takes the items from the anchor, as a Shift click does; a folder is no item.
             let range = match state.keys.get(to).map(|r| (r.id, r.select)) {
                 Some((id, Selectable::Yes(class))) => state.anchor.filter(|_| mods.shift).and_then(|anchor| span(&selectable, anchor, id, class)),
@@ -1310,10 +1282,12 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, every_row: bool) -> Vec<Eve
             out.push(Event::Fold { id: row.id, open: true });
         }
         let to = if left && row.fold != Some(true) {
-            parent_stop(&state.keys, at, every_row)
-        } else if right && !left && row.fold == Some(true) {
-            // Not with Left in the same frame: that closes the row, hiding its rows.
-            first_stop_inside(&state.keys, at, every_row)
+            parent_stop(&state.keys, at)
+        } else if right && !left && row.fold != Some(false) {
+            // Not with Left in the same frame: that closes the row, hiding its rows. A row with no
+            // fold that always shows its rows (the Render workspace's Output) is gone into too; a
+            // row with none has no first row to go to.
+            first_stop_inside(&state.keys, at)
         } else {
             None
         };
@@ -1325,10 +1299,9 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, every_row: bool) -> Vec<Eve
             }
             None => row,
         };
-        // Enter opens and F2 renames an item; on a row that is no item, which only every row being
-        // a stop puts the keyboard on, they do nothing (Enter acts as a double click, and a
-        // folder's click picks its contents).
-        let item = !every_row || matches!(row.select, Selectable::Yes(_));
+        // Enter opens and F2 renames an item; on a row that is no item they do nothing (Enter acts
+        // as a double click, and a folder's click picks its contents).
+        let item = matches!(row.select, Selectable::Yes(_));
         if take(ui, Key::Enter) && item {
             out.push(Event::Open(row.id));
         }
@@ -1343,45 +1316,30 @@ fn keys(ui: &mut egui::Ui, state: &mut BrowserState, every_row: bool) -> Vec<Eve
     out
 }
 
-/// Whether the arrow keys stop on `row`: every row with [`Browser::every_row`] (folders and rows
-/// that are no item too), else only an item.
-fn is_stop(row: &KeyRow, every_row: bool) -> bool {
-    every_row || matches!(row.select, Selectable::Yes(_))
-}
-
-/// The row of `keys` Up (`down` false) or Down moves to from row `at`: the nearest stop past it
-/// that way ([`is_stop`]). At the end of the rows an item stays where it is (selected again) and
-/// any other row has none; with no row under the keyboard, the first or the last stop.
-fn next_stop(keys: &[KeyRow], at: Option<usize>, down: bool, every_row: bool) -> Option<usize> {
-    let mut stops = keys.iter().enumerate().filter(|(_, r)| is_stop(r, every_row)).map(|(i, _)| i);
+/// The row of `keys` Up (`down` false) or Down moves to from row `at`: the next row that way. At
+/// the end of the rows an item stays where it is (selected again) and any other row has none;
+/// with no row under the keyboard, the first or the last row.
+fn next_stop(keys: &[KeyRow], at: Option<usize>, down: bool) -> Option<usize> {
+    let last = keys.len().checked_sub(1)?;
     let found = match (at, down) {
-        (None, true) => stops.next(),
-        (None, false) => stops.next_back(),
-        (Some(at), true) => stops.find(|i| *i > at),
-        (Some(at), false) => stops.rfind(|i| *i < at),
+        (None, true) => Some(0),
+        (None, false) => Some(last),
+        (Some(at), true) => (at < last).then_some(at + 1),
+        (Some(at), false) => at.checked_sub(1),
     };
     found.or_else(|| at.filter(|at| keys.get(*at).is_some_and(|r| matches!(r.select, Selectable::Yes(_)))))
 }
 
-/// The row of `keys` that row `at` sits in, for Left: the nearest stop ([`is_stop`]) above it at a
-/// lower depth, going past the rows holding it that are no stop.
-fn parent_stop(keys: &[KeyRow], at: usize, every_row: bool) -> Option<usize> {
-    let mut depth = keys.get(at)?.depth;
-    for (i, row) in keys.get(..at)?.iter().enumerate().rev() {
-        if row.depth < depth {
-            if is_stop(row, every_row) {
-                return Some(i);
-            }
-            depth = row.depth;
-        }
-    }
-    None
+/// The row of `keys` that row `at` sits in, for Left: the nearest row above it at a lower depth.
+fn parent_stop(keys: &[KeyRow], at: usize) -> Option<usize> {
+    let depth = keys.get(at)?.depth;
+    keys.get(..at)?.iter().rposition(|r| r.depth < depth)
 }
 
-/// The first stop ([`is_stop`]) inside row `at` of `keys`, for Right.
-fn first_stop_inside(keys: &[KeyRow], at: usize, every_row: bool) -> Option<usize> {
+/// The first row inside row `at` of `keys`, for Right: the row after it, when it is deeper.
+fn first_stop_inside(keys: &[KeyRow], at: usize) -> Option<usize> {
     let depth = keys.get(at)?.depth;
-    keys.get(at + 1..)?.iter().take_while(|r| r.depth > depth).position(|r| is_stop(r, every_row)).map(|i| at + 1 + i)
+    keys.get(at + 1).filter(|r| r.depth > depth).map(|_| at + 1)
 }
 
 /// Move the keyboard to row `to` of the keys and scroll it into view. An item is selected: the

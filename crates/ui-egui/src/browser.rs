@@ -1214,10 +1214,6 @@ pub(crate) mod class {
 pub(crate) struct Spec<'a> {
     pub(crate) key: &'a str,
     pub(crate) item: bool,
-    /// A click on the row picks something into a list of its own (a joint, a canvas, a render
-    /// setting): the row is an item, so the arrow keys pick it too, while they stop on every row
-    /// (`browser_arrow_keys_every_row`). Off, it is no item and the keys pass over it, as before.
-    pub(crate) picks: bool,
     pub(crate) class: u32,
     pub(crate) drag: Option<u32>,
     pub(crate) drops: panel::Drops,
@@ -1289,8 +1285,7 @@ impl Hit {
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
 pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
-    let Spec { key, item, picks, class, drag, drops, accept } = spec;
-    let item = item || (picks && rows.every_row());
+    let Spec { key, item, class, drag, drops, accept } = spec;
     let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
     let out = rows.row(panel::Node {
         id: node_id(key),
@@ -1372,7 +1367,6 @@ pub(crate) fn present(
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
         .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
-        .every_row(app.preferences.browser_arrow_keys_every_row)
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);
@@ -2375,7 +2369,7 @@ fn component_rows_inner(
     };
     let spec = Spec {
         key,
-        picks: true,
+        item: true,
         class: class::COMPONENT,
         drops: panel::Drops { before: false, into: true },
         accept: Some(&accept),
@@ -2669,7 +2663,6 @@ fn occurrence_rows_inner(
         Spec {
             key,
             item: true,
-            picks: false,
             class: class::MODEL,
             drag: Some(DRAG_PLACEMENTS),
             drops: panel::Drops { before: true, into: true },
@@ -3107,7 +3100,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         let view_key = format!("view:{name}");
         let r = node_row(
             rows,
-            Spec { key: &view_key, picks: true, class: class::VIEW, ..Default::default() },
+            Spec { key: &view_key, item: true, class: class::VIEW, ..Default::default() },
             Row { depth: depth + 1, icon: "perspective", label: &name, name: true, rename: true, ..Default::default() },
         );
         if r.slow_rename {
@@ -3491,7 +3484,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
-            Spec { key: &canvas_key, picks: true, class: class::CANVAS, ..Default::default() },
+            Spec { key: &canvas_key, item: true, class: class::CANVAS, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -4448,7 +4441,6 @@ fn entry_row(
         Spec {
             key: &e.row_key,
             item: true,
-            picks: false,
             class: class::MODEL,
             drag: unsearched.then_some(DRAG_ITEMS),
             drops: panel::Drops { before: true, into: false },
@@ -4612,7 +4604,7 @@ fn entry_row(
     if patterns_open && let Some(Sel::Feature { id }) = &e.sel {
         let dim = !visible || parent_hidden;
         crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
-        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, dim);
+        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
         crate::sketch_group_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
     }
     if built_open && built_key.is_some() {

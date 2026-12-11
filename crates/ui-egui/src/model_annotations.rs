@@ -667,7 +667,7 @@ fn note_rows(
         let row_key = format!("note:{id}");
         let r = node_row(
             rows,
-            Spec { key: &row_key, picks: true, class: crate::browser::class::NOTE, ..Default::default() },
+            Spec { key: &row_key, item: true, class: crate::browser::class::NOTE, ..Default::default() },
             Row {
                 depth,
                 eye: Some(!hidden),

@@ -90,6 +90,8 @@ struct Host {
     in_g: bool,
     /// G holds one item while open.
     g_child: bool,
+    /// G has no fold: its rows are always shown.
+    g_flat: bool,
     /// Each row's response this frame.
     outs: RefCell<Vec<(NodeId, RowOut)>>,
 }
@@ -107,6 +109,7 @@ impl Default for Host {
             pass_b: false,
             in_g: false,
             g_child: false,
+            g_flat: false,
             outs: RefCell::new(Vec::new()),
         }
     }
@@ -181,7 +184,13 @@ impl Host {
                 id: GROUP,
                 accept: g_takes.is_some().then_some(&g_rule as &dyn Fn(&Dragged, Zone) -> bool),
                 key: "g",
-                row: Row { fold: Some(self.folds.is_open("g", true)), icon: "folder", label: "G", name: true, ..Default::default() },
+                row: Row {
+                    fold: (!self.g_flat).then(|| self.folds.is_open("g", true)),
+                    icon: "folder",
+                    label: "G",
+                    name: true,
+                    ..Default::default()
+                },
                 select: Selectable::Yes(1),
                 drag: Some(1),
                 drops: Drops { before: true, into: true },
@@ -251,7 +260,6 @@ struct Rig {
     host: RefCell<Host>,
     state: RefCell<BrowserState>,
     keyboard: Cell<bool>,
-    every_row: Cell<bool>,
     search: Cell<bool>,
     /// Whether G takes a drop inside it (the host's rule).
     into_g: Cell<bool>,
@@ -274,7 +282,6 @@ impl Rig {
             host: RefCell::new(Host::default()),
             state: RefCell::new(BrowserState::default()),
             keyboard: Cell::new(false),
-            every_row: Cell::new(false),
             search: Cell::new(false),
             into_g: Cell::new(true),
             height: Cell::new(500.0),
@@ -312,7 +319,6 @@ impl Rig {
             let mut browser = Browser::new(&mut state, Style::default(), 7)
                 .accept(&accept)
                 .keyboard(self.keyboard.get())
-                .every_row(self.every_row.get())
                 .events_per_row(self.per_row.get())
                 .scroll(self.scroll.get())
                 .active(self.active.get());
@@ -656,23 +662,16 @@ fn the_keyboard_moves_over_rows_passed_over_out_of_view() {
     rig.host.borrow_mut().pass_b = true;
     rig.frame(Vec::new());
     rig.click(rig.at("row:A"));
-    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "off: past B");
-    let rig = Rig::new();
-    rig.keyboard.set(true);
-    rig.every_row.set(true);
-    rig.host.borrow_mut().pass_b = true;
-    rig.frame(Vec::new());
-    rig.click(rig.at("row:A"));
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }], "onto B, passed over");
     assert_eq!(rig.state.borrow().scroll_to, None, "B took the scroll to it");
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
     let row = |id: NodeId, depth: usize| KeyRow { id, depth, select: Selectable::Yes(0), fold: None, rename: Rename::Never, name: String::new() };
     // What `pass` and `skip` leave for the keyboard: the branch's first item, not yet drawn.
-    assert_eq!(first_stop_inside(&[row(1, 0), row(2, 1), row(3, 1)], 0, false), Some(1));
+    assert_eq!(first_stop_inside(&[row(1, 0), row(2, 1), row(3, 1)], 0), Some(1));
 }
 
-/// While searching, the keyboard moves over the rows the search shows only, and Up from the first
-/// shown item stays on it (with every row a stop, it goes to the folder).
+/// While searching, the keyboard moves over the rows the search shows only: Up from C goes to the
+/// Bodies folder, past A and B, which the search hides.
 #[test]
 fn while_searching_the_keyboard_skips_the_rows_the_search_hides() {
     let rig = Rig::new();
@@ -684,10 +683,6 @@ fn while_searching_the_keyboard_skips_the_rows_the_search_hides() {
     rig.frame(Vec::new());
     assert_eq!(rig.labels(), ["Bodies", "C"]);
     assert_eq!(rig.click(rig.at("row:C")), vec![Event::Select { id: 4, how: How::Only }]);
-    assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "A and B are hidden");
-    // With every row a stop, Up from C goes to the Bodies folder, A and B still passed over.
-    rig.every_row.set(true);
-    rig.frame(Vec::new());
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), Vec::new(), "up to the Bodies folder, which selects nothing");
     assert_eq!(rig.state.borrow().cursor, Some(1));
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "down past A and B");
@@ -695,15 +690,30 @@ fn while_searching_the_keyboard_skips_the_rows_the_search_hides() {
     assert_eq!(rig.state.borrow().cursor, Some(1));
 }
 
-/// With every row a stop, the arrow keys stop on folders and rows that are no item too, which
-/// take the keyboard and select nothing: Left from B goes out to its Bodies folder, closes it and
-/// then has nowhere to go; Right opens it and goes in to A; Up and Down step onto the folder and
-/// the Settings row. Off, they pass over them (`right_goes_into_an_open_row_and_left_back_to_the_row_holding_the_item`).
+/// Right goes into a row with no fold whose rows are always shown (the Render workspace's
+/// Output), as Left comes out of it.
 #[test]
-fn with_every_row_the_keys_stop_on_folders_and_rows_that_are_no_item() {
+fn right_goes_into_a_row_without_a_fold() {
     let rig = Rig::new();
     rig.keyboard.set(true);
-    rig.every_row.set(true);
+    {
+        let mut host = rig.host.borrow_mut();
+        host.g_child = true;
+        host.g_flat = true;
+    }
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:In G"));
+    assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }], "out to G");
+    assert_eq!(rig.key(egui::Key::ArrowRight, Modifiers::NONE), vec![Event::Select { id: 9, how: How::Only }], "back in");
+}
+
+/// The arrow keys stop on folders and rows that are no item too, which take the keyboard and select
+/// nothing: Left from B goes out to its Bodies folder, closes it and then has nowhere to go; Right
+/// opens it and goes in to A; Up and Down step onto the folder and the Settings row.
+#[test]
+fn the_keys_stop_on_folders_and_rows_that_are_no_item() {
+    let rig = Rig::new();
+    rig.keyboard.set(true);
     rig.click(rig.at("row:B"));
     assert_eq!(rig.key(egui::Key::ArrowLeft, Modifiers::NONE), Vec::new(), "out to Bodies: no selection");
     assert_eq!((rig.state.borrow().cursor, rig.state.borrow().anchor), (Some(1), Some(3)), "the keyboard is on Bodies, B anchors Shift");
@@ -732,21 +742,13 @@ fn with_every_row_the_keys_stop_on_folders_and_rows_that_are_no_item() {
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), vec![Event::Select { id: GROUP, how: How::Only }]);
 }
 
-/// Without every row a stop, a click on a folder leaves the keyboard on the item it was on, as
-/// before; with it, the keys go on from the folder clicked, which shows no outline (only a key
-/// shows one). On a folder, Enter and F2 do nothing, since Enter acts as a click.
+/// The keys go on from a folder clicked, which shows no outline (only a key shows one). On a
+/// folder, Enter and F2 do nothing, since Enter acts as a click.
 #[test]
-fn a_folder_click_gives_the_keyboard_only_with_every_row_and_enter_on_a_folder_does_nothing() {
+fn a_folder_click_gives_the_keyboard_and_enter_on_a_folder_does_nothing() {
     let rig = Rig::new();
     rig.keyboard.set(true);
     rig.click(rig.at("row:B"));
-    rig.click(rig.at("row:Bodies"));
-    assert_eq!(rig.state.borrow().cursor, Some(3), "still B");
-    rig.frame(Vec::new());
-    rig.click(rig.at("fold:Bodies"));
-    rig.frame(Vec::new());
-    assert_eq!(rig.labels(), ["Bodies", "A", "B", "C", "G", "Settings"], "open again");
-    rig.every_row.set(true);
     rig.frame(Vec::new());
     rig.click(rig.at("row:Bodies"));
     assert_eq!((rig.state.borrow().cursor, rig.state.borrow().keyed), (Some(1), false), "on Bodies, not outlined");
@@ -765,13 +767,12 @@ fn a_folder_click_gives_the_keyboard_only_with_every_row_and_enter_on_a_folder_d
     assert!(!rig.state.borrow().keyed);
 }
 
-/// With events per row and every row a stop, a key's event waits for its row: a row the host only
-/// laid out out of view gets it once it is drawn, and an event that waited too long is dropped.
+/// With events per row, a key's event waits for its row: a row the host only laid out out of view
+/// gets it once it is drawn, and an event that waited too long is dropped.
 #[test]
 fn with_events_per_row_a_row_laid_out_out_of_view_gets_its_key_event_once_drawn() {
     let rig = Rig::new();
     rig.keyboard.set(true);
-    rig.every_row.set(true);
     rig.per_row.set(true);
     rig.host.borrow_mut().pass_b = true;
     rig.frame(Vec::new());
@@ -788,11 +789,10 @@ fn with_events_per_row_a_row_laid_out_out_of_view_gets_its_key_event_once_drawn(
     assert_eq!(rig.frame(Vec::new()), Vec::new(), "too late: dropped");
 }
 
-/// Going out and in, and Up and Down: off, the keys stop on items only and pass over folders and
-/// label rows; with every row a stop they stop on those too. Going in finds the first stop however
-/// deep it sits, neither leaves the row, and a row that is gone has none.
+/// Going out and in, and Up and Down stop on every row, folders and label rows included; going in
+/// never leaves the row's branch, and a row that is gone has none.
 #[test]
-fn going_out_and_in_and_up_and_down_stop_on_items_or_on_every_row() {
+fn going_out_and_in_and_up_and_down_stop_on_all_rows() {
     let row = |id: NodeId, depth: usize, item: bool, folder: bool| KeyRow {
         id,
         depth,
@@ -815,38 +815,23 @@ fn going_out_and_in_and_up_and_down_stop_on_items_or_on_every_row() {
         row(9, 1, false, true),
         row(10, 2, true, false),
     ];
-    // Items only.
-    assert_eq!(parent_stop(&keys, 3, false), Some(0), "out of part 4, past the label");
-    assert_eq!(parent_stop(&keys, 1, false), Some(0));
-    assert_eq!(parent_stop(&keys, 0, false), None, "nothing holds the assembly");
-    assert_eq!(parent_stop(&keys, 6, false), None, "part 7 is at the top");
-    assert_eq!(parent_stop(&keys, 9, false), Some(7), "out of part 10 past its folder");
-    assert_eq!(first_stop_inside(&keys, 0, false), Some(2), "into assembly 1, past the label");
-    assert_eq!(first_stop_inside(&keys, 4, false), None, "assembly 5 holds no stop: not part 7 below it");
-    assert_eq!(first_stop_inside(&keys, 7, false), Some(9), "into assembly 8, past its folder");
-    assert_eq!(next_stop(&keys, Some(8), true, false), Some(9), "down from the folder");
-    assert_eq!(next_stop(&keys, Some(8), false, false), Some(7), "up from the folder");
-    assert_eq!(next_stop(&keys, Some(9), true, false), Some(9), "the last item stays");
-    assert_eq!(next_stop(&keys, Some(1), false, false), Some(0), "up from the label");
-    assert_eq!(next_stop(&keys, None, false, false), Some(9), "no row under the keyboard: the last");
-    assert_eq!(next_stop(&keys[1..2], Some(0), true, false), None, "a label alone has no item to go to");
-    // Every row.
-    assert_eq!(parent_stop(&keys, 3, true), Some(1), "out of part 4 to the label");
-    assert_eq!(parent_stop(&keys, 9, true), Some(8), "out of part 10 to its folder");
-    assert_eq!(parent_stop(&keys, 8, true), Some(7), "out of the folder to assembly 8");
-    assert_eq!(first_stop_inside(&keys, 0, true), Some(1), "into assembly 1: the label");
-    assert_eq!(first_stop_inside(&keys, 4, true), Some(5), "into assembly 5: its label");
-    assert_eq!(first_stop_inside(&keys, 9, true), None, "the last row");
-    assert_eq!(next_stop(&keys, Some(0), true, true), Some(1), "down onto the label");
-    assert_eq!(next_stop(&keys, Some(9), false, true), Some(8), "up onto the folder");
-    assert_eq!(next_stop(&keys, Some(9), true, true), Some(9), "the last item stays");
-    assert_eq!(next_stop(&keys[1..2], Some(0), true, true), None, "a label at the end stays, unselected");
-    assert_eq!(next_stop(&keys, None, true, true), Some(0), "no row under the keyboard: the first");
-    for every_row in [false, true] {
-        assert_eq!(parent_stop(&keys, 99, every_row), None, "a row that is gone");
-        assert_eq!(first_stop_inside(&keys, 99, every_row), None);
-        assert_eq!(next_stop(&[], None, true, every_row), None, "no rows");
-    }
+    assert_eq!(parent_stop(&keys, 3), Some(1), "out of part 4 to the label");
+    assert_eq!(parent_stop(&keys, 9), Some(8), "out of part 10 to its folder");
+    assert_eq!(parent_stop(&keys, 8), Some(7), "out of the folder to assembly 8");
+    assert_eq!(parent_stop(&keys, 0), None, "nothing holds the assembly");
+    assert_eq!(first_stop_inside(&keys, 0), Some(1), "into assembly 1: the label");
+    assert_eq!(first_stop_inside(&keys, 4), Some(5), "into assembly 5: its label");
+    assert_eq!(first_stop_inside(&keys, 6), None, "part 7 holds nothing: not assembly 8 below it");
+    assert_eq!(first_stop_inside(&keys, 9), None, "the last row");
+    assert_eq!(next_stop(&keys, Some(0), true), Some(1), "down onto the label");
+    assert_eq!(next_stop(&keys, Some(9), false), Some(8), "up onto the folder");
+    assert_eq!(next_stop(&keys, Some(9), true), Some(9), "the last item stays");
+    assert_eq!(next_stop(&keys[1..2], Some(0), true), None, "a label at the end stays, unselected");
+    assert_eq!(next_stop(&keys, None, true), Some(0), "no row under the keyboard: the first");
+    assert_eq!(next_stop(&keys, None, false), Some(9), "or the last");
+    assert_eq!(parent_stop(&keys, 99), None, "a row that is gone");
+    assert_eq!(first_stop_inside(&keys, 99), None);
+    assert_eq!(next_stop(&[], None, true), None, "no rows");
 }
 
 #[test]

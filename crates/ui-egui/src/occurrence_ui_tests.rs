@@ -1567,38 +1567,6 @@ fn left_from_a_body_stops_on_its_folder_and_closes_it() {
     assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "then goes out to the part");
 }
 
-/// With `browser_arrow_keys_every_row` off, the keys pass over folders as before: Left from a body
-/// goes straight out to the part holding it, past its Bodies folder, and Up from the part's first
-/// body goes to the part.
-#[test]
-fn with_every_row_off_the_keys_pass_over_folders_as_before() {
-    let mut h = Harness::new();
-    h.app.preferences.browser_components_open = true;
-    h.app.preferences.look_at_anim = false;
-    h.app.preferences.browser_arrow_keys_every_row = false;
-    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
-    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
-    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[20,0,0]})).unwrap();
-    h.app.run("component.activate", json!({"component":0})).unwrap();
-    h.frames(3);
-    let key = |h: &mut Harness, key: &str| {
-        h.step(&json!({"key": key})).unwrap();
-        h.frames(2);
-    };
-    h.step(&json!({"click": {"handle": "row:Body2"}})).unwrap();
-    h.frames(2);
-    key(&mut h, "ArrowLeft");
-    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "out to the part, past the folder");
-    assert!(crate::scenario::handle_at("row:Body2").is_some(), "the folder stays open");
-    h.step(&json!({"click": {"handle": "row:Body1"}})).unwrap();
-    h.frames(2);
-    key(&mut h, "ArrowUp");
-    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "Up from the first body: the part");
-    key(&mut h, "ArrowUp");
-    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "nothing above the part is an item");
-    assert!(h.app.tree.picked_components.is_empty(), "the design's row is no item: it is not picked");
-}
-
 /// An arrow key with Cmd/Ctrl held lands on a row as a plain key does: back on the design's row,
 /// picked already, it keeps it picked, where a Ctrl click would unpick it.
 #[test]

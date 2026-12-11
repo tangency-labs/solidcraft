@@ -81,17 +81,21 @@ fn act(app: &mut SolveApp, sketch: u64, occurrence: Option<(u64, &[u64])>, patte
 /// The patterns under their sketch in the Browser. `dim`: the sketch is hidden (or a placement
 /// above it), so its patterns fade with it.
 pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64, depth: usize, occurrence: Option<(u64, &[u64])>, dim: bool) {
-    for pattern in patterns(app, sketch) {
-        let key = format!("pattern:{sketch}:{}:{}", crate::sketch_group_tree::placement_key(occurrence), pattern.id);
+    let patterns = patterns(app, sketch);
+    let key = |pattern: &Pattern| format!("pattern:{sketch}:{}:{}", crate::sketch_group_tree::placement_key(occurrence), pattern.id);
+    let range: Vec<(String, Vec<Sel>)> = patterns.iter().map(|p| (key(p), p.copies.clone())).collect();
+    for pattern in patterns {
+        let key = key(&pattern);
         let response = node_row(
             rows,
-            Spec { key: &key, picks: true, class: crate::browser::class::SKETCH_PATTERN, ..Default::default() },
+            Spec { key: &key, item: true, class: crate::browser::class::SKETCH_PATTERN, ..Default::default() },
             Row { depth, icon: pattern.icon, label: &pattern.label, name: true, selected: pattern.selected, dim, ..Default::default() },
         );
         if let Some(rect) = response.rect {
             crate::scenario::publish_handle(&format!("browser:sketch-pattern:{sketch}:{}", pattern.id), rect.center());
         }
-        act(app, sketch, occurrence, pattern, response.double, response.clicked);
+        let ranged = response.clicked && !response.double && crate::sketch_group_tree::select_range(app, sketch, response.how.as_ref(), &range);
+        act(app, sketch, occurrence, pattern, response.double, response.clicked && !ranged);
     }
 }
 
