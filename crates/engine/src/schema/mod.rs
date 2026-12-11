@@ -78,6 +78,7 @@ pub mod delete;
 pub mod diagnostics;
 pub mod documents;
 pub mod dogbone;
+pub mod drag_scope;
 pub mod drawing;
 pub mod drawing_auto_mark;
 pub mod drawing_balloon;

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Drag Sub Assembly</title>
+  <path d="M5.27 44.18A12.15 7.01 0 0 1 29.57 44.18L29.57 50.13A12.15 7.01 0 0 1 5.27 50.13Z" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M5.27 44.18A12.15 7.01 0 1 0 29.57 44.18A12.15 7.01 0 1 0 5.27 44.18Z" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M31.03 12.02A6.32 5.16 0 0 0 18.64 10.6L11.35 31.43A6.32 5.16 0 0 0 11.11 32.85L11.11 37.75A6.32 5.16 0 0 0 23.5 39.17L30.79 18.34A6.32 5.16 0 0 0 31.03 16.93Z" fill="#ffffff"/>
+  <path d="M31.03 12.02A6.32 5.16 0 0 0 18.64 10.6L11.35 31.43A6.32 5.16 0 0 0 11.11 32.85L11.11 37.75A6.32 5.16 0 0 0 23.5 39.17L30.79 18.34A6.32 5.16 0 0 0 31.03 16.93Z" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M30.79 18.34A6.32 5.16 0 0 0 18.64 15.51L11.35 36.34A6.32 5.16 0 0 0 23.5 39.17Z" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M14.87 37.75A2.55 2.08 0 1 0 19.97 37.75A2.55 2.08 0 1 0 14.87 37.75Z" fill="none" stroke="currentColor" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M56.05 16.93A5.83 4.76 0 0 0 50.22 12.16L24.71 12.16A5.83 4.76 0 0 0 18.88 16.93L18.88 21.84A5.83 4.76 0 0 0 24.71 26.6L50.22 26.6A5.83 4.76 0 0 0 56.05 21.84Z" fill="#b9ddf8"/>
+  <path d="M50.22 26.6A5.83 4.76 0 0 0 50.22 17.07L24.71 17.07A5.83 4.76 0 0 0 24.71 26.6Z" fill="#328bd3"/>
+  <path d="M56.05 16.93A5.83 4.76 0 0 0 50.22 12.16L24.71 12.16A5.83 4.76 0 0 0 18.88 16.93L18.88 21.84A5.83 4.76 0 0 0 24.71 26.6L50.22 26.6A5.83 4.76 0 0 0 56.05 21.84Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M50.22 26.6A5.83 4.76 0 0 0 50.22 17.07L24.71 17.07A5.83 4.76 0 0 0 24.71 26.6Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22.16 21.84A2.55 2.08 0 1 0 27.26 21.84A2.55 2.08 0 1 0 22.16 21.84Z" fill="#236ead"/>
+  <path d="M48.03 32.75A3.16 2.58 0 0 0 41.72 32.75L41.72 44.6A3.16 2.58 0 0 0 48.03 44.6Z" fill="#b9ddf8"/>
+  <path d="M41.72 44.6A3.16 2.58 0 0 0 48.03 44.6L48.03 37.65A3.16 2.58 0 0 0 41.72 37.65Z" fill="#328bd3"/>
+  <path d="M48.03 32.75A3.16 2.58 0 0 0 41.72 32.75L41.72 44.6A3.16 2.58 0 0 0 48.03 44.6Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M41.72 44.6A3.16 2.58 0 0 0 48.03 44.6L48.03 37.65A3.16 2.58 0 0 0 41.72 37.65Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M58.73 32.75A3.16 2.58 0 0 0 52.41 32.75L52.41 44.6A3.16 2.58 0 0 0 58.73 44.6Z" fill="#b9ddf8"/>
+  <path d="M52.41 44.6A3.16 2.58 0 0 0 58.73 44.6L58.73 37.65A3.16 2.58 0 0 0 52.41 37.65Z" fill="#328bd3"/>
+  <path d="M58.73 32.75A3.16 2.58 0 0 0 52.41 32.75L52.41 44.6A3.16 2.58 0 0 0 58.73 44.6Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M52.41 44.6A3.16 2.58 0 0 0 58.73 44.6L58.73 37.65A3.16 2.58 0 0 0 52.41 37.65Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M55.81 21.84A5.59 4.56 0 0 0 44.63 21.84L44.63 37.65A5.59 4.56 0 0 0 55.81 37.65Z" fill="#b9ddf8"/>
+  <path d="M44.63 37.65A5.59 4.56 0 0 0 55.81 37.65L55.81 26.74A5.59 4.56 0 0 0 44.63 26.74Z" fill="#328bd3"/>
+  <path d="M55.81 21.84A5.59 4.56 0 0 0 44.63 21.84L44.63 37.65A5.59 4.56 0 0 0 55.81 37.65Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M44.63 37.65A5.59 4.56 0 0 0 55.81 37.65L55.81 26.74A5.59 4.56 0 0 0 44.63 26.74Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M47.79 26.74A2.43 1.98 0 1 0 52.65 26.74A2.43 1.98 0 1 0 47.79 26.74Z" fill="#236ead"/>
+</svg>

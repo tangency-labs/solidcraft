@@ -1387,6 +1387,7 @@ fn an_inactive_pattern_does_not_drive_an_active_joints_reported_value() {
         axis: None,
         joints: None,
         path: Vec::new(),
+        scope: Default::default(),
     };
     let reached = solidcraft_doc::joints::reach(&s.doc, &s.model.state(), &target).unwrap();
     assert_eq!(reached.values.keys().copied().collect::<Vec<_>>(), [follower]);

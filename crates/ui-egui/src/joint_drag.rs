@@ -59,6 +59,8 @@ pub struct Drag {
     pointer: Vec3,
     /// How its frames reach the design.
     frames: Frames,
+    /// Which joints of its chain move (the Navigation Bar's Drag, as the drag began).
+    scope: joints::ReachScope,
 }
 
 /// How a drag's frames reach the design.
@@ -171,6 +173,10 @@ fn on_the_design(app: &SolveApp) -> bool {
 /// out of Assemble mode: only loose moves (`occurrence_drag`) wait for the mode (#28099), and a
 /// part its joints hold moves only as far as they allow, so it never leaves its place by accident.
 pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
+    // Drag set to Nothing (the Navigation Bar): the press is left to the selection box.
+    if !crate::drag_scope::moves_parts(app) {
+        return false;
+    }
     let Some((body, at)) = crate::occurrence_drag::grabbed_face(app, proj, p) else { return false };
     let s = &app.session;
     let Some(path) = crate::dialogs_assembly::placement_of_body(s, &body) else { return false };
@@ -202,6 +208,7 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
             pivot: None,
             pointer: at,
             frames: Frames::Applied { pushed: false },
+            scope: crate::drag_scope::reach_scope(app),
         });
         return true;
     }
@@ -268,7 +275,8 @@ pub fn start(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The face under the pointer is not lit from here on (#5137): gone now rather than when the
     // frame gets to it, so the drag's first frame is already drawn by moving the bodies.
     app.viewport.hover = None;
-    app.viewport.joint_drag = Some(Drag { occurrence, path: Vec::new(), shown_path, local, origin: at, normal, pivot, pointer, frames });
+    let scope = crate::drag_scope::reach_scope(app);
+    app.viewport.joint_drag = Some(Drag { occurrence, path: Vec::new(), shown_path, local, origin: at, normal, pivot, pointer, frames, scope });
     true
 }
 
@@ -329,9 +337,12 @@ fn aim(d: &Drag, world: &Mat, target: Vec3) -> Option<Aim> {
 
 /// `joint.reach`'s parameters for a frame of a drag: the occurrence's point now at `at` (world)
 /// goes where `aim` says. `path` names the copy of it, when it is inside a linked subassembly.
-fn reach_params(occurrence: u64, path: &[u64], at: Vec3, aim: Aim) -> Value {
+fn reach_params(occurrence: u64, path: &[u64], at: Vec3, aim: Aim, scope: joints::ReachScope) -> Value {
     let mut params =
         json!({"occurrence": occurrence, "at": [at.x, at.y, at.z], "point": [aim.to.x, aim.to.y, aim.to.z], "quiet": true, "continuous": true});
+    if scope != joints::ReachScope::Chain {
+        params["scope"] = json!(crate::drag_scope::reach_scope_name(scope));
+    }
     if !path.is_empty() {
         params["path"] = json!(path);
     }
@@ -404,9 +415,9 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         if let Some(aimed) = aimed {
             if let Frames::Shown(sh) = &mut d.frames {
-                show(app, d.occurrence, &d.path, d.local, sh, aimed);
+                show(app, d.occurrence, &d.path, d.local, d.scope, sh, aimed);
             } else if let Frames::Applied { pushed } = &mut d.frames {
-                *pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed), *pushed);
+                *pushed = apply(app, reach_params(d.occurrence, &d.path, apply_point(&world, d.local), aimed, d.scope), *pushed);
             }
         }
     }
@@ -414,9 +425,9 @@ pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
 }
 
 /// Solve one frame on the drag's copy of the design and show it.
-fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, sh: &mut Shown, aim: Aim) {
+fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: joints::ReachScope, sh: &mut Shown, aim: Aim) {
     let start = values(&sh.pose);
-    let reach = joints::Reach { occurrence, path: path.to_vec(), point: local, to: aim.to, axis: aim.z.map(|z| (Vec3::Z, z)), joints: None };
+    let reach = joints::Reach { occurrence, path: path.to_vec(), point: local, to: aim.to, axis: aim.z.map(|z| (Vec3::Z, z)), joints: None, scope };
     // A reach that can't move (a limit, a loop) leaves the pose where it was.
     let reached = solidcraft_engine::cmd::reach_preview(&mut sh.pose, &app.session.model.state(), &reach, &mut sh.carry);
     sh.last = Some((start, aim));
@@ -480,7 +491,7 @@ pub fn end(app: &mut SolveApp) {
     }
     let shown = world_of(&sh.pose, d.occurrence, &d.path);
     let there = Aim { to: apply_point(&shown, d.local), z: aim.z.and_then(|_| apply_vector(&shown, Vec3::Z).normalized()) };
-    let mut params = reach_params(d.occurrence, &d.path, at, there);
+    let mut params = reach_params(d.occurrence, &d.path, at, there, d.scope);
     let from = solidcraft_engine::cmd::reach_from(&sh.design, &values(&sh.pose));
     if from.as_array().is_some_and(|f| !f.is_empty()) {
         params["from"] = from;
@@ -584,6 +595,57 @@ mod tests {
         let moved = arm_at(&h, end);
         assert!(moved.dist(Vec3::new(0.0, 55.0, 10.0)) < 1.0, "{moved:?}");
         assert_eq!(h.app.session.undo.len(), undo + 1);
+    }
+
+    /// With Drag set to Nothing (`assembly.drag_scope`, on the Navigation Bar and the Assemble Mode
+    /// tab), a drag on the hinged arm moves nothing and draws a selection box, as a drag from empty
+    /// space does, in Assemble mode and out of it; the bar's slot and the tab's button show the
+    /// choice's icon and the menu marks it. Set back
+    /// to Whole assembly, the arm drags again; on Local joint the drag's reach asks for its own
+    /// joint alone.
+    #[test]
+    fn with_drag_set_to_nothing_a_drag_on_a_part_draws_a_selection_box() {
+        use solidcraft_engine::schema::drag_scope::DragScope;
+        let (mut h, end, a, b) = hinged_arm();
+        assert_eq!(h.app.ui.drag_scope, DragScope::Assembly, "Whole assembly is the default");
+        run(&mut h, "assembly.drag_scope", json!({"scope": "none"}));
+        assert_eq!(h.app.ui.drag_scope, DragScope::Nothing);
+        let slot = crate::navigation_bar::find(crate::navigation_slots::DRAG_SCOPE).expect("the Drag slot");
+        assert_eq!(slot.current_icon(crate::navigation_slots::value(&h.app.ui, slot)), "drag_scope_none");
+        // The Assemble Mode tab's Drag button shows it too.
+        let tab = crate::workspace::ASSEMBLE_MODE_TAB;
+        assert!(
+            crate::workspace::SECTIONS.iter().any(|s| s.tab == tab && s.ids.contains(&"assembly.drag_scope")),
+            "Drag is on the Assemble Mode tab"
+        );
+        let spec = solidcraft_engine::find_command("assembly.drag_scope").expect("the command");
+        assert_eq!(crate::render_workspace::interactive_command_info(&h.app, spec).icon, "drag_scope_none");
+        let rows = crate::context_menu::items(&h.app, &crate::context_menu::Target::DragScope);
+        let checked: Vec<_> = rows.iter().filter(|row| row.checked == Some(true)).map(|row| row.label.as_str()).collect();
+        assert_eq!((rows.len(), checked), (4, vec!["Nothing (selection box)"]));
+        for assembling in [true, false] {
+            if !assembling {
+                run(&mut h, "assemble.finish", json!({}));
+            }
+            let undo = h.app.session.undo.len();
+            press_and_move(&mut h, a, b);
+            assert!(h.app.viewport.joint_drag.is_none() && h.app.viewport.occurrence_drag.is_none(), "no part drags ({assembling})");
+            assert!(h.app.viewport.boxsel.is_some(), "the drag draws a selection box ({assembling})");
+            release(&mut h, b);
+            assert!(arm_at(&h, end).dist(end) < 1e-9, "the arm stays ({assembling})");
+            assert_eq!(h.app.session.undo.len(), undo);
+        }
+        run(&mut h, "assembly.drag_scope", json!({"scope": "assembly"}));
+        press_and_move(&mut h, a, b);
+        assert!(h.app.viewport.joint_drag.is_some(), "the arm drags again");
+        release(&mut h, b);
+        assert!(arm_at(&h, end).dist(Vec3::new(0.0, 55.0, 10.0)) < 0.5, "{:?}", arm_at(&h, end));
+        // Local joint, outside Assemble mode too: the hinge is the arm's own joint, so it turns back.
+        run(&mut h, "assembly.drag_scope", json!({"scope": "joint"}));
+        press_and_move(&mut h, b, a);
+        assert_eq!(h.app.viewport.joint_drag.as_ref().map(|d| d.scope), Some(joints::ReachScope::Joint));
+        release(&mut h, a);
+        assert!(arm_at(&h, end).dist(end) < 0.5, "{:?}", arm_at(&h, end));
     }
 
     /// Press at `a` and move to `b` in 12 frames, holding the button there.
@@ -962,7 +1024,7 @@ mod tests {
         let mut drag = h.app.viewport.joint_drag.take().unwrap();
         let local = drag.local;
         let super::Frames::Shown(sh) = &mut drag.frames else { panic!("a scratch drag") };
-        super::show(&mut h.app, 0, &[], local, sh, super::Aim { to: Vec3::ZERO, z: None });
+        super::show(&mut h.app, 0, &[], local, joints::ReachScope::Chain, sh, super::Aim { to: Vec3::ZERO, z: None });
         h.app.viewport.joint_drag = Some(drag);
         let failed = read_pose(&mut h);
         assert!(failed["pose"].is_null(), "{failed}");
@@ -972,7 +1034,7 @@ mod tests {
         let (occurrence, local) = (drag.occurrence, drag.local);
         let super::Frames::Shown(sh) = &mut drag.frames else { panic!("a scratch drag") };
         let there = apply_point(&joints::occurrence_world(&sh.pose, occurrence), local);
-        super::show(&mut h.app, occurrence, &[], local, sh, super::Aim { to: there, z: None });
+        super::show(&mut h.app, occurrence, &[], local, joints::ReachScope::Chain, sh, super::Aim { to: there, z: None });
         h.app.viewport.joint_drag = Some(drag);
         let recovered = read_pose(&mut h);
         assert!(recovered["error"].is_null(), "{recovered}");

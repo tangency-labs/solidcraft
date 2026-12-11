@@ -38,6 +38,24 @@ pub struct Reach {
     /// component shows in: an occurrence inside a linked subassembly is the same in every
     /// occurrence of that subassembly. Empty: the first occurrence of each component above it.
     pub path: Vec<u64>,
+    /// Which joints of its chain may move (with `joints`, only those of them given).
+    pub scope: ReachScope,
+}
+
+/// Which joints of an occurrence's chain a reach moves: `joint.reach`'s `scope`, and what a drag
+/// in Assemble mode moves (its Drag choice).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReachScope {
+    /// Every joint on its chain.
+    #[default]
+    Chain,
+    /// Only the joints of its chain with both ends inside the sub-assembly it sits in (the
+    /// component that places it): the sub-assembly stays where it is in the assembly. An
+    /// occurrence at the top of the assembly moves its whole chain.
+    Subassembly,
+    /// Only its own joint: the nearest joint up its chain that moves (one fixed rigidly to a
+    /// moving part moves that part's joint).
+    Joint,
 }
 
 /// How a reach ended.
@@ -138,6 +156,7 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     // moves for an occurrence inside a subassembly: the copy a flexible occurrence's joints
     // move, or the subassembly's occurrence, with the point carried to that one's frame.
     let expanded = super::placed::expand(doc, st);
+    let asked = r.occurrence;
     let (occurrence, carried) = super::placed::stand_in(doc, expanded.as_ref(), r.occurrence, &r.path);
     let stood;
     let r = if occurrence == r.occurrence {
@@ -170,7 +189,26 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     }
     let linked: BTreeSet<(u64, usize)> = asm.links.iter().map(|l| (l.b, l.ib)).collect();
     let allowed = |id: &u64| r.joints.as_ref().is_none_or(|js| js.contains(id));
-    let path: BTreeSet<u64> = tree.path(r.occurrence).1.iter().map(|(k, _)| *k).collect();
+    let up = tree.path(r.occurrence).1;
+    let path: BTreeSet<u64> = match r.scope {
+        ReachScope::Chain => up.iter().map(|(k, _)| *k).collect(),
+        ReachScope::Subassembly => {
+            // The component that places what was asked for (before a stand-in took its place),
+            // and the joints of the chain whose ends both sit in it. At the top: the whole chain.
+            let within = doc.occurrences.iter().find(|o| o.id == asked).map_or(0, |o| o.parent);
+            let inside = |o: u64| doc.occurrences.iter().any(|x| x.id == o && doc.inside_component(x.parent, within));
+            up.iter()
+                .map(|(k, _)| *k)
+                .filter(|k| within == 0 || tree.joints.get(k).is_some_and(|j| inside(j.a.occurrence) && inside(j.b.occurrence)))
+                .collect()
+        }
+        ReachScope::Joint => up
+            .iter()
+            .map(|(k, _)| *k)
+            .find(|k| tree.joints.get(k).is_some_and(|j| (0..j.kind.dofs().len()).any(|i| !linked.contains(&(*k, i)))))
+            .into_iter()
+            .collect(),
+    };
     // The values that move it: those of the joints on its chain (the ones given), a linked one
     // through the start of its link chain (given or not), and the starts given of the chain's
     // other linked values.
@@ -186,7 +224,12 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
         }
     }
     if drive.is_empty() {
-        return Err(if r.joints.is_some() {
+        return Err(if r.scope != ReachScope::Chain {
+            match r.scope {
+                ReachScope::Subassembly => "no joint inside its subassembly moves it",
+                _ => "its own joint doesn't move (rigid, or set by a motion link)",
+            }
+        } else if r.joints.is_some() {
             "none of the joints given moves it"
         } else {
             "no joint on its chain moves (rigid, or set by motion links)"
@@ -875,7 +918,15 @@ mod tests {
         let mut workspace = super::super::PlacementWorkspace::new(&tree);
         let mut cold = true;
         for axis in [None, Some((Vec3::Y, Vec3::Z))] {
-            let r = Reach { occurrence: 3, point: Vec3::new(1.0, 2.0, 3.0), to: Vec3::new(7.0, 11.0, 13.0), axis, joints: None, path: Vec::new() };
+            let r = Reach {
+                occurrence: 3,
+                point: Vec3::new(1.0, 2.0, 3.0),
+                to: Vec3::new(7.0, 11.0, 13.0),
+                axis,
+                joints: None,
+                path: Vec::new(),
+                scope: ReachScope::Chain,
+            };
             for x in [0.2, 0.2 + 1e-6, 0.2 - 1e-6, 1.3] {
                 let mut reference = base.clone();
                 reference.get_mut(&1).unwrap()[0] = x;

@@ -57,6 +57,7 @@ mod control_net;
 pub(crate) mod delete;
 pub(crate) mod diagnostics;
 mod dogbone;
+mod drag_scope;
 mod drawing;
 mod drawing_auto_mark;
 mod drawing_balloon;
@@ -937,6 +938,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_check::COMMANDS.iter());
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
+    v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
