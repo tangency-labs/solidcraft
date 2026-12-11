@@ -657,6 +657,21 @@ fn field_order_annotation_only_accepts_declared() {
 }
 
 #[test]
+fn command_submit_label_is_optional_and_validated() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), None);
+    value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = json!("Create Sign");
+    assert_eq!(parse(&value).unwrap().runtime.unwrap().entries[0].submit_label(), Some("Create Sign"));
+
+    for label in [json!("  "), json!("Create\nSign"), json!(true), json!("x".repeat(61))] {
+        value["runtime"]["entries"][0]["input_schema"]["x-solidcraft-submit-label"] = label;
+        assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. })
+            if field == "runtime.entries.make.input_schema.x-solidcraft-submit-label"));
+    }
+}
+
+#[test]
 fn preview_annotation_only_accepts_false() {
     let mut value = manifest();
     value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object"}}]);
