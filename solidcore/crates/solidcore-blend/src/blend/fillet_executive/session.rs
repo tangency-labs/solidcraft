@@ -111,6 +111,7 @@ mod keep_features;
 mod law_corners;
 mod original_merge;
 mod original_trim;
+mod outline_rims;
 mod overflow_first;
 mod piecewise;
 mod planar_bands;
@@ -2761,6 +2762,9 @@ impl<'target> FilletSession<'target> {
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();
+        // (not upstream, #2541, #30466) a lone round's solver takes the rims it ends on, so
+        // it keeps the edges past a wall it is bigger than, before the corners trace it
+        self.end_round_on_outline(k)?;
         // (not upstream) a round rolls over its faces' smooth far edges, the whole length
         self.roll_over_tangent_edges(k)?;
         let SessionObjects {

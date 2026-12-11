@@ -874,6 +874,23 @@ end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
+A convex round bigger than the wall it rolls on keeps the wall's far edge (#2541, #30466; the
+owner's ruling of 2026-12-10, which replaces the crease trim for this case). This applies where the
+round on the continued wall would pass inside the wall's far rim, cutting into the material beyond
+the face it leaves and swallowing that edge. The ball then touches the rim and stays tangent to the
+face it keeps, so the round ends on the body's outline and the edge stays where it is. It rolls on
+the surface tangent to it along the rim: the wall's plane turned about the rim, or its cylinder
+leaned into a cone. Along a
+straight edge the round is still an exact cylinder of the asked radius, its axis `r` from the kept
+face and `r` from the rim.
+
+This is built for a lone round along a straight edge between planes, or along a circular edge
+between a plane square to its axis and a coaxial cylinder, whose ends are cut by planes
+(`crate::blend::fillet_outline`). A round that passes the rim within the tolerance, or whose rail
+stays on its wall, a round wider than both its faces (no ball tangent to one face and through
+the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
+at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
+
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
 under the chamfer, and the chamfer takes exactly what lies in the body. The wall keeps its top as a

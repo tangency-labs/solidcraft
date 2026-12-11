@@ -221,18 +221,27 @@ fn a_chamfer_leaving_a_strip_below_resolution_is_refused_with_the_size_that_keep
     }
 }
 
-/// The round at the sizes of the issue: 1.2e-4 and 1e-4 under its bound 5 + 2 sqrt 2 (strip
-/// heights 4.3e-5, 3.6e-5) said only "does not sew"; 7e-5 under fell in two with a bad loop.
-/// 1.5e-4 under (5.4e-5) builds, as before.
+/// The round at the sizes of the issue: 1.2e-4 and 1e-4 under the bound 5 + 2 sqrt 2 of a
+/// round on the top continued past its back edge (strip heights 4.3e-5, 3.6e-5) said only
+/// "does not sew"; 7e-5 under fell in two with a bad loop. Since #30466 the round keeps the
+/// top's back edge instead: the ball, tangent to the front, passes through (4, 10), so the
+/// bridge keeps a strip whose height at the back is its whole 1 and there is no strip near
+/// the resolution. Each builds one piece at that closed form: the section above the arc,
+/// `r xc - ∫₀^xc sqrt(r² - u²) du` with xc = sqrt(r² - (r - 4)²), over the 16 of full
+/// section, and its part between z = 9 and 10 over the 4 of bridge.
 #[test]
-fn a_round_keeps_the_strip_it_resolves_and_refuses_the_one_it_does_not() {
+fn a_round_near_the_old_strip_bound_keeps_the_top_s_back_edge() {
     let bound = 5.0 + 2.0 * 2.0_f64.sqrt();
-    let (_, b, done) = bridge(bound - 1.5e-4, 1);
-    done.unwrap();
-    assert_eq!(lumps(&b), 1);
-    for under in [1.2e-4, 1e-4, 7e-5] {
-        let (_, _, done) = bridge(bound - under, 1);
-        let (reason, _) = done.expect_err("refused");
-        assert_eq!(reason, Some(NoRoomReason::StripBelowResolution), "{under}");
+    for under in [1.5e-4, 1.2e-4, 1e-4, 7e-5] {
+        let r = bound - under;
+        let (k, mut b, done) = bridge(r, 1);
+        done.unwrap_or_else(|e| panic!("{under}: {e:?}"));
+        assert_eq!(lumps(&b), 1, "{under}");
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * det::asin(u / r)) / 2.0;
+        let xc = (r * r - (r - 4.0) * (r - 4.0)).sqrt();
+        let u0 = xc - 1.0;
+        let want = 656.0 - 16.0 * (r * xc - q(xc)) - 4.0 * (r * (xc - u0) - (q(xc) - q(u0)));
+        let v = volume_of(&k, &mut b);
+        assert!((v - want).abs() <= 1e-9 * want, "{under}: {v} vs {want}");
     }
 }
