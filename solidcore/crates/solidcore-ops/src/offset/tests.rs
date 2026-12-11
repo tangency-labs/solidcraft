@@ -12654,6 +12654,76 @@ fn offset_chamfered_hole_near_corner_past_adjacent_walls_and_corner() {
     }
 }
 
+/// #29626: a large chamfered cylinder (r 20 m, h 30 m, 3 m × 4 m top chamfer, 2 m wall, bottom
+/// open) standing far from the origin shells cleanly without a spurious `SmFace::Test #36`
+/// ("Face Near missing Seam") failure on the offset chamfer B-spline face.
+///
+/// Exact shell volume:
+/// - Outer cylinder + 3:4:5 frustum: `V_out = pi * (20^2 * 26 + 4/3 * (20^2 + 20*17 + 17^2)) * 10^9`
+///   `= 11_772 * 10^9 * pi mm^3`.
+/// - Inner cavity (`r_in = 18 m`, top at 28 m, inner chamfer shifted (-1.6 m, -1.2 m) meets `r = 18 m`
+///   at `z = 76/3 m` and `z = 28 m` at `r = 16 m`): `V_in = (80_816 / 9) * 10^9 * pi mm^3`.
+/// - `V_shell = (25_132 / 9) * 10^9 * pi ≈ 8_772_722_952_230.5625 mm^3`.
+#[test]
+fn chamfered_large_cylinder_off_origin_shells_without_near_seam_refusal() {
+    let expected_volume = (25_132.0 / 9.0) * 1.0e9 * PI;
+    for base in [[100_000.0, 0.0, 0.0], [100_000.0, -200_000.0, 50_000.0]] {
+        let circle = crate::sweep::Curve::Arc {
+            center: base,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 20_000.0,
+            start: 0.6131,
+            end: 0.6131 + std::f64::consts::TAU,
+        };
+        let b = crate::sweep::extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            30_000.0,
+            0.0,
+            crate::sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let (b, _) = Body::from_record(&rec, true).unwrap();
+        let edge = edge_at(
+            &b,
+            [base[0] + 12_000.0, base[1] + 16_000.0, base[2] + 30_000.0],
+        );
+        let o = order(&b);
+        let top = face(&b, &o, |bx| {
+            (bx.min().z - (base[2] + 30_000.0)).abs() < 1.0
+                && (bx.max().z - (base[2] + 30_000.0)).abs() < 1.0
+        });
+        crate::blend::chamfer_sides_ordered(
+            &b,
+            &o,
+            &[edge],
+            &[top],
+            3_000.0,
+            crate::blend::ChamferSecond::Distance(4_000.0),
+        )
+        .unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let (b, _) = Body::from_record(&rec, true).unwrap();
+        let o = order(&b);
+        let bottom = face(&b, &o, |bx| {
+            (bx.min().z - base[2]).abs() < 1.0 && (bx.max().z - base[2]).abs() < 1.0
+        });
+        shell_with(&b, &o, &[bottom], -2_000.0, Contract::Proved)
+            .unwrap_or_else(|e| panic!("base {base:?}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap(), "base {base:?}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "base {base:?}: {}", report.text);
+        let measured = volume(&b);
+        assert!(
+            rel(measured, expected_volume) < 1e-9,
+            "base {base:?}: measured {measured} vs expected {expected_volume}"
+        );
+    }
+}
+
 /// A ring move that fails once built (#27064, review of #28584) leaves the wall to the general
 /// move, which builds it from the body as it was (the ring's edit rolled back), so the ring never
 /// refuses a wall the general way would move. A cancelled call, or one out of fuel, still stops
