@@ -125,6 +125,13 @@ pub(crate) fn one_letter() -> bool {
     ONE_LETTER.with(std::cell::Cell::get)
 }
 
+/// The profiles a pointer on profile `index` of `sketch` stands for as one text: [`text_profiles`],
+/// unless Shift is held (it picks one letter). A click picks them and the hover lights them, so
+/// the two cannot drift apart.
+pub(crate) fn whole_text(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    if one_letter() { None } else { text_profiles(s, sketch, index) }
+}
+
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
 /// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
 /// letter that other geometry crosses (a face's projected edge the text runs over) is cut into

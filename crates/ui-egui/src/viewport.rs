@@ -9449,6 +9449,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::select_other::hovered_occurrence(app).hash(&mut h);
     crate::select_other::hovered_face(app).hash(&mut h);
     crate::select_other::hovered_profile(app).hash(&mut h);
+    // Shift lights one letter of a text, not the whole text.
+    crate::sketch_text::one_letter().hash(&mut h);
     app.viewport.hover_plane.hash(&mut h);
     app.viewport.hover_origin.hash(&mut h);
     // The hovered joint lights the geometry it uses (#27919).
@@ -11054,16 +11056,20 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         }
         // While a dimension's value is typed the sketch is drawn at it: the design's profile
         // would show over the resized one.
-        Some(Hit::Profile { sketch, index })
-            if !sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && i2 == index))
-                && crate::dim_view::previewed_sketch(app) != Some(*sketch) =>
-        {
-            let picked_row = profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && i == index);
-            let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
-                && app.ui.visual_style != 2
-                && profile_fill_shown(app, *sketch)
-                && solidcraft_engine::view::sketch_shown(&app.session, *sketch);
-            profile_fill_through(&mut feedback, app, *sketch, *index, t.hover_profile, t.hover_profile_edge, through);
+        // A letter of a sketch text lights the whole text, as a click picks it.
+        Some(Hit::Profile { sketch, index }) if crate::dim_view::previewed_sketch(app) != Some(*sketch) => {
+            for index in hovered_profiles(app, *sketch, *index) {
+                if sel.iter().any(|x| matches!(x, Sel::Profile { sketch: s2, index: i2 } if s2 == sketch && *i2 == index)) {
+                    continue;
+                }
+                let picked_row =
+                    profiles_can_be_covered && matches!(list_hover, Some(Sel::Profile { sketch: s, index: i }) if s == sketch && *i == index);
+                let through = (app.viewport.hover_profile_behind && app.dialog.is_some() || picked_row)
+                    && app.ui.visual_style != 2
+                    && profile_fill_shown(app, *sketch)
+                    && solidcraft_engine::view::sketch_shown(&app.session, *sketch);
+                profile_fill_through(&mut feedback, app, *sketch, index, t.hover_profile, t.hover_profile_edge, through);
+            }
         }
         _ => {}
     }
@@ -13910,12 +13916,19 @@ fn dragged_with(app: &SolveApp, id: &str) -> Vec<String> {
     rest
 }
 
+/// The profiles lit with the hovered profile `index` of `sketch`: the whole text when it is a
+/// letter and a click would pick the whole text ([`picked_selection`]; an open dialog's input
+/// that takes one item at a time picks the letter alone), else the profile itself.
+fn hovered_profiles(app: &SolveApp, sketch: u64, index: usize) -> Vec<usize> {
+    let whole = app.dialog.as_ref().is_none_or(|d| d.active_input().is_some_and(|i| i.multi));
+    whole.then(|| crate::sketch_text::whole_text(&app.session, sketch, index)).flatten().unwrap_or_else(|| vec![index])
+}
+
 /// What a click on `sel` picks: its pieces ([`grouped_selection`]), and for a letter of a sketch
 /// text the whole text, unless Shift is held (Shift picks the one letter).
 pub(crate) fn picked_selection(s: &solidcraft_engine::Session, sel: &Sel) -> Vec<Sel> {
     if let Sel::Profile { sketch, index } = sel
-        && !crate::sketch_text::one_letter()
-        && let Some(letters) = crate::sketch_text::text_profiles(s, *sketch, *index)
+        && let Some(letters) = crate::sketch_text::whole_text(s, *sketch, *index)
     {
         return letters.into_iter().map(|index| Sel::Profile { sketch: *sketch, index }).collect();
     }
