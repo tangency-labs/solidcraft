@@ -11514,3 +11514,292 @@ fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
     );
     assert!(result_both.is_manifold_solid().unwrap());
 }
+
+/// Exact area of the intersection of a disk of radius `r` centred at `(0, 0)` with the
+/// axis-aligned rectangle `[x0, x1] x [y0, y1]`.
+#[allow(clippy::disallowed_methods)] // test oracle, not ops computing geometry
+fn disk_rect_intersection_area(r: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> f64 {
+    if !(r > 0.0 && x0 < x1 && y0 < y1) {
+        return 0.0;
+    }
+    let y_lo = y0.max(-r);
+    let y_hi = y1.min(r);
+    if y_lo >= y_hi {
+        return 0.0;
+    }
+    let mut ys = Vec::with_capacity(6);
+    ys.push(y_lo);
+    ys.push(y_hi);
+    for c in [x0, x1] {
+        if c.abs() < r {
+            let y = (r * r - c * c).sqrt();
+            for cand in [-y, y] {
+                if cand > y_lo && cand < y_hi {
+                    ys.push(cand);
+                }
+            }
+        }
+    }
+    ys.sort_by(f64::total_cmp);
+    let r2 = r * r;
+    let anti = |y: f64| {
+        let clamped = (y / r).clamp(-1.0, 1.0);
+        0.5 * (y * (r2 - y * y).max(0.0).sqrt() + r2 * det::asin(clamped))
+    };
+    let mut area = 0.0;
+    for w in ys.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        if b - a <= 1e-15 {
+            continue;
+        }
+        let m = 0.5 * (a + b);
+        let wm = (r2 - m * m).max(0.0).sqrt();
+        let hi_val = x1.min(wm);
+        let lo_val = x0.max(-wm);
+        if hi_val <= lo_val {
+            continue;
+        }
+        let int_hi = if x1 < wm {
+            x1 * (b - a)
+        } else {
+            anti(b) - anti(a)
+        };
+        let int_lo = if x0 > -wm {
+            x0 * (b - a)
+        } else {
+            -(anti(b) - anti(a))
+        };
+        area += int_hi - int_lo;
+    }
+    area
+}
+
+/// #30927: boolean union, difference, and intersection when a torus's flat top or bottom
+/// circle touches a box edge (quartic boundary tangency on `x = 0`, plus intersection
+/// kept-region void recheck) or a perpendicular cylinder's extreme generator (torus-cylinder
+/// tacnode). Both native and record-round-tripped operands, in both operand orders, must
+/// produce valid solids matching the independently integrated horizontal-slice volumes.
+#[test]
+#[allow(clippy::disallowed_methods)] // test oracle, not ops computing geometry
+fn torus_flat_circle_tangency_with_box_edge_and_cylinder_generator() {
+    use solidcore_ops::make_torus;
+    all_fixes();
+
+    let rt = |b: Body| {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+    let torus_vol = |major: f64, minor: f64| 2.0 * PI * PI * major * minor * minor;
+
+    // --- Case 1: Box [0, 30] x [0, 20] x [15, 25] + Torus (10, 15, 22.5), R=10, r=2.5 ---
+    // Torus top circle at z = 25 touches box edge (x = 0, z = 25) at (0, 15, 25).
+    let v_box = 30.0 * 20.0 * 10.0;
+    let v_t1 = torus_vol(10.0, 2.5);
+    // Horizontal slice at z = 22.5 + 2.5 * sin(theta), dz = 2.5 * cos(theta) dtheta.
+    let v_inter_1 = simpson(
+        |theta| {
+            let c = det::cos(theta);
+            let w = 2.5 * c;
+            let area = disk_rect_intersection_area(10.0 + w, -10.0, 20.0, -15.0, 5.0)
+                - disk_rect_intersection_area(10.0 - w, -10.0, 20.0, -15.0, 5.0);
+            area * 2.5 * c
+        },
+        -0.5 * PI,
+        0.5 * PI,
+        2000,
+    );
+
+    let rect = [
+        Curve::Line {
+            start: [0.0, 0.0, 15.0],
+            end: [30.0, 0.0, 15.0],
+        },
+        Curve::Line {
+            start: [30.0, 0.0, 15.0],
+            end: [30.0, 20.0, 15.0],
+        },
+        Curve::Line {
+            start: [30.0, 20.0, 15.0],
+            end: [0.0, 20.0, 15.0],
+        },
+        Curve::Line {
+            start: [0.0, 20.0, 15.0],
+            end: [0.0, 0.0, 15.0],
+        },
+    ];
+    let mk_box1 = |use_rt: bool| {
+        let b = extrude(
+            &rect,
+            [0.0, 0.0, 1.0],
+            10.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if use_rt {
+            rt(b)
+        } else {
+            b
+        }
+    };
+    let mk_torus1 = |use_rt: bool| {
+        let t = make_torus([10.0, 15.0, 22.5], 10.0, 2.5).unwrap();
+        if use_rt {
+            rt(t)
+        } else {
+            t
+        }
+    };
+
+    for (tag, use_rt) in [("case1 native", false), ("case1 round-trip", true)] {
+        for (op_name, op, swap, want_vol, expect_manifold) in [
+            (
+                "box U torus",
+                BooleanOp::Union,
+                false,
+                v_box + v_t1 - v_inter_1,
+                true,
+            ),
+            (
+                "box - torus",
+                BooleanOp::Subtract,
+                false,
+                v_box - v_inter_1,
+                false,
+            ),
+            ("box ∩ torus", BooleanOp::Intersect, false, v_inter_1, true),
+            (
+                "torus U box",
+                BooleanOp::Union,
+                true,
+                v_box + v_t1 - v_inter_1,
+                true,
+            ),
+            (
+                "torus - box",
+                BooleanOp::Subtract,
+                true,
+                v_t1 - v_inter_1,
+                true,
+            ),
+            ("torus ∩ box", BooleanOp::Intersect, true, v_inter_1, true),
+        ] {
+            let (a, b) = if swap {
+                (mk_torus1(use_rt), mk_box1(use_rt))
+            } else {
+                (mk_box1(use_rt), mk_torus1(use_rt))
+            };
+            let res = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("{tag} {op_name} failed: {e}"))
+                .unwrap_or_else(|| panic!("{tag} {op_name} returned empty"));
+            let chk = res.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{tag} {op_name} invalid:\n{}", chk.text);
+            if expect_manifold {
+                assert!(
+                    res.is_manifold_solid().unwrap(),
+                    "{tag} {op_name} not manifold"
+                );
+            }
+            let vol = volume(&res);
+            assert!(
+                (vol - want_vol).abs() <= 1e-4 * want_vol.max(1.0),
+                "{tag} {op_name}: vol={vol:.6} != oracle={want_vol:.6}"
+            );
+        }
+    }
+
+    // --- Case 2: Torus (30, 12.5, 15), R=12.5, r=2.5 + Cylinder X from (17.5, 0, 20), r=7.5, h=22.5 ---
+    // Torus bottom circle at z = 12.5 touches cylinder lowest generator at (30, 0, 12.5).
+    let v_t2 = torus_vol(12.5, 2.5);
+    let v_cyl2 = PI * 7.5 * 7.5 * 22.5;
+    let v_inter_2 = simpson(
+        |theta| {
+            let s = det::sin(theta);
+            let c = det::cos(theta);
+            let z = 15.0 + 2.5 * s;
+            let hy = (7.5 * 7.5 - (z - 20.0) * (z - 20.0)).max(0.0).sqrt();
+            let w = 2.5 * c;
+            let area = disk_rect_intersection_area(12.5 + w, -12.5, 10.0, -12.5 - hy, -12.5 + hy)
+                - disk_rect_intersection_area(12.5 - w, -12.5, 10.0, -12.5 - hy, -12.5 + hy);
+            area * 2.5 * c
+        },
+        -0.5 * PI,
+        0.5 * PI,
+        2000,
+    );
+
+    let circle = Curve::Arc {
+        center: [17.5, 0.0, 20.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 7.5,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    };
+    let mk_torus2 = |use_rt: bool| {
+        let t = make_torus([30.0, 12.5, 15.0], 12.5, 2.5).unwrap();
+        if use_rt {
+            rt(t)
+        } else {
+            t
+        }
+    };
+    let mk_cyl2 = |use_rt: bool| {
+        let c = extrude(
+            std::slice::from_ref(&circle),
+            [1.0, 0.0, 0.0],
+            22.5,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        if use_rt {
+            rt(c)
+        } else {
+            c
+        }
+    };
+
+    for (tag, use_rt) in [("case2 native", false), ("case2 round-trip", true)] {
+        for (op_name, op, swap, want_vol) in [
+            (
+                "torus U cyl",
+                BooleanOp::Union,
+                false,
+                v_t2 + v_cyl2 - v_inter_2,
+            ),
+            ("torus - cyl", BooleanOp::Subtract, false, v_t2 - v_inter_2),
+            ("torus ∩ cyl", BooleanOp::Intersect, false, v_inter_2),
+            (
+                "cyl U torus",
+                BooleanOp::Union,
+                true,
+                v_t2 + v_cyl2 - v_inter_2,
+            ),
+            ("cyl - torus", BooleanOp::Subtract, true, v_cyl2 - v_inter_2),
+            ("cyl ∩ torus", BooleanOp::Intersect, true, v_inter_2),
+        ] {
+            let (a, b) = if swap {
+                (mk_cyl2(use_rt), mk_torus2(use_rt))
+            } else {
+                (mk_torus2(use_rt), mk_cyl2(use_rt))
+            };
+            let res = boolean(a, b, op)
+                .unwrap_or_else(|e| panic!("{tag} {op_name} failed: {e}"))
+                .unwrap_or_else(|| panic!("{tag} {op_name} returned empty"));
+            let chk = res.check(CheckLevel::All).unwrap();
+            assert!(chk.is_valid(), "{tag} {op_name} invalid:\n{}", chk.text);
+            assert!(
+                res.is_manifold_solid().unwrap(),
+                "{tag} {op_name} not manifold"
+            );
+            let vol = volume(&res);
+            assert!(
+                (vol - want_vol).abs() <= 1e-4 * want_vol.max(1.0),
+                "{tag} {op_name}: vol={vol:.6} != oracle={want_vol:.6}"
+            );
+        }
+    }
+}
