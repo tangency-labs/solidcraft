@@ -5875,3 +5875,44 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
         assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
     }
 }
+
+/// #7596: Thread adds to an existing round wall; Hole makes a tapped opening in a flat face.
+#[test]
+fn flat_face_thread_refusal_points_to_a_working_threaded_hole() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "solid.extrude", json!({"distance":"40 mm"}));
+    let face = [-1.1509736206004817, -0.8292473403024019, 40.0];
+    let before = s.doc.to_json();
+    let stock_volume = volume(&mut s, "Body1");
+    for modeled in [false, true] {
+        let error = s.execute("solid.thread", &json!({"face":face,"modeled":modeled})).unwrap_err().to_string();
+        assert!(
+            error.contains("Thread needs the round wall of a hole or shaft; for a threaded hole in this face, use Hole with a thread."),
+            "{error}"
+        );
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(volume(&mut s, "Body1"), stock_volume);
+        assert!(s.model.state().threads.is_empty());
+    }
+    // A pick away from any face retains the original refusal.
+    let error = s.execute("solid.thread", &json!({"face":[100,100,100]})).unwrap_err().to_string();
+    assert!(error.contains("no cylindrical face there to thread"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.hole", json!({"position":face,"direction":[0,0,-1],"thread":"M8","modeled":true}));
+    let threads = run(&mut s, "model.threads", json!({}));
+    assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(threads["threads"][0]["designation"], "M8");
+    assert_eq!(threads["threads"][0]["internal"], true);
+    // ISO metric M8 coarse has P=1.25 mm. Its basic internal minor diameter is
+    // D1 = D - 5H/4, H = sqrt(3)*P/2. A through thread removes more than the
+    // minor bore, less than the major bore: pi*r_stock²*L - pi*(D/2)²*L.
+    let major = 8.0;
+    let minor = major - 5.0 * 3.0_f64.det_sqrt() * 1.25 / 8.0;
+    let stock = PI * 10.0 * 10.0 * 40.0;
+    let lower = stock - PI * major * major * 40.0 / 4.0;
+    let upper = stock - PI * minor * minor * 40.0 / 4.0;
+    let actual = volume(&mut s, "Body1");
+    assert!(actual > lower && actual < upper, "{lower} < {actual} < {upper}");
+}
