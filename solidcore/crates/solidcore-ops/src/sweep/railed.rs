@@ -246,6 +246,19 @@ pub fn refine_for_rails(
     solidcore::sweep::loft_rails::refine_for_rails(columns, rails).map_err(refused)
 }
 
+/// Interpolate a station between adjacent paired sections, using the kernel's
+/// span-local construction. See [`solidcore::sweep::loft_rails::interpolate_rail_station`].
+///
+/// # Errors
+/// [`Error::Refused`] for invalid curves, unpaired sections or a fraction outside [0, 1].
+pub fn interpolate_rail_station(
+    a: &[super::LoftCurve],
+    b: &[super::LoftCurve],
+    f: f64,
+) -> Result<Vec<super::LoftCurve>> {
+    solidcore::sweep::loft_rails::interpolate_rail_station(a, b, f).map_err(refused)
+}
+
 /// A loft station's curves moved so that the points three or more guide rails guide land on
 /// them, as the kernel's railed loft warps its own stations
 /// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at

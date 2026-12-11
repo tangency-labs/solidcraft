@@ -669,3 +669,47 @@ fn a_half_nose_lofted_along_rails_joins_its_mirror_image_on_x_0() {
         assert!((whole.bbox.min.x + whole.bbox.max.x).abs() <= 1e-6, "rails {rails}: {:?}", whole.bbox);
     }
 }
+
+/// A distant taper must not pinch the straight span between equal airfoils.
+/// These are two cubic Bezier sides of our own profile, not imported geometry.
+#[test]
+fn a_single_rail_airfoil_loft_keeps_the_equal_sections_span() {
+    let mut s = crate::session();
+    let upper = [[0.0, 0.0], [0.0, 6.0], [15.0, 6.0], [40.0, 0.0]];
+    let lower = [[40.0, 0.0], [15.0, -2.0], [0.0, -2.0], [0.0, 0.0]];
+    for (name, z, scale, shift) in [("Root", 0.0, 1.0, 0.0), ("Middle", 100.0, 1.0, 0.0), ("Tip", 120.0, 0.8, 20.0)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        for side in [upper, lower] {
+            let points: Vec<_> = side.iter().map(|[x, y]| [shift + scale * x, scale * y]).collect();
+            run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    run(&mut s, "sketch.create", json!({"name": "Guide", "plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 100]]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 100], [12, 100.0 + 20.0 / 3.0], [20, 100.0 + 40.0 / 3.0], [20, 120]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.loft",
+        json!({
+            "sections": [{"sketch": "Root"}, {"sketch": "Middle"}, {"sketch": "Tip"}],
+            "rails": [{"sketch": "Guide", "curves": ["l1", "s1"]}],
+            "exact_regions": true, "operation": "new", "body_name": "Wing"
+        }),
+    );
+    let wing = measure(&s, "Wing");
+    // Green's theorem on the two cubic Beziers gives area 162 mm²:
+    // |1/2 integral(x y' - y x') dt| = 162. The tip's area is 0.8² times this.
+    // The rail length lies between its endpoint chords and its control polygon.
+    // Requiring the volume inside the *inner* interval below implies it is also
+    // between minimum area * actual length and maximum area * actual length.
+    let chord_length = 100.0 + (20.0_f64 * 20.0 + 20.0 * 20.0).sqrt();
+    let polygon_length =
+        100.0 + (12.0_f64 * 12.0 + (20.0 / 3.0_f64).det_powi(2)).sqrt() + (8.0_f64 * 8.0 + (20.0 / 3.0_f64).det_powi(2)).sqrt() + 20.0 / 3.0;
+    let minimum = 0.8 * 0.8 * 162.0 * polygon_length;
+    let maximum = 162.0 * chord_length;
+    assert!(wing.volume >= minimum && wing.volume <= maximum, "volume {} outside [{minimum}, {maximum}]", wing.volume);
+    // The unchanged straight span alone contributes 100 * 162 mm³.
+    assert!(wing.volume >= 100.0 * 162.0, "the equal sections' span pinched: {}", wing.volume);
+}

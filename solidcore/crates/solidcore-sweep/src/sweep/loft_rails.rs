@@ -21,9 +21,9 @@
 //!
 //! **The stations (SolidCraft's construction, carried over).** The sections are at loft
 //! parameters in proportion to the mean distance between their curves' starts. The plain loft
-//! at a parameter `v` moves each control point of each section curve along the curve through
-//! its counterparts in every section (a line between two sections; the kernel's interpolation
-//! of degree `min(3, sections - 1)` at the sections' parameters across more). A rail meets each
+//! at a parameter `v` interpolates each control point between its counterparts in the two
+//! adjacent sections. This local, convex interpolation prevents a later section from
+//! overshooting the earlier spans before the rail map sizes them. A rail meets each
 //! section where it crosses the section's plane, at a point of the section's curves within the
 //! loft's tolerance ([`RailLoftOptions::tolerance`]); that point, as a wire parameter
 //! (the curve's index plus the fraction of its parameter range), is the point the rail guides.
@@ -111,8 +111,7 @@ use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use crate::nurbs::certificate;
 use crate::nurbs::crv_basic::Curve as NurbCurve;
-use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
-use crate::nurbs::knots::{KnotVector, Side};
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
 use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
@@ -481,74 +480,53 @@ fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
     Ok(lo.distance(hi))
 }
 
-/// The plain loft across more than two sections at the parameters `along`: per (curve, control
-/// point), the curve through its counterparts in every section (the kernel's interpolation of
-/// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
-fn across_curves(
-    sections: &[Vec<(Plain, NurbCurve)>],
-    along: &[f64],
-) -> Result<Vec<Vec<NurbCurve>>> {
-    let count = sections.len();
-    let mut across = Vec::new();
-    if count <= 2 {
-        return Ok(across);
+/// A station between adjacent, paired sections. Interpolation is local to the span:
+/// a later section cannot displace the middle or change the size of an earlier span.
+/// Euclidean control points and positive weights are interpolated separately, as in
+/// the two-section loft. Convex weights keep every control point between its partners.
+///
+/// # Errors
+/// Invalid input for a non-finite fraction, invalid curves or unpaired sections.
+pub fn interpolate_rail_station(
+    a: &[SectionCurve],
+    b: &[SectionCurve],
+    f: f64,
+) -> Result<Vec<SectionCurve>> {
+    if !f.is_finite() || !(0.0..=1.0).contains(&f) || a.is_empty() || a.len() != b.len() {
+        return Err(invalid(
+            "a rail station needs paired sections and a fraction in [0, 1]",
+        ));
     }
-    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
-    let degree = (count - 1).min(3);
-    let knots = interp_knot_vector(along, degree)?;
-    let kv = KnotVector::from_slice(&knots)?;
-    for (kk, (plain, _)) in lead.iter().enumerate() {
-        let mut per = Vec::new();
-        for j in 0..plain.points.len() {
-            let mut pts = Vec::new();
-            for s in sections {
-                let q = s
-                    .get(kk)
-                    .and_then(|(c, _)| c.points.get(j))
-                    .ok_or_else(|| invalid("a section's control point"))?;
-                pts.push(*q);
+    a.iter()
+        .zip(b)
+        .map(|(a, b)| {
+            let a = plain_of(a)?;
+            let b = plain_of(b)?;
+            // Keep the existing pairing contract (Plain::pairs), including its knot
+            // roundoff allowance. Weights may differ: their convex blend stays positive.
+            let knots_pair = a.knots.len() == b.knots.len()
+                && a.knots
+                    .iter()
+                    .zip(&b.knots)
+                    .all(|(x, y)| (x - y).abs() <= 1e-9 * (1.0 + x.abs()));
+            if a.degree != b.degree || !knots_pair || a.points.len() != b.points.len() {
+                return Err(invalid("a rail station's section curves do not pair"));
             }
-            per.push(interp_given_params(&pts, along, &kv, degree)?);
-        }
-        across.push(per);
-    }
-    Ok(across)
-}
-
-/// The plain loft's curves at the parameter `v`: each control point `v` of the way between
-/// two sections, or on its curve across more ([`across_curves`]).
-fn blend(
-    sections: &[Vec<(Plain, NurbCurve)>],
-    across: &[Vec<NurbCurve>],
-    v: f64,
-) -> Result<Vec<(Plain, NurbCurve)>> {
-    let lead = sections.first().ok_or_else(|| invalid("sections"))?;
-    let mut out = Vec::new();
-    if sections.len() == 2 {
-        let last = sections.last().ok_or_else(|| invalid("sections"))?;
-        for ((a, _), (b, _)) in lead.iter().zip(last) {
-            let pts = a
-                .points
-                .iter()
-                .zip(&b.points)
-                .map(|(p, q)| *p + (*q - *p) * v)
-                .collect();
-            let plain = a.with(pts);
-            let nurb = plain.nurb()?;
-            out.push((plain, nurb));
-        }
-        return Ok(out);
-    }
-    for ((a, _), per) in lead.iter().zip(across) {
-        let mut pts = Vec::new();
-        for c in per {
-            pts.push(c.eval(v, Side::Left)?);
-        }
-        let plain = a.with(pts);
-        let nurb = plain.nurb()?;
-        out.push((plain, nurb));
-    }
-    Ok(out)
+            let mut p = a.with(
+                a.points
+                    .iter()
+                    .zip(&b.points)
+                    .map(|(p, q)| *p + (*q - *p) * f)
+                    .collect(),
+            );
+            p.weights = a
+                .weights
+                .as_ref()
+                .zip(b.weights.as_ref())
+                .map(|(a, b)| a.iter().zip(b).map(|(a, b)| a + (b - a) * f).collect());
+            Ok(section_curve(&p))
+        })
+        .collect()
 }
 
 /// A rail through `points` in order, as a guide rail takes it: a degree-1 curve through them,
@@ -1048,8 +1026,6 @@ struct Loft<'a> {
     rails: &'a [&'a Curve],
     opts: &'a RailLoftOptions,
     along: Vec<f64>,
-    /// Per (curve, control point), its curve across the sections (none for two sections).
-    across: Vec<Vec<NurbCurve>>,
     normals: Vec<Vec3>,
     anchors: Vec<Vec<Anchor>>,
     /// The planes its stations keep ([`side_planes()`]).
@@ -1141,7 +1117,6 @@ impl<'a> Loft<'a> {
         for u in &mut along {
             *u /= total;
         }
-        let across = across_curves(&sections, &along)?;
         let planes = if rails.len() <= 2 {
             let columns: Vec<Vec<Vec<Point3>>> = (0..n)
                 .map(|k| {
@@ -1169,7 +1144,6 @@ impl<'a> Loft<'a> {
             rails,
             opts,
             along,
-            across,
             normals: Vec::new(),
             anchors: Vec::new(),
             planes,
@@ -1280,7 +1254,29 @@ impl<'a> Loft<'a> {
 
     /// The plain loft's control points at `v`.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
-        blend(&self.sections, &self.across, v)
+        let i = self
+            .along
+            .partition_point(|u| *u <= v)
+            .saturating_sub(1)
+            .min(self.sections.len().saturating_sub(2));
+        let (Some(a), Some(b), Some(&lo), Some(&hi)) = (
+            self.sections.get(i),
+            self.sections.get(i + 1),
+            self.along.get(i),
+            self.along.get(i + 1),
+        ) else {
+            return Err(invalid("sections"));
+        };
+        let a: Vec<_> = a.iter().map(|(p, _)| section_curve(p)).collect();
+        let b: Vec<_> = b.iter().map(|(p, _)| section_curve(p)).collect();
+        interpolate_rail_station(&a, &b, ((v - lo) / (hi - lo)).clamp(0.0, 1.0))?
+            .iter()
+            .map(|c| {
+                let p = plain_of(c)?;
+                let n = p.nurb()?;
+                Ok((p, n))
+            })
+            .collect()
     }
 
     /// The plain loft's middle at `v` and its unit direction there (SolidCraft's central
@@ -1848,7 +1844,6 @@ impl Birail<'_> {
             self.along,
             self.across,
             along,
-            across,
             chord.length() / self.length,
             self.fit,
         );
