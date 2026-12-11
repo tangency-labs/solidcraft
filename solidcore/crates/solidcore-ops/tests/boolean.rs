@@ -10963,3 +10963,71 @@ fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
         assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
     }
 }
+
+/// #2963, the comment's ring and symmetric twenty-degree revolve cut.
+/// Integrate pi*(outer^2-inner^2) dy; a linear radius from a to b over h
+/// contributes h*(a*a+a*b+b*b)/3. The tool occupies 1/18 of a revolution.
+#[test]
+fn cone_slot_cut_has_no_void_sided_sheet() {
+    all_fixes();
+    fn turned(points: &[[f64; 2]], angle: f64) -> Body {
+        let half = if angle == TAU { 0.0 } else { angle / 2.0 };
+        let point = |p: [f64; 2]| {
+            [
+                p[0] * cad_geom::det::cos(half),
+                p[1],
+                p[0] * cad_geom::det::sin(half),
+            ]
+        };
+        let profile: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| Curve::Line {
+                start: point(a),
+                end: point(b),
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap()
+    }
+    let square_integral = |a: f64, b: f64, h: f64| h * (a * a + a * b + b * b) / 3.0;
+    let stock = PI
+        * (4.0 * (35.0 * 35.0 - 30.0 * 30.0) + square_integral(35.0, 32.5, 2.5)
+            - 2.5 * 30.0 * 30.0
+            + 3.5 * (32.5 * 32.5 - 30.0 * 30.0));
+    for end in [32.5, 32.49885] {
+        let ring = turned(
+            &[
+                [30.0, 0.0],
+                [35.0, 0.0],
+                [35.0, 4.0],
+                [32.5, 6.5],
+                [32.5, 10.0],
+                [30.0, 10.0],
+            ],
+            TAU,
+        );
+        let tool = turned(
+            &[[32.5, 0.0], [35.0, 0.0], [35.0, 4.0], [end, 6.5]],
+            TAU / 18.0,
+        );
+        let result = boolean(ring, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let removed = PI / 18.0
+            * (4.0 * 35.0 * 35.0 + square_integral(35.0, end, 2.5)
+                - square_integral(32.5, end, 6.5));
+        assert!(result.is_manifold_solid().unwrap());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), stock - removed),
+            "volume {}, expected {}",
+            volume(&result),
+            stock - removed
+        );
+        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0], [33.75, 5.25, 0.0]] {
+            assert_eq!(
+                result.classify_point(point).unwrap(),
+                PointClass::Outside,
+                "{point:?}"
+            );
+        }
+    }
+}
