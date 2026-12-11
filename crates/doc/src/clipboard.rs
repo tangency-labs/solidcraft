@@ -683,6 +683,22 @@ impl crate::Feature {
             }
             K::CapturePosition { moves, joints } => {
                 if let PlacementRemap::Clone(Some(clone)) = placements {
+                    // A move's inputs are named in the order of the moves: the names of a move
+                    // left out (a placement outside the copy) go with it.
+                    let mut dropped = Vec::new();
+                    let mut start = 0;
+                    for m in moves.iter() {
+                        let count = K::CapturePosition { moves: vec![m.clone()], joints: Vec::new() }.inputs().len();
+                        if !clone.occurrences.contains_key(&m.occurrence) {
+                            dropped.push(start..start + count);
+                        }
+                        start += count;
+                    }
+                    if !dropped.is_empty() {
+                        let names = std::mem::take(&mut self.param_names);
+                        self.param_names =
+                            names.into_iter().enumerate().filter(|(k, _)| !dropped.iter().any(|r| r.contains(k))).map(|(_, n)| n).collect();
+                    }
                     moves.retain(|m| clone.occurrences.contains_key(&m.occurrence));
                     for m in moves {
                         if let Some(&mapped) = clone.occurrences.get(&m.occurrence) {
@@ -702,6 +718,32 @@ impl crate::Feature {
             _ => {}
         }
         Ok(())
+    }
+}
+
+impl crate::FeatureKind {
+    /// Point a pasted feature's picks at what the same paste copied: sketch points, curves and
+    /// planes by the copied sketch's id, faces and edges by their names on the copied bodies, as
+    /// a copy into a new component does. A pick of something the paste left behind stays on it.
+    /// A plane with an exact face attachment and a placed edge are left out: paste maps those
+    /// itself (`AnchorPaste`, a Coil's axis), and a second mapping would carry a copy's name on
+    /// to the copy of a body that had that name (`X` -> `X (2)` -> `X (2)(2)`).
+    pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
+        use crate::feature_geometry::Geo;
+        use crate::walk::Walk;
+        let mut result = Ok(());
+        self.walk_geometry_mut(&mut |g| {
+            if result.is_ok() {
+                result = match g {
+                    Geo::Construct(crate::construct::GeoRef::PlacedEdge { .. }) => Ok(()),
+                    Geo::Plane(p) if crate::face_anchor::plane_face_anchor(p).is_some() => Ok(()),
+                    Geo::Construct(r) => remap_geo(r, ids, bodies, 0, PlacementRemap::InPlace),
+                    Geo::Plane(p) => remap_plane(p, ids, bodies, 0, PlacementRemap::InPlace),
+                    _ => Ok(()),
+                };
+            }
+        });
+        result
     }
 }
 

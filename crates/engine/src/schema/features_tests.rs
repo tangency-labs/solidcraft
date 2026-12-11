@@ -48,6 +48,7 @@ fn schemas_and_the_key_check_agree() {
             "component_name",
             "corner",
             "height",
+            "keep_removed",
             "length",
             "name",
             "new_component",
@@ -67,6 +68,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "component_name",
             "convention",
+            "corner",
             "curves",
             "direction",
             "distance",
@@ -79,6 +81,7 @@ fn schemas_and_the_key_check_agree() {
             "faces",
             "fixed",
             "from",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -99,6 +102,7 @@ fn schemas_and_the_key_check_agree() {
             "to",
             "to2",
             "to_body_apart",
+            "to_next",
             "to_offset",
             "to_offset2",
             "touching",
@@ -124,6 +128,7 @@ fn schemas_and_the_key_check_agree() {
             "fixed",
             "join_profile_arcs",
             "join_profile_curves",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -147,6 +152,7 @@ fn schemas_and_the_key_check_agree() {
             "component_name",
             "diameter",
             "height",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -165,6 +171,7 @@ fn schemas_and_the_key_check_agree() {
             "center",
             "component_name",
             "diameter",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -181,6 +188,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "center",
             "component_name",
+            "keep_removed",
             "major",
             "minor",
             "name",
@@ -201,6 +209,7 @@ fn schemas_and_the_key_check_agree() {
             "component_name",
             "diameter",
             "height",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -220,6 +229,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "component_name",
             "diameter",
+            "keep_removed",
             "name",
             "new_component",
             "operation",
@@ -347,6 +357,7 @@ fn combine_schema_and_the_key_check_agree() {
             "starts",
             "steep_flank",
             "tip",
+            "to_bottom",
             "up_to",
         ],
     );
@@ -523,6 +534,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "extent": "full", "length": 5})),
         ("solid.thread", json!({"face": [3, 0, 5], "from": "top"})),
         ("solid.thread", json!({"face": [3, 0, 5], "continuous_flanks": 1})),
+        ("solid.thread", json!({"face": [3, 0, 5], "to_bottom": 1})),
     ]);
 }
 
@@ -655,6 +667,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "face",
         "face_body",
         "fixed",
+        "keep_removed",
         "name",
         "new_component",
         "operation",
@@ -1463,9 +1476,7 @@ fn revolve_wrong_typed_keys_are_reported() {
         ("direction", json!(true)),
         ("symmetric", json!("yes")),
         ("exact_regions", json!(1)),
-        ("angle", json!(true)),
         ("angle", json!("  ")),
-        ("angle2", json!([])),
         ("face", json!("x")),
         ("face", json!([1, 2])),
         ("face_body", json!(5)),
@@ -1484,6 +1495,31 @@ fn revolve_wrong_typed_keys_are_reported() {
         assert!(r["param_warnings"].as_array().is_some_and(|w| w.len() == 1), "{p}: {r}");
         let mut strict = revolve_rig(ParamCheck::Strict);
         assert!(strict.execute("solid.revolve", &p).is_err(), "{p}");
+    }
+    // An angle of the wrong kind is refused by the handler too, never read as left out.
+    for (key, value) in [("angle", json!(true)), ("angle2", json!([]))] {
+        let p = json!({"axis": "y", "angle": 30, key: value});
+        for level in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+            let e = revolve_rig(level).execute("solid.revolve", &p).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(e.contains(&format!("`{key}`")), "{p}: {e}");
+        }
+    }
+}
+
+/// `solid.revolve` To a plane, a plane's name or a construction point (#8527) runs under the
+/// strict check without warnings, and the input schema takes each call. The plane XY holds the
+/// profile's axis y.
+#[test]
+fn revolve_to_a_plane_or_a_construction_point_passes_the_strict_check() {
+    let schema = input_schema_for::<super::RevolveParams>();
+    let schema = schema.as_value();
+    for to in [json!({"plane": "XY"}), json!("XY"), json!({"construct_point": "Stop"})] {
+        let mut s = revolve_rig(ParamCheck::Strict);
+        s.execute("construct.point.vertex", &json!({"point": {"point": [3, 5, 4]}, "name": "Stop"})).unwrap_or_else(|e| panic!("{e}"));
+        let p = json!({"sketch": "Profile", "axis": "y", "to": to});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.revolve", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
     }
 }
 
@@ -1821,12 +1857,17 @@ fn path_pattern_contract_keeps_the_handlers_errors() {
     for p in [
         with(along(), json!({"orientation": 5})),
         with(along(), json!({"flip": "yes"})),
-        with(along(), json!({"distance": true})),
         with(along(), json!({"sketch": true})),
         with(along(), json!({"cuont": 3})),
     ] {
         assert!(grid_rig(ParamCheck::Off).execute("solid.pattern.path", &p).is_ok(), "{p} works today");
         assert!(grid_rig(ParamCheck::Strict).execute("solid.pattern.path", &p).is_err(), "{p}");
+    }
+    // A distance of the wrong kind is refused by the handler too, never read as left out.
+    let p = with(along(), json!({"distance": true}));
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let e = grid_rig(level).execute("solid.pattern.path", &p).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("`distance`"), "{p}: {e}");
     }
 }
 
@@ -2200,6 +2241,7 @@ fn thread_replies_match_its_output_schema() {
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}, {"body": "B", "point": [23, 0, 5]}], "designation": "M6"}),
         json!({"faces": [{"body": "A", "point": [3, 0, 5]}], "single_face_selection": true, "designation": "M6x0.75"}),
         json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "tip": "start", "chamfer_angle": "30 deg", "chamfer_depth": 0.5, "ease_out": "standard", "from": [3, 0, 10]}),
+        json!({"face": [3, 0, 5], "designation": "M6", "modeled": true, "to_bottom": false, "from": [3, 0, 10]}),
         json!({"face": [3, 0, 5], "designation": "M6", "up_to": {"origin": [0, 0, 6], "normal": [0, 0, 1]}, "from": [3, 0, 0]}),
         json!({"face": [3, 0, 5], "designation": "M6", "extent": "up_to", "up_to": [3, 0, 7], "from": [3, 0, 0]}),
     ];
@@ -2226,4 +2268,50 @@ fn thread_replies_match_its_output_schema() {
     let mut s = shafts();
     s.param_check = ParamCheck::Strict;
     assert!(s.execute("solid.thread", &json!({"face": [3, 0, 5], "desigation": "M6"})).is_err());
+}
+
+/// `solid.extrude`'s `corner`, how a taper closes a sharp corner of the profile, runs under the
+/// strict check without warnings, and the input schema takes each rule.
+#[test]
+fn extrude_taper_corner_passes_the_strict_check() {
+    let schema = input_schema_for::<ExtrudeParams>();
+    let schema = schema.as_value();
+    for corner in ["preserve_curvature", "tangent", "round"] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        for (id, p) in [
+            ("sketch.create", json!({"name": "Base", "plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})),
+            ("sketch.finish", json!({})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let p = json!({"sketch": "Base", "distance": 10, "taper": "5 deg", "corner": corner});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.extrude", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
+}
+
+/// `solid.extrude` with the second side To a plane, a plane's name or a construction point
+/// (#8527) runs under the strict check without warnings, and the input schema takes each call.
+#[test]
+fn extrude_to2_a_plane_or_a_construction_point_passes_the_strict_check() {
+    let schema = input_schema_for::<ExtrudeParams>();
+    let schema = schema.as_value();
+    for to2 in [json!({"plane": "Below"}), json!("Below"), json!({"construct_point": "Low"})] {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+        for (id, p) in [
+            ("sketch.create", json!({"name": "Base", "plane": "XY"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})),
+            ("sketch.finish", json!({})),
+            ("construct.plane.offset", json!({"base": "XY", "offset": -15, "name": "Below"})),
+            ("construct.point.vertex", json!({"point": {"point": [30, 30, -15]}, "name": "Low"})),
+        ] {
+            s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+        let p = json!({"sketch": "Base", "distance": 10, "to2": to2});
+        assert!(conforms(schema, schema, &p), "{p}");
+        let r = s.execute("solid.extrude", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        assert!(r.get("param_warnings").is_none(), "{p}: {r}");
+    }
 }

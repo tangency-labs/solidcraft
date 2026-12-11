@@ -9,6 +9,7 @@
 //! size. The shared panel host owns its title, close, collapse and placement. Built from kit pieces
 //! only (#8206).
 
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -80,7 +81,7 @@ impl Grid {
 /// in from the right at its new row (so a new column comes in from the right, and the column
 /// that goes slides back into the first).
 fn slid(from: &Grid, to: &Grid, i: usize, t: f32, room: f32) -> (egui::Vec2, f32) {
-    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+    let e = 1.0 - (1.0 - t.clamp(0.0, 1.0)).det_powi(3);
     let end = to.at(i);
     if i % from.columns == i % to.columns { (from.at(i) + (end - from.at(i)) * e, 1.0) } else { (egui::vec2(room + (end.x - room) * e, end.y), e) }
 }
@@ -124,7 +125,24 @@ pub struct Entry {
     pub count: usize,
     /// The file's last modification, for the date sorts (#23334); None when it can't be read.
     pub modified: Option<std::time::SystemTime>,
+    /// The file's length in bytes (0 for a folder or when it can't be read).
+    pub len: u64,
 }
+
+impl Entry {
+    /// What the card's picture is drawn from: the file's modification time and length.
+    fn stamp(&self) -> Stamp {
+        (self.modified, self.len)
+    }
+}
+
+/// A file as the listing found it: its modification time and length. A picture drawn for one
+/// stamp is not the picture of the file written again since.
+type Stamp = (Option<std::time::SystemTime>, u64);
+
+/// A drawn picture of a part, with the file's stamp it was asked for.
+#[cfg(not(target_arch = "wasm32"))]
+type Drawn = (String, Stamp, Option<crate::ui_kit::PreviewImage>);
 
 /// What a card carries while it is dragged.
 #[derive(Clone, Debug)]
@@ -148,14 +166,18 @@ pub struct LibraryState {
     #[cfg(not(target_arch = "wasm32"))]
     listing: Option<std::sync::mpsc::Receiver<Listing>>,
     thumbs: HashMap<String, Option<crate::ui_kit::PreviewTextures>>,
+    /// The file's stamp each picture in `thumbs` (or queued for it) was asked for, by path: a
+    /// file listed since with another time or length is drawn again, as one being copied in
+    /// when it was first listed, or saved again from the app.
+    drawn: HashMap<String, Stamp>,
     queued: Vec<String>,
     /// The card grid drawn last frame, and the slide from the grid before it.
     grid: Option<Grid>,
     slide: Option<(Grid, f64)>,
     #[cfg(not(target_arch = "wasm32"))]
-    pictures: Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
+    pictures: Option<std::sync::mpsc::Receiver<Drawn>>,
     #[cfg(not(target_arch = "wasm32"))]
-    slow_pictures: Vec<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>>,
+    slow_pictures: Vec<std::sync::mpsc::Receiver<Drawn>>,
 }
 
 /// Read a folder: its subfolders, then its designs and parts (hidden files left out). The entries
@@ -176,8 +198,10 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         if let Some(kind) = kind {
             let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
             let count = if kind == Kind::Folder { parts_in(&path) } else { 0 };
-            let modified = item.metadata().ok().and_then(|m| m.modified().ok());
-            out.push(Entry { path, name: shown, kind, count, modified });
+            let meta = item.metadata().ok();
+            let modified = meta.as_ref().and_then(|m| m.modified().ok());
+            let len = meta.as_ref().filter(|m| m.is_file()).map_or(0, std::fs::Metadata::len);
+            out.push(Entry { path, name: shown, kind, count, modified, len });
         }
         if out.len() >= MAX_ENTRIES {
             break;
@@ -394,7 +418,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         let mut done = false;
         while let Some(rx) = &app.parts_library.pictures {
             match rx.try_recv() {
-                Ok((key, img)) => crate::home::install_texture(&mut app.parts_library.thumbs, ctx, &key, img),
+                Ok(drawn) => take_picture(&mut app.parts_library.thumbs, &app.parts_library.drawn, ctx, drawn),
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     done = true;
@@ -405,11 +429,11 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         if done {
             app.parts_library.pictures = None;
         }
-        let thumbs = &mut app.parts_library.thumbs;
+        let (thumbs, stamps) = (&mut app.parts_library.thumbs, &app.parts_library.drawn);
         app.parts_library.slow_pictures.retain(|rx| {
             loop {
                 match rx.try_recv() {
-                    Ok((key, img)) => crate::home::install_texture(thumbs, ctx, &key, img),
+                    Ok(drawn) => take_picture(thumbs, stamps, ctx, drawn),
                     Err(std::sync::mpsc::TryRecvError::Empty) => break true,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => break false,
                 }
@@ -433,7 +457,7 @@ fn start_pictures(l: &mut LibraryState) {
         for key in &slow {
             l.thumbs.insert(key.clone(), None);
         }
-        if let Some(rx) = spawn_pictures(slow) {
+        if let Some(rx) = spawn_pictures(l, slow) {
             l.slow_pictures.push(rx);
         }
     }
@@ -441,20 +465,44 @@ fn start_pictures(l: &mut LibraryState) {
         for key in &keys {
             l.thumbs.insert(key.clone(), None);
         }
-        l.pictures = spawn_pictures(keys);
+        l.pictures = spawn_pictures(l, keys);
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 const SLOW_PICTURE_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Show a picture that came in, unless its file was listed with another stamp since it was asked
+/// for: that picture is of the file as it was, and the newer file is already queued.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String, Option<crate::ui_kit::PreviewImage>)>> {
+fn take_picture(
+    thumbs: &mut HashMap<String, Option<crate::ui_kit::PreviewTextures>>,
+    drawn: &HashMap<String, Stamp>,
+    ctx: &egui::Context,
+    picture: Drawn,
+) {
+    let (key, stamp, img) = picture;
+    if drawn.get(&key) == Some(&stamp) {
+        crate::home::install_texture(thumbs, ctx, &key, img);
+    }
+}
+
+/// Draw the pictures of `keys` on a thread of their own, each sent back with the stamp its file
+/// had when it was asked for.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_pictures(l: &LibraryState, keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<Drawn>> {
+    let keys: Vec<(String, Stamp)> = keys
+        .into_iter()
+        .map(|key| {
+            let stamp = l.drawn.get(&key).copied().unwrap_or_default();
+            (key, stamp)
+        })
+        .collect();
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new().name("library pictures".into()).spawn(move || {
-        for key in keys {
+        for (key, stamp) in keys {
             let img = std::panic::catch_unwind(|| crate::home::part_picture(&key)).ok().flatten();
-            if tx.send((key, img)).is_err() {
+            if tx.send((key, stamp, img)).is_err() {
                 return;
             }
         }
@@ -462,13 +510,19 @@ fn spawn_pictures(keys: Vec<String>) -> Option<std::sync::mpsc::Receiver<(String
     spawned.is_ok().then_some(rx)
 }
 
-fn thumb(l: &mut LibraryState, key: &str) -> Option<crate::ui_kit::PreviewArt> {
+/// The picture of the part at `key`, whose file the listing found at `stamp`. One not drawn yet,
+/// or drawn for the file as it was before it was written again, is queued to be drawn.
+fn thumb(l: &mut LibraryState, key: &str, stamp: Stamp) -> Option<crate::ui_kit::PreviewArt> {
+    if l.drawn.get(key).is_some_and(|asked| *asked != stamp) {
+        l.thumbs.remove(key);
+    }
     match l.thumbs.get(key) {
         Some(t) => t.as_ref().map(crate::ui_kit::PreviewTextures::art),
         None => {
             if !l.queued.iter().any(|k| k == key) {
                 l.queued.push(key.to_string());
             }
+            l.drawn.insert(key.to_string(), stamp);
             None
         }
     }
@@ -1016,7 +1070,7 @@ fn list_view(app: &mut SolveApp, ui: &mut egui::Ui, acts: &mut Acts, entries: &[
                             PartFace::Folder { count: &parts }
                         } else {
                             let key = e.path.to_string_lossy().to_string();
-                            PartFace::Part { picture: thumb(&mut app.parts_library, &key), badge }
+                            PartFace::Part { picture: thumb(&mut app.parts_library, &key, e.stamp()), badge }
                         };
                         let dragging = dragging.as_ref() == Some(&e.path);
                         let mut card = ui.new_child(egui::UiBuilder::new().max_rect(place).id_salt(&e.path));
@@ -1236,7 +1290,8 @@ mod tests {
     #[test]
     fn the_sort_orders_the_cards_by_name_or_date_modified() {
         let at = |days: u64| Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(days * 86_400));
-        let entry = |name: &str, kind: Kind, days: u64| Entry { path: PathBuf::from(name), name: name.into(), kind, count: 0, modified: at(days) };
+        let entry =
+            |name: &str, kind: Kind, days: u64| Entry { path: PathBuf::from(name), name: name.into(), kind, count: 0, modified: at(days), len: 0 };
         let (folder, old, mid, new) = (
             entry("Fasteners", Kind::Folder, 10),
             entry("bracket", Kind::Design, 1),
@@ -1260,6 +1315,37 @@ mod tests {
         no_date.modified = None;
         let entries = sorted(vec![new.clone(), no_date.clone(), old.clone()], LibrarySort::ModifiedDescending);
         assert_eq!(named(&entries), ["Bolt", "bracket", "zebra"], "{entries:?}");
+    }
+
+    /// A card's picture is of its file as the listing found it (modification time and length): a
+    /// part written again, such as one whose picture failed while it was still being copied in, is
+    /// drawn again, and a picture of the file as it was before is not shown in its place.
+    #[test]
+    fn a_part_file_written_again_has_its_picture_drawn_again() {
+        let h = crate::scenario::Harness::new();
+        let path = h.dir.join("adapter.step");
+        std::fs::write(&path, "ISO-10303-21; half").unwrap();
+        let listed = |dir: &Path| list(dir).unwrap().into_iter().find(|e| e.name == "adapter").unwrap();
+        let before = listed(&h.dir);
+        let key = path.to_string_lossy().to_string();
+        let mut l = LibraryState::default();
+        assert!(thumb(&mut l, &key, before.stamp()).is_none());
+        assert_eq!(l.queued, std::slice::from_ref(&key), "a new card asks for its picture");
+        // The picture was drawn and could not be made: the file was not whole yet.
+        l.queued.clear();
+        l.thumbs.insert(key.clone(), None);
+        assert!(thumb(&mut l, &key, before.stamp()).is_none());
+        assert!(l.queued.is_empty(), "an unchanged file is not drawn again");
+        std::fs::write(&path, "ISO-10303-21; the whole file, written again").unwrap();
+        let after = listed(&h.dir);
+        assert_ne!(after.stamp(), before.stamp(), "the listing sees the file written again");
+        assert!(thumb(&mut l, &key, after.stamp()).is_none());
+        assert_eq!(l.queued, std::slice::from_ref(&key), "the file written again is drawn again");
+        // A picture of the file as it was, still on its way back, is not shown.
+        take_picture(&mut l.thumbs, &l.drawn, &egui::Context::default(), (key.clone(), before.stamp(), None));
+        assert!(!l.thumbs.contains_key(&key), "the old file's picture is dropped");
+        take_picture(&mut l.thumbs, &l.drawn, &egui::Context::default(), (key.clone(), after.stamp(), None));
+        assert!(l.thumbs.contains_key(&key), "the new file's picture is taken");
     }
 
     /// The header's Sort by button opens the four orders, the current one marked; picking one

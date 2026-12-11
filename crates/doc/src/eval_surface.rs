@@ -258,7 +258,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 } else if halves {
                     trace_half_walls(&source, t)?
                 } else {
-                    let thickened = kernel::thicken(&source.body, t, *symmetric)?;
+                    // Half each way is an offset of an offset, which the kernel writes back only by a
+                    // dense fit: with a second fit's patches that took over 25 minutes.
+                    let (b, note) = if *symmetric {
+                        (b, String::new())
+                    } else {
+                        let (b, _, note) = super::form_offset::for_offset(doc, vals, b, Vec::new())?;
+                        (b, note)
+                    };
+                    let source = b.traced();
+                    let thickened = kernel::thicken(&source.body, t, *symmetric).map_err(|e| kernel::failure::and_said(e, &note))?;
                     if refined_form && let Err(original) = qualify_refined_thicken(&thickened) {
                         if !*symmetric || form_half_walls.is_some() {
                             return Err(original);
@@ -277,7 +286,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if tools.is_empty() {
                 return Err(DocError::Invalid("pick the surfaces to thicken".into()));
             }
-            apply_traced(doc, st, f, tools, *operation, &crate::plain(targets))
+            warn_empty_cut(st, f, *operation, "a body", warning, |st| apply_traced(doc, st, f, tools, *operation, &crate::plain(targets)))
         }
         FeatureKind::SurfaceFillet { a, b, radius, trim, extend } => {
             let r = val(vals, radius, Kind::Length)?;
@@ -616,7 +625,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let opts = kernel::services::morph::MorphOptions {
                 projection: match *projection {
                     crate::MorphProjection::Normal => kernel::services::morph::MorphProjection::Normal,
-                    crate::MorphProjection::Direction { dir } => kernel::services::morph::MorphProjection::Direction(dir),
+                    crate::MorphProjection::Direction { dir } => kernel::services::morph::MorphProjection::Direction([dir.x, dir.y, dir.z]),
                 },
                 map_mode: match *map_mode {
                     crate::MorphMapMode::NormalToNormal => kernel::services::morph::MorphMapMode::NormalToNormal,
@@ -643,6 +652,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = constructor_profile_in_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
             if extent.through_all || extent.through_all2 || extent.to2.is_some() || extent.from.is_some() || extent.symmetric_offset {
                 return Err(DocError::Invalid("not supported yet: a surface extrude through all, from an object, or with symmetric offset".into()));
+            }
+            // A surface extrude says To Next by its own flag, never the solid extrude's extent one.
+            if extent.to_next {
+                return Err(DocError::Invalid("a surface extrude saves To Next as `to_next` on the feature, not in its extent".into()));
             }
             if extent.taper2.is_some() {
                 return Err(DocError::Invalid("not supported yet: a second taper (`taper2`) on a surface extrude".into()));
@@ -1305,7 +1318,7 @@ fn sheet_to_next(
     // The bodies as this feature's component sees them, as To Object measures its target. A
     // component's envelope only stands in for its contents: it stops nothing.
     let tst = state_in_frame_pinned_to(doc, st, f.component, &extent.picked_placements)?;
-    let bodies: Vec<&kernel::Body> = tst.bodies.iter().filter(|b| !b.envelope).map(|b| &b.body).filter(|b| !b.is_mesh()).collect();
+    let bodies: Vec<&kernel::Body> = super::to_next_bodies(&tst).into_iter().filter_map(|i| tst.bodies.get(i)).map(|b| &b.body).collect();
     if bodies.is_empty() {
         return Err(DocError::Invalid("a surface extrude To Next needs a body in its way, and the model has none".into()));
     }

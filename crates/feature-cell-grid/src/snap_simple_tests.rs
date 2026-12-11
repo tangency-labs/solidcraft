@@ -1,6 +1,7 @@
 //! Tests of `simple`: the first version (every pair of pieces tested) is kept here as the
 //! reference, and the swept one must give the same answer.
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2, TAU};
 
 use super::*;
@@ -79,7 +80,7 @@ fn ring(rng: &mut Rng, n: usize, lo: f64, hi: f64) -> Vec<Prim> {
         .map(|k| {
             let a = (k as f64 + rng.float(-0.4, 0.4)) * TAU / n as f64;
             let r = rng.float(lo, hi);
-            v(r * a.cos(), r * a.sin())
+            v(r * a.det_cos(), r * a.det_sin())
         })
         .collect();
     (0..n).map(|k| Prim::line(pts[k], pts[(k + 1) % n])).collect()
@@ -118,7 +119,7 @@ fn random_rings_agree() {
                     let (a, d) = (rng.float(0.0, TAU), rng.float(20.0, 60.0));
                     prims.insert(
                         rng.below(prims.len() + 1),
-                        Prim::arc(v(d * a.cos(), d * a.sin()), rng.float(1.0, 15.0), rng.float(-PI, PI), rng.float(-5.0, 5.0)),
+                        Prim::arc(v(d * a.det_cos(), d * a.det_sin()), rng.float(1.0, 15.0), rng.float(-PI, PI), rng.float(-5.0, 5.0)),
                     );
                 }
             }
@@ -261,14 +262,14 @@ fn values_not_finite_or_huge_agree_on_pieces_that_cross_the_square() {
 /// apart on one axis.
 fn near_collinear(rng: &mut Rng, rho: f64) -> Vec<Prim> {
     let phi = rng.float(0.0, TAU);
-    let (e, e2) = (v(phi.cos(), phi.sin()), v((phi + rho).cos(), (phi + rho).sin()));
+    let (e, e2) = (v(phi.det_cos(), phi.det_sin()), v((phi + rho).det_cos(), (phi + rho).det_sin()));
     let far = v(-e.y, e.x) * 200.0;
     let o = v(rng.float(-100.0, 100.0), rng.float(-100.0, 100.0));
     let (l1, l2) = (rng.float(10.0, 50.0), rng.float(10.0, 50.0));
     // The span stays below 500.
     let margin = 3.0 * EPS + 1e-9 * 500.0;
     let (lo, hi) = (2.0 * SQRT_2 * margin, 5e-4 * l1.min(l2));
-    let gap = lo * (hi / lo).powf(rng.float(0.0, 1.0));
+    let gap = lo * (hi / lo).det_powf(rng.float(0.0, 1.0));
     let b = o + e * l1;
     let c = b + e * (0.5 * gap) + e2 * (0.5 * gap);
     vec![Prim::line(o, b), Prim::line(o + far, o + far + e), Prim::line(c, c + e2 * l2), Prim::line(o - far + e, o - far)]

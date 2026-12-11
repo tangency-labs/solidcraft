@@ -1101,6 +1101,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.in_process()
     }
 
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        self.inner.step_state()
+    }
+
     fn notice(&self) -> Option<String> {
         self.inner.notice()
     }
@@ -2162,6 +2166,16 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
     }
 }
 
+/// A step that names a tool takes that tool's arguments as its `params`, so they are checked
+/// against the tool's schema (`defs`) as the tool's own call checks them. Unchecked, the mapping
+/// in [`batch_step`] dropped what it did not know and the step ran without it: a `call_command`
+/// step whose `params` came as text ran its command with none.
+fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
+    let arguments = step.get("params").filter(|p| !p.is_null()).cloned().unwrap_or(json!({}));
+    solidcraft_mcp_server::check_arguments(defs, tool, &arguments)
+}
+
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
     "agent_cursor",
@@ -2648,7 +2662,7 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
-    let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), ctx);
+    let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), opts, ctx);
     if outcome.is_error {
         return text_result(&outcome.reply, true, opts);
     }
@@ -2773,6 +2787,7 @@ fn batch_run(
     report: bool,
     delta: bool,
     expect: Option<&Expect>,
+    opts: Options,
     ctx: &CallContext,
 ) -> BatchOutcome {
     let from_file = match script_file(a) {
@@ -2799,10 +2814,15 @@ fn batch_run(
     // fails the batch before anything is sent.
     let mut mapped: Vec<Value> = Vec::with_capacity(steps.len());
     let mut narrows: Vec<(usize, Narrow)> = Vec::new();
+    // The tools' schemas, built when the first step names a tool.
+    let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
+            if !command.is_empty() {
+                tool_step_arguments(step, tool_defs.get_or_insert_with(|| tool_definitions_with(opts)))?;
+            }
             let (id, command_params) = if command.is_empty() {
                 (step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or(""), step.get("params"))
             } else {

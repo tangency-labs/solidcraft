@@ -3,6 +3,7 @@
 //! [`plan`] then decides what happens at each point (spec A4-A6): the corner, the ends cut to fit, the overrides.
 //! Pure geometry on straight members: points and directions only.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::f64::consts::{PI, TAU};
 
@@ -278,8 +279,9 @@ fn connected(lines: Vec<Line>) -> Vec<Vec<Line>> {
 fn group_order(g: &Group, key: &impl Fn(usize) -> (usize, usize), at: &[Vec3]) -> Vec<(usize, bool, bool)> {
     let length = |k: usize| g.lines.get(k).map_or(0.0, |l| l.length);
     // Ties: nearer the sketch's X axis, to 0.01°, then drawn first.
-    let tie =
-        |k: usize| g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)));
+    let tie = |k: usize| {
+        g.lines.get(k).map(|l| ((l.dir.dot(g.y).abs().det_atan2(l.dir.dot(g.x).abs()).to_degrees() * 100.0).round() as i64, key(l.member)))
+    };
     let all: Vec<usize> = (0..g.lines.len()).collect();
     let (walked, bridges) = outline(&g.lines, g.x, g.y, at);
     let order = if walked.iter().all(Option::is_none) {
@@ -355,8 +357,8 @@ fn outline(lines: &[Line], x: Vec3, y: Vec3, at: &[Vec3]) -> (Vec<Option<bool>>,
     let mut half = Vec::with_capacity(2 * pieces.len());
     for &(k, a, b) in &pieces {
         let d = lines.get(k).map_or(Vec3::ZERO, |l| l.dir);
-        half.push((k, a, b, d.dot(y).atan2(d.dot(x))));
-        half.push((k, b, a, (-d).dot(y).atan2((-d).dot(x))));
+        half.push((k, a, b, d.dot(y).det_atan2(d.dot(x))));
+        half.push((k, b, a, (-d).dot(y).det_atan2((-d).dot(x))));
     }
     let mut leave: HashMap<usize, Vec<usize>> = HashMap::new();
     for (h, &(_, from, _, _)) in half.iter().enumerate() {
@@ -432,7 +434,7 @@ fn others<'a>(
 /// square with, in hundredths of a degree; an end in mid-air is square.
 fn squareness(g: &Group, at: &HashMap<usize, Vec<usize>>, k: usize, among: Option<&[bool]>) -> i64 {
     let Some(line) = g.lines.get(k) else { return 0 };
-    let off = |o: &Line| 90.0 - line.dir.dot(o.dir).abs().min(1.0).acos().to_degrees();
+    let off = |o: &Line| 90.0 - line.dir.dot(o.dir).abs().min(1.0).det_acos().to_degrees();
     let worst = [line.nodes.first(), line.nodes.last()]
         .into_iter()
         .filter_map(|end| others(g, at, k, end, among).map(off).min_by(f64::total_cmp))
@@ -752,7 +754,7 @@ pub(crate) fn planned(
             let x = laid.get(a.0).and_then(|r| xs.get(r.group)).copied().unwrap_or(Vec3::X);
             let tie = |k: usize| {
                 let m = parent(k);
-                let off = segments.get(m).and_then(|(_, p, q)| (*q - *p).normalized()).map(|d| d.dot(x).abs().min(1.0).acos().to_degrees());
+                let off = segments.get(m).and_then(|(_, p, q)| (*q - *p).normalized()).map(|d| d.dot(x).abs().min(1.0).det_acos().to_degrees());
                 ((off.unwrap_or(90.0) * 100.0).round() as i64, key(m))
             };
             let a_long = longest_first(vec![a.1, b.1], |k| length(parent(k)), tie).first() == Some(&a.1);
@@ -761,7 +763,7 @@ pub(crate) fn planned(
             let (long, short) = if a_long != swap { ((a.1, a.2), (b.1, b.2)) } else { ((b.1, b.2), (a.1, a.2)) };
             // A piece runs the way its line does.
             let angle_deg = match (away(segments, (parent(long.0), long.1)), away(segments, (parent(short.0), short.1))) {
-                (Some(l), Some(s)) => (-l).dot(s).clamp(-1.0, 1.0).acos().to_degrees(),
+                (Some(l), Some(s)) => (-l).dot(s).clamp(-1.0, 1.0).det_acos().to_degrees(),
                 _ => 0.0,
             };
             let joint = match table(angle_deg) {

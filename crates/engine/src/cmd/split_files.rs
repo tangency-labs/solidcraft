@@ -154,11 +154,20 @@ fn split_all(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut parts = Vec::new();
     let mut warnings = Vec::new();
+    // A part that fails puts the design back as it was: the part files written before it go too,
+    // so trying again is not refused as "already there" (as a split STEP import does).
+    let (mut created, mut replaced) = (Vec::new(), Vec::new());
     for (component, name, file) in chosen {
         let path = file.to_string_lossy().into_owned();
+        // Listed before the save: a failed write can still leave a partial file.
+        if file.exists() {
+            replaced.push(file)
+        } else {
+            created.push(file)
+        }
         // The reply has no copies: they are not searched for (#28831).
         let done = super::component_link::extract_for_split(s, &json!({"component": component, "path": path}))
-            .map_err(|e| bad(cmd, format!("{name}: {}", message(e))))?;
+            .map_err(|e| super::file::split_step::with_rollback(&created, &replaced, bad(cmd, format!("{name}: {}", message(e)))))?;
         warnings.extend(done["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|w| format!("{name}: {w}")));
         parts.push(SplitPart { component, name, path });
     }
