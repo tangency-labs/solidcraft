@@ -1875,6 +1875,45 @@ fn saved_arc_on_circle(sk: &Sketch, link: &Link, pick: Vec2, center: Vec2, radiu
     None
 }
 
+/// A numbered revolve rim may have moved normal to the projection plane since it was
+/// picked. Recover only the unique whole edge with the same verified face names, and only
+/// when its exact projection still carries the saved arc. Distance in 3D is deliberately
+/// not evidence here: projection discards that coordinate.
+fn recover_projected_numbered_arc(doc: &Document, st: &ModelState, plane: &Plane, sk: &Sketch, link: &Link) -> Option<(Resolved, LinkGeom)> {
+    let LinkSource::Edge { body, at } = &link.source else { return None };
+    if !at.is_finite() {
+        return None;
+    }
+    use crate::persistent_name::{Base, EdgeName, Role, Suffix};
+    let read = EdgeName::parse(link.edge_name.as_deref()?).ok()?;
+    let [left, right] = read.faces.as_slice() else { return None };
+    let feature = left.made_by()?;
+    if read.tie.is_some()
+        || right.made_by() != Some(feature)
+        || ![left, right]
+            .iter()
+            .all(|face| matches!(face.base, Base::Made { role: Role::Side { .. }, .. }) && matches!(face.suffixes.as_slice(), [Suffix::Numbered(_)]))
+        || !matches!(doc.feature(feature.0)?.kind, crate::FeatureKind::Revolve { operation: crate::Operation::NewBody, .. })
+    {
+        return None;
+    }
+    let target = st.body(body).filter(|b| !b.body.is_mesh())?;
+    let whole = crate::name_lookup::numbered_edge_whole_faces(link.edge_name.as_deref()?)?.join("|");
+    let names = crate::naming::edge_name_index(target);
+    let mut candidates = names.names.iter().enumerate().filter(|(_, name)| crate::persistent_name::same_edge(name, &whole));
+    let (edge, _) = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let hit = crate::naming::locate_edge(target, &whole, *at).ok()?;
+    if !hit.verified || hit.edge != edge {
+        return None;
+    }
+    let fresh = resolve_named_edge(st, plane, LinkKind::Project, body, edge, *at, false).ok()?;
+    let arc = saved_numbered_arc(st, plane, sk, link, *at, &fresh)?;
+    Some((fresh, arc))
+}
+
 /// Old extrusions could give pieces of a round wall the wrong profile curve's name. Recover
 /// a projected arc only when its saved cap still meets a side from the same extrusion and
 /// profile, through the exact saved pick, on one full circle carrying the saved arc.
@@ -3332,7 +3371,8 @@ pub(crate) fn refresh_sketch_links_with(
         if let (Some(name), LinkSource::Edge { body, at }) = (&l.edge_name, &source) {
             let found = locate_named_edge(st, l.kind, body, name, *at);
             if l.kind == LinkKind::Project && relative.is_none() && !found.as_ref().is_some_and(|(_, hit)| hit.verified && hit.on_point) {
-                recovered_rim = recover_old_extruded_rim(doc, st, plane, sk, l, &source);
+                recovered_rim =
+                    recover_projected_numbered_arc(doc, st, plane, sk, l).or_else(|| recover_old_extruded_rim(doc, st, plane, sk, l, &source));
             }
             if recovered_rim.is_none() {
                 let Some((body, hit)) = found else {

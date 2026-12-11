@@ -1152,6 +1152,51 @@ fn numbered_arc_projections_keep_the_pieces_that_an_offset_uses() {
 }
 
 #[test]
+fn numbered_revolve_arcs_reopen_after_motion_normal_to_the_projection_plane() {
+    // Independent annular section: R=20, r=10, height=5, hence V=1500*pi.
+    let mut doc = ring();
+    let mut sketch = Sketch::new();
+    let at = |turn: f64| {
+        let angle = turn * std::f64::consts::TAU;
+        Vec2::new(angle.det_cos(), angle.det_sin()) * 20.
+    };
+    for piece in 0..3 {
+        let start = f64::from(piece) / 3.;
+        let end = f64::from(piece + 1) / 3.;
+        let pick = at((start + end) / 2.);
+        let source = LinkSource::Edge { body: "Ring".into(), at: Vec3::new(pick.x, pick.y, 7.) };
+        sketch.add_link(LinkKind::Project, source, &[LinkGeom::Arc { c: Vec2::ZERO, a: at(start), b: at(end) }]).unwrap();
+        sketch.links.last_mut().unwrap().edge_name = Some(format!("F2:side:l2#{}|F2:side:l3#{}", piece + 1, piece + 1));
+    }
+    let projected = doc.add_feature(crate::FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    let reopened = crate::format::read(&doc.to_json()).unwrap();
+    let mut model = crate::Model::new();
+    model.evaluate(&reopened);
+    assert!(model.result(projected).unwrap().error.is_none(), "{:?}", model.result(projected));
+    let state = model.state();
+    let body = state.body("Ring").unwrap();
+    assert!((body.volume().unwrap() - 1500. * std::f64::consts::PI).abs() < 1e-7);
+    let solved = &state.sketches.iter().find(|s| s.feature == projected).unwrap().sketch;
+    for (piece, link) in solved.links.iter().enumerate() {
+        assert!(!link.lost);
+        let curves = solved.link_curves(&link.id);
+        assert_eq!(curves.len(), 1);
+        let LinkGeom::Arc { c, a, b } = solved.curve_link_geom(curves[0]).unwrap() else { panic!("saved arc must remain an arc") };
+        assert!(c.dist(Vec2::ZERO) < 1e-8);
+        assert!(a.dist(at(piece as f64 / 3.)) < 1e-8);
+        assert!(b.dist(at((piece + 1) as f64 / 3.)) < 1e-8);
+    }
+    // A radial edit changes the projected carrier, so matching a stem cannot recover it.
+    let mut changed = reopened;
+    let crate::FeatureKind::Sketch { sketch, .. } = &mut changed.feature_mut(projected).unwrap().kind else { panic!("sketch") };
+    let LinkSource::Edge { at, .. } = &mut sketch.links[0].source else { panic!("edge") };
+    at.x *= 0.9;
+    at.y *= 0.9;
+    model.evaluate(&changed);
+    assert!(model.result(projected).unwrap().error.is_some());
+}
+
+#[test]
 fn old_extruded_rim_projections_keep_their_arcs_and_offsets() {
     let mut doc = Document::default();
     let mut section = Sketch::new();
