@@ -10,7 +10,7 @@ use super::{
     write_drawing_views,
 };
 use crate::{IoError, Result};
-use solidcraft_kernel::api::record::Vec2;
+use cad_values::Vec2;
 use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Copy, Debug)]

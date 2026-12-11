@@ -199,8 +199,13 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
                     break;
                 }
                 let mut pc = PointClassification::new(face_zone_tol);
+                // Not upstream: a vertex use whose trims meet on a singular side of the surface
+                // (a pole, an apex) is classified at its edge use's trim end, a point of the
+                // face; its foot on the surface may lie outside the face's parameter range
+                // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
+                let on_side = tvu::uv_on_singular_side(k, b, vu)?;
                 // side effect: builds the UV trim curve
-                match tvu::compute_uv_point(k, b, vu, true) {
+                match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
                     Ok(uv) => {
                         crate::error::ignored(point_classify_indexed(
                             k,
@@ -393,7 +398,7 @@ pub(super) fn faceuse(b: &Brep, cx: &mut Cx<'_>, fu: FaceuseId) -> Result<bool> 
 
 /// `sm_AssertTestFace34`: `false` when two edges of the face are coincident over a
 /// range (`GlobalCoincidenceChecker` within the larger edge tolerance).
-fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+pub(crate) fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
     let edges = crate::topology::face::p4::edges(b, f, None, false, None)?;
 
     // (#431) GlobalCoincidenceChecker finds nothing for two curves whose boxes over

@@ -1235,7 +1235,8 @@ mod tests {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() };
         let mut text = String::new();
         let mut rect = egui::Rect::NOTHING;
-        let output = ctx.run_ui(raw, |ui| rect = ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("text box"))).rect);
+        let mut output = ctx.run_ui(raw, |ui| rect = ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("text box"))).rect);
+        output.textures_delta.clear();
         (output, rect)
     }
 

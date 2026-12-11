@@ -1,0 +1,8 @@
+{
+  "en": { "cmd.weld.export": "Export Welds" },
+  "ar": { "cmd.weld.export": "تصدير اللحامات" },
+  "he": { "cmd.weld.export": "ייצוא ריתוכים" },
+  "ja": { "cmd.weld.export": "溶接のエクスポート" },
+  "vi": { "cmd.weld.export": "Xuất mối hàn" },
+  "zh": { "cmd.weld.export": "导出焊缝" }
+}

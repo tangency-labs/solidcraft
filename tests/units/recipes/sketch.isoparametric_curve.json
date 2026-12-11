@@ -1,0 +1,56 @@
+[
+  {
+    "call": {
+      "command": "sketch.isoparametric_curve",
+      "params": {
+        "face": [
+          "$V",
+          "$V",
+          0
+        ]
+      }
+    },
+    "field": ".face",
+    "note": "a pick on the box bottom face",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.isoparametric_curve): invalid parameters for `sketch.isoparametric_curve`: `face` must be a point [x,y,z] on the face"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -24,6 +24,7 @@
 
 use crate::dogbone;
 use crate::{Refused, Result};
+use cad_geom::det::DetMath;
 use solidcraft_kernel::affine::{LoopPlacement, loop_distance, loop_holds, loop_placement};
 use solidcraft_math::prelude::*;
 use solidcraft_math::{Loop2, Region2, Seg2, Vec2, Vec3};
@@ -471,7 +472,7 @@ pub fn relieved_slot_outline_along(
 
 /// Refuses a strip direction that is not a finite unit vector.
 fn check_unit(d: Vec2) -> Result<()> {
-    if d.x.is_finite() && d.y.is_finite() && (d.x.hypot(d.y) - 1.0).abs() <= 1e-9 {
+    if d.x.is_finite() && d.y.is_finite() && (d.x.det_hypot(d.y) - 1.0).abs() <= 1e-9 {
         Ok(())
     } else {
         Err(invalid("the strip's direction is not unit"))
@@ -483,10 +484,10 @@ fn check_unit(d: Vec2) -> Result<()> {
 /// normalised once, so a `d` within [`check_unit`]'s tolerance turns every point by the same
 /// rotation the arcs' angles take and the arcs still meet their lines.
 fn turn_along(region: &Region2, d: Vec2) -> Result<Region2> {
-    let len = d.x.hypot(d.y);
+    let len = d.x.det_hypot(d.y);
     let (ux, uy) = (d.x / len, d.y / len);
     let turn = |p: Vec2| Vec2::new(p.x * ux - p.y * uy, p.x * uy + p.y * ux);
-    let angle = uy.atan2(ux);
+    let angle = uy.det_atan2(ux);
     let segs = region
         .outer
         .segs
@@ -566,8 +567,8 @@ pub fn relieved_slot_outline(
             return Err(miss());
         }
         let c = Vec2::new(p.x + centre.x, p.y + centre.y);
-        let from = (b.y * far_b - centre.y).atan2(b.x * far_b - centre.x);
-        let to = (a.y * far_a - centre.y).atan2(a.x * far_a - centre.x);
+        let from = (b.y * far_b - centre.y).det_atan2(b.x * far_b - centre.x);
+        let to = (a.y * far_a - centre.y).det_atan2(a.x * far_a - centre.x);
         // Counter-clockwise from the incoming wall round the outside to the outgoing wall.
         let sweep = (to - from).rem_euclid(std::f64::consts::TAU);
         if sweep <= 0.0 {
@@ -750,7 +751,7 @@ pub fn roots_skip(start: f64, width: f64, roots: &[Region2]) -> Option<TabSkip> 
     let end = start + width;
     let spans = circles.iter().any(|&(c, r)| c.x - r <= start && c.x + r >= end);
     let meet = match circles.as_slice() {
-        [(a, ra), (b, rb)] => (b.x - a.x).hypot(b.y - a.y) <= ra + rb,
+        [(a, ra), (b, rb)] => (b.x - a.x).det_hypot(b.y - a.y) <= ra + rb,
         _ => false,
     };
     (spans || meet).then_some(TabSkip::RootsMeet)
@@ -794,7 +795,7 @@ pub fn tab_lands(stretch: (f64, f64), tabs: &[(f64, f64)]) -> Result<Vec<(f64, f
 /// The unit direction from `p` to `q` lifted to `(x, y, 0)`, and the distance.
 fn wall(p: Vec2, q: Vec2) -> (Vec3, f64) {
     let (dx, dy) = (q.x - p.x, q.y - p.y);
-    let len = dx.hypot(dy);
+    let len = dx.det_hypot(dy);
     (Vec3::new(dx / len, dy / len, 0.0), len)
 }
 

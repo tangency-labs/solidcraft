@@ -21,6 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
+//! The partial coincidence check distinguishes cones and tori by their analytic
+//! definitions, including at a contact where the second-order shapes agree.
 //! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
 //! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
 //!
@@ -91,6 +93,7 @@ use super::p2::{
 use super::p4::{is_point_on_normal, NoObject};
 use super::p5::DropPointOptions;
 use super::p6::SampleOptions;
+use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::p5::CurveMemoKey;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::curve_cache::CurveCache;
@@ -107,6 +110,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{line_closest_point, line_plane_intersect_uv};
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::{GlobalSolve, SolutionRequested, SolveRequest, SolverOperation};
+use crate::geom::interval_vector::{cross, dot};
 use crate::geom::local_solve_nd::TerminationReason;
 use crate::geom::polar_box::{PolarBox, PolarBoxState};
 use crate::geom::solution_array::{
@@ -433,8 +437,16 @@ struct BoundaryMemoEntry {
 /// too. Lent by reference: the check only reads the curves. One entry per live surface,
 /// freed with it; no `unsafe`, and the surface stays `Send`. The entry is boxed so the
 /// memo adds only a small cell, not the whole entry, to every `Surface` value.
+///
+/// Its second cell keeps the digest of the surface's exact net
+/// ([`Surface::exact_net_digest`]) under the same rules: filled once, empty in a copy,
+/// replaced by an edit. (It lives here, not in a field of its own, so the surface's `Debug`
+/// text, which some goldens hash, stays as it was.)
 #[derive(Default)]
-pub(crate) struct BoundaryMemo(OnceLock<Box<BoundaryMemoEntry>>);
+pub(crate) struct BoundaryMemo(
+    OnceLock<Box<BoundaryMemoEntry>>,
+    pub(super) OnceLock<crate::geom::content::ContentId>,
+);
 
 impl core::fmt::Debug for BoundaryMemo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -446,7 +458,7 @@ impl core::fmt::Debug for BoundaryMemo {
 impl BoundaryMemo {
     /// An empty memo.
     pub(crate) const fn new() -> Self {
-        Self(OnceLock::new())
+        Self(OnceLock::new(), OnceLock::new())
     }
 }
 
@@ -519,6 +531,34 @@ fn boundary_intersections(
 }
 
 // ---- SmSurface members ------------------------------------------------------------------------
+
+/// A regular cone's rulings preclude a shared open patch with a torus. This also covers
+/// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
+/// ruling has a unit axial component and a radial component in the placement's XY plane.
+/// Outward-rounded determinants certify that neither placement collapses its surface.
+///
+/// In the torus frame the ruling is still a line `P + t D` with `D != 0`.
+/// Substitution into the torus implicit equation leaves `|D|^4` as the coefficient
+/// of `t^4`. The coefficient stays positive when the contact has matching curvatures,
+/// so no interval of a ruling lies on the torus.
+fn cone_and_torus_are_distinct(a: &Surface, b: &Surface) -> bool {
+    let ((SurfaceKind::Cone(cone), SurfaceKind::Torus(torus))
+    | (SurfaceKind::Torus(torus), SurfaceKind::Cone(cone))) = (a.kind(), b.kind())
+    else {
+        return false;
+    };
+    if !(cone.rev.planar_generator && torus.base.planar_generator) {
+        return false;
+    }
+    let enclosed = |v: Vec3| [v.x, v.y, v.z].map(Ivl::from);
+    [&cone.rev.position, &torus.base.position]
+        .into_iter()
+        .all(|frame| {
+            let normal = cross(enclosed(frame.x_axis()), enclosed(frame.y_axis()));
+            let determinant = dot(normal, enclosed(frame.z_axis()));
+            determinant.is_finite() && determinant.mig() > 0.0
+        })
+}
 
 /// Not upstream: a cone (a cylinder is a cone of semi-angle 0) or a sphere as the points
 /// at distance `|radius(p)|` from its axis (from its centre for a sphere), the radius
@@ -966,10 +1006,11 @@ impl Surface {
     /// check. The same object is coincident. Disjoint boxes are not. For whole
     /// surfaces the four corners must match (in either orientation of the
     /// parameterisation, which is then worked out) and a 6x6 grid of this surface's
-    /// points must drop within tolerance onto `other`. For overlaps a boundary curve
-    /// of one must meet a boundary curve of the other where the surfaces agree in
-    /// second order shape, or the middle of one must drop onto the other where they
-    /// agree. `max_distance` is the largest drop distance of a whole surface check.
+    /// points must drop within tolerance onto `other`. A cone and a torus cannot
+    /// share an open patch. For other overlaps a boundary curve of one must meet a
+    /// boundary curve of the other where the surfaces agree in second order shape,
+    /// or the middle of one must drop onto the other where they agree.
+    /// `max_distance` is the largest drop distance of a whole surface check.
     ///
     /// # Errors
     ///
@@ -1031,6 +1072,10 @@ impl Surface {
 
         if whole_surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
+        }
+
+        if cone_and_torus_are_distinct(self, other) {
+            return Ok(res);
         }
 
         // Now we're looking for any partial overlap.
@@ -2905,10 +2950,11 @@ impl Surface {
                     ));
                 };
                 let line_point = p0 - interval.min() * d1;
-                let operand_interval = context
-                    .as_deref()
-                    .zip(curve_handle)
-                    .and_then(|(context, curve)| context.line_operand_interval(curve));
+                let operand_interval = context.as_deref().and_then(|context| {
+                    curve_handle
+                        .and_then(|curve| context.line_operand_interval(curve))
+                        .or_else(|| interval.is_bounded().then_some(*interval))
+                });
 
                 // pass call to global surface/line intersect
                 let mut sols = self.global_line_intersect_under(
@@ -3680,9 +3726,12 @@ impl<O: SolutionObject> SpGlobalSolver<'_, '_, O> {
         let op = self.base.operation;
         let tol = self.base.tolerance_3d;
 
-        // skip solving for points too far away to generate a solution
+        // skip solving for points too far away to generate a solution (not upstream: a single
+        // best minimum culls with at most the margin within which a solution merges into the
+        // best, [`GlobalSolver::cull_tolerance`])
         if op == SolverOperation::Minimize || op == SolverOperation::Normalize {
-            let mut dist = patch.pseudo_box.distance_to_point(test_pnt) - tol;
+            let mut dist =
+                patch.pseudo_box.distance_to_point(test_pnt) - self.base.cull_tolerance();
             if dist < 0.0 {
                 dist = 0.0;
             }
@@ -5467,6 +5516,48 @@ mod tests {
         for (s, o) in [(&a, &b), (&b, &a)] {
             let c = s.base_coincidence_check(&k, o, 1e-5, false).unwrap();
             assert!(!c.are_coincident);
+        }
+    }
+
+    #[test]
+    fn a_cylinder_and_torus_with_matching_second_order_contact_are_distinct() {
+        use crate::surface::cone::Cone;
+        use crate::surface::torus::{Torus, TorusOptions};
+
+        let k = Kernel::default();
+        let mut cylinder = Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, 200.0),
+            Vec3::Y,
+            Vec3::Z,
+            30.0,
+            0.0,
+            360.0,
+            300.0,
+            false,
+            false,
+            true,
+        );
+        cylinder.make_nurb(&k).unwrap();
+        let cylinder = Surface::from(cylinder);
+        let mut torus = Torus::new(
+            &k,
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::X,
+            Extent2d::from_bounds(0.0, 90.0, 360.0, 450.0),
+            200.0,
+            30.0,
+            TorusOptions::default(),
+        )
+        .unwrap();
+        torus.make_nurb(&k).unwrap();
+        let torus = Surface::from(torus);
+
+        // At (0, 30, 200) both curvatures agree. The cylinder's straight ruling
+        // y = 30, z = 200 meets the torus only at x = 0.
+        for (a, b) in [(&cylinder, &torus), (&torus, &cylinder)] {
+            let result = a.base_coincidence_check(&k, b, 1e-5, false).unwrap();
+            assert!(!result.are_coincident, "{result:?}");
         }
     }
 

@@ -12,7 +12,7 @@ use std::sync::Arc;
 use serde_json::Value;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_geom::{Aabb3, Bvh, Mesh, NearestBoxes};
 use solidcraft_kernel::{BodyDistance, DistanceShape, KernelFormMask};
 
 use super::CommandSpec;
@@ -190,7 +190,7 @@ impl PairCache {
 #[derive(Clone, Default)]
 struct PairResult {
     /// Shared volume, area, box and centre.
-    overlap: Option<(f64, f64, Aabb3, solidcore_record::Vec3)>,
+    overlap: Option<(f64, f64, Aabb3, cad_values::Vec3)>,
     distance: Option<BodyDistance>,
     unchecked: Option<String>,
 }
@@ -406,7 +406,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let chord = b.display_tol();
-        let g = solidcore_record::Vec3::new(1.0, 1.0, 1.0) * if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
+        let g = cad_values::Vec3::new(1.0, 1.0, 1.0) * if chord.is_finite() && chord > 0.0 { chord } else { 0.0 };
         let mesh_box = if bx.is_empty() { bx } else { Aabb3 { min: bx.min - g, max: bx.max + g } };
         if bx.is_empty() || seen_faces.iter().any(|&seen| !seen) {
             let exact = b.body.exact_bounds().ok().unwrap_or_else(|| b.outline_bounds()).inflated(2.0 * b.body.tolerance());
@@ -436,7 +436,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // Pairs whose boxes, grown by half the clearance each, meet.
-    let half = solidcore_record::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
+    let half = cad_values::Vec3::new(1.0, 1.0, 1.0) * (gap / 2.0);
     let grown: Vec<Aabb3> = boxes.iter().map(|b| if b.is_empty() { *b } else { Aabb3 { min: b.min - half, max: b.max + half } }).collect();
     // With `pairs` the listed pairs are tested directly: sweeping every used body against the
     // others first would fill the cap with pairs nobody listed.
@@ -757,7 +757,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // A threaded part in a tapped hole of its own thread is told apart (and left out when asked).
-    let engaged = super::thread_engagement::ThreadIndex::new(&st.threads);
+    let engaged = super::thread_engagement::ThreadIndex::new(&st);
     let mut thread_engagements = Vec::new();
     let overlaps = engaged.sift(summary.overlaps, |o| (o.a.as_str(), o.b.as_str()), ignore_engaged, &mut thread_engagements);
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
@@ -1178,7 +1178,7 @@ pub(super) enum ReframedIntersect {
 const ROT_Z_180: [[f64; 4]; 4] = [[-1.0, 0.0, 0.0, 0.0], [0.0, -1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 const CYCLIC_FWD: [[f64; 4]; 4] = [[0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
 const CYCLIC_INV: [[f64; 4]; 4] = [[0.0, 0.0, 1.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
-const SKEW_AXIS: solidcore_record::Vec3 = solidcore_record::Vec3::new(1.0, 2.0, 3.0);
+const SKEW_AXIS: cad_values::Vec3 = cad_values::Vec3::new(1.0, 2.0, 3.0);
 const SKEW_ANGLE_RAD: f64 = 0.73;
 
 /// Retries a failed intersection in rigid local frames around `at`:
@@ -1194,7 +1194,7 @@ const SKEW_ANGLE_RAD: f64 = 0.73;
 pub(super) fn retry_reframed_intersect(
     ka: &solidcraft_kernel::Body,
     kb: &solidcraft_kernel::Body,
-    at: solidcore_record::Vec3,
+    at: cad_values::Vec3,
     is_cancelled: &impl Fn() -> bool,
 ) -> ReframedIntersect {
     if is_cancelled() {
@@ -1204,12 +1204,12 @@ pub(super) fn retry_reframed_intersect(
         return ReframedIntersect::Failed;
     }
     let far = at.x.abs().max(at.y.abs()).max(at.z.abs()) > 1.0;
-    let shift = if far { at } else { solidcore_record::Vec3::ZERO };
+    let shift = if far { at } else { cad_values::Vec3::ZERO };
     let shifted_pair = if far {
-        let Ok(ta) = solidcraft_kernel::transform(ka, -shift, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0) else {
+        let Ok(ta) = solidcraft_kernel::transform(ka, -shift, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0) else {
             return ReframedIntersect::Failed;
         };
-        let Ok(tb) = solidcraft_kernel::transform(kb, -shift, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0) else {
+        let Ok(tb) = solidcraft_kernel::transform(kb, -shift, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0) else {
             return ReframedIntersect::Failed;
         };
         match run_local_pair(&ta, &tb, shift, Ok, is_cancelled) {
@@ -1241,8 +1241,8 @@ pub(super) fn retry_reframed_intersect(
         return ReframedIntersect::Cancelled;
     }
     let (Ok(ra), Ok(rb)) = (
-        solidcraft_kernel::transform(base_a, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
-        solidcraft_kernel::transform(base_b, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
+        solidcraft_kernel::transform(base_a, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
+        solidcraft_kernel::transform(base_b, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, SKEW_AXIS, SKEW_ANGLE_RAD),
     ) else {
         return ReframedIntersect::Failed;
     };
@@ -1250,7 +1250,7 @@ pub(super) fn retry_reframed_intersect(
         &ra,
         &rb,
         shift,
-        |o| solidcraft_kernel::transform(&o, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::ZERO, SKEW_AXIS, -SKEW_ANGLE_RAD),
+        |o| solidcraft_kernel::transform(&o, cad_values::Vec3::ZERO, cad_values::Vec3::ZERO, SKEW_AXIS, -SKEW_ANGLE_RAD),
         is_cancelled,
     )
 }
@@ -1261,7 +1261,7 @@ pub(super) fn retry_reframed_intersect(
 fn run_local_pair(
     a: &solidcraft_kernel::Body,
     b: &solidcraft_kernel::Body,
-    shift: solidcore_record::Vec3,
+    shift: cad_values::Vec3,
     unrotate: impl Fn(solidcraft_kernel::Body) -> solidcraft_kernel::Result<solidcraft_kernel::Body>,
     is_cancelled: &impl Fn() -> bool,
 ) -> ReframedIntersect {
@@ -1299,14 +1299,14 @@ fn run_local_pair(
 fn intersect_shifted_overlap(
     ka: &solidcraft_kernel::Body,
     kb: &solidcraft_kernel::Body,
-    at: solidcore_record::Vec3,
+    at: cad_values::Vec3,
     swap: bool,
 ) -> Option<solidcraft_kernel::MassMeasure> {
     if !at.is_finite() {
         return None;
     }
-    let ta = solidcraft_kernel::transform(ka, -at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0).ok()?;
-    let tb = solidcraft_kernel::transform(kb, -at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0).ok()?;
+    let ta = solidcraft_kernel::transform(ka, -at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0).ok()?;
+    let tb = solidcraft_kernel::transform(kb, -at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0).ok()?;
     let (first, second) = if swap { (&tb, &ta) } else { (&ta, &tb) };
     let overlap = run_intersect(first, second).ok()??;
     let mut m = solidcraft_kernel::measure_mass(&overlap).ok()?;
@@ -1320,7 +1320,7 @@ fn intersect_shifted_overlap(
 
 /// Center of the shared region of `a` and `b`, falling back to their exact bounding boxes when a
 /// display mesh is empty or incomplete.
-fn shared_center(a: &DistanceShape, b: &DistanceShape, ka: &solidcraft_kernel::Body, kb: &solidcraft_kernel::Body) -> solidcore_record::Vec3 {
+fn shared_center(a: &DistanceShape, b: &DistanceShape, ka: &solidcraft_kernel::Body, kb: &solidcraft_kernel::Body) -> cad_values::Vec3 {
     let region = shared_region(a, b);
     if !region.is_empty() {
         return region.center();
@@ -1331,7 +1331,7 @@ fn shared_center(a: &DistanceShape, b: &DistanceShape, ka: &solidcraft_kernel::B
             return exact.center();
         }
     }
-    solidcore_record::Vec3::ZERO
+    cad_values::Vec3::ZERO
 }
 
 /// The box where two bodies may share volume: where their boxes meet, grown by a margin.
@@ -1343,14 +1343,14 @@ fn shared_region(a: &DistanceShape, b: &DistanceShape) -> Aabb3 {
         return Aabb3::EMPTY;
     }
     let grow = 1.0 + 0.05 * min.dist(max);
-    let g = solidcore_record::Vec3::new(grow, grow, grow);
+    let g = cad_values::Vec3::new(grow, grow, grow);
     Aabb3 { min: min - g, max: max + g }
 }
 
 /// [`solidcraft_kernel::measure_mass`] of `body` moved by `-at` and back: far from the origin, the
 /// centre of a thin part loses its precision (its moments are large numbers that nearly cancel).
-fn measure_near_origin(body: &solidcraft_kernel::Body, at: solidcore_record::Vec3) -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure> {
-    let moved = solidcraft_kernel::transform(body, -at, solidcore_record::Vec3::ZERO, solidcore_record::Vec3::Z, 0.0)?;
+fn measure_near_origin(body: &solidcraft_kernel::Body, at: cad_values::Vec3) -> solidcraft_kernel::Result<solidcraft_kernel::MassMeasure> {
+    let moved = solidcraft_kernel::transform(body, -at, cad_values::Vec3::ZERO, cad_values::Vec3::Z, 0.0)?;
     let mut m = solidcraft_kernel::measure_mass(&moved)?;
     m.centroid += at;
     m.bbox = Aabb3 { min: m.bbox.min + at, max: m.bbox.max + at };
@@ -1360,6 +1360,12 @@ fn measure_near_origin(body: &solidcraft_kernel::Body, at: solidcore_record::Vec
 /// Each subject's `count` nearest bodies, nearest first: pairs are measured in the order of their
 /// boxes' gaps (a lower bound of their distance), in rounds, until the boxes of the next ones
 /// are farther apart than the last neighbour kept. `known` holds distances already measured.
+///
+/// A subject's candidates are the bodies of `0..n` that `allowed` (a pure test) lets pair with it
+/// at a finite box gap, met in the order of (box gap, body). They are met one at a time from a
+/// [`Bvh`] of the boxes ([`Candidates`]), rather than listed and sorted in full for every subject,
+/// and a subject's measured neighbours are read from the bodies it has a distance to (`met`)
+/// rather than by looking every candidate up in `known`: the same pairs, in the same order.
 fn nearest_lists(
     subjects: &[usize],
     n: usize,
@@ -1374,16 +1380,51 @@ fn nearest_lists(
         (Some(a), Some(b)) => box_gap(a, b),
         _ => f64::INFINITY,
     };
+    // The hierarchy leaves out boxes that are not finite, and orders gaps exactly only for a
+    // finite target ([`solidcraft_geom::NearestBoxes`]): with such a box, the full sorted list.
+    let finite = |b: &Aabb3| [b.min, b.max].iter().all(|p| p.is_finite());
+    let tree = if boxes.iter().all(|b| b.is_empty() || finite(b)) { Bvh::try_new(boxes.get(..n).unwrap_or(boxes)).ok() } else { None };
     // Each subject's candidates, by box gap.
-    let mut order: BTreeMap<usize, (Vec<(f64, usize)>, usize)> = BTreeMap::new();
-    for &i in subjects {
-        let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
-        c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
-        order.insert(i, (c, 0));
+    let start = |i: usize| match &tree {
+        Some(t) => Candidates::Tree(t.nearest_boxes(boxes, boxes.get(i).copied().unwrap_or(Aabb3::EMPTY))),
+        None => {
+            #[cfg(test)]
+            tests::LISTED.with(|c| c.set(c.get() + n));
+            let mut c: Vec<(f64, usize)> = (0..n).filter(|&j| allowed(i, j)).map(|j| (gap_of(i, j), j)).filter(|(g, _)| g.is_finite()).collect();
+            c.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+            Candidates::List(c, 0)
+        }
+    };
+    let mut order: BTreeMap<usize, Candidates> = subjects.iter().map(|&i| (i, start(i))).collect();
+    // The bodies each body has a distance to in `known` (only its `key` form is ever looked up).
+    let mut met: HashMap<usize, Vec<usize>> = HashMap::new();
+    let add_met = |met: &mut HashMap<usize, Vec<usize>>, (a, b): (usize, usize)| {
+        met.entry(a).or_default().push(b);
+        if a != b {
+            met.entry(b).or_default().push(a);
+        }
+    };
+    for &k in known.keys() {
+        if k.0 <= k.1 {
+            add_met(&mut met, k);
+        }
     }
     let mut failed: HashSet<(usize, usize)> = HashSet::new();
-    let measured = |known: &HashMap<(usize, usize), f64>, i: usize, c: &[(f64, usize)]| -> Vec<(usize, f64)> {
-        let mut l: Vec<(usize, f64)> = c.iter().filter_map(|&(_, j)| known.get(&key(i, j)).map(|d| (j, *d))).collect();
+    // The measured candidates of `i`, nearest first: those of the bodies it has a distance to that
+    // pass the candidates' test.
+    let measured = |known: &HashMap<(usize, usize), f64>, met: &HashMap<usize, Vec<usize>>, i: usize| -> Vec<(usize, f64)> {
+        let mut l: Vec<(usize, f64)> = Vec::new();
+        for &j in met.get(&i).into_iter().flatten() {
+            #[cfg(test)]
+            tests::SCANNED.with(|c| c.set(c.get() + 1));
+            if j < n
+                && allowed(i, j)
+                && gap_of(i, j).is_finite()
+                && let Some(&d) = known.get(&key(i, j))
+            {
+                l.push((j, d));
+            }
+        }
         l.sort_by(|x, y| x.1.total_cmp(&y.1).then(x.0.cmp(&y.0)));
         l
     };
@@ -1391,15 +1432,15 @@ fn nearest_lists(
     for _ in 0..n.max(1) {
         let mut todo: Vec<(usize, usize)> = Vec::new();
         let mut todo_set: HashSet<(usize, usize)> = HashSet::new();
-        for (&i, (c, next)) in order.iter_mut() {
-            let have = measured(known, i, c);
+        for (&i, c) in order.iter_mut() {
+            let have = measured(known, &met, i);
+            // Candidates whose boxes are farther apart than the `count`-th neighbour measured are
+            // left for a later round.
+            let bound = count.checked_sub(1).and_then(|k| have.get(k)).map_or(f64::INFINITY, |x| x.1);
             let mut added = 0;
-            while let Some(&(g, j)) = c.get(*next) {
-                let bound = if have.len() >= count { have.get(count - 1).map_or(f64::INFINITY, |x| x.1) } else { f64::INFINITY };
-                if g > bound || added >= count {
-                    break;
-                }
-                *next += 1;
+            while added < count
+                && let Some(j) = c.next_within(bound, i, allowed)
+            {
                 let k = key(i, j);
                 if !known.contains_key(&k) && !failed.contains(&k) && todo_set.insert(k) {
                     todo.push(k);
@@ -1413,7 +1454,9 @@ fn nearest_lists(
         for (k, r) in todo.iter().zip(measure(&todo)) {
             match r {
                 Ok(Some(d)) => {
-                    known.insert(*k, d);
+                    if known.insert(*k, d).is_none() {
+                        add_met(&mut met, *k);
+                    }
                 }
                 _ => {
                     failed.insert(*k);
@@ -1421,7 +1464,40 @@ fn nearest_lists(
             }
         }
     }
-    order.iter().map(|(&i, (c, _))| (i, measured(known, i, c).into_iter().take(count).collect())).collect()
+    order.keys().map(|&i| (i, measured(known, &met, i).into_iter().take(count).collect())).collect()
+}
+
+/// One subject's candidates, met in the order of the full list of them sorted by (box gap, body):
+/// from a best-first walk of the boxes' [`Bvh`], or that list itself when some box is not finite.
+enum Candidates<'a> {
+    Tree(NearestBoxes<'a>),
+    /// The list, and the next in it.
+    List(Vec<(f64, usize)>, usize),
+}
+
+impl Candidates<'_> {
+    /// The next candidate of `subject`, unless its box gap is more than `bound`: then `None`, and
+    /// it is still next.
+    fn next_within(&mut self, bound: f64, subject: usize, allowed: &dyn Fn(usize, usize) -> bool) -> Option<usize> {
+        match self {
+            Candidates::Tree(walk) => loop {
+                let (_, j) = walk.next_within(bound)?;
+                #[cfg(test)]
+                tests::LISTED.with(|c| c.set(c.get() + 1));
+                if allowed(subject, j as usize) {
+                    return Some(j as usize);
+                }
+            },
+            Candidates::List(list, next) => {
+                let &(g, j) = list.get(*next)?;
+                if g > bound {
+                    return None;
+                }
+                *next += 1;
+                Some(j)
+            }
+        }
+    }
 }
 
 /// Counts of participating bodies partitioned by subject/against membership, for exact algebraic

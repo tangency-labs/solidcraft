@@ -513,6 +513,45 @@ fn a_timeline_edit_cannot_change_the_imported_step_body_index() {
     assert!(near(new_lo, lo) && near(new_hi, hi), "{new_lo:?} {new_hi:?}");
 }
 
+/// Insert a linked STEP file with `options`, change the file and Update Links: the component
+/// holds what the insert gave it, also after a save without linked bodies and a reopen.
+fn check_linked_step_reread(tag: &str, options: Value) {
+    let path = frame_file(tag);
+    let mut s = Session::default();
+    let mut params = options.clone();
+    params["path"] = json!(path);
+    run(&mut s, "file.insert_step", params);
+    let kept = |s: &Session| {
+        let records = matches!(&s.doc.features[0].kind, solidcraft_doc::FeatureKind::Import { records: Some(_), .. });
+        (body_names(s), extent(s), s.doc.features[0].body_names.clone(), records)
+    };
+    let before = kept(&s);
+
+    let mut text = std::fs::read_to_string(&path).unwrap();
+    text.push(char::from(10));
+    std::fs::write(&path, text).unwrap();
+    let updated = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(updated["failed"], json!([]), "{options}: {updated}");
+    assert_eq!(kept(&s), before, "{options}");
+
+    let design = std::path::Path::new(&path).with_file_name("linked.sc");
+    run(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "linked_bodies": false}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": design.to_string_lossy()}));
+    assert_eq!(kept(&reopened), before, "{options}, reopened");
+}
+
+#[test]
+fn update_links_reads_only_the_step_body_the_link_took() {
+    check_linked_step_reread("link-body-index", json!({"body_index": 2}));
+    check_linked_step_reread("link-body-index-flat", json!({"body_index": 2, "flatten": true}));
+}
+
+#[test]
+fn update_links_reads_a_step_file_with_the_reader_the_link_took() {
+    check_linked_step_reread("link-reader", json!({"reader": "cadmpeg"}));
+}
+
 /// A file with independent products keeps each selected product below the import component.
 #[test]
 fn an_indexed_step_body_keeps_its_named_root_component() {

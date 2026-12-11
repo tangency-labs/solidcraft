@@ -299,6 +299,7 @@ pub enum ModAction {
     ExtendPair = 10,
     KeepSnapPoints = 11,
     SquareRectangle = 12,
+    TraceTolerance = 13,
 }
 
 impl ModAction {
@@ -316,6 +317,7 @@ impl ModAction {
         Self::ExtendPair,
         Self::KeepSnapPoints,
         Self::SquareRectangle,
+        Self::TraceTolerance,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -333,6 +335,7 @@ impl ModAction {
             Self::ExtendPair => "extend_pair",
             Self::KeepSnapPoints => "keep_snap_points",
             Self::SquareRectangle => "square_rectangle",
+            Self::TraceTolerance => "trace_tolerance",
         }
     }
 
@@ -397,6 +400,8 @@ pub enum Scope {
     /// Point inputs that take snap points (Move, Align, Measure, joints): a held key keeps the
     /// shown points while the pointer moves.
     PointPick,
+    /// Transient image-region tracing controls.
+    CanvasTrace,
 }
 
 impl Scope {
@@ -407,9 +412,18 @@ impl Scope {
             Self::Manipulator => MANIPULATOR_BINDINGS,
             Self::FeaturePreview => FEATURE_PREVIEW_BINDINGS,
             Self::PointPick => POINT_PICK_BINDINGS,
+            Self::CanvasTrace => TRACE_BINDINGS,
         }
     }
 }
+
+const TRACE_BINDINGS: &[Binding] = &[Binding {
+    action: ModAction::TraceTolerance,
+    defaults: &[ModifierCombo::ALT],
+    matching: Match::Exact,
+    trigger: Trigger::Live,
+    rebindable: true,
+}];
 
 const SELECTION_BINDINGS: &[Binding] = &[
     Binding { action: ModAction::SelectAdd, defaults: &[ModifierCombo::SHIFT], matching: Match::AtLeast, trigger: Trigger::Press, rebindable: true },
@@ -818,6 +832,20 @@ mod tests {
         }
         let edge_center = resolve(&scopes, descriptor("sketch.rectangle.edge_center"), held, Trigger::Live);
         assert!(!edge_center.contains(ModAction::SquareRectangle));
+    }
+
+    #[test]
+    fn canvas_trace_alt_wheel_leaves_selection_and_zoom_combinations_alone() {
+        let action = |held| resolve(&[Scope::CanvasTrace], None, held, Trigger::Live).contains(ModAction::TraceTolerance);
+        assert!(action(Held { alt: true, ..Default::default() }));
+        for held in [
+            Held::default(),
+            Held { primary: true, ..Default::default() },
+            Held { alt: true, primary: true, ..Default::default() },
+            Held { alt: true, shift: true, ..Default::default() },
+        ] {
+            assert!(!action(held));
+        }
     }
 
     #[test]

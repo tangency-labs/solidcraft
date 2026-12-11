@@ -2122,6 +2122,15 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         Ok(())
     }
 
+    /// Takes the face binding of `other` ([`Self::bind_trimmed_face`]): a copy of a cache
+    /// standing for `other`, a cache made for the same surface, binds the face as `other`
+    /// does.
+    pub(crate) fn take_trimmed_face_of(&mut self, other: &Self) {
+        self.lazy_polar.clear();
+        self.trimmed_face = other.trimmed_face;
+        self.trimmed_face_key = other.trimmed_face_key;
+    }
+
     /// Records a face handle only after checking the source surface's owner key.
     pub(crate) fn bind_trimmed_face(&mut self, key: object::ObjectRef, face: O) -> Result<()> {
         self.lazy_polar.clear();
@@ -2156,6 +2165,14 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
     pub fn map_handles<P: Copy + PartialEq>(
         &self,
         map: impl Fn(O) -> Result<P>,
+    ) -> Result<SurfaceCache<P>> {
+        self.map_handles_with_surface(&map, |surface| map(surface).map(Some))
+    }
+
+    pub(crate) fn map_handles_with_surface<P: Copy + PartialEq>(
+        &self,
+        map: impl Fn(O) -> Result<P>,
+        map_surface: impl Fn(O) -> Result<Option<P>>,
     ) -> Result<SurfaceCache<P>> {
         let map_aux = |a: &BezierAux2d<O>| -> Result<BezierAux2d<P>> {
             let mut vertex_list = Vec::new();
@@ -2204,7 +2221,9 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
         }
         let mut subdivision_surfaces = Vec::new();
         for (o, s) in &self.subdivision_surfaces {
-            subdivision_surfaces.push((map(*o)?, s.clone_for_evaluation()?));
+            if let Some(handle) = map_surface(*o)? {
+                subdivision_surfaces.push((handle, s.clone_for_evaluation()?));
+            }
         }
         let surface = self.surface.clone_for_evaluation()?;
         let binding_current = self.trimmed_face_key == surface.face()?;
@@ -2220,10 +2239,10 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             tree: self
                 .tree
                 .as_ref()
-                .map(|t| t.map_objects(&map))
+                .map(|t| t.map_objects_with_surface(&map, &map_surface))
                 .transpose()?,
             surface,
-            surface_handle: self.surface_handle.map(&map).transpose()?,
+            surface_handle: self.surface_handle.map(map_surface).transpose()?.flatten(),
             uv_domain: self.uv_domain,
             u_continuities: self.u_continuities.clone(),
             v_continuities: self.v_continuities.clone(),

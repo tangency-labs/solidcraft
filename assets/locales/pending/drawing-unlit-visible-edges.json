@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.drawing_panel.unlit_visible": "بلا إضاءة مع الحواف المرئية"
+  },
+  "de": {
+    "ui.drawing_panel.unlit_visible": "Unbeleuchtet mit sichtbaren Kanten"
+  },
+  "en": {
+    "ui.drawing_panel.unlit_visible": "Unlit with visible edges"
+  },
+  "he": {
+    "ui.drawing_panel.unlit_visible": "ללא תאורה עם קצוות גלויים"
+  },
+  "ja": {
+    "ui.drawing_panel.unlit_visible": "陰影なし（可視エッジ付き）"
+  },
+  "ko": {
+    "ui.drawing_panel.unlit_visible": "조명 없이, 보이는 모서리 포함"
+  },
+  "vi": {
+    "ui.drawing_panel.unlit_visible": "Không chiếu sáng, có cạnh thấy"
+  },
+  "zh": {
+    "ui.drawing_panel.unlit_visible": "无光照并显示可见边"
+  }
+}

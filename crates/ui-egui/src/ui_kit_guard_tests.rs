@@ -1004,9 +1004,7 @@ mod checkbox_in_use {
                 crate::dialogs_motion::window_rows(app, ui, editor);
             }),
             "appearance" => ui_kit::scope(ui, |ui| {
-                crate::dialogs::tool_body::desktop_fields(ui, |host| {
-                    crate::dialogs_appearance::rows(app, host, appearance, inputs, &mut Default::default())
-                });
+                crate::dialogs::tool_body::desktop_fields(ui, |host| crate::dialogs_appearance::rows(app, host, appearance, inputs));
             }),
             "preferences" => crate::prefs::show(app, ui.ctx()),
             "menu" => {
@@ -1400,7 +1398,7 @@ fn host_names_in(source: &str, names: &std::collections::BTreeSet<String>) -> Ve
 /// (the theme) and the kit and its components must take from the host as data.
 fn host_names() -> std::collections::BTreeSet<String> {
     let mut names: std::collections::BTreeSet<String> = crate::workspace::TAB_ACCENTS.names().map(str::to_owned).collect();
-    names.extend(solidcraft_engine::command_specs().into_iter().map(|spec| spec.id.to_owned()));
+    names.extend(solidcraft_engine_app::command_specs().into_iter().map(|spec| spec.id.to_owned()));
     names
 }
 
@@ -1856,6 +1854,8 @@ fn desktop_tool_panels_route_to_the_complete_description() {
                 call.as_str(),
                 "crate::dialogs_parts::prepare_preview"
                     | "crate::dialogs_save_mesh::prepare_images"
+                    // The Flange window's Profile Sketch choice, kept in egui's persisted memory.
+                    | "crate::dialogs_sheet::remember_profile_sketch"
                     | "crate::dialogs_motion::window_rows"
                     | "crate::material_editor::rows"
                     | "error_rows"

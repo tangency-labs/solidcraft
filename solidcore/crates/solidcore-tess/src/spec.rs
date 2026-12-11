@@ -6,7 +6,8 @@
 use solidcore_record::{Vec3, brep};
 
 use crate::hash::BitsMap;
-use crate::mesher::{Purpose, Shape, Sides, plan_at};
+use crate::mesher::{Planar, Purpose, Shape, Sides, plan_at};
+use crate::tolerance::ToleranceRules;
 use crate::{MeshTolerance, PlanStats, RefusedFace, Result, TessError, TessPlan};
 
 /// The smallest angle the mesh path aims for unless asked otherwise (degrees).
@@ -86,6 +87,35 @@ pub fn mesh(
     size: f64,
     size_at: Option<&(dyn Fn(Vec3) -> f64 + Sync)>,
 ) -> Result<(TessPlan, PlanStats)> {
+    mesh_with_planar(b, spec, PlanarFaces::Shaped, size, size_at)
+}
+
+/// How the mesh path ([`mesh_with_planar`]) meshes a face that lies on a plane.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlanarFaces {
+    /// As every face ([`mesh()`]): seeds a side apart, refinement and shaping to the smallest
+    /// angle.
+    #[default]
+    Shaped,
+    /// As few triangles as the boundary allows (#24520): any triangulation of a flat face's
+    /// boundary is exact, so the face takes no size, no interior points and no shaping, and an
+    /// edge between two flat faces no node past its ends (a box is 12 triangles). A curved
+    /// neighbour still sets the nodes of the edges it shares, so the mesh stays closed. For
+    /// print exports, where the count matters more than the triangles' shape.
+    Compact,
+}
+
+/// [`mesh()`], with its faces on a plane meshed as `planar` says.
+///
+/// # Errors
+/// As [`mesh()`].
+pub fn mesh_with_planar(
+    b: &brep::Brep,
+    spec: &MeshSpec,
+    planar: PlanarFaces,
+    size: f64,
+    size_at: Option<&(dyn Fn(Vec3) -> f64 + Sync)>,
+) -> Result<(TessPlan, PlanStats)> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(spec.chord) {
         return Err(TessError::Invalid(format!(
@@ -111,6 +141,10 @@ pub fn mesh(
         min_angle: spec.min_angle,
         side: spec.size,
         sides: Sides::Split,
+        planar: match planar {
+            PlanarFaces::Shaped => Planar::Shaped,
+            PlanarFaces::Compact => Planar::Compact,
+        },
         size_at: field
             .as_ref()
             .map(|f| f as &(dyn Fn(solidcore::Vec3) -> f64 + Sync)),

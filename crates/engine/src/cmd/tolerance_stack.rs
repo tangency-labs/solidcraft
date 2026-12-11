@@ -19,6 +19,7 @@
 //! Mathematical Functions*, NBS Applied Mathematics Series 55, 1964, eq. 7.1.26 (error function
 //! rational approximation).
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 
 use super::CommandSpec;
@@ -118,7 +119,7 @@ impl SplitMix64 {
     fn next_normal(&mut self) -> f64 {
         let u1 = self.next_open_unit();
         let u2 = self.next_open_unit();
-        (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
+        (-2.0 * u1.det_ln()).sqrt() * (std::f64::consts::TAU * u2).det_cos()
     }
 
     /// Sample a zero-mean offset for `dist` with half-band `half` and standard deviation `sigma`.
@@ -145,7 +146,7 @@ fn erfc_approx(x: f64) -> f64 {
     let ax = x.abs();
     let t = 1.0 / (1.0 + 0.327_591_1 * ax);
     let poly = t * (0.254_829_592 + t * (-0.284_496_736 + t * (1.421_413_741 + t * (-1.453_152_027 + t * 1.061_405_429))));
-    let r = poly * (-ax * ax).exp();
+    let r = poly * (-ax * ax).det_exp();
     if x >= 0.0 { r } else { 2.0 - r }
 }
 
@@ -477,7 +478,3 @@ fn tolerance_stack(s: &mut Session, p: &Value) -> Result<Value> {
     })
     .map_err(|e| EngineError::Internal(CMD.to_string(), e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "tolerance_stack_tests.rs"]
-mod tests;

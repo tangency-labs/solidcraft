@@ -121,6 +121,7 @@ pub(super) fn tool_keys(st: &ModelState, src: &Feature, tools: &[Traced]) -> Vec
                 | FeatureKind::Sphere { .. }
                 | FeatureKind::Cone { .. }
                 | FeatureKind::Torus { .. }
+                | FeatureKind::Wedge { .. }
                 | FeatureKind::Loft { .. }
                 | FeatureKind::Pipe { .. }
                 | FeatureKind::Coil { sketch: None, .. }

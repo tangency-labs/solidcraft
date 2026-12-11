@@ -29,188 +29,27 @@ pub enum RayProof {
 }
 
 /// A refusal to evaluate a ray or tile.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ProofError {
     /// Invalid tile controls or degrees.
+    #[error("invalid rational tile")]
     InvalidTile,
     /// Invalid ray coordinates or depth range.
+    #[error("invalid ray")]
     InvalidRay,
     /// The shared work budget was exhausted.
+    #[error("proof budget exhausted")]
     WorkExhausted,
     /// The required bounded allocation failed.
+    #[error("bounded proof allocation failed")]
     Allocation,
 }
 
 type Result<T> = std::result::Result<T, ProofError>;
 
-/// An outward enclosure of a scalar quantity.
-#[derive(Clone, Copy, Debug, Default)]
-#[must_use]
-pub struct Interval {
-    /// Lower enclosure endpoint.
-    pub lo: f64,
-    /// Upper enclosure endpoint.
-    pub hi: f64,
-}
-
-impl Interval {
-    /// Exactly zero.
-    pub const ZERO: Self = Self::point(0.0);
-    const WHOLE: Self = Self {
-        lo: f64::NEG_INFINITY,
-        hi: f64::INFINITY,
-    };
-    /// The closed unit interval.
-    pub const UNIT: Self = Self { lo: 0.0, hi: 1.0 };
-    const CENTERED: Self = Self { lo: -0.5, hi: 0.5 };
-
-    /// A singleton with the supplied value as both endpoints.
-    pub const fn point(value: f64) -> Self {
-        Self {
-            lo: value,
-            hi: value,
-        }
-    }
-
-    fn rounded(lo: f64, hi: f64) -> Self {
-        if lo.is_finite() && hi.is_finite() && lo <= hi {
-            Self {
-                lo: -next_up(-lo),
-                hi: next_up(hi),
-            }
-        } else {
-            Self::WHOLE
-        }
-    }
-
-    /// Whether both endpoints are finite and ordered.
-    pub fn is_finite(self) -> bool {
-        self.lo.is_finite() && self.hi.is_finite() && self.lo <= self.hi
-    }
-
-    fn is_zero(self) -> bool {
-        self.lo == 0.0 && self.hi == 0.0
-    }
-
-    fn contains_zero(self) -> bool {
-        self.lo <= 0.0 && self.hi >= 0.0
-    }
-
-    /// An enclosure of all sums.
-    #[allow(clippy::should_implement_trait)]
-    pub fn add(self, other: Self) -> Self {
-        if self.is_zero() {
-            other
-        } else if other.is_zero() {
-            self
-        } else {
-            Self::rounded(self.lo + other.lo, self.hi + other.hi)
-        }
-    }
-
-    fn neg(self) -> Self {
-        Self {
-            lo: -self.hi,
-            hi: -self.lo,
-        }
-    }
-
-    /// An enclosure of all differences.
-    #[allow(clippy::should_implement_trait)]
-    pub fn sub(self, other: Self) -> Self {
-        if self.is_finite() && self.lo == self.hi && self.lo == other.lo && self.lo == other.hi {
-            Self::ZERO
-        } else {
-            self.add(other.neg())
-        }
-    }
-
-    fn products(values: [f64; 4]) -> Self {
-        if values.iter().any(|value| !value.is_finite()) {
-            return Self::WHOLE;
-        }
-        Self::rounded(
-            values.into_iter().fold(f64::INFINITY, f64::min),
-            values.into_iter().fold(f64::NEG_INFINITY, f64::max),
-        )
-    }
-
-    /// An enclosure of all products.
-    #[allow(clippy::should_implement_trait)]
-    pub fn mul(self, other: Self) -> Self {
-        if !self.is_finite() || !other.is_finite() {
-            Self::WHOLE
-        } else if self.is_zero() || other.is_zero() {
-            Self::ZERO
-        } else {
-            Self::products([
-                self.lo * other.lo,
-                self.lo * other.hi,
-                self.hi * other.lo,
-                self.hi * other.hi,
-            ])
-        }
-    }
-
-    /// An enclosure after multiplication by a scalar.
-    pub fn scale(self, factor: f64) -> Self {
-        if factor == 1.0 {
-            self
-        } else if factor == -1.0 {
-            self.neg()
-        } else {
-            self.mul(Self::point(factor))
-        }
-    }
-
-    /// An enclosure of all quotients, unbounded when the divisor contains zero.
-    #[allow(clippy::should_implement_trait)]
-    pub fn div(self, other: Self) -> Self {
-        if !self.is_finite() || !other.is_finite() || other.contains_zero() {
-            Self::WHOLE
-        } else if other.lo == 1.0 && other.hi == 1.0 {
-            self
-        } else if other.lo == -1.0 && other.hi == -1.0 {
-            self.neg()
-        } else if self.is_zero() {
-            Self::ZERO
-        } else {
-            Self::products([
-                self.lo / other.lo,
-                self.lo / other.hi,
-                self.hi / other.lo,
-                self.hi / other.hi,
-            ])
-        }
-    }
-
-    /// The smallest interval covering both enclosures.
-    pub fn hull(self, other: Self) -> Self {
-        Self {
-            lo: self.lo.min(other.lo),
-            hi: self.hi.max(other.hi),
-        }
-    }
-
-    /// The overlap, when the intervals have a point in common.
-    pub fn intersect(self, other: Self) -> Option<Self> {
-        let result = Self {
-            lo: self.lo.max(other.lo),
-            hi: self.hi.min(other.hi),
-        };
-        (result.lo <= result.hi).then_some(result)
-    }
-
-    /// The midpoint, calculated without overflow for finite endpoints.
-    pub fn midpoint(self) -> f64 {
-        self.lo * 0.5 + self.hi * 0.5
-    }
-
-    /// The endpoints, from low to high.
-    pub fn pair(self) -> [f64; 2] {
-        [self.lo, self.hi]
-    }
-}
+/// An outward enclosure of a scalar quantity (moved to `cad-geom`, which keeps its arithmetic
+/// and outward rounding unchanged; the tests below pin the two bit for bit).
+pub use cad_geom::interval::Interval;
 
 /// Four homogeneous coefficient enclosures. A ray query uses two line
 /// equations, a depth numerator and its denominator in these slots.
@@ -317,47 +156,8 @@ impl ClipDepth {
     }
 }
 
-/// Intersect an enclosed box with a ray's parameter range using outward intervals.
-pub fn ray_bounds(
-    bounds: [I; 3],
-    origin: [f64; 3],
-    direction: [f64; 3],
-    mut depth: I,
-) -> Option<I> {
-    for ((bound, origin), direction) in bounds.into_iter().zip(origin).zip(direction) {
-        if direction == 0.0 {
-            if origin < bound.lo || bound.hi < origin {
-                return None;
-            }
-        } else {
-            let slab = bound.sub(I::point(origin)).div(I::point(direction));
-            depth = depth.intersect(slab)?;
-        }
-    }
-    Some(depth)
-}
-
-/// Whether the forward ray can meet the coordinate bounds of a triangle.
-pub fn ray_meets_triangle_bounds(
-    [a, b, c]: [[f64; 3]; 3],
-    origin: [f64; 3],
-    direction: [f64; 3],
-) -> bool {
-    let bounds = zip(zip(a, b, |a, b| [a, b]), c, |[a, b], c| I {
-        lo: a.min(b).min(c),
-        hi: a.max(b).max(c),
-    });
-    ray_bounds(
-        bounds,
-        origin,
-        direction,
-        I {
-            lo: 0.0,
-            hi: f64::INFINITY,
-        },
-    )
-    .is_some()
-}
+/// The ray-box test and the triangle-bounds test on it (moved to `cad-geom`, unchanged).
+pub use cad_geom::interval::{ray_bounds, ray_meets_triangle_bounds};
 
 /// Charge work to the remaining shared budget.
 pub fn spend(work: &mut usize, cost: usize) -> Result<()> {
@@ -483,14 +283,39 @@ fn prove_with(
 
 /// Split a Bézier curve into its two halves by enclosed de Casteljau steps.
 pub fn halve_curve(controls: &[Control], work: &mut usize) -> Result<[Vec<Control>; 2]> {
-    if !(2..=MAX_DEGREE + 1).contains(&controls.len()) {
+    // Surface ray certificates use degree 16; the same enclosure on a standalone
+    // trim must cover all spline degrees admitted by the native face evaluator.
+    const CAPACITY: usize = super::form_guide_curves::MAX_DEGREE + 1;
+    if !(2..=CAPACITY).contains(&controls.len()) {
         return Err(ProofError::InvalidTile);
     }
     Search {
         size: [controls.len(), 1],
         segment: Interval::UNIT,
     }
-    .split(controls, 0, work)
+    .split::<CAPACITY>(controls, 0, Interval::point(0.5), work)
+}
+
+/// Enclose both restrictions of a positive-weight native tensor at the supplied chart fraction.
+pub(crate) fn split_native_tensor(
+    controls: &[Control],
+    size: [usize; 2],
+    axis: usize,
+    fraction: Interval,
+    work: &mut usize,
+) -> Result<[Vec<Control>; 2]> {
+    const CAPACITY: usize = super::form_guide_curves::MAX_DEGREE + 1;
+    if axis > 1
+        || size.iter().any(|n| !(2..=CAPACITY).contains(n))
+        || size[0] * size[1] != controls.len()
+    {
+        return Err(ProofError::InvalidTile);
+    }
+    Search {
+        size,
+        segment: Interval::UNIT,
+    }
+    .split::<CAPACITY>(controls, axis, fraction, work)
 }
 
 struct Search {
@@ -559,7 +384,8 @@ impl Search {
         }
 
         let axis = depth % 2;
-        let [left, right] = self.split(net, axis, work)?;
+        let [left, right] =
+            self.split::<{ MAX_DEGREE + 1 }>(net, axis, Interval::point(0.5), work)?;
         let midpoint = uv.get(axis).ok_or(ProofError::InvalidTile)?.midpoint();
         let mut left_uv = uv;
         let mut right_uv = uv;
@@ -714,7 +540,13 @@ impl Search {
         Ok(Root::Unique(enclosure))
     }
 
-    fn split(&self, net: &[Control], axis: usize, work: &mut usize) -> Result<[Vec<Control>; 2]> {
+    fn split<const CAPACITY: usize>(
+        &self,
+        net: &[Control],
+        axis: usize,
+        fraction: Interval,
+        work: &mut usize,
+    ) -> Result<[Vec<Control>; 2]> {
         let count = *self.size.get(axis).ok_or(ProofError::InvalidTile)?;
         let lines = *self.size.get(1 - axis).ok_or(ProofError::InvalidTile)?;
         spend(work, 8 * lines * count * count)?;
@@ -729,7 +561,7 @@ impl Search {
                     i * nu + line
                 }
             };
-            let mut row = [[Interval::ZERO; 4]; MAX_DEGREE + 1];
+            let mut row = [[Interval::ZERO; 4]; CAPACITY];
             for (i, value) in row.iter_mut().enumerate().take(count) {
                 *value = *net.get(index(i)).ok_or(ProofError::InvalidTile)?;
             }
@@ -740,10 +572,7 @@ impl Search {
                 *row.get(count - 1).ok_or(ProofError::InvalidTile)?;
             for level in 1..count {
                 let n = count - level;
-                blend(
-                    row.get_mut(..=n).ok_or(ProofError::InvalidTile)?,
-                    Interval::point(0.5),
-                );
+                blend(row.get_mut(..=n).ok_or(ProofError::InvalidTile)?, fraction);
                 *left.get_mut(index(level)).ok_or(ProofError::InvalidTile)? = row[0];
                 *right.get_mut(index(n - 1)).ok_or(ProofError::InvalidTile)? =
                     *row.get(n - 1).ok_or(ProofError::InvalidTile)?;
@@ -821,6 +650,15 @@ fn blend(row: &mut [Control], t: Interval) {
         let Some(&b) = row.get(i) else { break };
         let Some(a) = row.get_mut(i - 1) else { break };
         *a = zip(*a, b, |a, b| {
+            if t.lo == 0.5 && t.hi == 0.5 && a.lo == a.hi && b.lo == b.hi {
+                let (ha, hb) = (a.lo * 0.5, b.lo * 0.5);
+                if ha * 2.0 == a.lo && hb * 2.0 == b.lo {
+                    let (middle, residual) = crate::geom::expansion::two_sum(ha, hb);
+                    if middle.is_finite() && residual == 0.0 {
+                        return Interval::point(middle);
+                    }
+                }
+            }
             let first = a.mul(low_complement).add(b.mul(low));
             if t.lo == t.hi {
                 return first;
@@ -833,7 +671,11 @@ fn blend(row: &mut [Control], t: Interval) {
     }
 }
 
-fn zip<A, B, C, const N: usize>(a: [A; N], b: [B; N], mut combine: impl FnMut(A, B) -> C) -> [C; N]
+pub(crate) fn zip<A, B, C, const N: usize>(
+    a: [A; N],
+    b: [B; N],
+    mut combine: impl FnMut(A, B) -> C,
+) -> [C; N]
 where
     B: Default,
 {
@@ -856,35 +698,24 @@ pub fn curve_value(controls: &[Control], t: Interval, work: &mut usize) -> Resul
         .get_mut(..controls.len())
         .ok_or(ProofError::InvalidTile)?;
     row.copy_from_slice(controls);
-    for n in (2..=row.len()).rev() {
-        blend(row.get_mut(..n).ok_or(ProofError::InvalidTile)?, t);
-    }
-    Ok(row.first().copied().unwrap_or([Interval::WHOLE; 4]))
+    value_in_place(row, t).ok_or(ProofError::InvalidTile)
 }
+
+/// Evaluate prepared controls by de Casteljau in the caller's bounded scratch row.
+pub(crate) fn value_in_place(row: &mut [Control], t: Interval) -> Option<Control> {
+    for n in (2..=row.len()).rev() {
+        blend(row.get_mut(..n)?, t);
+    }
+    row.first().copied()
+}
+
+#[cfg(test)]
+#[path = "ray_tensor_interval_pin.rs"]
+mod interval_pin;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn triangle_bounds_keep_tiny_crossings_and_reject_parallel_misses() {
-        let vertices = [[0.0, 0.0, 1.0], [1e-12, 0.0, 1.0], [0.0, 1e-12, 1.0]];
-        assert!(ray_meets_triangle_bounds(
-            vertices,
-            [1e-13, 1e-13, 0.0],
-            [0.0, 0.0, 1.0]
-        ));
-        assert!(!ray_meets_triangle_bounds(
-            vertices,
-            [1e-11, 1e-13, 0.0],
-            [0.0, 0.0, 1.0]
-        ));
-        assert!(!ray_meets_triangle_bounds(
-            vertices,
-            [1e-13, 1e-13, 2.0],
-            [0.0, 0.0, 1.0]
-        ));
-    }
 
     fn plane(f: impl Fn(f64, f64) -> [f64; 3]) -> [[f64; 4]; 4] {
         [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(|[u, v]| {
@@ -1101,7 +932,9 @@ mod tests {
             size: [2, 2],
             segment: Interval::UNIT,
         };
-        let [left, right] = search.split(&net, 0, &mut 1_000).unwrap();
+        let [left, right] = search
+            .split::<{ MAX_DEGREE + 1 }>(&net, 0, Interval::point(0.5), &mut 1_000)
+            .unwrap();
         for mid in [left[1], left[3], right[0], right[2]].iter().flatten() {
             assert!(mid.lo <= a.lo && b.hi <= mid.hi);
         }

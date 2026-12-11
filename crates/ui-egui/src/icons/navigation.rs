@@ -1,4 +1,5 @@
 //! Navigation drawing definitions. Camera projection and picking remain in the UI widgets.
+use cad_geom::det::DetMath;
 use egui::{Pos2, Shape, Stroke, vec2};
 use solidcraft_theme::Tokens;
 pub(crate) fn arrow(painter: &egui::Painter, at: Pos2, direction: egui::Vec2, hover: bool, t: Tokens) {
@@ -15,13 +16,13 @@ pub(crate) fn curved_arrow(painter: &egui::Painter, at: Pos2, clockwise: bool, h
     let points: Vec<_> = (0..=16)
         .map(|i| {
             let angle = egui::lerp(start..=end, f32::from(i as u8) / 16.0);
-            at + vec2(angle.cos(), angle.sin()) * (32.0 * scale)
+            at + vec2(angle.det_cos(), angle.det_sin()) * (32.0 * scale)
         })
         .collect();
     painter.add(Shape::line(points.clone(), Stroke::new(5.0 * scale, if hover { t.accent } else { t.navigator_border })));
     painter.add(Shape::line(points.clone(), Stroke::new(3.0 * scale, if hover { t.accent_soft } else { t.navigator_face })));
     if let Some(tip) = points.last() {
         let sign = if clockwise { 1.0 } else { -1.0 };
-        arrow(painter, *tip, vec2(-end.sin(), end.cos()) * (sign * scale), hover, t);
+        arrow(painter, *tip, vec2(-end.det_sin(), end.det_cos()) * (sign * scale), hover, t);
     }
 }

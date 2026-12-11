@@ -114,9 +114,9 @@ fn round(k: &mut Kernel, b: &mut Brep, points: &[[f64; 3]], r: f64) {
 
 /// The peg rounded in turn; returns how far the B-spline round's trim along the joint
 /// section lies off that section's exact circle, and whether `check_brep` passes.
-fn rounds_in_turn(fixes: &UpstreamFixes) -> (f64, bool) {
+fn rounds_in_turn(fixes: UpstreamFixes) -> (f64, bool) {
     let mut k = Kernel {
-        fixes: *fixes,
+        fixes,
         ..Kernel::default()
     };
     let k = &mut k;
@@ -176,7 +176,7 @@ fn rounds_in_turn(fixes: &UpstreamFixes) -> (f64, bool) {
 
 #[test]
 fn the_round_ends_on_the_exact_section_it_joins() {
-    let (off, ok) = rounds_in_turn(&UpstreamFixes::all());
+    let (off, ok) = rounds_in_turn(UpstreamFixes::all());
     assert!(off < 1e-9, "off the exact section by {off:e}");
     assert!(ok, "check_brep");
 }

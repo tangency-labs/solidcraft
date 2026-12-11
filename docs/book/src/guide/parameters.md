@@ -95,6 +95,16 @@ another kind), is an error, not a silent conversion. Cycles are reported with th
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).
 
+A text parameter (unit `text`) holds a text, such as a part number. When its expression names a
+parameter and also has a text in quotes or a `number()` in it, the text parameter is built from
+that expression and follows it. With a count `k` of 5, `"STRIP-" + k` reads `STRIP-5`, and so does
+`'STRIP-' + number(k, 0)`. This is the language a sketch text's words use: `+` joins quoted texts
+and parameters, and `number(value, decimals)` shows a number without its unit. `number()` takes
+an expression too, so `'STRIP-' + number(if(gt(k, 9), k, 0), 0)` works. The Parameters list shows
+the expression and the text it reads now, a rename follows into the expression, and a parameter
+it reads can't be deleted. Any other text, a bare name such as `k` included, stays the text as
+typed. To keep a text that looks like an expression, put quotes round all of it (`'"A" + k'`).
+
 Masses, volumes and areas have units too: `50 g`, `0.5 kg`, `1 lb`, `500 ml`, `2 cm³`, `1 m³`,
 `3 mm²`, `1.5 m²` (`cm^3` works as well as `cm³`). A parameter can be a mass, a volume or an
 area, and a density times a volume is a mass: `7.85 g/cm³ * (10 mm)^3` is 7.85 g. A new mass
@@ -167,7 +177,10 @@ expressions, patterns, texts and equation curves of the sketch can't use its own
 dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
+editing, asks for a name first, suggesting one from the sketch and what the dimension measures
+(`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
+it, or Esc to go back to the value without it.
 
 ## Checking a design across a parameter's range
 

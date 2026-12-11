@@ -1,0 +1,244 @@
+[
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.edit_text",
+      "params": {
+        "at": {
+          "x": "$V",
+          "y": 0
+        },
+        "link": "j1"
+      }
+    },
+    "field": ".at",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 1.953549,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.edit_text): invalid parameters for `sketch.edit_text`: `at` must be the baseline start [x, y], each a number or an expression"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.text",
+        "params": {
+          "at": [
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "text": "II"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.edit_text",
+      "params": {
+        "at": [
+          "$V",
+          0
+        ],
+        "link": "j1"
+      }
+    },
+    "field": ".at[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1.953549,
+        "text": 8.053549,
+        "unit": 8.053549
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.text",
+        "params": {
+          "at": [
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "text": "II"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.edit_text",
+      "params": {
+        "edits": [
+          {
+            "at": [
+              "$V",
+              0
+            ],
+            "link": "j1"
+          }
+        ]
+      }
+    },
+    "field": ".edits[]<TextEdit>.at",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1.953549,
+        "text": 8.053549,
+        "unit": 8.053549
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.text",
+        "params": {
+          "at": [
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "text": "II"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "after": [
+      {
+        "command": "sketch.finish",
+        "params": {}
+      },
+      {
+        "command": "solid.extrude",
+        "params": {
+          "distance": "1 in"
+        }
+      }
+    ],
+    "call": {
+      "command": "sketch.edit_text",
+      "params": {
+        "edits": [
+          {
+            "at": [
+              "$V",
+              0
+            ],
+            "link": "j1"
+          }
+        ]
+      }
+    },
+    "field": ".edits[]<TextEdit>.at[]",
+    "read": {
+      "bbox": "x",
+      "stat": "min"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 1.953549,
+        "text": 8.053549,
+        "unit": 8.053549
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.text",
+        "params": {
+          "at": [
+            0,
+            0
+          ],
+          "height": "0.5 in",
+          "text": "II"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

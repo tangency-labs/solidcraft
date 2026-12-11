@@ -30,7 +30,7 @@
 //! miss it. The inertia tensor about the centre of mass (world axes, `component.properties` of the
 //! root, per body) tells it from material moved inside the body: a mirror or a turn keeps the
 //! tensor's invariants (trace, sum of the principal 2 x 2 minors, determinant) within a relative
-//! 1e-6 (the tensor comes from the body's mesh) and changes the tensor itself or the centre of mass
+//! 1e-6 (a mesh body's tensor comes from its triangles) and changes the tensor itself or the centre of mass
 //! measured from the middle of the bounding box (the tensor by at least 1e-4 of its trace; the
 //! centre only when the box keeps its sizes and the centre's offset keeps its components' sizes,
 //! as a turn or mirror of the box onto itself does). Material moved inside a body (a hole that a
@@ -58,13 +58,12 @@ use serde_json::{Map, Value, json};
 
 use crate::backend::Backend;
 
-/// Relative tolerance of every comparison (see the module docs).
-pub(crate) const REL_TOL: f64 = 1e-9;
-/// Absolute floor of every comparison: mm³, g, mm² or mm.
-pub(crate) const ABS_TOL: f64 = 1e-9;
+/// The relative tolerance of every comparison and its absolute floor (mm³, g, mm² or mm), the
+/// same as a step's `delta` uses (see the module docs).
+pub(crate) use solidcraft_engine::step_delta::{ABS_TOL, REL_TOL};
 
-/// Relative tolerance on the inertia invariants and on the tensor's own entries (the tensor comes
-/// from the body's mesh, not from the exact B-rep).
+/// Relative tolerance on the inertia invariants and on the tensor's own entries (a mesh body's
+/// tensor comes from its triangles; a B-rep body's is integrated on its exact surfaces).
 const TENSOR_TOL: f64 = 1e-6;
 /// How far an entry of the tensor must move, as a share of the trace, to count as turned or mirrored.
 const MOVED_TOL: f64 = 1e-4;
@@ -659,6 +658,7 @@ pub(crate) fn attach(b: &mut dyn Backend, before: Option<&Snapshot>, reply: &mut
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     fn body(name: &str, feature: u64, volume: f64, com: Xyz, bbox: (Xyz, Xyz)) -> Body {
         Body {
@@ -667,7 +667,7 @@ mod tests {
             closed: true,
             volume: Some(volume),
             mass_g: Some(volume * 0.0078),
-            area: Some(volume.cbrt().powi(2) * 6.0),
+            area: Some(volume.det_cbrt().det_powi(2) * 6.0),
             com: Some(com),
             bbox: Some(bbox),
             faces: Some(6),

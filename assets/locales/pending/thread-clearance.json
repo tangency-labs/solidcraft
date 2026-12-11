@@ -1,0 +1,13 @@
+{
+  "en": { "ui.thread_clearance": "Clearance" },
+  "ar": { "ui.thread_clearance": "الخلوص" },
+  "he": { "ui.thread_clearance": "מרווח" },
+  "ja": { "ui.thread_clearance": "すきま" },
+  "zh": { "ui.thread_clearance": "间隙" },
+  "de": { "ui.thread_clearance": "Spiel" },
+  "ko": { "ui.thread_clearance": "여유 간격" },
+  "es": { "ui.thread_clearance": "Holgura" },
+  "fr": { "ui.thread_clearance": "Jeu" },
+  "it": { "ui.thread_clearance": "Gioco" },
+  "vi": { "ui.thread_clearance": "Khe hở" }
+}

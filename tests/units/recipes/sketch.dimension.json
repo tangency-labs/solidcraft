@@ -1,0 +1,292 @@
+[
+  {
+    "call": {
+      "command": "sketch.dimension",
+      "params": {
+        "driven": true,
+        "entities": [
+          {
+            "edge": [
+              "$V",
+              0,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".entities<DimensionEntities>[].edge",
+    "note": "a pick of a box edge; projected geometry needs driven",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.dimension): invalid parameters for `sketch.dimension`: cannot project {\"edge\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.dimension",
+      "params": {
+        "entities": [
+          {
+            "face": [
+              "$V",
+              "$V",
+              0
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".entities<DimensionEntities>[].face",
+    "note": "entities refuse an object with a face in a 2D sketch ('entities must list names'), though the schema lists {face}",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "rejected",
+      "reads": {
+        "number": "refused",
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "rejected",
+      "why": "call step 1 (sketch.dimension): invalid parameters for `sketch.dimension`: `entities` must list names; the entry 1 is an object"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.dimension",
+      "params": {
+        "driven": true,
+        "entities": [
+          {
+            "vertex": [
+              "$V",
+              0,
+              0
+            ]
+          },
+          {
+            "vertex": [
+              101.6,
+              "$V",
+              0
+            ]
+          }
+        ],
+        "type": "distance"
+      }
+    },
+    "field": ".entities<DimensionEntities>[].vertex",
+    "note": "a pick of box vertices; projected geometry needs driven",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.0,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units",
+      "why": "call step 1 (sketch.dimension): invalid parameters for `sketch.dimension`: cannot project {\"vertex\":[\"0.25 in\",0,0]}"
+    },
+    "setup": [
+      {
+        "command": "solid.box",
+        "params": {
+          "corner": [
+            0,
+            0,
+            0
+          ],
+          "height": "4 in",
+          "length": "4 in",
+          "width": "4 in"
+        }
+      },
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.dimension",
+      "params": {
+        "entities": [
+          "l1"
+        ],
+        "text_at": [
+          "$V",
+          0
+        ],
+        "type": "length",
+        "value": "1 in"
+      }
+    },
+    "field": ".text_at",
+    "note": "the text position is not in any reply or sketch.inspect, so the reading is a constant (dof); every form was accepted, including unit text",
+    "read": {
+      "path": "dof",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "skip": "the reading doesn't change with the value (3)",
+      "unit": 3.0
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "connect": false,
+          "ids": [
+            "l1"
+          ],
+          "infer": false,
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "1 in",
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "sketch.dimension",
+      "params": {
+        "entities": [
+          "l1"
+        ],
+        "type": "length",
+        "value": "$V"
+      }
+    },
+    "field": ".value",
+    "read": {
+      "reply": "measured"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      },
+      {
+        "command": "sketch.line",
+        "params": {
+          "points": [
+            [
+              0,
+              0
+            ],
+            [
+              "0.9 in",
+              0
+            ]
+          ]
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]
