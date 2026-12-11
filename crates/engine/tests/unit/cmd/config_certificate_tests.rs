@@ -187,7 +187,7 @@ fn certified_side_refuses_reused_body_name_from_a_new_producer() {
     assert!(s.doc.face_colors(body).is_empty());
     let before = s.doc.clone();
     let history = s.undo.len();
-    assert!(s.execute("config.activate", &json!({"row":"Painted"})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Painted", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!(s.undo.len(), history);
 }
@@ -266,8 +266,8 @@ fn certified_side_transfer_preserves_geometry_and_unsupported_taper_refuses_atom
     assert!(s.doc.face_colors(s.model.state().body("Round").unwrap()).is_empty());
     let document = s.doc.clone();
     let history = s.undo.len();
-    assert!(s.execute("config.preview", &json!({"row":"Painted"})).is_err());
-    assert!(s.execute("config.activate", &json!({"row":"Painted"})).is_err());
+    assert!(s.execute("config.preview", &json!({"row":"Painted", "refuse_failures": true})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Painted", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, document);
     assert_eq!(s.undo.len(), history);
 }
@@ -301,8 +301,8 @@ fn certified_import_payload_binding_roundtrip_clone_and_replacement_refusal() {
     assert_eq!(painted_radius(&s, "Imported (2)", 10.), pieces);
     let before = s.doc.clone();
     let history = s.undo.len();
-    assert!(s.execute("config.preview", &json!({"row":"Painted"})).is_err());
-    assert!(s.execute("config.activate", &json!({"row":"Painted"})).is_err());
+    assert!(s.execute("config.preview", &json!({"row":"Painted", "refuse_failures": true})).is_err());
+    assert!(s.execute("config.activate", &json!({"row":"Painted", "refuse_failures": true})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!(s.undo.len(), history);
 }
@@ -356,7 +356,7 @@ fn imported_plate_keeps_decal_and_config_paint_after_hole_cut_join_and_split() {
     // 4. Cutting away the entire top face must report the decal and config face as lost.
     run(&mut s, "solid.box", json!({"corner": [-1, -1, 8], "length": 70, "width": 50, "height": 10, "operation": "cut"}));
     assert!(corners(&s).is_err(), "decal must be lost once its imported face is milled away");
-    assert!(s.execute("config.activate", &json!({"row": "Painted"})).is_err());
+    assert!(s.execute("config.activate", &json!({"row": "Painted", "refuse_failures": true})).is_err());
 }
 
 /// Wall, a sketch on the side face of `producer` at `face` (an `extrude_side` certificate).

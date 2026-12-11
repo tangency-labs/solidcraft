@@ -111,6 +111,7 @@ mod keep_features;
 mod law_corners;
 mod original_merge;
 mod original_trim;
+mod outline_rims;
 mod overflow_first;
 mod piecewise;
 mod planar_bands;
@@ -2761,6 +2762,9 @@ impl<'target> FilletSession<'target> {
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces
         self.sync_self_intersection_handler();
+        // (not upstream, #2541, #30466) a lone round's solver takes the rims it ends on, so
+        // it keeps the edges past a wall it is bigger than, before the corners trace it
+        self.end_round_on_outline(k)?;
         // (not upstream) a round rolls over its faces' smooth far edges, the whole length
         self.roll_over_tangent_edges(k)?;
         let SessionObjects {
@@ -3752,6 +3756,24 @@ impl<'target> FilletSession<'target> {
     /// refusal it had before the trim. Set it before [`Self::do_filleting`].
     pub fn set_concave_overflow_trim(&mut self, on: bool) {
         self.executive.concave_overflow_trim = on;
+    }
+
+    /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
+    /// (`true`: the ball touches the edge and stays tangent to the other face,
+    /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
+    /// at its crease (`false`, the default, how designs saved before #30466 were built, and
+    /// what a session nobody asks does: a reblend after a moved face, a sub-session).
+    ///
+    /// Whether it is on.
+    #[must_use]
+    pub fn keeps_edges(&self) -> bool {
+        self.executive.keep_edges
+    }
+
+    /// Sets it. Set it before
+    /// [`Self::create_corners`], which decides it.
+    pub fn set_keep_edges(&mut self, keep: bool) {
+        self.executive.keep_edges = keep;
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
