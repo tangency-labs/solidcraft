@@ -1,0 +1,8 @@
+{
+  "en": { "prefs.layout_page.dialog_side": "Dialog side" },
+  "ar": { "prefs.layout_page.dialog_side": "جانب الحوار" },
+  "he": { "prefs.layout_page.dialog_side": "צד תיבות הדו־שיח" },
+  "ja": { "prefs.layout_page.dialog_side": "ダイアログの位置" },
+  "vi": { "prefs.layout_page.dialog_side": "Phía hiển thị hộp thoại" },
+  "zh": { "prefs.layout_page.dialog_side": "对话框位置" }
+}

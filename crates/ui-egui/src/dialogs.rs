@@ -6867,6 +6867,16 @@ pub(crate) fn action_labels(kind: &Kind) -> (&'static str, &'static str) {
     }
 }
 
+/// Where a dialog docked on the left goes (`DialogSide::Left`): over the panels along the
+/// view's left (the Browser, docked or floating in the left half), from the leftmost one's left
+/// edge and the highest one's top; `None` with no panel there, when it docks at the view's left
+/// edge below the axis view clearance. Only parts inside the view count.
+fn left_dock(app: &SolveApp, vp: egui::Rect) -> Option<egui::Rect> {
+    let panels = crate::shell::left_panels(app).into_iter().map(|panel| panel.intersect(vp)).filter(|panel| panel.is_positive());
+    let dock = panels.reduce(|a, b| a.union(b))?;
+    dock.is_finite().then_some(dock)
+}
+
 /// Whether OK and Cancel in the view's corner act on the dialog (#6709): every docked dialog;
 /// a deletion asks in a modal card of its own, which the corner must not answer.
 pub(crate) fn corner_confirms(d: &Dialog) -> bool {
@@ -6965,12 +6975,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let top = if takes_full_height(&d.kind) {
-        crate::shell::content_rect(app, placement).top()
-    } else {
-        crate::shell::panel_top(app, placement, placement.bottom(), side)
+    let side = if app.preferences.dialog_side == crate::prefs::DialogSide::Left { crate::frame::Side::Left } else { crate::frame::Side::Right };
+    // On the left the dialog takes the Browser's place, over it (Preferences › Layout).
+    let left = (side == crate::frame::Side::Left).then(|| left_dock(app, vp)).flatten();
+    let placement = match left {
+        Some(dock) => egui::Rect::from_min_max(egui::pos2(dock.left(), vp.top()), vp.max),
+        None => crate::shell::editor_space(app, vp),
+    };
+    let top = match left {
+        // `min`/`max`, not `clamp`, which panics on a view not yet laid out (checked below).
+        Some(dock) => dock.top().min((vp.bottom() - 360.0).max(vp.top())).max(vp.top()),
+        None if takes_full_height(&d.kind) => crate::shell::content_rect(app, placement).top(),
+        None => crate::shell::panel_top(app, placement, placement.bottom(), side),
     };
     // Empty/hostile viewport geometry cannot provide a safe window rectangle.
     if !vp.is_finite() || !vp.is_positive() {
@@ -7060,7 +7076,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     let panel = crate::ui_kit::Panel::new(&heading, egui::Id::unique(("sc_dialog", title_of(&d))), anchor, drag_bounds, side, frame);
-    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let max_width = match side {
+        crate::frame::Side::Right => docked.x - drag_bounds.left(),
+        crate::frame::Side::Left => drag_bounds.right() - docked.x,
+    }
+    .max(crate::frame::DIALOG_MIN_W);
+    // Docked over the Browser, the dialog is at least as wide as the tree, which then doesn't
+    // show beside it.
+    let tree_width = left.map_or(0.0, |dock| dock.width());
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
@@ -7068,7 +7091,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let panel = if fixed_width {
         panel.width(sized.as_ref().and_then(|size| size.width(ctx)).unwrap_or_else(|| card_width(&d)).min(max_width))
     } else {
-        panel.width((card_width(&d) + label_grow).min(max_width)).grow_label(grow_key)
+        panel.width((card_width(&d) + label_grow).max(tree_width).min(max_width)).grow_label(grow_key)
     };
     let reset_scroll = d.reset_scroll;
     let panel = panel.reset_scroll(

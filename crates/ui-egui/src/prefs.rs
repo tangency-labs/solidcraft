@@ -942,6 +942,19 @@ impl OriginPlaneNames {
     }
 }
 
+/// Which side of the view a feature's dialog docks on (Preferences › Layout › Dialogs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogSide {
+    /// The view's right edge, below the axis view. Also what a side this version doesn't know
+    /// reads as (`lenient`).
+    #[default]
+    Right,
+    /// The left, over the Browser while it is there: the dialog takes the tree's place while it
+    /// is open, and the tree comes back when it closes.
+    Left,
+}
+
 /// Whether the browser's Origin folder shows in a design that doesn't keep its eye itself
 /// (Preferences › Design › Origin). Saved as the on/off setting it was before Automatic (`false`
 /// is Shown, `true` is Hidden), so older releases and scripts read and write it as they did.
@@ -8293,6 +8306,7 @@ mod tests {
             ("design_reuse_views", json!(false), PAGE_LAYOUT),
             ("design_reopen_views", json!(true), PAGE_LAYOUT),
             ("dialog_buttons", json!("top"), PAGE_LAYOUT),
+            ("dialog_side", json!("left"), PAGE_LAYOUT),
             ("toast_place", json!("centre"), PAGE_LAYOUT),
             ("operations_panel", json!(false), PAGE_LAYOUT),
             ("file_operations_wait", json!(true), PAGE_LAYOUT),

@@ -111,12 +111,14 @@ fn host_usable_with(
 
 /// The open dialog the view's axis view and controls move left of rather than sit under, with
 /// the Endplate Connector's Edit Plate window: one that takes the view's full height
-/// ([`crate::dialogs::takes_full_height`]). Nothing for any other dialog.
+/// ([`crate::dialogs::takes_full_height`]). Nothing for any other dialog, nor for one docked on
+/// the view's left (Preferences › Layout › Dialog side), which is not in their way.
 pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
     if !app.dialog.as_ref().is_some_and(|d| crate::dialogs::takes_full_height(&d.kind)) {
         return Vec::new();
     }
-    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
+    let on_right = |r: &Rect| app.viewport.rect.is_none_or(|view| r.center().x > view.center().x);
+    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).filter(on_right).collect()
 }
 
 fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: bool) -> Vec<Rect> {
