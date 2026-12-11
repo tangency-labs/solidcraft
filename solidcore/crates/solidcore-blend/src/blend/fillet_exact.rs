@@ -426,15 +426,14 @@ pub fn classify_exact_blend(
         // offset, and the section's arc failed.
         let at = slot.surface.surface.evaluated_uv(k, uv)?;
         let base = slot.surface.base_surface();
-        let (_, n) = slot
+        let (p, n) = slot
             .surface
             .surface
             .with_extended_base_surface(|ext| point_and_normal(k, ext.unwrap_or(base), at))?;
-        let off = slot.surface.surface.signed_offset_along(k, uv, n)?;
         if let (Some(f), Some(u), Some(o)) = (faces.get_mut(i), uvs.get_mut(i), offs.get_mut(i)) {
             *f = face;
             *u = uv;
-            *o = off;
+            *o = (q - p).dot(n);
         }
         if i == 0 {
             centre = q;
