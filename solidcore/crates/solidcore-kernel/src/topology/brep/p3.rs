@@ -6443,9 +6443,12 @@ fn turn_to_nurbs_in(
         let approx_tol = 0.5 * edge_tol;
         let mut bsc: Option<Curve> = None;
 
-        // Copy pCurve if it's a kind of SmBSplineCurve
-        if let Some(base) = curve_bspline_base(curve) {
-            bsc = Some(Curve::from(base.clone()));
+        // Copy pCurve if it's a kind of SmBSplineCurve. The copy constructor's
+        // GetOrCreateGwNurbPointer makes a missing NURB first: a line or conic whose
+        // NURB was never built would otherwise give a B-spline without one, which the
+        // scaling transform then refuses (status 1001).
+        if let Some(base) = crate::curve::from_parameters::b_spline_part(k, curve)? {
+            bsc = Some(Curve::from(base.into_owned()));
         }
 
         // LiftCurve is pCurve is an SmCrvOnSurf (status ignored)
@@ -6852,7 +6855,14 @@ fn orient_ray_votes(
         if r1 == b.infinite_region() {
             return Ok(RayVotes::Skip);
         }
-        // point into different Regions and the first is NOT the infinite region
+        // (not upstream, #29713) a face of a cavity looks into the cavity's own void
+        // region, which is as right as looking into the infinite one
+        if let Some(r) = r1 {
+            if region_is_void(b, r)? {
+                return Ok(RayVotes::Skip);
+            }
+        }
+        // point into different Regions and the first is NOT a void one
         face1::swap_uv_with_notifications(k, b, face, env)?;
         marks.mark(k, Entity::Face(face), mark);
         return Ok(RayVotes::Skip);

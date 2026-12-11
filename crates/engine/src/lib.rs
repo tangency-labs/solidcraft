@@ -3651,23 +3651,26 @@ impl Session {
     /// Release all kernel forms (`smlib`, `ops`) held by this session's model and `WorldCache`,
     /// while preserving all B-rep records and display meshes. Intended for an idle tab moving to
     /// the background; copies do nothing because their source session still owns those forms.
-    pub fn release_background_forms(&mut self) {
+    /// Returns the forms let go: freeing those of a large design takes a good part of a second,
+    /// and happens where the caller drops them.
+    pub fn release_background_forms(&mut self) -> Vec<kernel::LetGoForm> {
         if self.is_copy {
-            return;
+            return Vec::new();
         }
-        self.model.release_background_forms();
+        let mut forms = self.model.release_background_forms();
         let cached =
             self.world_cache.lock().ok().and_then(|cache| cache.as_ref().map(|entry| (entry.world.as_ref().ok().cloned(), entry.placed.clone())));
         if let Some((world, placed)) = cached {
             if let Some(world) = world {
                 for b in &world.bodies {
-                    b.body.release_kernel_form();
+                    b.body.take_kernel_form(&mut forms);
                 }
             }
             if let Ok(placed) = placed.lock() {
-                placed.release_kernel_forms();
+                placed.take_kernel_forms(&mut forms);
             }
         }
+        forms
     }
 
     /// Synchronizes occurrence transforms and joint snapshots from `Model::resolved_occurrences()`
@@ -3683,7 +3686,8 @@ impl Session {
         if !capture_changed {
             return;
         }
-        let need_occ_sync = self.doc.occurrences.iter().any(|o| resolved_occs.get(&o.id).is_some_and(|t| o.transform != *t));
+        let need_occ_sync =
+            self.doc.occurrences.iter().any(|o| resolved_occs.get(&o.id).is_some_and(|t| solidcraft_doc::joints::placement_moved(&o.transform, t)));
         let prev_joints = self.last_capture_state.take().map(|(_, j)| j);
         let need_joint_sync = self.doc.assembly.joints.iter().any(|j| {
             if j.kind == solidcraft_doc::joints::JointKind::Rigid {
@@ -3708,7 +3712,7 @@ impl Session {
                     .collect();
                 for o in &mut doc.occurrences {
                     if let Some(&t) = resolved_occs.get(&o.id)
-                        && o.transform != t
+                        && solidcraft_doc::joints::placement_moved(&o.transform, &t)
                     {
                         if in_capture_moves.contains(&o.id) {
                             o.base_transform.get_or_insert(o.transform);
@@ -3842,7 +3846,7 @@ impl Session {
                 if let Some(solution) = self.solve_joints() {
                     solved = Some(solution);
                 }
-                if Arc::ptr_eq(&before, &self.doc) || before.occurrences == self.doc.occurrences {
+                if Arc::ptr_eq(&before, &self.doc) || !joint_solve_moved(&before.occurrences, &self.doc.occurrences) {
                     evaluated_after_solve = false;
                     break;
                 }
@@ -3913,6 +3917,21 @@ impl Session {
                 && solidcraft_doc::kernel::heals_tolerance_defects() == *heal
                 && self.model.fingerprinted_for(&self.doc)
         })
+    }
+
+    /// After a command stores results the model already evaluated (solved sketch points adopted
+    /// after a refresh, a copy's look), point the refresh record at the document that now holds
+    /// them, so the command's end does not evaluate the timeline again.
+    fn keep_refreshed_doc(&mut self, before: usize) {
+        if let Some((doc_ptr, state_weak, validation, heal)) = self.refreshed_doc.clone()
+            && doc_ptr == before
+            && state_weak.strong_count() > 0
+            && std::sync::Weak::as_ptr(&state_weak) == Arc::as_ptr(&self.model.state())
+            && self.model.validation() == validation
+            && solidcraft_doc::kernel::heals_tolerance_defects() == heal
+        {
+            self.refreshed_doc = Some((Arc::as_ptr(&self.doc) as usize, state_weak, validation, heal));
+        }
     }
 
     /// Solve the joints, unless nothing they read changed since this session last solved them:
@@ -4150,28 +4169,47 @@ impl Session {
         Self::doc_configuration_alternatives(&self.doc, first, second)
     }
 
-    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, Vec<String>)> {
+    /// Per feature whose requested names a configuration alternative holds: whether they are the
+    /// names of the material its cut keeps (#29393), and the names with the requests restored.
+    fn doc_configuration_body_name_restorations(doc: &Document) -> Vec<(u64, bool, Vec<String>)> {
         if doc.configs.rows.is_empty() {
             return Vec::new();
         }
         let mut restored = Vec::new();
+        let active = doc.marker.unwrap_or(doc.features.len()).min(doc.features.len());
+        let holds = |other: &solidcraft_doc::Feature, base: &str| other.body_names.iter().chain(&other.kept_names).any(|name| name == base);
         for feature in &doc.features {
-            if feature.requested_body_names.is_empty() || matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
+            if matches!(feature.kind, solidcraft_doc::FeatureKind::Import { .. }) {
                 continue;
             }
-            let mut names = feature.body_names.clone();
-            for (index, slot) in names.iter_mut().enumerate() {
-                let Some(base) = feature.requested_body_names.get(index).filter(|name| !name.is_empty()) else { continue };
-                if doc.features.iter().any(|other| {
-                    other.id != feature.id
-                        && other.body_names.iter().any(|name| name == base)
-                        && Self::doc_configuration_alternatives(doc, feature.id, other.id)
-                }) {
-                    *slot = base.to_string();
+            for (kept, current, requested) in
+                [(false, &feature.body_names, &feature.requested_body_names), (true, &feature.kept_names, &feature.requested_kept_names)]
+            {
+                if requested.is_empty() {
+                    continue;
                 }
-            }
-            if names != feature.body_names {
-                restored.push((feature.id, names));
+                let mut names = current.clone();
+                for (index, slot) in names.iter_mut().enumerate() {
+                    let Some(base) = requested.get(index).filter(|name| !name.is_empty()) else { continue };
+                    // An active body outside the alternatives keeps the name: evaluation would not
+                    // give it to this feature, so restoring it would only rebuild for nothing.
+                    let held_by_active = doc.features.iter().take(active).any(|other| {
+                        other.id != feature.id
+                            && !other.suppressed
+                            && holds(other, base)
+                            && !Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                    });
+                    if !held_by_active
+                        && doc.features.iter().any(|other| {
+                            other.id != feature.id && holds(other, base) && Self::doc_configuration_alternatives(doc, feature.id, other.id)
+                        })
+                    {
+                        *slot = base.to_string();
+                    }
+                }
+                if names != *current {
+                    restored.push((feature.id, kept, names));
+                }
             }
         }
         restored
@@ -4232,9 +4270,13 @@ impl Session {
         if restored.is_empty() {
             return;
         }
-        for (id, names) in restored {
+        for (id, kept, names) in restored {
             if let Some(feature) = self.doc_mut().feature_mut(id) {
-                feature.body_names = names;
+                if kept {
+                    feature.kept_names = names;
+                } else {
+                    feature.body_names = names;
+                }
             }
         }
         // Unlike ordinary pins these change evaluated names. Rebuild, rather than blessing
@@ -4834,18 +4876,23 @@ impl Session {
             }
         }
         // Checked first: storing makes the document unique (a copy when the undo step shares it).
-        if self.model.edited_sketches(&self.doc).next().is_some() {
+        let refreshed_before = Arc::as_ptr(&self.doc) as usize;
+        let adopted = self.model.edited_sketches(&self.doc).next().is_some();
+        if adopted {
             if let Ok(mut index) = self.placement_index_cache.lock() {
                 *index = None;
             }
             self.forget_consumed_sketches();
             self.forget_dirty_answer();
-            self.model.adopt_solved_sketches(Arc::make_mut(&mut self.doc));
+            self.model.adopt_solved_sketches_shared(&mut self.doc);
         }
         if let Some(before) = before {
             self.keep_legacy_extrude_profiles(&before);
         }
         self.inherit_new_copy_appearances(&previous_copies);
+        // The document now stores solved sketch points and copy looks the model already has:
+        // the refresh is still current, so the command's end need not evaluate them again.
+        self.keep_refreshed_doc(refreshed_before);
         Ok(solved)
     }
 
@@ -7509,6 +7556,26 @@ fn restored_editor_document(original: &Arc<Document>, step: &Arc<Document>) -> A
     let mut design = (**original).clone();
     design.params = step.params.clone();
     Arc::new(design)
+}
+
+/// Whether a joint solve moved a part: the same occurrences, each placed further than the
+/// rounding a solve leaves (a loop solve keeps its loops closed to a few nanometres). Comparing
+/// exactly saw that rounding as a move and evaluated the model three times more for it (#29937).
+/// Every other field is compared exactly, and named, so a new one has to be decided on here.
+fn joint_solve_moved(before: &[solidcraft_doc::Occurrence], after: &[solidcraft_doc::Occurrence]) -> bool {
+    before.len() != after.len()
+        || before.iter().zip(after).any(|(a, b)| {
+            let solidcraft_doc::Occurrence { id, component, parent, name, transform: _, base_transform, grounded, bom_type, expressed_moves } = a;
+            *id != b.id
+                || *component != b.component
+                || *parent != b.parent
+                || *name != b.name
+                || *base_transform != b.base_transform
+                || *grounded != b.grounded
+                || *bom_type != b.bom_type
+                || *expressed_moves != b.expressed_moves
+                || solidcraft_doc::joints::placement_moved(&a.transform, &b.transform)
+        })
 }
 
 /// Whether two designs differ at most in their features. Every field is named, so a new one has

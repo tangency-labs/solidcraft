@@ -250,7 +250,8 @@ pub(super) fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let mut names = BTreeMap::new();
     let mut made = Vec::new();
     for feature in &copy.features {
-        let taken = |name: &str| scratch.doc.features.iter().any(|f| f.name == name);
+        // A name that would clash is taken too: a sketch's in any letter case.
+        let taken = |name: &str| scratch.doc.features.iter().any(|f| f.name == name) || scratch.doc.name_clash(&feature.kind, name, 0);
         let name = if taken(&feature.name) { solidcraft_doc::copy_name(&feature.name, taken) } else { feature.name.clone() };
         let id = scratch.doc_mut().add_feature(feature.kind.clone(), Some(&name))?;
         let mut taken: BTreeSet<_> =
