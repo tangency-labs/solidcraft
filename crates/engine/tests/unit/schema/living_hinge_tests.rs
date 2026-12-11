@@ -1,7 +1,6 @@
-use serde_json::json;
+use solidcraft_derive::json;
 
 use super::{LivingHingeParams, LivingHingeResult};
-use crate::Session;
 use crate::schema::tests::{assert_keys, conforms};
 use crate::schema::{input_schema_for, output_schema_for};
 
@@ -43,7 +42,7 @@ fn the_contract_refuses_what_the_handler_refuses() {
 
 #[test]
 fn the_reply_is_a_living_hinge_result() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (id, p) in [
         ("solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"})),
         ("sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"})),

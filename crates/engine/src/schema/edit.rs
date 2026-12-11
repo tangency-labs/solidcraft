@@ -916,6 +916,15 @@ pub struct FeatureInfo {
     /// An informational message when a hole's start moved to the first face.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// What the last build of the feature counted, for features that keep a report (Living
+    /// Hinge: the fields of its create reply, slots to band_width_mm); absent for the others.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "report_schema")]
+    pub report: Option<Value>,
+}
+
+fn report_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": "object", "description": "The feature's report: what its last build counted, by name."})
 }
 
 fn definition_schema(_: &mut SchemaGenerator) -> Schema {

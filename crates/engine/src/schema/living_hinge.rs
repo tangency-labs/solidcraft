@@ -101,7 +101,3 @@ pub struct LivingHingeResult {
     /// The band's width across the rows (mm).
     pub band_width_mm: f64,
 }
-
-#[cfg(test)]
-#[path = "living_hinge_tests.rs"]
-mod tests;

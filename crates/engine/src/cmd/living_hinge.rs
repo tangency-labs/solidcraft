@@ -6,11 +6,12 @@
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Expr, FeatureKind, MAX_CUT_SLOTS, ProfileSel, SketchId};
-use solidcraft_geom::prelude::*;
-use solidcraft_kernel::living_hinge::{HingeClip, Loop2};
+use solidcraft_feature_cell_grid::living_hinge::data::HingeClip;
+use solidcraft_feature_cell_grid::route;
+use solidcraft_geom::Loop2Geom;
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles};
+use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_profiles};
 use super::help_text::help_with_cap;
 use crate::params::{bad, expr, req_expr, string_list};
 use crate::schema::living_hinge::{LivingHingeParams, LivingHingeResult};
@@ -98,10 +99,10 @@ fn living_hinge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`margin` must be 0 or more"));
     }
     let anchor = point_param(s, p, "anchor", cmd)?;
-    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { sketch_profiles(s, p, sketch, cmd)? };
     let mut targets = string_list(cmd, p, "targets")?;
     if targets.is_empty() {
-        targets = resolve_plate(s, sketch, &profiles, cmd)?;
+        targets = resolve_plate(s, p, sketch, &profiles, cmd)?;
     }
     let angle = match angle {
         Some(a) => Some(a),
@@ -128,21 +129,35 @@ fn living_hinge(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 
-/// The default plate (design 2, 3.5): the one body with a flat face in the sketch's plane whose
-/// outline meets the area, read from the model as it stands before the new feature. Every decision
-/// is a kernel call; this only counts the answers. None or several are refused.
-fn resolve_plate(s: &Session, sketch: u64, profiles: &ProfileSel, cmd: &str) -> Result<Vec<String>> {
+/// The default plate (design 2, 3.5): the one body in scope with a flat face in the sketch's plane
+/// whose outline meets the area, read from the model as it stands before the new feature. The
+/// scope is the feature's own: the `participants` when they are named, else the bodies of the
+/// active component (every body when it has none), so a plate the feature could not cut is never
+/// counted. Every decision is a kernel call; this only counts the answers. None or several are
+/// refused.
+fn resolve_plate(s: &Session, p: &Value, sketch: u64, profiles: &ProfileSel, cmd: &str) -> Result<Vec<String>> {
     let st = s.model.state();
     let Some(ss) = st.sketch(sketch) else { return Ok(Vec::new()) };
     let regions = solidcraft_sketch::merge_regions(&solidcraft_doc::select_profiles(ss, profiles).map_err(|e| bad(cmd, e.to_string()))?);
-    let field: Vec<Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
+    let field: Vec<_> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
+    let mut participants = string_list(cmd, p, "participants")?;
+    // "*" is every body: no body's name.
+    if participants == ["*"] {
+        participants.clear();
+    }
+    let own = |b: &solidcraft_doc::ModelBody| !b.envelope && s.doc.model_body_component(b) == s.active_component;
+    let any_own = st.bodies.iter().any(own);
     let mut found = Vec::new();
     for b in &st.bodies {
+        let in_scope = if participants.is_empty() { !any_own || own(b) } else { participants.contains(&b.name) };
+        if !in_scope {
+            continue;
+        }
         // A body the plate reader cannot take (a mesh) is no plate.
-        let Ok(outline) = solidcraft_kernel::living_hinge::plate_outline(&b.body, &ss.plane) else { continue };
+        let Ok(outline) = route::living_hinge_plate_outline(&b.body, &ss.plane) else { continue };
         for face in outline.faces.iter().filter(|f| f.in_plane) {
-            let loops: Vec<Loop2> = face.regions.iter().flat_map(|r| r.loops().cloned()).collect();
-            if solidcraft_kernel::living_hinge::meets(&field, &loops).map_err(|e| bad(cmd, e.to_string()))? {
+            let loops: Vec<_> = face.regions.iter().flat_map(|r| r.loops().cloned()).collect();
+            if route::living_hinge_meets(&field, &loops) {
                 found.push(b.name.clone());
                 break;
             }
@@ -207,7 +222,3 @@ pub(crate) fn report(s: &Session, id: u64) -> Option<serde_json::Map<String, Val
         .collect(),
     )
 }
-
-#[cfg(test)]
-#[path = "living_hinge_tests.rs"]
-mod tests;

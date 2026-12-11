@@ -1,4 +1,5 @@
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use crate::Session;
 
@@ -13,7 +14,7 @@ fn volume(s: &Session) -> f64 {
 
 /// A 120 x 80 x 3 plate, `Wall`, with a sketch on its top face of the band x 40 to 80.
 fn wall() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [80, 80]}));
@@ -88,7 +89,7 @@ fn a_living_hinge_finds_its_plate_and_stores_it() {
 
 #[test]
 fn a_living_hinge_refuses_no_plate_or_several() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "HingeArea"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [80, 80]}));
@@ -146,7 +147,7 @@ fn with_no_angle_the_slots_run_along_the_areas_longer_side() {
     assert!((reply["band_width_mm"].as_f64().unwrap() - 40.0).abs() < 1e-9, "{reply}");
     assert!((volume(&s) - 27737.685930).abs() < 1e-5, "{}", volume(&s));
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [120, 60]}));
@@ -171,7 +172,7 @@ fn slots_stopped_short_of_the_plates_edge_warn() {
     let reply = hinge(&mut s, json!({"clip": "run_out"})).unwrap();
     assert!(!short(&reply), "{reply}");
 
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "body_name": "Wall"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [80, 70]}));
@@ -198,7 +199,7 @@ fn slots_shorter_than_the_bridges_are_cut_with_a_warning() {
 #[ignore = "timing: run by hand"]
 fn living_hinge_speed() {
     for length in [40.0, 60.0, 100.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": length, "width": 60, "height": 3, "body_name": "Wall"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [length, 60]}));
@@ -225,7 +226,7 @@ fn living_hinge_speed() {
 fn living_hinge_slot_count_speed() {
     let spec = std::env::var("LIVING_HINGE_SPEED").unwrap_or_else(|_| "30,40,55,70".into());
     for w in spec.split(',').map(|w| w.trim().parse::<f64>().unwrap_or_else(|_| panic!("LIVING_HINGE_SPEED wants widths, got {w:?}"))) {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": w + 20.0, "width": 100, "height": 3, "body_name": "Wall"}));
         run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "HingeArea"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [10.0 + w, 100]}));
@@ -239,7 +240,7 @@ fn living_hinge_slot_count_speed() {
         }
     }
     // Four bands of 70 x 100, 10 mm apart, in one 330 x 100 plate.
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 330, "width": 100, "height": 3, "body_name": "Wall"}));
     let mut total = 0;
     for i in 0..4 {
@@ -271,4 +272,22 @@ fn timeline_inspect_reports_what_the_hinge_counted() {
     let first = s.doc.features[0].id;
     let plate = run(&mut s, "timeline.inspect", json!({"feature": first}));
     assert!(plate.get("report").is_none(), "{plate}");
+}
+
+/// CodeRabbit, 3 Dec: the default plate is looked for inside the feature's scope. `Wall` and
+/// `Other` both lie under the area `Both`, which is ambiguous; naming `Other` as the participant
+/// leaves one plate, and the hinge is stored with it.
+#[test]
+fn the_default_plate_is_found_among_the_participants() {
+    let mut s = wall();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 3, "corner": [0, 80, 0], "operation": "new_body", "body_name": "Other"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "Both"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 10], "p1": [80, 150]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let reply = hinge(&mut s, json!({"sketch": "Both", "participants": ["Other"]})).unwrap();
+    assert_eq!(reply["changed_bodies"], json!(["Other"]), "{reply}");
+    let id = reply["feature"].as_u64().unwrap();
+    let f = s.doc.features.iter().find(|f| f.id == id).unwrap();
+    let solidcraft_doc::FeatureKind::LivingHinge { targets, .. } = &f.kind else { panic!("{f:?}") };
+    assert_eq!(targets.iter().map(|t| t.0.as_str()).collect::<Vec<_>>(), ["Other"]);
 }
