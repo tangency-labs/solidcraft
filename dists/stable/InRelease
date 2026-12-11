@@ -5,7 +5,7 @@ Acquire-By-Hash: yes
 Architectures: amd64 arm64
 Codename: stable
 Components: main
-Date: Fri, 11 Dec 2026 17:54:33 +0000
+Date: Fri, 11 Dec 2026 19:10:45 +0000
 Description: SolidCraft, open-source parametric 3D CAD (stable)
 Label: SolidCraft
 Origin: SolidCraft
@@ -32,8 +32,8 @@ SHA512:
  139b0ae86477fac7b8224853075560f30a75f74841508a41dfefff58b20a6f708d7f1d62e8e49eb6e74d716326f9dd9955388102b8d43cb5586a36d22afb6686              740 main/binary-arm64/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCaxw42gAKCRD9Jj+V/LjA
-Gu+5AQDDFqVj1J4sl18MAl58LlxzqRHc2pv/oo2o8P2HC7rEVgD9HSTTVtXZFEld
-TWjovUUogDBHn5CKrftTcFg7zfBY+AE=
-=VFlT
+iHQEARYKAB0WIQQ1HfbnT8B3IEIHbjz9Jj+V/LjAGgUCaxxKtgAKCRD9Jj+V/LjA
+GiPzAQCkWTvcUtIfLti9vFM4iAG8qixMw/5v/I3MieRXbH2FuAD3VWeo9m7faSJ4
++Rfxsx94MfWNGAYZoaG2w3nQhPBlBg==
+=6iYB
 -----END PGP SIGNATURE-----
