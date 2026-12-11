@@ -14,7 +14,7 @@ Work like coding with tests, but for CAD. One build that reports `ok` proves not
 2. **Build** one step: one feature, or one tightly coupled group such as a sketch and its extrude. Before it, say what it should change, as numbers; read what it did (`report: true` on `batch`, `delta: true` on `execute`, or step mode) and compare. Judge the step: a refusal, a failing feature, or a wrong result that succeeded. Give the cause in one line and fix the cause before you build anything on top of it. Never continue past an unexpected result. Group several edits only when they are independent and trivially predictable, such as several parameter changes, and check their result before going on.
 3. **Run the checks** with analysis commands and read the numbers. Look at a screenshot at milestones too, since some errors only show in a picture, but a screenshot never replaces a numeric check.
 4. **Fix** what failed, then run every check again, not only the one that failed. Repeat until all pass.
-5. **Prove it:** change the key parameters, rebuild, run every check again, then set them back.
+5. **Prove it:** change the key parameters, rebuild, run every check again, then set them back. A failed expectation here, as anywhere, is reconciled before you report: fix the model, or recompute and show why the prediction was wrong. Never report a pass over a mismatch.
 6. **Report** each check: expected, measured, pass or fail. Say plainly what still fails. Never say done without a passing check.
 
 Which command answers each check, with a single-cylinder engine and a robot arm worked through: in SolidCraft's own chat or any MCP client, `skill_reference {"skill":"solidcraft-checking","file":"reference/check-loop.md"}`; elsewhere, `$SKILL/reference/check-loop.md`.

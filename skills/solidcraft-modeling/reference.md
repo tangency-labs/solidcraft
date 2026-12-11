@@ -1,5 +1,19 @@
 # SolidCraft command reference for agents
 
+## How to work: small, checked steps
+
+1. **Check list first.** Your first output, before any modelling call, is the list of checks the finished part must pass, each with the number you expect and the tolerance (key sizes, hole count and centres, walls, fits), plus the datums and hole coordinates.
+2. **Size each call by what you can check.** One call is one thing whose result you can predict as numbers: a sketch and its extrude give a known bounding box; a hole pattern gives a known count and known centres.
+3. **Predict, run, compare.** Before each call, write its result as numbers and pass them as `expect`; read the reply's `report` or `delta`. No error is not a pass: a fillet that ate an edge or a cut through the wrong face still succeeds.
+4. **Stop on any surprise.** A refusal, a failing feature, a body that did not change, a failed expectation anywhere, including the final re-check: reconcile it before you build on it or tell the user anything passed. Fix the model, or recompute and show why your prediction was wrong. Never report a pass over a mismatch. Take `edit.checkpoint` before a risky operation.
+5. **Look at milestones.** A screenshot after the base shape, after a shell and at the end catches errors only a picture shows. It never replaces a numeric check.
+6. **Prove it.** Run the whole check list, then change the key parameters, rebuild, check again and set them back.
+7. **Batches and scripts** only replay a design that is already proven, or make edits that are truly independent and easy to predict, such as several parameter changes.
+
+`SKILL.md` next to this file has the same workflow in full (`skill_reference {"skill":"solidcraft-modeling","file":"SKILL.md"}`).
+
+## Command shapes
+
 These are the shapes of the commands a part build needs, so an agent rarely has to call `list_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Lengths are in mm.

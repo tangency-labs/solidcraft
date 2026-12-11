@@ -48,7 +48,7 @@ Inspect one feature of each kind, not every copy.
 1. **Predict, then check, every change.** Before each change, say what it should do as numbers (this hole 8 mm instead of 6, this wall 3 mm, the bbox 20 mm longer). Apply it with `report: true` on `batch` or `delta: true` on `execute`, and compare the reply and the checks with that.
    - To confirm a moved sketch, read its points' world coordinates with `sketch.inspect`; a moved hole, with `inspect.holes`.
    - If it matches to about 0.01%, go on to the next change.
-   - If not, stop. Restore the checkpoint or `undo`, find the cause, and fix it before any further change. A later edit made on top of a wrong result hides it.
+   - If not, stop. Restore the checkpoint or `undo`, find the cause, and fix it before any further change. If the change was right and your prediction was wrong, recompute and show why before you report it. Never report a pass over a mismatch. A later edit made on top of a wrong result hides it.
    - Independent parameter changes sent together are compared with the summed prediction; on a miss, restore and apply them one at a time.
    - A cut or chamfer that changed no body in the report has missed.
 2. **Timeline health:** run `inspect_design {"measure":false,"sketches":false}`. Every `error` and `warning` must be null. If something broke, restore or `undo` before you try anything else.
