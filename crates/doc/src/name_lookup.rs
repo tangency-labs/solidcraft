@@ -633,10 +633,33 @@ fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Opt
         return None;
     }
     let whole = numbered_edge_whole_faces(name)?;
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    if let Some(hit) = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)
+        && whole.iter().all(|face| faces_with_stem(b, face).len() == 1)
+    {
+        return Some(hit);
+    }
+    // Each saved face must now be one whole face. Two whole faces can meet along
+    // several edges (a clipped cylinder has two vertical rims), so an edge ordinal
+    // is not evidence. Require exactly one exact curve through the saved point.
+    let [left, right] = whole.as_slice() else { return None };
+    let [left] = faces_with_stem(b, left)[..] else { return None };
+    let [right] = faces_with_stem(b, right)[..] else { return None };
+    let faces = naming::names(b);
+    if !faces.verified(left)
+        || !faces.verified(right)
+        || faces.faces.get(left).map(String::as_str) != whole.first().copied()
+        || faces.faces.get(right).map(String::as_str) != whole.get(1).copied()
+    {
+        return None;
+    }
+    let topology = b.body.topology();
+    let mut candidates = (0..topology.edge_count()).filter(|&edge| {
+        let Some([a, z]) = topology.edge_face_pair(edge) else { return false };
+        ((a as usize == left && z as usize == right) || (a as usize == right && z as usize == left))
+            && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|distance| distance.is_finite() && distance <= 1e-8)
+    });
+    let edge = candidates.next().filter(|_| candidates.next().is_none())?;
+    Some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
 pub(crate) fn numbered_edge_whole_faces(name: &str) -> Option<Vec<&str>> {
