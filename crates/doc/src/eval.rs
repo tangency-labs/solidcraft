@@ -1218,7 +1218,9 @@ pub struct SketchCopy {
 /// for each group of edges sharing a face; the radius per edge is returned. With
 /// [`FilletFit::Taper`](crate::FilletFit::Taper) it tapers along each edge it doesn't fit. With
 /// the exact fit a radius too large is refused directly with the largest size SMLib reports
-/// without searching by retrying builds (#10849).
+/// without searching by retrying builds (#10849); [`FilletFit::KeepEdge`](crate::FilletFit::KeepEdge)
+/// is refused the same way, and keeps the round past a low wall rolled onto its top edge
+/// ([`kernel::fillet_keep_edge`]).
 /// Also the picks whose edges a round overflowing its faces removed whole, and those whose rounds
 /// stay rolled onto a low wall's top edge where the wall can't be carried on
 /// ([`kernel::fillet_removing_rolled`]).
@@ -1231,12 +1233,17 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    match kernel::fillet_removing_rolled(body, edges, r, turn) {
+    let built = if fit == crate::FilletFit::KeepEdge {
+        kernel::fillet_keep_edge(body, edges, r, turn).map(|(b, gone)| (b, gone, Vec::new()))
+    } else {
+        kernel::fillet_removing_rolled(body, edges, r, turn)
+    };
+    match built {
         Ok((b, gone, rolled)) => Ok((b, None, gone, rolled)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,
         // dropping any fit note naming a radius at or above the one just refused (#431).
-        Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Exact => {
+        Err(kernel::KernelError::TooLarge(why)) if matches!(fit, crate::FilletFit::Exact | crate::FilletFit::KeepEdge) => {
             Err(kernel::KernelError::TooLarge(without_unusable_fit(&why, r)))
         }
         Err(kernel::KernelError::TooLarge(why)) if fit == crate::FilletFit::Reduce => {

@@ -305,8 +305,7 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
 // and grows the top face to meet the round, as 0.54.0 built it; with other edges, under a top not
 // square to the wall, over an opening in the floor, and where the wall can't be carried on, it
 // ends on the wall's top edge, tangent to the floor only (the edge-contact round, what
-// `fit: keep_edge`, since removed, built); alone in its fillet, with a warning that names its
-// edge ----
+// `fit: keep_edge` builds); alone in its fillet, with a warning that names its edge ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -399,6 +398,23 @@ fn a_round_past_a_low_wall_saved_by_0_54_0_opens_with_its_shape() {
     assert!(matches!(top.as_slice(), [area] if (area - 24.0 * (17.0 - a)).abs() < 1e-6), "{top:?}");
 }
 
+/// `fillet-low-wall-format-85.sc`: the design of `fillet-low-wall-0.54.0.sc` as main saved it at
+/// a46c7cecfc (format 85, before `fit: keep_edge` was kept), whose exact round past the 1 high
+/// step was the edge-contact round: its section `edge_contact_section(2, 1)` along 24 adds
+/// 12.0883 to the part's 5,160 mm3. It opens with that round, its fillet now `fit: keep_edge`.
+#[test]
+fn a_round_past_a_low_wall_saved_before_the_wall_was_carried_on_keeps_the_edge() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-low-wall-format-85.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
+    let want = 5160.0 + 24.0 * edge_contact_section(2.0, 1.0);
+    assert!((want - 5172.0883).abs() < 1e-4, "{want}");
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert_eq!(saved_fillet(&s)["fit"], "keep_edge");
+}
+
 /// Both edges of a rib in one fillet are
 /// 840 + 2 * 20 * 0.3079642 = 852.3185690 mm3.
 #[test]
@@ -424,43 +440,43 @@ fn a_wall_as_high_as_the_radius_gets_the_round_tangent_to_both_faces() {
     assert!((volume(&mut s) - want).abs() < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
-/// A design saved with `fit: keep_edge` by an earlier release reads as the default exact fit,
-/// builds the same volume as a fillet saved without `fit`, and saves back without `fit`.
+/// `fit: keep_edge` keeps the round past a wall lower than its contact line on the wall's top
+/// edge, tangent to the floor only, with no warning, where the default carries the wall on. It is
+/// saved by name and builds the same after a save and an open, an undo and a redo; a design an
+/// earlier release saved with it builds it too.
 #[test]
-fn a_saved_fit_keep_edge_reads_as_exact_builds_the_same_and_saves_without_fit() {
-    let mut plain = rib_on_plate(1.0);
-    let before = volume(&mut plain);
-    let out = run(&mut plain, "solid.fillet", concave_round(json!([[1, 0, 0], [-1, 0, 0]]), 1.25));
-    let id = out["feature"].as_u64().unwrap();
-    let after = volume(&mut plain);
-    assert!(after > before + 12.0);
-    assert!(saved_fillet(&plain).get("fit").is_none());
-    assert!(run(&mut plain, "timeline.inspect", json!({"feature": id}))["error"].is_null());
+fn fit_keep_edge_keeps_the_round_on_the_walls_top_edge_and_is_saved_by_name() {
+    let fillet = |fit: &str| json!({"edges": [[1, 0, 0]], "radius": 1.25, "fit": fit, "tangent_chain": false});
+    let mut kept = rib_on_plate(1.0);
+    let before = volume(&mut kept);
+    run(&mut kept, "solid.fillet", fillet("keep_edge"));
+    let after = volume(&mut kept);
+    let want = before + 20.0 * edge_contact_section(1.25, 1.0);
+    assert!((after - want).abs() < 1e-6, "{after} vs {want}");
+    assert!(kept.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", kept.model.results);
+    assert_eq!(saved_fillet(&kept)["fit"], "keep_edge");
+    let mut exact = rib_on_plate(1.0);
+    run(&mut exact, "solid.fillet", fillet("exact"));
+    assert!((volume(&mut exact) - (before + 20.0 * carried_on_section(1.25, 1.0))).abs() < 1e-6);
+    assert!(saved_fillet(&exact).get("fit").is_none());
 
-    // The same design as the earlier release saved it: the fillet with `fit: keep_edge`.
-    let mut saved: serde_json::Value = serde_json::from_str(&plain.doc.to_json()).unwrap();
+    let bytes = crate::io::write_design_container(&kept.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    assert!((volume(&mut reopened) - after).abs() < 1e-9);
+    assert_eq!(saved_fillet(&reopened)["fit"], "keep_edge");
+    run(&mut kept, "edit.undo", json!({}));
+    assert!((volume(&mut kept) - before).abs() < 1e-9);
+    run(&mut kept, "edit.redo", json!({}));
+    assert!((volume(&mut kept) - after).abs() < 1e-9);
+
+    // The exact design with `fit: keep_edge` written into its file, as an earlier release saved it.
+    let mut saved: serde_json::Value = serde_json::from_str(&exact.doc.to_json()).unwrap();
     let last = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
     let fillet = if last.get("type").is_some() { last } else { last.get_mut("kind").unwrap() };
     assert_eq!(fillet["type"], "fillet");
     fillet.as_object_mut().unwrap().insert("fit".into(), json!("keep_edge"));
-    let doc = solidcraft_doc::Document::from_json(&saved.to_string()).unwrap();
-    let mut old = Session::new(doc);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     assert!((volume(&mut old) - after).abs() < 1e-9);
-    assert!(old.model.results.iter().all(|r| r.error.is_none()));
-    assert!(saved_fillet(&old).get("fit").is_none(), "{}", saved_fillet(&old));
-
-    let bytes = crate::io::write_design_container(&old.doc).unwrap();
-    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
-    assert!((volume(&mut reopened) - after).abs() < 1e-9);
-    run(&mut plain, "edit.undo", json!({}));
-    assert!((volume(&mut plain) - before).abs() < 1e-9);
-    run(&mut plain, "edit.redo", json!({}));
-    assert!((volume(&mut plain) - after).abs() < 1e-9);
-    // A script's `fit: keep_edge` is accepted as a synonym of the default fit, and not saved.
-    let mut script = rib_on_plate(1.0);
-    run(&mut script, "solid.fillet", json!({"edges": [[1, 0, 0], [-1, 0, 0]], "radius": 1.25, "fit": "keep_edge", "tangent_chain": false}));
-    assert!((volume(&mut script) - after).abs() < 1e-9);
-    assert!(saved_fillet(&script).get("fit").is_none());
 }
 
 /// The last feature as saved: the fillet's own object.

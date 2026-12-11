@@ -254,10 +254,22 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
 /// build: SMLib's round, or the one built with the other face carried on where it keeps an edge
 /// along the wall's top edge ([`keeps_top_edge`]).
 pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
+    fillet_removing_with(body, edges, radius, turn, true)
+}
+
+/// [`fillet_removing`] keeping SMLib's round past a wall lower than its contact line (`fit:
+/// keep_edge`): it rolls onto the wall's top edge, tangent to the other face only, and the top
+/// face and its edge stay as they are. No wall is carried on, so no pick is named as rolled.
+pub fn fillet_keep_edge(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    fillet_removing_with(body, edges, radius, turn, false).map(|(b, gone, _)| (b, gone))
+}
+
+/// [`fillet_removing_rolled`], carrying a short wall on only with `carry_walls`.
+fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, carry_walls: bool) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
     let short = match edges {
-        [pick] => short_wall(body, *pick, radius).map(|w| (*pick, w)),
+        [pick] if carry_walls => short_wall(body, *pick, radius).map(|w| (*pick, w)),
         _ => None,
     };
     if let Some((pick, w)) = short.as_ref().filter(|(_, w)| w.wall.carry)

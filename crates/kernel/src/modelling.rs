@@ -7,7 +7,7 @@
 //! [`extrude`], [`extrude_whole_sides`], [`extrude_planar_regions`], [`extrude_tapered`],
 //! [`extrude_tapered_between`]. Revolutions: [`revolve`], [`revolve_whole`],
 //! [`revolve_joining_arcs`], [`revolve_whole_sides`]. The [`boolean`]. Fillets and chamfers:
-//! [`fillet`], [`fillet_removing`], [`fillet_removing_rolled`], [`fillet_each`],
+//! [`fillet`], [`fillet_removing`], [`fillet_removing_rolled`], [`fillet_keep_edge`], [`fillet_each`],
 //! [`fillet_setback`], [`chamfer`], [`chamfer_sides`], [`chamfer_carrying_face`],
 //! [`chamfer_sides_carrying_face`]. Shells and face moves: [`shell`], [`thicken`],
 //! [`offset_faces`], [`transform_face`], [`draft`]. Splits
@@ -386,6 +386,28 @@ pub fn fillet_removing_rolled(body: &Body, edges: &[Vec3], radius: f64, turn: Fi
     match which(OpKind::Fillet) {
         Which::Solidcore => {
             crate::held_kernel::reran(OpKind::Fillet.name(), || solidcraft_kernel_solidcore::fillet_removing_rolled(body, edges, radius, turn))
+        }
+    }
+}
+
+/// [`fillet_removing`] keeping the round past a wall lower than its contact line rolled onto the
+/// wall's top edge, tangent to the other face only (`fit: keep_edge`; solidcore's
+/// [`solidcraft_kernel_solidcore::fillet_keep_edge`]); a registered or a foreign kernel builds
+/// its [`fillet_removing`].
+///
+/// # Errors
+/// As [`fillet`].
+pub fn fillet_keep_edge(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    if let Some(made) = held_one(body, OpKind::Fillet, |k, h| k.fillet_removing(h, edges, radius, turn)) {
+        return made;
+    }
+    #[cfg(feature = "backend-occt")]
+    if let Some(made) = crate::foreign::asked(|| solidcraft_kernel_solidcore::occt_exchange::fillet_removing(body, edges, radius, turn)) {
+        return made;
+    }
+    match which(OpKind::Fillet) {
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Fillet.name(), || solidcraft_kernel_solidcore::fillet_keep_edge(body, edges, radius, turn))
         }
     }
 }
