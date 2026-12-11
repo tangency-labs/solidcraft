@@ -4612,13 +4612,19 @@ fn full_revolve_closes_a_circular_arc_with_two_axis_ends() {
     let wall = record.faces.first().unwrap();
     let [[u0, u1], [v0, v1]] = wall.domain;
     let surface = ExactSurface::new(&wall.surface).unwrap();
-    let corners = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]];
-    assert!(corners.into_iter().all(|uv| {
-        surface.pole(uv).unwrap().into_iter().any(|pole| pole)
-            && surface
-                .point(uv)
-                .is_some_and(|p| (p.x + p.y - 5.0).abs() <= 32.0 * f64::EPSILON * 5.0)
-    }));
+    let rounding = 32.0 * f64::EPSILON * 5.0;
+    let poles = [[u0, v0], [u0, v1], [u1, v0], [u1, v1]].map(|uv| {
+        assert!(surface.pole(uv).unwrap().into_iter().any(|pole| pole));
+        let p = surface.point(uv).unwrap();
+        assert!((p.x + p.y - 5.0).abs() <= rounding && p.z.abs() <= rounding);
+        p
+    });
+    // Projection cannot increase the distance to the joint. The shortened
+    // endpoint misses it by at most the missing arc length, 5 * 2e-11 mm.
+    assert!(poles.iter().any(|p| (p.x - 5.0).abs() <= rounding));
+    assert!(poles
+        .iter()
+        .any(|p| (p.y - 5.0).abs() <= 1e-10 + rounding));
 
     // At distance x along the chord from its midpoint, the radius is
     // sqrt(25 - x*x) - d with d = 5/sqrt(2). Integrate pi times its square

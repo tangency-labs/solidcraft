@@ -1722,6 +1722,24 @@ mod tests {
         Edge, Edgeuse, EdgeuseId, EdgeuseOwner, Region, Shell, Vertex, Vertexuse, VertexuseOwner,
     };
 
+    #[test]
+    fn an_exact_pole_can_lie_away_from_the_axis_origin() {
+        let axis = Vec3::new(-1.0, 1.0, 0.0).unitize().unwrap();
+        let origin = Point3::new(4.0, 1.0, 0.0);
+        assert!(point_is_exactly_on_axis(
+            Point3::new(5.0, 0.0, 0.0),
+            origin,
+            axis,
+        ));
+        assert!(!point_is_exactly_on_axis(
+            Point3::new(5.0, f64::EPSILON, 0.0),
+            origin,
+            axis,
+        ));
+        let tiny_offset = Point3::new(5.0, 0.0, 1e-300);
+        assert!(point_is_exactly_on_axis(tiny_offset, tiny_offset, axis));
+    }
+
     /// A wire edge on the segment `a` -> `b` (parameters `[0, 1]`), as
     /// `MakeShellVertex` + `MakeWireEdgeVertex` link it.
     fn wire(a: Point3, c: Point3) -> (Brep, EdgeId) {
