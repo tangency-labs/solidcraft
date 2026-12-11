@@ -2701,8 +2701,15 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
     }
     let same = |s: &Seg2, t: &Seg2| match (s, t) {
         (Seg2::Line { .. }, Seg2::Line { .. }) => s.start().dist(t.end()) <= tol && s.end().dist(t.start()) <= tol,
+        // Two arcs of one circle between the same two points are one arc run back only when they
+        // go round the same side: the two halves of a circle that a line cuts also end on each
+        // other's ends, and dropping both would leave no outline.
         (Seg2::Arc { center: c, radius: r, .. }, Seg2::Arc { center: c2, radius: r2, .. }) => {
-            c.dist(*c2) <= tol && (r - r2).abs() <= tol && s.start().dist(t.end()) <= tol && s.end().dist(t.start()) <= tol
+            c.dist(*c2) <= tol
+                && (r - r2).abs() <= tol
+                && s.start().dist(t.end()) <= tol
+                && s.end().dist(t.start()) <= tol
+                && s.mid().dist(t.mid()) <= tol
         }
         _ => match (curve_controls(s), curve_controls(t)) {
             // A spline run back over itself: its control points the other way round.
@@ -2924,6 +2931,44 @@ mod tests {
             let region = &joined[0];
             assert!(region.holes.is_empty() && region.outer.lp.segs.len() == 4, "{curve:?}: {:?}", region.outer.lp.segs);
             assert!((region.outer.lp.signed_area() - 20.0).abs() < 1e-9, "{curve:?}");
+        }
+    }
+    /// A circle of radius 3 that a line cuts in two is two profiles, each an arc and the line.
+    /// The two arcs run between the same two points, one round each side, so they are not one
+    /// arc run back: joined, the profiles are the whole disc, area 9π. A deboss or an emboss of
+    /// both halves 0.2 deep changes the volume by 9π × 0.2, as a cut of the disc does.
+    #[test]
+    fn the_halves_of_a_circle_a_line_cuts_join_into_the_disc() {
+        use std::f64::consts::PI;
+        let r: f64 = 3.;
+        let disc = 9. * PI;
+        let block = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40., 40., 20.)).unwrap();
+        let top_face = face_where(&block, |s| matches!(s, Surf::Plane { n, .. } if n.z > 0.5));
+        let at = emboss_anchor(&block, top_face, Vec3::new(20., 20., 20.)).unwrap();
+        let sketch = Plane::new(Vec3::new(20., 20., 20.), Vec3::X, Vec3::Y).unwrap();
+        let v = volume(&block);
+        // Through the centre (two half circles) and off it, along x = 1 (a short and a long arc).
+        for x in [0., 1.] {
+            let h = (r * r - x * x).sqrt();
+            let (top, bottom) = (Vec2::new(x, h), Vec2::new(x, -h));
+            let a = (x / r).det_acos();
+            let arc = |start: f64, sweep: f64| Seg2::Arc { center: Vec2::ZERO, radius: r, start, sweep };
+            let left = Region2 { outer: Loop2 { segs: vec![arc(a, 2. * (PI - a)), Seg2::Line { a: bottom, b: top }] }, holes: vec![] };
+            let right = Region2 { outer: Loop2 { segs: vec![arc(-a, 2. * a), Seg2::Line { a: top, b: bottom }] }, holes: vec![] };
+            let halves = [left, right];
+            let numbered: Vec<NumberedRegion> = solidcraft_math::numbered::number_regions(&halves).iter().map(NumberedRegion::oriented).collect();
+            let (joined, touched) = join_touching(numbered, 1e-7).unwrap();
+            assert!(touched, "x = {x}");
+            assert_eq!(joined.len(), 1, "x = {x}");
+            let region = &joined[0];
+            assert!(region.holes.is_empty() && region.outer.lp.segs.len() == 2, "x = {x}: {:?}", region.outer.lp.segs);
+            assert!((region.outer.lp.signed_area() - disc).abs() < 1e-9, "x = {x}: {}", region.outer.lp.signed_area());
+            for depth in [0.2, -0.2] {
+                let result = emboss_project_face(&block, top_face, at, &sketch, &halves, depth).unwrap();
+                assert_eq!(result.shell_count(), 1);
+                let change = volume(&result) - v;
+                assert!((change - disc * depth).abs() < 1e-6, "x = {x}, depth {depth}: {change} vs {}", disc * depth);
+            }
         }
     }
     #[test]
