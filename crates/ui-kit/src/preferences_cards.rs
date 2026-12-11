@@ -359,21 +359,30 @@ pub fn form_picture_choices(ui: &mut Ui, label: &str, options: &[PictureOption],
                     CardFill::Hover => t.hover,
                     CardFill::Face => t.control_fill,
                 };
-                let border = if on { Stroke::new(2.0, dim(t.form_primary)) } else { Stroke::new(1.0, dim(t.dialog_border)) };
+                let border = Stroke::new(look.border, dim(if on { t.form_primary } else { t.dialog_border }));
                 let radius = f32::from(t.radius_sm) + 2.0;
                 let p = ui.painter();
                 p.rect(rect, radius, dim(fill), border, StrokeKind::Inside);
                 if look.focus_ring {
-                    p.rect_stroke(rect.expand(t.space_2), radius + t.space_2, Stroke::new(t.space_2, t.form_primary), StrokeKind::Outside);
+                    // Inside the tile: the row clips anything past it.
+                    p.rect_stroke(
+                        rect.shrink(look.border + 1.0),
+                        (radius - look.border - 1.0).max(0.0),
+                        Stroke::new(t.space_2, t.form_primary),
+                        StrokeKind::Inside,
+                    );
                 }
                 let figure = rect.shrink(t.space_4);
                 paint_figure_marks(&p.with_clip_rect(figure.intersect(p.clip_rect())), figure, &option.figure);
                 if !enabled {
                     p.rect_filled(rect, radius, t.control_fill.gamma_multiply(0.5));
                 }
-                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, &option.label));
-                let response = response.backing_on_hover_text(format!("{}\n{}", option.label, option.help));
+                let name = format!("{}: {}", solidcraft_ui_text::tr_label(label), option.label);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, &name));
+                let tip = if option.help.is_empty() { option.label.clone() } else { format!("{}\n{}", option.label, option.help) };
+                let response = response.backing_on_hover_text(tip.as_str()).backing_on_disabled_hover_text(tip.as_str());
                 let response = if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
+                solidcraft_ui_registry::publish_target(&format!("dialog:{label}:{}", option.label), response.rect);
                 solidcraft_ui_registry::publish_target(&format!("dialog:choice:{}", option.key), response.rect);
                 if response.clicked() && enabled {
                     *selected = index;
