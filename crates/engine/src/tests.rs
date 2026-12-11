@@ -5386,6 +5386,35 @@ fn split_body_by_a_face() {
     assert!(s.execute("solid.split_body", &json!({"body": "Block", "tool": {"body": "Tool", "point": [100, 0, 0]}})).is_err());
 }
 
+#[test]
+fn split_body_by_a_face_keeps_the_name_at_the_selected_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 40, "base": [5, 10, -5], "body_name": "Tool"}));
+    let input = |point: [i32; 3]| json!({"body": "Block", "tool": {"body": "Tool", "point": [9, 10, 10]}, "keep_name_at": point});
+    let before = s.doc.to_json();
+    for (point, message) in [([100, 0, 0], "outside every split piece"), ([9, 10, 10], "more than one split piece")] {
+        let error = s.execute("solid.split_body", &input(point)).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+
+    // The cylinder's core is πr²h, the rest is the box's volume minus that core.
+    let core = PI * 16.0 * 30.0;
+    for (point, volume) in [([5, 10, 10], core), ([1, 1, 10], 6000.0 - core)] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+        run(&mut s, "solid.split_body", input(point));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [s, reopened] {
+            let state = session.model.state();
+            let named = solidcraft_kernel::measure(&state.body("Block").unwrap().body).unwrap().volume;
+            let other = solidcraft_kernel::measure(&state.body("Block (1)").unwrap().body).unwrap().volume;
+            assert!(rel(named, volume) < 1e-3 && rel(other, 6000.0 - volume) < 1e-3, "{named}, {other}");
+            assert_eq!(state.bodies.len(), 3);
+        }
+    }
+}
+
 /// Split Body by a face follows the face when a parameter moves it (#11674): the tool face is
 /// named when it is picked, as other face picks are, and found again where it went.
 #[test]
@@ -5739,6 +5768,20 @@ fn split_body_pieces_are_shown_where_the_body_was() {
         assert!(p.min.x >= before.min.x - 1e-6 && p.max.x <= before.max.x + 1e-6, "{p:?} outside {before:?}");
     }
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
+}
+
+#[test]
+fn split_body_keep_name_at_uses_the_placed_bodys_frame() {
+    let mut s = Session::default();
+    let (_, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [31, 5, 5]}));
+    let world = s.world_state().unwrap();
+    let named = world.body("Block").unwrap().body.exact_bounds().unwrap();
+    let other = world.body("Block (1)").unwrap().body.exact_bounds().unwrap();
+    assert!((named.min.x - 30.0).abs() < 1e-6 && (named.max.x - 34.0).abs() < 1e-6, "{named:?}");
+    assert!((other.min.x - 34.0).abs() < 1e-6 && (other.max.x - 40.0).abs() < 1e-6, "{other:?}");
 }
 
 /// #29393: a cut made in the root that keeps what it takes from a body of a placed part, in two

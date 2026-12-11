@@ -4283,6 +4283,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
+    // Split Body's dialog omits the script's body-local name selector. Keep it when the split
+    // still targets the same body. An explicit point or null takes precedence.
+    if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
+        && cid == "solid.split_body"
+        && str_(&params, "body") == Some(body.as_ref())
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("keep_name_at").or_insert_with(|| json!(point));
+    }
     if let FeatureKind::Revolve { convention, join_profile_arcs, join_profile_curves, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()

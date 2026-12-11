@@ -50,6 +50,8 @@ enum K {
     Plane,
     /// A body name, or a list of them.
     Body,
+    /// A position in the named body's frame, independent of the frame of any tool picks.
+    BodyPoint,
     /// A point (or a list of picks) for the sketch being made or edited: into that sketch's
     /// component frame, whichever component the geometry under it belongs to (a sketch in the
     /// root on a moved component's face finds the face where it is shown).
@@ -159,7 +161,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.mirror" => &[("plane", HerePlane)],
         // Split Body's other surface bodies keep the names of further placements, as a combine's
         // tools do (#20040).
-        "solid.split_body" => &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body)],
+        "solid.split_body" => {
+            &[("plane", Plane), ("tool", Picks), ("tool_faces", ToolPicks), ("bodies", Body), ("body", Body), ("keep_name_at", BodyPoint)]
+        }
         "plastic.boss" | "plastic.snap_fit" | "plastic.rest" => {
             &[("position", Pick), ("direction", Dir), ("hook", Dir), ("along", Dir), ("body", Body)]
         }
@@ -1331,9 +1335,11 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     }
     // Nothing placed: the model is its own world, and only the saved axis is restored.
     let placed = placed(s);
-    // A grouped edit chooses its references before the feature it replaces. Later cuts and
+    // These edits choose their references before the feature they replace. Later cuts and
     // removals must not hide an owner, or force its points into the active component's frame.
-    let thread_input = if grouped_thread.is_some() && id == "timeline.redefine" {
+    let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
+        && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
+    let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
         params
             .get("feature")
             .and_then(|value| value.as_str().map(str::to_string).or_else(|| value.as_u64().map(|id| id.to_string())))
@@ -1342,7 +1348,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     } else {
         None
     };
-    let world = match (placed && !active_only, &thread_input) {
+    let world = match (placed && !active_only, &pick_input) {
         (true, Some(input)) => std::sync::Arc::new(solidcraft_doc::world_state(&s.placed_document(), input)?),
         (true, None) => s.world_state()?,
         (false, Some(input)) => input.clone(),
@@ -1352,7 +1358,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     let normalized;
     let params = if let Some(faces) = grouped_thread {
         let mut copy = params.clone();
-        let input = thread_input.clone().unwrap_or_else(|| s.model.state());
+        let input = pick_input.clone().unwrap_or_else(|| s.model.state());
         let faces = Value::Array(thread_body_picks(s, &input, faces)?);
         if id == "timeline.redefine" {
             copy["params"]["faces"] = faces;
@@ -1370,7 +1376,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
         }
         params
     };
-    Ok(map_local_with_input(s, &world, id, params, thread_input.as_deref(), None).or_else(|| has_grouped_thread.then(|| params.clone())))
+    Ok(map_local_with_input(s, &world, id, params, pick_input.as_deref(), None).or_else(|| has_grouped_thread.then(|| params.clone())))
 }
 
 /// A `solid.move` of bodies placed in different frames, as one move per frame (#9660). A Move
@@ -1462,7 +1468,7 @@ fn map_local(s: &Session, world: &solidcraft_doc::ModelState, id: &str, params: 
     map_local_with_input(s, world, id, params, None, None)
 }
 
-/// A grouped Thread edit also maps its picks using the bodies present at its input.
+/// A grouped Thread edit or a Split Body name selector uses the bodies present at the feature's input.
 /// A copied Move keeps the source placements captured by the existing feature.
 fn map_local_with_input(
     s: &Session,
@@ -1860,6 +1866,11 @@ fn map_local_with_input(
                 }
                 Plane => m.limit(v, body.as_deref()),
                 Body => m.body(v),
+                BodyPoint => body.as_deref().and_then(|name| {
+                    let point = crate::params::vec3(v)?;
+                    let frame = m.f.bodies(s).iter().find(|(world, _, _)| world == name).map(|(.., frame)| *frame)?;
+                    m.local_point(&frame, point)
+                }),
                 Here | HerePlane => {
                     // A new sketch or canvas goes into the active component.
                     let keep = m.f.sketch;
