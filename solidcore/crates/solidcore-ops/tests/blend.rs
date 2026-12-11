@@ -20615,3 +20615,142 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         );
     }
 }
+
+/// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
+/// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
+/// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's
+/// offset (~1/4 of the expected volume removed). Checked against the hand-derived Pappus lower
+/// bound on the two flat-top arcs alone, against chamfering those flat-top arcs by themselves,
+/// and for O(d^2) scaling across distances, both with all opt-in fixes on and with none.
+#[test]
+fn chamfer_rim_crossing_flat_face_and_rounds_keeps_full_width() {
+    let centre = [0.0_f64, 0.0, 15.0];
+    let r_sphere = 5.0_f64;
+
+    for all_on in [true, false] {
+        if all_on {
+            solidcore_ops::session::set_thread_fixes(
+                solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+            )
+            .unwrap();
+        } else {
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+
+        let block = make_box([-5.0, -10.0, -15.0], [10.0, 20.0, 30.0]).unwrap();
+        let order = block.own_order();
+        let all: Vec<usize> = (0..order.edges.len()).collect();
+        let opts = BlendOptions::default();
+        blend_ordered(
+            &block,
+            &order,
+            Blend::Round,
+            &all,
+            &[1.5],
+            &[],
+            Corners::Filled,
+            opts,
+        )
+        .unwrap();
+
+        let ball = solidcore_ops::make_sphere(centre, r_sphere).unwrap();
+        let part = solidcore_ops::boolean::boolean(
+            block,
+            ball,
+            solidcore_ops::boolean::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let before = part.volume(1e-9).unwrap();
+
+        let order = part.own_order();
+        let samples = part.edge_samples(&order, &[0.0, 0.3, 0.7, 1.0]).unwrap();
+        let rim: Vec<usize> = samples
+            .iter()
+            .enumerate()
+            .filter(|(_, pts)| {
+                !pts.is_empty()
+                    && pts.iter().all(|p| {
+                        let dx = p[0] - centre[0];
+                        let dy = p[1] - centre[1];
+                        let dz = p[2] - centre[2];
+                        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+                        (d - r_sphere).abs() < 1e-4 && p[2] > 13.0
+                    })
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let top_arcs: Vec<usize> = rim
+            .iter()
+            .copied()
+            .filter(|&e| samples[e].iter().all(|p| (p[2] - 15.0).abs() < 1e-9))
+            .collect();
+        assert_eq!(rim.len(), 5, "all_on={all_on}");
+        assert_eq!(top_arcs.len(), 2, "all_on={all_on}");
+        let top_length: f64 = top_arcs
+            .iter()
+            .map(|&e| part.edge_length(&order, e, 1e-9).unwrap())
+            .sum();
+
+        // Chamfering the two flat-top arcs alone at d = 0.2 gives a strict lower bound on
+        // chamfering the entire 5-edge rim at d = 0.2.
+        let (top_only, top_order) = part.copy_with_order(&order).unwrap();
+        blend_ordered(
+            &top_only,
+            &top_order,
+            Blend::Chamfer,
+            &top_arcs,
+            &[0.2],
+            &[],
+            Corners::Filled,
+            opts,
+        )
+        .unwrap();
+        let top_only_removed = before - top_only.volume(1e-9).unwrap();
+
+        let mut removed_by_d = Vec::new();
+        for d in [0.05_f64, 0.1, 0.2, 0.3] {
+            let (copy, copy_order) = part.copy_with_order(&order).unwrap();
+            blend_ordered(
+                &copy,
+                &copy_order,
+                Blend::Chamfer,
+                &rim,
+                &[d],
+                &[],
+                Corners::Filled,
+                opts,
+            )
+            .unwrap_or_else(|e| panic!("all_on={all_on} d={d}: {e:?}"));
+            let check = copy.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "all_on={all_on} d={d}: {}", check.text);
+
+            let removed = before - copy.volume(1e-9).unwrap();
+            // Pappus lower bound on the two flat-top arcs alone: right triangle of legs d
+            // (area d^2/2) less the sphere's inward circular segment (< d^3 / (6 R)), centroid
+            // at radius R + d/3. The rest of the rim across the rounds adds positive volume.
+            let section_lb = 0.5 * d * d - (d * d * d) / (6.0 * r_sphere);
+            let pappus_top_lb = section_lb * (top_length / r_sphere) * (r_sphere + d / 3.0);
+            assert!(
+                removed > pappus_top_lb,
+                "all_on={all_on} d={d}: removed {removed:.6} <= flat-top Pappus bound {pappus_top_lb:.6}"
+            );
+            if (d - 0.2).abs() < 1e-12 {
+                assert!(
+                    removed > top_only_removed,
+                    "all_on={all_on} d={d}: whole rim removed {removed:.6} <= flat-top arcs alone {top_only_removed:.6}"
+                );
+            }
+            removed_by_d.push((d, removed));
+        }
+
+        // Quadratic scaling: doubling d from 0.05 -> 0.1 and 0.1 -> 0.2 scales the removed
+        // volume by ~4x (up to O(d) curvature correction).
+        let ratio_1 = removed_by_d[1].1 / removed_by_d[0].1;
+        let ratio_2 = removed_by_d[2].1 / removed_by_d[1].1;
+        assert!(
+            (3.7..4.2).contains(&ratio_1) && (3.7..4.2).contains(&ratio_2),
+            "all_on={all_on}: unexpected quadratic ratios {ratio_1:.4}, {ratio_2:.4} from {removed_by_d:?}"
+        );
+    }
+}
