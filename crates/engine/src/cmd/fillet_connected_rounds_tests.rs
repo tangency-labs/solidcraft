@@ -1141,3 +1141,34 @@ fn a_collar_cut_all_but_parallel_to_its_cone_step_is_rounded_along_the_tangent_c
     let mirror = removed(-1.0, true);
     assert!((chain - mirror).abs() < 1e-7, "{chain} vs the mirror image's {mirror}");
 }
+
+/// Refs #2296: the reported small and large corner arcs can be rounded together.
+/// This reproduces the known portion of the outline, not the missing original design.
+#[test]
+fn mixed_radius_arc_loop_accepts_a_command_fillet() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[16, 23], [0, 23], [0, 0], [25, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [25, 0], "end": [26, 1], "through": [25.70710678118655, 0.2928932188134501]}));
+    run(&mut s, "sketch.line", json!({"points": [[26, 1], [26, 13]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [26, 13], "end": [16, 23], "through": [23.071067811865476, 20.071067811865472]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[12.5, 0, 30], [25.70710678118655, 0.2928932188134501, 30], [26, 7, 30], [23.071067811865476, 20.071067811865472, 30], [8, 23, 30], [0, 11.5, 30]], "radius": "1"}),
+    );
+    // The outline is a 26 × 23 rectangle with radius-1 and radius-10 corners.
+    // The removed round section has area a and centroid depth c. Pappus gives
+    // a times the straight length plus the arc lengths at their centroid radii;
+    // four edge ends at the two sharp corners each subtract a*c.
+    let pi = std::f64::consts::PI;
+    let a = 1.0 - pi / 4.0;
+    let c = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi);
+    let expected = 30.0 * (26.0 * 23.0 - 101.0 * a) - a * (76.0 + pi / 2.0 * (11.0 - 2.0 * c) - 4.0 * c);
+    let actual = valid_volume(&mut s, "B");
+    assert!((actual - expected).abs() < 1e-5, "{actual} versus {expected}");
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["B"]}));
+    assert_eq!(measured["bodies"][0]["closed"], true);
+}

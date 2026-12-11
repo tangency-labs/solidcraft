@@ -45,6 +45,8 @@ const LAST_REPORT: &str = "last_import_report";
 /// The start of a plugin command's ribbon button id: `plugin_entry:<plugin id>:<entry name>`.
 pub(crate) const RIBBON_PREFIX: &str = "plugin_entry:";
 pub(crate) const RIBBON_GROUP_PREFIX: &str = "plugin_group:";
+/// How long a plugin dialog's preview runs before the dialog says it is being made (#29076).
+const PREVIEW_WORKING_MS: f64 = 500.0;
 
 /// The menu's state, and the open entry dialog.
 #[derive(Default)]
@@ -162,6 +164,10 @@ pub(crate) struct Field {
     pub(crate) kind: Kind,
     /// Installed-family picker for an otherwise ordinary string.
     pub(crate) font: bool,
+    /// A string whose choices the dialog hook lists, each with its title
+    /// (`craft_plugin::HOOK_CHOICES_KEY`): a dropdown while the hook's reply lists some, else a
+    /// text box. The value stays the string sent.
+    pub(crate) listed: bool,
     /// A choice's pictures, one package image path (`x-solidcraft-icon`) per option in order;
     /// empty unless every option names one.
     pub(crate) images: Vec<String>,
@@ -350,6 +356,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     // Only keywords the dialog draws or checks before Run turns on; any other constraint
     // (`pattern`, `const`, `items`, `oneOf`, ...) would let an invalid value through.
     let font = craft_plugin::font_field(property).ok()?;
+    let listed = craft_plugin::hook_choices_field(property).ok()?;
     let kind = p.get("type")?.as_str()?;
     if kind == "array" {
         return selection_field(key, p, required);
@@ -361,7 +368,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         ("boolean", false) => &[],
         // A list of values, or of `{"const": value, "title": shown}` options; not both.
         ("string", true) if p.contains_key("enum") != p.contains_key("oneOf") => &["enum", "oneOf", "minLength", "maxLength", "format"],
-        ("string", false) => &["minLength", "maxLength", "format", craft_plugin::FONT_KEY],
+        ("string", false) => &["minLength", "maxLength", "format", craft_plugin::FONT_KEY, craft_plugin::HOOK_CHOICES_KEY],
         _ => return None,
     };
     const ANNOTATIONS: &[&str] = &[
@@ -498,6 +505,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             required,
             kind,
             font,
+            listed,
             images,
             swatches,
             pictures,
@@ -584,6 +592,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             required,
             kind,
             font: false,
+            listed: false,
             images: Vec::new(),
             swatches: Vec::new(),
             pictures: Vec::new(),
@@ -678,6 +687,31 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
+/// The choices the dialog hook's standing reply lists for a [`Field::listed`] field: each value
+/// sent and the title shown for it (the value itself when the hook gives no title). Empty when the
+/// field isn't listed or the reply lists none.
+fn listed_choices(field: &Field) -> Vec<(String, String)> {
+    if !field.listed {
+        return Vec::new();
+    }
+    let choices = field.hook.as_ref().and_then(|patch| patch.get("choices")).and_then(Value::as_array);
+    choices
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| {
+            let value = solidcraft_engine::plugin::dialog::choice_value(choice).as_str()?;
+            let title = choice.get("title").and_then(Value::as_str).unwrap_or(value);
+            Some((value.to_owned(), title.to_owned()))
+        })
+        .collect()
+}
+
+/// Whether the hook lists an empty value for this field: then an empty field shows that choice
+/// as chosen, and sends it, as a declared `""` const does.
+fn lists_empty(field: &Field) -> bool {
+    listed_choices(field).iter().any(|(value, _)| value.is_empty())
+}
+
 /// A number typed into a field that has none yet: a length in the design's units (millimetres
 /// for the plugin), else a plain number.
 fn typed_number(field: &Field, text: &str) -> Option<f64> {
@@ -693,7 +727,7 @@ fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
         Input::Number(n) => Some(json!(n)),
         Input::Integer(n) => Some(json!(n)),
         Input::Boolean(b) => Some(json!(b)),
-        Input::Text(s) if !s.is_empty() || field.prefilled => Some(json!(s)),
+        Input::Text(s) if !s.is_empty() || field.prefilled || lists_empty(field) => Some(json!(s)),
         Input::Typed(s) => match field.kind {
             Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
             _ => typed_number(field, s).map(|n| json!(n)),
@@ -731,6 +765,17 @@ fn default_input(field: &Field, value: &Value) -> Option<Input> {
 /// Controllers are evaluated first, including chains of defaults and hidden controllers.
 fn refresh_conditions(fields: &mut [(Field, Input)]) -> bool {
     refresh_with_memory(fields, None)
+}
+
+fn fields_with_preview_font(fields: &[(Field, Input)], key: &str, name: &str) -> Option<Vec<(Field, Input)>> {
+    let index = fields.iter().position(|(field, input)| {
+        field.key == key && field.font && field.enabled && field.visible && matches!(input, Input::Text(text) if text != name)
+    })?;
+    let mut preview = fields.to_vec();
+    let (field, input) = preview.get_mut(index)?;
+    field.edited = true;
+    *input = Input::Text(name.to_owned());
+    refresh_conditions(&mut preview).then_some(preview)
 }
 
 /// Apply saved scalars in dependency order so choices validate against the restored controllers.
@@ -825,7 +870,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 }
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
-            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled => None,
+            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled && !lists_empty(field) => None,
             (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.
@@ -933,12 +978,14 @@ pub(crate) fn command_title(plugin: &Listed, entry: &solidcraft_engine::plugin::
         .unwrap_or_else(|| standalone_ribbon_title(plugin, entry))
 }
 
-// Standalone ribbon buttons retain their existing label and hover-name fallback.
+// Standalone ribbon buttons retain their existing label and hover-name fallback, with the
+// schema's title before the bare entry id (#29501), so a button never shows a raw id when its
+// entry has a title.
 fn standalone_ribbon_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
     match slot_name(entry, "menu") {
         Some(name) => name,
         None if plugin.entries.len() == 1 => plugin.name.clone(),
-        None => entry.name.clone(),
+        None => schema_text(entry, "title").map_or_else(|| entry.name.clone(), str::to_owned),
     }
 }
 
@@ -1479,6 +1526,7 @@ pub(crate) struct EntryDialog {
     /// The entry's schema says `"x-solidcraft-preview": false`: its result is not in the design,
     /// so the dialog has no Preview box and runs nothing until Run.
     pub(crate) no_preview: bool,
+    font_preview: Option<(String, String)>,
     /// The fields, or `None` when the schema needs the agent or the CLI.
     pub(crate) fields: Option<Vec<(Field, Input)>>,
     pub(crate) running: Option<Running>,
@@ -1523,6 +1571,7 @@ pub(crate) struct EntryDialog {
     picker_fields: Vec<String>,
     prefill_extra: Option<Value>,
     validation: std::sync::Mutex<Validation>,
+    preview_validation: std::sync::Mutex<Validation>,
     #[cfg(test)]
     validation_gate: Option<Arc<std::sync::Mutex<std::sync::mpsc::Receiver<()>>>>,
     /// Its first result has been shown: later previews leave the user's camera alone.
@@ -1861,6 +1910,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         read: entry.effect == solidcraft_engine::plugin::Effect::Read,
         job: entry.job,
         no_preview,
+        font_preview: None,
         fields,
         plugin,
         session: app.session.uid,
@@ -1891,6 +1941,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
         picker_fields: Vec::new(),
         prefill_extra: None,
         validation: Default::default(),
+        preview_validation: Default::default(),
         #[cfg(test)]
         validation_gate: None,
         preview_drawn: false,
@@ -2156,6 +2207,15 @@ impl EntryDialog {
             return Default::default();
         }
         let Some(fields) = &self.fields else { return Default::default() };
+        self.errors_for_fields(app, fields, &self.validation)
+    }
+
+    fn errors_for_fields(
+        &self,
+        app: &SolveApp,
+        fields: &[(Field, Input)],
+        validation: &std::sync::Mutex<Validation>,
+    ) -> std::collections::BTreeMap<String, String> {
         let schema = self.plugin.entries.iter().find(|e| e.name == self.entry).map(|e| &e.input_schema).unwrap_or(&Value::Null);
         let mut values =
             Value::Object(fields.iter().filter(|(f, _)| sends_field(f)).filter_map(|(f, i)| input_value(f, i).map(|v| (f.key.clone(), v))).collect());
@@ -2165,7 +2225,7 @@ impl EntryDialog {
                 _ => values = extra.clone(),
             }
         }
-        let checked = self.validation.lock().ok().and_then(|mut validation| {
+        let checked = validation.lock().ok().and_then(|mut validation| {
             validation.errors(
                 app,
                 schema,
@@ -2573,6 +2633,10 @@ impl EntryDialog {
 
     /// The parameters to run with, or why Run is off (in words for the dialog).
     pub(crate) fn ready(&self, app: &SolveApp) -> Result<Value, String> {
+        self.ready_with_font_preview(app, None)
+    }
+
+    fn ready_with_font_preview(&self, app: &SolveApp, font_preview: Option<&(String, String)>) -> Result<Value, String> {
         if self.session != app.session.uid {
             return Err(tr!(app, "ui.plugin_dialog_other_design").into());
         }
@@ -2594,8 +2658,19 @@ impl EntryDialog {
             return Err(self.error.clone().unwrap_or_default());
         }
         let Some(fields) = &self.fields else { return Err(tr!(app, "ui.plugin_dialog_unsupported").into()) };
+        let preview = font_preview.and_then(|(key, name)| fields_with_preview_font(fields, key, name));
+        if font_preview.is_some()
+            && preview.is_none()
+            && let Ok(mut validation) = self.preview_validation.lock()
+        {
+            validation.running = None;
+        }
+        let (fields, validation) = match &preview {
+            Some(fields) => (fields, &self.preview_validation),
+            None => (fields, &self.validation),
+        };
         if self.form_guard.is_some()
-            && let Some(error) = self.field_errors(app).values().next()
+            && let Some(error) = self.errors_for_fields(app, fields, validation).values().next()
         {
             return Err(error.clone());
         }
@@ -2680,7 +2755,7 @@ pub(crate) fn preview_commands(app: &SolveApp) -> Option<(u64, String, Vec<(Stri
     if dialog.read || dialog.job || dialog.no_preview || dialog.opens.is_some() || !dialog.preview || dialog.running.is_some() {
         return None;
     }
-    let params = dialog.ready(app).ok()?;
+    let params = dialog.ready_with_font_preview(app, dialog.font_preview.as_ref()).ok()?;
     let run = json!({"path": dialog.plugin.path, "approval": dialog.plugin.approval, "entry": dialog.entry, "params": params});
     Some((dialog.id, dialog.plugin.id.clone(), vec![("plugin.run".to_owned(), run)]))
 }
@@ -3159,6 +3234,11 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     {
         validation.running = None;
     }
+    if (!dialog.preview || dialog.font_preview.is_none() || dialog.session != app.session.uid)
+        && let Ok(mut validation) = dialog.preview_validation.lock()
+    {
+        validation.running = None;
+    }
     if let Some(guard) = &dialog.form_guard
         && dialog.session == app.session.uid
     {
@@ -3176,6 +3256,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     if dialog.running.as_ref().is_some_and(|running| running.received.is_none())
         || dialog.file_job.is_some()
         || dialog.validation.lock().ok().is_some_and(|v| v.running.is_some())
+        || dialog.preview_validation.lock().ok().is_some_and(|v| v.running.is_some())
         || dialog.hook.as_ref().is_some_and(|h| h.pending.is_some())
     {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -3439,6 +3520,7 @@ fn body(
         render(ui, [ToolField::error_status("preview_failed", &tr!("ui.plugin_dialog_preview_failed", error = error))]);
     }
     let mut browse = None;
+    dialog.font_preview = None;
     match dialog.fields.as_mut() {
         None => {
             render(ui, [ToolField::warning("unsupported", tr!(app, "ui.plugin_dialog_unsupported"))]);
@@ -3498,7 +3580,10 @@ fn body(
                             let (index, target) = if let Some(index) = slot { (index, &mut *picker) } else { (pick_index, &mut idle) };
                             selection_row(app, ui, id, index, field, items, target, claim);
                         } else {
-                            let (browsed, edited) = form_fields::field_row(app, ui, plugin, field, input);
+                            let (browsed, edited, highlighted) = form_fields::field_row(app, ui, plugin, field, input);
+                            if let Some(font) = highlighted {
+                                dialog.font_preview = Some((field.key.clone(), font));
+                            }
                             row_edited |= edited;
                             if browsed {
                                 browse = Some(field.key.clone());
@@ -3541,6 +3626,11 @@ fn body(
     // Preview: a command that edits the design, as the native tools have it.
     if !dialog.read && !dialog.job && !dialog.no_preview && dialog.opens.is_none() && dialog.fields.is_some() {
         render(ui, [ToolField::toggle("plugin_preview", app.tr_label("Preview"), &mut dialog.preview).enabled(editable)]);
+        // A slow preview says it is being made (#29076); a fast one shows no line, so the rows
+        // under it do not jump.
+        if dialog.preview && app.plugin_menu.previewed == Some(dialog.id) && app.preview.plugin_working_for(PREVIEW_WORKING_MS) {
+            render(ui, [ToolField::status("plugin_preview_working", tr!(app, "ui.plugin_preview_working"))]);
+        }
     }
     if dialog.changed {
         let key = if dialog.revalidated { "ui.plugin_edit_revalidated" } else { "ui.plugin_edit_changed" };

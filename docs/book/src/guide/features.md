@@ -434,8 +434,12 @@ ball). See the roadmap's [known limitations](https://github.com/tangency-labs/so
 
 **Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
 the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
-planar faces with an exact quintic section. The tangent plane and curvature match each side
-face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
+planar faces with a G2 section instead of a circular arc. The tangent plane and curvature match
+each side face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. The
+section's fullness gives it the same area as the circular section, so with perpendicular ends a
+G2 round changes the volume as much as a G1 round of that radius (removing material on a convex
+edge, adding it on a concave one) although its shape differs. With sloped ends the two volumes
+can differ. Each end
 must meet one planar face; perpendicular and sloped planar ends are supported. Curved
 edges/faces, multi-face ends, and intersecting corner blends are not supported; they return
 an error, not a G1 fallback.

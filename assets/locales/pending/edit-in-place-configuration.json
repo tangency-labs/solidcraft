@@ -3,8 +3,8 @@
     "ui.edit_in_place_banner_configuration": "تحرير في {name}، التكوين {configuration}",
     "ui.edit_in_place_configuration_activate_failed": "تعذر تبديل {name} إلى التكوين {configuration}: {error}",
     "ui.edit_in_place_configuration_dirty_open": "احفظ {name} أو بدّله قبل تحرير تكوين آخر في مكانه",
-    "ui.edit_in_place_configuration_missing": "لم يعد التكوين المرتبط موجوداً في {name}؛ حدد تكويناً مرة أخرى",
-    "ui.edit_in_place_configuration_replaced": "تم استبدال التكوين المرتبط في {name}؛ حدد تكويناً مرة أخرى",
+    "ui.edit_in_place_configuration_missing": "لم يعد التكوين المرتبط موجودًا في {name}؛ حدد تكوينًا مرة أخرى",
+    "ui.edit_in_place_configuration_replaced": "تم استبدال التكوين المرتبط في {name}؛ حدد تكوينًا مرة أخرى",
     "ui.edit_in_place_configuration_restore_failed": "تعذرت استعادة التكوين {configuration} في {name}: {error}",
     "ui.edit_in_place_configuration_unmatched": "يحتوي {name} على قيم محفوظة مخصصة لا تطابق أي صف تكوين. افتح {name} مباشرة أو فعّل صف تكوين قبل تحريره في مكانه."
   },
