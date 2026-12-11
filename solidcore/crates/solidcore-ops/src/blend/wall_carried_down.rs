@@ -215,6 +215,7 @@ fn refusal(plan: &WallCarriedDown, size: f64) -> Error {
         face: None,
         why: Some(RoomReason::RunsIntoMaterial),
         builds: false,
+        below: None,
     }
 }
 
