@@ -5689,6 +5689,24 @@ impl BrepCreationAccess<FilletObject> for SessionObjects<'_> {
     }
 
     fn creation_fit_at_part_tolerance(&mut self) -> Result<bool> {
+        // the band is for constant-radius rounds, every solver of the blend of circular
+        // section, the kind measured in it (#29989); any other keeps the refusal. A chamfer
+        // (a linear section, or one with a chamfer's definition) in this band has faces that
+        // are cones a few 1e-5 from their apex, whose NURBS form and analytic cone evaluate
+        // apart by about the level-2 check's own limit, more or less as the size moves, so
+        // whether its body checks is not something to build on
+        use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
+        let round = |solver: &SolverObject| {
+            let base = solver.base();
+            matches!(solver, SolverObject::ConstantRadius(_))
+                && base.chamfer.is_none()
+                && base.fsg.as_ref().is_some_and(|fsg| {
+                    fsg.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
+                })
+        };
+        if !self.solvers.iter().flatten().all(round) {
+            return Ok(false);
+        }
         let tol = self.target.tolerance();
         let mut coarser = false;
         // every solver of the blend: a rail's ends are its neighbours' ends too, and a

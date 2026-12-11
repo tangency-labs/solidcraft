@@ -2429,8 +2429,10 @@ pub trait BrepCreationAccess<O: ClassObject + SolutionObject + Ord>:
 
     /// Not the fork's (#29989): fits every solver of the blend at the part's own tolerance
     /// where its approximation tolerance is coarser, so its rails are judged, and the
-    /// blend built, at that resolution. Whether any solver was coarser; `false` from the
-    /// adapter over [`ExecutiveAccess`], which holds no solvers.
+    /// blend built, at that resolution. Whether any solver was coarser; `false`, with no
+    /// solver changed, for a blend with a solver that is not a constant-radius round (of
+    /// circular section: the band is for those), and from the adapter over
+    /// [`ExecutiveAccess`], which holds no solvers.
     ///
     /// # Errors
     /// A solver that is not live.

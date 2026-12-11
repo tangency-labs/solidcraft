@@ -263,15 +263,11 @@ const APPROX_TOL: f64 = 4.0e-5;
 /// apart) come within the part's resolution 2 tol: the chamfer is refused before the
 /// corners, naming the largest size whose arcs the part resolves, 5 - 2 tol / sqrt(2), and
 /// that exactly 5 builds. Below that limit it builds; at d 4.9998 it built a body of no
-/// volume, and above it failed with a bare 1001. Since #29989 a chamfer whose arcs are
-/// within that resolution but not within two of the B-rep's tolerances (2e-5, arcs of radius
-/// over 1.41e-5) is built fitted at the B-rep's tolerance and kept where the result passes the
-/// level-2 check: 4.99995 and just past the limit build so (the refusal of one that does not
-/// is in the next test); 4.99999 and 4.999999, within 2e-5, are refused as before.
+/// volume, and above it failed with a bare 1001.
 #[test]
 fn issue_2546_chamfers_within_the_resolution_of_the_rounds_are_refused_naming_the_limit() {
     let limit = 5.0 - 2.0 * APPROX_TOL / std::f64::consts::SQRT_2;
-    for d in [4.99999, 4.999999] {
+    for d in [4.99995, 4.99999, 4.999999, limit + 1e-7] {
         let (_, _, r) = chamfered_rounded_cube(d);
         let err = r.unwrap_err();
         let text = err.to_string();
@@ -307,64 +303,8 @@ fn issue_2546_chamfers_within_the_resolution_of_the_rounds_are_refused_naming_th
         ),
         "{comment}"
     );
-    // just below the limit it builds, and (#29989) in the band, where the result is valid
+    // just below the limit it builds
     assert_builds(limit - 1e-7);
-    assert_builds(limit + 1e-7);
-    assert_builds(4.99995);
-}
-
-/// #29989: a chamfer whose corner arcs lie within the resolution of the blend's
-/// approximation (2 tol, 8e-5) but not of the part (two of its tolerances, 2e-5) is built
-/// fitted at the part's tolerance, and kept only if the result passes the level-2 check.
-/// At d = 5 - 4e-5 (arcs of radius 4e-5, their ends 5.66e-5 apart) the cones' NURBS forms
-/// near their apexes fail it (Test #8), so the chamfer is refused exactly as before, naming
-/// the same limit, and the rounded cube is left as it was (its six faces and four rounds,
-/// the closed form at d = 0).
-#[test]
-fn issue_2546_a_chamfer_fitted_at_the_parts_tolerance_that_fails_the_check_is_refused_as_before() {
-    let limit = 5.0 - 2.0 * APPROX_TOL / std::f64::consts::SQRT_2;
-    let d = 5.0 - 4.0e-5;
-    let (mut k, mut b, r) = chamfered_rounded_cube(d);
-    let err = r.unwrap_err();
-    let text = err.to_string();
-    let SolidError::FilletRefused { reason, fit, .. } = err else {
-        panic!("d {d}: {err:?}");
-    };
-    assert_eq!(reason, Some(NoRoomReason::RailBelowResolution), "d {d}");
-    assert_eq!(fit.kind, FitKind::Radius, "d {d}");
-    assert!(
-        (fit.size - limit).abs() < 1e-12,
-        "d {d}: {} vs {limit}",
-        fit.size
-    );
-    assert!(text.contains(&format!("{}", fit.size)), "d {d}: {text}");
-    assert_eq!(b.face_list().len(), 10, "d {d}");
-    let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
-    assert!(check.is_valid(), "d {d}: {:?}", check.lines());
-    let want = chamfered_rounded_cube_volume(0.0);
-    let v = volume(&k, &mut b);
-    assert!((v - want).abs() < 1e-9 * want, "d {d}: {v} vs {want}");
-    // the session's note is the one made before the build: the arcs' ends sqrt(2) 4e-5
-    // apart, the resolution 2 x 4e-5
-    let mut k = Kernel::default();
-    k.fixes.fillet_chamfer_cone_on_arc = true;
-    let mut cube = create_box(&mut k, Point3::new(-15.0, -15.0, 0.0), 30.0, 30.0, 30.0).unwrap();
-    let corners = edges_where(&k, &cube, |m| (m.z - 15.0).abs() < 1e-6);
-    fillet_edges(&mut k, &mut cube, &corners, 5.0, 1, 1, 1.0).unwrap();
-    let bottom = edges_where(&k, &cube, |m| m.z.abs() < 1e-6);
-    let comment = {
-        let mut s = FilletSession::new(&mut k, &mut cube).unwrap();
-        s.prepare_constant_radius_edges(&mut k, &bottom, d, 0, 1, 1.0)
-            .unwrap();
-        assert!(s.do_fillet(&mut k).is_err());
-        s.error_info().comment.clone()
-    };
-    assert!(
-        comment.contains(
-            "The part resolves the rail below 4.999943, and at exactly 5 it closes to a point"
-        ),
-        "{comment}"
-    );
 }
 
 /// #2546 (WR-739): past the rounds' radius the cones' apexes are above the bottom face and

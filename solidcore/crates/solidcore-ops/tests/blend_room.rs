@@ -662,16 +662,29 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
 /// An 80 x 60 x 30 block with a 50 x 30 pocket 18 deep in its top, the pocket's four upright
 /// edges rounded to `corner`.
 fn pocket_with_round_corners(corner: f64) -> Body {
+    pocket_with_round_corners_at(1.0, corner)
+}
+
+/// [`pocket_with_round_corners`] with every length times `scale`, the corners rounded to
+/// `corner` (not scaled).
+fn pocket_with_round_corners_at(scale: f64, corner: f64) -> Body {
     use solidcore::boolean::api_brep::boolean_difference;
     use solidcore::primitive::api_primitives::create_box;
+    let s = scale;
     let b = built(|k| {
-        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 80.0, 60.0, 30.0)?;
-        let pocket = create_box(k, Vec3::new(15.0, 15.0, 12.0), 50.0, 30.0, 18.0)?;
+        let block = create_box(k, Vec3::new(0.0, 0.0, 0.0), 80.0 * s, 60.0 * s, 30.0 * s)?;
+        let pocket = create_box(
+            k,
+            Vec3::new(15.0 * s, 15.0 * s, 12.0 * s),
+            50.0 * s,
+            30.0 * s,
+            18.0 * s,
+        )?;
         boolean_difference(k, block, pocket)
     });
     let uprights: Vec<usize> = [[15.0, 15.0], [65.0, 15.0], [15.0, 45.0], [65.0, 45.0]]
         .iter()
-        .map(|&[x, y]| edge_at(&b, [x, y, 21.0]))
+        .map(|&[x, y]| edge_at(&b, [x * s, y * s, 21.0 * s]))
         .collect();
     blend(&b, Blend::Round, &uprights, &[corner], &[], Corners::Filled).unwrap();
     b
@@ -685,53 +698,66 @@ fn pocket_with_round_corners(corner: f64) -> Body {
 /// the pocket; 4 corner rounds of k c^2 x 18; the floor round k r^2 along the straight floor
 /// edges (2 (50 - 2c) + 2 (30 - 2c)); and per corner, Pappus over a quarter turn, the section
 /// k r^2 at its centroid c - r (5/6 - pi/4) / k from the axis. That formula gives the volumes
-/// the release builds for corners 4, 4.0001, 4.001 and 4.01 to within 5e-10.
+/// the release builds for corners 4, 4.0001, 4.001 and 4.01 to within 5e-10. The same part
+/// at a tenth and a hundredth of the size (floor round 0.4 and 0.04, every length scaled,
+/// the tolerance not) has corner tori of the same 2e-5 to 5e-5 major radius at smaller
+/// coordinates: corners 0.40002 and 0.04002, 0.04003, 0.04005 are in the same band.
 #[test]
 fn a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it() {
     all_fixes();
     let pi = std::f64::consts::PI;
-    let r = 4.0;
     let k = 1.0 - pi / 4.0;
-    for corner in [4.0, 4.00002, 4.00005, 4.0001] {
-        let b = pocket_with_round_corners(corner);
-        let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
-        let floor: Vec<usize> = [
-            [40.0, 15.0],
-            [40.0, 45.0],
-            [15.0, 30.0],
-            [65.0, 30.0],
-            [15.0 + d, 15.0 + d],
-            [15.0 + d, 45.0 - d],
-            [65.0 - d, 15.0 + d],
-            [65.0 - d, 45.0 - d],
-        ]
-        .iter()
-        .map(|&[x, y]| {
-            // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
-            let (x, y) = if (x - 40.0).abs() < 1.0 || (y - 30.0).abs() < 1.0 {
-                (x, y)
-            } else {
-                let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
-                (
-                    x + if x < 40.0 { e } else { -e },
-                    y + if y < 30.0 { e } else { -e },
-                )
-            };
-            edge_at(&b, [x, y, 12.0])
-        })
-        .collect();
-        blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
-            .unwrap_or_else(|e| panic!("corner {corner}: {e}"));
-        let want = 80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0
-            + 4.0 * k * corner * corner * 18.0
-            + k * r * r * (2.0 * (50.0 - 2.0 * corner) + 2.0 * (30.0 - 2.0 * corner))
-            + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
-        let v = volume(&b);
-        assert!((v - want).abs() < 1e-6, "corner {corner}: {v} vs {want}");
-        assert!(
-            b.check(CheckLevel::All).unwrap().is_valid(),
-            "corner {corner}: the rounded body is valid"
-        );
+    let rows: [(f64, &[f64]); 3] = [
+        (1.0, &[4.0, 4.00002, 4.00005, 4.0001]),
+        (0.1, &[0.4, 0.40002, 0.4001]),
+        (0.01, &[0.04, 0.04002, 0.04003, 0.04005, 0.0401]),
+    ];
+    for (s, corners) in rows {
+        let r = 4.0 * s;
+        for &corner in corners {
+            let b = pocket_with_round_corners_at(s, corner);
+            let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+            let floor: Vec<usize> = [
+                [40.0 * s, 15.0 * s],
+                [40.0 * s, 45.0 * s],
+                [15.0 * s, 30.0 * s],
+                [65.0 * s, 30.0 * s],
+                [15.0 * s + d, 15.0 * s + d],
+                [15.0 * s + d, 45.0 * s - d],
+                [65.0 * s - d, 15.0 * s + d],
+                [65.0 * s - d, 45.0 * s - d],
+            ]
+            .iter()
+            .map(|&[x, y]| {
+                // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
+                let (x, y) = if (x - 40.0 * s).abs() < s || (y - 30.0 * s).abs() < s {
+                    (x, y)
+                } else {
+                    let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
+                    (
+                        x + if x < 40.0 * s { e } else { -e },
+                        y + if y < 30.0 * s { e } else { -e },
+                    )
+                };
+                edge_at(&b, [x, y, 12.0 * s])
+            })
+            .collect();
+            blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("scale {s} corner {corner}: {e}"));
+            let want = (80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0) * s * s * s
+                + 4.0 * k * corner * corner * 18.0 * s
+                + k * r * r * (2.0 * (50.0 * s - 2.0 * corner) + 2.0 * (30.0 * s - 2.0 * corner))
+                + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
+            let v = volume(&b);
+            assert!(
+                (v - want).abs() < 1e-6 * s * s * s,
+                "scale {s} corner {corner}: {v} vs {want}"
+            );
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "scale {s} corner {corner}: the rounded body is valid"
+            );
+        }
     }
 }
 
