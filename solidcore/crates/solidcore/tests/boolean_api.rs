@@ -2029,10 +2029,17 @@ fn a_corner_cut_whose_arc_ends_on_a_grooves_knife_edge_cuts() {
         let check = check_brep(&mut k, &mut result, CheckLevel::Level2).unwrap();
         assert!(check.is_valid(), "{case}: Level2 {:?}", check.lines());
         assert_eq!(counts(&result), [9, 21, 14], "{case}");
+        // The exterior void owns a second shell of the opposite face uses.
+        let material_shells: usize = p1::regions(&result, None)
+            .unwrap()
+            .into_iter()
+            .map(|r| result.region(r).unwrap())
+            .filter(|r| r.is_void() == 0)
+            .map(|r| r.get_shells(None, |_, _| Ok(false)).unwrap().len())
+            .sum();
         assert_eq!(
-            p1::shells(&mut k, &result, None).unwrap().len(),
-            1,
-            "{case}"
+            material_shells, 1,
+            "{case}: shell count in material regions"
         );
         let cylinders: Vec<_> = p1::faces(&result, None)
             .unwrap()
