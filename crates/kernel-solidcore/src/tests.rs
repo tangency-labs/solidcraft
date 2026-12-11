@@ -3968,6 +3968,39 @@ fn a_slot_arc_split_by_a_balls_seam_is_one_whole_edge() {
     }
 }
 
+/// [`RunningOn::whole_edge`], the table hover and picks read (#7961), gives [`whole_edge`]'s own
+/// answer for every edge of bodies where pieces join (a ball's seam ending on a slot's wall arc
+/// or floor arc, a slotted pin's rim, a ball cut level) and where nothing does (a box, a split
+/// face's authored line), and for indices past the edges.
+#[test]
+fn the_running_on_table_gives_whole_edges_own_pieces() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let side = block.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dot(Vec3::X) > 0.99)).unwrap();
+    let split = split_faces(&block, &[side], &SplitTool::Plane(Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY })).unwrap();
+    let pin = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap();
+    let slotted = boolean(&pin, &box_solid(Vec3::new(-1.0, -10.0, 9.0), Vec3::new(1.0, 10.0, 12.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let ball = sphere(Vec3::new(0.0, 0.0, 12.5), 12.5).unwrap();
+    let topped = boolean(&ball, &box_solid(Vec3::new(-20.0, -20.0, 20.0), Vec3::new(20.0, 20.0, 30.0)).unwrap(), BoolOp::Cut).unwrap().unwrap();
+    let mut gathered = 0;
+    for (what, b) in [
+        ("ball, walls along x", slotted_ball(true)),
+        ("ball, walls along y", slotted_ball(false)),
+        ("box", block),
+        ("split box", split),
+        ("slotted pin", slotted),
+        ("ball cut level", topped),
+    ] {
+        let table = RunningOn::of(&b);
+        let n = b.record().edges.len();
+        for e in (0..n).chain([n, n + 1, usize::MAX]) {
+            let want = whole_edge(&b, e);
+            gathered += usize::from(want.len() > 1);
+            assert_eq!(table.whole_edge(e), want, "{what}: edge {e}");
+        }
+    }
+    assert!(gathered >= 6, "the fixtures join pieces ({gathered} edges gathered)");
+}
+
 /// The slot turned a quarter: the seam ends on the +x floor arc, whose two pieces are one edge;
 /// the wall arcs are whole. The -x floor arc comes in two pieces as well, at (-12.2474, 0, 15),
 /// a vertex no other edge reaches: two pieces of one edge, between the same faces, running on

@@ -330,7 +330,8 @@ pub(crate) const MAX_PIECES: usize = 4096;
 /// touch but cross along the pieces (a mitre's ellipse between two tubes, where the tubes are
 /// tangent): a blend takes each side on its own. Just `edge` for a seam, an index out of range or a mesh body.
 /// Reads exact geometry only (the record, or what the kernel holding the body gives), never a
-/// mesh; each step scans the body's edges once.
+/// mesh; each step scans the body's edges once. A caller asking about many edges of one body
+/// (hover, a pick) reads them from [`RunningOn::whole_edge`] instead, worked out once (#7961).
 pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     let faces = Faces::of(b, surface_tol(b));
     if edge >= faces.edge_count() {
@@ -340,17 +341,25 @@ pub fn whole_edge(b: &Body, edge: usize) -> Vec<usize> {
     if !gathers(&faces, keep, edge) {
         return vec![edge];
     }
+    let f = &faces;
+    let at = |v: u32| (0..f.edge_count()).filter(move |&i| f.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
+    walk(edge, |a| faces.edge_vertices(a), |a, v| runs_on(&faces, keep, a, v, at(v), false))
+}
+
+/// The pieces one edge is to the user, from `edge`: each piece found, through each of its ends
+/// (`ends_of`), the piece it runs on into there (`next`), at most [`MAX_PIECES`]; sorted. The walk
+/// of [`whole_edge`], [`whole_rim`] and [`RunningOn::whole_edge`].
+fn walk(edge: usize, ends_of: impl Fn(usize) -> Option<[u32; 2]>, mut next: impl FnMut(usize, u32) -> Option<usize>) -> Vec<usize> {
     let mut out = vec![edge];
     let mut k = 0;
     while let Some(&a) = out.get(k) {
         k += 1;
-        let Some(ends) = faces.edge_vertices(a) else { continue };
+        let Some(ends) = ends_of(a) else { continue };
         for v in ends {
             if out.len() >= MAX_PIECES {
                 break;
             }
-            let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
-            if let Some(next) = runs_on(&faces, keep, a, v, at_v, false)
+            if let Some(next) = next(a, v)
                 && !out.contains(&next)
             {
                 out.push(next);
@@ -378,25 +387,9 @@ pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
         return vec![edge];
     }
     let keep = b.split_keep();
-    let mut out = vec![edge];
-    let mut k = 0;
-    while let Some(&a) = out.get(k) {
-        k += 1;
-        let Some(ends) = faces.edge_vertices(a) else { continue };
-        for v in ends {
-            if out.len() >= MAX_PIECES {
-                break;
-            }
-            let at_v = (0..faces.edge_count()).filter(|&i| faces.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
-            if let Some(next) = runs_on(&faces, keep, a, v, at_v, true)
-                && !out.contains(&next)
-            {
-                out.push(next);
-            }
-        }
-    }
-    out.sort_unstable();
-    out
+    let f = &faces;
+    let at = |v: u32| (0..f.edge_count()).filter(move |&i| f.edge_vertices(i).is_some_and(|vs| vs.contains(&v)));
+    walk(edge, |a| faces.edge_vertices(a), |a, v| runs_on(&faces, keep, a, v, at(v), true))
 }
 
 /// The record vertices, sorted, where one piece of an edge runs on into the next as
@@ -405,26 +398,76 @@ pub(crate) fn whole_rim(b: &Body, edge: usize) -> Vec<usize> {
 /// leave them out ([`RunningOn`]), so a point is a vertex everywhere or nowhere. Reads exact
 /// geometry only; each vertex is asked about the edges that end on it.
 pub fn running_on_vertices(b: &Body) -> Vec<u32> {
-    let faces = Faces::of(b, surface_tol(b));
-    let keep = b.split_keep();
-    let mut at: Vec<Vec<usize>> = vec![Vec::new(); faces.vertex_count()];
-    for i in 0..faces.edge_count() {
-        for v in faces.edge_vertices(i).unwrap_or_default() {
-            if let Some(edges) = at.get_mut(v as usize)
-                && !edges.contains(&i)
-            {
-                edges.push(i);
+    Joins::of(b).inside
+}
+
+/// What [`whole_edge`] reads of a body, worked out once for every record edge: whether each
+/// gathers other pieces, its ends, and through each end the piece it runs on into
+/// ([`runs_on`], asked only of an edge that can be a piece), with the vertices where one does
+/// ([`running_on_vertices`]). The same questions [`whole_edge`] asks edge by edge, asked once,
+/// so its answers read from here are its own (#7961: on an imported ball screw each hovered edge
+/// read the whole record again, 1 to 1.6 s an edge).
+#[derive(Clone, Debug, Default)]
+struct Joins {
+    gathers: Vec<bool>,
+    ends: Vec<Option<[u32; 2]>>,
+    next: Vec<[Option<usize>; 2]>,
+    inside: Vec<u32>,
+}
+
+impl Joins {
+    fn of(b: &Body) -> Self {
+        let faces = Faces::of(b, surface_tol(b));
+        let keep = b.split_keep();
+        let n = faces.edge_count();
+        let mut at: Vec<Vec<usize>> = vec![Vec::new(); faces.vertex_count()];
+        for i in 0..n {
+            for v in faces.edge_vertices(i).unwrap_or_default() {
+                if let Some(edges) = at.get_mut(v as usize)
+                    && !edges.contains(&i)
+                {
+                    edges.push(i);
+                }
             }
         }
+        let ends: Vec<Option<[u32; 2]>> = (0..n).map(|a| faces.edge_vertices(a)).collect();
+        let gathers: Vec<bool> = (0..n).map(|a| gathers(&faces, keep, a)).collect();
+        // the walk leaves only pieces (the edge asked about gathers, and runs_on hands on only
+        // pieces), so only pieces are asked
+        let next = (0..n)
+            .zip(&ends)
+            .map(|(a, e)| match *e {
+                Some([s, t]) if is_piece(&faces, a, &faces.edge_faces(a)) => {
+                    let from = |v: u32| runs_on(&faces, keep, a, v, at.get(v as usize).into_iter().flatten().copied(), false);
+                    let first = from(s);
+                    [first, if t == s { first } else { from(t) }]
+                }
+                _ => [None, None],
+            })
+            .collect();
+        let mut joins = Self { gathers, ends, next, inside: Vec::new() };
+        joins.inside = (0u32..)
+            .zip(&at)
+            .filter(|(v, edges)| {
+                edges.len() >= 2 && edges.iter().any(|&a| joins.gathers.get(a).copied().unwrap_or(false) && joins.next_at(a, *v).is_some())
+            })
+            .map(|(v, _)| v)
+            .collect();
+        joins
     }
-    let mut out = Vec::new();
-    for (v, edges) in (0u32..).zip(&at) {
-        let joins = |a: usize| gathers(&faces, keep, a) && runs_on(&faces, keep, a, v, edges.iter().copied(), false).is_some();
-        if edges.len() >= 2 && edges.iter().any(|&a| joins(a)) {
-            out.push(v);
+
+    /// The piece edge `a` runs on into through its end `v`.
+    fn next_at(&self, a: usize, v: u32) -> Option<usize> {
+        let [s, t] = (*self.ends.get(a)?)?;
+        let [from_s, from_t] = *self.next.get(a)?;
+        if v == s {
+            from_s
+        } else if v == t {
+            from_t
+        } else {
+            None
         }
     }
-    out
 }
 
 /// Per record edge, which of its ends (`[start, end]`, as `Edge::vertices`) are
@@ -432,21 +475,34 @@ pub fn running_on_vertices(b: &Body) -> Vec<u32> {
 /// of one edge end there. A display edge is the record's edge of its index, its polyline from
 /// start to end.
 #[derive(Clone, Debug, Default)]
-pub struct RunningOn(Vec<[bool; 2]>);
+pub struct RunningOn {
+    ends: Vec<[bool; 2]>,
+    joins: Joins,
+}
 
 impl RunningOn {
     /// Body `b`'s.
     pub fn of(b: &Body) -> Self {
-        let inside = running_on_vertices(b);
+        let joins = Joins::of(b);
         let topology = b.topology();
         let ends = (0..topology.edge_count()).map(|e| topology.edge_vertices(e).unwrap_or_default());
-        Self(ends.map(|vs| vs.map(|v| inside.binary_search(&v).is_ok())).collect())
+        Self { ends: ends.map(|vs| vs.map(|v| joins.inside.binary_search(&v).is_ok())).collect(), joins }
+    }
+
+    /// [`whole_edge`] of the body this was worked out for: the same pieces, read from the table
+    /// instead of the record, so asking about many edges of one body reads it once (#7961).
+    pub fn whole_edge(&self, edge: usize) -> Vec<usize> {
+        if !self.joins.gathers.get(edge).copied().unwrap_or(false) {
+            return vec![edge];
+        }
+        let ends = |a: usize| self.joins.ends.get(a).copied().flatten();
+        walk(edge, ends, |a, v| self.joins.next_at(a, v))
     }
 
     /// Does edge `edge` run on into another piece of one edge at its start (`end` 0, its
     /// polyline's first point) or its end (1, the last)? No for an edge the body does not have.
     pub fn at(&self, edge: usize, end: usize) -> bool {
-        self.0.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
+        self.ends.get(edge).and_then(|ends| ends.get(end)).copied().unwrap_or(false)
     }
 }
 
