@@ -1330,9 +1330,10 @@ pub(crate) fn present(
         .events_per_row(true)
         // Not while the app's own name editor is open: it needs Enter, F2 and the arrows itself.
         .keyboard(app.preferences.browser_arrow_keys && app.menu.rename.is_none())
-        // With a form open, Enter is its OK (as after a pick in the view): a row clicked into it
-        // is not opened, which would drop the form. The arrows still move through the rows.
-        .enter_opens(app.dialog.is_none())
+        // With a form open (Redefine Sketch Plane's too), Enter is its OK, as after a pick in the
+        // view: a row clicked into it is not opened, which would drop the form. The arrows still
+        // move through the rows.
+        .enter_opens(app.dialog.is_none() && app.tree.redefine.is_none())
         .show(ui, |rows| draw(app, rows, acts));
     app.tree.content.current_mut().browser = state;
     crate::semantic_content::record_drawn(ui, &output);

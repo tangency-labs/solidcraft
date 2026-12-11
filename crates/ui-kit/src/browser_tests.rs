@@ -234,6 +234,8 @@ struct Rig {
     state: RefCell<BrowserState>,
     keyboard: Cell<bool>,
     enter_opens: Cell<bool>,
+    /// Enter was still unread after the panel drew, for the window to use.
+    enter_left: Cell<bool>,
     search: Cell<bool>,
     /// Whether G takes a drop inside it (the host's rule).
     into_g: Cell<bool>,
@@ -257,6 +259,7 @@ impl Rig {
             state: RefCell::new(BrowserState::default()),
             keyboard: Cell::new(false),
             enter_opens: Cell::new(true),
+            enter_left: Cell::new(false),
             search: Cell::new(false),
             into_g: Cell::new(true),
             height: Cell::new(500.0),
@@ -302,6 +305,7 @@ impl Rig {
                 browser = browser.header(Header { title: "Objects", count: "6", collapsible: true, search: Some("Search") });
             }
             out = ui.allocate_ui(vec2(280.0, self.height.get()), |ui| browser.show(ui, |rows| host.rows(rows))).inner;
+            self.enter_left.set(ui.input(|i| i.key_pressed(egui::Key::Enter)));
         });
         let mut events = out.events;
         if self.per_row.get() {
@@ -603,7 +607,7 @@ fn with_the_keyboard_on_arrows_move_the_selection_and_enter_opens() {
 }
 
 /// With Enter left to the window (a form open beside the panel), Enter after a row click opens
-/// nothing; the arrows still move through the rows.
+/// nothing and stays unread for the form's OK; the arrows still move through the rows.
 #[test]
 fn with_enter_left_to_the_window_enter_opens_no_row_and_the_arrows_still_move() {
     let rig = Rig::new();
@@ -611,9 +615,11 @@ fn with_enter_left_to_the_window_enter_opens_no_row_and_the_arrows_still_move() 
     rig.enter_opens.set(false);
     assert_eq!(rig.click(rig.at("row:A")), vec![Event::Select { id: 2, how: How::Only }]);
     assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), Vec::new(), "Enter does not open A");
+    assert!(rig.enter_left.get(), "Enter is still there for the window");
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }]);
     rig.enter_opens.set(true);
     assert_eq!(rig.key(egui::Key::Enter, Modifiers::NONE), vec![Event::Open(3)]);
+    assert!(!rig.enter_left.get(), "the panel used Enter");
 }
 
 #[test]
