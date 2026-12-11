@@ -1,0 +1,1 @@
+exchange: STEP B-splines retain faces whose boundary curves have excess endpoint knots with zero-support controls
