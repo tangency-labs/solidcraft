@@ -266,9 +266,9 @@ fn cone_arc() -> Curve {
     Curve::from(BSplineCurve::from_gw_nurb(3, &nurb))
 }
 
-/// The cone frustum's quarter arc has length `π r / 2`. The length certificate must fit
-/// within a thousandth of the corner's tolerance (`4e-5`) and still refuse a zero-width
-/// request: `π r / 2` cannot be represented exactly as a binary float.
+/// The cone frustum's quarter arc has length `π r / 2`. Certify it within `1e-9` mm,
+/// well below the model tolerance, and still refuse a zero-width request: `π r / 2`
+/// cannot be represented exactly as a binary float.
 #[test]
 fn the_cone_frustum_arc_certifies_its_closed_form_length() {
     let k = Kernel::default();
@@ -276,13 +276,14 @@ fn the_cone_frustum_arc_certifies_its_closed_form_length() {
     let ivl = Extent1d::from_min_max(1.0, 1.25);
     let rt = 10.0 - 6.0 * det::tan(std::f64::consts::PI / 6.0);
     let exact = 0.5 * std::f64::consts::PI * rt;
-    let b = arc.length_bound(&k, &ivl, 4e-8).unwrap();
+    let width = 1e-9;
+    let b = arc.length_bound(&k, &ivl, width).unwrap();
     println!(
         "LEN cone arc exact={exact} {b:?} width={:e}",
         b.upper - b.lower
     );
     assert!(b.lower <= exact && exact <= b.upper, "{exact} not in {b:?}");
-    assert!(b.upper - b.lower <= 4e-8, "{b:?}");
+    assert!(b.upper - b.lower <= width, "{b:?}");
     let (floor, pieces) = match arc.length_bound(&k, &ivl, 0.0) {
         Err(SolidError::Failed(f)) => match f.reason {
             Reason::Curve(CurveFailure::LengthBelowFloor { floor, pieces, .. }) => (floor, pieces),
@@ -291,7 +292,7 @@ fn the_cone_frustum_arc_certifies_its_closed_form_length() {
         other => panic!("not refused: {other:?}"),
     };
     println!("FLOOR cone arc floor={floor:e} pieces={pieces}");
-    assert!(floor > 0.0 && floor <= 4e-8, "floor {floor:e}");
+    assert!(floor > 0.0 && floor <= width, "floor {floor:e}");
     assert!(pieces <= MAX_PIECES, "{pieces}");
 }
 
