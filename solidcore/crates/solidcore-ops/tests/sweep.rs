@@ -4497,6 +4497,43 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
     );
 }
 
+/// A circular meridian meets the axis at a pole and the flat end at a circular rim.
+#[test]
+fn full_revolve_closes_a_circular_arc_at_the_axis() {
+    rig_fixes();
+    let shift = 1e-10_f64;
+    let center_x = 4.0 + shift;
+    let profile = [
+        line([0.0; 3], [4.0, 0.0, 0.0]),
+        line([4.0, 0.0, 0.0], [4.0, 2.0, 0.0]),
+        Curve::Arc {
+            center: [center_x, -3.0, 0.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: shift.hypot(5.0),
+            start: 5.0_f64.atan2(-shift),
+            end: 3.0_f64.atan2(-center_x),
+        },
+    ];
+    let body = revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    // The revolved arc has a seam from its pole to its rim. The rim bounds the flat disc.
+    assert_eq!(body.counts().unwrap(), [2, 2, 2]);
+    assert_eq!(body.to_record().unwrap().0.shells.len(), 1);
+    // Integrate pi * (sqrt(25 - x*x) - 3)^2 from 0 to 4 for the unshifted meridian.
+    // The shift changes its height by at most 1.34e-10 mm (maximum slope 4/3),
+    // and the squared radius by at most 4.01 times that. The volume change is
+    // below 7e-9 mm^3, within the bound for the requested 1e-9 relative accuracy.
+    let expected = PI * (236.0 / 3.0 - 75.0 * 0.8_f64.asin());
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{volume} != {expected}"
+    );
+}
+
 /// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
 /// to the axis a full turn must be refused, matching partial turns and never returning a
 /// broken zero-volume body.
