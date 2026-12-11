@@ -1820,6 +1820,9 @@ where
     ) -> Option<crate::intersect::curve_class::p6::MergeContextWithIdentity<'_, O>> {
         self.inner.merge_context_with_curve_identity(object)
     }
+    fn growth_is_bounded(&self) -> bool {
+        self.inner.growth_is_bounded()
+    }
 }
 
 /// `pCrvClass->MergeIntervals(&faces, &edges, &vertices, this)` of
@@ -3125,6 +3128,11 @@ impl<'b, O: LoopObject> BrepSeamObjects<'b, O, &'b mut Brep> {
 /// attribute store or context callbacks), with a split edge's new curve named the
 /// same way.
 impl<O: LoopObject> MergeIntervalBrep<O> for BrepSeamObjects<'_, O, &mut Brep> {
+    fn growth_is_bounded(&self) -> bool {
+        // the seam merge copies the seam the body already carries; on imported data the gap
+        // is the data's own error, and growth is upstream's (§8, imported data)
+        false
+    }
     fn merge_context(&mut self, o: O) -> Option<MergeContext<'_, O>> {
         let target = self.entity(o)?;
         if !matches!(

@@ -198,7 +198,10 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
         if let Some(kind) = kind {
             let shown = if kind == Kind::Folder { name } else { path.file_stem().map_or(name.clone(), |s| s.to_string_lossy().to_string()) };
             let count = if kind == Kind::Folder { parts_in(&path) } else { 0 };
-            let meta = item.metadata().ok();
+            // A link's own time and length stay as they are when the part it points to is saved
+            // again: the stamp is of the file the picture is drawn from.
+            let linked = item.file_type().is_ok_and(|t| t.is_symlink());
+            let meta = if linked { std::fs::metadata(&path).ok() } else { item.metadata().ok() };
             let modified = meta.as_ref().and_then(|m| m.modified().ok());
             let len = meta.as_ref().filter(|m| m.is_file()).map_or(0, std::fs::Metadata::len);
             out.push(Entry { path, name: shown, kind, count, modified, len });
@@ -457,15 +460,29 @@ fn start_pictures(l: &mut LibraryState) {
         for key in &slow {
             l.thumbs.insert(key.clone(), None);
         }
-        if let Some(rx) = spawn_pictures(l, slow) {
-            l.slow_pictures.push(rx);
+        match spawn_pictures(l, slow.clone()) {
+            Some(rx) => l.slow_pictures.push(rx),
+            None => forget_pictures(l, &slow),
         }
     }
     if !keys.is_empty() {
         for key in &keys {
             l.thumbs.insert(key.clone(), None);
         }
-        l.pictures = spawn_pictures(l, keys);
+        l.pictures = spawn_pictures(l, keys.clone());
+        if l.pictures.is_none() {
+            forget_pictures(l, &keys);
+        }
+    }
+}
+
+/// No thread could be started to draw `keys`: their blank placeholders go, so the cards ask
+/// again.
+#[cfg(not(target_arch = "wasm32"))]
+fn forget_pictures(l: &mut LibraryState, keys: &[String]) {
+    for key in keys {
+        l.thumbs.remove(key);
+        l.drawn.remove(key);
     }
 }
 
@@ -1346,6 +1363,45 @@ mod tests {
         assert!(!l.thumbs.contains_key(&key), "the old file's picture is dropped");
         take_picture(&mut l.thumbs, &l.drawn, &egui::Context::default(), (key.clone(), after.stamp(), None));
         assert!(l.thumbs.contains_key(&key), "the new file's picture is taken");
+    }
+
+    /// A card of a link is stamped from the file the link points to, which its picture is drawn
+    /// from: saving that file again draws the picture again.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_part_is_stamped_from_the_file_it_points_to() {
+        let h = crate::scenario::Harness::new();
+        let (shelf, parts) = (h.dir.join("shelf"), h.dir.join("parts"));
+        std::fs::create_dir_all(&shelf).unwrap();
+        std::fs::create_dir_all(&parts).unwrap();
+        let target = shelf.join("adapter.step");
+        std::fs::write(&target, "ISO-10303-21; half").unwrap();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(&target, parts.join("adapter.step"));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, parts.join("adapter.step"));
+        // Making links may need rights this account lacks (Windows without Developer Mode).
+        if made.is_err() {
+            return;
+        }
+        let listed = || list(&parts).unwrap().remove(0);
+        let before = listed();
+        assert_eq!(before.len, 18, "the length of the file, not of the link");
+        std::fs::write(&target, "ISO-10303-21; the whole file, written again").unwrap();
+        assert_ne!(listed().stamp(), before.stamp(), "the listing sees the file written again");
+    }
+
+    /// Pictures no thread could be started for are asked for again.
+    #[test]
+    fn pictures_no_thread_was_started_for_are_asked_for_again() {
+        let mut l = LibraryState::default();
+        let key = "adapter.step".to_string();
+        assert!(thumb(&mut l, &key, (None, 1)).is_none());
+        l.queued.clear();
+        l.thumbs.insert(key.clone(), None);
+        forget_pictures(&mut l, std::slice::from_ref(&key));
+        assert!(thumb(&mut l, &key, (None, 1)).is_none());
+        assert_eq!(l.queued, std::slice::from_ref(&key));
     }
 
     /// The header's Sort by button opens the four orders, the current one marked; picking one

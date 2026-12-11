@@ -1745,6 +1745,74 @@ fn a_loss_report_is_bounded_printable_text() {
 }
 
 #[test]
+fn hook_choices_annotation_is_a_plain_string_and_does_not_restrict_input() {
+    let mut value = manifest();
+    value["runtime"]["entries"] =
+        json!([{"name":"make","input_schema":{"type":"object","properties":{"tool":{"type":"string","x-solidcraft-choices":"hook"}}}}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(strict_input_schema(&entry.input_schema)["properties"]["tool"][HOOK_CHOICES_KEY], "hook");
+    for tool in ["T7", "Unknown tool", ""] {
+        assert_eq!(check_input(&entry.input_schema, &json!({"tool":tool})), Ok(()), "scripts send any string, as before");
+    }
+    for property in [
+        json!({"type":"number","x-solidcraft-choices":"hook"}),
+        json!({"type":"string","x-solidcraft-choices":true}),
+        json!({"type":"string","x-solidcraft-choices":"panel"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","enum":["a"]}),
+        json!({"type":"string","x-solidcraft-choices":"hook","oneOf":[{"const":"a"}]}),
+        // A dropdown of titles would hide the folder granted, or replace the font picker.
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory","x-solidcraft-grant":"read"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","x-solidcraft-font":true}),
+    ] {
+        value["runtime"]["entries"][0]["input_schema"]["properties"]["tool"] = property.clone();
+        assert!(parse(&value).is_err(), "{property} must be rejected");
+    }
+}
+
+#[test]
+fn dialog_hook_lists_titled_choices_for_an_annotated_string() {
+    let schema = json!({"type":"object","properties":{
+        "tool":{"type":"string","maxLength":8,"x-solidcraft-choices":"hook"},
+        "size":{"type":"string","oneOf":[{"const":"small"},{"const":"large"}]}
+    }});
+    let reply = r#"{"tool":{"choices":[{"const":"T2","title":"T2 1/4 in end mill"},"T5"],"default":"T5"}}"#;
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(reply), true).unwrap();
+    assert!(update.warning.is_none());
+    assert_eq!(update.values["tool"], "T5");
+    assert_eq!(update.fields["tool"]["choices"][0]["title"], "T2 1/4 in end mill");
+    // A run checks the value against the listed values, as it does narrowed consts.
+    let edited = BTreeSet::from(["tool".into()]);
+    let error = dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(reply), true).unwrap_err();
+    assert!(matches!(error, HostError::InvalidInput { field, .. } if field == "params.tool"));
+    assert_eq!(dialog::apply(&schema, &json!({"tool":"T2"}), &edited, Some(reply), true).unwrap().values["tool"], "T2");
+    // No list: the field takes any string, as without a hook.
+    assert_eq!(dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(r#"{"tool":{"choices":[]}}"#), true).unwrap().values["tool"], "T9");
+    // ... and the hook may set it to any string.
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(r#"{"tool":{"choices":[],"default":"T2"}}"#), true).unwrap();
+    assert!(update.warning.is_none(), "{:?}", update.warning);
+    assert_eq!(update.values["tool"], "T2");
+    let long = (0..=dialog::MAX_LISTED_CHOICES).map(|i| json!(format!("T{i}"))).collect::<Vec<_>>();
+    for patch in [
+        json!({"tool":{"choices":[{"const":"T2","title":"T2"},{"const":"T2","title":"again"}]}}),
+        json!({"tool":{"choices":[{"const":2,"title":"T2"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"T2","icon":"x.png"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"line\nbreak"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"  "}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"t".repeat(dialog::MAX_CHOICE_TITLE_CHARS + 1)}]}}),
+        json!({"tool":{"choices":[{"const":"too long a value"}]}}),
+        json!({"tool":{"choices":[null]}}),
+        json!({"tool":{"choices":long}}),
+        json!({"tool":{"choices":["T2"],"default":"T5"}}),
+        json!({"size":{"choices":[{"const":"large","title":"Large"}]}}),
+    ] {
+        let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(&patch.to_string()), false).unwrap();
+        assert!(update.warning.is_some(), "{patch}");
+        assert!(update.fields.is_empty(), "no partial patch: {patch}");
+    }
+}
+
+#[test]
 fn font_annotation_is_a_string_hint_and_does_not_restrict_input() {
     let property = json!({"type":"string","x-solidcraft-font":true});
     let mut value = manifest();
@@ -2283,6 +2351,30 @@ fn slot_declarations_support_custom_labels_and_model_group_flags() {
     assert_eq!(entries[0].slots[0], UiSlot::Ribbon { name: "Inspect".into(), label: Some("형상인식".into()), model_group: None });
     assert_eq!(entries[0].model_group, Some(false));
     assert_eq!(entries[1].slots[0], UiSlot::Ribbon { name: "Inspect".into(), label: Some("높이측정".into()), model_group: Some(true) });
+}
+
+#[test]
+fn host_ui_false_declares_an_entry_with_no_menu_or_ribbon_item() {
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([
+        {"name": "run", "effect": "edit", "host_ui": false},
+        {"name": "form", "effect": "edit"},
+        {"name": "shown", "effect": "edit", "host_ui": true}
+    ]);
+    let parsed = parse(&value).expect("valid manifest");
+    let entries = &parsed.runtime.unwrap().entries;
+    assert_eq!(entries.iter().map(|e| e.host_ui).collect::<Vec<_>>(), [Some(false), None, Some(true)]);
+    assert_eq!(serde_json::to_value(&entries[0]).unwrap()["host_ui"], json!(false));
+    assert!(serde_json::to_value(&entries[1]).unwrap().get("host_ui").is_none(), "an unset field is not written back");
+
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name": "run", "effect": "edit", "host_ui": false, "slots": [{"kind": "menu", "name": "File"}]}]);
+    assert!(parse(&value).is_err(), "an entry with no host UI cannot also name a slot");
+
+    let mut value = manifest();
+    value["runtime"]["entries"] = json!([{"name": "run", "effect": "edit", "host_ui": false}]);
+    value["runtime"]["ribbon_groups"] = json!([{"label": "Tools", "entries": ["run"]}]);
+    assert!(parse(&value).is_err(), "nor sit in a ribbon group");
 }
 
 #[test]

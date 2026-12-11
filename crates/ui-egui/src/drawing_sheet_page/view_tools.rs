@@ -110,6 +110,7 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_centre_mark(app)
         && !drawing_workspace::placing_image(app)
         && !drawing_workspace::placing_break(app)
+        && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
             || (!tool && app.drawing_workspace.page.view_tools.region.is_some())
             || (!tool && super::detail_region::owns(app, response, at, drawing, objects, stale))

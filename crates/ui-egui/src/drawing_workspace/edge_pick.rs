@@ -55,6 +55,11 @@ pub(crate) struct Picked {
     /// an edge, a hover, or a face that couldn't be read, which goes on as a cylinder's so the engine
     /// says why.
     pub(super) round: Option<RoundFace>,
+    /// For an outline, its face's two round edges by their index among the body's edges (a whole
+    /// cylinder's rims, a rounded corner's end arcs), read once at the click ([`with_outline`]):
+    /// the outline's own length runs between their centres. None for an edge, a hover, or a face
+    /// without exactly two.
+    pub(super) ends: Option<[usize; 2]>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -128,7 +133,12 @@ impl Picked {
     }
 
     pub(super) fn centre(&self) -> Value {
-        json!({"centre": {"body": self.body, "index": self.index()}, "path": self.path})
+        self.centre_of(self.index())
+    }
+
+    /// The centre of edge `edge` of this pick's body, placed as this pick is.
+    pub(super) fn centre_of(&self, edge: usize) -> Value {
+        json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
     /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
@@ -205,6 +215,7 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
             turn: hit.turn,
             outline: None,
             round: None,
+            ends: None,
         },
     )))
 }
@@ -217,7 +228,7 @@ pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked 
     let Of::Outline(face) = picked.of else { return picked };
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
     let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
-    Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ..picked }
+    Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
 }
 
 /// Paints a picked edge's stroke, so the picks show.

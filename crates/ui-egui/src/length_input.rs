@@ -249,10 +249,13 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::MeshConvert { tolerance, .. } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
-            // An offset not typed (or emptied) stays so: the command leaves it out.
+            // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.
             let mut lengths = vec![length];
             if !options.offset.trim().is_empty() {
                 lengths.push(&mut options.offset);
+            }
+            if !options.clearance.trim().is_empty() {
+                lengths.push(&mut options.clearance);
             }
             lengths
         }
@@ -401,6 +404,14 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
             if let Some(text) = text {
                 *value = json!(convert(&text));
             }
+        }
+    }
+    // The field's text an edited feature's kept values go with, reworded as the field is.
+    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
+        if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
+            && let Some(text) = value.as_str()
+        {
+            *value = json!(convert(text));
         }
     }
     if let Some(Value::Array(radii)) = extra.get_mut("radii") {

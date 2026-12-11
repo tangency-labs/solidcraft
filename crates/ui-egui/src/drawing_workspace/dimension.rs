@@ -86,9 +86,10 @@ impl Draft {
     }
 
     /// Whether the picks are one outline of part of a cylinder (a fillet's quarter round), which
-    /// measures nothing alone: it waits for a second line to measure to (#27328).
+    /// has no size alone: past its ends it waits for a second line to measure to (#27328). Beside
+    /// it, where it shows its own length (#23177), a preview shows instead.
     fn waits_for_second(&self) -> bool {
-        !self.overall && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
+        !self.overall && self.preview.is_none() && matches!(self.picks.as_slice(), [one] if one.is_part_of_cylinder())
     }
 
     /// Asks for the body's overall size (or the edge's own length) when [`Draft::offers_overall`].
@@ -191,11 +192,11 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 /// `at` is on the sheet, as the picks are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
 pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
-    if picks.iter().any(Picked::is_outline) {
-        return outline_kind(picks);
-    }
     // The picks are all of one view, so of one turn.
     let at = picks.first()?.turn.back(at);
+    if picks.iter().any(Picked::is_outline) {
+        return outline_kind(picks, at);
+    }
     Some(match picks {
         [one] => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
@@ -229,16 +230,20 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     })
 }
 
-/// The `kind` outline picks make. A curved face seen side on is measured by its outline, by the
-/// surface the face lies on ([`Picked::round`]): one of its outline lines, or both, is a
-/// cylinder's Ø, a cone's included angle (#24658) or a sphere's SØ or SR. One outline of only part
-/// of a cylinder (a fillet's quarter round) has no Ø and measures nothing until a second line is
+/// The `kind` outline picks make with the pointer at `at`, on the view's own axes. A curved face
+/// seen side on is measured by its outline, by the surface the face lies on ([`Picked::round`]):
+/// one of its outline lines, or both, is a cylinder's Ø, a cone's included angle (#24658) or a
+/// sphere's SØ or SR. One outline line of a cylinder with the pointer beside it, not past one of
+/// its ends, is its own length (#23177): between the centres of its face's two round edges
+/// ([`Picked::ends`]), a cylinder's height or a rounded corner's length. A cone's line gives its
+/// angle there too: between its rims' centres runs its axis, not the slanted line. Otherwise one outline of only part of a
+/// cylinder (a fillet's quarter round) has no Ø and measures nothing until a second line is
 /// picked (#27328); an outline of any other surface (a torus) is never picked (`no_size` in
 /// [`on_sheet`]). Two outlines of different cylinders, parallel on paper, are the distance across
 /// them, each by the silhouette it is
 /// ([`DrawingOutline::sides`](solidcraft_engine::cmd::DrawingOutline::sides)). An outline with an
 /// edge measures nothing.
-fn outline_kind(picks: &[Picked]) -> Option<Value> {
+fn outline_kind(picks: &[Picked], at: Vec2) -> Option<Value> {
     // A face that couldn't be read goes as a cylinder's, as before the tool read surfaces, so the
     // engine's own reason shows.
     let of_face = |p: &Picked, part_waits: bool| {
@@ -251,7 +256,14 @@ fn outline_kind(picks: &[Picked]) -> Option<Value> {
         }
     };
     match picks {
-        [one] => of_face(one, true),
+        [one] => match (one.ends, one.on_view()) {
+            (Some([a, b]), Shape::Straight([from, to]))
+                if one.round == Some(RoundFace::Cylinder) && cad_geom::sketch::end_passed(from, to, at).is_none() =>
+            {
+                Some(json!({"linear": {"a": one.centre_of(a), "b": one.centre_of(b), "direction": "aligned"}}))
+            }
+            _ => of_face(one, true),
+        },
         // Two outlines of one face: its size, or for part of a cylinder the engine's reason why not.
         [a, b] if a.body == b.body && a.of == b.of && a.path == b.path => of_face(a, false),
         [a, b] => {
@@ -552,6 +564,7 @@ mod tests {
             turn: Turn::default(),
             outline: None,
             round: None,
+            ends: None,
         };
         add(&mut app, &view, json!({"length": {"edge": picked.edge()}})).unwrap();
     }
@@ -573,6 +586,7 @@ mod tests {
             turn: Turn::default(),
             outline: None,
             round: None,
+            ends: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
         for picks in [[pick(bottom, line(0.0)), pick(top, line(10.0))], [pick(rim, Shape::Round(Vec2::new(10.0, 10.0))), pick(bottom, line(0.0))]] {
@@ -615,6 +629,7 @@ mod tests {
             turn: Turn::default(),
             outline: None,
             round: None,
+            ends: None,
         };
         let line = |z: f64| Shape::Straight([Vec2::new(0.0, z), Vec2::new(20.0, z)]);
 
@@ -666,6 +681,7 @@ mod tests {
                 turn: Turn::default(),
                 outline: None,
                 round: None,
+                ends: None,
             },
             Picked {
                 body: "Board".into(),
@@ -676,6 +692,7 @@ mod tests {
                 turn: Turn::default(),
                 outline: None,
                 round: None,
+                ends: None,
             },
         ];
         let _ = occ1;
@@ -718,6 +735,7 @@ mod tests {
             turn: Turn::default(),
             outline: None,
             round: None,
+            ends: None,
         };
 
         let plate_bottom = edge_on(&app, &|p| p.y.abs() < 1e-6 && p.z.abs() < 1e-6);
@@ -864,6 +882,44 @@ mod tests {
             let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
             assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
         }
+    }
+
+    /// One outline line with the pointer beside it gives its own length (#23177): in the Sample
+    /// Plate's front view, the boss's side line its 14 mm height (from the plate's top at z = 8 to
+    /// its own at z = 22), a rounded corner's line the plate's 8 mm thickness. Past the line's end
+    /// they stay as they were: the boss's Ø, and nothing for the corner until a second line.
+    #[test]
+    fn one_outline_beside_it_gives_its_length() {
+        let mut s = solidcraft_engine_app::session();
+        s.run_script(&solidcraft_engine::sample::script()).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        let sheet = app.session.doc.drawings[0].sheets[0].id;
+        // As in `outlines_of_rounded_corners_are_dimensioned_between`: the plate's left end at
+        // x = 160 from y = 139 to 147, the boss's left side at x = 188 from y = 147 to 161.
+        let mut picked = |at: Vec2| {
+            let (picked_view, picked) = pick(&mut app, sheet, at, 1.0, true).unwrap().unwrap_or_else(|| panic!("nothing at {at:?}"));
+            with_outline(&app, picked_view, picked)
+        };
+        let (corner, boss) = (picked(Vec2::new(160.0, 143.0)), picked(Vec2::new(188.0, 155.0)));
+        for (one, beside, want) in [(&corner, Vec2::new(150.0, 143.0), 8.0), (&boss, Vec2::new(178.0, 154.0), 14.0)] {
+            let kind = kind_for(&app, std::slice::from_ref(one), beside).unwrap_or_else(|| panic!("no kind beside {one:?}"));
+            assert!(kind.get("linear").is_some(), "a length: {kind}");
+            let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+            let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+            assert!((value - want).abs() < 1e-6, "got {value}, expected {want}: {kind}");
+        }
+        assert_eq!(kind_for(&app, std::slice::from_ref(&corner), Vec2::new(150.0, 120.0)), None, "past its end, a corner alone measures nothing");
+        let past = kind_for(&app, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
+        assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
+        // A lone corner's line waits for a second line only where it shows no length.
+        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None };
+        assert!(draft.waits_for_second());
+        let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
+        assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");
     }
 
     /// The distance between two outlines is read square to them in a turned view too: the sheet
