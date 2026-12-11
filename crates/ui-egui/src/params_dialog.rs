@@ -2,6 +2,8 @@
 //!
 //! A window over the engine's `parameters.*` commands: Named contains key parameters once,
 //! followed by other named parameters. Dimensions indexes automatic labels by their owner.
+//! Parameters linked from other designs follow, one read-only band per design with its state
+//! and its Update, Relink and Break Link buttons.
 //! The Name heading sorts each band by name
 //! in natural order (#8563). Expressions validate as you type
 //! (`expr.evaluate`) with a live model preview; Enter or leaving the field applies them.
@@ -99,6 +101,8 @@ pub struct ParamsDialog {
     /// (#2723, #28252): listing evaluates every parameter, so it happens when the design or
     /// active document changes, not on view-only updates or every frame.
     listed: Option<((String, u64), Arc<Vec<Row>>)>,
+    /// The linked designs and where each stands against its file, listed with the rows.
+    linked: Arc<Vec<Linked>>,
     /// The add row's live check, by `((document_id, model_revision), unit, expression)`.
     new_check: Option<(((String, u64), String, String), Result<String, String>)>,
     /// Cached `expr.evaluate` results while editing expressions, scoped to
@@ -137,6 +141,12 @@ impl ParamsDialog {
     pub fn banner(&self) -> Option<&str> {
         self.error.as_deref().or(self.new_refused.as_ref().map(|r| r.error.as_str()))
     }
+
+    /// List the parameters and linked designs again on the next frame (a linked file changed).
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn relist(&mut self) {
+        self.listed = None;
+    }
     /// The command the live preview should run (a valid expression being edited).
     pub fn preview_commands(&self) -> Option<Vec<(String, Value)>> {
         let (n, e) = self.preview.as_ref()?;
@@ -157,6 +167,8 @@ struct Row {
     group: String,
     /// The component the row's sketch or feature belongs to; 0 = the top level.
     component: u64,
+    /// For a linked parameter: its linked design's file.
+    design: String,
     favorite: bool,
     measures: String,
     readers: Vec<String>,
@@ -183,6 +195,54 @@ impl Row {
                 .any(|field| field.to_ascii_lowercase().contains(filter))
             || solidcraft_engine::doc::name_words_match(&self.name, filter)
     }
+}
+
+/// A linked design, as the watch's last check found it.
+#[derive(Clone, Debug, Default)]
+struct Linked {
+    /// Its file (as resolved).
+    file: String,
+    /// `up_to_date`, `out_of_date`, `missing`, `unreadable` or `not_allowed`; empty until the
+    /// first check is back.
+    state: String,
+}
+
+impl Linked {
+    fn state_message(&self) -> &'static str {
+        state_message(&self.state)
+    }
+}
+
+/// A linked design's name (its file's name without its extension), shown as its band's title.
+pub(crate) fn design_title(file: &str) -> &str {
+    let name = file.rsplit(['/', '\\']).next().unwrap_or(file);
+    name.rsplit_once('.').map_or(name, |(stem, _)| stem)
+}
+
+/// The message that says what a linked design's state (`parameters.links`) means for the user.
+pub(crate) fn state_message(state: &str) -> &'static str {
+    match state {
+        "up_to_date" => "parameters.link_state_up_to_date",
+        "out_of_date" => "parameters.link_state_out_of_date",
+        "missing" => "parameters.link_state_missing",
+        "not_allowed" => "parameters.link_state_not_allowed",
+        _ => "parameters.link_state_unreadable",
+    }
+}
+
+/// The linked designs with where each stands, from the watch's last check (its own thread reads
+/// the files; the window never does). Until the check has come back a design has no state.
+fn linked(app: &SolveApp) -> Vec<Linked> {
+    let states = &app.linked_watch.states;
+    app.session
+        .doc
+        .linked_designs
+        .iter()
+        .map(|x| match states.iter().find(|s| s.file == x.path) {
+            Some(s) => Linked { file: s.file.clone(), state: s.state.word().to_string() },
+            None => Linked { file: x.path.clone(), state: String::new() },
+        })
+        .collect()
 }
 
 fn rows(app: &mut SolveApp) -> Vec<Row> {
@@ -228,6 +288,7 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
             let component = component_of.get(group.as_str()).copied().unwrap_or(0);
             Row {
                 component,
+                design: s(r, "design"),
                 measures: measures.remove(&name).unwrap_or_else(|| solidcraft_ui_text::tr_label(&s(r, "input")).to_owned()),
                 readers: r.get("used_by").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect(),
                 reader_features: 0,
@@ -671,6 +732,8 @@ struct Sections<'a> {
     users: Vec<&'a Row>,
     /// Model parameters by the sketch or feature that drives them, groups in listing order.
     groups: Vec<(&'a str, Vec<&'a Row>)>,
+    /// Linked parameters by the file of the design they come from, in the design's order of links.
+    linked: Vec<(String, Vec<&'a Row>)>,
 }
 
 /// Split the listed rows into sections and sort each one by name on its own (#8563): a sort
@@ -680,15 +743,17 @@ fn sections<'a>(visible: &[&'a Row], sort: ui_kit::Sort) -> Sections<'a> {
     fn by_name<'o>(r: &'o &Row) -> &'o str {
         &r.name
     }
-    let mut favorites: Vec<_> = visible.iter().copied().filter(|r| r.favorite && redesign::named(r)).collect();
+    // Linked parameters have their own bands, one per linked design.
+    let own = |r: &&Row| r.source != "linked";
+    let mut favorites: Vec<_> = visible.iter().copied().filter(own).filter(|r| r.favorite && redesign::named(r)).collect();
     sort.apply(&mut favorites, by_name);
-    let mut users: Vec<_> = visible.iter().copied().filter(|r| redesign::named(r) && !r.favorite).collect();
+    let mut users: Vec<_> = visible.iter().copied().filter(own).filter(|r| redesign::named(r) && !r.favorite).collect();
     sort.apply(&mut users, by_name);
     // Group once, in listing order, rather than scanning every parameter for each feature on
     // every frame (#2733).
     let mut groups: Vec<(&str, Vec<&Row>)> = Vec::new();
     let mut indices = std::collections::HashMap::new();
-    for r in visible.iter().copied().filter(|r| !redesign::named(r)) {
+    for r in visible.iter().copied().filter(|r| !redesign::named(r) && r.source != "linked") {
         let index = *indices.entry(r.group.as_str()).or_insert_with(|| {
             groups.push((&r.group, Vec::new()));
             groups.len() - 1
@@ -700,7 +765,49 @@ fn sections<'a>(visible: &[&'a Row], sort: ui_kit::Sort) -> Sections<'a> {
     for (_, members) in &mut groups {
         sort.apply(members, by_name);
     }
-    Sections { favorites, users, groups }
+    // The parameters list linked rows design by design, in the order the designs were linked.
+    let mut linked: Vec<(String, Vec<&Row>)> = Vec::new();
+    for r in visible.iter().copied().filter(|r| r.source == "linked") {
+        match linked.iter_mut().find(|(file, _)| *file == r.design) {
+            Some((_, members)) => members.push(r),
+            None => linked.push((r.design.clone(), vec![r])),
+        }
+    }
+    for (_, members) in &mut linked {
+        sort.apply(members, by_name);
+    }
+    Sections { favorites, users, groups, linked }
+}
+
+/// A linked design's state and its Update, Relink and Break Link buttons, above its parameters.
+fn linked_design(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, design: &Linked) {
+    // Anything but up to date needs a look: the values in use are not the file's.
+    if !design.state.is_empty() {
+        let kind = if design.state == "up_to_date" { ui_kit::Text::Hint("link_status") } else { ui_kit::Text::Error("link_status") };
+        ui_kit::text(ui, solidcraft_ui_text::tr(design.state_message()), kind).on_hover_text(&design.file);
+    }
+    ui.horizontal_wrapped(|ui| {
+        let update = ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("parameters.link_update"), "update", true, false)
+            .on_hover_text(solidcraft_ui_text::tr("parameters.link_update_tip"));
+        crate::scenario::publish_handle(&format!("plink:update:{}", design.file), update.rect.center());
+        if update.clicked() {
+            d.error = app.run("parameters.update_links", json!({"design": design.file})).err();
+            // The file may have changed while the design did not: list its state again.
+            d.listed = None;
+        }
+        let relink = ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("parameters.link_relink"), "chain", true, false)
+            .on_hover_text(solidcraft_ui_text::tr("parameters.link_relink_tip"));
+        crate::scenario::publish_handle(&format!("plink:relink:{}", design.file), relink.rect.center());
+        if relink.clicked() {
+            app.pick_open_command("parameters.relink", json!({"design": design.file}), &solidcraft_engine::io::DESIGN_EXTS);
+        }
+        let unlink = ui_kit::icon_label_button(ui, solidcraft_ui_text::tr("parameters.link_break"), "break", true, false)
+            .on_hover_text(solidcraft_ui_text::tr("parameters.link_break_tip"));
+        crate::scenario::publish_handle(&format!("plink:break:{}", design.file), unlink.rect.center());
+        if unlink.clicked() {
+            d.error = app.run("parameters.break_link", json!({"design": design.file})).err();
+        }
+    });
 }
 
 /// Live check of an expression typed for a parameter of this unit: Ok(shown value) or the message.
@@ -1097,6 +1204,10 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
             };
             draw_entries(app, ui, table, d, (&order, &sections.groups), &columns, 0);
         }
+        for (file, members) in &sections.linked {
+            let title = design_title(file).to_owned();
+            band(app, ui, table, d, (&format!("link:{file}"), &title, members), &columns);
+        }
     });
     // The sections now share one horizontal viewport; existing agents may still ask for
     // their original grid's viewport and content width.
@@ -1142,6 +1253,7 @@ fn band_at(
     let section = match salt {
         "fav" => "Favorites",
         "user" => "User Parameters",
+        _ if salt.starts_with("link:") => "Linked Parameters",
         _ => salt.strip_prefix("model:").unwrap_or(label),
     };
     crate::scenario::publish_target(&format!("dialog:section:{section}"), response.rect);
@@ -1151,6 +1263,9 @@ fn band_at(
     }
     if salt == "fav" && rows.is_empty() {
         ui_kit::text(ui, tr!("parameters.redesign.empty_key"), ui_kit::Text::Hint("empty_key"));
+    }
+    if let Some(design) = salt.strip_prefix("link:").and_then(|file| d.linked.iter().find(|x| x.file == file)).cloned() {
+        linked_design(app, ui, d, &design);
     }
     // The band has a namespaced key, while the grid keeps its original agent-facing id.
     let salt = salt.strip_prefix("model:").unwrap_or(salt);
@@ -3982,6 +4097,51 @@ mod tests {
         h.step(&json!({"click": {"handle": "params:sort:user"}})).unwrap();
         h.frames(3);
         assert_eq!(order("user", &users), users, "the third click goes back to the listed order");
+    }
+
+    /// Parameters linked from another design are listed under it, read-only: clicking and typing
+    /// into one changes nothing. Its Update button brings in the file's new values, and Break
+    /// Link keeps them as user parameters.
+    #[test]
+    fn linked_parameters_are_listed_read_only_under_their_design() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-params-dialog-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("standard.solidcraft");
+        let mut standard = solidcraft_engine::Session::default();
+        let csv = "name,unit,expression,comment\nQ_InsHole,mm,8.2 mm,insert hole\nQ_InsLen,mm,9.5 mm,insert length\n";
+        standard.execute("parameters.import", &json!({"text": csv})).unwrap();
+        standard.execute("file.save", &json!({"path": file})).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("parameters.link_design", json!({"path": file, "scope": "all"})).unwrap();
+        let source = h.app.session.doc.linked_designs[0].path.clone();
+        h.step(&json!({"start": "parameters.change"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        assert_eq!(d.linked.iter().map(|x| (design_title(&x.file), x.state.as_str())).collect::<Vec<_>>(), [("standard", "up_to_date")]);
+        // Typing into a linked row edits nothing.
+        h.step(&json!({"click": {"handle": "param:Q_InsHole"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "9"})).unwrap();
+        h.frames(2);
+        assert!(h.app.params.as_ref().unwrap().editing.is_empty());
+        let expr = |h: &crate::scenario::Harness| h.app.session.doc.linked_param("Q_InsHole").map(|(_, p)| p.expr.clone());
+        assert_eq!(expr(&h).as_deref(), Some("8.2 mm"));
+        // The design changes; Update brings its new value in.
+        standard.execute("parameters.change", &json!({"name": "Q_InsHole", "expression": "8.5 mm"})).unwrap();
+        standard.execute("file.save", &json!({"path": file})).unwrap();
+        h.step(&json!({"click": {"handle": format!("plink:update:{source}")}})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.params.as_ref().unwrap().error, None);
+        assert_eq!(expr(&h).as_deref(), Some("8.5 mm"));
+        // Break Link: the values stay, as this design's own.
+        h.step(&json!({"click": {"handle": format!("plink:break:{source}")}})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.linked_designs.is_empty());
+        assert_eq!(h.app.session.doc.param("Q_InsHole").map(|p| p.expr.as_str()), Some("8.5 mm"));
+        assert!(h.app.params.as_ref().unwrap().linked.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A design with hundreds of chained parameters.

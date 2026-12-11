@@ -184,6 +184,7 @@ mod kit_host_tests;
 mod length_input;
 pub mod link_folders_prompt;
 mod linked_source;
+mod linked_watch;
 pub mod links;
 #[cfg(test)]
 mod loft_centerline_dialog_tests;
@@ -1039,6 +1040,11 @@ pub struct SolveApp {
     pub(crate) flange_profile_sketch: Option<bool>,
     /// The Change Parameters window, when open.
     pub params: Option<params_dialog::ParamsDialog>,
+    /// The watch on the open design's linked designs (desktop only).
+    pub linked_watch: linked_watch::LinkedWatch,
+    /// Commands that need the user's attention (by command id), with why: their buttons and
+    /// rows show the shared mark (`ui_kit::attention_mark`).
+    pub attention: std::collections::BTreeMap<&'static str, String>,
     /// The Design Properties window, when open.
     pub design_properties: Option<design_properties::DesignProperties>,
     /// A design file to draw and the drawing file already beside it, while New Drawing File asks
@@ -1575,6 +1581,8 @@ impl SolveApp {
             last_fillet_radius: String::new(),
             flange_profile_sketch: None,
             params: None,
+            linked_watch: Default::default(),
+            attention: Default::default(),
             design_properties: None,
             existing_drawing: None,
             pending_drawing_file: None,
@@ -6364,6 +6372,7 @@ impl SolveApp {
             self.viewport.host_confirm = None;
         }
         issue_report::CadInput::block(self, ui, report_input);
+        linked_watch::step(self, ui.ctx());
         params_dialog::show(self, ui.ctx());
         design_properties::show(self, ui.ctx());
         new_linked::show(self, ui.ctx());

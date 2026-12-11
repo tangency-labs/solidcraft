@@ -439,6 +439,7 @@ impl RibbonGroup {
                     icon: &entry.icon,
                     size: ribbon::ButtonSize { width: ribbon::button_width(ui.painter(), &entry.button_label), min_width: ribbon::BUTTON_MIN_WIDTH },
                     planned: false,
+                    attention: false,
                     enabled: true,
                     pressed: false,
                     exit: false,

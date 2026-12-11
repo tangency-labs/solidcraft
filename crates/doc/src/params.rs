@@ -142,11 +142,15 @@ pub struct ParamRow {
     pub display_value: Option<f64>,
     pub error: Option<String>,
     pub comment: String,
-    /// "user", "sketch" (a dimension), "driven" (a read-only driven dimension) or "feature".
+    /// "user", "sketch" (a dimension), "driven" (a read-only driven dimension), "feature" or
+    /// "linked" (from another design).
     pub source: &'static str,
     /// For feature inputs and driven dimensions: the owning feature or sketch name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feature: Option<String>,
+    /// For linked parameters: the linked design's file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub design: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<&'static str>,
     pub favorite: bool,
@@ -168,10 +172,11 @@ thread_local! {
 }
 
 impl Document {
-    /// Every (name, expression, kind) the expressions can refer to: stored parameters and the
-    /// named feature inputs.
+    /// Every (name, expression, kind) the expressions can refer to: stored parameters, linked
+    /// parameters and the named feature inputs.
     pub fn all_param_exprs(&self) -> Vec<(String, String, Kind)> {
         let mut v: Vec<(String, String, Kind)> = self.params.iter().map(|p| (p.name.clone(), p.expr.clone(), p.kind())).collect();
+        v.extend(self.linked_params_used().into_iter().map(|(_, p)| (p.name.clone(), p.expr.clone(), Kind::from_unit(&p.unit))));
         for f in &self.features {
             for (name, (_, e, k)) in f.param_names.iter().zip(f.kind.inputs()) {
                 if !name.is_empty() {
@@ -397,18 +402,14 @@ impl Document {
         (param_errors, first_error)
     }
 
-    pub(crate) fn name_taken(&self, n: &str) -> bool {
-        self.param(n).is_some()
-            || self.text_param(n).is_some()
-            || self.features.iter().any(|f| f.param_names.iter().any(|x| x == n))
-            || self.is_driven_param(n)
-    }
-
-    /// Every name a parameter, a text parameter or a feature input has (the names `name_taken` refuses), to gather once:
-    /// asking `name_taken` for each candidate searched the whole design once per candidate, quadratic in the named inputs.
+    /// Every name a parameter, a text parameter, a feature input or a linked design's parameter
+    /// has (the names `name_taken` refuses, but driven dimensions), to gather once: asking
+    /// `name_taken` for each candidate searched the whole design once per candidate, quadratic in
+    /// the named inputs.
     fn taken_names(&self) -> impl Iterator<Item = &str> {
         let inputs = self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str));
-        self.params.iter().map(|p| p.name.as_str()).chain(self.text_params.iter().map(|p| p.name.as_str())).chain(inputs)
+        let linked = self.linked_params().map(|(_, p)| p.name.as_str());
+        self.params.iter().map(|p| p.name.as_str()).chain(self.text_params.iter().map(|p| p.name.as_str())).chain(inputs).chain(linked)
     }
 
     /// The first of `base`, `base2`, `base3`, … that no parameter or feature input has.
@@ -422,14 +423,79 @@ impl Document {
     }
 
     /// The first of `base`, `base2`, `base3`, … that names nothing yet: no parameter, text
-    /// parameter, feature input or driven dimension. Suggests a name a person can keep.
+    /// parameter, feature input, driven dimension or linked parameter. Suggests a name a person can keep.
     pub fn free_param_name(&self, base: &str) -> String {
         // One candidate more than there are names, so one of them is free.
-        let names = self.params.len() + self.text_params.len() + self.features.iter().map(|f| f.param_names.len()).sum::<usize>();
+        let names = self.params.len()
+            + self.text_params.len()
+            + self.features.iter().map(|f| f.param_names.len()).sum::<usize>()
+            + self.linked_params().count();
         (1..=names + self.driven_params().len() + 1)
             .map(|n| if n == 1 { base.to_string() } else { format!("{base}{n}") })
             .find(|name| !self.name_taken(name))
             .unwrap_or_else(|| base.to_string())
+    }
+
+    /// Whether a name is in use, by anyone (see [`Document::owner`]).
+    pub(crate) fn name_taken(&self, n: &str) -> bool {
+        self.owner(n).is_some()
+    }
+
+    /// Who a parameter name belongs to: the one answer every edit and every free-name check
+    /// matches on, so a new kind of owner (or a new edit path) can't forget one.
+    pub fn owner(&self, name: &str) -> Option<Owner<'_>> {
+        if let Some(p) = self.param(name) {
+            return Some(if p.model { Owner::Model(p) } else { Owner::User(p) });
+        }
+        if let Some(p) = self.text_param(name) {
+            return Some(Owner::Text(p));
+        }
+        let input = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
+        if let Some((feature, input)) = input {
+            return Some(Owner::Input { feature, input });
+        }
+        if self.is_driven_param(name) {
+            return Some(Owner::Driven);
+        }
+        self.linked_param(name).map(|(design, param)| Owner::Linked { design, param })
+    }
+
+    /// The owner of a parameter that exists and may be changed here. A linked parameter is
+    /// refused: its value belongs to its design.
+    pub fn editable(&self, name: &str) -> Result<Owner<'_>> {
+        match self.owner(name) {
+            None => Err(DocError::Unknown(format!("parameter `{name}`"))),
+            Some(Owner::Linked { design, .. }) => Err(linked_refusal(name, design)),
+            Some(Owner::Driven) => Err(driven_refusal(name)),
+            Some(owner) => Ok(owner),
+        }
+    }
+
+    /// Every linked parameter with the design it comes from.
+    pub fn linked_params(&self) -> impl Iterator<Item = (&crate::LinkedDesign, &crate::LinkedParam)> {
+        self.linked_designs.iter().flat_map(|s| s.params.iter().map(move |p| (s, p)))
+    }
+
+    /// The linked parameters this design uses: the ones whose name it doesn't own itself, and
+    /// for a name two linked designs have, the first one's. That's [`Document::owner`]'s answer,
+    /// so evaluation uses the parameter an edit would change. A design only gets such a clash from
+    /// a merged or hand-made file; opening it says so (`linked_clashes`).
+    pub fn linked_params_used(&self) -> Vec<(&crate::LinkedDesign, &crate::LinkedParam)> {
+        let mut own: BTreeSet<&str> = self.params.iter().map(|p| p.name.as_str()).collect();
+        own.extend(self.text_params.iter().map(|p| p.name.as_str()));
+        own.extend(self.features.iter().flat_map(|f| f.param_names.iter().map(String::as_str)));
+        for f in &self.features {
+            if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+                own.extend(sketch.driven_dimension_params().into_iter().map(String::as_str));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        self.linked_params().filter(|(_, p)| !own.contains(p.name.as_str()) && seen.insert(p.name.as_str())).collect()
+    }
+
+    /// A linked parameter by name, with the design it comes from.
+    pub fn linked_param(&self, name: &str) -> Option<(&crate::LinkedDesign, &crate::LinkedParam)> {
+        self.linked_params().find(|(_, p)| p.name == name)
     }
 
     /// The next free `dN` name.
@@ -503,6 +569,10 @@ impl Document {
                     *taken.entry(name.clone()).or_default() += 1;
                 }
             }
+        }
+        // Linked names are never freed here (only feature names are counted down).
+        for (_, p) in self.linked_params() {
+            *taken.entry(p.name.clone()).or_default() += 1;
         }
         // `next` never goes down. Every `dN` with N below it is taken or in `freed` (the names
         // that surplus names gave back), so the lowest free name is the lowest of `freed`, or else
@@ -634,11 +704,12 @@ impl Document {
     }
 
     pub fn change_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>) -> Result<()> {
-        if self.is_driven_param(name) {
-            return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
-        }
-        let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
-        let Some((i, k)) = hit else { return self.set_param(name, expr_s, unit, comment) };
+        let (i, k) = match self.owner(name) {
+            Some(Owner::Input { feature, input }) => (feature, input),
+            Some(Owner::Linked { design, .. }) => return Err(linked_refusal(name, design)),
+            Some(Owner::Driven) => return Err(driven_refusal(name)),
+            Some(Owner::User(_) | Owner::Model(_) | Owner::Text(_)) | None => return self.set_param(name, expr_s, unit, comment),
+        };
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
@@ -675,6 +746,9 @@ impl Document {
         for (name, expression) in changes {
             if !names.insert(name.clone()) {
                 return Err(DocError::Invalid(format!("duplicate parameter `{name}`")));
+            }
+            if self.text_param(name).is_none() {
+                self.editable(name)?;
             }
             if expression.len() > 4096 || expression.trim().is_empty() {
                 return Err(DocError::Expr("expression is empty or too long".into()));
@@ -825,6 +899,7 @@ impl Document {
                 comment: p.comment.clone(),
                 source: if p.model { "sketch" } else { "user" },
                 feature: None,
+                design: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
                 uses: refs.get(&p.name).cloned().unwrap_or_default(),
@@ -845,11 +920,33 @@ impl Document {
                 comment: self.param_comments.get(&d.name).cloned().unwrap_or_default(),
                 source: "driven",
                 feature: Some(d.feature_name),
+                design: None,
                 input: Some("Driven Dimension"),
                 favorite: self.favorites.contains(&d.name),
                 uses: Vec::new(),
                 used_by: used_by(&d.name),
                 text: None,
+                read_only: true,
+            });
+        }
+        for (s, p) in self.linked_params_used() {
+            rows.push(ParamRow {
+                name: p.name.clone(),
+                expression: p.expr.clone(),
+                unit: p.unit.clone(),
+                value: unified(&p.name),
+                display_value: self.param_display_value(&vals, &p.name).map(expr::round_reported),
+                error: errs.get(&p.name).cloned(),
+                comment: p.comment.clone(),
+                source: "linked",
+                feature: None,
+                design: Some(s.path.clone()),
+                input: None,
+                favorite: self.favorites.contains(&p.name),
+                uses: Vec::new(),
+                used_by: used_by(&p.name),
+                text: None,
+                // Its value belongs to its design: change it there and update the link.
                 read_only: true,
             });
         }
@@ -869,6 +966,7 @@ impl Document {
                     comment: self.param_comments.get(name).cloned().unwrap_or_default(),
                     source: "feature",
                     feature: Some(f.name.clone()),
+                    design: None,
                     input: Some(label),
                     favorite: self.favorites.contains(name),
                     uses: refs.get(name).cloned().unwrap_or_default(),
@@ -907,6 +1005,7 @@ impl Document {
                 comment: p.comment.clone(),
                 source: "user",
                 feature: None,
+                design: None,
                 input: None,
                 favorite: self.favorites.contains(&p.name),
                 uses: text_refs.get(&p.name).cloned().unwrap_or_default(),
@@ -923,6 +1022,11 @@ impl Document {
     pub fn move_user_param(&mut self, name: &str, target: &str, after: bool) -> Result<()> {
         fn user(params: &[crate::Param], n: &str) -> Option<usize> {
             params.iter().position(|p| p.name == n && !p.model)
+        }
+        for n in [name, target] {
+            if let Some(Owner::Linked { design, .. }) = self.owner(n) {
+                return Err(linked_refusal(n, design));
+            }
         }
         let (Some(from), Some(_)) = (user(&self.params, name), user(&self.params, target)) else {
             let missing = if user(&self.params, name).is_none() { name } else { target };
@@ -1076,10 +1180,12 @@ impl Document {
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
-        if self.is_driven_param(name) {
-            return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
-        }
-        let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
+        let hit = match self.owner(name) {
+            Some(Owner::Input { feature, input }) => Some((feature, input)),
+            Some(Owner::Linked { design, .. }) => return Err(linked_refusal(name, design)),
+            Some(Owner::Driven) => return Err(driven_refusal(name)),
+            Some(Owner::User(_) | Owner::Model(_) | Owner::Text(_)) | None => None,
+        };
         if let Some((i, k)) = hit {
             let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let expr_s = self.with_design_unit(expr_s, kind);
@@ -1277,8 +1383,8 @@ struct RuleReads {
 }
 
 impl Document {
-    /// Every parameter with its unit, for evaluation: stored parameters and named feature
-    /// inputs (mm / deg / none by their kind).
+    /// Every parameter with its unit, for evaluation: stored parameters, linked parameters and
+    /// named feature inputs (mm / deg / none by their kind).
     pub fn param_defs(&self) -> Vec<ParamDef> {
         let mut v: Vec<ParamDef> =
             self.params.iter().map(|p| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }).collect();
@@ -1288,6 +1394,7 @@ impl Document {
             .is_some_and(|(k, _)| k == Kind::Length)
             .then(|| self.units.trim())
             .filter(|u| *u != Kind::Length.default_unit());
+        v.extend(self.linked_params_used().into_iter().map(|(_, p)| ParamDef { name: p.name.clone(), expr: p.expr.clone(), unit: p.unit.clone() }));
         for f in &self.features {
             if f.param_names.is_empty() {
                 continue;
@@ -1380,9 +1487,10 @@ impl Document {
     /// A parameter's value in its own unit (e.g. 2 for a 50.8 mm parameter in inches).
     pub fn param_display_value(&self, vals: &BTreeMap<String, Value>, name: &str) -> Option<f64> {
         let v = vals.get(name)?;
-        let unit = match self.param(name) {
-            Some(p) => p.unit.clone(),
-            None => match self.driven_param(name) {
+        let unit = match (self.param(name), self.linked_param(name)) {
+            (Some(p), _) => p.unit.clone(),
+            (None, Some((_, p))) => p.unit.clone(),
+            (None, None) => match self.driven_param(name) {
                 Some(d) => {
                     if d.is_angle {
                         "deg".to_string()
@@ -1603,17 +1711,13 @@ impl Document {
 
     /// Remove a stored parameter; refused while something uses it (the error lists the users).
     pub fn remove_param(&mut self, name: &str) -> Result<()> {
-        if self.text_param(name).is_some() {
-            return self.remove_text_param(name);
+        if matches!(self.owner(name), Some(Owner::Driven)) {
+            return Err(DocError::Invalid(format!("`{name}` is a driven dimension parameter: delete or edit the sketch dimension instead")));
         }
-        if self.param(name).is_none() {
-            if self.is_driven_param(name) {
-                return Err(DocError::Invalid(format!("`{name}` is a driven dimension parameter: delete or edit the sketch dimension instead")));
-            }
-            if self.features.iter().any(|f| f.param_names.iter().any(|n| n == name)) {
-                return Err(DocError::Invalid(format!("`{name}` is a feature's input: delete or edit the feature instead")));
-            }
-            return Err(DocError::Unknown(format!("parameter `{name}`")));
+        match self.editable(name)? {
+            Owner::Text(_) => return self.remove_text_param(name),
+            Owner::Input { .. } => return Err(DocError::Invalid(format!("`{name}` is a feature's input: delete or edit the feature instead"))),
+            Owner::User(_) | Owner::Model(_) | Owner::Linked { .. } | Owner::Driven => {}
         }
         let users = self.param_users(name);
         if !users.is_empty() {
@@ -1665,8 +1769,9 @@ impl Document {
     /// [`Document::rename_param`], renaming the name in expressions with `rename`.
     fn rename_param_with(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<usize> {
         let new = new.trim();
-        if !self.name_taken(old) {
-            return Err(DocError::Unknown(format!("parameter `{old}`")));
+        // A driven dimension parameter keeps its value from its sketch, but its name is ours to change.
+        if !matches!(self.owner(old), Some(Owner::Driven)) {
+            self.editable(old)?;
         }
         if old == new {
             return Ok(0);
@@ -1928,16 +2033,25 @@ impl Document {
         if comment.len() > 4096 {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        if let Some(p) = self.params.iter_mut().find(|p| p.name == name) {
-            p.comment = comment.to_string();
-            return Ok(());
-        }
-        if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
-            p.comment = comment.to_string();
-            return Ok(());
-        }
-        if !self.name_taken(name) {
-            return Err(DocError::Unknown(format!("parameter `{name}`")));
+        // A driven dimension's parameter is read-only, but its comment is this design's own.
+        let owner = match self.owner(name) {
+            Some(Owner::Driven) => Owner::Driven,
+            _ => self.editable(name)?,
+        };
+        match owner {
+            Owner::User(_) | Owner::Model(_) => {
+                if let Some(p) = self.params.iter_mut().find(|p| p.name == name) {
+                    p.comment = comment.to_string();
+                }
+                return Ok(());
+            }
+            Owner::Text(_) => {
+                if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
+                    p.comment = comment.to_string();
+                }
+                return Ok(());
+            }
+            Owner::Input { .. } | Owner::Linked { .. } | Owner::Driven => {}
         }
         if comment.is_empty() {
             self.param_comments.remove(name);
@@ -2055,14 +2169,46 @@ impl Document {
 
     /// Add a user parameter (refused when the name exists).
     pub fn add_user_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>) -> Result<()> {
-        if self.name_taken(name.trim()) {
-            return Err(DocError::Invalid(format!("there is already a parameter `{}`", name.trim())));
+        match self.owner(name.trim()) {
+            None => {}
+            Some(Owner::Linked { design, .. }) => return Err(linked_refusal(name.trim(), design)),
+            Some(Owner::User(_) | Owner::Model(_) | Owner::Text(_) | Owner::Input { .. } | Owner::Driven) => {
+                return Err(DocError::Invalid(format!("there is already a parameter `{}`", name.trim())));
+            }
         }
         if self.params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
         self.set_param(name.trim(), expr_s, unit, comment)
     }
+}
+
+/// Who a parameter name belongs to ([`Document::owner`]).
+#[derive(Clone, Copy, Debug)]
+pub enum Owner<'a> {
+    /// A user parameter.
+    User(&'a crate::Param),
+    /// A sketch dimension's model parameter.
+    Model(&'a crate::Param),
+    /// A text parameter.
+    Text(&'a crate::text_params::TextParam),
+    /// A feature's input: the feature's index in the timeline and the input's among its inputs.
+    Input { feature: usize, input: usize },
+    /// A linked design's parameter: read-only here.
+    Linked { design: &'a crate::LinkedDesign, param: &'a crate::LinkedParam },
+    /// A named driven sketch dimension (#14426): read-only, its sketch measures it.
+    Driven,
+}
+
+/// The refusal of an edit to a driven dimension's parameter.
+pub(crate) fn driven_refusal(name: &str) -> DocError {
+    DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited"))
+}
+
+/// The refusal of an edit to a linked parameter, naming the design it comes from.
+pub(crate) fn linked_refusal(name: &str, design: &crate::LinkedDesign) -> DocError {
+    let file = design.path.rsplit(['/', '\\']).next().unwrap_or(&design.path);
+    DocError::Invalid(format!("`{name}` comes from the linked design `{file}`: change it there and update the parameter links, or break the link"))
 }
 
 /// Split records or fields only outside quotes. A doubled quote toggles twice
@@ -2466,6 +2612,7 @@ pub(crate) mod param_rows_tests {
                 comment: p.comment.clone(),
                 source: if p.model { "sketch" } else { "user" },
                 feature: None,
+                design: None,
                 input: None,
                 favorite: doc.favorites.contains(&p.name),
                 uses: refs.get(&p.name).cloned().unwrap_or_default(),
@@ -2489,6 +2636,7 @@ pub(crate) mod param_rows_tests {
                     comment: doc.param_comments.get(name).cloned().unwrap_or_default(),
                     source: "feature",
                     feature: Some(f.name.clone()),
+                    design: None,
                     input: Some(label),
                     favorite: doc.favorites.contains(name),
                     uses: refs.get(name).cloned().unwrap_or_default(),
@@ -2522,6 +2670,7 @@ pub(crate) mod param_rows_tests {
                 comment: p.comment.clone(),
                 source: "user",
                 feature: None,
+                design: None,
                 input: None,
                 favorite: doc.favorites.contains(&p.name),
                 uses: Vec::new(),

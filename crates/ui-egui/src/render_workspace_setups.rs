@@ -506,6 +506,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         gears,
         links,
         linked_bodies_left_out,
+        linked_designs,
         configs,
         favorites,
         canvases,
