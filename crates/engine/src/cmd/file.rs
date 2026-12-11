@@ -2388,7 +2388,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let path = path_arg(p, "doc.open")?;
     if solidcraft_io::is_zip_path(path) {
-        let bytes = solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize)?;
+        let bytes = solidcraft_io::vfs::read(path, solidcraft_io::open_zip::MAX_TOTAL_BYTES as usize).map_err(|e| bad("doc.open", &e.to_string()))?;
         let entries = solidcraft_io::open_zip::read(&bytes).map_err(|e| bad("doc.open", &e))?;
         let selected = match p.get("entry") {
             Some(Value::String(name)) => entries.iter().find(|entry| entry.name == *name).ok_or_else(|| bad("doc.open", "Zip entry not found"))?,
