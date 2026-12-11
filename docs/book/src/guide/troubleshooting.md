@@ -141,10 +141,18 @@ Things to try:
 - In a virtual machine, turn on 3D acceleration. Over Remote Desktop, try it on the machine itself.
 - Run `solidcraft --crash-log` to list recent crash reports, and attach the newest one to an
   issue.
-- On an Intel Mac (Intel Iris graphics, macOS 12), "Parent device is lost" at start comes from
-  the Metal compiler refusing wgpu's indirect-call validation shader. SolidCraft leaves that
-  validation off on Intel Macs. To change it, set `WGPU_VALIDATION_INDIRECT_CALL=1` (on) or `0`
-  (off) before starting; a value you set is always kept.
+- On an Intel Mac, "Parent device is lost" at start can come from the Metal compiler failing on
+  wgpu's indirect-call validation shader (reported with Intel Iris graphics on macOS 12, and Intel
+  HD Graphics 5000 on macOS 11). SolidCraft 0.51 turned that validation off on Intel Macs by itself;
+  0.52.0 and later don't, so turn it off yourself by starting SolidCraft from Terminal:
+
+  ```sh
+  WGPU_VALIDATION_INDIRECT_CALL=0 SOLIDCRAFT_GPU_PROBE=always /Applications/SolidCraft.app/Contents/MacOS/SolidCraft
+  ```
+
+  `SOLIDCRAFT_GPU_PROBE=always` tests the graphics driver again instead of using a failed result
+  kept from an earlier launch. Opening SolidCraft from Finder or the Dock doesn't pass these
+  settings on, so use the command each time.
 
 ## "There was no valid format for the surface at all" on a 10-bit Linux display
 
