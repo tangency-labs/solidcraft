@@ -5118,3 +5118,34 @@ fn spline_arc_seam_join_tongue_builds_one_solid() {
         "volume conservation failed: join={v_joined} intersect={v_int} wall={v_wall} tongue={v_tongue}"
     );
 }
+
+/// Refs #12785: refilling a hex pocket must preserve a side hole ending at its corner.
+/// The hole ends at x=-r, outside the hex except for its corner. After filling,
+/// volume is just the block less the cylinder of length 50.145-r.
+#[test]
+fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
+    let r = 6.3685;
+    let points: Vec<[f64; 2]> = (0..6)
+        .map(|i| {
+            let angle = f64::from(i) * std::f64::consts::PI / 3.0;
+            [r * angle.det_cos(), r * angle.det_sin()]
+        })
+        .collect();
+    let mut s = crate::session();
+    s.run_script(&json!({"commands": [
+        {"command": "solid.box", "params": {"length": 100.29, "width": 32, "height": 10, "corner": [-50.145, -16, 0]}},
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.line", "params": {"points": points, "closed": true}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": 2, "distance": 10, "operation": "cut"}},
+        {"command": "solid.cylinder", "params": {"radius": 1.25, "height": 50.145-r, "base": [-50.145, 0, 5], "axis": "X", "operation": "cut"}},
+        {"command": "solid.extrude", "params": {"sketch": 2, "distance": 10, "operation": "join", "exact_regions": true}}
+    ]}))
+    .unwrap();
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.len(), 1);
+    assert!(bodies[0].body.validity().is_empty(), "{:?}", bodies[0].body.validity());
+    let want = 100.29 * 32.0 * 10.0 - std::f64::consts::PI * 1.25 * 1.25 * (50.145 - r);
+    let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
