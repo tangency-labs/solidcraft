@@ -328,10 +328,31 @@ fn bring_sheet_rules(
     feats: &[Feature],
     features: &BTreeMap<u64, u64>,
     parameters: &BTreeMap<String, String>,
+    generated: &BTreeSet<&str>,
 ) -> Result<()> {
+    // A rule name the target's own features hold is taken, though its rule may be gone: they
+    // read the default until a rule has that name again.
+    let held: BTreeSet<String> = scratch
+        .doc
+        .features
+        .iter()
+        .filter(|f| !features.values().any(|id| *id == f.id))
+        .filter_map(|f| sheet_rule_pick(&f.kind)?.clone())
+        .chain(scratch.doc.sheet.active.clone())
+        .collect();
     for old in feats {
         let Some(pick) = sheet_rule_pick(&old.kind) else { continue };
         let mut rule = source.sheet_rule(pick.as_deref());
+        // The user parameters it reads have come along; another feature's parameter has not,
+        // and a parameter of that name here is a different one.
+        for (field, expr, _) in rule.fields() {
+            let outside = solidcraft_doc::sheet::rule_references(field, expr)
+                .into_iter()
+                .find(|name| !parameters.contains_key(name) && generated.contains(name.as_str()));
+            if let Some(name) = outside {
+                return Err(bad(CMD, format!("the sheet metal rule {} reads {name}, a parameter of a feature that isn't copied", rule.name)));
+            }
+        }
         for (field, expr) in rule.fields_mut() {
             let mut map = parameters.clone();
             if field != "thickness" {
@@ -363,8 +384,9 @@ fn bring_sheet_rules(
                 if doc.sheet.rules.is_empty() {
                     doc.sheet.rules.push(solidcraft_doc::sheet::SheetRule::steel());
                 }
-                if doc.sheet.rules.iter().any(|r| r.name == rule.name) {
-                    rule.name = solidcraft_doc::copy_name(&rule.name, |name| doc.sheet.rules.iter().any(|r| r.name == name));
+                let taken = |name: &str| held.contains(name) || doc.sheet.rules.iter().any(|r| r.name == name);
+                if taken(&rule.name) {
+                    rule.name = solidcraft_doc::copy_name(&rule.name, taken);
                 }
                 let name = rule.name.clone();
                 doc.sheet.rules.push(rule);
@@ -959,7 +981,7 @@ fn build_to(
         }
     }
     if origin.other_design {
-        bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters)?;
+        bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters, &generated_parameters)?;
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.

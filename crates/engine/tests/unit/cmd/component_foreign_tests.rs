@@ -345,4 +345,30 @@ fn a_sheet_metal_part_brings_its_rule_from_another_design() {
     pasted(&mut s);
     pasted(&mut s);
     assert_eq!(s.doc.sheet.rules.len(), 2);
+
+    // A part here still names a deleted rule: the pasted one does not take its name.
+    let mut s = design("Deleted");
+    let (own, _) = created(&mut s, "Own");
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "3 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Plate", "rule": "Thick"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "delete": true}));
+    let before = volume(&mut s, own);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    pasted(&mut s);
+    assert!((volume(&mut s, own) - before).abs() < 1e-6);
+
+    // A rule that reads a parameter of a feature left behind is refused by name.
+    run(&mut source, "component.create", json!({"name": "Block"}));
+    run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 2}));
+    let outside = source.doc.features.last().unwrap().param_names[0].clone();
+    run(&mut source, "component.activate", json!({"component": 0}));
+    run(&mut source, "sheet.manage_rules", json!({"name": "Thick", "bend_radius": outside}));
+    let mut s = design("Outside");
+    s.foreign_copy = copied(&source, vec![at]);
+    let refused = s.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains(&format!("reads {outside}")), "{refused}");
 }
