@@ -146,6 +146,16 @@ Things to try:
   validation off on Intel Macs. To change it, set `WGPU_VALIDATION_INDIRECT_CALL=1` (on) or `0`
   (off) before starting; a value you set is always kept.
 
+## "There was no valid format for the surface at all" on a 10-bit Linux display
+
+Some Linux displays set to 10-bit colour offer Vulkan only one surface format,
+`A2R10G10B10_UNORM_PACK32`. wgpu 30, the graphics library SolidCraft uses, knows the other
+10-bit order (`A2B10G10R10`) but not this one, so it finds no format to draw in and SolidCraft
+can't open its window.
+
+Set the display to 8-bit colour, then start SolidCraft again. To check which formats your display
+offers, run `vulkaninfo` and look for the `SurfaceFormat` entries.
+
 ## The desktop stutters or freezes while SolidCraft builds bodies
 
 Some graphics drivers hang on the shader SolidCraft uses to build bodies on the GPU, and the
