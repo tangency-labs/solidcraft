@@ -744,9 +744,14 @@ impl ModelBody {
     /// the exact record). The kernel names them by the record's edge indices, which are the
     /// display edges'. Just `edge` for a mesh body, a seam or an edge the body does not have.
     /// Read from [`ModelBody::running_on`]'s table, worked out once for the geometry, so hovering
-    /// edge after edge does not read the record each time (#7961).
+    /// edge after edge does not read the record each time (#7961). When `body` was replaced
+    /// after the table was kept for the old geometry, the one edge is walked as before instead
+    /// of building a whole table that could not be kept.
     pub fn whole_edge(&self, edge: usize) -> Vec<usize> {
-        self.running_on().whole_edge(edge)
+        match self.running_on.get() {
+            Some((body, _)) if !placed_mesh::same_triangles(body, &self.body) => kernel::whole_edge(&self.body, edge),
+            _ => self.running_on().whole_edge(edge),
+        }
     }
 
     /// The display edges a path, rail or boundary pick of display edge `edge` stands for with
