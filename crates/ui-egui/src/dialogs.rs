@@ -3094,10 +3094,20 @@ impl Dialog {
         }
         let Some(input) = self.inputs.first_mut() else { return false };
         if sections {
-            // A plain click keeps a sketch already in, as a feature clicked into a list does.
+            // A plain click keeps a sketch already in, as a feature clicked into a list does, and
+            // what it still lacks goes beside its last pick: the loft makes one section of
+            // neighbouring picks of a sketch, and a later return to it another.
+            let mut at = input.items.iter().rposition(|x| matches!(x, Sel::Profile { sketch, .. } if *sketch == id)).map(|i| i + 1);
             for profile in profiles {
-                if !input.items.contains(&profile) {
-                    input.items.push(profile);
+                if input.items.contains(&profile) {
+                    continue;
+                }
+                match at {
+                    Some(i) => {
+                        input.items.insert(i, profile);
+                        at = Some(i + 1);
+                    }
+                    None => input.items.push(profile),
                 }
             }
         } else {
