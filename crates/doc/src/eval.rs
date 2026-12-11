@@ -1639,6 +1639,12 @@ impl ModelState {
         self.tab_slots.get(&feature)
     }
 
+    /// What Endplate Connector `feature` found of its mating faces, as it placed its plates and
+    /// before it cut anything: its kinds and check lines; none without a Mating Surface.
+    pub fn mating_report(&self, feature: u64) -> Option<&crate::end_plate_mating::MatingReport> {
+        self.mating.get(&feature).map(|r| &**r)
+    }
+
     /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
     /// for an Endplate Connector, the body-name slots it left empty
     /// ([`crate::Feature::body_name_slots_left_out`]).
@@ -1777,6 +1783,8 @@ pub struct ModelState {
     pub(crate) dogbones: BTreeMap<u64, crate::dogbone::DogboneReport>,
     /// What each Tab and Slot did (by feature id), for its result.
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
+    /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
+    pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
@@ -1969,6 +1977,7 @@ impl ModelState {
             cut_splits,
             dogbones,
             tab_slots,
+            mating,
             grown,
         } = self;
         ModelState {
@@ -2001,6 +2010,7 @@ impl ModelState {
             cut_splits: cut_splits.clone(),
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
+            mating: mating.clone(),
             grown: grown.clone(),
         }
     }
@@ -6686,6 +6696,8 @@ struct ModelChange {
     grown: Option<GrownFaces>,
     /// A Tab and Slot's joints and tool faces.
     tab_slot: Option<tab_slot::TabSlotReport>,
+    /// An Endplate Connector's mating faces.
+    mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
     pattern_body_layout: Option<PatternBodyLayout>,
@@ -7117,6 +7129,7 @@ impl ModelState {
             && others_same(&self.cut_splits, &before.cut_splits, feature)
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
+            && others_same(&self.mating, &before.mating, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
@@ -7187,6 +7200,7 @@ impl ModelState {
             cut_split: self.cut_splits.get(&feature).cloned(),
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
+            mating: self.mating.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
@@ -7336,6 +7350,10 @@ impl ModelState {
         next.tab_slots.remove(&feature);
         if let Some(r) = &change.tab_slot {
             next.tab_slots.insert(feature, r.clone());
+        }
+        next.mating.remove(&feature);
+        if let Some(r) = &change.mating {
+            next.mating.insert(feature, r.clone());
         }
         next.pattern_left_out.remove(&feature);
         if let Some(l) = &change.pattern_left_out {

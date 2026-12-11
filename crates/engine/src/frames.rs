@@ -30,6 +30,16 @@ enum K {
     Make,
     /// A list of such points (an Emboss's more target faces, picked in the frame its `face` is).
     Makes,
+    /// A point on a sheet, or a list of them, that the feature reads in its own component's frame
+    /// and takes into its sheet's component itself, as the design places the two (a fold's or a
+    /// jog's line and fixed point, `relative_transform` in the doc): into the frame of the body
+    /// under it, where it is shown, then from that body's component into the active one as the
+    /// design places them, so a placement not captured yet or a pose counts once.
+    SheetPoints,
+    /// A direction the feature reads in its own component's frame and turns into the frame of
+    /// the body it works on itself: turned with the active component's frame, not with the
+    /// command's first pick as `Dir`. Split Face's sweep along 3D curves.
+    ActiveDir,
     /// A direction: turned with the command's frame.
     Dir,
     /// A primitive's axis: a direction as `Dir` (including X, Y or Z by name, #21098), or
@@ -144,6 +154,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // The point a scale grows about, in the frame of the bodies it scales, as a move's pivot.
         "solid.scale" => &[("origin", Moved), ("bodies", Body)],
         "solid.offset_face" | "solid.shell" | "face.delete" => &[("faces", Picks), ("body", Body)],
+        // Split Face finds its faces and its tool face where they are shown, and its plane in the
+        // frame of the faces picked. The sketch it may split with is read in the sketch's own
+        // component.
+        "solid.split_face" => &[("faces", Picks), ("plane", Plane), ("tool", Picks), ("direction", ActiveDir), ("body", Body)],
         TRANSFORM_FACE => &[("face", Pick), ("body", Body), ("translate", Delta), ("axis", Dir), ("origin", Moved)],
         "solid.thread" => &[("face", Pick), ("faces", Picks), ("from", Plane), ("up_to", Plane)],
         "shaft_spline.insert" => &[("shaft_face", Pick), ("shaft_start", Pick), ("bore_face", Pick), ("bore_start", Pick)],
@@ -174,7 +188,12 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "sheet.recognize" => &[("face", Pick), ("skip", Picks), ("bends", Picks), ("body", Body)],
         "sheet.measure_body" => &[("face", Pick), ("body", Body)],
         "sheet.flange" | "sheet.hem" => &[("edges", Picks), ("body", Body)],
-        "sheet.fold" | "sheet.jog" => &[("points", Picks), ("fixed", Pick), ("body", Body)],
+        // A fold's line and fixed point are read in the fold's own component, which takes them
+        // into its sheet's frame itself (as it does a sketch line): left in the sheet's frame
+        // here, a fold made with the root active would be moved twice.
+        "sheet.fold" | "sheet.jog" => &[("points", SheetPoints), ("fixed", SheetPoints), ("body", Body)],
+        // The panel that stays is found on the sheet as it is stored.
+        "sheet.unfold" => &[("fixed", Pick), ("body", Body)],
         "sheet.path_flange" => &[("edge", Pick), ("body", Body)],
         "sheet.perforate" | "sheet.tab" | "sheet.bead" => &[("body", Body)],
         "solid.cell_grid" => &[("anchor", Make), ("targets", Body), ("participants", Body)],
@@ -442,6 +461,42 @@ impl Mapper<'_> {
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
         self.local_point(&m, p)
+    }
+
+    /// [`K::SheetPoints`]: one point, or each point of a list.
+    fn sheet_points(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        match v.as_array() {
+            Some(items) if items.iter().any(|x| x.is_array() || x.is_object()) => {
+                Some(Value::Array(items.iter().map(|x| self.sheet_point(x, body).unwrap_or_else(|| x.clone())).collect()))
+            }
+            _ => self.sheet_point(v, body),
+        }
+    }
+
+    /// A point on a sheet where it is shown, in the active component's frame as the design places
+    /// the sheet's component (see [`K::SheetPoints`]). Off every body: into the active component's
+    /// frame, as `Make`.
+    fn sheet_point(&mut self, v: &Value, body: Option<&str>) -> Option<Value> {
+        let p = crate::params::vec3(v)?;
+        let Some((shown, names)) = frame_at(self.s, self.world, &self.f, p, body, None) else { return self.make(v) };
+        let state = self.s.model.state();
+        let Some(component) = names.first().and_then(|n| state.body(n)).map(|b| self.s.doc.model_body_component(b)) else {
+            return self.make(v);
+        };
+        let doc = &self.s.doc;
+        let into_active = mat_inverse(&doc.component_transform(self.s.active_component))?;
+        let m = solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&into_active, &doc.component_transform(component)), &mat_inverse(&shown)?);
+        if is_identity(&m) {
+            return None;
+        }
+        self.changed = true;
+        Some(pt(apply_point(&m, p)))
+    }
+
+    /// [`K::ActiveDir`]: a direction turned with the active component's frame.
+    fn active_dir(&mut self, v: &Value) -> Option<Value> {
+        let frame = self.f.active;
+        self.local_dir(&frame, v)
     }
 
     /// A new box, given along the world axes (its corner or centre, its length along X, width
@@ -1808,6 +1863,8 @@ fn map_local_with_input(
                 Make if box_done => None,
                 Make => m.make(v),
                 Makes => v.as_array().map(|a| Value::Array(a.iter().map(|p| m.make(p).unwrap_or_else(|| p.clone())).collect())),
+                SheetPoints => m.sheet_points(v, body.as_deref()),
+                ActiveDir => m.active_dir(v),
                 Dir => m.dir(v),
                 // An axis holding expressions (#18822), as `[x, y, z]` or `{x, y, z}`, turns with
                 // the frame and stays expressions; an axis named X, Y or Z turns like the unit
