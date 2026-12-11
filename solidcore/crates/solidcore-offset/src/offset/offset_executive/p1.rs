@@ -2752,7 +2752,7 @@ impl OffsetExecutive {
                     Ok(stitched.produces_a_solid)
                 }
             };
-            let solid = match notifications {
+            let solid = match notifications.as_deref_mut() {
                 Some(n) => {
                     let key_of = n.result_key_of;
                     let curve_ref = n.result_curve_ref;
@@ -2791,6 +2791,13 @@ impl OffsetExecutive {
                 );
                 result.set_editing_enabled(old);
                 r?;
+            }
+            if let Some(n) = notifications {
+                super::attributes::write_back_attributes(
+                    &mut result,
+                    n.result_key_of,
+                    n.attributes,
+                )?;
             }
             return Ok(result);
         }
