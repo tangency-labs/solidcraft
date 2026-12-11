@@ -2344,34 +2344,31 @@ fn distribute_wires(
     Ok(())
 }
 
-/// Fallback step off a shell point when `ray_fire` hits the target shell at its start
-/// (`TopologyFailure::RayHitsAtStart`): strictly past `ray_fire`'s start-hit guard
-/// `EFF_ZERO * (1 + |p|)` and at least the B-rep's zone tolerance, without scaling
-/// `EFF_ZERO_SQRT` by the world-coordinate magnitude `|p|` (which far from the origin
-/// steps straight through thin walls into the outer region).
-fn nest_ray_nudge(point: Point3, brep_zone_tol: f64) -> f64 {
-    let start_floor = EFF_ZERO * (1.0 + point.max_dimension());
-    brep_zone_tol.max(16.0 * start_floor)
+/// Bounding-box cull margin around a shell classification point: covers the B-rep's zone
+/// tolerance and coordinate-scale floating-point rounding without growing with
+/// `EFF_ZERO_SQRT * |p|` far from the origin.
+fn nest_cull_margin(point: Point3, brep_zone_tol: f64) -> f64 {
+    brep_zone_tol * 4.0 + 16.0 * EFF_ZERO * (1.0 + point.max_dimension())
 }
 
-/// Fires a nesting ray from `point` along `ray`, retrying once from `point + ray * nudge`
-/// only when `ray_fire` reports [`TopologyFailure::RayHitsAtStart`].
+/// Fires a nesting ray from the exact unshifted `point` along `ray`. If `ray_fire` reports
+/// [`TopologyFailure::RayHitsAtStart`], retries once from the same unshifted `point` along
+/// `-ray` so the start point never steps past a face excluded by the start-hit guard; if
+/// `-ray` also hits at the start, returns the error.
 fn fire_nest_ray(
-    point: Point3,
     ray: Vec3,
     brep_zone_tol: f64,
-    mut fire: impl FnMut(Point3, ShellRayState<CacheObject>) -> ShellRayAttempt<CacheObject>,
+    mut fire: impl FnMut(Vec3, ShellRayState<CacheObject>) -> ShellRayAttempt<CacheObject>,
 ) -> Result<Option<RegionId>> {
     let make_state = || ShellRayState {
         region: None,
         classification: PointClassification::<CacheObject>::new(brep_zone_tol),
     };
-    let attempt = fire(point, make_state());
+    let attempt = fire(ray, make_state());
     match attempt.status {
         Ok(()) => Ok(attempt.state.region),
         Err(ref e) if e.topology_failure() == Some(&TopologyFailure::RayHitsAtStart) => {
-            let nudge = nest_ray_nudge(point, brep_zone_tol);
-            let retry = fire(point + ray * nudge, make_state());
+            let retry = fire(-ray, make_state());
             retry.status?;
             Ok(retry.state.region)
         }
@@ -2419,18 +2416,17 @@ fn nest_shells(
         // Classify the point against InnerShell.
         // A point strictly outside the closed inner shell's bounding box lies in the outer
         // (`rays.other`) region; skip building `Shape` and firing a ray when it is culled.
-        let nudge = nest_ray_nudge(point, brep_zone_tol);
-        let cull_margin = nudge * 4.0 + EFF_ZERO * (1.0 + point.max_dimension());
+        let cull_margin = nest_cull_margin(point, brep_zone_tol);
         let found = if let Some(target) = target.as_mut() {
             if target.may_contain(point, cull_margin) {
-                let hit = fire_nest_ray(point, ray, brep_zone_tol, |start, state| {
+                let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
                     fire_at_inner_target(
                         k,
                         brep,
                         query,
                         split,
                         target,
-                        (start, ray, brep_zone_tol),
+                        (point, dir, brep_zone_tol),
                         state,
                     )
                 })?;
@@ -2445,14 +2441,14 @@ fn nest_shells(
                 split_link(brep.shell(rays.other)?.region)?
             }
         } else {
-            let hit = fire_nest_ray(point, ray, brep_zone_tol, |start, state| {
+            let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
                 fire_at_inner_shell(
                     k,
                     brep,
                     query,
                     split,
                     rays,
-                    (start, ray, brep_zone_tol),
+                    (point, dir, brep_zone_tol),
                     state,
                 )
             })?;
@@ -2604,8 +2600,7 @@ pub(crate) fn nest_closed_shells_as_cavities(
         }
         for (i, &(_, _, outer)) in solids.iter().enumerate() {
             let point = shell_point(k, brep, outer)?;
-            let nudge = nest_ray_nudge(point, brep_zone_tol);
-            let cull_margin = nudge * 4.0 + EFF_ZERO * (1.0 + point.max_dimension());
+            let cull_margin = nest_cull_margin(point, brep_zone_tol);
             let mut inside = Vec::new();
             for (j, &(region, _, _)) in solids.iter().enumerate() {
                 if i == j {
@@ -2617,7 +2612,7 @@ pub(crate) fn nest_closed_shells_as_cavities(
                 if !target.may_contain(point, cull_margin) {
                     continue;
                 }
-                let hit = fire_nest_ray(point, ray, brep_zone_tol, |start, state| {
+                let hit = fire_nest_ray(ray, brep_zone_tol, |dir, state| {
                     let editing = brep.editing_enabled();
                     brep.set_editing_enabled(false);
                     let attempt = target.ray_fire(
@@ -2625,8 +2620,8 @@ pub(crate) fn nest_closed_shells_as_cavities(
                         brep,
                         &query,
                         ShellRayInput {
-                            start,
-                            direction: ray,
+                            start: point,
+                            direction: dir,
                             zone_tolerance: brep_zone_tol,
                             sphere_bound: Some(brep_radius),
                             state,
@@ -3140,22 +3135,22 @@ mod tests {
     }
 
     #[test]
-    fn nest_ray_keeps_start_point_and_retries_only_on_start_hit() {
+    fn nest_ray_keeps_start_point_and_retries_opposite_only_on_start_hit() {
         let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
         let ray = Vec3::new(1.0, 1.0, 1.0).unitize().unwrap();
         let zone_tol = 1e-6;
         let expected_region = RegionId::from_index(2);
 
-        // Far from the origin, the fallback nudge stays near the tolerance scale instead of
+        // Far from the origin, the bbox cull margin stays near the tolerance scale instead of
         // growing with EFF_ZERO_SQRT * |far| (~0.2 mm).
-        let nudge = nest_ray_nudge(far, zone_tol);
-        assert!(nudge > EFF_ZERO * (1.0 + far.max_dimension()));
-        assert!(nudge < 1e-4, "nudge {nudge} too large far from origin");
+        let margin = nest_cull_margin(far, zone_tol);
+        assert!(margin > EFF_ZERO * (1.0 + far.max_dimension()));
+        assert!(margin < 1e-4, "margin {margin} too large far from origin");
 
-        // Normal case: fires from the exact shell point without shifting it.
-        let mut starts = Vec::new();
-        let got = fire_nest_ray(far, ray, zone_tol, |start, mut state| {
-            starts.push(start);
+        // Normal case: fires once along `ray` without retrying.
+        let mut dirs = Vec::new();
+        let got = fire_nest_ray(ray, zone_tol, |dir, mut state| {
+            dirs.push(dir);
             state.region = Some(expected_region);
             ShellRayAttempt {
                 status: Ok(()),
@@ -3164,14 +3159,14 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, Some(expected_region));
-        assert_eq!(starts, vec![far]);
+        assert_eq!(dirs, vec![ray]);
 
-        // Start-hit fallback: retries once from far + ray * nudge when the first fire hits
-        // the target shell at its start.
-        let mut retry_starts = Vec::new();
-        let got = fire_nest_ray(far, ray, zone_tol, |start, mut state| {
-            retry_starts.push(start);
-            if retry_starts.len() == 1 {
+        // Start-hit fallback: retries once along `-ray` (same unshifted start point) when the
+        // first fire hits the target shell at its start.
+        let mut retry_dirs = Vec::new();
+        let got = fire_nest_ray(ray, zone_tol, |dir, mut state| {
+            retry_dirs.push(dir);
+            if retry_dirs.len() == 1 {
                 ShellRayAttempt {
                     status: Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart)),
                     state,
@@ -3186,9 +3181,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, Some(expected_region));
-        assert_eq!(retry_starts.len(), 2);
-        assert_eq!(retry_starts[0], far);
-        // At |far| = 2e5, f64 ULP is ~2.9e-11, so check within 1e-9.
-        assert!((retry_starts[1].distance(far) - nudge).abs() < 1e-9);
+        assert_eq!(retry_dirs, vec![ray, -ray]);
+
+        // Both directions hit at start: refuses instead of stepping through the face.
+        let err = fire_nest_ray(ray, zone_tol, |_dir, state| ShellRayAttempt {
+            status: Err(SolidError::topology(OP, TopologyFailure::RayHitsAtStart)),
+            state,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err.topology_failure(),
+            Some(&TopologyFailure::RayHitsAtStart)
+        );
     }
 }
