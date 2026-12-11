@@ -44,13 +44,20 @@ pub fn segment_meets_box(a: Vec2, b: Vec2, min: Vec2, max: Vec2) -> bool {
         return true;
     }
     let corners = [min, Vec2::new(max.x, min.y), max, Vec2::new(min.x, max.y)];
-    corners.iter().zip(corners.iter().cycle().skip(1)).any(|(c, d)| segments_meet(a, b, *c, *d))
+    corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .any(|(c, d)| segments_meet(a, b, *c, *d))
 }
 
 /// The length of the polyline through `points` (0 for fewer than two).
 #[must_use]
 pub fn polyline_length(points: &[Vec2]) -> f64 {
-    points.iter().zip(points.iter().skip(1)).map(|(p, q)| (*q - *p).length()).sum()
+    points
+        .iter()
+        .zip(points.iter().skip(1))
+        .map(|(p, q)| (*q - *p).length())
+        .sum()
 }
 
 /// Whether the labels centred at `a` and `b` stand in a row or a column: their centres within
