@@ -243,6 +243,15 @@ fn a_saved_direction_is_kept_until_unticked() {
     );
     assert!(d.inputs[2].items.is_empty());
     assert!(h.widget("Keep the saved direction").is_some());
+    // A direction picked is used, and the saved one's rows stay where they were (a pick changes
+    // only its own value); cleared again, the saved direction is used.
+    h.app.dialog.as_mut().unwrap().inputs[2].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    h.frames(2);
+    assert!(h.widget("Keep the saved direction").is_some(), "the saved direction's rows stay with a pick");
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    // An edit sends the split's own parameters inside `params`.
+    assert_eq!(p["params"]["direction"], json!([0.0, 0.0, 1.0]), "{p}");
+    h.app.dialog.as_mut().unwrap().inputs[2].items.clear();
     ok(&mut h);
     assert_eq!(kind(&h, "Slanted"), made, "kept as saved");
 
@@ -302,6 +311,21 @@ fn the_dialog_refuses_tools_it_cannot_send() {
     assert!(p.get("wires").is_none(), "{p}");
 }
 
+/// A 3D curve saved in a split but since deleted from its sketch (Edit Feature still picks it) is
+/// refused, alone or with curves that are still there: the split never falls back to the sketch's
+/// planar curves.
+#[test]
+fn a_curve_no_longer_in_its_sketch_is_refused() {
+    let mut h = Harness::new();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(30.0), ("sketch.line", json!({"points": [[0, -5], [40, -5]]}))]);
+    let [line] = wires.as_slice() else { panic!("{wires:?}") };
+    let gone = wire(sketch, "gone");
+    for tool in [vec![gone.clone()], vec![wire(sketch, line), gone]] {
+        let d = split_dialog(&h, ON_SHEET, tool, None);
+        assert_eq!(apply_commands(&h.app, &d).unwrap_err(), h.app.tr("ui.split_face_curve_gone"));
+    }
+}
+
 /// The tool keeps what one split can take: a plane or a face picked replaces the other picks, and
 /// a curve picked replaces a plane, a face or curves of another sketch.
 #[test]
@@ -316,6 +340,31 @@ fn a_pick_replaces_tool_picks_that_cannot_go_with_it() {
     assert_eq!(tidy(vec![plane, wire(3, "w1")]), vec![wire(3, "w1")]);
     assert_eq!(tidy(vec![wire(3, "w1"), wire(5, "w1")]), vec![wire(5, "w1")]);
     assert_eq!(tidy(Vec::new()), Vec::new());
+}
+
+/// Picked in the view, a plane is the tool as it was before 3D curves: clicked again it stays
+/// picked, and another plane replaces it. 3D curves add up and, clicked again, come out.
+#[test]
+fn a_plane_clicked_again_stays_the_tool() {
+    let mut h = Harness::new();
+    let (sketch, wires) = sheet_with(&mut h, &[line_on_sheet(10.0), line_on_sheet(30.0)]);
+    let [w1, w2] = wires.as_slice() else { panic!("{wires:?}") };
+    let (yz, xy) = (Sel::Plane { name: "YZ".into(), feature: None }, Sel::Plane { name: "XY".into(), feature: None });
+    let mut d = split_dialog(&h, ON_SHEET, Vec::new(), None);
+    assert_eq!(d.inputs.len(), 3);
+    d.active = 1;
+    let s = &h.app.session;
+    d.pick(s, yz.clone());
+    d.pick(s, yz.clone());
+    assert_eq!(d.inputs[1].items, vec![yz.clone()], "a second click keeps the plane");
+    d.pick(s, xy.clone());
+    assert_eq!(d.inputs[1].items, vec![xy], "another plane replaces it");
+    d.pick(s, wire(sketch, w1));
+    d.pick(s, wire(sketch, w2));
+    crate::dialogs_surface::tidy_split_tool(&mut d.inputs[1].items);
+    assert_eq!(d.inputs[1].items, vec![wire(sketch, w1), wire(sketch, w2)], "3D curves add up");
+    d.pick(s, wire(sketch, w1));
+    assert_eq!(d.inputs[1].items, vec![wire(sketch, w2)], "a 3D curve clicked again comes out");
 }
 
 /// A split the command refuses leaves the design unchanged and says why in the dialog: on a box,

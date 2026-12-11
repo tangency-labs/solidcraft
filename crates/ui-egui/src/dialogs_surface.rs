@@ -826,10 +826,10 @@ pub(crate) fn rows(
             if let Some(tool) = inputs.get_mut(SPLIT_TOOL) {
                 tidy_split_tool(&mut tool.items);
             }
-            // A saved direction no pick stands for: kept until one is picked, or unticked.
-            if let Some(d) = direction
-                && items(inputs, SPLIT_DIRECTION).is_empty()
-            {
+            // A saved direction no pick stands for (Edit Feature): used while it is ticked and no
+            // direction is picked. Shown whatever the Direction pick holds, so a pick changes only
+            // its own value and never the rows around it.
+            if let Some(d) = direction {
                 let shown = format!("{}, {}, {}", d.x, d.y, d.z);
                 render(host, [Field::value("split_face_saved_direction", "ui.split_face_saved_direction", &shown)]);
                 render(
@@ -849,7 +849,7 @@ pub(crate) fn rows(
 }
 
 /// Split Face's inputs: the faces, the splitting tool and the direction.
-const SPLIT_TOOL: usize = 1;
+pub(crate) const SPLIT_TOOL: usize = 1;
 const SPLIT_DIRECTION: usize = 2;
 
 /// The sketch a curve pick names: its own, or the active sketch's (`None`).
@@ -871,6 +871,19 @@ pub(crate) fn tidy_split_tool(picks: &mut Vec<Sel>) {
     }
 }
 
+/// Whether a view pick into Split Face's tool is a plane, a face or a curve of a planar sketch:
+/// the whole tool, taken as the one-pick input took it before 3D curves (#22414), so clicking it
+/// again keeps it. A 3D curve is added to the picks and, clicked again, taken out.
+pub(crate) fn split_tool_pick_is_whole(s: &solidcraft_engine::Session, picked: &[Sel]) -> bool {
+    let st = crate::open_meshing::session_world(s);
+    let is_3d_curve = |sketch: Option<u64>, id: &str| sketch.and_then(|k| st.sketch(k)).is_some_and(|ss| ss.sketch.wire_index(id).is_some());
+    !picked.iter().any(|x| match x {
+        Sel::ExternalSketchCurve { sketch, id } => is_3d_curve(Some(*sketch), id),
+        Sel::SketchCurve { sketch, id } => is_3d_curve(*sketch, id),
+        _ => false,
+    })
+}
+
 /// Whether `a` and `b` hold the same ids, in any order.
 fn same_set(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
@@ -888,6 +901,19 @@ fn split_wires(app: &SolveApp, sketch: u64, picks: &[Sel]) -> Vec<String> {
         })
         .filter(|id| ss.sketch.wire_index(id).is_some())
         .collect()
+}
+
+/// Whether a curve pick names neither a curve nor a 3D curve of `sketch` (one deleted since a
+/// split was saved), so the dialog refuses it rather than splitting with other curves.
+fn split_curve_gone(app: &SolveApp, sketch: u64, picks: &[Sel]) -> bool {
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sketch) else { return false };
+    picks.iter().any(|x| match x {
+        Sel::ExternalSketchCurve { id, .. } | Sel::SketchCurve { id, .. } => {
+            ss.sketch.curve_index(id).is_none() && ss.sketch.wire_index(id).is_none()
+        }
+        _ => false,
+    })
 }
 
 /// The ids of every 3D curve of `sketch` when it splits with them all for want of planar curves,
@@ -1604,6 +1630,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     let first = picks.first().and_then(pick_sketch);
                     if first.is_none() || picks.iter().any(|x| pick_sketch(x) != first) {
                         return Err(app.tr("ui.split_face_one_tool").to_string());
+                    }
+                    // A curve saved in the split but since deleted: never the sketch's other curves.
+                    if split_curve_gone(app, sketch, picks) {
+                        return Err(app.tr("ui.split_face_curve_gone").to_string());
                     }
                     p["sketch"] = json!(sketch);
                     let wires = split_wires(app, sketch, picks);

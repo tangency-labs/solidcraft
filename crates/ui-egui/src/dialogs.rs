@@ -3173,7 +3173,16 @@ impl Dialog {
                 }
             }
         }
-        inp.toggle(picked);
+        // Split Face's tool: a plane, a face or a planar sketch's curve replaces the picks as a
+        // one-pick input does (clicking it again keeps it); 3D curves add up.
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && self.active == crate::dialogs_surface::SPLIT_TOOL
+            && crate::dialogs_surface::split_tool_pick_is_whole(s, &picked)
+        {
+            inp.items = picked.into_iter().take(1).collect();
+        } else {
+            inp.toggle(picked);
+        }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
         // the panel's spacing option on, picks add up instead, as far as one measurement takes.

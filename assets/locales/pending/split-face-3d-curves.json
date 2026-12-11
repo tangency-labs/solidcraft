@@ -1,5 +1,6 @@
 {
   "ar": {
+    "ui.split_face_curve_gone": "لم يعد منحنى مختار في رسمه: اختر أداة التقسيم مرة أخرى",
     "ui.split_face_direction_needs_curves": "الاتجاه يخص منحنيات الرسم فقط: امسحه للتقسيم على مستوٍ أو وجه",
     "ui.split_face_direction_pick": "اختر للاتجاه محورًا أو خط رسم مستقيمًا أو حافة",
     "ui.split_face_direction_tip": "اختياري: الاتجاه الذي تُسحب فيه منحنيات الرسم لتقطع الأوجه. فارغ: عمودي الرسم للمنحنيات المستوية، وعمودي الأوجه عند كل منحنى ثلاثي الأبعاد",
@@ -10,6 +11,7 @@
     "ui.split_face_tool_tip": "مستوٍ، أو وجه (يُمدّ سطحه)، أو منحنى من رسم مستوٍ (تقسم كل منحنياته)، أو منحنيات ثلاثية الأبعاد من رسم واحد (يقسم كل منحنى مختار)"
   },
   "de": {
+    "ui.split_face_curve_gone": "Eine gewählte Kurve ist nicht mehr in ihrer Skizze: Wählen Sie das Trennwerkzeug erneut",
     "ui.split_face_direction_needs_curves": "Eine Richtung gilt nur für Skizzenkurven: Leeren Sie sie, um an einer Ebene oder Fläche zu trennen",
     "ui.split_face_direction_pick": "Wählen Sie als Richtung eine Achse, eine gerade Skizzenlinie oder eine Kante",
     "ui.split_face_direction_tip": "Optional: die Richtung, in der die Skizzenkurven gezogen werden, um die Flächen zu schneiden. Leer: die Normale der Skizze bei ebenen Kurven, die Normale der Flächen an jeder 3D-Kurve",
@@ -20,6 +22,7 @@
     "ui.split_face_tool_tip": "Eine Ebene, eine Fläche (ihre Oberfläche verlängert), eine Kurve einer ebenen Skizze (alle ihre Kurven trennen) oder 3D-Kurven einer Skizze (jede gewählte trennt)"
   },
   "en": {
+    "ui.split_face_curve_gone": "A picked curve is no longer in its sketch: pick the splitting tool again",
     "ui.split_face_direction_needs_curves": "A direction applies to sketch curves only: clear it to split along a plane or face",
     "ui.split_face_direction_pick": "Pick an axis, a straight sketch line or an edge for the direction",
     "ui.split_face_direction_tip": "Optional: the direction the sketch's curves are swept along to cut the faces. Empty: the sketch's normal for planar curves, the faces' normal at each 3D curve",
@@ -30,6 +33,7 @@
     "ui.split_face_tool_tip": "A plane, a face (its surface extended), a curve of a planar sketch (all its curves split) or 3D curves of one sketch (each one picked splits)"
   },
   "he": {
+    "ui.split_face_curve_gone": "עקומה שנבחרה כבר אינה בסקיצה שלה: בחרו שוב את כלי הפיצול",
     "ui.split_face_direction_needs_curves": "כיוון חל רק על עקומות סקיצה: נקו אותו כדי לפצל לאורך מישור או פאה",
     "ui.split_face_direction_pick": "בחרו לכיוון ציר, קו סקיצה ישר או קצה",
     "ui.split_face_direction_tip": "אופציונלי: הכיוון שבו עקומות הסקיצה נמשכות כדי לחתוך את הפאות. ריק: הנורמל של הסקיצה לעקומות מישוריות, הנורמל של הפאות בכל עקומה תלת־ממדית",
@@ -40,6 +44,7 @@
     "ui.split_face_tool_tip": "מישור, פאה (המשטח שלה מורחב), עקומה של סקיצה מישורית (כל העקומות שלה מפצלות) או עקומות תלת־ממדיות של סקיצה אחת (כל אחת שנבחרה מפצלת)"
   },
   "ja": {
+    "ui.split_face_curve_gone": "選択した曲線がスケッチにもうありません。分割ツールを選択し直してください",
     "ui.split_face_direction_needs_curves": "方向はスケッチ曲線にのみ使われます。平面または面で分割するには方向を消去してください",
     "ui.split_face_direction_pick": "方向には軸、直線のスケッチ線、またはエッジを選択してください",
     "ui.split_face_direction_tip": "省略可: 面を切るためにスケッチ曲線を掃引する方向。空欄: 平面曲線はスケッチの法線、3D 曲線はその位置での面の法線",
@@ -50,6 +55,7 @@
     "ui.split_face_tool_tip": "平面、面 (その曲面を延長)、平面スケッチの曲線 (そのすべての曲線で分割)、または 1 つのスケッチの 3D 曲線 (選択した各曲線で分割)"
   },
   "ko": {
+    "ui.split_face_curve_gone": "선택한 곡선이 더 이상 스케치에 없습니다. 분할 도구를 다시 선택하세요",
     "ui.split_face_direction_needs_curves": "방향은 스케치 곡선에만 적용됩니다. 평면이나 면으로 분할하려면 방향을 지우세요",
     "ui.split_face_direction_pick": "방향으로 축, 직선 스케치 선 또는 모서리를 선택하세요",
     "ui.split_face_direction_tip": "선택 사항: 면을 자르기 위해 스케치 곡선을 스윕하는 방향. 비워 두면: 평면 곡선은 스케치의 법선, 3D 곡선은 그 위치에서 면의 법선",
@@ -60,6 +66,7 @@
     "ui.split_face_tool_tip": "평면, 면(곡면을 연장), 평면 스케치의 곡선(모든 곡선으로 분할) 또는 한 스케치의 3D 곡선(선택한 각 곡선으로 분할)"
   },
   "vi": {
+    "ui.split_face_curve_gone": "Một đường cong đã chọn không còn trong phác thảo của nó: hãy chọn lại công cụ chia",
     "ui.split_face_direction_needs_curves": "Hướng chỉ áp dụng cho đường cong phác thảo: hãy xóa nó để chia theo mặt phẳng hoặc mặt",
     "ui.split_face_direction_pick": "Chọn một trục, một đường phác thảo thẳng hoặc một cạnh làm hướng",
     "ui.split_face_direction_tip": "Tùy chọn: hướng quét các đường cong phác thảo để cắt các mặt. Để trống: pháp tuyến của phác thảo với đường cong phẳng, pháp tuyến của các mặt tại mỗi đường cong 3D",
@@ -70,6 +77,7 @@
     "ui.split_face_tool_tip": "Một mặt phẳng, một mặt (bề mặt của nó được kéo dài), một đường cong của phác thảo phẳng (mọi đường cong của nó đều chia) hoặc các đường cong 3D của một phác thảo (mỗi đường được chọn đều chia)"
   },
   "zh": {
+    "ui.split_face_curve_gone": "选中的曲线已不在其草图中：请重新选择分割工具",
     "ui.split_face_direction_needs_curves": "方向仅适用于草图曲线：要沿平面或面分割，请清除方向",
     "ui.split_face_direction_pick": "请选择轴、直的草图线或边作为方向",
     "ui.split_face_direction_tip": "可选：草图曲线为切割面而扫掠的方向。留空：平面曲线沿草图法向，3D 曲线沿其所在处面的法向",

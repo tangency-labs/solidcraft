@@ -6342,7 +6342,8 @@ fn split_face(s: &mut Session, p: &Value) -> Result<Value> {
             None => None,
             Some(v) => {
                 let d = direction3(v).ok_or_else(|| bad(cmd, "`direction` must be [x, y, z]"))?;
-                if !(d.len() > 1e-12) {
+                // A direction however short or long, saved as given; refused only when zero.
+                if solidcraft_doc::unit_direction(d).is_none() {
                     return Err(bad(cmd, "`direction` must not be zero"));
                 }
                 Some(Dir(d))

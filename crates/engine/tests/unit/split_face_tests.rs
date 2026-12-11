@@ -426,6 +426,25 @@ fn split_face_by_a_3d_spline_across_a_curved_sheet() {
     assert_eq!((wires.clone(), direction.map(|d| d.0)), (vec![w], Some(solidcraft_kernel::api::record::Vec3::Y)));
 }
 
+/// A direction's length does not matter: the spline above swept along [0, 1e-13, 0] makes the
+/// same split as along [0, 1, 0] (300.45 mm² on the near side), and is saved as given.
+#[test]
+fn a_tiny_split_direction_splits_as_its_unit_direction() {
+    let mut s = sheet();
+    let w = run(&mut s, "sketch.spline3d.control_point", json!({"points": [[0, 0, 10], [20, 16, 0], [40, 0, 10]]}))["curves"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 8, 15]], "body": "Sheet", "sketch": "Marks", "wires": [w], "direction": [0, 1e-13, 0]}));
+    let a = sheet_faces(&mut s);
+    let near = R * (10.0 * half() + (R * R * half() - 20.0 * 21.0) / 80.0);
+    assert_eq!(a.len(), 2, "{a:?}");
+    assert!((a[0] - near).abs() <= 2e-3 * near, "{a:?} against {near}");
+    let solidcraft_doc::FeatureKind::SplitFace { direction, .. } = &s.doc.features.last().unwrap().kind else { panic!("a Split Face") };
+    assert_eq!(direction.map(|d| d.0), Some(solidcraft_kernel::api::record::Vec3::new(0.0, 1e-13, 0.0)));
+}
+
 /// The sheet's own cross-section at z = 15 as a 3D arc from edge to edge: swept along the mean
 /// normal of the sheet at it (the default, in the arc's plane), it halves the sheet.
 #[test]

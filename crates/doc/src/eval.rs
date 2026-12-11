@@ -29649,7 +29649,9 @@ fn eval_feature_kind(
                     let ss = path_with_frame(ss, &crate::mat_mul(&inverse, &doc.component_transform(owner)), &inverse)?;
                     let along = crate::mat_mul(&inverse, &doc.component_transform(f.component));
                     let picked_wires = split_wires(&ss, wires)?;
-                    kernel::curves3d_tool(&mb.body, &picked, picked_wires, direction.map(|d| crate::apply_vector(&along, d.0)))?
+                    // The saved direction as its unit vector, so its length never matters.
+                    let unit = direction.and_then(|d| crate::unit_direction(d.0));
+                    kernel::curves3d_tool(&mb.body, &picked, picked_wires, unit.map(|d| crate::apply_vector(&along, d)))?
                 }
                 (None, Some(sid)) => {
                     let ss = require_sketch(doc, st, sid.0, "sketch")?;
