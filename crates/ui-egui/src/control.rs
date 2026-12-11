@@ -48,6 +48,8 @@
 //!   (#35); while it is shown, `engine.execute` first glides to the command's button and picks
 //!   and replies once the command has run (`"animate": false` skips that one call)
 //! - `ui.resize {width, height}`, `app.quit`
+//! - `app.versions {prereleases?, more?}`, `app.switch_version {version}`: Help ▸ Versions (the
+//!   list, and the plan of a switch the person confirms in the window; `update::versions`)
 //!
 //! `control.pending` and `control.cancel` belong to the connection: its host answers them
 //! (`solidcraft_control::server`) through each request's [`ControlRequest::ticket`].
@@ -235,6 +237,7 @@ fn open_windows(app: &SolveApp) -> Vec<&'static str> {
         (configuration_options.is_some(), configuration_options.map_or("", crate::insert_design_options::Ask::window_id)),
         (app.help.about, "about"),
         (app.updater.open, "updates"),
+        (app.updater.versions.open, "versions"),
         (app.keymap.open, "shortcuts"),
         (app.crashes.open, "crashes"),
         (app.issue_report.draft.is_some(), "report"),
@@ -1397,6 +1400,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         }),
         "ui.render" => with(p, |q| ui_render(app, q)),
         "app.quit" => with(p, |q| app_quit(app, ctx, q)),
+        "app.versions" => wrap(crate::update::versions::control_list(app, ctx, p)),
+        "app.switch_version" => wrap(crate::update::versions::control_switch(app, ctx, p)),
         other => err(format!("unknown method `{other}`")),
     }
 }
@@ -2195,7 +2200,7 @@ fn ui_menu(app: &mut SolveApp, menu: params::Menu) -> Outcome {
 /// `ui.help {item?}`: the Help menu; the version and diagnostics.
 fn ui_help(app: &mut SolveApp, ctx: &egui::Context, q: params::Help) -> Outcome {
     // The Help menu's items (the macOS menu bar sends the same); none only reports.
-    const ITEMS: [&str; 8] = ["about", "updates", "shortcuts", "report", "crashes", "docs", "messages", "install_cli"];
+    const ITEMS: [&str; 9] = ["about", "updates", "versions", "shortcuts", "report", "crashes", "docs", "messages", "install_cli"];
     match q.item.as_deref() {
         Some(i) if !ITEMS.contains(&i) => return err(format!("unknown help item `{i}` ({})", ITEMS.join(", "))),
         Some(i) => crate::help::run(app, ctx, i),

@@ -514,6 +514,11 @@ pub struct Release {
     pub assets: Vec<Asset>,
     /// Answered by the organization's update feed (policy `UpdateFeedUrl`), not by GitHub.
     pub from_feed: bool,
+    /// GitHub marks it a pre-release (a release candidate, a nightly, a minor's first build):
+    /// Help ▸ Versions lists it only with Show pre-releases on. `releases/latest` never has one.
+    pub prerelease: bool,
+    /// When it was published (`2026-12-10T19:20:52Z`), or empty when the answer doesn't say.
+    pub published: String,
 }
 
 impl Release {
@@ -536,14 +541,34 @@ impl Release {
     }
 
     fn parse_as(json: &[u8], custom: bool) -> Result<Release, FetchError> {
-        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
         if json.len() > MAX_RELEASE_BYTES {
             return Err(FetchError::Failed("release response is too large".into()));
         }
         let v: Value = serde_json::from_slice(json).map_err(|e| FetchError::Failed(format!("unexpected answer from GitHub: {e}")))?;
-        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
-        if v.get("draft").and_then(Value::as_bool).unwrap_or(false) || v.get("prerelease").and_then(Value::as_bool).unwrap_or(false) {
+        if v.get("prerelease").and_then(Value::as_bool).unwrap_or(false) {
             return Err(FetchError::Failed("the latest release is a prerelease".into()));
+        }
+        Self::from_value(&v, custom)
+    }
+
+    /// A page of GitHub's release list (`releases?per_page=…`), newest first, for Help ▸ Versions:
+    /// pre-releases included (marked), drafts and entries that are no version left out. Pages,
+    /// notes and assets pass the same checks as `releases/latest`'s.
+    pub fn parse_list(json: &[u8]) -> Result<Vec<Release>, FetchError> {
+        if json.len() > versions::MAX_LIST_BYTES {
+            return Err(FetchError::Failed("release list is too large".into()));
+        }
+        let v: Value = serde_json::from_slice(json).map_err(|e| FetchError::Failed(format!("unexpected answer from GitHub: {e}")))?;
+        let list = v.as_array().ok_or_else(|| FetchError::Failed("unexpected answer from GitHub: not a list of releases".into()))?;
+        Ok(list.iter().take(versions::PER_PAGE * 2).filter_map(|r| Self::from_value(r, false).ok()).collect())
+    }
+
+    /// One release object of GitHub's answer (or of an organization's feed, `custom`).
+    fn from_value(v: &Value, custom: bool) -> Result<Release, FetchError> {
+        let ours = |url: &str| if custom { url.get(..8).is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://")) } else { is_release_url(url) };
+        let s = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+        if v.get("draft").and_then(Value::as_bool).unwrap_or(false) {
+            return Err(FetchError::Failed("the release is a draft".into()));
         }
         let tag = s("tag_name");
         if parse_version(&tag).is_none() {
@@ -578,7 +603,14 @@ impl Release {
             page,
             assets,
             from_feed: false,
+            prerelease: v.get("prerelease").and_then(Value::as_bool).unwrap_or(false),
+            published: Some(s("published_at")).filter(|d| d.len() <= 40).unwrap_or_default(),
         })
+    }
+
+    /// The day it was published (`2026-12-10`), or empty.
+    pub fn date(&self) -> &str {
+        self.published.get(..10).filter(|d| d.bytes().all(|b| b.is_ascii_digit() || b == b'-')).unwrap_or_default()
     }
 
     /// The version without the `v`.
@@ -623,6 +655,9 @@ pub struct Memo {
     pub skipped: String,
     /// Remind me later: no button before this time.
     pub remind_after: f64,
+    /// Help ▸ Versions switched to this version: while it runs, no update is offered (Use latest
+    /// in that window ends it). Cleared at a start of any other version.
+    pub pinned: String,
 }
 
 impl Memo {
@@ -642,7 +677,19 @@ impl Memo {
 
     /// The Update button shows for `release`.
     pub fn offers(&self, release: &Release, current: &str, now: f64) -> bool {
-        is_newer(&release.tag, current) && !same_version(&self.skipped, &release.tag) && now >= self.remind_after
+        is_newer(&release.tag, current) && !same_version(&self.skipped, &release.tag) && now >= self.remind_after && !self.pinned_to(current)
+    }
+
+    /// This build is the version Help ▸ Versions pinned.
+    pub fn pinned_to(&self, current: &str) -> bool {
+        same_version(&self.pinned, current)
+    }
+
+    /// At start: a pin to another version is over (the user installed something else since).
+    pub fn forget_other_pin(&mut self, current: &str) {
+        if !self.pinned.is_empty() && !self.pinned_to(current) {
+            self.pinned.clear();
+        }
     }
 
     pub fn skip(&mut self, release: &Release) {
@@ -725,6 +772,8 @@ pub struct Updater {
     launch: Option<(PathBuf, Vec<String>)>,
     /// The host should drop process-local graphics fallback overrides for this restart.
     graphics_restart: bool,
+    /// Help ▸ Versions: the release list and a switch to another version.
+    pub versions: versions::Versions,
 }
 
 impl Updater {
@@ -772,9 +821,14 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if !app.updater.started {
         app.updater.started = true;
+        app.preferences.update.forget_other_pin(current_version());
         #[cfg(not(target_arch = "wasm32"))]
         {
             install::clean_up_after_update(std::env::current_exe().ok().as_deref());
+            // A release list given by `SOLIDCRAFT_VERSIONS_FEED` (a file), for screenshots.
+            if let Some(list) = std::env::var_os("SOLIDCRAFT_VERSIONS_FEED").and_then(|path| versions::read_feed(Path::new(&path))) {
+                app.updater.versions.feed = Some(list);
+            }
             if std::env::var("SOLIDCRAFT_UPDATE_CHECK").is_ok_and(|v| v == "0") {
                 app.updater.off = true;
                 return;
@@ -783,6 +837,7 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     poll(app);
+    versions::poll(app);
     let now = unix_now();
     let launch = !app.updater.launch_checked;
     if app.updater.job.is_none()
@@ -953,10 +1008,15 @@ pub fn start_install(app: &mut SolveApp, ctx: &egui::Context) {
     let kind = app.updater.kind().clone();
     let feed = app.updater.feed.clone();
     let feed_url = app.policy.update_feed_url().map(str::to_string);
+    if app.updater.versions.busy() {
+        return;
+    }
     let progress = Arc::new(install::Progress::default());
     let (tx, rx) = std::sync::mpsc::channel();
     app.updater.installed = None;
     app.updater.job = Some((rx, progress.clone()));
+    // Updating to the newest release ends a pin to an older one (Help ▸ Versions).
+    app.preferences.update.pinned.clear();
     #[cfg(not(target_arch = "wasm32"))]
     {
         let ctx = ctx.clone();
@@ -997,14 +1057,25 @@ fn poll_install(app: &mut SolveApp) {
         app.updater.installed = None;
         return;
     }
-    match &result {
+    take_outcome(app, &result, true);
+    app.updater.installed = Some(result);
+}
+
+/// What a finished installation does at once: an installer starts as SolidCraft closes (asking
+/// about unsaved designs first); a restart or a disk image waits for the user. `relaunch`: on
+/// Windows, follow the installer with the new version (see install::relaunch_after); an
+/// installer that already restarts SolidCraft itself (a Versions downgrade) is started as it is.
+pub(crate) fn take_outcome(app: &mut SolveApp, result: &Result<install::Outcome, String>, relaunch: bool) {
+    match result {
         Ok(install::Outcome::Installer(program, args)) => {
-            // The installer replaces this program: start it once SolidCraft has closed. On
-            // Windows the installer is followed by the new version (see install::relaunch_after).
+            // The installer replaces this program: start it once SolidCraft has closed.
             app.updater.launch = Some(match std::env::current_exe() {
                 #[cfg(windows)]
-                Ok(exe) => install::relaunch_after(program, args, &exe),
-                _ => (program.clone(), args.clone()),
+                Ok(exe) if relaunch => install::relaunch_after(program, args, &exe),
+                _ => {
+                    let _ = relaunch;
+                    (program.clone(), args.clone())
+                }
             });
             app.updater.graphics_restart = false;
             crate::documents::request_quit(app);
@@ -1015,7 +1086,6 @@ fn poll_install(app: &mut SolveApp) {
         Ok(install::Outcome::Restart(_)) => {}
         Err(e) => log::warn!("update: {e}"),
     }
-    app.updater.installed = Some(result);
 }
 
 /// Quit using the normal save/Discard/Cancel prompts and open the verified macOS disk
@@ -1023,25 +1093,39 @@ fn poll_install(app: &mut SolveApp) {
 /// pending launch, while the verified DMG remains available for a later attempt.
 pub fn quit_and_open_dmg(app: &mut SolveApp) {
     if let Some(Ok(install::Outcome::DmgReady(dmg))) = &app.updater.installed {
-        if !dmg.is_file() {
-            // The staged image can disappear while the Update window is open.
-            // Never quit the app for an installer that is no longer available.
+        let dmg = dmg.clone();
+        if !open_dmg_on_quit(app, &dmg) {
             app.updater.installed = None;
-            return;
         }
-        app.updater.launch = Some(install::open_dmg_after_exit(dmg, std::process::id()));
-        app.updater.graphics_restart = false;
-        crate::documents::request_quit(app);
     }
+}
+
+/// Quit, then open the verified disk image `dmg`; false when it is gone (nothing happens).
+pub(crate) fn open_dmg_on_quit(app: &mut SolveApp, dmg: &Path) -> bool {
+    if !dmg.is_file() {
+        // The staged image can disappear while the window is open.
+        // Never quit the app for an installer that is no longer available.
+        return false;
+    }
+    app.updater.launch = Some(install::open_dmg_after_exit(dmg, std::process::id()));
+    app.updater.graphics_restart = false;
+    crate::documents::request_quit(app);
+    true
 }
 
 /// Restart now: close (asking about unsaved designs), then start the new version.
 pub fn restart(app: &mut SolveApp) {
     if let Some(Ok(install::Outcome::Restart(program))) = &app.updater.installed {
-        app.updater.launch = Some((program.clone(), Vec::new()));
-        app.updater.graphics_restart = false;
-        crate::documents::request_quit(app);
+        let program = program.clone();
+        restart_into(app, program);
     }
+}
+
+/// Close (asking about unsaved designs), then start `program`.
+pub(crate) fn restart_into(app: &mut SolveApp, program: PathBuf) {
+    app.updater.launch = Some((program, Vec::new()));
+    app.updater.graphics_restart = false;
+    crate::documents::request_quit(app);
 }
 
 /// Apply a saved graphics choice through the ordinary quit/save flow. Cancellation
@@ -1660,6 +1744,7 @@ fn show_markdown_blocks(ui: &mut egui::Ui, blocks: &[Block], t: &Tokens, inline_
 }
 
 pub mod install;
+pub mod versions;
 
 #[cfg(test)]
 mod install_tests;

@@ -5041,6 +5041,8 @@ mod header_report_tests {
             page: "https://example.invalid/release".to_string(),
             assets: Vec::new(),
             from_feed: false,
+            prerelease: false,
+            published: String::new(),
         });
         h.call("ui.resize", json!({"width":320,"height":720}));
         h.frames(3);

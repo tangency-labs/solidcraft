@@ -93,8 +93,9 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
    release writes and reads those numbers for good, and does nothing for a family with nothing
    pending. It then folds the kernel's pending result changes
    (`crates/kernel/src/result_versions/pending/*.txt`) into the `BASE` table of
-   `crates/kernel/src/result_versions.rs`, which leaves every number as it was. Commit both with
-   the version files. (CONTRIBUTING.md, "Changing the design file format" and "Changing a kernel
+   `crates/kernel/src/result_versions.rs`, which leaves every number as it was. Last, it adds the
+   release's design format to `crates/ui-egui/src/update/release_formats.txt` (Help ▸ Versions
+   warns from it before a switch to an older release). Commit them all with the version files. (CONTRIBUTING.md, "Changing the design file format" and "Changing a kernel
    result".)
 4. Run `cargo xtask ci` and the packaging checks in `.github/workflows/packaging-lint.yml`.
    Commit the version files through the normal review flow and land them on `main`.

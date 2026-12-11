@@ -615,6 +615,7 @@ fn handshake_and_tools_list() {
         "save",
         "documents",
         "quit_app",
+        "app_versions",
         "preferences",
         "agent_cursor",
         "assistant_list",

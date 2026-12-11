@@ -133,6 +133,45 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
     )
 }
 
+/// The installer's `UpgradeCode` (assets/platforms/windows/solidcraft.wxs): every SolidCraft MSI
+/// install, whatever its version, is a product related to it.
+pub const MSI_UPGRADE_CODE: &str = "{6A145FD6-D285-428D-AE84-A69570CDF4DB}";
+
+/// Install an older `.msi` (Help ▸ Versions). Windows Installer refuses one over a newer
+/// SolidCraft (the package's `DowngradeErrorMessage`), so this removes the installed SolidCraft
+/// first (every product of [`MSI_UPGRADE_CODE`], found through Windows Installer itself), then
+/// installs the verified package into the same `folder`, in the same context (`per_user`), and
+/// starts `exe` again. Run as SolidCraft exits, like [`relaunch_after`]. Designs, settings and
+/// recovery copies live outside the install folder and are not touched.
+pub fn msi_downgrade(msi: &Path, per_user: bool, folder: &Path, exe: &Path) -> (PathBuf, Vec<String>) {
+    // PowerShell single-quoted string: only `'` needs doubling.
+    let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let folder = folder.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    // msiexec splits its own command line: a path with spaces is quoted, a property as NAME="value".
+    let mut install = vec![
+        q("/i"),
+        q(&format!("\"{}\"", msi.to_string_lossy())),
+        q("/passive"),
+        q("REBOOT=ReallySuppress"),
+        q(&format!("INSTALLFOLDER=\"{folder}\"")),
+    ];
+    if per_user {
+        install.extend([q("ALLUSERS=2"), q("MSIINSTALLPERUSER=1")]);
+    }
+    let script = format!(
+        "$i = New-Object -ComObject WindowsInstaller.Installer; \
+         foreach ($c in @($i.RelatedProducts({}))) {{ Start-Process -FilePath msiexec -ArgumentList '/x',$c,'/passive','REBOOT=ReallySuppress' -Wait }}; \
+         Start-Process -FilePath msiexec -ArgumentList {} -Wait; Start-Process -FilePath {}",
+        q(MSI_UPGRADE_CODE),
+        install.join(","),
+        q(&exe.to_string_lossy())
+    );
+    (
+        PathBuf::from("powershell"),
+        vec!["-NoProfile".into(), "-NonInteractive".into(), "-WindowStyle".into(), "Hidden".into(), "-Command".into(), script],
+    )
+}
+
 /// Start Finder only after the running process has fully exited. The native host spawns
 /// this detached helper during App::drop, while its own process may still hold the old app
 /// bundle open. Passing the path as an argument avoids interpreting it as shell source.
@@ -250,6 +289,23 @@ pub fn run(
         Err(_) => (release.clone(), true),
     };
     *progress.selected.lock().unwrap_or_else(|e| e.into_inner()) = Some((release.clone(), fallback));
+    install_release(&release, kind, method, arch, net, staging, progress)
+}
+
+/// Download, verify and apply exactly `release` for `method`: the shared second half of
+/// [`run`], and what Help ▸ Versions runs for the version the user picked (older or newer than
+/// this one), with no look for a newer release first. The same checks hold: the package's
+/// SHA-256 must match the release's `SHA256SUMS.txt` (signed, when there is a key) or nothing is
+/// replaced.
+pub fn install_release(
+    release: &Release,
+    kind: &InstallKind,
+    method: &Method,
+    arch: &str,
+    net: &Net,
+    staging: &Path,
+    progress: &Progress,
+) -> Result<Outcome, String> {
     if progress.cancel.load(Ordering::Relaxed) {
         return Err("cancelled".into());
     }

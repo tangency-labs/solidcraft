@@ -531,6 +531,25 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             Effect::Replaces,
         ),
         tool(
+            "app_versions",
+            "List app versions",
+            "The published SolidCraft releases (newest first: version, date, a one-line highlight, `latest`, `current`) and whether this \
+             copy is pinned to an older one. The first call starts reading the list (`loading: true`): ask again. `more: true` reads older \
+             releases; `prereleases: true` includes release candidates and nightlies. With `version`, opens Help > Versions with that \
+             version picked and returns the plan: how this installation switches (installs it, or the package-manager commands), and the \
+             open or recent designs that version would open with a warning. Nothing installs until the person presses Switch in the app. \
+             Needs the desktop app: headless returns an error. External MCP clients only; not available in the in-app Assistant.",
+            object(
+                json!({
+                    "version": {"type": "string", "description": "A listed version to plan a switch to (the person confirms it in the app)"},
+                    "prereleases": {"type": "boolean", "description": "Also list pre-releases"},
+                    "more": {"type": "boolean", "description": "Read the next page of older releases"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
             "preferences",
             "Read or set preferences",
             "The desktop app's display and unit preferences: default_units, theme, language, up_axis, ui_scale, zoom_to_cursor, \
@@ -1784,6 +1803,23 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             }
             b.call("ui.documents", params)
         }
+        "app_versions" => {
+            if !b.has_ui() {
+                return Err("app_versions: needs the desktop app (headless has no installation to switch)".into());
+            }
+            match a.get("version").filter(|v| !v.is_null()) {
+                Some(version) => b.call("app.switch_version", json!({"version": version})),
+                None => {
+                    let mut params = json!({});
+                    for key in ["prereleases", "more"] {
+                        if let Some(v) = a.get(key) {
+                            params[key] = v.clone();
+                        }
+                    }
+                    b.call("app.versions", params)
+                }
+            }
+        }
         "quit_app" => {
             if !b.has_ui() {
                 return Err("quit_app: needs the desktop app (headless has no app window to quit)".into());
@@ -2155,6 +2191,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "cancel" => Err("`cancel` is a tool, not a command: call it on its own".into()),
         "documents" => Err("`documents` is a tool, not a command: call it on its own".into()),
         "quit_app" => Err("`quit_app` is a tool, not a command: call it on its own".into()),
+        "app_versions" => Err("`app_versions` is a tool, not a command: call it on its own".into()),
         "preferences" => Err("`preferences` is a tool, not a command: call it on its own".into()),
         "agent_cursor" => Err("`agent_cursor` is a tool, not a command: call it on its own".into()),
         "assistant_list" | "assistant_read" | "assistant_send" | "assistant_stop" | "assistant_reset" | "assistant_wait" => {
@@ -2179,6 +2216,7 @@ fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
 const TOOL_STEPS: &[&str] = &[
     "agent_cursor",
+    "app_versions",
     "assistant_list",
     "assistant_read",
     "assistant_reset",
