@@ -234,7 +234,9 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
         Some(ui_kit::Action::Apply) => apply(app),
         // The first Escape only drops the picks, as the docked panel's did.
         Some(ui_kit::Action::Cancel) if app.esc_handled && clear_picks(app) => {}
-        Some(ui_kit::Action::Cancel) => close_panel(app),
+        Some(ui_kit::Action::Cancel) => {
+            close_panel(app);
+        }
         _ => {}
     }
 }
