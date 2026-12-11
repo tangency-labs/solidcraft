@@ -373,6 +373,59 @@ fn a_sheet_metal_part_brings_its_rule_from_another_design() {
     assert!(refused.contains(&format!("reads {outside}")), "{refused}");
 }
 
+/// A physical material the copied design defines comes along with the bodies made of it, so
+/// they weigh what they did. A different material of that name here stays as it is.
+#[test]
+fn a_material_the_source_design_defines_comes_along() {
+    let mut source = design("Bracket");
+    let (part, at) = created(&mut source, "Part");
+    run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Cube"}));
+    run(&mut source, "material.create", json!({"name": "Alloy", "density_g_cm3": 20.0}));
+    run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Alloy"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    let mass = |s: &mut Session, name: &str| {
+        let id = s.doc.components.iter().find(|c| c.name == name).unwrap().id;
+        run(s, "component.properties", json!({"component": id}))["total"]["mass_g"].as_f64().unwrap()
+    };
+    assert!((mass(&mut source, "Part") - 20.0).abs() < 1e-6, "{part}");
+
+    let mut s = design("Frame");
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert!((mass(&mut s, "Part") - 20.0).abs() < 1e-6);
+    // Pasted again, it is the same material, not a second one of the same values.
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.user_materials.len(), 1);
+
+    let mut s = design("Other");
+    run(&mut s, "material.create", json!({"name": "Alloy", "density_g_cm3": 2.0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert!((mass(&mut s, "Part") - 20.0).abs() < 1e-6);
+    assert_eq!(s.doc.materials["Cube"], "Alloy (2)");
+    assert_eq!(s.doc.user_materials[0].density, 2.0);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.user_materials.len(), 2);
+
+    // Only a numbered copy counts as one: another material of the same values keeps to itself.
+    let mut s = design("Lab");
+    run(&mut s, "material.create", json!({"name": "Alloy (Lab)", "density_g_cm3": 20.0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.materials["Cube"], "Alloy");
+
+    // A name that already ends in a number is numbered without a space, and found again.
+    run(&mut source, "material.create", json!({"name": "Resin (2)", "density_g_cm3": 20.0}));
+    run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Resin (2)"}));
+    let mut s = design("Resins");
+    run(&mut s, "material.create", json!({"name": "Resin (2)", "density_g_cm3": 2.0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.materials["Cube"], "Resin (2)(2)");
+    assert_eq!(s.doc.user_materials.len(), 2);
+}
+
 /// A body keeps what it is drawn with, its print face and its plastic rule when its component is
 /// copied, by Paste New and from another design, as a rename keeps them.
 #[test]

@@ -3551,6 +3551,15 @@ fn plan_face(
             }
         }
     };
+    // A lenient fill leaves out the sides that cross: the boundary is followed everywhere else.
+    // Asked of the whole triangulation: the triangles left out next, with two corners on one
+    // point, have no area and two sides that are one segment run both ways, so the rest closes
+    // up without them. A strip between two straight edges that join the same two vertices (an
+    // imported sliver, its short sides within the vertices' tolerance) is made of them alone:
+    // both edges have the same nodes, and the faces either side of it meet there.
+    if lenient == Lenient::No && !closed_boundary(&ranges, &fixed, &uvs, &triangles) {
+        return Err(fail("triangulation does not follow the boundary"));
+    }
     // At a pole the boundary has two copies of one node: a triangle on both copies has two
     // corners at one point and no area (its other two sides are one segment both ways).
     let pole_pair = |i: u32, j: u32| {
@@ -3563,17 +3572,14 @@ fn plan_face(
     let mut triangles = triangles;
     triangles
         .retain(|t| !(pole_pair(t[0], t[1]) || pole_pair(t[1], t[2]) || pole_pair(t[2], t[0])));
-    // A lenient fill left with nothing (a sliver below the tolerance whose boundary nodes are
+    // A display fill left with nothing (a sliver below the tolerance whose boundary nodes are
     // few points in space, each twice, its pcurves apart in (u, v) where its edges meet: every
     // Delaunay triangle had two corners on one point): the outer loop fanned from its first node, the
     // triangles with no two corners on one node, counter-clockwise in (u, v). The face is drawn
-    // between its own edges' nodes, and still named in the stats as a defect upstream.
-    if lenient == Lenient::Yes && triangles.is_empty() {
+    // between its own edges' nodes. The mesh path leaves it empty: the fan's triangles have no
+    // area, and their sides are no neighbour's.
+    if matches!(purpose, Purpose::Display) && triangles.is_empty() {
         triangles = fan(ranges.first().cloned().unwrap_or(0..0), &uvs, &pole_pair);
-    }
-    // A lenient fill leaves out the sides that cross: the boundary is followed everywhere else.
-    if lenient == Lenient::No && !closed_boundary(&ranges, &fixed, &uvs, &triangles) {
-        return Err(fail("triangulation does not follow the boundary"));
     }
     let mut all = uvs;
     all.extend(extra);
@@ -3946,7 +3952,7 @@ fn graded(a: [f64; 2], b: [f64; 2], sa: f64, sb: f64, h: f64, speed: [f64; 2], f
 }
 
 /// Every boundary segment (consecutive nodes of a loop) is the side of exactly one triangle (two
-/// for a slit the loops run along both ways):
+/// for a slit the loops run along both ways, none where the slit runs outside the face):
 /// the face covers its boundary with nothing missing or doubled, so it meets its neighbours
 /// exactly. Some boundary nodes are one vertex, a side ending on any of them the same side: pole
 /// copies of one node (consecutive in a loop, at one point, the segment between them of no
@@ -4004,6 +4010,10 @@ fn closed_boundary(
     };
     let mut sides: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
     for t in triangles {
+        // On two copies of one vertex, its other two sides are one side both ways: it bounds nothing.
+        if (0..3).map(|e| rot3(*t, e)).any(|[a, b, _]| side(a, b).is_none()) {
+            continue;
+        }
         for [a, b, _] in (0..3).map(|e| rot3(*t, e)) {
             if let Some(k) = side(a, b) {
                 *sides.entry(k).or_default() += 1;
@@ -4012,17 +4022,44 @@ fn closed_boundary(
     }
     // Each boundary side has a triangle for every time the loops run along it: one, or two for
     // a slit (a side run out and back, where the face meets itself along a line: a hole's wall
-    // touching the wall round it), one triangle either side.
-    let mut runs: HashMap<(u32, u32), u32> = HashMap::new();
+    // touching the wall round it), one triangle either side. Kept: each side's runs, and the
+    // nodes of the first.
+    let mut runs: HashMap<(u32, u32), (u32, (u32, u32))> = HashMap::new();
     for r in ranges {
         for k in 0..r.len() {
             let (a, b) = segment(r, k);
             if let Some(k) = side(a, b) {
-                *runs.entry(k).or_default() += 1;
+                runs.entry(k).or_insert((0, (a, b))).0 += 1;
             }
         }
     }
-    runs.iter().all(|(k, n)| sides.get(k).copied() == Some(*n))
+    // Whether the middle of side `key`, from node `a` to `b`, is outside the loops (even-odd over
+    // the other sides).
+    let outside = |key: (u32, u32), (a, b): (u32, u32)| {
+        let (Some(a), Some(b)) = (uvs.get(a as usize), uvs.get(b as usize)) else {
+            return false;
+        };
+        let (x, y) = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]));
+        if !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
+        let crossed = ranges
+            .iter()
+            .flat_map(|r| (0..r.len()).map(|k| segment(r, k)))
+            .filter(|&(a, b)| side(a, b) != Some(key))
+            .filter_map(|(a, b)| Some((uvs.get(a as usize)?, uvs.get(b as usize)?)))
+            .filter(|(a, b)| {
+                (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+            })
+            .count();
+        crossed % 2 == 0
+    };
+    // A slit that leaves the face (a seam line an importer kept, run out from a corner and back)
+    // has the face on neither side: no triangle, and nothing missing.
+    runs.iter().all(|(k, (n, ends))| match sides.get(k) {
+        Some(t) => t == n,
+        None => n % 2 == 0 && outside(*k, *ends),
+    })
 }
 
 #[cfg(test)]
