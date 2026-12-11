@@ -1248,11 +1248,13 @@ pub fn sweep_round_closed_path(
         Some(r) => r?,
     };
     let mut tubes = tubes.into_iter();
-    let Some((first, placed)) = tubes.next() else {
+    let Some((first, proof, placed)) = tubes.next() else {
         return Err(Error::Argument);
     };
-    let mut whole = Body::new(first);
-    for (hole, _) in tubes {
+    // the first loop's tube keeps the proof its result test made, as `sweep_placed`'s other
+    // routes do
+    let mut whole = Body::held(first, proof);
+    for (hole, _, _) in tubes {
         whole = match crate::boolean::boolean(whole, Body::new(hole), crate::BooleanOp::Subtract)? {
             Some(b) => b,
             None => return Err(Error::Empty),
@@ -1283,18 +1285,18 @@ fn loops_of(k: &Kernel, curves: &[KCurve]) -> solidcore::Result<Vec<std::ops::Ra
 }
 
 /// The profile's `curves` swept round the closed `segments` ([`sweep_round_closed_segments`]),
-/// finished as a solid with `cap` (else a sheet), with its motions.
+/// finished as a solid with `cap` (else a sheet), with the proof its result test made and its
+/// motions.
 fn round_closed_segments(
     k: &mut Kernel,
     curves: &[KCurve],
     segs: &[path::Segment],
     cap: bool,
-) -> solidcore::Result<Out<(Brep, [Affine; 3])>> {
+) -> solidcore::Result<Out<(Brep, Option<Outward>, [Affine; 3])>> {
     let expect = if cap { Expect::SOLID } else { Expect::FACES };
     match sweep_round_closed_segments(k, curves, segs, cap, &PATH) {
-        Ok((b, motions)) => {
-            Ok(finish_proved(k, b, expect)?.map(|(b, _)| (b, motions.map(|t| Affine::of(&t)))))
-        }
+        Ok((b, motions)) => Ok(finish_proved(k, b, expect)?
+            .map(|(b, proof)| (b, proof, motions.map(|t| Affine::of(&t))))),
         Err(e) => Ok(Err(status(e))),
     }
 }
@@ -1303,8 +1305,9 @@ fn round_closed_segments(
 /// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight the sweep
 /// is the linear sweep; with [`SweepFrame::Follow`], along arcs proved about one axis the
 /// rotational sweep, and along lines and arcs proved end to end the exact sweep piece by
-/// piece. Any other path takes the kernel's curve sweep, once every join of the path is proved
-/// to meet (to the path gap).
+/// piece, open or round one closed loop ([`sweep_round_closed_path`]; where that refuses round
+/// a closed loop, the curve sweep is tried). Any other path takes the kernel's curve sweep,
+/// once every join of the path is proved to meet (to the path gap).
 ///
 /// With [`SweepFrame::Upright`] a straight path is the linear sweep as with any frame, and any
 /// other path the kernel's curve sweep kept upright.
@@ -1314,8 +1317,8 @@ fn round_closed_segments(
 /// places, to a tolerance its own sampling can widen, and returns no bound (the kernel's curve
 /// sweep, filed as a solidcore issue). So with `Follow` a path the kernel leaves undecided for
 /// every exact shape it is tried as is refused ([`Error::PathUndecided`]) rather than fitted;
-/// a path of other curves, or of lines and arcs proved to be none of those shapes (a corner, a
-/// closed path), keeps the curve sweep until that issue is fixed.
+/// a path of other curves, or of lines and arcs proved to be none of those shapes (a corner),
+/// keeps the curve sweep until that issue is fixed.
 ///
 /// # Errors
 /// [`Error::Argument`] for a curve list refused or an up direction not finite;
@@ -1337,6 +1340,18 @@ pub fn sweep_placed(
         if !u.iter().all(|x| x.is_finite()) {
             return Err(Error::Argument);
         }
+    }
+    // Round a closed loop of lines and arcs, turning with it, the walls are built exactly piece
+    // by piece, planes along lines and cylinders, cones or tori round arcs, where the curve sweep
+    // fits B-spline walls (tangency-labs/solidcraft#11224). Where the exact sweep refuses, the
+    // curve sweep below is tried, and its refusal is the one returned.
+    let exact = if frame == SweepFrame::Follow {
+        sweep_round_closed_path(profile, path, cap)
+    } else {
+        Ok(None)
+    };
+    if let Ok(Some((b, placed))) = exact {
+        return Ok((b, placed, SweepRoute::Segments));
     }
     let mut placed = unplaced();
     let mut route = SweepRoute::Curve(frame);
@@ -1472,20 +1487,7 @@ pub fn sweep_placed(
             },
         )
     });
-    let body = match body {
-        Ok(b) => b,
-        // Round a closed path of lines and arcs the curve sweep cannot close (a wall shrinking
-        // to an edge): the same exact pieces, the walls closing on each other. Where the curve
-        // sweep builds, its result stays.
-        Err(e) if frame == SweepFrame::Follow => {
-            match sweep_round_closed_path(profile, path, cap) {
-                Ok(Some((b, placed))) => return Ok((b, placed, SweepRoute::Segments)),
-                Ok(None) | Err(_) => return Err(e),
-            }
-        }
-        Err(e) => return Err(e),
-    };
-    Ok((body, placed, route))
+    Ok((body?, placed, route))
 }
 
 /// The kernel's curve sweep of the profile `curves` along `path` (one curve), with the
@@ -4034,12 +4036,12 @@ mod tests {
             .collect()
     }
 
-    /// A 4 x 3 rectangle with a 2 x 1 hole swept round a closed path, which takes the curve
-    /// sweep: each loop is swept on its own and the hole's tube taken from the outer one's, so
-    /// the solid is the area between them times the path's length (Pappus: both loops are
-    /// centred on the path). Until each loop was swept on its own, every loop's tube bounded a
-    /// solid of its own and the hole's added its volume; `curve_sweep` takes the holes the same
-    /// way.
+    /// A 4 x 3 rectangle with a 2 x 1 hole swept round a closed path of lines and arcs, which
+    /// takes the exact sweep piece by piece: each loop is swept on its own and the hole's tube
+    /// taken from the outer one's, so the solid is the area between them times the path's length
+    /// (Pappus: both loops are centred on the path). Until each loop was swept on its own, every
+    /// loop's tube bounded a solid of its own and the hole's added its volume; `curve_sweep`
+    /// takes the holes the same way.
     #[test]
     fn a_profile_s_holes_are_taken_away_round_a_closed_path() {
         let (path, length) = rounded_rectangle();
@@ -4047,7 +4049,7 @@ mod tests {
         for backwards in [false, true] {
             let profile = [rectangle(4.0, 3.0, false), rectangle(2.0, 1.0, backwards)].concat();
             let (body, _, route) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
-            assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
+            assert_eq!(route, SweepRoute::Segments);
             let v = body.volume(1e-8).unwrap();
             assert!(
                 (v - expected).abs() < 1e-4 * expected,
