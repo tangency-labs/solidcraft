@@ -499,8 +499,9 @@ pub(crate) fn test_fail_clear() {
 /// The components `parent` holds: those made under it, and those it only places, such as a part
 /// it shares with a subassembly read before it (#30170).
 fn children_of(doc: &Document, parent: u64) -> Vec<u64> {
-    let placed = |id: u64| doc.occurrences.iter().any(|o| o.parent == parent && o.component == id);
-    doc.components.iter().filter(|c| c.parent == parent || placed(c.id)).map(|c| c.id).collect()
+    // Gathered once: asking the occurrences again for every component is cubic over a big walk.
+    let placed: HashSet<u64> = doc.occurrences.iter().filter(|o| o.parent == parent).map(|o| o.component).collect();
+    doc.components.iter().filter(|c| c.parent == parent || placed.contains(&c.id)).map(|c| c.id).collect()
 }
 
 fn owned_body_names(source: &Session, component: u64) -> Vec<String> {

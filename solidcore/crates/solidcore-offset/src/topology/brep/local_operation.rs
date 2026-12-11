@@ -1900,9 +1900,9 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &validation::Standing) -> Res
 /// (signed: a cone's line runs on through the apex onto its other nappe, at negative `r`)
 /// and `z` the height along it.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Meridian {
-    n: (f64, f64),
-    c: f64,
+pub(crate) struct Meridian {
+    pub(crate) n: (f64, f64),
+    pub(crate) c: f64,
 }
 
 impl Meridian {
@@ -1912,7 +1912,7 @@ impl Meridian {
     /// from the cone's law `R(v) = R0 + tanθ v` with `v = σ (z - z0)` the height along its
     /// own axis. `None` for any other surface, or one off the axis by more than `tolerance`
     /// in position or by an angle whose sine is past `EFF_ZERO`.
-    fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
+    pub(crate) fn of(s: &Surface, origin: Vec3, axis: Vec3, tolerance: f64) -> Option<Self> {
         let height = |p: Vec3| (p - origin).dot(axis);
         let along = |z: Vec3| {
             let sine = z.cross(axis).length();
@@ -2150,7 +2150,7 @@ fn closing_band(
 /// # Errors
 ///
 /// Those of the topology queries, the curve drops and evaluations and the edge split.
-fn band_pairs(
+pub(crate) fn band_pairs(
     k: &mut Kernel,
     b: &mut Brep,
     face: FaceId,

@@ -3488,7 +3488,6 @@ pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
 /// The menu of a canvas.
 pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let canvas = app.session.doc.canvases.iter().find(|c| c.id == id);
-    let visible = canvas.is_some_and(|c| c.visible);
     // A locked canvas (#12310) is not moved, calibrated or deleted until it is unlocked.
     let locked = canvas.is_some_and(|c| c.locked);
     let why = locked.then(|| tr!("browser.canvas_locked").to_string());
@@ -3504,6 +3503,10 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         doomed = picked.clone();
     }
     doomed.retain(|d| app.session.doc.canvases.iter().any(|c| c.id == *d && !c.locked));
+    // Show/Hide and Lock take the same canvases, locked ones with them.
+    let set: Vec<_> = app.session.doc.canvases.iter().filter(|c| c.id == id || picked.contains(&id) && picked.contains(&c.id)).collect();
+    let (show, lock) = (!set.iter().any(|c| c.visible), !set.iter().all(|c| c.locked));
+    let set: Vec<u64> = set.iter().map(|c| c.id).collect();
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3514,9 +3517,9 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),
-        Item::action("ui.canvasLocked", if locked { "Unlock" } else { "Lock" }, "ground").with(json!({ "canvas": id, "locked": !locked })),
+        Item::action("ui.canvasLocked", if lock { "Lock" } else { "Unlock" }, "ground").with(json!({ "canvases": set, "locked": lock })),
         Item::sep(),
-        Item::action("ui.canvasVisible", "Show/Hide", "eye").key("V").with(json!({ "canvas": id, "visible": !visible })),
+        Item::action("ui.canvasVisible", "Show/Hide", "eye").key("V").with(json!({ "canvases": set, "visible": show })),
     ]
 }
 
