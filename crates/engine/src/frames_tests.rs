@@ -2314,6 +2314,44 @@ fn split_face_picks_map_into_a_moved_and_turned_part() {
     }
 }
 
+/// Split Face cuts with its tool face's surface as the tool body has it, so a tool face on a part
+/// placed apart from the faces it splits is refused (its point, read in the frame of those faces,
+/// is on no face of the tool) rather than cutting where that part was made.
+#[test]
+fn split_face_refuses_a_tool_face_on_a_part_placed_apart() {
+    let build = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+    };
+    let (mut s, frame) = turned_part(build, true, (Active::Root, true));
+    run(&mut s, "component.create", json!({"name": "Tools", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [0, 30, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let faces = run(&mut s, "model.faces", json!({"body": "Block"}))["faces"].as_array().map_or(0, Vec::len);
+    let p = json!({"faces": [shown(&frame, 5.0, 5.0, 10.0)], "body": "Block", "tool": {"body": "Cutter", "point": [5, 32.5, 2.5]}});
+    let error = s.execute("solid.split_face", &p).unwrap_err().to_string();
+    assert!(error.contains("no face of `Cutter` at the tool point"), "{error}");
+    assert_eq!(run(&mut s, "model.faces", json!({"body": "Block"}))["faces"].as_array().map_or(0, Vec::len), faces);
+}
+
+/// Split Face on a further placement of a part, its tool face on the same placement, both named
+/// as that placement shows them (`Cutter (Part:2)`): the tool is found where it is shown and the
+/// split cuts the part's 20 x 10 top 15 mm along, into 150 and 50 mm2, in every placement.
+#[test]
+fn split_face_on_a_further_placement_takes_its_tool_from_that_placement() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [10, 12, 0], "length": 5, "width": 5, "height": 5, "body_name": "Cutter"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 60, 0]}));
+    let p = json!({"faces": [[5, 65, 10]], "body": "Block (Part:2)", "tool": {"body": "Cutter (Part:2)", "point": [15, 74.5, 2.5]}});
+    run(&mut s, "solid.split_face", p);
+    let faces = run(&mut s, "model.faces", json!({"body": "Block"}));
+    let areas: Vec<f64> = faces["faces"].as_array().unwrap().iter().map(|f| f["area"].as_f64().unwrap()).collect();
+    let has = |a: f64| areas.iter().any(|x| (x - a).abs() < 1e-6);
+    assert!(areas.len() == 7 && has(150.0) && has(50.0), "{areas:?}");
+}
+
 /// Fold, Jog and Unfold on a sheet in a part moved and turned, with the part, the root or another
 /// component active, the moves captured or not (#30845): the line and the fixed point picked where
 /// the sheet is shown give the sheet the shape the same picks give it in the part left where it
