@@ -103,6 +103,35 @@ fn a_boxs_six_faces_as_six_sheets_sew_closed() {
     assert!((sewn.body.volume(1e-6).unwrap() - 1.0).abs() < 1e-9);
 }
 
+/// Entity tolerances describe uncertainty, not permission to close a wider gap.
+#[test]
+fn a_lifted_cube_lid_sews_only_within_the_requested_tolerance() {
+    all_fixes();
+    for gap in [1e-5, 2e-5, 5e-5] {
+        let (o, t, z) = (0.0, 1.0, 1.0 + gap);
+        let faces = [
+            sheet(&[[o, o, o], [o, t, o], [t, t, o], [t, o, o]]),
+            sheet(&[[o, o, z], [t, o, z], [t, t, z], [o, t, z]]),
+            sheet(&[[o, o, o], [t, o, o], [t, o, t], [o, o, t]]),
+            sheet(&[[o, t, o], [o, t, t], [t, t, t], [t, t, o]]),
+            sheet(&[[o, o, o], [o, o, t], [o, t, t], [o, t, o]]),
+            sheet(&[[t, o, o], [t, t, o], [t, t, t], [t, o, t]]),
+        ];
+        let refs: Vec<&Body> = faces.iter().collect();
+        for tolerance in [1e-4, 1e-6, 1e-9] {
+            let sewn = sew(&refs, tolerance).unwrap();
+            let joins = gap < tolerance;
+            assert_eq!(sewn.closed, joins, "gap {gap}, tolerance {tolerance}");
+            assert_eq!(sewn.open_edges.len(), if joins { 0 } else { 8 });
+            assert_eq!(
+                sewn.body.counts().unwrap(),
+                if joins { [6, 12, 8] } else { [6, 16, 12] },
+                "gap {gap}, tolerance {tolerance}"
+            );
+        }
+    }
+}
+
 /// Squares of side 10 with a gap of 0.5 between them: a tolerance a fifth of the gap sews
 /// nothing; one twice the gap, a tenth of the side, sews the two edges across the gap into one.
 #[test]
