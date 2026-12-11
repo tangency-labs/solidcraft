@@ -1294,7 +1294,9 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
     // one with a control character leaves a design that does not save once an Emboss keeps it.
     // `body_names` takes one name as well as a list, so both forms are checked.
-    let mut given = string_list(UNKNOWN_COMMAND, p, "body_names")?;
+    // A value of the wrong type is refused where the names are read below, after the other
+    // parameters, so which error comes first does not change.
+    let given = string_list(UNKNOWN_COMMAND, p, "body_names").unwrap_or_default();
     let mut given_names = str_(p, "body_name").into_iter().chain(given.iter().map(String::as_str));
     if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
         return Err(EngineError::Other(format!(
@@ -1478,7 +1480,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
-    let mut names = std::mem::take(&mut given);
+    let mut names = string_list(UNKNOWN_COMMAND, p, "body_names")?;
     if let Some(b) = str_(p, "body_name") {
         names.insert(0, b.to_string());
     }
