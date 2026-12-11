@@ -4152,6 +4152,59 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.call("ui.menu", json!({"close": true}));
 }
 
+/// Edit View keeps a body that a view leaves out on its own when it is the only body of its
+/// component: unticking another body and Apply leaves both out, each on its own, and `hide` stays
+/// as it was.
+#[test]
+fn edit_view_apply_keeps_a_body_left_out_on_its_own_when_it_is_its_components_only_body() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Carcass"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [200, 0, 0], "body_name": "Door", "operation": "new"})).unwrap();
+    let part = h.app.run("component.create", json!({"name": "Handle"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [300, 0, 0], "body_name": "Knob", "operation": "new"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    // The knob is the only body of the handle, and the view leaves it out on its own.
+    let knob = solidcraft_engine::doc::drawing_view::HiddenBody { path: vec![part], body: "Knob".into() };
+    let door = solidcraft_engine::doc::drawing_view::HiddenBody { path: Vec::new(), body: "Door".into() };
+    crate::drawing_workspace::hide_body_in_view(&mut h.app, view, knob.clone()).unwrap();
+    settle(&mut h);
+    assert_eq!(hidden_bodies(&h, view), Some(vec![knob.clone()]));
+
+    // Unticking the door and applying leaves the door out and keeps the knob out on its own.
+    crate::drawing_workspace::edit_object(&mut h.app, "view", view);
+    h.frames(4);
+    let tick = h.widget("Door").expect("the door has a row");
+    h.step(&json!({"click": tick})).unwrap();
+    h.frames(2);
+    let apply = h.widget("Apply").unwrap();
+    h.step(&json!({"click": apply})).unwrap();
+    settle(&mut h);
+
+    let inspected = h.app.session.execute("drawing.view.inspect", &json!({"view": solidcraft_engine::doc::ids::encode(view)})).unwrap();
+    let mut drawn: Vec<(String, bool)> = inspected["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|body| (body["body"].as_str().unwrap().to_owned(), body["drawn"].as_bool().unwrap()))
+        .collect();
+    drawn.sort();
+    assert_eq!(drawn, vec![("Carcass".to_owned(), true), ("Door".to_owned(), false), ("Knob".to_owned(), false)], "the knob stays out with the door");
+
+    let mut left_out = hidden_bodies(&h, view).unwrap_or_default();
+    left_out.sort_by(|a, b| a.body.cmp(&b.body));
+    assert_eq!(left_out, vec![door, knob], "each on its own");
+    let hide = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap().hide.value.map(|p| p.to_vec()).unwrap_or_default();
+    assert!(hide.is_empty(), "the view leaves out no component whole: {hide:?}");
+}
+
 /// Edit View lists the bodies of a view's source with a tick each (#22107). A projected view shows
 /// its parent's choice as the parent's; ticking a body there and Apply draws it again in that view
 /// only, in one undo step, and the view's own list hides none. Unticking a body leaves it out on
