@@ -5270,6 +5270,15 @@ fn redefining_an_extrude_keeps_what_its_window_has_no_control_for() {
         run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": params}));
         assert_eq!(s.doc.feature(id).unwrap().kind, before, "{command}");
     }
+    // In inches the stored lengths are still the same millimetres, and `one_side` is the way
+    // `positive` goes.
+    let walls = |s: &Session| match &s.doc.feature(wall).unwrap().kind {
+        solidcraft_doc::FeatureKind::SurfaceExtrude { extent, .. } => extent.distance2.as_deref().map(str::to_string),
+        _ => None,
+    };
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "timeline.redefine", json!({"feature": wall, "command": "surface.extrude", "params": {"distance": "3 mm", "direction": "one_side"}}));
+    assert_eq!(walls(&s).as_deref(), Some("2 mm"));
 }
 
 #[test]

@@ -4205,6 +4205,12 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("allow_open").or_insert_with(|| json!(true));
     }
+    // A stored length is sent through the command again, which reads a bare number in the
+    // design's units; a stored bare number is millimetres, so say so.
+    let millimetres = s.doc.units.trim() != "mm";
+    let stored_length = |e: &solidcraft_doc::Expr| {
+        if millimetres && solidcraft_doc::expr::is_bare_number(e) { json!(format!("{} mm", e.trim())) } else { json!(e) }
+    };
     // The Surface Extrude window has no start offset to show or send, so an edit that names
     // none keeps the stored one instead of moving the walls back to the sketch plane. An edit
     // that names one still replaces it.
@@ -4213,7 +4219,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(start) = &extent.start_offset
         && let Some(parameters) = params.as_object_mut()
     {
-        parameters.entry("start_offset").or_insert_with(|| json!(start));
+        parameters.entry("start_offset").or_insert_with(|| stored_length(start));
     }
     // The Extrude windows have no control for how a taper closes sharp corners, and the Surface
     // Extrude window none for a second side: an edit that names neither keeps the stored ones,
@@ -4227,16 +4233,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         {
             parameters.entry("corner").or_insert_with(|| json!(corner));
         }
-        let same_way = parameters
-            .get("direction")
-            .and_then(Value::as_str)
-            .is_none_or(|d| json!(extent.direction).as_str().is_some_and(|stored| stored.eq_ignore_ascii_case(d)));
+        // The other names the command takes for a direction count as that direction.
+        let same_way = parameters.get("direction").and_then(Value::as_str).is_none_or(|d| {
+            let named = match d.to_ascii_lowercase().as_str() {
+                "one_side" => "positive".to_string(),
+                "reverse" | "flip" => "negative".to_string(),
+                other => other.to_string(),
+            };
+            json!(extent.direction).as_str().is_some_and(|stored| stored.eq_ignore_ascii_case(&named))
+        });
         if cid == "surface.extrude"
             && same_way
             && let Some(distance2) = &extent.distance2
             && !["to", "to_next", "through_all", "distance2"].iter().any(|key| parameters.contains_key(*key))
         {
-            parameters.insert("distance2".into(), json!(distance2));
+            parameters.insert("distance2".into(), stored_length(distance2));
             if let Some(taper2) = &extent.taper2 {
                 parameters.entry("taper2").or_insert_with(|| json!(taper2));
             }
