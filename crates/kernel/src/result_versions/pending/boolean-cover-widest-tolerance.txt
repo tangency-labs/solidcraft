@@ -1,0 +1,1 @@
+boolean: a union, subtract or intersect raises the result body's tolerance to cover an item just past the 1000:1 check
