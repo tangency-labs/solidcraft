@@ -7071,7 +7071,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-pen-input"
-version = "0.60.2"
+version = "0.61.0"
 dependencies = [
  "cad-geom",
  "emath",
