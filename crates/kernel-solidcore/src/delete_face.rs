@@ -4474,4 +4474,51 @@ mod tests {
         // the step's round is back, the upright round gone
         assert!(healed.nearest_face(Vec3::new(-35.914, -15.914, 15.0)).unwrap().0 > 0.5);
     }
+
+    /// The same, with a window cut through the wall after the upright round, its side flush
+    /// with the round's rail on that wall: the round's face borders the wall twice and the
+    /// window's side between, and deleting the round alone does not close. Knowing the body
+    /// before the window too, Delete Face undoes the window beside the round as well, deletes
+    /// the round, and cuts the same window again.
+    #[test]
+    fn deleting_a_round_a_later_window_breaks_undoes_and_redoes_the_window() {
+        let block = box_solid(Vec3::new(-50.0, -30.0, -10.0), Vec3::new(0.0, 10.0, 30.0)).unwrap();
+        let pocket = box_solid(Vec3::new(-36.5, -16.5, 0.0), Vec3::new(-23.5, -2.0, 40.0)).unwrap();
+        let slot = box_solid(Vec3::new(-31.5, -18.5, 0.0), Vec3::new(-23.5, -16.4, 40.0)).unwrap();
+        let cut = boolean(&boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap(), &slot, BoolOp::Cut).unwrap().unwrap();
+        let r5 = fillet(&cut, &[Vec3::new(-31.5, -17.5, 0.0)], 5.0).unwrap();
+        let r8 = fillet(&r5, &[Vec3::new(-36.5, -9.0, 0.0)], 8.0).unwrap();
+        let r2 = fillet(&r8, &[Vec3::new(-36.5, -16.5, 15.0)], 2.0).unwrap();
+        let window = box_solid(Vec3::new(-45.0, -14.5, 15.0), Vec3::new(-36.5, -8.0, 20.0)).unwrap();
+        let windowed = boolean(&r2, &window, BoolOp::Cut).unwrap().unwrap();
+        let step = crate::tangent_chain(&windowed, &[Vec3::new(-27.5, -16.5, 0.0)]).unwrap();
+        let input = fillet(&windowed, &step, 0.37).unwrap();
+        let upright = input.nearest_face(Vec3::new(-35.914, -15.914, 10.0)).unwrap().1;
+
+        // Per face of the input, the body before the feature that made it: the step's round's
+        // faces the windowed body, the window's faces the body before it.
+        let rounded = input.history().unwrap();
+        let cut_by = windowed.history().unwrap();
+        let before: Vec<Option<crate::Body>> = (0..input.face_count())
+            .map(|f| match rounded.faces[f].origins.first() {
+                Some(crate::history::FaceOrigin::Face { operand: 0, face }) => match cut_by.faces[*face].origins.first() {
+                    Some(crate::history::FaceOrigin::Face { operand: 1, .. }) => Some(r2.clone()),
+                    _ => None,
+                },
+                _ => Some(windowed.clone()),
+            })
+            .collect();
+        // Not knowing the body before the window, the round does not come off.
+        let round_only: Vec<Option<crate::Body>> = before.iter().map(|b| b.as_ref().filter(|b| b.face_count() == windowed.face_count()).cloned()).collect();
+        assert!(crate::knowing_earlier_bodies(round_only, || delete_faces(&input, &[upright])).is_err());
+        let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+
+        let sharp = boolean(&r8, &window, BoolOp::Cut).unwrap().unwrap();
+        let ends = [Vec3::new(-27.5, -16.5, 0.0), Vec3::new(-31.667, -16.5, 0.6538)];
+        let expected = fillet(&sharp, &ends, 0.37).unwrap();
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6, "volume {got} against {want}");
+        assert_eq!(healed.face_count(), expected.face_count());
+    }
 }

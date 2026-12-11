@@ -129,7 +129,7 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
             _ => {}
         }
         match earlier_for(body, &later) {
-            Some(earlier) => cut_earlier(body, rec, &later, radius, &earlier),
+            Some(earlier) => Ok(undo_near(body, &later, 2.0 * radius, &earlier, true)?.map(|u| (u.body, u.steps))),
             None => Ok(None),
         }
     };
@@ -152,12 +152,22 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
         return Ok(None);
     }
     let sharp = match super::heal_selection(&unrounded, &picked) {
-        Ok(b) => b,
+        Ok(b) => {
+            let Some(h2) = b.history().cloned() else { return Ok(None) };
+            steps.push(h2);
+            b
+        }
         Err(e) if stopped() => return Err(e),
-        Err(_) => return Ok(None),
+        // (a face of a feature made after the selection beside it, a window cut flush with a
+        // round's rail: that feature undone too, the selection off, the feature done again)
+        Err(_) => match past_later_neighbour(body, del, &unrounded, &steps, &picked)? {
+            Some((b, more)) => {
+                steps.extend(more);
+                b
+            }
+            None => return Ok(None),
+        },
     };
-    let Some(h2) = sharp.history().cloned() else { return Ok(None) };
-    steps.push(h2);
     // 3. The later round back on, on the edges nearest where its faces were.
     // Each mark's edge: the crease of the sharp body nearest it, by its exact distance (a
     // smooth edge, a support's rail, may lie nearer but has nothing to round), between two
@@ -229,6 +239,23 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
         }
     }
     let steps: Vec<&History> = steps.iter().collect();
+    // A face a later feature's piece put back (done again after the selection went): the face
+    // of the body on its surface that no other face of the result comes from.
+    let mut reached: BTreeSet<usize> = (0..rounded.face_count()).filter_map(|g| traced_face(&steps, g)).flat_map(|(o, _)| o).collect();
+    reached.extend(remade.values().copied());
+    let tol = crate::body::round_edge_tolerance_at(body.size());
+    for g in 0..rounded.face_count() {
+        if traced_face(&steps, g).is_some() || remade.contains_key(&g) {
+            continue;
+        }
+        let Some(here) = surf_of(rounded.record(), g) else { continue };
+        let found = (0..rec.faces.len())
+            .find(|f| !reached.contains(f) && !del.contains(f) && !later.contains(f) && surf_of(rec, *f).is_some_and(|s| s.same(&here, tol)));
+        if let Some(f) = found {
+            reached.insert(f);
+            remade.insert(g, f);
+        }
+    }
     let faces: Vec<FaceProv> = (0..rounded.face_count())
         .map(|g| match traced_face(&steps, g) {
             Some((origins, kept)) => {
@@ -251,17 +278,95 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     Ok(rounded.with_history(history, &[body]).ok())
 }
 
-/// The later round `later` taken off `body` by the body as it was before the round was made
-/// (`earlier`, from the timeline: the body before the feature that made it): near the round,
-/// what the round filled in is cut away (the material `body` has there and `earlier` has not)
-/// and what it cut away is put back (the material `earlier` has there and `body` has not), each
-/// an exact boolean. Near the round: within twice its radius of the box of its faces. The
-/// result, with each step's history over the one before it, the first over `body`; `None` where
-/// a step fails, or the result is not `body` without the round: not valid, a face of it that is
-/// no one face of `body` (a feature after the round changed the body there), or a face of
-/// `body` other than the round's lost.
-fn cut_earlier(body: &Body, rec: &Brep, later: &BTreeSet<usize>, radius: f64, earlier: &Body) -> Result<Option<(Body, Vec<History>)>> {
-    let width = 2.0 * radius;
+/// The selection `del` of `body` off `current` (`body` after `steps`, the selection there
+/// `picked`) where it does not heal on its own because a feature made after it changed the body
+/// beside it: for each such feature (a face beside the selection whose body before its feature,
+/// from the timeline, is not the selection's), its change there undone ([`undo_near`]), the
+/// selection off, and the change done again, the same pieces cut away or put back. The first
+/// that goes: the body and each step's history over the one before it; `None` where none does.
+fn past_later_neighbour(body: &Body, del: &BTreeSet<usize>, current: &Body, steps: &[History], picked: &[usize]) -> Result<Option<(Body, Vec<History>)>> {
+    let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
+    let refs: Vec<&History> = steps.iter().collect();
+    let crec = current.record();
+    let origin = |g: usize| traced_body_face(&refs, g).filter(|o| o.len() == 1).and_then(|o| o.into_iter().next());
+    let before = |f: usize| EARLIER.with(|e| e.borrow().as_ref().filter(|e| e.faces == body.face_count()).and_then(|e| e.before.get(f).cloned().flatten()));
+    let same = |a: &Body, b: &Body| std::ptr::eq(a.record(), b.record()) || a.record() == b.record();
+    let own: Vec<Body> = del.iter().filter_map(|&d| before(d)).collect();
+    let mut tried: Vec<Body> = Vec::new();
+    let tol = crate::body::round_edge_tolerance_at(body.size());
+    for &p in picked {
+        for (_, h) in across(crec, p) {
+            let Some(earlier) = origin(h).and_then(before) else { continue };
+            if own.iter().chain(&tried).any(|b| same(b, &earlier)) {
+                continue;
+            }
+            tried.push(earlier.clone());
+            let made: BTreeSet<usize> = (0..current.face_count())
+                .filter(|&g| !picked.contains(&g) && origin(g).and_then(before).is_some_and(|b| same(&b, &earlier)))
+                .collect();
+            let Some(u) = undo_near(current, &made, 10.0 * tol, &earlier, false)? else { continue };
+            let urefs: Vec<&History> = u.steps.iter().collect();
+            let again: Vec<usize> = (0..u.body.face_count())
+                .filter(|&g| traced_body_face(&urefs, g).is_some_and(|o| o.iter().any(|f| picked.contains(f))))
+                .collect();
+            if again.len() != picked.len() {
+                continue;
+            }
+            let sharp = match super::heal_selection(&u.body, &again) {
+                Ok(b) => b,
+                Err(e) if stopped() => return Err(e),
+                Err(_) => continue,
+            };
+            let mut more = u.steps;
+            let Some(h) = sharp.history().cloned() else { continue };
+            more.push(h);
+            let mut done = Some(sharp);
+            for (piece, op) in &u.redo {
+                let Some(b) = done.take() else { break };
+                done = match crate::boolean(&b, piece, *op) {
+                    Ok(Some(next)) => next.history().cloned().map(|h| {
+                        more.push(h);
+                        next
+                    }),
+                    Err(e) if stopped() => return Err(e),
+                    _ => None,
+                };
+            }
+            let Some(mut done) = done else { continue };
+            if let Ok(joined) = crate::heal::heal(&done, done.split_keep())
+                && let Some(h) = joined.history().cloned()
+            {
+                more.push(h);
+                done = joined;
+            }
+            if matches!(crate::validation::failing_check(&done), Ok(None)) {
+                return Ok(Some((done, more)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// A later feature's change near faces of it undone ([`undo_near`]): the body, each step's
+/// history over the one before it (the first over the body it was undone on), and how to do it
+/// again: each piece put back or cut away, with the boolean that does it again.
+struct Undone {
+    body: Body,
+    steps: Vec<History>,
+    redo: Vec<(Body, crate::BoolOp)>,
+}
+
+/// The change a later feature made to `body` near its faces `made` undone by `earlier`, the body
+/// as it was before that feature (from the timeline): near those faces (within `margin` of
+/// their box), what the feature added (the material `body` has there and `earlier` has not) is
+/// cut away and what it removed (the material `earlier` has there and `body` has not) is put
+/// back, only the pieces its faces bound (a feature after it may have changed the body nearby
+/// too, and that change stays), each an exact boolean; then the edges the booleans split along
+/// one curve are joined again. `None` where a step fails, nothing changes, or the result is not
+/// `body` without the change: not valid, or a face of it that is no one face of `body` or is
+/// one of `made`; with `all_kept`, also where a face of `body` other than `made` is lost (a
+/// round's faces go and nothing else; a cut's own rounds go with it).
+fn undo_near(body: &Body, made: &BTreeSet<usize>, margin: f64, earlier: &Body, all_kept: bool) -> Result<Option<Undone>> {
     let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
     let boolean = |a: &Body, b: &Body, op: crate::BoolOp| -> Result<Option<Option<Body>>> {
         match crate::boolean(a, b, op) {
@@ -270,20 +375,21 @@ fn cut_earlier(body: &Body, rec: &Brep, later: &BTreeSet<usize>, radius: f64, ea
             Err(_) => Ok(None),
         }
     };
+    let rec = body.record();
     let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
     let mut hi = -lo;
-    for &f in later {
+    for &f in made {
         let Ok(sheet) = crate::surfaces::face_sheet(body, f) else { return Ok(None) };
         let Ok(b) = sheet.exact_bounds() else { return Ok(None) };
         lo = Vec3::new(lo.x.min(b.min.x), lo.y.min(b.min.y), lo.z.min(b.min.z));
         hi = Vec3::new(hi.x.max(b.max.x), hi.y.max(b.max.y), hi.z.max(b.max.z));
     }
-    let grow = Vec3::new(width, width, width);
+    let grow = Vec3::new(margin, margin, margin);
     let tol = crate::body::round_edge_tolerance_at(body.size());
-    // Points of the round's faces (the middles of their edges): a piece the round bounds has
-    // them on its boundary.
+    // Points of the feature's faces (the middles of their edges): a piece they bound has them
+    // on its boundary.
     let mut touch = Vec::new();
-    for &f in later {
+    for &f in made {
         for (e, _) in across(rec, f) {
             if let Some(c) = body.edge_curve(e) {
                 let [t0, t1] = c.interval();
@@ -292,54 +398,49 @@ fn cut_earlier(body: &Body, rec: &Brep, later: &BTreeSet<usize>, radius: f64, ea
         }
     }
     let Ok(near) = crate::box_solid(lo - grow, hi + grow) else { return Ok(None) };
-    let mut cut = body.clone();
+    let mut undone = body.clone();
     let mut steps = Vec::new();
-    // what the round filled in, then what it cut away
-    for (from, less, op) in [(body, earlier, crate::BoolOp::Cut), (earlier, body, crate::BoolOp::Union)] {
+    let mut redo = Vec::new();
+    // what the feature added, then what it removed
+    for (from, less, op, again) in [(body, earlier, crate::BoolOp::Cut, crate::BoolOp::Union), (earlier, body, crate::BoolOp::Union, crate::BoolOp::Cut)] {
         let Some(diff) = boolean(from, less, crate::BoolOp::Cut)? else { return Ok(None) };
         let Some(diff) = diff else { continue };
         let Some(part) = boolean(&diff, &near, crate::BoolOp::Intersect)? else { return Ok(None) };
         let Some(part) = part else { continue };
-        // Only the pieces the round bounds: a feature after the round may have changed the
-        // body nearby too, and that change stays.
         let Ok(pieces) = part.lumps() else { return Ok(None) };
         for piece in pieces {
-            let bounded = touch.iter().any(|&p| piece.nearest_face(p).is_some_and(|(d, _)| d <= tol));
-            if !bounded {
+            if !touch.iter().any(|&p| piece.nearest_face(p).is_some_and(|(d, _)| d <= tol)) {
                 continue;
             }
-            let Some(Some(next)) = boolean(&cut, &piece, op)? else { return Ok(None) };
+            let Some(Some(next)) = boolean(&undone, &piece, op)? else { return Ok(None) };
             let Some(h) = next.history().cloned() else { return Ok(None) };
             steps.push(h);
-            cut = next;
+            undone = next;
+            redo.push((piece, again));
         }
     }
-    // The edges the cuts split along one curve joined again (a rail the round ran along, now
-    // the sharp edge, in one piece as before the round).
-    if let Ok(joined) = crate::heal::heal(&cut, cut.split_keep())
+    if let Ok(joined) = crate::heal::heal(&undone, undone.split_keep())
         && let Some(h) = joined.history().cloned()
     {
         steps.push(h);
-        cut = joined;
+        undone = joined;
     }
-    if steps.is_empty() || !matches!(crate::validation::failing_check(&cut), Ok(None)) {
+    if redo.is_empty() || !matches!(crate::validation::failing_check(&undone), Ok(None)) {
         return Ok(None);
     }
-    // Every face of the result one face of `body` that is not the round's, and every such
-    // face still there.
     let refs: Vec<&History> = steps.iter().collect();
     let mut kept = BTreeSet::new();
-    for g in 0..cut.face_count() {
+    for g in 0..undone.face_count() {
         let Some(origins) = traced_body_face(&refs, g) else { return Ok(None) };
-        if origins.len() != 1 || origins.iter().any(|o| later.contains(o)) {
+        if origins.len() != 1 || origins.iter().any(|o| made.contains(o)) {
             return Ok(None);
         }
         kept.extend(origins);
     }
-    if kept.len() + later.len() != rec.faces.len() {
+    if all_kept && kept.len() + made.len() != rec.faces.len() {
         return Ok(None);
     }
-    Ok(Some((cut, steps)))
+    Ok(Some(Undone { body: undone, steps, redo }))
 }
 
 thread_local! {
@@ -425,7 +526,7 @@ impl Drop for Inside {
     }
 }
 
-/// Face `face` of the last of `steps`, the later round undone ([`cut_earlier`]), followed back to the
+/// Face `face` of the last of `steps`, the later round undone ([`undo_near`]), followed back to the
 /// faces of `body` it lies on: a face the cut's tool shares (on the same surface) is the body's
 /// face. `None` where a step made it from the tool alone.
 fn traced_body_face(steps: &[&History], face: usize) -> Option<BTreeSet<usize>> {
