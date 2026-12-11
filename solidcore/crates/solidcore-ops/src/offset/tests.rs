@@ -13219,25 +13219,38 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
         true,
     )
     .unwrap();
-    assert!(tool.is_manifold_solid().unwrap());
+    let rotated = tool.copy().unwrap();
+    let (sin, cos) = det::sin_cos(0.35);
+    rotated
+        .transform(&[
+            [cos, -sin, 0.0, 0.0],
+            [sin, cos, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+
     // Eight times the area of the 8 by 2 rectangle less the circular segment above z = 3.
     let expected_volume = 8.0 * (22.0 - 12.5 * det::acos(0.6));
-    for distance in [0.25, 0.5] {
-        // The plane moves to z = 5 + d and the cylinder ends at z = 5 - d.
-        // No extension of either support can close the gap of width 2d.
-        let error = offset_solid(&tool, distance, false).unwrap_err();
-        assert!(
-            matches!(
-                error,
-                Error::OffsetRefused {
-                    face: Some(_),
-                    why: OffsetRefusal::FacesApart,
-                }
-            ),
-            "{distance}: {error}"
-        );
-        assert_eq!(tool.counts().unwrap(), [6, 12, 8]);
-        assert_eq!(tool.to_record().unwrap().0.shells.len(), 1);
-        assert!(rel(volume(&tool), expected_volume) < 1e-8);
+    for (tool, placement) in [(tool, "axis-aligned"), (rotated, "rotated")] {
+        assert!(tool.is_manifold_solid().unwrap(), "{placement}");
+        for distance in [0.25, 0.5] {
+            // The plane moves to z = 5 + d and the cylinder ends at z = 5 - d.
+            // No extension of either support can close the gap of width 2d.
+            let error = offset_solid(&tool, distance, false).unwrap_err();
+            assert!(
+                matches!(
+                    error,
+                    Error::OffsetRefused {
+                        face: Some(_),
+                        why: OffsetRefusal::FacesApart,
+                    }
+                ),
+                "{placement}, {distance}: {error}"
+            );
+            assert_eq!(tool.counts().unwrap(), [6, 12, 8]);
+            assert_eq!(tool.to_record().unwrap().0.shells.len(), 1);
+            assert!(rel(volume(&tool), expected_volume) < 1e-8);
+        }
     }
 }
