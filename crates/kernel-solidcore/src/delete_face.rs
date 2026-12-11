@@ -4086,11 +4086,12 @@ mod tests {
 
     /// The plain pick runs first: a pick that heals on its own grows nothing and gives the plain
     /// result (a boss top inside its deleted round has the topology of a hole's floor, yet must
-    /// stay). A chamfered post's wall alone is refused plain; grown, it takes the floor along and
-    /// the chamfer's band is capped flat where the wall met it: the cone top.
+    /// stay). A chamfered post's wall alone is refused plain; growing it would take the floor
+    /// along and cap the chamfer's band flat, keeping a 2 mm frustum (488pi/3 of about 2963pi),
+    /// so the grown pick refuses too and says to delete the body.
     #[test]
     fn a_pick_that_heals_on_its_own_grows_nothing() {
-        use super::{Growth, delete_faces_grown};
+        use super::delete_faces_grown;
 
         let same = |body: &crate::Body, picks: &[usize]| {
             let plain = delete_faces(body, picks).unwrap();
@@ -4105,17 +4106,8 @@ mod tests {
         same(&chamfered, &cone_faces(&chamfered, false));
         let wall = cylinder_faces(&chamfered);
         assert!(delete_faces(&chamfered, &wall).is_err());
-        let grown = delete_faces_grown(&chamfered, &wall).unwrap();
-        let floor = faces_where(&chamfered, |p| p.z.abs() < 1e-6);
-        assert_eq!((grown.added.clone(), grown.growth), (floor, Some(Growth::Enclosed)));
-        let want = 488.0 * std::f64::consts::PI / 3.0;
-        let v = grown.body.volume_at(1e-3).unwrap();
-        assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
-        assert_eq!(grown.body.face_count(), 3);
-        assert_eq!(cone_faces(&grown.body, false).len(), 1);
-        sound(&grown.body);
-        let b = grown.body.exact_bounds().unwrap();
-        assert!((b.min.z - 28.0).abs() < 1e-6 && (b.max.z - 30.0).abs() < 1e-6, "{:?} {:?}", b.min, b.max);
+        let refusal = delete_faces_grown(&chamfered, &wall).unwrap_err().to_string();
+        assert!(refusal.contains("remove most of the body") && refusal.contains("delete the body instead"), "{refusal}");
 
         let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 5.0)).unwrap();
         let boss = cylinder(Vec3::new(20.0, 15.0, 5.0), Vec3::Z, 5.0, 8.0).unwrap();
