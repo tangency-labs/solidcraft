@@ -476,6 +476,16 @@ fn surface_on(
         let (p_knots, h) = profile_nurbs(profile, Some(along))?;
         let fp = match profile.as_ref() {
             Curve::Circle { .. } | Curve::Ellipse { .. } => curve(profile, along)?.1,
+            // profile_nurbs retains a spline's complete net and original knots. The
+            // boundary window may be lifted around a closed profile to another period;
+            // it is not the domain of that retained net. Request trims on the net's
+            // own interval, leaving the boundary loops to delimit the face on it.
+            Curve::Spline { .. } | Curve::RationalSpline { .. } => {
+                match super::label::knot_domain(&p_knots, h.len()) {
+                    super::label::Natural::Range(a, b) if a < b => [a, b],
+                    _ => return None,
+                }
+            }
             _ => along,
         };
         let (o, x, y, k) = revolution_frame(&h, *origin, *axis)?;
