@@ -26,12 +26,25 @@ fn now() -> Result<f64, String> {
     web_sys::window().and_then(|w| w.performance()).map(|p| p.now()).filter(|t| t.is_finite()).ok_or("browser worker clock unavailable".into())
 }
 
-/// `href` names one of the app's own files next to the page: `solidcraft-web[-<hash>]<suffix>`.
+/// `href` names one of the app's own files next to the page: `solidcraft-web[-<hash>]<suffix>`,
+/// or the build with threads' under `threads/`.
 /// (`compute-worker.js` checks again that it is on the page's origin and folder.)
 fn app_file(href: &str, suffix: &str) -> bool {
     let name = href.strip_prefix("./").unwrap_or(href);
+    // (the build with threads is the same files under `threads/`)
+    let name = name.strip_prefix("threads/").unwrap_or(name);
     let hash = name.strip_prefix("solidcraft-web").and_then(|rest| rest.strip_suffix(suffix));
     hash.is_some_and(|h| h.is_empty() || h.strip_prefix('-').is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_hexdigit())))
+}
+
+/// The wasm-bindgen script this page runs, as its preload link names it (the loader in
+/// `index.html` names the build it started); `None` where none is named. For the build with
+/// threads' workers (`threads.rs`).
+#[cfg(target_feature = "atomics")]
+pub(crate) fn page_glue() -> Option<String> {
+    let document = web_sys::window().and_then(|w| w.document())?;
+    let href = document.query_selector("link[rel='modulepreload'][href*='solidcraft-web']").ok().flatten()?.get_attribute("href")?;
+    app_file(&href, ".js").then_some(href)
 }
 
 impl Port {

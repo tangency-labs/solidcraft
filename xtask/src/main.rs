@@ -54,6 +54,7 @@ mod ui_text_ids;
 mod web_offline;
 mod web_offline_test;
 mod web_size;
+mod web_threads;
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -254,6 +255,10 @@ commands:
   web-offline [DIR]
                   write the web build's service worker (sw.js: offline use, updates); run by
                   Trunk after release builds of apps/solidcraft-web, or on a built site in DIR
+  web-threads [--site DIR] [--threads DIR]
+                  put the web build with threads (default dist/web-threads, packaging/web/build.sh)
+                  under threads/ in the site (default dist/web), with a loader that starts it where
+                  the page is cross-origin isolated; then writes sw.js again
   web-size [--site DIR] [--budget FILE]
                   the web build's wasm files (default: dist/web): raw, gzip and code-section sizes,
                   code by crate when a name section is left, against xtask/web-size-budget.toml;
@@ -359,6 +364,7 @@ fn main() -> ExitCode {
             web_offline_test::run(&root(), site, true)
         }
         Some("web-size") => web_size::run(&root(), &rest),
+        Some("web-threads") => web_threads::run(&root(), &rest),
         Some("perf-big") => cmd_perf_big(&rest),
         Some("web-api-test") => {
             let site = rest.iter().position(|a| *a == "--site").and_then(|i| rest.get(i + 1)).copied().unwrap_or("dist/web");

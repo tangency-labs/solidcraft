@@ -27,6 +27,10 @@ header() { curl -fsI "$1" | tr -d '\r' | awk -v h="$(echo "$2" | tr '[:upper:]' 
 curl -fs "$BASE/" | grep -q 'solidcraft_canvas' || fail "index.html is not the app"
 [ "$(header "$BASE/" Cache-Control)" = no-cache ] || fail "index.html must not be cached"
 [ "$(header "$BASE/sw.js" Cache-Control)" = no-cache ] || fail "sw.js must not be cached"
+# Cross-origin isolated, so the page starts the build with threads (threads/).
+[ "$(header "$BASE/" Cross-Origin-Opener-Policy)" = same-origin ] || fail "index.html needs COOP same-origin"
+[ "$(header "$BASE/" Cross-Origin-Embedder-Policy)" = require-corp ] || fail "index.html needs COEP require-corp"
+curl -fs "$BASE/" | grep -q 'threads/solidcraft-web-' || fail "the site has no build with threads"
 curl -fs "$BASE/sw.js" | grep -q 'const VERSION = "dev"' && fail "sw.js is the unbuilt template (not a release build)"
 [ "$(header "$BASE/build.json" Cache-Control)" = no-cache ] || fail "build.json must not be cached"
 

@@ -21,7 +21,10 @@ const SW: &str = "sw.js";
 const BUILD: &str = "build.json";
 /// Files the app fetches only when it needs them (Japanese ~4.7 MB and the Chinese and Korean
 /// subsets under `fonts/` in apps/solidcraft-web): not kept for offline use, so not every user
-/// downloads them. The worker leaves them to the network.
+/// downloads them. The worker leaves them to the network. (The build with threads under
+/// `threads/`, `cargo xtask web-threads`, is kept with the rest: a launch only starts a build
+/// whose every file is kept, and the pages this worker answers are the cross-origin isolated
+/// ones that start it.)
 const ON_DEMAND: &[&str] = &["fonts/"];
 /// The version that makes sw.js retire (the template's own).
 const RETIRE_VERSION: &str = "dev";

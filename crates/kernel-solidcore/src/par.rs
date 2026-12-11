@@ -1,5 +1,5 @@
-//! Ordered parallel map over independent items, on the process-wide worker pool (desktop
-//! only; the browser build runs serially). Each item runs under [`crate::guard`], so a panic in
+//! Ordered parallel map over independent items, on threads (`solidcore_par`: std threads on the
+//! desktop, the browser build's worker pool, else the calling thread). Each item runs under [`crate::guard`], so a panic in
 //! one item is that item's error and never reaches the pool.
 
 use crate::{Result, guard};
@@ -16,8 +16,8 @@ pub fn kernel_thread(name: &str) -> std::thread::Builder {
 }
 
 /// Run `f` on every item, spread over plain threads (one per core, at most `max_threads`),
-/// each pulling the next item; on the calling thread in the browser build or when threads
-/// cannot be started. Each call runs under [`crate::guard`] (a panic is that item's loss).
+/// each pulling the next item ([`solidcore_par::map`]: the browser build's worker pool where it
+/// has one); on the calling thread where there are no threads. Each call runs under [`crate::guard`] (a panic is that item's loss).
 ///
 /// Plain threads rather than the worker pool: an item may wait on a lazily filled cell that
 /// another item is filling, and a pool worker that picked up a second item while it waited
@@ -99,43 +99,9 @@ pub fn map_on_threads<T: Sync, R: Send>(items: &[T], max_threads: usize, f: impl
             })
         })
     };
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let threads = std::thread::available_parallelism().map(usize::from).unwrap_or(1).min(max_threads).min(items.len());
-        if threads > 1 {
-            let next = AtomicUsize::new(0);
-            let work = || {
-                let mut done = Vec::new();
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(item) = items.get(i) else { break };
-                    done.push((i, one(item)));
-                }
-                done
-            };
-            let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
-            std::thread::scope(|scope| {
-                // A thread that cannot start leaves its share to the others.
-                let helpers: Vec<_> = (1..threads).filter_map(|_| kernel_thread("solidcraft-each").spawn_scoped(scope, work).ok()).collect();
-                let mut all = work();
-                for h in helpers {
-                    // `work` never panics (every item runs under the guard).
-                    if let Ok(done) = h.join() {
-                        all.extend(done);
-                    }
-                }
-                for (i, r) in all {
-                    if let Some(slot) = out.get_mut(i) {
-                        *slot = r;
-                    }
-                }
-            });
-            return out;
-        }
-    }
-    let _ = max_threads;
-    items.iter().map(one).collect()
+    // Std threads on the desktop, the browser build's worker pool, or this thread
+    // (solidcore_par); every item already runs under the guard, so `None` is only a lost worker.
+    solidcore_par::map("solidcraft-each", items, max_threads, one).into_iter().map(Option::flatten).collect()
 }
 
 #[cfg(test)]

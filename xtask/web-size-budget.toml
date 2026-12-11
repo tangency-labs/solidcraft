@@ -9,3 +9,11 @@ raw = 256000000
 gzip = 90000000
 baseline-raw = 204912832
 baseline-gzip = 72293076
+
+# The build with threads (threads/ in the site, `cargo xtask web-threads`): the same app with wasm
+# atomics, under the same limits. Baseline: its first build (2026-12-10).
+["threads/solidcraft-web"]
+raw = 256000000
+gzip = 90000000
+baseline-raw = 229807115
+baseline-gzip = 79269061

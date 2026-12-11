@@ -5,6 +5,8 @@
 //! directory (output in `dist/web`). URL flags: `?webgl` forces WebGL2 (remembered until
 //! `?webgpu`), `?sample` opens the sample part, `?embed=editor` runs it as an editing embed in a
 //! host page (no application bar or start page; nothing kept in the browser; #8517).
+// The build with threads (packaging/web/build.sh, a pinned nightly) waits with wasm's atomic wait.
+#![cfg_attr(all(target_arch = "wasm32", target_feature = "atomics"), feature(stdarch_wasm_atomic_wait))]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 #[cfg(target_arch = "wasm32")]
@@ -35,6 +37,8 @@ mod pen_detection;
 mod pointer_stream;
 #[cfg(any(target_arch = "wasm32", test))]
 mod space_mouse;
+#[cfg(all(target_arch = "wasm32", target_feature = "atomics"))]
+mod threads;
 #[cfg(target_arch = "wasm32")]
 mod tickets;
 #[cfg(all(target_arch = "wasm32", feature = "usage-stats"))]
@@ -1931,6 +1935,11 @@ mod web {
 
 #[cfg(target_arch = "wasm32")]
 fn main() {
+    // A worker of the build with threads (`thread-worker.js`) runs only the work it is handed.
+    #[cfg(target_feature = "atomics")]
+    if threads::is_worker() {
+        return;
+    }
     // The command families that live in crates of their own, before the first command lookup.
     solidcraft_engine_app::install();
     // The commit and build date, stamped by this crate's build script, not the library crates'.
@@ -1946,6 +1955,9 @@ fn main() {
     if compute_worker::start() {
         return;
     }
+    // The build with threads shares the kernel's parallel work over web workers.
+    #[cfg(target_feature = "atomics")]
+    threads::start();
     web::start();
 }
 

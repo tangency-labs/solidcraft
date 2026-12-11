@@ -65,7 +65,8 @@ pub fn run(root: &Path, rest: &[&str]) -> Result<(), String> {
             .collect();
         if !over.is_empty() {
             failures.push(format!(
-                "{shown} is over its budget: {}.\nIf the growth is intended, replace the [{name}] table in {BUDGET_FILE} with:\n{}",
+                "{shown} is over its budget: {}.\nIf the growth is intended, replace the [{}] table in {BUDGET_FILE} with:\n{}",
+                table_key(name),
                 over.join(", "),
                 budget_lines(name, *raw, *gzip)
             ));
@@ -124,24 +125,32 @@ fn parse_budgets(text: &str) -> Result<BTreeMap<String, Budget>, String> {
 /// The budget table for a wasm measured at `raw` and `gzip` bytes, with the headroom.
 fn budget_lines(name: &str, raw: u64, gzip: u64) -> String {
     let limit = |v: u64| v + v * HEADROOM_PERCENT / 100;
-    format!("[{name}]\nraw = {}\ngzip = {}\nbaseline-raw = {raw}\nbaseline-gzip = {gzip}", limit(raw), limit(gzip))
+    format!("[{}]\nraw = {}\ngzip = {}\nbaseline-raw = {raw}\nbaseline-gzip = {gzip}", table_key(name), limit(raw), limit(gzip))
 }
 
-/// Every `*_bg.wasm` under `site`, keyed by its name without `_bg.wasm` and Trunk's `-<hash>`.
+/// `name` as a TOML table key: quoted where it is not a bare key (`threads/solidcraft-web`).
+fn table_key(name: &str) -> String {
+    if name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') { name.to_owned() } else { format!("{name:?}") }
+}
+
+/// Every `*_bg.wasm` under `site`, keyed by its folder in the site and its name without
+/// `_bg.wasm` and Trunk's `-<hash>` (`solidcraft-web`, and `threads/solidcraft-web` for the build
+/// with threads).
 fn find_wasm(site: &Path) -> Result<Vec<(String, PathBuf)>, String> {
-    fn walk(dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
+    fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
         for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
             let p = e.map_err(|e| format!("{}: {e}", dir.display()))?.path();
             if p.is_dir() {
-                walk(&p, out)?;
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                walk(&p, &format!("{prefix}{name}/"), out)?;
             } else if let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix("_bg.wasm")) {
-                out.push((wasm_name(stem).to_string(), p));
+                out.push((format!("{prefix}{}", wasm_name(stem)), p));
             }
         }
         Ok(())
     }
     let mut out = Vec::new();
-    walk(site, &mut out)?;
+    walk(site, "", &mut out)?;
     out.sort();
     Ok(out)
 }
@@ -451,6 +460,9 @@ mod tests {
         let lines = budget_lines("solidcraft-web", 1_000, 400);
         let parsed = parse_budgets(&lines).unwrap();
         assert_eq!(parsed["solidcraft-web"], Budget { raw: 1_030, gzip: 412, baseline_raw: 1_000, baseline_gzip: 400 });
+        let lines = budget_lines("threads/solidcraft-web", 1_000, 400);
+        assert!(lines.starts_with("[\"threads/solidcraft-web\"]"), "{lines}");
+        assert!(parse_budgets(&lines).unwrap().contains_key("threads/solidcraft-web"));
     }
 
     #[test]
@@ -458,6 +470,7 @@ mod tests {
         let text = std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("web-size-budget.toml")).unwrap();
         let budgets = parse_budgets(&text).unwrap();
         assert!(budgets.contains_key("solidcraft-web"));
-        assert_eq!(budgets.len(), 1, "one wasm: the app, which also runs the Forms compute worker");
+        assert!(budgets.contains_key("threads/solidcraft-web"));
+        assert_eq!(budgets.len(), 2, "two wasm: the app (which also runs the Forms compute worker) and its build with threads");
     }
 }

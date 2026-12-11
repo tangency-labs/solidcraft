@@ -20,8 +20,8 @@ self.addEventListener(
   async (event) => {
     try {
       const { glue, wasm, module } = event.data || {};
-      const script = appFile(glue, /^solidcraft-web(?:-[0-9a-f]+)?\.js$/);
-      const compiled = module instanceof WebAssembly.Module ? module : appFile(wasm, /^solidcraft-web(?:-[0-9a-f]+)?_bg\.wasm$/);
+      const script = appFile(glue, /^(?:threads\/)?solidcraft-web(?:-[0-9a-f]+)?\.js$/);
+      const compiled = module instanceof WebAssembly.Module ? module : appFile(wasm, /^(?:threads\/)?solidcraft-web(?:-[0-9a-f]+)?_bg\.wasm$/);
       const { default: init } = await import(script);
       await init({ module_or_path: compiled });
     } catch (error) {
