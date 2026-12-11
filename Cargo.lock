@@ -6762,19 +6762,10 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-cam"
-version = "0.59.0"
+version = "0.63.0"
 dependencies = [
+ "cad-geom",
  "cad-values",
- "serde",
- "serde_json",
- "solidcraft-geom",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "solidcraft-cam"
-version = "0.5.0"
-dependencies = [
  "serde",
  "serde_json",
  "solidcraft-geom",

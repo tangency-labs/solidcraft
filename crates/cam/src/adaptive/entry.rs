@@ -11,7 +11,7 @@
 //! before it, is under the limit; otherwise a ramp down the first pass at the caller's angle, or
 //! a shallow default when none was asked for.
 
-use solidcore_record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
 use crate::offset::Shape;

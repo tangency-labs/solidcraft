@@ -2,6 +2,7 @@
 //! toolpaths worked out from them, and G-code programs. Operations cut where a sketch's
 //! profiles are; toolpaths are never stored, so they follow the design.
 
+use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_cam::{
@@ -276,7 +277,7 @@ fn tool_param(s: &Session, p: &Value, cmd: &str, was: Option<&Tool>) -> Result<T
             || {
                 if kind == ToolKind::VBit {
                     let tip = tip_diameter.unwrap_or(0.0);
-                    (diameter - tip) / (2.0 * (included_angle.unwrap_or(90.0) * 0.5).to_radians().tan())
+                    (diameter - tip) / (2.0 * (included_angle.unwrap_or(90.0) * 0.5).to_radians().det_tan())
                 } else {
                     diameter * 3.0
                 }
@@ -792,7 +793,7 @@ fn to_setup(plane: &Plane, frame: &Frame, regions: &[Region2]) -> Result<Vec<Reg
     }
     let mirrored = facing < 0.0;
     let x_axis = plane.dir_to_world(Vec2::new(1.0, 0.0));
-    let turn = x_axis.dot(frame.y).atan2(x_axis.dot(frame.x));
+    let turn = x_axis.dot(frame.y).det_atan2(x_axis.dot(frame.x));
     let point = |p: Vec2| {
         let w = frame.local(plane.to_world(p));
         Vec2::new(w.x, w.y)

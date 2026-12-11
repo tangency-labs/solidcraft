@@ -195,7 +195,7 @@ pub enum CamOperationKind {
         /// Most feed any move may run at (mm/min, a number expression, above 0).
         max_feed: Expr,
         /// Steepest descent into each depth pass (an angle expression; 0 plunges).
-        #[serde(default = "default_ramp")]
+        #[serde(default = "default_ramp_expr")]
         ramp_angle: Expr,
     },
     /// Drills at the centre of each profile.
@@ -231,6 +231,10 @@ pub enum CamOperationKind {
 }
 
 fn default_ramp() -> String {
+    "3 deg".into()
+}
+
+fn default_ramp_expr() -> Expr {
     "3 deg".into()
 }
 

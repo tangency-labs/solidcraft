@@ -77,7 +77,8 @@ The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing
 - **One topic and one issue per PR.** Never commit `plan/`, build directories (`target*/`) or generated
   reference data; check `git ls-files` before pushing. Run `cargo xtask ci` before pushing: it runs what
   your change needs.
-  Commit after every feature arc that builds.
+  Commit after every feature arc that builds. Name the issue in every commit message:
+  `<area>: <what> (#123)`; reviewers check.
 - **Merge flow.** The heavy CI jobs start when a maintainer adds `approved-for-ci`. Contributors don't
   queue or merge their own PRs: a maintainer or steward adds `ready to merge` (and `approved-for-ci` for
   a fork), and the merge shepherd enqueues the PR once it is green and passes the review gates

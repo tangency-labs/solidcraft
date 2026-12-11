@@ -1,20 +1,34 @@
 {
   "ar": {
-    "cmd.cam.op.engagement_driven": "تفريغ موجَّه بالتحميل"
+    "cmd.cam.op.engagement_driven": "تفريغ موجَّه بالتحميل",
+    "help.cam.op.engagement_driven": "يزيل المنطقة التي يحيط بها المخطط، باختيار كل خطوة من القوس الملامس المقيس في المادة المتبقية بدل خطوة ثابتة، فيبقى الحمل على القاطع ثابتًا. استخدمه للجيوب التي تجعل فيها الخطوة الثابتة الحمل على الأداة ثقيلًا جدًا."
+  },
+  "de": {
+    "cmd.cam.op.engagement_driven": "Eingriffsgesteuert",
+    "help.cam.op.engagement_driven": "Räumt die von einem Profil umschlossene Fläche aus, indem jeder Schritt aus dem Eingriffswinkel im noch stehenden Material folgt statt einem festen Bahnabstand, sodass die Schneide gleichmäßig belastet bleibt. Für Taschen, in denen ein fester Bahnabstand das Werkzeug zu stark belasten würde."
   },
   "en": {
-    "cmd.cam.op.engagement_driven": "Engagement-Driven"
+    "cmd.cam.op.engagement_driven": "Engagement-Driven",
+    "help.cam.op.engagement_driven": "Clears the area a profile encloses by taking each step from the engaged arc measured in the material still there, rather than from a fixed stepover, so the cutter keeps a steady load. Use it for pockets where a fixed stepover would load the tool too heavily."
   },
   "he": {
-    "cmd.cam.op.engagement_driven": "פינוי מונחה עומס"
+    "cmd.cam.op.engagement_driven": "פינוי מונחה עומס",
+    "help.cam.op.engagement_driven": "מפנה את השטח שסגור על ידי פרופיל בבחירת כל צעד לפי הקשת הנכנסת בחומר שנשאר ולא לפי צעד קבוע, כך שהעומס על החותך נשאר אחיד. מתאים לכיסים שבהם צעד קבוע מעמיס על הכלי יותר מדי."
   },
   "ja": {
-    "cmd.cam.op.engagement_driven": "エンゲージメント駆動"
+    "cmd.cam.op.engagement_driven": "エンゲージメント駆動",
+    "help.cam.op.engagement_driven": "プロファイルが囲む領域を、固定の送りピッチではなく残っている材料で測った関与円弧から各ステップを決めて取り除き、工具への負荷を一定に保ちます。固定ピッチでは工具に負荷がかかりすぎるポケットに使います。"
+  },
+  "ko": {
+    "cmd.cam.op.engagement_driven": "접촉 기반",
+    "help.cam.op.engagement_driven": "프로파일이 둘러싼 영역을 고정 스텝오버 대신 남아 있는 재료에서 측정한 접촉 호를 따라 각 단계를 정해 제거하므로 공구 부하가 일정하게 유지됩니다. 고정 스텝오버로는 공구에 부하가 너무 큰 포켓에 사용하세요."
   },
   "vi": {
-    "cmd.cam.op.engagement_driven": "Phay hốc theo góc ăn dao"
+    "cmd.cam.op.engagement_driven": "Phay hốc theo góc ăn dao",
+    "help.cam.op.engagement_driven": "Dọn vùng do một biên dạng bao quanh bằng cách chọn từng bước theo cung ăn khớp đo trong vật liệu còn lại thay vì bước tiến cố định, nhờ đó dao giữ tải ổn định. Dùng cho túi mà bước tiến cố định sẽ làm dao quá tải."
   },
   "zh": {
-    "cmd.cam.op.engagement_driven": "切削接合驱动"
+    "cmd.cam.op.engagement_driven": "切削接合驱动",
+    "help.cam.op.engagement_driven": "按仍在材料中测得的切入圆弧决定每一步，而不是按固定的行距，清除轮廓围住的区域，使刀具负荷保持平稳。用于固定行距会让刀具负荷过重的型腔。"
   }
 }

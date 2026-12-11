@@ -37,9 +37,10 @@
 //! generator is bounded — attempts per pass, passes per level, moves per path — and every bound
 //! is an error, never a hang. No `unwrap`, `expect`, `panic` or `unsafe`: the crate denies them.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::check::verify;
@@ -485,7 +486,7 @@ impl<'a> Planner<'a> {
                         return self.cut_to(piece.end(), z1, tag);
                     };
                     if self.arc_is_concave(piece) {
-                        let reach = rho / (delta * 0.5).cos();
+                        let reach = rho / (delta * 0.5).det_cos();
                         for k in 0..=n {
                             let t = k as f64 / n as f64;
                             let to = c + Vec2::from_angle(a0 + sweep * t) * reach;
@@ -582,7 +583,7 @@ impl<'a> Planner<'a> {
             return Ok(());
         }
         let length: f64 = lp.iter().map(Piece::length).sum();
-        let laps = (drop / angle.tan() / length - 1e-9).ceil().max(1.0);
+        let laps = (drop / angle.det_tan() / length - 1e-9).ceil().max(1.0);
         if !(angle > 0.0) || !(length > 1e-3) || !(laps <= 2000.0) {
             return self.plunge_to(z);
         }

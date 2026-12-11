@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_cam::{Move, Toolpath};
 
@@ -236,8 +237,8 @@ fn contour_profiles_cut_only_the_selected_sketch_profile() {
         let cuts: Vec<(f64, f64)> = points.iter().filter(|p| p[3] == true).map(|p| (p[0].as_f64().unwrap(), p[1].as_f64().unwrap())).collect();
         assert!(!cuts.is_empty());
         for (x, y) in &cuts {
-            assert!((x - center).hypot(y - 10.0) <= 7.05, "cut point ({x}, {y}) is outside selected profile {index}");
-            assert!((x - other).hypot(y - 10.0) > 16.9, "cut point ({x}, {y}) is near the other profile");
+            assert!((x - center).det_hypot(y - 10.0) <= 7.05, "cut point ({x}, {y}) is outside selected profile {index}");
+            assert!((x - other).det_hypot(y - 10.0) > 16.9, "cut point ({x}, {y}) is near the other profile");
         }
     }
 }
@@ -1048,7 +1049,7 @@ fn island_job() -> Session {
 
 /// The closest cutting move comes to `centre` in the plane.
 fn closest_cut(pts: &[cad_values::Vec3], centre: [f64; 2]) -> f64 {
-    pts.iter().map(|p| ((p.x - centre[0]).powi(2) + (p.y - centre[1]).powi(2)).sqrt()).fold(f64::INFINITY, f64::min)
+    pts.iter().map(|p| ((p.x - centre[0]).det_powi(2) + (p.y - centre[1]).det_powi(2)).sqrt()).fold(f64::INFINITY, f64::min)
 }
 
 /// The cuts of the only operation of a one-setup design.
@@ -1194,7 +1195,7 @@ fn sketch_pocket(s: &mut Session, sketch: &str, profiles: Value) -> Value {
 
 #[test]
 fn a_washer_inside_a_plate_hole_is_still_cut() {
-    let from = |q: &cad_values::Vec3| ((q.x - 20.0).powi(2) + (q.y - 15.0).powi(2)).sqrt();
+    let from = |q: &cad_values::Vec3| ((q.x - 20.0).det_powi(2) + (q.y - 15.0).det_powi(2)).sqrt();
     let mut s = washer_job();
     let all = sketch_pocket(&mut s, "Washer", Value::Null);
     let pts = only_cuts(&mut s);
@@ -1224,7 +1225,7 @@ fn a_washer_inside_a_plate_hole_is_still_cut() {
 
 #[test]
 fn an_island_inside_a_hole_is_still_cut() {
-    let from = |q: &cad_values::Vec3| ((q.x - 40.0).powi(2) + (q.y - 30.0).powi(2)).sqrt();
+    let from = |q: &cad_values::Vec3| ((q.x - 40.0).det_powi(2) + (q.y - 30.0).det_powi(2)).sqrt();
     let mut s = three_level_job();
     let all = sketch_pocket(&mut s, "Three", Value::Null);
     let pts = only_cuts(&mut s);
@@ -1251,7 +1252,7 @@ fn a_drill_takes_every_selected_profile() {
             at.push((to.x, to.y));
         }
     }
-    let mut from: Vec<f64> = at.iter().map(|(x, y)| ((x - 20.0).powi(2) + (y - 15.0).powi(2)).sqrt()).collect();
+    let mut from: Vec<f64> = at.iter().map(|(x, y)| ((x - 20.0).det_powi(2) + (y - 15.0).det_powi(2)).sqrt()).collect();
     from.sort_by(f64::total_cmp);
     // The rectangle's own centre, then the two holes 7 and 14 mm from it: a drill still takes
     // every selected profile, including the ones the pocket now leaves as islands.
@@ -1270,7 +1271,7 @@ fn a_contour_outside_the_plate_never_enters_its_hole() {
         json!({"sketch": "Washer", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -5, "stepdown": 5, "side": "outside", "ramp_angle": 0}),
     );
     let pts = only_cuts(&mut s);
-    let from = |q: &cad_values::Vec3| ((q.x - 20.0).powi(2) + (q.y - 15.0).powi(2)).sqrt();
+    let from = |q: &cad_values::Vec3| ((q.x - 20.0).det_powi(2) + (q.y - 15.0).det_powi(2)).sqrt();
     // Round the plate only. The plate's r = 10 hole leaves a 5 mm gap to the washer's edge and
     // the tool is 6 mm, so the pass that would run round the hole from inside (at 7 mm, two tool
     // radii short of 13) is not kept: it would gouge the washer. An island that is the plate's

@@ -1,6 +1,7 @@
 //! 2.5D operations: facing, contours, pockets and drilling. Each one turns planar geometry
 //! and cutting data into a [`Toolpath`] and checks it with [`verify`] before returning it.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use cad_values::{Region2, Vec2, Vec3};
@@ -241,7 +242,7 @@ impl Builder {
             return Ok(());
         }
         let length: f64 = lp.iter().map(Piece::length).sum();
-        let laps = (drop / angle.tan() / length - 1e-9).ceil().max(1.0);
+        let laps = (drop / angle.det_tan() / length - 1e-9).ceil().max(1.0);
         if !(angle > 0.0) || !(length > 1e-3) || !(laps <= MAX_RAMP_LAPS) {
             return self.plunge_to(z);
         }
@@ -499,7 +500,7 @@ pub(crate) fn corner_spur(piece: &Piece, next: &Piece, inward: f64, gap: f64, r:
     let (t_in, t_out) = (piece.tangent_at(1.0), next.tangent_at(0.0));
     let bend = crate::piece::turn(t_in, t_out);
     // Half the corner's inside angle has this sine.
-    let sharp = (bend.abs() * 0.5).cos();
+    let sharp = (bend.abs() * 0.5).det_cos();
     if bend * inward <= 1e-6 || sharp < 0.05 || gap <= r * (1.0 + sharp) + 1e-9 {
         return None;
     }
@@ -641,7 +642,7 @@ pub fn vcarve(regions: &[Region2], tool: &Tool, params: &VCarveParams, cut: &Cut
     let angle = tool.included_angle.unwrap_or(90.0);
     let tip_r = tool.tip_diameter.unwrap_or(0.0) * 0.5;
     let half = (angle * 0.5).to_radians();
-    let tan_half = half.tan();
+    let tan_half = half.det_tan();
     let s_max = tip_r + params.depth_limit * tan_half;
 
     let shape = Shape::from_regions(regions, params.tolerance)?;

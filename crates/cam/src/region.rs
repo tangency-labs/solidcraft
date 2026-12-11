@@ -38,9 +38,10 @@
 #![allow(dead_code)] // nothing outside this module calls it yet: the tests and the
 // remaining-region work that follows are its only users.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::path::{Move, Toolpath, arc_sweep};
@@ -254,7 +255,7 @@ pub(crate) fn crossings(piece: &Piece, p: Vec2) -> f64 {
             if !(s.abs() <= 1.0) {
                 return 0.0;
             }
-            let base = s.clamp(-1.0, 1.0).asin();
+            let base = s.clamp(-1.0, 1.0).det_asin();
             let eps = ON_TOL / piece.length().max(ON_TOL);
             // A whole circle has no joint where its ends meet: its seam counts like any other
             // crossing.
@@ -278,15 +279,15 @@ pub(crate) fn crossings(piece: &Piece, p: Vec2) -> f64 {
                 // piece only when the arc is above the ray just inside it — travelling up into
                 // a start, or down into an end. At a grazing end the tangent is horizontal, so
                 // "above" is second-order: the side -sin θ. An interior crossing always counts.
-                let dy = theta.cos() * sweep.signum();
+                let dy = theta.det_cos() * sweep.signum();
                 let tangent = dy.abs() <= 1e-9;
                 if !whole && t <= eps {
-                    let above = if tangent { -theta.sin() > 0.0 } else { dy > 0.0 };
+                    let above = if tangent { -theta.det_sin() > 0.0 } else { dy > 0.0 };
                     if above {
                         total += 1.0;
                     }
                 } else if !whole && t >= 1.0 - eps {
-                    let above = if tangent { -theta.sin() > 0.0 } else { dy < 0.0 };
+                    let above = if tangent { -theta.det_sin() > 0.0 } else { dy < 0.0 };
                     if above {
                         total -= 1.0;
                     }

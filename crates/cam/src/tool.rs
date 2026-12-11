@@ -1,5 +1,6 @@
 //! Cutting tools.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, invalid};
@@ -117,9 +118,9 @@ impl Tool {
                 return invalid("a V bit's tip diameter must be 0 or more and below its cutting diameter");
             }
             let half = (angle * 0.5).to_radians();
-            let reach = tip * 0.5 + self.flute_length * half.tan();
+            let reach = tip * 0.5 + self.flute_length * half.det_tan();
             if reach > self.radius() + 1e-9 {
-                let longest = (self.diameter - tip) / (2.0 * half.tan());
+                let longest = (self.diameter - tip) / (2.0 * half.det_tan());
                 return invalid(format!(
                     "a V bit's cone must stay inside its cutting diameter over the flutes: tip diameter/2 + flute length × tan(half angle) must be at most diameter/2; at this angle and tip the longest flute length is {longest:.3} mm",
                 ));
