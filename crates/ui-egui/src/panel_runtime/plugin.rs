@@ -223,6 +223,24 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     failure.map_or(Ok(()), Err)
 }
 
+/// Refresh the plugin panel document snapshot when a design tab switch happens
+/// after this frame's `tick_app`, without running plugin callbacks or layout edits.
+pub(super) fn refresh_document_if_stale(app: &crate::SolveApp) -> PanelResult<()> {
+    let Some(integration) = app.panel_runtime.as_ref().filter(|integration| integration.production.is_some()) else {
+        return Ok(());
+    };
+    let stale = integration.plugins.0.try_borrow().is_ok_and(|snapshot| snapshot.document != app.session.document_id);
+    if !stale {
+        return Ok(());
+    }
+    let panels = app.session.plugin_panels();
+    let mut snapshot = integration.plugins.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
+    snapshot.document = app.session.document_id.clone();
+    snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
+    snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
+    Ok(())
+}
+
 fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, panel: PanelSnapshot) -> PanelResult<()> {
     let spec = registration(&panel)?;
     // Guest counters restart in each document execution context.

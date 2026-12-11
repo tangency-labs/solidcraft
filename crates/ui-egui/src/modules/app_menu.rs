@@ -405,6 +405,7 @@ fn file(menu: &mut Menu<'_>, recent: &[String]) {
     menu.menu("file.menu.export", "file_menu.export", "export", |m| {
         m.menu("file.menu.cad_2d", "file_menu.cad_2d", "export", |m| {
             m.format("step", "file_menu.step", "export");
+            m.file("export_iges", "file_menu.iges", "export", F::Export("igs"), None);
             m.command("file.export_view_dxf", "file_menu.view_dxf", "export");
         });
         m.menu("file.menu.mesh", "file_menu.mesh", "mesh_export", |m| {

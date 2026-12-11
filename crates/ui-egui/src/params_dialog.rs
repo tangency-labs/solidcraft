@@ -2278,6 +2278,41 @@ mod tests {
     }
 
     #[test]
+    fn parameter_expression_cell_focus_outline_is_inset_like_the_name_cell() {
+        let mut h = redesign_model();
+        h.app.run("parameters.add", json!({"name":"width","expression":"25 mm"})).unwrap();
+        h.frames(4);
+        let d = h.app.params.as_ref().unwrap();
+        let state = grid_state(d, "user");
+        let columns = redesign::column_order(d);
+        let mut insets = Vec::new();
+        for (col, key) in [(NAME, "name"), (EXPRESSION, "expression")] {
+            let index = columns.iter().position(|id| *id == col).unwrap();
+            ui_kit::Grid::select(&h.ctx, state, "width", 0, index);
+            h.frames(3);
+            let cell = crate::scenario::rect_of(&format!("grid:user:width:{key}")).unwrap();
+            let ring = h
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Rect(r)
+                        if cell.contains(r.rect.center())
+                            && r.stroke.color == solidcraft_theme::Tokens::get().form_primary
+                            && r.stroke.width == 1.5 =>
+                    {
+                        Some(r.rect)
+                    }
+                    _ => None,
+                })
+                .expect("selected cell has a focus outline");
+            insets.push((key, ring.top() - cell.top(), cell.bottom() - ring.bottom()));
+        }
+        assert!(insets[0].1 > 0.0, "name cell outline is inset: {insets:?}");
+        assert_eq!(insets[0].1, insets[1].1, "top inset of the expression outline differs from the name cell's: {insets:?}");
+        assert_eq!(insets[0].2, insets[1].2, "bottom inset of the expression outline differs from the name cell's: {insets:?}");
+    }
+
+    #[test]
     fn params_redesign_used_by_is_plain_text_and_still_opens_readers() {
         let mut h = redesign_model();
         h.app.run("parameters.add", json!({"name":"width","expression":"5 mm"})).unwrap();

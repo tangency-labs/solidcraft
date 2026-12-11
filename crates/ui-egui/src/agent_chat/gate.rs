@@ -54,6 +54,9 @@ const METHODS: &[&str] = &[
     "document.selection",
     // Read only: the design's id and revision, which the agent's tools poll to see changes.
     "document.revision",
+    // Read only: the same id and revision, then a line each time the design changes, so the
+    // agent's tools need not poll (#29607).
+    "control.subscribe",
     "engine.execute",
     "engine.batch",
     "ui.view",
@@ -1022,6 +1025,18 @@ mod tests {
         // How a host page keeps the design (#8517) is not the agent's.
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
+        }
+    }
+
+    /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with
+    /// either reach, and its params are named fields like every other request's.
+    #[test]
+    fn the_agents_tools_may_subscribe_to_design_changes() {
+        for reach in [Reach::AppOnly, Reach::OwnFiles] {
+            for params in [json!({}), json!({"changes": true}), Value::Null] {
+                assert_eq!(request_as("control.subscribe", &params, 0, reach), Verdict::Run { change: false }, "{params}");
+            }
+            assert!(matches!(request_as("control.subscribe", &json!([true]), 0, reach), Verdict::Refuse(_)));
         }
     }
 
