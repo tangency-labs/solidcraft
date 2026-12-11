@@ -7,7 +7,8 @@ use std::fmt::Write as _;
 use solidcore::geom::assert_array::{obj_type_string, AssertArray, AssertReport, ObjectKey};
 use solidcore::geom::tol::ANG_TOL_DEG;
 use solidcore::topology::brep::validation::{
-    check_brep_local, check_brep_scoped, BrepCheck, CheckLevel as KernelCheckLevel,
+    check_brep_local, check_brep_scoped, edge_of_report_key, BrepCheck,
+    CheckLevel as KernelCheckLevel,
 };
 
 /// What a check holds the tolerance pass to: [`ValidityScope::Stitched`] for a body a stitch produced.
@@ -134,7 +135,6 @@ impl Body {
         let guard = self.lock();
         let unknown = guard.naming() == NamingScheme::Unknown;
         let trusted_record = guard.trusted_record();
-        let originals = guard.edge_list().to_vec();
         drop(guard);
         let mut owners = EdgeOwners::default();
         let checked = measure_body_mapped("check", self, |k, b, map| {
@@ -145,7 +145,12 @@ impl Body {
                 take_blend_gaps_side_by_side(k, b, lv, scope);
             }
             let checked = answer(unknown, || check_brep_scoped(k, b, lv, scope))?;
-            owners = EdgeOwners::of(b, map, &originals);
+            if let Ok(c) = &checked {
+                if c.failures().next().is_some() {
+                    let originals = self.lock().edge_list().to_vec();
+                    owners = EdgeOwners::of(b, map, &originals, c);
+                }
+            }
             Ok(checked)
         })?;
         report(checked, &owners)
@@ -222,7 +227,6 @@ impl Body {
             (fs, es)
         };
         let unknown = self.lock().naming() == NamingScheme::Unknown;
-        let originals = self.lock().edge_list().to_vec();
         let mut owners = EdgeOwners::default();
         let checked = measure_body_mapped("check local", self, |k, b, map| {
             // the copy's ids are its own: the entities are mapped to their copies
@@ -238,7 +242,12 @@ impl Body {
                 return Ok(Err(Refusal::Exception));
             };
             let checked = answer(unknown, || check_brep_local(k, b, lv, &faces, &edges))?;
-            owners = EdgeOwners::of(b, map, &originals);
+            if let Ok(c) = &checked {
+                if c.failures().next().is_some() {
+                    let originals = self.lock().edge_list().to_vec();
+                    owners = EdgeOwners::of(b, map, &originals, c);
+                }
+            }
             Ok(checked)
         })?;
         report(checked, &owners)
@@ -397,11 +406,10 @@ fn answer(
 struct EdgeOwners(BTreeMap<ObjectKey, u32>);
 
 impl EdgeOwners {
-    /// The owners of `originals`' edges, by the identities the check ran on `b`, a copy of the
-    /// body that `map` maps those edges to, gives them.
-    fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &[EdgeId]) -> Self {
+    /// The owners of the keys `check`'s failed reports name, by the identities the check ran on
+    /// `b`, a copy of the body that `map` maps `originals`' edges to, gives them.
+    fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &[EdgeId], check: &BrepCheck) -> Self {
         let mut index_of = BTreeMap::new();
-        let mut owners = BTreeMap::new();
         for &original in originals {
             let Some(EntityRef::Edge(copy)) =
                 map.get_at(Some(EntityRef::Edge(original))).ok().flatten()
@@ -409,36 +417,29 @@ impl EdgeOwners {
                 continue;
             };
             index_of.insert(copy, original.index());
-            owners.insert(topology_key(EDGE, copy.index()), original.index());
-            owners.insert(topology_key(CURVE, copy.index()), original.index());
         }
-        for (use_, edgeuse) in b.edgeuses().iter() {
-            let Some(index) = edgeuse.edge.and_then(|e| index_of.get(&e)).copied() else {
-                continue;
-            };
-            owners.insert(topology_key(EDGEUSE, use_.index()), index);
-            owners.insert(topology_key(TRIM, use_.index()), index);
+        let mut owners = BTreeMap::new();
+        for r in check.failures() {
+            for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
+                let Some(index) = edge_of_report_key(b, key)
+                    .and_then(|e| index_of.get(&e))
+                    .copied()
+                else {
+                    continue;
+                };
+                owners.insert(key, index);
+            }
         }
         Self(owners)
     }
 
-    /// The edge `r` is about: the first of its owner, reporter and other object that is one.
+    /// The edge `r` is about: the first of its owner, other and reporter object that is one.
     fn of_report(&self, r: &AssertReport) -> Option<u32> {
         [r.owner, r.other, r.reporter]
             .into_iter()
             .flatten()
             .find_map(|key| self.0.get(&key).copied())
     }
-}
-
-const EDGE: u64 = 16016;
-const EDGEUSE: u64 = 16005;
-const TRIM: u64 = 20003;
-const CURVE: u64 = 20001;
-
-/// The key a report names a topology object by: its type code over its index.
-const fn topology_key(type_code: u64, index: u32) -> ObjectKey {
-    ObjectKey((type_code << 32) | index as u64)
 }
 
 /// The kernel's check `c` as the capi reports it.
