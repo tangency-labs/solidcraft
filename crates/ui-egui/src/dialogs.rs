@@ -1102,6 +1102,7 @@ impl DialogComputation {
         }
         let cmds = apply_commands(app, d)?;
         let mut session = app.session.scratch();
+        session.auto_hide_sketches = app.preferences.auto_hide_sketches;
         // The window's operation check already evaluated this Join (#6901).
         if let Some(joined) = app.op_check.joined_for(&cmds, app.session.revision) {
             session.prime(&joined);
@@ -4587,6 +4588,26 @@ pub(crate) fn put(p: &mut Value, list: &[(&str, &str)]) {
     }
 }
 
+/// Remembered feature-tool toggle: hide the sketch when a feature consumes it (#23256).
+pub(crate) fn hide_sketch_field(hide: &mut bool) -> crate::tool_form::Field<'_> {
+    crate::tool_form::Field::toggle("hide_sketch", "ui.hide_sketch", hide).with_help(tr!("ui.hide_sketch_help"))
+}
+
+/// Sync `app.preferences.auto_hide_sketches` if a feature tool's Hide sketch toggle changed (#23256).
+pub(crate) fn sync_hide_sketch(app: &mut SolveApp, hide: bool) {
+    if app.preferences.auto_hide_sketches != hide {
+        app.preferences.auto_hide_sketches = hide;
+        crate::prefs::sync_auto_hide_sketches(app);
+    }
+}
+
+/// Expanded `Options` section holding [`hide_sketch_field`] for sketch-consuming feature dialogs
+/// that have no other `Options` section of their own.
+pub(crate) fn hide_sketch_options_section(app: &mut SolveApp, host: &mut impl crate::dialogs::tool_body::ToolBody, id: &str) {
+    let mut hide = app.preferences.auto_hide_sketches;
+    crate::dialogs::tool_body::render(host, [crate::tool_form::Field::section(id, "Options", true, vec![hide_sketch_field(&mut hide)])]);
+    sync_hide_sketch(app, hide);
+}
 fn tr(text: &str) -> &str {
     solidcraft_ui_text::tr_label(text)
 }

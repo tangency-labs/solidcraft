@@ -1156,8 +1156,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if cuts {
                 options.push(keep_removed_field(&mut keep));
             }
+            let mut hide_sketch = app.preferences.auto_hide_sketches;
+            options.push(hide_sketch_field(&mut hide_sketch));
             enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
             put_keep_removed(&mut d.extra, kept, keep);
+            sync_hide_sketch(app, hide_sketch);
             if was_reversed != reverse {
                 *direction = if two_sided(*direction) { if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES } } else { usize::from(reverse) };
                 smart.manual_dir = true;
@@ -1429,6 +1432,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 enter |= render(host, [Field::expr("head_clearance", "Head clearance", &mut opts.head_clearance, tr!("None"))]);
             }
             // The section through the hole, each size beside its dimension (#2171).
+            let multiple = opts.multiple;
             let to_object = to_object_on(&d.inputs);
             // A seat on the far side, where a hole that comes out of the part comes out (#17908);
             // its sizes stand in the section below, at the bottom of the hole.
@@ -1436,6 +1440,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("hole_far", "ui.hole_far_side", &mut opts.far, &crate::dialogs::FAR_SEAT_LABELS)]);
             }
             enter |= crate::dialogs_hole::rows(doc, host, &mut d.kind, to_object, &eval);
+            if multiple {
+                hide_sketch_options_section(app, host, "hole_options");
+            }
         }
         _ => enter |= additional_rows(app, d, host),
     }
@@ -1877,6 +1884,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             crate::op_auto::component_op_row(host, "rv_op", operation, &mut d.op_auto);
             enter |= crate::dialogs_new_component::name_row(d, host);
+            hide_sketch_options_section(app, host, "revolve_options");
         }
         Kind::Shell { thickness } => {
             // The direction below says which side the wall grows to; the label stays short enough
@@ -2302,7 +2310,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
         Kind::TabSlot(k) => enter |= crate::dialogs_tab_slot::rows(app, host, k, &mut d.inputs),
-        Kind::CellGrid(k) => enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs),
+        Kind::CellGrid(k) => {
+            enter |= crate::dialogs_cell_grid::rows(app, host, k, &d.inputs);
+            hide_sketch_options_section(app, host, "cell_grid_options");
+        }
         Kind::RotateMember(k) => enter |= crate::dialogs_rotate_member::rows(app, host, k, &mut d.inputs),
         Kind::FrameTrim(k) => enter |= crate::dialogs_frame::trim_rows(host, k),
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
@@ -4055,6 +4066,86 @@ mod tests {
         assert!((degrees("6.283185307179586 rad").unwrap() - 360.0).abs() < 1e-9);
         assert_eq!(degrees("a / 2"), None);
         assert_eq!(degrees(""), None);
+    }
+
+    /// #23256: `Hide sketch` lives in the right-bar feature tool options (Extrude, Revolve, Hole
+    /// at sketch points, sheet metal Base/Contour flanges, Sheet Tab, Cell Grid), defaults on,
+    /// remembers the last choice across feature tools and restarts, and keeps sketches visible
+    /// when unticked.
+    #[test]
+    fn hide_sketch_option_defaults_on_remembers_choice_and_keeps_sketches_visible() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 1000}));
+        assert!(h.app.preferences.auto_hide_sketches);
+        assert!(h.app.session.auto_hide_sketches);
+
+        // With default ON, creating an Extrude auto-hides the sketch.
+        let s1 = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch": s1, "distance": 5})).unwrap();
+        assert!(!solidcraft_engine::view::sketch_shown(&h.app.session, s1));
+        assert!(!crate::browser::sketch_visible(&h.app, s1));
+
+        // Open Extrude, verify Hide sketch is shown and untick it in the right-bar options.
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.frames(4);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_some());
+        h.step(&json!({"click": {"handle": "dialog:ui.hide_sketch"}})).unwrap();
+        h.frames(2);
+        assert!(!h.app.preferences.auto_hide_sketches);
+        assert!(!h.app.session.auto_hide_sketches);
+        cancel(&mut h.app);
+
+        // Creating a new Extrude while Hide sketch is off keeps the sketch visible.
+        let s2 = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"sketch": s2, "distance": 5, "operation": "new"})).unwrap();
+        assert!(solidcraft_engine::view::sketch_shown(&h.app.session, s2), "off: Extrude keeps sketch visible");
+        assert!(crate::browser::sketch_visible(&h.app, s2), "off: Browser eye stays on");
+        assert!(!solidcraft_engine::view::sketch_shown(&h.app.session, s1), "earlier sketch stays hidden");
+
+        // Revolve shows Hide sketch and remembers the off choice.
+        h.step(&json!({"start": "solid.revolve"})).unwrap();
+        h.frames(4);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_some());
+        assert!(!h.app.preferences.auto_hide_sketches);
+        cancel(&mut h.app);
+
+        // Hole shows Hide sketch only in Multiple (sketch points) placement, not Single face placement.
+        h.step(&json!({"start": "solid.hole"})).unwrap();
+        h.frames(4);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_none(), "Single Hole does not consume a sketch");
+        choose(&mut h, "Placement", "Multiple");
+        h.frames(3);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_some(), "Hole at sketch points offers Hide sketch");
+        h.step(&json!({"click": {"handle": "dialog:ui.hide_sketch"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.preferences.auto_hide_sketches);
+        assert!(h.app.session.auto_hide_sketches);
+        cancel(&mut h.app);
+
+        // Sheet Metal Flange shows Hide sketch for Base (ty 0) and Contour (ty 2), not Edge (ty 1).
+        h.step(&json!({"start": "sheet.flange"})).unwrap();
+        h.frames(4);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_some(), "Base flange offers Hide sketch");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::SketchCurve { sketch: Some(s2), id: "l1".into() }];
+        h.frames(3);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_some(), "Contour flange offers Hide sketch");
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Edge { body: "Body1".into(), index: 0, point: Vec3::ZERO }];
+        h.frames(3);
+        assert!(scenario::handle_at("dialog:ui.hide_sketch").is_none(), "Edge flange does not consume a sketch");
+        cancel(&mut h.app);
+
+        // Other sketch-consuming dialogs (Sheet Tab, Cell Grid) also show Hide sketch.
+        for command in ["sheet.tab", "solid.cell_grid"] {
+            h.step(&json!({"start": command})).unwrap();
+            h.frames(4);
+            assert!(scenario::handle_at("dialog:ui.hide_sketch").is_some(), "{command} offers Hide sketch");
+            cancel(&mut h.app);
+        }
     }
 }
 

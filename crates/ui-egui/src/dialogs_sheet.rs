@@ -1382,6 +1382,7 @@ pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput],
         fields.push(Field::choice("sm_rule", "Rule", rule, &names));
         fields.push(Field::accessory("sheet_flange_rule_values", Accessory::BelowNote { label: "Rule", text: tr!("ui.sheet_flange_rule_values") }));
         let mut direction = usize::from(*symmetric);
+        let mut hide_sketch = app.preferences.auto_hide_sketches;
         if *ty == 2 {
             fields.push(Field::section(
                 "sheet_contour_options",
@@ -1393,12 +1394,19 @@ pub(crate) fn flange_fields(app: &mut SolveApp, k: &mut Sm, inputs: &[SelInput],
                     Field::expr("sm_contour_radius", "Bend Radius", radius, from_rule).with_quantity(Quantity::Length),
                     Field::toggle("sm_contour_flip", "Flip", flip),
                     Field::toggle("sm_contour_other_side", "Other side", reverse),
+                    crate::dialogs::hide_sketch_field(&mut hide_sketch),
                 ],
             ));
         } else {
-            fields.push(Field::section("sheet_options", "Options", true, vec![Field::toggle("sm_flange_flip", "Flip", flip)]));
+            fields.push(Field::section(
+                "sheet_options",
+                "Options",
+                true,
+                vec![Field::toggle("sm_flange_flip", "Flip", flip), crate::dialogs::hide_sketch_field(&mut hide_sketch)],
+            ));
         }
         body.fields(fields);
+        crate::dialogs::sync_hide_sketch(app, hide_sketch);
         *symmetric = direction == 1;
         return;
     }
@@ -1606,6 +1614,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Sm, inputs: &m
         Sm::Tab {} => {
             // No thickness to set: the tab takes the sheet's own.
             render(host, [Field::value("sm_tab_thickness", "Thickness", solidcraft_ui_text::tr_label("from the rule"))]);
+            crate::dialogs::hide_sketch_options_section(app, host, "sheet_tab_options");
         }
         Sm::Unfold { .. } => {}
         Sm::Convert { rule, side, thin, keep_body } => {

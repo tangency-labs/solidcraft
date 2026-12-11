@@ -11642,6 +11642,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         || app.viewport.spin
         || app.cam_anim.is_some();
     let joint_handle_pointer = hover.is_some_and(|p| inside && crate::joint_handles::owns_pointer(app, &proj, p));
+    let canvas_point_pointer = hover.is_some_and(|p| inside && crate::browser_canvas::owns_pointer(app, &proj, p));
     // Nor while a component's triad drags it as a layer, unless the preference asks for the
     // highlight (`drag_layer::holds_pointer`). A part dragged along its joint owns the pointer
     // too: nothing under it lights up (#5137).
@@ -11668,6 +11669,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::dialogs_motion::playing(app)
             && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
+            && !canvas_point_pointer
             && !navigating
             && !dragging_layer
             // A part dragged in from the parts library lands in the design, not on a face.
@@ -11736,7 +11738,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    let navigating_from_press = brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_point_pointer;
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -11776,6 +11778,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !navigating
         && !hover_frozen
         && !joint_handle_pointer
+        && !canvas_point_pointer
         && !dragging_layer
         && !layered
         && !held
@@ -12199,6 +12202,38 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::on_hover(app, &proj, p, mods.shift);
         crate::tools::on_click(app, &proj, p, mods.shift);
     }
+    // Dragging Point A or Point B on an open Calibrate / Straighten canvas card moves that point
+    // smoothly on the canvas plane without triggering tools, orbit/pan, or box selection (#23210).
+    let mut canvas_point_drag_handled = false;
+    if !held
+        && primary_nav.is_none()
+        && mode.is_none()
+        && resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(a) = ui.input(|i| i.pointer.press_origin())
+        && rect.contains(a)
+        && !crate::shell::covered(app, a)
+        && !axes.contains(a)
+    {
+        crate::browser_canvas::drag_start(app, &proj, a);
+    }
+    if crate::browser_canvas::dragging(app) {
+        if resp.drag_stopped() || !primary_down {
+            let released = ui.input(|i| {
+                i.events.iter().rev().find_map(|e| match e {
+                    egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+                    _ => None,
+                })
+            });
+            if let Some(p) = released.or(hover).filter(|p| p.is_finite()) {
+                crate::browser_canvas::drag_to(app, &proj, p);
+            }
+            crate::browser_canvas::drag_end(app);
+            canvas_point_drag_handled = true;
+        } else if let Some(p) = hover.or_else(|| ui.input(|i| i.pointer.interact_pos())).filter(|p| p.is_finite()) {
+            crate::browser_canvas::drag_to(app, &proj, p);
+        }
+    }
+    let canvas_point_busy = crate::browser_canvas::dragging(app) || canvas_point_drag_handled;
     // Pencil mode can suppress the finger's egui click. Use the reported contact's lift,
     // and verify both ends belong to this canvas before taking the dialog's OK path.
     let finish_tap = ui.is_enabled()
@@ -12206,6 +12241,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.tool.is_none()
         && app.applying.is_none()
         && !held
+        && !canvas_point_busy
         && !brush_pointer
         && !navigating
         && app.viewport.boxsel.is_none()
@@ -12262,6 +12298,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // so not a click that moved on the way below).
         if app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim")
             && !held
+            && !canvas_point_busy
             && primary_nav.is_none()
             && mode.is_none()
             && resp.drag_started_by(egui::PointerButton::Primary)
@@ -12286,6 +12323,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if two_point_start
             && !pen_line_handled
             && !held
+            && !canvas_point_busy
             && !finger_navigates
             && primary_nav.is_none()
             && mode.is_none()
@@ -12303,6 +12341,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::sketch_line_arc::dragging(app)
             && !crate::dim_view::consumed_outside_press()
             && !held
+            && !canvas_point_busy
             && !finger_navigates
             && primary_nav.is_none()
             && mode.is_none()
@@ -12326,12 +12365,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !left_chord
             && !midpoint_geometry
             && !held
+            && !canvas_point_busy
             && app.dialog.is_none()
             && crate::dim_view::pick_reference(app, ui.ctx(), p, resp.double_clicked());
         // Capture the press too: text editors lose focus before the click is released. A
         // running tool keeps the keyboard for its own typed values, and so does a pick field
         // clicked into until a click picks something (#10428).
         if !held
+            && !canvas_point_busy
             && app.tool.is_none()
             && (resp.clicked() || (resp.contains_pointer() && ui.input(|i| i.pointer.primary_pressed())))
             && let Some(dialog) = app.dialog.as_mut().filter(|d| !d.awaiting_pick)
@@ -12341,6 +12382,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let dim_accept = resp.clicked_by(egui::PointerButton::Primary)
             && !left_chord
             && !held
+            && !canvas_point_busy
             && !reference_pick
             && !joint_handle_pointer
             && !app.viewport.draw_drag_handled
@@ -12351,6 +12393,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !finish_tap
             && !ink_color_pick
             && !held
+            && !canvas_point_busy
             && !reference_pick
             && !dim_accept
             && !joint_handle_pointer
@@ -12691,6 +12734,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && crate::sketch_view::active_sketch(app).is_some()
         && !held
+        && !canvas_point_busy
     {
         let on_plane = |app: &SolveApp, p: Pos2| active_sketch_point(app, &proj, p);
         // What a drag starts on: a drawn 3D point, then a dimension's text, then sketch geometry
@@ -12955,6 +12999,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && mode.is_none()
         && crate::sketch_view::active_sketch(app).is_none()
         && !held
+        && !canvas_point_busy
     {
         // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
         // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
@@ -13074,6 +13119,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_drag::active(app)
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
+        && !canvas_point_busy
         && !crate::occurrence_drag::active(app)
         && !crate::occurrence_rotate::holds(app)
         && !refused_press
@@ -13127,7 +13173,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::select_other::show_area_chips(app, ui.ctx());
     crate::preview::paint_sketches(app, &painter, &proj);
     crate::ref_images::show(app, ui, &painter, &proj);
-    crate::browser_canvas::paint_marks(app, &painter, &proj);
+    crate::browser_canvas::paint_marks(app, ui, &painter, &proj, hover.filter(|_| inside && !navigating));
     crate::point_clouds::show(app, &painter, &proj);
     crate::dialogs_assembly::origins(app, &painter, &proj);
     if !crate::joint_handles::visible(app) {
