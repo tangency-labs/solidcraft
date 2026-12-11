@@ -12256,3 +12256,20 @@ fn end_plate_hostile_params_never_panic() {
         }
     }
 }
+
+#[test]
+fn redefining_a_trim_in_a_turned_component_reads_its_world_plane_as_the_command_did() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BarLine"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[100, 0, 0], [300, 0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.create", json!({"name": "Frame", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Frame:1", "axis": [0, 0, 1], "angle": "90 deg", "translate": [40, 70, 0], "capture": true}));
+    run(&mut s, "frame.member", json!({"sketch": "BarLine", "profile": {"kind": "bar", "width": 45, "height": 45}, "body_name": "Bar"}));
+    let params = json!({"members": ["Bar"], "to": {"plane": {"origin": [160, 0, 0], "normal": [1, 0, 0]}}});
+    let trim = run(&mut s, "frame.trim", params.clone())["feature"].as_u64().unwrap();
+    let made = s.doc.feature(trim).unwrap().kind.clone();
+    run(&mut s, "timeline.redefine", json!({"feature": trim, "command": "frame.trim", "params": params}));
+    assert_eq!(s.doc.feature(trim).unwrap().kind, made);
+}
