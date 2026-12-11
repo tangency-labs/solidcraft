@@ -899,7 +899,12 @@ fn drag_marker(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, slots: 
     if !resp.dragged() && !resp.drag_stopped() {
         return;
     }
-    let Some(y) = ui.ctx().pointer_latest_pos().map(|p| p.y) else { return };
+    let Some(pointer) = ui.ctx().pointer_latest_pos() else { return };
+    // Held near the rows' top or bottom edge, the drag scrolls them (#30727).
+    if resp.dragged() && crate::ui_kit::in_held_drag_reach(ui, pointer) {
+        crate::ui_kit::held_drag_scroll(ui, pointer, true);
+    }
+    let y = pointer.y;
     let Some(&(slot_y, position)) = slots.iter().min_by(|a, b| (a.0 - y).abs().total_cmp(&(b.0 - y).abs())) else { return };
     if resp.dragged() && position != marker {
         let accent = solidcraft_theme::TabAccent::current(ui.ctx()).color;
@@ -939,6 +944,14 @@ fn drag_rows(
         return;
     }
     ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    // Held near the rows' top or bottom edge, the drag scrolls them, so the rows can be dropped
+    // where they were out of view (#30727).
+    if !released
+        && let Some(p) = ui.ctx().pointer_latest_pos()
+        && crate::ui_kit::in_held_drag_reach(ui, p)
+    {
+        crate::ui_kit::held_drag_scroll(ui, p, true);
+    }
     // Only over the History's rows: let go anywhere else, nothing moves.
     let reach = crate::ui_kit::TREE_ROW_HEIGHT;
     let (top, bottom) = drops.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(top, bottom), drop| (top.min(drop.y), bottom.max(drop.y)));
