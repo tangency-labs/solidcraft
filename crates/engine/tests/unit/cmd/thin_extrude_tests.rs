@@ -852,7 +852,8 @@ fn a_pattern_that_makes_fewer_copies_leaves_the_thin_extrude_building() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
     let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
-    let seed = line["curve"].as_str().unwrap_or_default().to_string();
+    let seed = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    assert!(!seed.is_empty(), "{line}");
     let made = run(&mut s, "sketch.pattern.rectangular", json!({"entities": [seed], "count": 1, "spacing": 10, "count2": 4, "spacing2": 10}));
     let pattern = made["pattern"].as_str().unwrap_or_default().to_string();
     run(&mut s, "sketch.finish", json!({}));
