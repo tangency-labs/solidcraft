@@ -1808,6 +1808,36 @@ fn dialog_hook_hints_show_under_their_field_while_the_reply_stands() {
     assert!(!drawn(&h, &mut dialog).iter().any(|t| t == hint));
 }
 
+/// #29076: a slow plugin preview says it is being made, under the Preview box; a preview that
+/// has only just started shows no line, so the rows under it do not jump.
+#[test]
+fn a_slow_plugin_preview_says_it_is_being_made() {
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("carve", "edit", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"depth":{"type":"number","title":"Depth","default":2}}});
+    h.app.plugin_menu.listed = vec![listed("carve", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    h.app.home.open = false;
+    open_entry(&mut h.app, 0, 0);
+    let line = tr!("ui.plugin_preview_working");
+    let drawn = |h: &mut crate::scenario::Harness| {
+        let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+        h.app.plugin_menu.previewed = Some(dialog.id);
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, &mut dialog, None, &mut None, &mut None);
+        });
+        h.app.plugin_menu.dialogs.push(dialog);
+        crate::test_support::text_shapes(&output).any(|t| t.galley.text() == line)
+    };
+    assert!(!drawn(&mut h), "nothing runs: no line");
+    let _fresh = h.app.preview.plugin_run_for_tests(50.0);
+    assert!(!drawn(&mut h), "a preview just started shows no line");
+    let _slow = h.app.preview.plugin_run_for_tests(2_000.0);
+    assert!(drawn(&mut h), "a slow preview says it is being made");
+    h.app.plugin_menu.dialogs[0].preview = false;
+    assert!(!drawn(&mut h), "Preview off: no line");
+}
+
 #[test]
 fn dialog_hook_defaults_take_precedence_after_computed_controllers_change() {
     let schema = json!({"type":"object","properties":{

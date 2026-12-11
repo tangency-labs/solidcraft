@@ -1601,19 +1601,30 @@ impl Dialog {
                 Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
                 vec![SelInput::new("Tools", FILL_TOOLS, true)],
             ),
-            "solid.align" => {
-                let components = s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+            "solid.align" | "occurrence.align" => {
+                // Align on the Assemble Mode tab (`occurrence.align`) places components. With none
+                // picked it starts at From: the component is then the one holding the From pick
+                // (`align_components`), so a face on the part, then a face on the target, is enough.
+                let components = id == "occurrence.align" || s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+                // Anything selected first becomes the Components pick, as for Align from the model.
+                let picked = !s.selection.is_empty();
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks =
-                    if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS } | selection::SNAP_POINTS;
-                Dialog::new(
+                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
+                // so a click on a face takes the face (flush and facing), not a snap point near it.
+                let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
+                let mut d = Dialog::new(
                     Kind::Align { flip: false, components, axes: [true; 3], angle: String::new() },
                     vec![
                         SelInput::new(if components { "Components" } else { "Bodies" }, BODIES, true),
                         SelInput::new("From", picks, false),
                         SelInput::new("To", picks, false),
                     ],
-                )
+                );
+                if components && !picked {
+                    d.active = 1;
+                }
+                d
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", BODIES, true)]),
@@ -2262,13 +2273,17 @@ impl Dialog {
     /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
-    /// either, so the Face pick stays active.
+    /// either, so the Face pick stays active. A Joint side's snap between two faces is optional
+    /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
+                // Components are optional in a components Align: the From pick names the part.
+                || (index == 0 && matches!(self.kind, Kind::Align { components: true, .. }))
         };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
@@ -5082,6 +5097,33 @@ const ALIGN_SHARED_WARNING: &str = "This component is inside a subassembly place
 /// Does aligning these Components picks move a placement shared by several subassembly copies?
 pub(crate) fn align_moves_shared(s: &Session, items: &[Sel]) -> bool {
     occurrence_paths(s, items).iter().any(|path| s.occurrence_shared(path))
+}
+
+/// The components Align moves: those picked, or with none picked the one holding the From pick
+/// (in Assemble mode the placement a drag on it moves, else the one just inside the active
+/// component). The To pick must be on something the move does not carry.
+fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64>>, String> {
+    let s = &app.session;
+    let body_of = |i: usize| match sels(d, i).first() {
+        Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) if !body.is_empty() => Some(body.clone()),
+        _ => None,
+    };
+    let mut paths = occurrence_paths(s, sels(d, 0));
+    if paths.is_empty() {
+        let body = body_of(1).ok_or("select components first")?;
+        let path = if s.assembling() {
+            crate::occurrence_drag::assemble_placement_of(app, &body).ok().map(|(path, _)| path)
+        } else {
+            crate::occurrence_drag::placement_of(app, &body)
+        };
+        paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
+    }
+    if let Some(target) = body_of(2)
+        && paths.iter().any(|path| crate::occurrence_drag::moving_bodies(app, path, &[]).binary_search(&target).is_ok())
+    {
+        return Err(tr!("ui.align_faces_same_part").to_string());
+    }
+    Ok(paths)
 }
 
 fn occurrence_paths(s: &Session, items: &[Sel]) -> Vec<Vec<u64>> {
@@ -8783,6 +8825,32 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
 
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
 /// bodies were first picked. A picked face stands for its edges. A point is kept once per body (#12453).
+/// An edited bounding solid's margin for each side, as `for_feature` keeps it in the dialog.
+const KEPT_MARGINS: &str = "kept_margins";
+
+/// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
+const KEPT_EDGE_RADII: &str = "kept_edge_radii";
+
+/// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
+/// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
+/// with another type or smooth corners, or with Tangent Chain.
+fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) -> Option<Value> {
+    let kept = d.extra.get(KEPT_EDGE_RADII)?;
+    let constant = d.extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
+    let chain = !lone_edges && d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(true);
+    if !constant || chain || d.extra.contains_key("fit") || d.extra.contains_key("corner") || kept.get("radius")?.as_str() != Some(radius) {
+        return None;
+    }
+    let point = |v: &Value| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?));
+    let kept = kept.get("edges")?.as_array()?;
+    let radii = edges.as_array()?.iter().map(|e| {
+        let at = point(e);
+        let own = kept.iter().find(|k| at.zip(k.get(0).and_then(point)).is_some_and(|(a, b)| a.dist(b) < 1e-9));
+        own.and_then(|k| k.get(1)).cloned().unwrap_or_else(|| json!(radius))
+    });
+    Some(Value::Array(radii.collect()))
+}
+
 fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     let st = crate::open_meshing::session_world(s);
     let mut groups: Vec<(String, Vec<Vec3>)> = Vec::new();
@@ -9991,6 +10059,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 };
                 let mut p = with_single_body(sizes, sels(d, 0));
                 fillet_face_params(s, &mut p, sels(d, 0), None)?;
+                // A face pick stands for edges the command finds itself: no radius per edge then.
+                if p.get("faces").is_none()
+                    && let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
+                {
+                    p["edge_radii"] = radii;
+                }
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
@@ -10537,14 +10611,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             ("face.delete", with_single_body(json!({"faces": face_points(0), "heal": heal}), sels(d, 0)))
         }
         Kind::Align { flip, components, axes, angle } => {
-            need(0, if *components { "components" } else { "bodies" })?;
+            if !*components {
+                need(0, "bodies")?;
+            }
             need(1, "what to move from")?;
             need(2, "where to move it to")?;
             let mut p = if *components {
-                let paths = occurrence_paths(s, sels(d, 0));
-                if paths.is_empty() {
-                    return Err("select components first".into());
-                }
+                let paths = align_components(app, d)?;
                 json!({"paths": paths, "flip": flip})
             } else {
                 let mut p = json!({"bodies": sels(d, 0).body_names(), "flip": flip});
@@ -11354,6 +11427,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
+                continue;
+            }
+            if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
+                continue;
+            }
+            if k == KEPT_MARGINS {
+                if v.get("margin") == m.get("margin")
+                    && let Some(sides) = v.get("margins")
+                {
+                    m.insert("margins".into(), sides.clone());
+                }
                 continue;
             }
             // Keep the primitive section in the dialog while a sketch supplies the profile. The
@@ -12199,6 +12283,16 @@ fn world_sel(
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+}
+
+/// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
+/// touching it there, or lying on it), the face on `body` instead.
+pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option<Sel> {
+    let hit = face_sel(s, p);
+    match body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some()) {
+        Some(own) if !matches!(&hit, Some(Sel::Face { body, .. }) if body == own) => face_sel_on(s, Some(own), p),
+        _ => hit,
+    }
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {
@@ -13071,6 +13165,20 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = edges.iter().enumerate().filter(|(i, _)| !lost.contains(i)).filter_map(|(i, p)| edge_pick(i, p.0)).collect();
                 d.picked_edges = inp.items.clone();
+            }
+            // Radii of their own, one per edge (`edge_radii`, set by a command): kept with the point
+            // of the pick each belongs to, for OK to send them in the picks' order.
+            if let FeatureKind::Fillet { edge_radii, .. } = &f.kind
+                && edge_radii.len() == edges.len()
+                && !edge_radii.is_empty()
+            {
+                let kept = edges.iter().enumerate().zip(edge_radii).filter(|((i, _), _)| !lost.contains(i));
+                let kept = kept.filter_map(|((i, p), r)| match edge_pick(i, p.0)? {
+                    Sel::Edge { point, .. } => Some(json!([pt3(point), r.to_string()])),
+                    _ => None,
+                });
+                d.extra
+                    .insert(KEPT_EDGE_RADII.into(), json!({"radius": shown_expr(radius, ValueKind::Length), "edges": Value::Array(kept.collect())}));
             }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.
@@ -14409,9 +14517,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             crate::dialogs_shaft_spline::reopen(&mut d, s, &f);
             d
         }
-        FeatureKind::BoundingSolid { bodies, contents, .. } => {
+        FeatureKind::BoundingSolid { bodies, contents, margin, margins } => {
             let mut d = start("solid.bounding_solid")?;
             d.kind = Kind::simple_restore(&f.kind)?;
+            // A margin for each side (set by a command), while the Margin field is left alone.
+            if let Some(margins) = margins {
+                let sides: Vec<&str> = margins.iter().map(|m| m.as_ref()).collect();
+                d.extra.insert(KEPT_MARGINS.into(), json!({"margin": shown_expr(margin, ValueKind::Length), "margins": sides}));
+            }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
             }

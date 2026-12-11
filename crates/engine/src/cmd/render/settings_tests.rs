@@ -926,6 +926,42 @@ fn settings_history_and_checkpoint_preserve_a_stale_live_drag() {
     assert!(s.evaluations > 0);
 }
 
+/// An area light given a position and an aim point in one edit faces the aim point from that
+/// position, whatever the setup's camera target, as a spot light does (#30318).
+#[test]
+fn render_lights_area_given_position_and_aim_in_one_edit_faces_the_aim() {
+    use crate::schema::render_lights::Geometry;
+    use solidcraft_kernel::api::record::Vec3;
+    let facing = |s: &Session, i: usize| {
+        let lights = crate::render_lights::inspect(&s.doc.render.setups["Studio"]).unwrap();
+        let Geometry::Area { position_mm: [px, py, pz], edge_u_mm: [ux, uy, uz], edge_v_mm: [vx, vy, vz] } = lights[i].geometry else {
+            panic!("area")
+        };
+        let normal = solidcraft_viewport::surface::unit_direction(Vec3::new(ux, uy, uz).cross(Vec3::new(vx, vy, vz))).unwrap();
+        let to_aim = solidcraft_viewport::surface::unit_direction(Vec3::new(-px, -py, -pz)).unwrap();
+        (normal.dot(to_aim), [px, py, pz], (ux.det_hypot(uy).det_hypot(uz), vx.det_hypot(vy).det_hypot(vz)))
+    };
+    for method in ["cpu_raytrace", "gpu_path"] {
+        for target in [[0.0, 0.0, 20.0], [300.0, 0.0, 20.0]] {
+            let mut s = Session::default();
+            light_fixture(&mut s, method);
+            save(&mut s, json!({"camera":{"target":target,"yaw":0.5,"pitch":0.4,"distance":400,"fov":0.5}}));
+            let light = json!({"kind":"area","position_mm":[-1000,-1000,1000],"aim_at":[0,0,0],"width_mm":600,"height_mm":400});
+            s.execute("render.lights.add", &json!({"name":"Studio","set":light})).unwrap();
+            let (dot, at, (w, h)) = facing(&s, 0);
+            assert!(dot > 1.0 - 1e-9, "{method}, target {target:?}: added light faces {dot} of its aim");
+            assert_eq!(at, [-1000.0, -1000.0, 1000.0], "{method}");
+            assert!((w - 600.0).abs() < 1e-9 && (h - 400.0).abs() < 1e-9, "{method}: {w} x {h}");
+            // Moved and aimed again in one `render.lights.set`, it faces the new aim from its new place.
+            let set = json!({"position_mm":[500,-800,600],"aim_at":[0,0,0]});
+            s.execute("render.lights.set", &json!({"name":"Studio","id":"area:0","set":set})).unwrap();
+            let (dot, at, _) = facing(&s, 0);
+            assert!(dot > 1.0 - 1e-9, "{method}, target {target:?}: moved light faces {dot} of its aim");
+            assert_eq!(at, [500.0, -800.0, 600.0], "{method}");
+        }
+    }
+}
+
 #[test]
 fn render_lights_shape_falloff_and_world_vectors_lower_to_existing_fields_with_undo() {
     use crate::schema::render_lights::Geometry;
