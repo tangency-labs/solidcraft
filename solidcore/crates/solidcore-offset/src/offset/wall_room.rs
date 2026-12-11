@@ -453,6 +453,11 @@ fn wall_room(
     }
     let tol = b.tolerance();
     let m = margin(wall, tol);
+    let min_seed = m.step - wall;
+    let initial_seed = min_seed.max(1e3 * tol);
+    if !m.step.is_finite() || !initial_seed.is_finite() {
+        return Err(SolidError::invalid_input(OP, "the room search step must be finite"));
+    }
     let not_shown = |deepest: Option<f64>, unproved: bool| WallRoom::NotShown {
         needs: m.found,
         deepest,
@@ -563,8 +568,7 @@ fn wall_room(
     // middle to well within the tolerance.
     let creep = |d: f64| (1e-9 * d).min(0.01 * tol);
     for &(s, n, _) in &samples {
-        let min_seed = m.step - wall;
-        let mut seed = min_seed.max(1e3 * tol);
+        let mut seed = initial_seed;
         let (mut inside, mut c, mut r) = ball(s, n, seed)?;
         // The size of an inscribed ball across the part does not bound how far it extends
         // along the move. Find a starting ball that fits before climbing along the part.
@@ -852,6 +856,18 @@ mod tests {
                 (bx.min().z - 20.0).abs() < 1e-9 && (bx.max().z - 20.0).abs() < 1e-9
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_tolerance_that_overflows_the_first_climbing_step_is_refused() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 20.0).unwrap();
+        let picked = top(&k, &b);
+        b.set_tolerance(1e306);
+        assert!(matches!(
+            face_offset_room_of_proved(&mut k, &mut b, &[picked], 0.02),
+            Err(SolidError::InvalidInput { .. })
+        ));
     }
 
     fn room(r: WallRoom) -> (Point3, f64) {
