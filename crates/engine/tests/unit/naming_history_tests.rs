@@ -2477,3 +2477,29 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+/// Refs #7843: both flat walls of a cornered sweep accept attached sketches.
+#[test]
+fn cornered_sweep_walls_accept_attached_sketches() {
+    for face in [[10, 5, 0], [35, 10, 0]] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "path"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[30, 0], [30, 30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "prof"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, -5], [5, -5], [5, 5], [-5, 5]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.sweep", json!({"sketch": "prof", "path_sketch": "path", "path": ["l1", "l2"], "operation": "new"}));
+        let made = run(&mut s, "sketch.create", json!({"plane": {"face": face}, "name": "wall"}));
+        assert_eq!(made["attachment"], "exact_face", "{made}");
+        assert_eq!(made["created"]["curves"].as_array().unwrap().len(), 4);
+        run(&mut s, "sketch.finish", json!({}));
+        // A 10×10 section follows two 30 mm legs. At the mitre, the
+        // outer half's extra material balances the inner half's missing material.
+        let state = s.world_state().unwrap();
+        let body = &state.body("Body1").unwrap().body;
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - 100.0 * (30.0 + 30.0)).abs() < 1e-6);
+    }
+}
