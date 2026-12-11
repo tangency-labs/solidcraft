@@ -9,6 +9,7 @@ use crate::schema::sketch_modify::PatternResult;
 
 pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
     let cmd = if circular { "sketch.pattern.circular" } else { "sketch.pattern.rectangular" };
+    let sketch_id = super::sketch_store::target(s, p, cmd).ok();
     let (out, info) = edit(s, p, cmd, true, |sk, doc| {
         if sk.patterns.len() >= solidcraft_sketch::limits::max_constraints() {
             return Err(bad(cmd, "too many sketch patterns"));
@@ -262,8 +263,27 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
             expressions,
             count_expression,
         };
+        let copies_before: Vec<String> =
+            sk.patterns.iter().chain(std::iter::once(&pattern)).flat_map(|x| x.instances.iter().flat_map(|i| i.curves.iter().cloned())).collect();
         sk.patterns.insert(index, pattern);
         sk.update_pattern(index, kind)?;
+        // A pattern that now makes fewer copies deletes their curves: a thin extrude that followed
+        // them stops following them instead of failing on an unknown curve (#30887).
+        if let Some(sketch_id) = sketch_id {
+            let gone: Vec<&String> = copies_before.iter().filter(|id| sk.curve_index(id).is_none()).collect();
+            if !gone.is_empty() {
+                for f in &mut doc.features {
+                    if let solidcraft_doc::FeatureKind::Extrude { sketch, thin: Some(thin), .. } = &mut f.kind
+                        && sketch.0 == sketch_id
+                    {
+                        let kept: Vec<String> = thin.curves.iter().filter(|c| !gone.contains(c)).cloned().collect();
+                        if !kept.is_empty() {
+                            thin.curves = kept;
+                        }
+                    }
+                }
+            }
+        }
         let dimensions = spacing_dimensions(sk, doc, index, p, cmd)?;
         let pattern = sk.patterns.get(index).ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
         let curves: Vec<_> = pattern.instances.iter().flat_map(|instance| instance.curves.iter().take(reported_curve_count).cloned()).collect();
