@@ -80,6 +80,174 @@ pub fn slid_off(t: Vec3, normal: Vec3, amount: f64) -> Option<Vec3> {
     (t - along * amount).normalized()
 }
 
+/// A guide's own path for a cable lying along it: a straight support meeting a corner's
+/// arc, planar. The parameter is the arc length along the profile from where the line meets
+/// the arc: negative along the line (towards the support's far end), positive round the
+/// corner (the cable wrapping its outside). The line's direction `along` is the direction of
+/// travel; the corner turns the cable away to `along`'s right.
+#[derive(Clone, Copy, Debug)]
+pub struct GuideProfile {
+    /// Where the line meets the arc: the arc's tangent point, the line's tangent there
+    /// matching `along`.
+    pub join: Vec3,
+    /// The line's unit direction, the direction of travel (and the arc's tangent at the
+    /// join).
+    pub along: Vec3,
+    /// The arc's centre: at `radius` from the join, on the line's support's far side.
+    pub centre: Vec3,
+    /// The arc's own radius to the cable's centreline (the rounding's plus the cable's).
+    pub radius: f64,
+}
+
+impl GuideProfile {
+    /// The profile's point at `t`: along the support before the join, round the corner
+    /// after, and down the far edge once the corner's quarter is turned.
+    pub fn point(&self, t: f64) -> Vec3 {
+        let quarter = self.radius * std::f64::consts::FRAC_PI_2;
+        if t <= 0.0 {
+            self.join + self.along * t
+        } else if t <= quarter {
+            let turn = t / self.radius;
+            self.centre + (self.radial() * turn.cos() + self.along * turn.sin()) * self.radius
+        } else {
+            self.edge_start() + self.down() * (t - quarter)
+        }
+    }
+
+    /// Where the corner's quarter ends and the far edge begins.
+    fn edge_start(&self) -> Vec3 {
+        self.centre + self.along * self.radius
+    }
+
+    /// The far edge's own direction, away from the corner.
+    fn down(&self) -> Vec3 {
+        self.radial() * -1.0
+    }
+
+    /// The profile's tangent at `t`: the support's own, the corner's own, the far edge's
+    /// own.
+    pub fn tangent(&self, t: f64) -> Vec3 {
+        let quarter = self.radius * std::f64::consts::FRAC_PI_2;
+        if t <= 0.0 {
+            self.along
+        } else if t <= quarter {
+            let turn = t / self.radius;
+            self.along * turn.cos() - self.radial() * turn.sin()
+        } else {
+            self.down()
+        }
+    }
+
+    /// The profile's parameter at a point: the support's own distance before the join, the
+    /// corner's own unwound arc, the far edge's own distance past the quarter.
+    pub fn param(&self, p: Vec3) -> f64 {
+        let quarter = self.radius * std::f64::consts::FRAC_PI_2;
+        let a = angle_on(self.radial(), self.along, self.centre, p);
+        if a <= 0.0 {
+            (p - self.join).dot(self.along)
+        } else if a <= std::f64::consts::FRAC_PI_2 {
+            a * self.radius
+        } else {
+            quarter + (p - self.edge_start()).dot(self.down())
+        }
+    }
+
+    /// The profile's clearance at a point: above the support before the join, outside the
+    /// corner through its quarter, beyond the far edge after - the guide's own boundary, one
+    /// piece at a time.
+    pub fn clearance(&self, p: Vec3) -> f64 {
+        let a = angle_on(self.radial(), self.along, self.centre, p);
+        if a <= 0.0 {
+            (p - self.join).dot(self.radial())
+        } else if a <= std::f64::consts::FRAC_PI_2 {
+            (p - self.centre).len() - self.radius
+        } else {
+            (p - self.edge_start()).dot(self.along)
+        }
+    }
+
+    /// Whether a straight segment clears the guide's own boundary by `tol`: the segment's
+    /// clearance minimum taken exactly, piece by piece - the support's and the far edge's
+    /// linear along their stretches, the corner's as the segment's own closest approach to
+    /// its centre. (Sampling misses a grazing cut's narrow window; the exact minimum does
+    /// not.)
+    pub fn segment_clears(&self, from: Vec3, to: Vec3, tol: f64) -> bool {
+        let d = to - from;
+        // Where the segment crosses each branch boundary: the support's start (through the
+        // centre, along the support) and the far edge's start (through the centre, along
+        // the radial).
+        let cross = |base: Vec3, dir: Vec3| -> Option<f64> {
+            let den = d.dot(dir);
+            if den.abs() < 1e-12 {
+                return None;
+            }
+            let u = (base - from).dot(dir) / den;
+            (0.0..=1.0).contains(&u).then_some(u)
+        };
+        let support_side = cross(self.centre, self.along);
+        let edge_side = cross(self.centre, self.radial());
+        // The branch of a point at parameter u: before the support's boundary the support,
+        // past the edge's boundary the edge, between them the corner.
+        let branch = |u: f64| -> u8 {
+            let p = from + d * u;
+            let a = angle_on(self.radial(), self.along, self.centre, p);
+            if a <= 0.0 {
+                0
+            } else if a <= std::f64::consts::FRAC_PI_2 {
+                1
+            } else {
+                2
+            }
+        };
+        // Every stretch of the segment inside one branch, its clearance minimum taken at the
+        // stretch's own ends (the linear pieces) or as the closest approach to the corner's
+        // centre (the arc).
+        let mut us = vec![0.0_f64, 1.0];
+        us.extend(support_side);
+        us.extend(edge_side);
+        us.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        us.dedup_by(|a, b| (*a - *b).abs() < 1e-12);
+        for w in us.windows(2) {
+            let (u0, u1) = (w[0], w[1]);
+            if u1 - u0 < 1e-12 {
+                continue;
+            }
+            let mid = (u0 + u1) / 2.0;
+            let b = branch(mid);
+            let p0 = from + d * u0;
+            let p1 = from + d * u1;
+            let clear = match b {
+                0 => (p0 - self.join)
+                    .dot(self.radial())
+                    .min((p1 - self.join).dot(self.radial())),
+                1 => {
+                    // The stretch's closest approach to the corner's centre.
+                    let Some(dir) = d.normalized() else {
+                        return true;
+                    };
+                    let c = self.centre - p0;
+                    let t = c.dot(dir).clamp(0.0, (p1 - p0).len());
+                    let closest = p0 + dir * t;
+                    (closest - self.centre).len() - self.radius
+                }
+                _ => (p0 - self.edge_start())
+                    .dot(self.along)
+                    .min((p1 - self.edge_start()).dot(self.along)),
+            };
+            if clear < tol {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The unit radial at the join: from the corner's centre to the join, the line's
+    /// support's own normal to the cable's side.
+    fn radial(&self) -> Vec3 {
+        (self.join - self.centre).normalized().unwrap_or(self.along)
+    }
+}
+
 /// A cylinder's radial basis at a point: the unit radial pointing at the point's own
 /// projection on the plane `axis` spans, and the side a quarter turn further (the direction
 /// of increasing angle). `None` where the point sits on the axis itself.
@@ -149,6 +317,56 @@ pub fn normal_share(t: Vec3, normal: Vec3) -> f64 {
 /// own part in the held node's clearance.
 pub fn tangent_shares(u: Vec3, v: Vec3, normal: Vec3) -> [f64; 2] {
     [u.dot(normal), v.dot(normal)]
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+
+    fn v(x: f64, y: f64) -> Vec3 {
+        Vec3::new(x, y, 0.0)
+    }
+
+    #[test]
+    fn the_guides_own_path_walks_line_then_corner() {
+        // The fixed-cut guide's R8 corner: the join at (-8, 2), the centre at (-8, -8), the
+        // centreline's own radius 10.
+        let g = GuideProfile {
+            join: v(-8.0, 2.0),
+            along: v(1.0, 0.0),
+            centre: v(-8.0, -8.0),
+            radius: 10.0,
+        };
+        // The line: 40 mm back from the join is the eye A's own station.
+        let a = g.point(-40.0);
+        assert!(
+            (a.x - (-48.0)).abs() < 1e-9 && (a.y - 2.0).abs() < 1e-9,
+            "{a:?}"
+        );
+        assert!((g.param(a) - (-40.0)).abs() < 1e-9);
+        // The join itself: the line's tangent and the arc's meet.
+        assert!((g.point(0.0) - g.join).len() < 1e-9);
+        assert!((g.tangent(0.0) - g.along).len() < 1e-9);
+        // A quarter turn: the arc's own rightmost point, the tangent pointing down.
+        let q = g.point(10.0 * std::f64::consts::FRAC_PI_2);
+        assert!(
+            (q.x - 2.0).abs() < 1e-9 && (q.y - (-8.0)).abs() < 1e-9,
+            "{q:?}"
+        );
+        let t = g.tangent(10.0 * std::f64::consts::FRAC_PI_2);
+        assert!(
+            (t.x - 0.0).abs() < 1e-9 && (t.y - (-1.0)).abs() < 1e-9,
+            "{t:?}"
+        );
+        assert!((g.param(q) - 10.0 * std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        // The clearance: above the line and outside the corner, the nearer of the two.
+        assert!((g.clearance(v(-20.0, 5.0)) - 3.0).abs() < 1e-9);
+        assert!((g.clearance(v(5.0, -8.0)) - 3.0).abs() < 1e-9);
+        assert!(
+            g.clearance(v(-20.0, 0.0)) < 0.0,
+            "inside the guide's offset"
+        );
+    }
 }
 
 #[cfg(test)]

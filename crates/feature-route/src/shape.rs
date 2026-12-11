@@ -400,7 +400,8 @@ pub fn lengths_for_cut(points: &[Vec3], cut: f64) -> Option<Vec<f64>> {
 /// The plane's own geometry lives in cad-geom with the kernel's shared maths.
 pub use cad_geom::lean_geom::LeanWall as Wall;
 use cad_geom::lean_geom::{
-    angle_on, cyl_basis, cyl_point, cyl_tangent, line_param, normal_share, plane_shadow, shadow_dir, slid_off, tangent_shares, turn_share,
+    GuideProfile, angle_on, cyl_basis, cyl_point, cyl_tangent, line_param, normal_share, plane_shadow, shadow_dir, slid_off, tangent_shares,
+    turn_share,
 };
 
 /// A shape solved leaning on a wall, and where the cable touches it.
@@ -434,6 +435,269 @@ pub enum WallError {
     Unsupported(&'static str),
     /// The solve leaning on the wall did not settle: how far it still missed.
     Unsettled { iterations: usize, residual_mm: f64 },
+}
+
+/// Solve the cable's shape lying along a guide: a straight support meeting a corner's arc,
+/// the fixed-cut reference's own case. The eyes constrain position only; the same material
+/// length runs from one to the other; the reply says whether the cable lies along the guide
+/// (and the stretch it takes, from where it first rests to where it leaves) or falls short,
+/// and by how much - the geometric length budget, never a guess.
+///
+/// # Errors
+///
+/// [`WallError::Free`] where the free solve itself fails; [`WallError::Unsupported`] where
+/// the guide's own geometry is not usable; [`WallError::Unsettled`] where the resting
+/// interval does not settle. A cable that falls short comes back [`ShapeError::TooShort`]
+/// wrapped in [`WallError::Free`] with the deficit, the reference's own measure.
+pub fn shape_along_guide(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    seed: Option<&Shape>,
+    profile: GuideProfile,
+    options: ShapeOptions,
+) -> Result<WallShape, WallError> {
+    if !(profile.radius.is_finite() && profile.radius > 0.0) {
+        return Err(WallError::Unsupported("a guide's corner radius must be a finite mm above 0"));
+    }
+    let free = shape(anchors, lengths, seed, options).map_err(WallError::Free)?;
+    let total: f64 = lengths.iter().sum();
+    let tol = -1e-7 * total.max(1.0);
+    // The deepest crossing on the guide's own surface, and the contiguous run around it.
+    let crossing = |sh: &Shape| -> Option<(usize, usize, f64)> {
+        sh.spans
+            .iter()
+            .enumerate()
+            .flat_map(|(span, sp)| {
+                sp.points
+                    .iter()
+                    .skip(1)
+                    .take(sp.points.len().saturating_sub(2))
+                    .enumerate()
+                    .map(move |(node, p)| (span, node + 1, profile.clearance(*p)))
+            })
+            .min_by(|a, b| a.2.partial_cmp(&b.2).unwrap_or(std::cmp::Ordering::Equal))
+            .filter(|&(_, _, depth)| depth < tol)
+    };
+    let Some((deep_span, deep_node, _)) = crossing(&free) else {
+        return Ok(WallShape { shape: free, contact: None });
+    };
+    let run = |sh: &Shape| -> WallOn {
+        let mut first = deep_node;
+        let mut last = deep_node;
+        let points = &sh.spans[deep_span].points;
+        while first > 1 && profile.clearance(points[first - 1]) < tol {
+            first -= 1;
+        }
+        while last + 2 < points.len() && profile.clearance(points[last + 1]) < tol {
+            last += 1;
+        }
+        WallOn { span: deep_span, held: vec![first, last] }
+    };
+    let block = run(&free);
+    let surface = RestingSurface::guide(profile);
+    if let Some((shape, contact)) = resting_interval_on(anchors, lengths, &surface, &free, &block, options) {
+        return Ok(WallShape { shape, contact: Some(contact) });
+    }
+    // The interval collapsed or could not be held: a cable that only touches the guide -
+    // passing over its corner, bowing clear - is the other answer, and for a corner the
+    // cable would rather touch than wrap (a tight corner's bend costs more than the bow).
+    // The touch is a point on the profile the cable passes through, its tangent free: the
+    // station searched along the profile, the length split inside, exactly the interval's
+    // own goldens with the wall's own span fallen away.
+    if anchors.len() == 2 && lengths.len() == 1 {
+        let (a, b, total) = (anchors[0].point, anchors[1].point, lengths[0]);
+        let t_lo = (surface.t_of)(free.spans[deep_span].points[block.first()]);
+        let t_hi = (surface.t_of)(free.spans[deep_span].points[block.last()]);
+        let window = (t_lo.min(t_hi) - 1.0, t_lo.max(t_hi) + 1.0);
+        let touch = |t: f64| -> Option<Shape> {
+            let p = (surface.at)(t);
+            let anchors3 = [
+                ShapeAnchor { point: a, hold: Hold::Tied, direction: anchors[0].direction },
+                ShapeAnchor { point: p, hold: Hold::Tied, direction: None },
+                ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
+            ];
+            let chord1 = (p - a).len();
+            let chord2 = (b - p).len();
+            if chord1 + chord2 > total * (1.0 + 1e-12) {
+                return None;
+            }
+            let clears = |sh: &Shape| {
+                sh.spans.iter().flat_map(|sp| sp.points.iter()).all(|q| {
+                    let u = (surface.t_of)(*q);
+                    !(u > window.0 && u < window.1) || (surface.clearance)(*q) >= -0.005 * total
+                })
+            };
+            const GOLD: f64 = 0.618_033_988_749_894_8;
+            let (mut lo, mut hi) = (chord1, total - chord2);
+            if !(hi > lo) {
+                return None;
+            }
+            let mut last: Option<Shape> = None;
+            let mut split = |x: f64| {
+                let lengths3 = [x, total - x];
+                match shape(&anchors3, &lengths3, last.as_ref(), options) {
+                    Ok(sh) if clears(&sh) => {
+                        last = Some(sh);
+                        last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
+                    }
+                    _ => f64::INFINITY,
+                }
+            };
+            let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
+            let (mut f1, mut f2) = (split(x1), split(x2));
+            for _ in 0..40 {
+                if hi - lo <= 1e-5 * total.max(1.0) {
+                    break;
+                }
+                if f1 <= f2 {
+                    hi = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi - GOLD * (hi - lo);
+                    f1 = split(x1);
+                } else {
+                    lo = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo + GOLD * (hi - lo);
+                    f2 = split(x2);
+                }
+            }
+            last.filter(|sh| sh.energy < f64::INFINITY)
+        };
+        const GOLD: f64 = 0.618_033_988_749_894_8;
+        let width = (t_hi - t_lo).abs().max(1.0);
+        let mut best: Option<(f64, Shape)> = None;
+        for k in 0..=6 {
+            let t = t_lo + (t_hi - t_lo) * k as f64 / 6.0;
+            if let Some(sh) = touch(t) {
+                let e = sh.energy;
+                if best.as_ref().is_none_or(|(_, b)| b.energy > e) {
+                    best = Some((t, sh));
+                }
+            }
+        }
+        if let Some((mut t, ref seed_shape)) = best {
+            let mut lo = t - width;
+            let mut hi = t + width;
+            let mut x1 = hi - GOLD * (hi - lo);
+            let mut x2 = lo + GOLD * (hi - lo);
+            let mut f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
+            let mut f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
+            for _ in 0..30 {
+                if hi - lo <= 1e-4 * width {
+                    break;
+                }
+                if f1 <= f2 {
+                    hi = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi - GOLD * (hi - lo);
+                    f1 = touch(x1).map_or(f64::INFINITY, |sh| sh.energy);
+                } else {
+                    lo = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo + GOLD * (hi - lo);
+                    f2 = touch(x2).map_or(f64::INFINITY, |sh| sh.energy);
+                }
+            }
+            let (t_new, e_new) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+            if e_new < seed_shape.energy
+                && let Some(sh) = touch(t_new)
+            {
+                t = t_new;
+                best = Some((t, sh));
+            }
+            if let Some((_, sh)) = best {
+                // The touch's own station in the assembled span: the point the cable passes
+                // through, both ends of the contact the same.
+                let p = (surface.at)(t);
+                let idx = sh.spans[0].points.iter().position(|q| (*q - p).len() < 0.5).unwrap_or(sh.spans[0].points.len() / 2);
+                return Ok(WallShape { shape: sh, contact: Some(WallContact { span: 0, first: idx, last: idx }) });
+            }
+        }
+    }
+    // The resting interval could not be held: the geometric length budget says whether the
+    // cable could ever lie along this guide - the least the route needs, against what it
+    // has. The least is the reference's own shortest upper route: the chord to the support,
+    // the support's own path, the chord away - its minimum over the two stations, the
+    // golden sections again, pure geometry this time.
+    let at = |t: f64| (surface.at)(t);
+    let t_of = |p: Vec3| (surface.t_of)(p);
+    let a = anchors[0].point;
+    let b = anchors[1].point;
+    // A chord counts only where it clears the guide: a chord cutting the corner is not a
+    // route the cable could take, and the budget would read shorter than the guide's own
+    // geometry demands. The tangent chords (the reference's own departure) clear; the
+    // cutting ones dip - their midpoints say so.
+    let chord_clears = |from: Vec3, to: Vec3| -> bool { profile.segment_clears(from, to, -1e-9) };
+    let needed = |t1: f64, t2: f64| -> f64 {
+        let (p1, p2) = (at(t1), at(t2));
+        if !chord_clears(a, p1) || !chord_clears(p2, b) {
+            return f64::INFINITY;
+        }
+        (p1 - a).len() + (surface.length)(t1, t2) + (b - p2).len()
+    };
+    const GOLD: f64 = 0.618_033_988_749_894_8;
+    let t1 = t_of(free.spans[deep_span].points[block.first()]);
+    let t2 = t_of(free.spans[deep_span].points[block.last()]);
+    let width = (t2 - t1).abs().max(1.0);
+    let mut best = (t1, t2, needed(t1, t2));
+    for k in 0..=6 {
+        let w = width * (1.0 - k as f64 / 6.0) / 2.0;
+        let mid = (t1 + t2) / 2.0;
+        let cand = (mid - w.max(0.25), mid + w.max(0.25));
+        let v = needed(cand.0, cand.1);
+        if v < best.2 {
+            best = (cand.0, cand.1, v);
+        }
+    }
+    for _round in 0..16 {
+        let before = (best.0, best.1);
+        for which in 0..2 {
+            let (mut lo, mut hi) = if which == 0 { (best.0 - width, best.1) } else { (best.0, best.1 + width) };
+            if !(hi > lo) {
+                continue;
+            }
+            let point = |t: f64| if which == 0 { (t, best.1) } else { (best.0, t) };
+            let mut x1 = hi - GOLD * (hi - lo);
+            let mut x2 = lo + GOLD * (hi - lo);
+            let mut f1 = {
+                let (u, v) = point(x1);
+                needed(u, v)
+            };
+            let mut f2 = {
+                let (u, v) = point(x2);
+                needed(u, v)
+            };
+            for _ in 0..30 {
+                if hi - lo <= 1e-4 * width {
+                    break;
+                }
+                if f1 <= f2 {
+                    hi = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi - GOLD * (hi - lo);
+                    let (u, v) = point(x1);
+                    f1 = needed(u, v);
+                } else {
+                    lo = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo + GOLD * (hi - lo);
+                    let (u, v) = point(x2);
+                    f2 = needed(u, v);
+                }
+            }
+            let (t, v) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+            if v < best.2 {
+                best = if which == 0 { (t, best.1, v) } else { (best.0, t, v) };
+            }
+        }
+        if (best.0 - before.0).abs() < 1e-4 * width && (best.1 - before.1).abs() < 1e-4 * width {
+            break;
+        }
+    }
+    if best.2 > total + 1e-7 * total.max(1.0) {
+        return Err(WallError::Free(ShapeError::TooShort { first: 0, last: 0, deficit_mm: best.2 - total }));
+    }
+    Err(WallError::Unsettled { iterations: options.max_iterations, residual_mm: 0.0 })
 }
 
 /// Solve the cable's shape through `anchors`, holding `lengths` (one a span; across a sliding
@@ -598,6 +862,66 @@ fn solved_free(outcome: Result<TiedOutcome, ShapeError>) -> Result<Shape, ShapeE
 /// held node's row is near dependent in the others (the cable tangent to the wall all along),
 /// the KKT singular exactly there. Here the stretch is the wall's own geometry, not a
 /// constraint on it, and the unknowns are two scalar lift-off positions.
+/// The surface a resting interval lies along: its own path walked one way, and its
+/// clearance anywhere. A plane's line, a cylinder's arc, a guide's line-and-corner - the
+/// path's own length between parameters is the surface's own, whatever its parametrisation.
+struct RestingSurface {
+    /// Whether the parameter wraps (a cylinder's angle): the block across the branch cut
+    /// reads reversed, and the short way round must be taken.
+    angular: bool,
+    at: Box<dyn Fn(f64) -> Vec3>,
+    dir: Box<dyn Fn(f64) -> Vec3>,
+    t_of: Box<dyn Fn(Vec3) -> f64>,
+    length: Box<dyn Fn(f64, f64) -> f64>,
+    clearance: Box<dyn Fn(Vec3) -> f64>,
+}
+
+impl RestingSurface {
+    /// A plane wall's own line: the chord's shadow through the deepest crossing.
+    fn plane(wall: &Wall, a: Vec3, b: Vec3, deepest: Vec3) -> Option<Self> {
+        let Wall::Plane { point, normal } = *wall else { return None };
+        let along = shadow_dir(b - a, normal)?;
+        let base = plane_shadow(deepest, point, normal);
+        let plane = Wall::Plane { point, normal };
+        Some(RestingSurface {
+            angular: false,
+            at: Box::new(move |t| base + along * t),
+            dir: Box::new(move |_| along),
+            t_of: Box::new(move |p| line_param(base, along, p)),
+            length: Box::new(|t1, t2| t2 - t1),
+            clearance: Box::new(move |p| plane.clearance(p)),
+        })
+    }
+
+    /// A cylinder's own arc: the angle round its axis through the deepest crossing. The
+    /// angle wraps; the caller takes the short way.
+    fn cylinder(wall: &Wall, deepest: Vec3) -> Option<Self> {
+        let Wall::Cylinder { origin, axis, radius } = *wall else { return None };
+        let (radial, side) = cyl_basis(origin, unit_direction(axis)?, deepest)?;
+        let wall = Wall::Cylinder { origin, axis, radius };
+        Some(RestingSurface {
+            angular: true,
+            at: Box::new(move |t| cyl_point(origin, radial, side, radius, t)),
+            dir: Box::new(move |t| cyl_tangent(radial, side, t)),
+            t_of: Box::new(move |p| angle_on(radial, side, origin, p)),
+            length: Box::new(move |t1, t2| radius * (t2 - t1)),
+            clearance: Box::new(move |p| wall.clearance(p)),
+        })
+    }
+
+    /// A guide's own path: the straight support meeting the corner's arc.
+    fn guide(profile: GuideProfile) -> Self {
+        RestingSurface {
+            angular: false,
+            at: Box::new(move |t| profile.point(t)),
+            dir: Box::new(move |t| profile.tangent(t)),
+            t_of: Box::new(move |p| profile.param(p)),
+            length: Box::new(|t1, t2| t2 - t1),
+            clearance: Box::new(move |p| profile.clearance(p)),
+        }
+    }
+}
+
 fn resting_interval(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
@@ -606,40 +930,47 @@ fn resting_interval(
     block: &WallOn,
     options: ShapeOptions,
 ) -> Option<(Shape, WallContact)> {
+    resting_interval_on(
+        anchors,
+        lengths,
+        &RestingSurface::plane(
+            wall,
+            anchors[0].point,
+            anchors[1].point,
+            free.spans[deepest_crossing(free, wall)?.0].points[deepest_crossing(free, wall)?.1],
+        )?,
+        free,
+        block,
+        options,
+    )
+    .or_else(|| {
+        let (deep_span, deep_node, _) = deepest_crossing(free, wall)?;
+        let deepest = free.spans[deep_span].points[deep_node];
+        resting_interval_on(anchors, lengths, &RestingSurface::cylinder(wall, deepest)?, free, block, options)
+    })
+}
+
+fn resting_interval_on(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    surface: &RestingSurface,
+    free: &Shape,
+    block: &WallOn,
+    options: ShapeOptions,
+) -> Option<(Shape, WallContact)> {
     if anchors.len() != 2 || lengths.len() != 1 {
         return None;
     }
     let (a, b, total) = (anchors[0].point, anchors[1].point, lengths[0]);
-    let (deep_span, deep_node, _) = deepest_crossing(free, wall)?;
-    let deepest = free.spans[deep_span].points[deep_node];
-    // The wall's own path parametrised one way: a plane's line (the chord's shadow through
-    // the deepest crossing, its length the plain distance), a cylinder's arc (the angle
-    // around its axis, its length the radius's own arc).
-    // The wall's own path parametrised one way: a plane's line (the chord's shadow through
-    // the deepest crossing, its length the plain distance), a cylinder's arc (the angle
-    // around its axis, its length the radius's own arc) - the angle wrapping, the line not.
-    let angular = matches!(*wall, Wall::Cylinder { .. });
-    let (at, dir, t_of): (Box<dyn Fn(f64) -> Vec3>, Box<dyn Fn(f64) -> Vec3>, Box<dyn Fn(Vec3) -> f64>) = match *wall {
-        Wall::Plane { point, normal } => {
-            let along = shadow_dir(b - a, normal)?;
-            let base = plane_shadow(deepest, point, normal);
-            let t_of = move |p: Vec3| line_param(base, along, p);
-            (Box::new(move |t: f64| base + along * t), Box::new(move |_| along), Box::new(t_of))
-        }
-        Wall::Cylinder { origin, axis, radius } => {
-            let (radial, side) = cyl_basis(origin, unit_direction(axis)?, deepest)?;
-            let t_of = move |p: Vec3| angle_on(radial, side, origin, p);
-            let at = move |t: f64| cyl_point(origin, radial, side, radius, t);
-            let dir = move |t: f64| cyl_tangent(radial, side, t);
-            (Box::new(at), Box::new(dir), Box::new(t_of))
-        }
-    };
+    let at = |t: f64| (surface.at)(t);
+    let dir = |t: f64| (surface.dir)(t);
+    let t_of = |p: Vec3| (surface.t_of)(p);
     let t1 = t_of(free.spans[block.span].points[block.first()]);
     let mut t2 = t_of(free.spans[block.span].points[block.last()]);
     // A cylinder's angle wraps: a block across the branch cut reads reversed. The wrap
     // taken is the short way - the block's own arc, not its complement round the cylinder.
     // A plane's line does not wrap: its distance is its own, however far apart.
-    if angular {
+    if surface.angular {
         while t2 < t1 - std::f64::consts::PI {
             t2 += std::f64::consts::TAU;
         }
@@ -666,10 +997,7 @@ fn resting_interval(
     // the solve's own fidelity at the wall's tightness.
     let evaluate = |t1: f64, t2: f64| -> f64 {
         let (p1, p2) = (at(t1), at(t2));
-        let wall_len = match *wall {
-            Wall::Plane { .. } => t2 - t1,
-            Wall::Cylinder { radius, .. } => radius * (t2 - t1),
-        };
+        let wall_len = (surface.length)(t1, t2);
         let free_len = total - wall_len;
         let chord1 = (p1 - a).len();
         let chord2 = (b - p2).len();
@@ -695,7 +1023,7 @@ fn resting_interval(
             let clears = |sh: &Shape| {
                 [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| {
                     let t = t_of(*p);
-                    !(t > block_lo - 0.5 && t < block_hi + 0.5) || wall.clearance(*p) >= -0.005 * total
+                    !(t > block_lo - 0.5 && t < block_hi + 0.5) || (surface.clearance)(*p) >= -0.005 * total
                 })
             };
             match shape(&anchors3, &lengths3, last.as_ref(), options) {
@@ -733,6 +1061,14 @@ fn resting_interval(
     // past them (widen), a plane's shallow dip rests inside them (narrow, towards the
     // deepest crossing) - whichever side the answer lies, a few steps find a start.
     let mut best = (t1, t2, evaluate(t1, t2));
+    // The first anchor's own station on the surface: an eye placed on the support itself
+    // rests from where it stands - the contact reaching back to the cable's own start.
+    let t_a = t_of(a);
+    if best.2.is_infinite() {
+        // A hair past the anchor's station: the span from the anchor to the first station
+        // is real, not a coincident pair the solve cannot carry.
+        best = (t_a + 0.25, t2, evaluate(t_a + 0.25, t2));
+    }
     let mid = (t1 + t2) / 2.0;
     for k in 0..=6 {
         if !best.2.is_infinite() {
@@ -756,7 +1092,7 @@ fn resting_interval(
     for _round in 0..24 {
         let before = (best.0, best.1);
         for which in 0..2 {
-            let (mut lo, mut hi) = if which == 0 { (best.0 - bound, best.1 - 1e-3) } else { (best.0 + 1e-3, best.1 + bound) };
+            let (mut lo, mut hi) = if which == 0 { (best.0.min(t_a) - bound, best.1 - 1e-3) } else { (best.0 + 1e-3, best.1 + bound) };
             if !(hi > lo) {
                 continue;
             }
@@ -804,10 +1140,7 @@ fn resting_interval(
     // The best pair's own shape, seeded through the split's search once more, and the answer
     // assembled back into the route's own single span.
     let (p1, p2) = (at(best.0), at(best.1));
-    let wall_len = match *wall {
-        Wall::Plane { .. } => best.1 - best.0,
-        Wall::Cylinder { radius, .. } => radius * (best.1 - best.0),
-    };
+    let wall_len = (surface.length)(best.0, best.1);
     // An interval narrower than half a millimetre is a touch in disguise - the free arcs'
     // least-energy landing, the wall barely taken - and the touch is the chase's own case,
     // answered there. Not an interval pretending to be one.
@@ -834,7 +1167,7 @@ fn resting_interval(
         let clears = |sh: &Shape| {
             [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| {
                 let t = t_of(*p);
-                !(t > block_lo - 0.5 && t < block_hi + 0.5) || wall.clearance(*p) >= -0.005 * total
+                !(t > block_lo - 0.5 && t < block_hi + 0.5) || (surface.clearance)(*p) >= -0.005 * total
             })
         };
         shape(&anchors3, &lengths3, None, options).ok().filter(clears)
@@ -2300,6 +2633,79 @@ mod tests {
         match shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()) {
             Ok(w) => eprintln!("R0.5: contact {}..{}", w.contact.map(|c| c.first).unwrap_or(0), w.contact.map(|c| c.last).unwrap_or(0)),
             Err(e) => eprintln!("R0.5: {e:?}"),
+        }
+    }
+
+    /// The fixed-cut reference (guide/FIXED-LENGTH.md): the same 104 mm of OD4 cable, the
+    /// eyes at A = (−48, 2) and B = 55(cos α, sin α), the guide's top-right corner rounded at
+    /// R0.5 or R8, the hinge swept +15° to −60°. The R8 guide props the cable round its
+    /// corner (the bend keeping the corner's own 10 mm); the R0.5 guide pinches it past
+    /// −29.30669°, short by the reference's own numbers.
+    #[test]
+    fn the_fixed_cut_reference_r8_props_and_r05_pinches() {
+        for (rounding, pinches) in [(0.5, true), (8.0, false)] {
+            let h = rounding + 2.0;
+            let profile = GuideProfile { join: v(-rounding, 2.0, 0.0), along: v(1.0, 0.0, 0.0), centre: v(-rounding, -rounding, 0.0), radius: h };
+            for deg in [15.0_f64, 0.0, -17.0, -29.0, -45.0, -60.0] {
+                // The eye's own station, each swept angle's cosine and sine written out
+                // (no trigonometry call in a test either): 55·(cos α, sin α).
+                let b = match deg {
+                    15.0 => v(53.148075, 14.234249, 0.0),
+                    0.0 => v(55.0, 0.0, 0.0),
+                    -17.0 => v(52.594521, -16.068574, 0.0),
+                    -29.0 => v(48.113003, -26.652170, 0.0),
+                    -45.0 => v(38.890873, -38.890873, 0.0),
+                    _ => v(27.5, -47.631397, 0.0),
+                };
+                let anchors = vec![
+                    ShapeAnchor { point: v(-48.0, 2.0, 0.0), hold: Hold::Tied, direction: None },
+                    ShapeAnchor { point: b, hold: Hold::Tied, direction: None },
+                ];
+                let lengths = vec![104.0];
+                let solved = shape_along_guide(&anchors, &lengths, None, profile, ShapeOptions::default());
+                match solved {
+                    Ok(w) => {
+                        // The R8 guide holds every pose of the sweep; the R0.5 holds only
+                        // the poses before its pinch at −29.30669°.
+                        if pinches && deg < -29.30669 {
+                            panic!("the near-sharp guide pinches at {deg}°, not holds: contact {:?}", w.contact.map(|c| (c.first, c.last)));
+                        }
+                        let Some(touch) = w.contact else { continue };
+                        // The R8 corner's wrap is a stretch, its ends apart; the near-sharp
+                        // R0.5 the cable would rather touch than wrap (a tight corner's
+                        // bend costs more than the bow over it), its ends meeting.
+                        let ends = (&w.shape.spans[touch.span].points[touch.first], &w.shape.spans[touch.span].points[touch.last]);
+                        if !pinches {
+                            assert!((*ends.1 - *ends.0).len() > 0.5, "a stretch taken, not a touch: {deg}°");
+                        }
+                        // The prop's claim is the wrap's own: past the reference's
+                        // stationary angle (−17.1° for R8) the corner is loaded and the
+                        // cable's bend along it keeps the corner's own radius. Before it
+                        // the contact is the top support's own line, the corner barely
+                        // taken, and no prop is claimed.
+                        if deg <= -29.0 {
+                            let bend = w
+                                .shape
+                                .bends()
+                                .into_iter()
+                                .filter(|bd| bd.span == touch.span && bd.node > touch.first && bd.node < touch.last)
+                                .map(|bd| bd.radius_mm)
+                                .fold(f64::INFINITY, f64::min);
+                            assert!(bend >= h * 0.9, "the corner props the bend to its own radius: {bend} at {deg}°");
+                        }
+                    }
+                    Err(WallError::Free(ShapeError::TooShort { deficit_mm, .. })) => {
+                        // The pinch: past −29.30669° the R0.5 guide's own budget exceeds the
+                        // cut, at −60° by the reference's 0.96510 mm.
+                        assert!(pinches, "the R8 guide never pinches in the sweep: {deg}°");
+                        assert!(deg < -29.30669, "the pinch starts past −29.30669°, not at {deg}°");
+                        if deg == -60.0 {
+                            assert!((deficit_mm - 0.96510).abs() < 2e-3, "the reference's own shortfall at −60°: {deficit_mm}");
+                        }
+                    }
+                    Err(e) => panic!("an answer not honestly given at {deg}°: {e:?}"),
+                }
+            }
         }
     }
 
