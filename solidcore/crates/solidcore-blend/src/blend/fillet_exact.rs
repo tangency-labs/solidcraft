@@ -3289,6 +3289,17 @@ mod tests {
             Point3::new(0.5, h, 0.0),
             1e-15,
         );
+        // two circles of radius 100 in planes 1e-8 apart in angle, both through (100, 0, 0):
+        // the crossing, either way round
+        let flat = circle(Point3::ZERO, z, 100.0);
+        let tilted = circle(
+            Point3::new(40.0, -80.0, 6e-7),
+            Vec3::new(1e-8, 0.0, 1.0),
+            100.0,
+        );
+        let at = Point3::new(100.0, 0.0, 0.0);
+        close(curves_cross(&flat, &tilted, at, tol), at, 1e-12);
+        close(curves_cross(&tilted, &flat, at, tol), at, 1e-12);
         assert!(curves_cross(&unit, &circle(x * 2.0, z, 1.0), x, tol).is_none());
         assert!(curves_cross(&unit, &unit, x, tol).is_none());
         assert!(curves_cross(&axis, &circle(hi, z, 0.0), hi, tol).is_none());
