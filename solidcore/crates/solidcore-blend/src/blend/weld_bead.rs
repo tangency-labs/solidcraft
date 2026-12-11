@@ -1087,6 +1087,48 @@ pub fn bead_body_with_notices(
     ))
 }
 
+/// Which toes of the beads `joints` among `parts` lie over a hole of their face (#24180 W19 item
+/// 2), each bead at its sizes `sizes` (`ChamferSize::Distances`, as [`beads_among`] takes them)
+/// over the spans `spans` ([`FootBlend::strips_over_holes`]): `(joint, part)`, the bead's index
+/// in `joints` and the part whose hole lies under its toe. A bead of another size tells nothing.
+/// The parts are only read.
+///
+/// # Errors
+///
+/// Those of each bead's foot blend and of [`FootBlend::strips_over_holes`].
+///
+/// [`FootBlend::strips_over_holes`]: crate::blend::foot_blend::FootBlend::strips_over_holes
+pub fn holes_under(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    sizes: &[ChamferSize],
+    spans: &[BeadSpan],
+) -> Result<Vec<(usize, usize)>> {
+    let mut found = Vec::new();
+    for (i, joint) in joints.iter().enumerate() {
+        let Some(ChamferSize::Distances(legs)) = sizes.get(i) else {
+            continue;
+        };
+        let blend = joint.blend(k, parts)?;
+        let within = span_parameters(k, &blend, spans)?;
+        let over = match joint {
+            BeadJoint::Edge { body, .. } => {
+                blend.strips_over_holes_on(k, part(parts, *body)?, *legs, &within)?
+            }
+            BeadJoint::Faces { bodies: [a, b], .. } => {
+                blend.strips_over_holes(k, [part(parts, *a)?, part(parts, *b)?], *legs, &within)?
+            }
+        };
+        for (side, body) in joint.bodies().into_iter().enumerate() {
+            if over.get(side).copied().unwrap_or(false) && !found.contains(&(i, body)) {
+                found.push((i, body));
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// Where one bead of [`beads_among`] lies.
 #[derive(Debug, Clone)]
 pub enum BeadJoint {
@@ -2556,6 +2598,39 @@ pub fn joints_between(k: &Kernel, a: &Brep, f: FaceId, b: &Brep, g: FaceId) -> R
         .collect())
 }
 
+/// How many stretches the joints with ends `ends` make, joints whose ends meet within `reach` one
+/// stretch (a ring of arcs, or an edge split by a vertex, is one), and the sum of `lengths`, their
+/// lengths: a joint in more than one stretch stops at a gap and restarts past it (#24180 W19).
+pub fn stretches(ends: &[[[f64; 3]; 2]], lengths: &[f64], reach: f64) -> (usize, f64) {
+    fn root(up: &[usize], mut i: usize) -> usize {
+        while let Some(&next) = up.get(i) {
+            if next == i {
+                break;
+            }
+            i = next;
+        }
+        i
+    }
+    let near = |p: [f64; 3], q: [f64; 3]| {
+        let d = [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+        (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() <= reach
+    };
+    // each joint's stretch: the lowest joint it is joined to, end to end
+    let mut up: Vec<usize> = (0..ends.len()).collect();
+    for (i, a) in ends.iter().enumerate() {
+        for (j, b) in ends.iter().enumerate().skip(i + 1) {
+            if a.iter().any(|&p| b.iter().any(|&q| near(p, q))) {
+                let (ri, rj) = (root(&up, i), root(&up, j));
+                if let Some(slot) = up.get_mut(ri.max(rj)) {
+                    *slot = ri.min(rj);
+                }
+            }
+        }
+    }
+    let count = (0..ends.len()).filter(|&i| root(&up, i) == i).count();
+    (count, lengths.iter().sum())
+}
+
 /// A joint [`joints_found_between`] found: its curve, and where the other face's part ends
 /// before the edge it lies along does, how much shorter it is than that edge.
 #[derive(Clone, Debug)]
@@ -2576,6 +2651,9 @@ pub struct CutShort {
     /// Whether the joint's start and its end are where the other face's part ends (an end that
     /// is the edge's own end is not).
     pub ends: [bool; 2],
+    /// Whether the joint's start and its end face another stretch of the same edge on the other
+    /// face: a gap in the joint (a hole, slot or notch in that part), not the part's end.
+    pub gaps: [bool; 2],
 }
 
 /// [`joints_between`], each joint with whether it was cut short. An edge of one face that lies on
@@ -2639,10 +2717,13 @@ pub fn joints_found_between(
             // joint's own end up to a margin inside its edge
             let slack = tol + 2.0 * margin;
             let whole = || curve.length(k, &interval, LENGTH_ACCURACY);
-            for (mut stretch, ends) in stretches {
+            let last = stretches.len().saturating_sub(1);
+            for (at, (mut stretch, ends)) in stretches.into_iter().enumerate() {
                 if stretch == interval {
                     continue;
                 }
+                // an end with another stretch of this edge past it is a gap in the joint
+                let gaps = [at > 0, at < last];
                 let mut piece = curve.clone();
                 piece.trim(k, &mut stretch, TrimMode::Silent)?;
                 if joint(&piece)? {
@@ -2650,6 +2731,7 @@ pub fn joints_found_between(
                         length: piece.length(k, &stretch, LENGTH_ACCURACY)?,
                         edge_length: whole()?,
                         ends,
+                        gaps,
                     };
                     cuts.push((piece, stretch, Some(cut), slack));
                 }

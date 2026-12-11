@@ -1355,6 +1355,217 @@ fn a_weld_stops_where_the_part_under_it_ends() {
     }
 }
 
+/// A slot in the base under a web's foot (#24180 W19): a web from y = 0 to 100 on a base with a
+/// slot through it from y = 30 to 50 under the web, their faces picked ([`Meet`]). [`meet_read`]
+/// gives both joints, each with its ends and its length (30 and 50), and says each was cut at a
+/// gap at the slot, not where the base ends.
+#[test]
+fn a_meet_read_gives_every_joint_and_its_gap() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let slot = make_box([40.0, 30.0, -1.0], [20.0, 20.0, 12.0]).unwrap();
+    let base = boolean(base, slot, BooleanOp::Subtract).unwrap().unwrap();
+    let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let (side, web_order) = record_face_at(&web, [45.0, 50.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [20.0, 10.0, 10.0]);
+    let parts = [(&web, &web_order), (&base, &base_order)];
+    let meet = Meet {
+        parts: [0, 1],
+        faces: [side, top],
+        size: Size::Legs([LEG, LEG]),
+    };
+    let read = meet_read(&parts, &meet).unwrap().unwrap();
+    assert_eq!(read.joints, 2, "{read:?}");
+    assert_eq!(read.each.len(), 2, "{read:?}");
+    let mut lengths: Vec<f64> = read.each.iter().map(|j| j.length).collect();
+    lengths.sort_by(f64::total_cmp);
+    assert!(
+        (lengths[0] - 30.0).abs() <= 1e-3 && (lengths[1] - 50.0).abs() <= 1e-3,
+        "{lengths:?}"
+    );
+    for joint in &read.each {
+        let ys = joint.ends.map(|p| p[1]);
+        let span = (ys[1] - ys[0]).abs();
+        assert!((span - joint.length).abs() <= 1e-9, "{joint:?}");
+    }
+    assert_eq!(read.cut_short.len(), 2, "{read:?}");
+    for cut in &read.cut_short {
+        assert_eq!(
+            [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]),
+            [false; 2],
+            "{cut:?}"
+        );
+        assert!(cut.gaps.iter().any(|&g| g), "{cut:?}");
+    }
+}
+
+/// A notch splits a face of one body in two (#24180 W19): a web joined onto a base, with a notch
+/// cut from the base's edge to under the web's foot (y from 45 to 55). The base's top beside the
+/// web is two faces, each flush with the other: [`Body::faces_flush_with`] gives the other piece,
+/// and neither the web's side, the base's bottom (the plane turned the other way) nor the top
+/// past the web (its own plane, but not among those asked).
+#[test]
+fn faces_split_by_a_notch_are_flush() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let one = boolean(base, web, BooleanOp::Union).unwrap().unwrap();
+    let notch = make_box([-1.0, 45.0, -1.0], [48.0, 10.0, 12.0]).unwrap();
+    let one = boolean(one, notch, BooleanOp::Subtract).unwrap().unwrap();
+    let (near, order) = record_face_at(&one, [20.0, 20.0, 10.0]);
+    let (far, _) = record_face_at(&one, [20.0, 80.0, 10.0]);
+    let (side, _) = record_face_at(&one, [45.0, 20.0, 30.0]);
+    let (bottom, _) = record_face_at(&one, [80.0, 20.0, 0.0]);
+    assert_ne!(near, far, "the notch splits the top");
+    let flush = one
+        .faces_flush_with(&order, near, &[near, far, side, bottom])
+        .unwrap();
+    assert_eq!(flush, [far]);
+}
+
+/// The stretches of a joint (#24180 W19): joints whose ends meet are one stretch, and the gap
+/// between two that do not is told; their length is the sum of theirs.
+#[test]
+fn joints_meeting_end_to_end_are_one_stretch() {
+    use solidcore_ops::bead::{stretches, JointRead};
+    let joint = |a: f64, b: f64| JointRead {
+        ends: [[0.0, a, 0.0], [0.0, b, 0.0]],
+        length: b - a,
+    };
+    // 0 to 30 and 30 to 45 meet; 55 to 100 stands apart
+    let (count, length) = stretches(
+        &[joint(0.0, 30.0), joint(55.0, 100.0), joint(30.0, 45.0)],
+        1e-6,
+    );
+    assert_eq!(count, 2);
+    assert!((length - 90.0).abs() < 1e-12, "{length}");
+    assert_eq!(stretches(&[joint(0.0, 100.0)], 1e-6), (1, 100.0));
+    assert_eq!(stretches(&[], 1e-6), (0, 0.0));
+    // a ring of two arcs meeting at both ends is one stretch
+    let ring = [
+        JointRead {
+            ends: [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]],
+            length: 3.0,
+        },
+        JointRead {
+            ends: [[-1.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            length: 3.0,
+        },
+    ];
+    assert_eq!(stretches(&ring, 1e-6), (1, 6.0));
+}
+
+/// Which toes lie over a hole (#24180 W19 item 2): a web on a base with a hole through it under
+/// the base's leg (x from 40 to 44, y from 41 to 49), legs 6. Two parts, their faces picked: the
+/// bead is built over the hole (the triangle along 100), and [`holes_under`] names the base, the
+/// second part, for the one joint; over a span past the hole (from 0.6 to 1 of the joint) it
+/// names none. One body, the same joint as a run: its bead is built over the hole too, the
+/// triangle to the accuracy of its closed form, and the body itself is named.
+#[test]
+fn holes_under_names_the_part_with_a_hole_under_its_toe() {
+    use solidcore_ops::bead::{holes_under, HoleUnder};
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let holed = || {
+        let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+        let hole = make_box([40.0, 41.0, -1.0], [4.0, 8.0, 12.0]).unwrap();
+        boolean(base, hole, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let web = || make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let triangle = LEG * LEG / 2.0 * LENGTH;
+
+    let (w, base) = (web(), holed());
+    let (side, web_order) = record_face_at(&w, [45.0, 50.0, 35.0]);
+    let (top, base_order) = record_face_at(&base, [20.0, 10.0, 10.0]);
+    let parts = [(&w, &web_order), (&base, &base_order)];
+    let meet = Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, top],
+        size: Size::Legs([LEG, LEG]),
+    });
+    let bead = weld_among(&parts, &[meet], 0.0, &[], [End::Square; 2]).unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!((v - triangle).abs() <= 1e-3, "{v}");
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[]).unwrap(),
+        [HoleUnder { joint: 0, part: 1 }]
+    );
+    assert_eq!(
+        holes_under(&parts, &[meet], 0.0, &[[0.6, 1.0]]).unwrap(),
+        []
+    );
+
+    let one = boolean(web(), holed(), BooleanOp::Union).unwrap().unwrap();
+    let (edge, order) = record_edge_at(&one, [45.0, 20.0, 10.0]);
+    let (side, _) = record_face_at(&one, [45.0, 20.0, 30.0]);
+    let (top, _) = record_face_at(&one, [20.0, 10.0, 10.0]);
+    let run = Run {
+        edge,
+        faces: Some([side, top]),
+        size: Size::Legs([LEG, LEG]),
+    };
+    let bead = weld_body(&one, &order, &[run], 0.0, &[], [End::Square; 2]).unwrap();
+    let v = bead.volume(1e-12).unwrap();
+    assert!((v - triangle).abs() <= 1e-6 * triangle, "{v}");
+    assert_eq!(
+        holes_under(&[(&one, &order)], &[Placed::Run { part: 0, run }], 0.0, &[]).unwrap(),
+        [HoleUnder { joint: 0, part: 0 }]
+    );
+}
+
+/// Parts with no hole (no face of more than one loop) answer [`holes_under`] at once, without
+/// finding their joints, which every fillet weld would pay for (#24180 W19 item 2): the web's
+/// side and the base's bottom, which don't meet, answer none, where building the weld refuses.
+#[test]
+fn holes_under_answers_none_at_once_for_parts_with_no_hole() {
+    use solidcore_ops::bead::holes_under;
+    let w = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+    let base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+    let (side, web_order) = record_face_at(&w, [45.0, 50.0, 35.0]);
+    let (bottom, base_order) = record_face_at(&base, [20.0, 10.0, 0.0]);
+    let parts = [(&w, &web_order), (&base, &base_order)];
+    let apart = Placed::Meet(Meet {
+        parts: [0, 1],
+        faces: [side, bottom],
+        size: Size::Legs([LEG, LEG]),
+    });
+    assert!(weld_among(&parts, &[apart], 0.0, &[], [End::Square; 2]).is_err());
+    assert_eq!(holes_under(&parts, &[apart], 0.0, &[]).unwrap(), []);
+}
+
+/// One body whose station toe lands inside a hole (x from 38 to 44, y from 44 to 56): the exact
+/// flat bead's own toe check ignores the hole too, so the exact bead is built, not left to the
+/// foot blend's fitted net. A convex face 1 high tells them apart: over the hole it is the same
+/// bead as on the body with no hole, to rounding.
+#[test]
+fn one_body_keeps_its_exact_bead_over_a_hole() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let body = |hole: bool| {
+        let mut base = make_box([0.0; 3], [100.0, LENGTH, 10.0]).unwrap();
+        if hole {
+            let cut = make_box([38.0, 44.0, -1.0], [6.0, 12.0, 12.0]).unwrap();
+            base = boolean(base, cut, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let web = make_box([45.0, 0.0, 10.0], [10.0, LENGTH, 50.0]).unwrap();
+        boolean(web, base, BooleanOp::Union).unwrap().unwrap()
+    };
+    let convex = |one: &Body| {
+        let (edge, order) = record_edge_at(one, [45.0, 20.0, 10.0]);
+        let (side, _) = record_face_at(one, [45.0, 20.0, 30.0]);
+        let (top, _) = record_face_at(one, [20.0, 10.0, 10.0]);
+        let run = Run {
+            edge,
+            faces: Some([side, top]),
+            size: Size::Legs([LEG, LEG]),
+        };
+        weld_body(one, &order, &[run], 1.0, &[], [End::Square; 2])
+            .unwrap()
+            .volume(1e-12)
+            .unwrap()
+    };
+    let (holed, whole) = (convex(&body(true)), convex(&body(false)));
+    assert!((holed - whole).abs() <= 1e-9 * whole, "{holed} {whole}");
+}
+
 /// A turn of a test part: its name, the turn (rows the images of x, y and z) and the shift.
 type Turn = (&'static str, [[f64; 3]; 3], [f64; 3]);
 

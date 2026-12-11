@@ -268,6 +268,97 @@ mod tests {
         assert!(matches!(s.execute("weld.status", &json!({"idd":id})), Err(crate::EngineError::BadParams { .. })));
         assert_eq!(s.execute("weld.status", &json!({})).unwrap()["welds"].as_array().map(Vec::len), Some(1));
     }
+    /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
+    /// numbers: a slot through the base under the web's foot (y from -5 to 5) splits the fillet
+    /// into two stretches, 30 in all. The panel reads the same notice from the beads the
+    /// evaluation laid, without building the weld again.
+    #[test]
+    fn weld_status_gives_a_built_weld_s_notes() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":16,"width":10,"height":10,"corner":[-8,-5,-1],"operation":"cut"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side = web.face_hits_by_ray([20.0, 15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([8.0, 15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "built", "{reply}");
+        let notes = entry["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let [note] = notes.as_slice() else { panic!("{reply}") };
+        assert_eq!(note["code"], "stops_at_gap", "{reply}");
+        assert_eq!((note["values"]["joint"].as_f64(), note["values"]["stretches"].as_f64()), (Some(1.0), Some(2.0)), "{reply}");
+        assert!(note["values"]["length"].as_f64().is_some_and(|l| (l - 30.0).abs() < 1e-3), "{reply}");
+        assert!(s.model.weld_notices(id).is_some_and(|n| n.iter().any(|n| n.told().is_some())), "the panel's read");
+    }
+    /// #24180 W19 item 2: a hole through the base under the fillet's leg (x from 5 to 9, y from 5
+    /// to 13), not crossing the joint: the weld is built over it and its note names the part.
+    #[test]
+    fn weld_status_names_the_part_with_a_hole_under_the_toe() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":42,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":4,"width":8,"height":10,"corner":[5,5,-1],"operation":"cut"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side =
+            web.face_hits_by_ray([20.0, -15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top = base.face_hits_by_ray([8.0, -15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4},"face":"flat","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "built", "{reply}");
+        let notes = entry["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let [note] = notes.as_slice() else { panic!("{reply}") };
+        assert_eq!(note["code"], "hole_under_toe", "{reply}");
+        assert_eq!(note["words"]["part"], "Base", "{reply}");
+        assert_eq!(note["values"]["joint"].as_f64(), Some(1.0), "{reply}");
+    }
+    /// #24180 W21: a concave fillet given by its legs (4.5, concave 0.5) builds the throat 2.68,
+    /// under the legs' own 3.18: weld.status tells it, with the band's source, and builds it.
+    #[test]
+    fn weld_status_tells_a_concave_face_short_of_the_throat() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+        let state = s.model.state();
+        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+        let side =
+            web.face_hits_by_ray([20.0, -15.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+        let top =
+            base.face_hits_by_ray([18.0, -15.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+        let weld = json!({"weld_type":"fillet","size":{"z":4.5,"h":0.5},"face":"concave","picks":{"line":[
+            {"face":side.point,"body":"Web","index":side.face},
+            {"face":top.point,"body":"Base","index":top.face}
+        ]}});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "built", "{reply}");
+        let notes = entry["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        let [note] = notes.as_slice() else { panic!("{reply}") };
+        assert_eq!(note["code"], "concavity_past_standard", "{reply}");
+        assert_eq!(note["values"]["joint"].as_f64(), Some(1.0), "{reply}");
+        assert!(note["values"]["throat"].as_f64().is_some_and(|t| (t - (4.5 / 2.0_f64.sqrt() - 0.5)).abs() < 1e-6), "{reply}");
+        assert!(note["values"]["size"].as_f64().is_some_and(|z| (z - 4.5 / 2.0_f64.sqrt()).abs() < 1e-6), "{reply}");
+        assert!(note["words"]["source"].as_str().is_some_and(|w| w.contains("ISO 5817")), "{reply}");
+    }
     /// T309: a weld's 3D symbol place is set, partly changed and put back by command, as one undo
     /// step each; hostile places and unknown welds are refused.
     #[test]
@@ -706,6 +797,23 @@ pub struct WeldStatusEntry {
     /// ambiguous: the pieces it was split into (that part's face indices), offered to pick from.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub faces: Vec<usize>,
+    /// built: what the user is told of it (stops_at_gap: the bead stops at a gap in joint `joint`,
+    /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
+    /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
+    /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
+    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<WeldStatusNote>,
+}
+/// A note on a built weld: its code, the numbers its words take, and its words, by name.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldStatusNote {
+    pub code: String,
+    pub values: std::collections::BTreeMap<String, f64>,
+    /// Words the note names (hole_under_toe: `part`, the part the hole is in;
+    /// concavity_past_standard: `source`, the standard's rows).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub words: std::collections::BTreeMap<String, String>,
 }
 /// Built: where its picks' names are now. no_longer_fits: its picks are found but a size no longer
 /// fits. lost: a part, face or edge it was picked on is gone. ambiguous: a face it was picked on is
