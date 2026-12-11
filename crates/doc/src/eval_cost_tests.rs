@@ -15512,6 +15512,7 @@ fn plate_of_rounded_holes(count: usize) -> Document {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let round = doc.add_feature(round, Some("HoleFloor")).unwrap();
     let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
