@@ -1220,6 +1220,22 @@ impl MeshQuality {
     }
 }
 
+/// What a mesh export asks of the mesh path: its [`MeshQuality`], and how the faces on a plane are
+/// meshed ([`solidcraft_kernel::PlanarFaces`]): shaped, as every export was, unless compact is
+/// asked for, each flat face then from its boundary alone (a box is 12 triangles, #24520). Every
+/// export function takes a [`MeshQuality`] alone too, for the shaped faces.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MeshOptions {
+    pub quality: MeshQuality,
+    pub planar: solidcraft_kernel::PlanarFaces,
+}
+
+impl From<MeshQuality> for MeshOptions {
+    fn from(quality: MeshQuality) -> Self {
+        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default() }
+    }
+}
+
 /// The export mesh of a body at standard quality ([`export_mesh_at`]).
 pub fn export_mesh(b: &solidcraft_kernel::Body) -> Result<Mesh> {
     export_mesh_at(b, MeshQuality::Standard)
@@ -1227,7 +1243,7 @@ pub fn export_mesh(b: &solidcraft_kernel::Body) -> Result<Mesh> {
 
 /// The export mesh of a body at `quality` ([`export_mesh_noted`]), its notes logged as warnings.
 /// The exports themselves take [`export_mesh_noted`] and report the notes.
-pub fn export_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality) -> Result<Mesh> {
+pub fn export_mesh_at(b: &solidcraft_kernel::Body, quality: impl Into<MeshOptions>) -> Result<Mesh> {
     let (mesh, notes) = export_mesh_noted(b, quality)?;
     for n in notes {
         log::warn!("export mesh: {n}");
@@ -1239,16 +1255,16 @@ pub fn export_mesh_at(b: &solidcraft_kernel::Body, quality: MeshQuality) -> Resu
 /// to [`MeshQuality::spec`]), never the display's. Strict: a face it cannot mesh fails the
 /// export, naming the face. With it, a note for each face left short of the smallest angle or
 /// the chord tolerance (and each edge whose sampling stopped off it), for the export's warnings.
-pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
-    export_mesh_sized(b, b.size(), quality)
+pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: impl Into<MeshOptions>) -> Result<(Mesh, Vec<String>)> {
+    export_mesh_sized(b, b.size(), quality.into())
 }
 
 /// [`export_mesh_noted`] with the chord taken from `size` rather than the body's own: placements
 /// of one part ([`shared_placements`]) all take their first placement's, so they ask for the one
 /// mesh (a rotated copy's box, and so its own size, is not the part's).
-fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
-    let spec = quality.spec(size);
-    let (mesh, stats) = b.export_mesh(&spec)?;
+fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
+    let spec = options.quality.spec(size);
+    let (mesh, stats) = b.export_mesh_with(&spec, options.planar)?;
     Ok((mesh, mesh_notes(&stats, &spec)))
 }
 
@@ -1479,7 +1495,8 @@ fn stl_solid_name(raw: &str) -> String {
 /// A name already used in the file gets `_2`, `_3`, … after it, so names are unique and stable for
 /// a given design. A face without triangles has no block. Returns the bytes and what meshing the
 /// bodies reported.
-pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: MeshQuality) -> Result<(Vec<u8>, Vec<String>)> {
+pub fn export_stl_face_solids(state: &ModelState, bodies: &[String], quality: impl Into<MeshOptions>) -> Result<(Vec<u8>, Vec<String>)> {
+    let quality = quality.into();
     let sel = selected(state, bodies)?;
     let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, |b, body| {
         let (m, mut n) = body_mesh(b, body, quality)?;
@@ -1836,12 +1853,12 @@ fn export_step_bodies(
 /// The OBJ export of the given bodies of a model (all when `bodies` is empty): the mesh file
 /// and the material library beside it, with the colour of each body. `mtl_name` is the name
 /// the `mtllib` line writes (the library's file name beside the mesh file).
-pub fn export_obj(state: &ModelState, bodies: &[String], mtl_name: &str, quality: MeshQuality) -> Result<ObjFiles> {
-    obj_export(&selected(state, bodies)?, mtl_name, quality)
+pub fn export_obj(state: &ModelState, bodies: &[String], mtl_name: &str, quality: impl Into<MeshOptions>) -> Result<ObjFiles> {
+    obj_export(&selected(state, bodies)?, mtl_name, quality.into())
 }
 
 /// The OBJ export of the given bodies: the mesh file and the material library beside it.
-fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshQuality) -> Result<ObjFiles> {
+fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshOptions) -> Result<ObjFiles> {
     let (items, warnings) = per_placed_body(sel, MeshFailures::KeepSuccessfulBodies, |b, body| body_mesh(b, body, quality))?;
     let bodies: Vec<ObjBody<'_>> = items.iter().map(|(b, mesh)| ObjBody { name: b.name.as_str(), mesh, color: b.body.color() }).collect();
     Ok(ObjFiles { warnings, ..obj_files(&bodies, mtl_name) })
@@ -1851,7 +1868,7 @@ fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshQ
 /// ([`PartMesh::placed`]) for a placement of a part, else its own ([`export_mesh_sized`]), its
 /// chord from `size`, with its notes, each led by the body's name. A mesh it cannot make is an
 /// error led by the body's name too, so an export of several bodies says whose face it is.
-fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality: MeshQuality) -> Result<(Mesh, Vec<String>)> {
+fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality: MeshOptions) -> Result<(Mesh, Vec<String>)> {
     #[cfg(test)]
     if test_unmeshable::is(&b.name) {
         return Err(IoError::Invalid(format!("{}: tessellation: face 7 (cylinder): boundary crosses itself", b.name)));
@@ -1861,7 +1878,7 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.spec(*size), rel).map_err(named)?,
+        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.planar, rel).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
@@ -1881,7 +1898,7 @@ type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, s
 /// placements asking for the mesh wait for that one mesh rather than make it too.
 struct PartMesh {
     original: solidcraft_kernel::Body,
-    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
+    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, bool), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
 }
 
 /// Meshes a [`PartMesh`] keeps at most (the oldest goes first).
@@ -1892,11 +1909,16 @@ impl PartMesh {
         PartMesh { original, made: std::sync::Mutex::new(Vec::new()) }
     }
 
-    /// The part's mesh to `spec` ([`solidcraft_kernel::Body::export_mesh`]), made now or kept.
-    fn mesh(&self, spec: &solidcraft_kernel::MeshSpec) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
-        let make = || self.original.export_mesh(spec).map(std::sync::Arc::new);
+    /// The part's mesh to `spec`, its flat faces as `planar` says
+    /// ([`solidcraft_kernel::Body::export_mesh_with`]), made now or kept.
+    fn mesh(
+        &self,
+        spec: &solidcraft_kernel::MeshSpec,
+        planar: solidcraft_kernel::PlanarFaces,
+    ) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
+        let make = || self.original.export_mesh_with(spec, planar).map(std::sync::Arc::new);
         let Ok(mut made) = self.made.lock() else { return Ok(make()?) };
-        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits());
+        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), planar == solidcraft_kernel::PlanarFaces::Compact);
         if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
             return Ok(m.clone());
         }
@@ -1910,8 +1932,13 @@ impl PartMesh {
 
     /// The part's mesh to `spec`, moved by `rel` ([`solidcraft_kernel::placed_mesh`]), with its
     /// notes; `None` when `rel` is no rotation and translation (the placement is meshed on its own).
-    fn placed(&self, spec: &solidcraft_kernel::MeshSpec, rel: &solidcraft_doc::Mat) -> Result<Option<(Mesh, Vec<String>)>> {
-        let made = self.mesh(spec)?;
+    fn placed(
+        &self,
+        spec: &solidcraft_kernel::MeshSpec,
+        planar: solidcraft_kernel::PlanarFaces,
+        rel: &solidcraft_doc::Mat,
+    ) -> Result<Option<(Mesh, Vec<String>)>> {
+        let made = self.mesh(spec, planar)?;
         Ok(solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))))
     }
 }
@@ -2128,7 +2155,7 @@ pub fn export_with_quality(
     format: Format,
     name: &str,
     meta: &Metadata,
-    quality: MeshQuality,
+    quality: impl Into<MeshOptions>,
 ) -> Result<Vec<u8>> {
     let _span = solidcraft_profile::span("io", "export_with_quality");
     export_with_parts(state, bodies, &[], format, name, meta, quality, None)
@@ -2149,7 +2176,7 @@ pub fn export_with_parts(
     format: Format,
     name: &str,
     meta: &Metadata,
-    quality: MeshQuality,
+    quality: impl Into<MeshOptions>,
     thumbnail: Option<&[u8]>,
 ) -> Result<Vec<u8>> {
     let (bytes, notes) = export_with_parts_noted(state, bodies, parts, format, name, meta, quality, thumbnail)?;
@@ -2170,7 +2197,7 @@ pub fn export_with_parts_noted(
     format: Format,
     name: &str,
     meta: &Metadata,
-    quality: MeshQuality,
+    quality: impl Into<MeshOptions>,
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     export_with_parts_as_noted(state, bodies, parts, PartsAs::Components, format, name, meta, quality, thumbnail)
@@ -2187,9 +2214,15 @@ pub fn export_with_parts_as_noted(
     format: Format,
     name: &str,
     meta: &Metadata,
-    quality: MeshQuality,
+    quality: impl Into<MeshOptions>,
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
+    let quality = quality.into();
+    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh is refused there,
+    // not dropped without a word (#24520). Every other format either writes it or is refused below.
+    if quality.planar == solidcraft_kernel::PlanarFaces::Compact && matches!(format, Format::Step | Format::Iges) {
+        return Err(IoError::Invalid("`flat_faces: compact` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
+    }
     let sel = selected(state, bodies)?;
     let (bytes, notes) = match format {
         Format::StlBinary | Format::StlAscii => {
@@ -2319,7 +2352,7 @@ fn weld_for_3mf(b: &solidcraft_doc::ModelBody, m: &Mesh, tagged: bool, notes: &m
 
 /// A body as a 3MF mesh: welded watertight (T-junctions split), coloured, and with `tagged`
 /// each triangle keeps the B-rep face it came from.
-fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshQuality) -> Result<(MeshObject, Vec<String>)> {
+fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quality: MeshOptions) -> Result<(MeshObject, Vec<String>)> {
     let (m, mut notes) = body_mesh(b, body, quality)?;
     // Faces with colours of their own tag their triangles.
     let paint = b.body.paint();
@@ -3168,7 +3201,7 @@ mod tests {
             if b.name == "BrokenSliver" {
                 Err(IoError::Invalid("not supported yet: tessellation: face 0 (cylinder)".into()))
             } else {
-                body_mesh(b, body, MeshQuality::default())
+                body_mesh(b, body, MeshQuality::default().into())
             }
         };
         let error = per_placed_body(&sel, MeshFailures::RequireAllSelected, mesh).unwrap_err().to_string();
@@ -3210,6 +3243,23 @@ mod tests {
         let (stl, _) = export_with_parts_noted(&state, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::default(), None).unwrap();
         assert_eq!(read_stl(&stl).unwrap().len(), read_stl(&alone).unwrap().len(), "only the body that meshed is in the file");
         test_unmeshable::set(None);
+    }
+
+    /// #29115 review: a direct caller of the IO exports gets `PlanarFaces::Compact` refused for
+    /// STEP and IGES, which write exact geometry and would drop the option without a word. The
+    /// same options still write STL, OBJ and 3MF, and the default still writes STEP and IGES.
+    #[test]
+    fn exact_formats_refuse_a_compact_mesh_option() {
+        let (_, m) = model();
+        let compact = MeshOptions { planar: solidcraft_kernel::PlanarFaces::Compact, ..MeshOptions::default() };
+        for format in [Format::Step, Format::Iges] {
+            let e = export_with_quality(&m.state(), &[], format, "t", &Metadata::default(), compact).map(|_| ()).unwrap_err().to_string();
+            assert!(e.contains("`flat_faces: compact` is for STL, 3MF and OBJ"), "{format:?}: {e}");
+            assert!(export_with_quality(&m.state(), &[], format, "t", &Metadata::default(), MeshOptions::default()).is_ok(), "{format:?}");
+        }
+        for format in [Format::StlBinary, Format::Obj, Format::ThreeMf] {
+            assert!(export_with_quality(&m.state(), &[], format, "t", &Metadata::default(), compact).is_ok(), "{format:?}");
+        }
     }
 
     #[test]
@@ -3592,7 +3642,7 @@ mod tests {
         let spec = solidcraft_kernel::MeshSpec::chord(part.size() * 2e-4);
         let (original, stats) = part.export_mesh(&spec).unwrap();
         for _ in 0..2 {
-            let (m, notes) = share.placed(&spec, &t).unwrap().unwrap();
+            let (m, notes) = share.placed(&spec, solidcraft_kernel::PlanarFaces::Shaped, &t).unwrap().unwrap();
             assert_eq!(m.triangles, original.triangles);
             assert_eq!(m.tri_face, original.tri_face);
             assert_eq!(notes, mesh_notes(&stats, &spec));
@@ -3610,11 +3660,11 @@ mod tests {
         let kept = PartMesh::new(solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 10.0)).unwrap());
         let (a, b) =
             (solidcraft_kernel::MeshSpec::chord(0.01), solidcraft_kernel::MeshSpec { min_angle: 20.0, ..solidcraft_kernel::MeshSpec::chord(0.01) });
-        let first = kept.mesh(&a).unwrap();
-        let again = kept.mesh(&a).unwrap();
+        let first = kept.mesh(&a, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
+        let again = kept.mesh(&a, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
         assert!(std::sync::Arc::ptr_eq(&first, &again));
         assert_eq!(kept.made.lock().unwrap().len(), 1, "one spec, one meshing");
-        let _ = kept.mesh(&b).unwrap();
+        let _ = kept.mesh(&b, solidcraft_kernel::PlanarFaces::Shaped).unwrap();
         assert_eq!(kept.made.lock().unwrap().len(), 2);
     }
 

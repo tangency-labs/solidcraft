@@ -440,3 +440,31 @@ fn motion_study_warns_of_keys_beyond_their_joint_limits() {
     let r = run(&mut free, "motion.study", json!({"keys": [{"joint": "Bar hinge", "points": [[0, 0], [100, 500]]}]}));
     assert!(r.get("warnings").is_none(), "{r}");
 }
+
+/// #29578: a joint that a motion link moves stops at its limit while its driver goes on; the
+/// drive's reply says so instead of answering as for any other drive.
+#[test]
+fn joint_drive_warns_when_a_linked_joint_is_held_at_its_limit() {
+    let mut s = Session::default();
+    bar(&mut s);
+    part(&mut s, "Block", false, [10.0; 3], [95.0, -5.0, -5.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "name": "Slide", "flip": true,
+               "a": {"occurrence": "Frame", "point": [100, 0, 0], "z": [1, 0, 0], "x": [0, 1, 0]},
+               "b": {"occurrence": "Block", "point": [100, 0, 0], "z": [1, 0, 0], "x": [0, 1, 0]}}),
+    );
+    run(&mut s, "joint.limits", json!({"joint": "Slide", "min": -20, "max": 20}));
+    run(&mut s, "joint.motion_link", json!({"a": "Bar hinge", "b": "Slide", "ratio": 0.5}));
+    // Within the slide's travel: nothing to say.
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": 10}));
+    assert!(r.get("warnings").is_none(), "{r}");
+    // Past it: the hinge turns on, the slide stays at 20 mm, and the reply says which and why.
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": 90}));
+    assert!(warned(&r, "joint `Slide`: its motion link from `Bar hinge` asks for"), "{r}");
+    assert!(warned(&r, "above its max limit of 20 mm"), "{r}");
+    // Back within it, the warning goes.
+    let r = run(&mut s, "joint.drive", json!({"joint": "Bar hinge", "value": -10}));
+    assert!(r.get("warnings").is_none(), "{r}");
+}
