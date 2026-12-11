@@ -3522,48 +3522,47 @@ mod tests {
         use crate::primitive::api_primitives as prim;
         let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
         let mut k = Kernel::default();
-        let bodies = [
-            (
-                "box",
-                prim::create_box(&mut k, Point3::new(1.0, 2.0, 3.0), 10.0, 20.0, 30.0),
-            ),
-            (
-                "cylinder",
-                prim::create_cylinder(&mut k, Point3::new(-4.0, 0.0, 1.0), 5.0, 12.0),
-            ),
-            (
-                "cone",
-                prim::create_cone(&mut k, Point3::ZERO, 6.0, 2.0, 9.0),
-            ),
-            (
-                "sphere",
-                prim::create_sphere(&mut k, Point3::new(0.0, 7.0, 0.0), 4.0),
-            ),
-            ("torus", prim::create_torus(&mut k, Point3::ZERO, 8.0, 2.0)),
-        ];
+        // (each direction gets its own body: ranking an edge can trim it, so neither may see
+        // the other's changes)
+        let make = |k: &mut Kernel| {
+            [
+                (
+                    "box",
+                    prim::create_box(k, Point3::new(1.0, 2.0, 3.0), 10.0, 20.0, 30.0),
+                ),
+                (
+                    "cylinder",
+                    prim::create_cylinder(k, Point3::new(-4.0, 0.0, 1.0), 5.0, 12.0),
+                ),
+                ("cone", prim::create_cone(k, Point3::ZERO, 6.0, 2.0, 9.0)),
+                (
+                    "sphere",
+                    prim::create_sphere(k, Point3::new(0.0, 7.0, 0.0), 4.0),
+                ),
+                ("torus", prim::create_torus(k, Point3::ZERO, 8.0, 2.0)),
+            ]
+        };
+        let (references, aimed) = (make(&mut k), make(&mut k));
         let mut ranked_fewer = 0;
-        for (name, body) in bodies {
-            let mut b = body.unwrap();
+        for ((name, reference), (_, aim)) in references.into_iter().zip(aimed) {
+            let (mut r, mut b) = (reference.unwrap(), aim.unwrap());
             let edges = brep_edges(&b).unwrap();
             let bounds =
                 qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
             let start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
-            // Upstream's loop: rank every edge each round, the nearest sample of the first
-            // round that has one.
+            // Upstream's loop on its own body: rank every edge each pass, the nearest sample of
+            // the first pass that has one.
             let (mut expected, mut distance) = (Vec3::new(1.0, 1.0, 1.0), crate::math::BIG_DOUBLE);
-            let rounds: Vec<usize> = edges
-                .iter()
-                .map(|e| ray_target_round(&k, &mut b, *e).unwrap())
-                .collect();
+            let reference_edges = brep_edges(&r).unwrap();
             for pass in 0..6 {
                 if pass >= 1 && distance != crate::math::BIG_DOUBLE {
                     break;
                 }
-                for (edge_id, round) in edges.iter().zip(&rounds) {
-                    if *round != pass {
+                for edge_id in &reference_edges {
+                    if ray_target_round(&k, &mut r, *edge_id).unwrap() != pass {
                         continue;
                     }
-                    let record = b.edge(*edge_id).unwrap();
+                    let record = r.edge(*edge_id).unwrap();
                     let curve = record.curve.as_ref().unwrap();
                     for parameter in parameters {
                         let ray = curve
@@ -3583,7 +3582,7 @@ mod tests {
             assert_eq!(
                 bits(got),
                 bits(expected),
-                "{name}: {got:?} upstream {expected:?} (rounds {rounds:?})"
+                "{name}: {got:?} upstream {expected:?}"
             );
             assert!(
                 ranked >= 1 && ranked <= edges.len(),
