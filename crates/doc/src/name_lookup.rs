@@ -3005,7 +3005,9 @@ fn recover_numbered_projected_face(body: &ModelBody, name: &str, pick: Vec3) -> 
             producer == origin.feature.id
                 && matches!(
                     &origin.feature.kind,
-                    FeatureKind::Box { operation: Operation::NewBody, .. } | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                    FeatureKind::Box { operation: Operation::NewBody, .. }
+                        | FeatureKind::Extrude { operation: Operation::NewBody, .. }
+                        | FeatureKind::Cylinder { operation: Operation::NewBody, .. }
                 )
                 && origin.before.body(&body.name).is_none()
         });

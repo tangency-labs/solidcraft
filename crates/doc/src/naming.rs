@@ -881,7 +881,9 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         (o.feature.id == b.feature
             && matches!(
                 &o.feature.kind,
-                FeatureKind::Box { operation: crate::Operation::NewBody, .. } | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+                FeatureKind::Box { operation: crate::Operation::NewBody, .. }
+                    | FeatureKind::Extrude { operation: crate::Operation::NewBody, .. }
+                    | FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. }
             )
             && o.before.body(&b.name).is_none())
         .then_some(o.feature.id)
