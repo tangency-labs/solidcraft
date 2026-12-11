@@ -116,6 +116,7 @@ pub struct AppState {
     /// Set by the host for a workspace enter or exit hook: grouped commands that reach files are
     /// refused and no folder is writable, whatever the grant store says. Never guest-visible.
     pub(crate) workspace_hook: bool,
+    pub(crate) exporter_bytes: bool,
     pub packages: BTreeMap<String, String>,
     /// Transient, host-drawn panel state. Never serialised into a design.
     pub panels: BTreeMap<String, PanelPackage>,
@@ -377,6 +378,7 @@ fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
                 ));
             }
             if let Some(group) = command_group(command)
+                && !(runtime.is_exporter() && export::byte_command(command))
                 && !runtime.permissions.command_groups.contains(group)
             {
                 return Err(refuse("runtime.commands", format!("`{command}` needs \"{group}\" in runtime.permissions.command_groups")));
@@ -1242,12 +1244,21 @@ impl PluginHost for SolidCraftHost {
                 name: c.id.into(),
                 input_schema: c.contract.map(|c| c.input_schema().to_value()).unwrap_or_else(|| json!({"type":"object"})),
                 output_schema: c.output.map(|f| crate::schema::published_output_schema(c.id, f)).unwrap_or(json!({})),
-                effect: c.effect,
-                group: command_group(c.id).map(String::from),
+                effect: if self.session.plugin_state.exporter_bytes && export::byte_command(c.id) { Effect::Read } else { c.effect },
+                group: if self.session.plugin_state.exporter_bytes && export::byte_command(c.id) {
+                    None
+                } else {
+                    command_group(c.id).map(String::from)
+                },
             })
             .collect()
     }
     fn run_command(&mut self, name: &str, params: &Value) -> craft_plugin::Result<Value> {
+        if self.session.plugin_state.exporter_bytes && export::byte_command(name) {
+            let s =
+                self.transaction.as_mut().ok_or_else(|| HostError::CommandFailed { command: name.into(), reason: "no active transaction".into() })?;
+            return export::read_bytes(s, name, params).map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() });
+        }
         // A deviation sweep starts its own parallel work, outside the guest's fuel/deadline.
         // It remains a read command for explicit invocations, but never starts from a listener.
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {

@@ -4778,6 +4778,10 @@ fn write_export_reply(
     proof_notes: Vec<String>,
     stamp: Option<crate::schema::export_stamp::StampReport>,
 ) -> Result<Value> {
+    if path.is_empty() && format == Format::Step {
+        let step = std::str::from_utf8(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
+        return Ok(json!({"step": step, "bytes": bytes.len(), "warnings": warnings, "proof_notes": proof_notes, "stamp": stamp}));
+    }
     write_export_file(path, bytes)?;
     let skipped = skipped_from_warnings(&warnings);
     warnings.extend(proof_notes);
@@ -5093,8 +5097,16 @@ fn export_with_plugin(s: &mut Session, cmd: &str, path: &str, exporter: &crate::
 }
 
 fn export_step(s: &mut Session, p: &Value) -> Result<Value> {
+    export_step_impl(s, p, false)
+}
+
+pub(crate) fn export_step_bytes(s: &mut Session, p: &Value) -> Result<Value> {
+    export_step_impl(s, p, true)
+}
+
+fn export_step_impl(s: &mut Session, p: &Value, in_memory: bool) -> Result<Value> {
     let cmd = "file.export_step";
-    let path = path_arg(p, cmd)?;
+    let path = if in_memory { "" } else { path_arg(p, cmd)? };
     let bodies = string_list(cmd, p, "bodies")?;
     let stamp = crate::schema::file::step_stamp(p.get("stamp"), Format::Step, None).map_err(|e| bad(cmd, e))?.unwrap_or(false);
     let pmi = match p.get("pmi") {

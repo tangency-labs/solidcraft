@@ -253,7 +253,7 @@ pub use design_link::resolve as resolve_design_link_path;
 mod config;
 mod design_link;
 mod documents;
-mod file;
+pub(crate) mod file;
 pub use file::save_all_skip_reason;
 #[cfg(test)]
 pub(crate) use file::split_step::{test_fail_after_saves, test_fail_clear};

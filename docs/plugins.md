@@ -1952,6 +1952,19 @@ are listed in `runtime.commands`:
   manifest lists, only those that read the design (`effect: read`) and reach no file or other design;
   a manifest that lists another is refused when it is read. The commands run on a copy of the open
   design that is thrown away, so an export never changes the design or its undo history.
+
+Exporter byte calls may list `sheet.flat_pattern`, `sheet.export_dxf` and
+`file.export_step` in `runtime.commands`, without file permissions. Inside an exporter,
+these calls only return data: flat-pattern inspection adds no feature; DXF returns `dxf`;
+STEP returns `step` (UTF-8 STEP text), with `bytes` and warnings. Parse the command's JSON
+reply and return the selected string's UTF-8 bytes from `export-file`.
+For a cutting outline use `sheet.export_dxf` with
+`{"units":"inches","bend_lines":false}`. STEP accepts the existing `bodies`,
+`face_names`, `pmi` and `stamp` options. Omit `path` entirely; file paths are refused,
+and a DXF `profile` must be an inline object. No external files are accessible.
+These variants apply only inside exporters: design-changing commands remain forbidden,
+and ordinary export commands keep their file permissions.
+
 - **Files.** The plugin reaches no file at all: it has no `files` import and may ask for no folder,
   command group or `input_folder`. The app writes the bytes it returns to the path the user chose
   (subject to the caller's file scope), in one step through a temporary file beside it, and only

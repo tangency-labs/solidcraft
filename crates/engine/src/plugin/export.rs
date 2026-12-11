@@ -38,7 +38,7 @@ pub(super) fn refuse_unreadable(runtime: &RuntimeManifest) -> Result<()> {
     for command in &runtime.commands {
         // An unknown command is refused next, with the message every plugin gets.
         let Some(spec) = catalog_command(command) else { continue };
-        let readable = spec.effect == Effect::Read && command_group(command).is_none();
+        let readable = byte_command(command) || (spec.effect == Effect::Read && command_group(command).is_none());
         if !readable {
             return Err(HostError::InvalidManifest {
                 field: "runtime.commands".into(),
@@ -94,8 +94,10 @@ fn convert(session: &mut Session, exporter: &FormatSlot, path: &str, options: &V
     }
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
+        let mut scratch = session.scratch();
+        scratch.plugin_state.exporter_bytes = true;
         let host = SolidCraftHost {
-            session: session.scratch(),
+            session: scratch,
             input_folders: Vec::new(),
             transaction: None,
             sketch_exits: Vec::new(),
@@ -181,4 +183,19 @@ fn write_archive(path: &str, bytes: &[u8], overwrite: bool) -> Result<Vec<String
         solidcraft_io::safe_write::write_files_atomic(path, &files, overwrite).map_err(|e| EngineError::Other(e.to_string()))?;
         Ok(files.iter().map(|f| path.join(&f.path).to_string_lossy().into_owned()).collect())
     }
+}
+
+/// These commands have an in-memory variant only inside the exporter host.
+pub(super) fn byte_command(name: &str) -> bool {
+    matches!(name, "sheet.flat_pattern" | "sheet.export_dxf" | "file.export_step")
+}
+
+pub(super) fn read_bytes(s: &mut Session, name: &str, params: &Value) -> Result<Value> {
+    if !params.is_object() || params.get("path").is_some() || params.get("profile").is_some_and(Value::is_string) {
+        return Err(EngineError::Other("exporter byte calls take an object without path; DXF profiles must be inline objects".into()));
+    }
+    // This includes implicit readers, such as fonts: no external file is accessible.
+    solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        if name == "file.export_step" { crate::cmd::file::export_step_bytes(s, params) } else { s.execute(name, params) }
+    })
 }
