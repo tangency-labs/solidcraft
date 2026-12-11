@@ -14827,6 +14827,45 @@ fn ok_takes_its_previews_round_and_only_checks_it() {
     assert_eq!(elsewhere.state().digest(), fresh.state().digest());
 }
 
+/// Applying a face offset can take the exact geometry of its preview, while running the
+/// same validity check and keeping the same model as a fresh build of the feature.
+#[test]
+fn ok_checks_its_previewed_face_offset_without_building_it_again() {
+    if one_core("ok_checks_its_previewed_face_offset_without_building_it_again") {
+        return;
+    }
+    let mut before = Document::new("offset block");
+    block(&mut before, "Block", Vec3::ZERO, [20.0, 20.0, 20.0]);
+    let mut after = before.clone();
+    let offset = after
+        .add_feature(
+            FeatureKind::OffsetFace { faces: vec![FacePick(Vec3::new(10.0, 10.0, 20.0))], distance: "5".into(), body: Some("Block".into()) },
+            Some("Offset top"),
+        )
+        .unwrap();
+    let mut apply = Model::new();
+    apply.evaluate(&before);
+    let preview = previewed(&apply, &after);
+    let built = preview.result(offset).unwrap();
+    assert!(built.error.is_none() && built.unchecked.as_ref().is_some_and(|b| b.deferred), "{:?}", built.error);
+    let mut fresh = apply.clone();
+    fresh.cache = Arc::new(std::sync::Mutex::new(super::EvalCache::default()));
+    fresh.evaluate(&after);
+    apply.prime_also(&preview);
+    let work = counted(|| apply.evaluate(&after));
+    apply.unprime();
+    assert_eq!((work.unchecked_builds_taken, work.detached_checks, apply.last_recomputed), (1, 1, 0));
+    let applied = apply.result(offset).unwrap();
+    assert!(applied.error.is_none());
+    assert!(applied.unchecked.is_none());
+    assert!(built.results.is_some());
+    assert_eq!(applied.results, built.results);
+    assert_eq!(apply.state().digest(), fresh.state().digest());
+    let state = apply.state();
+    let volume = kernel::measure(&state.bodies[0].body).unwrap().volume;
+    assert!((volume - 20.0 * 20.0 * 25.0).abs() < 1e-6);
+}
+
 /// #27101: a round on a part SMLib's check already refuses (an imported block with an edge off
 /// its face) builds unchecked in the preview; OK takes that build, its check refuses it, and the
 /// round fails with exactly the error and warning it fails with when OK builds it.

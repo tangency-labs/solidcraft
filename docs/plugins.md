@@ -800,6 +800,13 @@ The manifest is refused when a heading is not text or is longer than 80 characte
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
 
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
+
 ### Font fields
 
 Mark a string property with `"x-solidcraft-font": true` to offer installed font families in the

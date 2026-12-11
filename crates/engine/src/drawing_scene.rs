@@ -1432,6 +1432,8 @@ struct Lettering {
     language: String,
     font: String,
     text_direction: crate::drawing_dimension_paper::TextDirection,
+    /// The drawing's dimension text height: a change draws its dimensions again.
+    text_height: f64,
 }
 
 impl Lettering {
@@ -1442,6 +1444,7 @@ impl Lettering {
             language: d.language.clone(),
             font: d.font.clone(),
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
+            text_height: d.text_height,
         }
     }
 }
@@ -2073,6 +2076,7 @@ fn draw_dimensions<'a>(
                     text_direction,
                     &lettering,
                     shape(record.view),
+                    crate::drawing_dimension_paper::text_height_mm(d, record),
                 )
             });
             let neighbours = if keeps_off_views(record) { shape(record.view).neighbours.to_vec() } else { Vec::new() };
@@ -2578,6 +2582,7 @@ pub(crate) fn label_box(s: &Session, sessions: &mut ViewSessions, d: &Drawing, i
         language: d.language.clone(),
         font: d.font.clone(),
         text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
+        text_height: d.text_height,
     };
     let (labels, _) = view_labels(d, d.view(id).into_iter(), &lettering, false);
     let label = labels.into_iter().find(|label| !label.group.items.is_empty())?;
