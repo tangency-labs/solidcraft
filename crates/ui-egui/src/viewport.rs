@@ -7554,10 +7554,20 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // The sort is stable, so planes moved ahead of the face keep their order.
     surf.extend(planes.into_iter().map(|(t, h)| (through.unwrap_or(t + slack), h)));
     surf.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // While a dialog waits for an axis the axes are drawn over the bodies (#28555), so one drawn
+    // across a face is picked ahead of it, as planes drawn over the bodies are (#5431); elsewhere
+    // the rest of an axis is the last thing a click picks.
+    let far: Vec<Hit> = far_axes.hits().collect();
+    let far_first = app.picking_axis();
+    if far_first {
+        hits.extend(far.iter().filter(|h| !hits.contains(h)).cloned().collect::<Vec<_>>());
+    }
     hits.extend(surf.into_iter().map(|x| x.1));
-    for far in far_axes.hits() {
-        if !hits.contains(&far) {
-            hits.push(far);
+    if !far_first {
+        for h in far {
+            if !hits.contains(&h) {
+                hits.push(h);
+            }
         }
     }
     Some(hits)
@@ -28305,7 +28315,7 @@ mod grid_plane_tests {
     #[test]
     fn a_dialog_picking_an_axis_shows_the_origin_axes() {
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
-        app.run("solid.box", json!({"length":40,"width":40,"height":40,"corner":[-20,-20,-20]})).unwrap();
+        app.run("solid.box", json!({"length":200,"width":200,"height":40,"corner":[-100,-100,-20]})).unwrap();
         app.ui.perspective = false;
         app.cam = top_view(Vec3::ZERO, 200.0, 0.0);
         app.set_origin_shown(false);
@@ -28329,6 +28339,17 @@ mod grid_plane_tests {
         assert!(x_axis(&app), "a click on the X axis picks it");
         let picked = candidate(&app, &pick(&app, &proj, at)).map(|(_, sel)| sel);
         assert_eq!(picked, Some(Sel::Axis { name: "X".into(), feature: None }), "the axis wins over the face behind it");
+        // Drawn across the view, the rest of the X axis, under the box's top face, is picked
+        // ahead of that face too: it is drawn over it.
+        app.preferences.origin_axes_across_view = true;
+        let far_x = origin_axis_size_at(&app, Vec3::ZERO) * AXIS_LEN * 1.5;
+        assert!(far_x < 100.0, "the far point is over the box: {far_x}");
+        let far = proj.to_screen(Vec3::X * far_x).unwrap();
+        assert!(
+            matches!(pick(&app, &proj, far).first(), Some(Hit::Axis { name, .. }) if name == "X"),
+            "the far stretch of the X axis is picked ahead of the face it is drawn over"
+        );
+        app.preferences.origin_axes_across_view = false;
         app.dialog = None;
         assert!(origin_axes(&app).is_empty() && !x_axis(&app), "closed, the Origin is hidden again");
     }
