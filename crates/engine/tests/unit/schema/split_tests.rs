@@ -31,6 +31,8 @@ fn schemas_and_the_key_check_agree() {
             "tool_faces",
             "tool_plane",
             "tool_sheet",
+            "trim_piece",
+            "trim_planes",
             "whole_curves",
         ],
     );

@@ -1471,6 +1471,7 @@ impl SavedModel {
                 // A Tab and Slot's report is for the evaluation that made it too.
                 tab_slots: BTreeMap::new(),
                 mating: BTreeMap::new(),
+                plane_trim_pieces: BTreeMap::new(),
                 // Not kept either: a saved model's states carry no lineage, so the check of a
                 // legacy split's picks (`lineage::legacy_picks_digest`) finds no pieces in them
                 // and takes them as the design's evaluation they were saved as.

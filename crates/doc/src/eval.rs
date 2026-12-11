@@ -10,6 +10,8 @@ mod parallel;
 mod placed_mesh;
 #[path = "placement_reuse.rs"]
 mod placement_reuse;
+#[path = "eval_plane_trim.rs"]
+mod plane_trim;
 
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _};
@@ -30,7 +32,7 @@ use crate::expr::{self, Kind, Value};
 use crate::lineage::Traced;
 use crate::{
     AxisRef, DocError, Document, Feature, FeatureId, FeatureKind, HoleKind, Operation, PatternAddress, PatternKind, PatternMarker, PatternMember,
-    PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, ProfileSel, Result, ScaleAbout,
+    PatternMemberIdentity, PatternMemberKey, PatternStep, PlaneRef, PlaneTrimPiece, ProfileSel, Result, ScaleAbout,
 };
 
 type JointFaces = (Body, kernel::Result<Arc<[kernel::FaceInfo]>>);
@@ -1785,6 +1787,8 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
     pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
+    /// The output body names and piece selectors made by a plane trim preview, by feature id.
+    pub plane_trim_pieces: BTreeMap<u64, Vec<(String, PlaneTrimPiece)>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
     /// feature id), so the session keeps the names stored for their copies in their places
     /// ([`crate::Feature::pattern_pins`]); for an Endplate Connector, the body-name slots it left
@@ -1978,6 +1982,7 @@ impl ModelState {
             dogbones,
             tab_slots,
             mating,
+            plane_trim_pieces,
             grown,
         } = self;
         ModelState {
@@ -2011,6 +2016,7 @@ impl ModelState {
             dogbones: dogbones.clone(),
             tab_slots: tab_slots.clone(),
             mating: mating.clone(),
+            plane_trim_pieces: plane_trim_pieces.clone(),
             grown: grown.clone(),
         }
     }
@@ -6698,6 +6704,7 @@ struct ModelChange {
     tab_slot: Option<tab_slot::TabSlotReport>,
     /// An Endplate Connector's mating faces.
     mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
+    plane_trim_pieces: Option<Vec<(String, PlaneTrimPiece)>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
     pattern_body_layout: Option<PatternBodyLayout>,
@@ -7130,6 +7137,7 @@ impl ModelState {
             && others_same(&self.grown_pick, &before.grown_pick, feature)
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.mating, &before.mating, feature)
+            && others_same(&self.plane_trim_pieces, &before.plane_trim_pieces, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
@@ -7201,6 +7209,7 @@ impl ModelState {
             grown: self.grown_pick.get(&feature).cloned(),
             tab_slot: self.tab_slots.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
+            plane_trim_pieces: self.plane_trim_pieces.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
@@ -7354,6 +7363,10 @@ impl ModelState {
         next.mating.remove(&feature);
         if let Some(r) = &change.mating {
             next.mating.insert(feature, r.clone());
+        }
+        next.plane_trim_pieces.remove(&feature);
+        if let Some(pieces) = &change.plane_trim_pieces {
+            next.plane_trim_pieces.insert(feature, pieces.clone());
         }
         next.pattern_left_out.remove(&feature);
         if let Some(l) = &change.pattern_left_out {
@@ -8242,12 +8255,17 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // A plane taken from a face, or tool faces used as they are (#9305), is moved from the
         // tool's frame into the body's.
-        FeatureKind::Split { body, tool, tool_plane, tool_sheet, tool_bodies, .. } => {
+        FeatureKind::Split { body, tool, tool_plane, tool_sheet, tool_bodies, plane_trim, .. } => {
             let offset = st.and_then(|st| st.body(body)).and_then(|body| doc.model_body_offset(body)).filter(|m| !crate::is_identity(m));
             if let Some(offset) = offset {
                 // New pieces take the source's saved offset into their geometry.
                 hash_placement(offset, &mut h);
                 reads.placed_body(st, body);
+            }
+            if let Some(trim) = plane_trim {
+                // The trim's planes are read in the feature's frame, then moved into the body's.
+                reads.placed_body(st, body);
+                reads.all |= trim.planes.iter().any(plane_reads_geometry);
             }
             if let Some(tool) = tool
                 && (*tool_plane || !tool_sheet.is_extended())
@@ -30504,6 +30522,7 @@ fn eval_feature_kind(
             body,
             plane,
             keep_name_at,
+            plane_trim,
             tool,
             tool_plane,
             tool_sheet,
@@ -30517,6 +30536,26 @@ fn eval_feature_kind(
         } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Unknown(format!("body `{body}`"))) };
+            if let Some(trim) = plane_trim {
+                let cells = plane_trim::cells(doc, vals, st, f.component, &mb, trim)?;
+                if let Some(piece) = &trim.keep_piece {
+                    let kept = plane_trim::retain(cells, piece)?;
+                    if let Some(slot) = st.bodies.get_mut(i) {
+                        *slot = mb.remade(kept);
+                    }
+                } else {
+                    let (mut parts, mut pieces) = plane_trim::preview_pieces(cells)?;
+                    if let Some(point) = keep_name_at {
+                        let first = put_named_split_piece_first(&mut parts, point.0)?;
+                        if let Some(ordered) = pieces.get_mut(..=first) {
+                            ordered.rotate_right(1);
+                        }
+                    }
+                    let names = finish_split(doc, st, f, &mb, i, parts)?;
+                    st.plane_trim_pieces.insert(f.id, names.into_iter().zip(pieces).collect());
+                }
+                return Ok(());
+            }
             let input = mb.traced();
             let parts = match tool {
                 // Sketch curves: one straight line is the plane through it along the sketch's
@@ -30700,39 +30739,7 @@ fn eval_feature_kind(
             if let Some(point) = keep_name_at {
                 put_named_split_piece_first(&mut parts, point.0)?;
             }
-            let mut it = parts.into_iter();
-            if let (Some(first), Some(slot)) = (it.next(), st.bodies.get_mut(i)) {
-                *slot = mb.remade(first);
-            }
-            let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m));
-            let source_transform: crate::SharedMat =
-                offset.map_or_else(|| mb.source_transform.clone(), |m| crate::mat_mul(m, &mb.source_transform).into());
-            let support_frame =
-                mb.support_frame.as_ref().map(|frame| offset.map_or_else(|| frame.clone(), |m| std::sync::Arc::new(crate::mat_mul(m, frame))));
-            for (k, b) in it.enumerate() {
-                // A piece renamed with `body.rename` keeps its own name (#3510).
-                let mut name = match f.body_names.get(k).filter(|n| !n.trim().is_empty() && st.body(n).is_none()) {
-                    Some(n) => n.clone(),
-                    None => format!("{} ({})", mb.name, k + 1),
-                };
-                while st.body(&name).is_some() {
-                    name.push('\'');
-                }
-                // A piece stays with the body, in its component and its frame (as the first piece,
-                // which keeps the body's name, does), wherever the split was made.
-                // The retained body keeps its saved offset by name. New pieces are stored in
-                // the component's frame, so apply that offset before marking them transferred.
-                let b = match offset {
-                    Some(m) => Traced::step(kernel::transform_matrix(&b.body, *m)?, &[&b]),
-                    None => b,
-                };
-                let mut piece = ModelBody::traced_new(name, b, f.id);
-                piece.component = mb.component;
-                piece.transferred = true;
-                piece.source_transform = source_transform.clone();
-                piece.support_frame = support_frame.clone();
-                st.bodies.push(piece);
-            }
+            finish_split(doc, st, f, &mb, i, parts)?;
             Ok(())
         }
         FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, .. } => {
@@ -33302,7 +33309,7 @@ fn world_state_placed(
         first_occ_by_comp.entry(o.component).or_insert(o);
     }
     let mut first_paths: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
-    let mut out = ModelState { body_counter: st.body_counter, ..Default::default() };
+    let mut out = ModelState { body_counter: st.body_counter, plane_trim_pieces: st.plane_trim_pieces.clone(), ..Default::default() };
     // A body moved in from another component keeps its place (its offset).
     let body_matrix = |b: &ModelBody, m: &crate::Mat| doc.model_body_offset(b).map(|o| crate::mat_mul(m, o)).unwrap_or(*m);
     // Every body placed elsewhere than its definition, placed on all cores: a large assembly
@@ -34630,7 +34637,7 @@ fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
 
 /// Put the piece at the saved point first, preserving the order of the other pieces. Inspect
 /// the exact material of each solid, or the exact trimmed faces of an open surface piece.
-fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<()> {
+fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<usize> {
     let mut matched = None;
     for (index, part) in parts.iter().enumerate() {
         let body = &part.body;
@@ -34644,7 +34651,49 @@ fn put_named_split_piece_first(parts: &mut [Traced], point: Vec3) -> Result<()> 
         DocError::Invalid("keep_name_at is outside every split piece; choose a point on the piece that should keep the name".into())
     })?;
     ordered.rotate_right(1);
-    Ok(())
+    Ok(ordered.len() - 1)
+}
+
+fn finish_split(doc: &Document, st: &mut ModelState, f: &Feature, mb: &ModelBody, index: usize, parts: Vec<Traced>) -> Result<Vec<String>> {
+    let mut parts = parts.into_iter();
+    let Some(first) = parts.next() else {
+        return Err(DocError::Invalid("the split produced no pieces".into()));
+    };
+    let offset = doc.model_body_offset(mb).filter(|m| !crate::is_identity(m));
+    let source_transform: crate::SharedMat = offset.map_or_else(|| mb.source_transform.clone(), |m| crate::mat_mul(m, &mb.source_transform).into());
+    let support_frame =
+        mb.support_frame.as_ref().map(|frame| offset.map_or_else(|| frame.clone(), |m| std::sync::Arc::new(crate::mat_mul(m, frame))));
+    let mut names = vec![mb.name.clone()];
+    let mut additional = Vec::new();
+    for (k, part) in parts.enumerate() {
+        // A piece renamed with `body.rename` keeps its own name (#3510).
+        let name_exists = |name: &str| st.body(name).is_some() || names.iter().any(|other| other == name);
+        let mut name = match f.body_names.get(k).filter(|n| !n.trim().is_empty() && !name_exists(n)) {
+            Some(n) => n.clone(),
+            None => format!("{} ({})", mb.name, k + 1),
+        };
+        while name_exists(&name) {
+            name.push('\'');
+        }
+        // The retained body keeps its saved offset by name. New pieces are stored in the
+        // component's frame, so apply that offset before marking them transferred.
+        let part = match offset {
+            Some(m) => Traced::step(kernel::transform_matrix(&part.body, *m)?, &[&part]),
+            None => part,
+        };
+        names.push(name.clone());
+        let mut piece = ModelBody::traced_new(name, part, f.id);
+        piece.component = mb.component;
+        piece.transferred = true;
+        piece.source_transform = source_transform.clone();
+        piece.support_frame = support_frame.clone();
+        additional.push(piece);
+    }
+    if let Some(slot) = st.bodies.get_mut(index) {
+        *slot = mb.remade(first);
+    }
+    st.bodies.extend(additional);
+    Ok(names)
 }
 
 /// Whether curve `id` of sketch `sketch` is one straight line, which splits as a plane

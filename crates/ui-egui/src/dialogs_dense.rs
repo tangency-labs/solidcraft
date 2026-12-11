@@ -835,6 +835,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -902,6 +903,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         crate::command_sketch::offer_row(app, d, host);
     }
     host.advance_focus(d);
+    split_trim::piece_row(app, d, host);
     d.sync_material(&app.session);
     // The pick boxes a control shows, each presented right under the field that reveals it.
     let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names, host.keyboard_elsewhere());
@@ -1939,8 +1941,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
-        Kind::Split { sheet } => {
-            let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
+        Kind::Split { sheet, trim } => {
+            let face_tool = !*trim && d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
                 render(

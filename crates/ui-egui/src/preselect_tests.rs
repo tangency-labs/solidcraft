@@ -4435,10 +4435,10 @@ fn split_body_panel_sends_picked_faces_or_the_whole_surface_body() {
     let parts = |v: [f64; 2]| v.iter().zip([437.5, 562.5]).all(|(a, b)| (a - b).abs() < 1e-6);
 
     let mut d = start(&mut app, vec![Sel::Body { name: "Cube".into() }, first], "solid.split_body");
-    d.kind = Kind::Split { sheet: 2 };
+    d.kind = Kind::Split { sheet: 2, trim: false };
     let p = apply_commands(&app, &d).unwrap().remove(0).1;
     assert_eq!((p["tool_sheet"].as_str(), p.get("tool_faces")), (Some("body"), None), "{p}");
-    d.kind = Kind::Split { sheet: 1 };
+    d.kind = Kind::Split { sheet: 1, trim: false };
     let mut more = crate::selection::SelInput::new(SPLIT_TOOL_FACES, crate::selection::FACES, true);
     more.items = vec![second];
     d.inputs.push(more);
@@ -4450,7 +4450,7 @@ fn split_body_panel_sends_picked_faces_or_the_whole_surface_body() {
 
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
-    assert!(matches!(d.kind, Kind::Split { sheet: 1 }));
+    assert!(matches!(d.kind, Kind::Split { sheet: 1, trim: false }));
     let refilled = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_FACES).map(|inp| inp.items.clone()).unwrap_or_default();
     assert!(matches!(refilled.as_slice(), [Sel::Face { index, .. }] if *index == second_index), "{refilled:?}");
     crate::dialogs::run_dialog(&mut app, &d).unwrap();
@@ -4494,7 +4494,7 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
     let parts = |v: Vec<f64>| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-6);
 
     let mut d = start(&mut app, vec![Sel::Body { name: "Cube".into() }, tool.clone()], "solid.split_body");
-    d.kind = Kind::Split { sheet: 2 };
+    d.kind = Kind::Split { sheet: 2, trim: false };
     let mut more = crate::selection::SelInput::new(SPLIT_TOOL_BODIES, crate::selection::BODIES, true);
     more.items = vec![Sel::Body { name: "AtX8".into() }, tool, Sel::Body { name: "AtY6".into() }];
     d.inputs.push(more);
@@ -4505,7 +4505,7 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
 
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
-    assert!(matches!(d.kind, Kind::Split { sheet: 2 }));
+    assert!(matches!(d.kind, Kind::Split { sheet: 2, trim: false }));
     let refilled = d.inputs.iter().find(|inp| inp.label == SPLIT_TOOL_BODIES).map(|inp| inp.items.clone()).unwrap_or_default();
     assert_eq!(refilled, vec![Sel::Body { name: "AtX8".into() }, Sel::Body { name: "AtY6".into() }]);
     crate::dialogs::run_dialog(&mut app, &d).unwrap();

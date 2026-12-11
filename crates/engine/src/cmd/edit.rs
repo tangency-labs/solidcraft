@@ -4279,14 +4279,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_planes").is_none_or(Value::is_null)
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     // Split Body's dialog omits the script's body-local name selector. Keep it when the split
-    // still targets the same body. An explicit point or null takes precedence.
+    // still targets the same body and keeps all pieces. An explicit point or null takes precedence.
     if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_piece").is_none_or(Value::is_null)
         && str_(&params, "body") == Some(body.as_ref())
         && let Some(parameters) = params.as_object_mut()
     {

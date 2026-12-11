@@ -212,6 +212,22 @@ pub struct Evaluation {
     pub cmds: Vec<(String, Value)>,
     pub revision: u64,
     pub model: solidcraft_engine::Evaluated,
+    trim_pieces: Vec<TrimPiece>,
+}
+
+/// An exact trim choice, with display meshes for each placed copy of the piece.
+#[derive(Clone, Debug)]
+pub(crate) struct TrimPiece {
+    pub name: String,
+    pub piece: solidcraft_engine::doc::PlaneTrimPiece,
+    bodies: Vec<TrimPieceBody>,
+}
+
+#[derive(Clone, Debug)]
+struct TrimPieceBody {
+    name: String,
+    mesh: Arc<Mesh>,
+    bounds: Aabb3,
 }
 
 /// The solved joint pose a preview shows: the joints it posed, with what posed them and the
@@ -439,6 +455,17 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    pub(crate) fn trim_pieces_for(&self, cmds: &[(String, Value)], revision: u64) -> Option<&[TrimPiece]> {
+        self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| e.trim_pieces.as_slice())
+    }
+
+    pub(crate) fn trim_piece_at_body(&self, cmds: &[(String, Value)], revision: u64, name: &str) -> Option<&solidcraft_engine::doc::PlaneTrimPiece> {
+        if !self.active || self.rolled_back || self.error.is_some() {
+            return None;
+        }
+        self.trim_pieces_for(cmds, revision)?.iter().find(|piece| piece.bodies.iter().any(|body| body.name == name)).map(|piece| &piece.piece)
+    }
+
     /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
     /// says so, as a slow preview otherwise looks like one that failed.
     pub(crate) fn plugin_working_for(&self, ms: f64) -> bool {
@@ -486,12 +513,22 @@ impl PreviewState {
 
     /// [`PreviewState::row_bodies`] with their boxes: a body whose box is missing is left out.
     pub(crate) fn row_bodies_boxed(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
-        self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)))
+        let rows = self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)));
+        rows.chain(self.trim_bodies())
     }
 
-    /// The preview mesh of the plate or member body `name` ([`PreviewState::row_bodies`]).
+    /// The preview mesh of plate, member or placed trim piece `name`.
     pub(crate) fn body_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
-        self.row_bodies().find(|(n, _)| *n == name).map(|(_, m)| m)
+        self.row_bodies().chain(self.trim_bodies().map(|(n, m, _)| (n, m))).find(|(n, _)| *n == name).map(|(_, m)| m)
+    }
+
+    fn trim_bodies(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
+        self.evaluated
+            .iter()
+            .filter(|_| self.active && !self.rolled_back && self.error.is_none())
+            .flat_map(|evaluation| &evaluation.trim_pieces)
+            .flat_map(|piece| &piece.bodies)
+            .map(|body| (body.name.as_str(), &body.mesh, &body.bounds))
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -1473,9 +1510,11 @@ pub fn compute(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Job {
 /// in the assembly upright beside it. Without components the world is the model.
 pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Colors, lit: &[String]) -> Job {
     // The model evaluated for exactly `cmds` (OK's commands) is kept for OK (#27101).
-    let (p, evaluated) = match crate::dialogs::pattern_edit_all_copies(cmds) {
+    let (p, mut evaluated) = match crate::dialogs::pattern_edit_all_copies(cmds) {
         Some(all) => s.preview_world(&all).or_else(|_| s.preview_world(cmds)).map(|p| (p, None)),
-        None => s.preview_world_evaluated(cmds).map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model }))),
+        None => s
+            .preview_world_evaluated(cmds)
+            .map(|(p, model)| (p, Some(Evaluation { cmds: cmds.to_vec(), revision: 0, model, trim_pieces: Vec::new() }))),
     }
     .map_err(|e| e.to_string())?;
     let guard = |f: &dyn Fn() -> Built| std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|_| "the preview failed".to_string());
@@ -1536,6 +1575,36 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
         if command == "sheet.flange" || command == "timeline.redefine" && params.get("command").and_then(Value::as_str) == Some("sheet.flange") {
             b.flange_corners = crate::dialogs_sheet::flange_corner_sources(&p.before, &p.after, editing);
             b.flange_faces = flange_faces(&p.after, &b.flange_corners);
+        }
+        let split = if command == "timeline.redefine" && params["command"] == "solid.split_body" {
+            params.get("params")
+        } else {
+            (command == "solid.split_body").then_some(params)
+        };
+        if split.is_some_and(|p| p.get("trim_planes").is_some() && p.get("trim_piece").is_none())
+            && let Some(evaluation) = evaluated.as_mut()
+            && let Some(pieces) = editing.into_iter().chain(features()).find_map(|id| result(id)?.plane_trim_pieces.get(&id))
+        {
+            // Each exact piece is listed once by definition name, but the preview draws its
+            // mesh where every occurrence stands. Keep the world names for hover and picking.
+            evaluation.trim_pieces = pieces
+                .iter()
+                .map(|(name, piece)| TrimPiece {
+                    name: name.clone(),
+                    piece: piece.clone(),
+                    bodies: p
+                        .after
+                        .bodies
+                        .iter()
+                        .filter(|body| body.definition_name() == name)
+                        .map(|body| {
+                            let mesh = body.mesh();
+                            let bounds = solidcraft_engine::geom::MeshGeom::bounds(&*mesh);
+                            TrimPieceBody { name: body.name.clone(), mesh, bounds }
+                        })
+                        .collect(),
+                })
+                .collect();
         }
     }
     b.report = report(cmds, &p.replies);
@@ -2631,6 +2700,65 @@ pub(crate) fn paint_sketch(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn split_body_plane_trim_offers_current_pieces_and_commits_the_selected_one() {
+        use crate::dialogs::{self, Dialog, Kind};
+        use crate::selection::{PLANES, SelInput};
+        use solidcraft_engine::Sel;
+
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        let part = app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        app.run("solid.box", json!({"corner":[0,0,0],"length":10,"width":4,"height":5,"body_name":"Block"})).unwrap();
+        let mut planes = Vec::new();
+        for (name, offset) in [("Start", 2), ("End", 7)] {
+            let reply = app.run("construct.plane.offset", json!({"base":"YZ","offset":offset,"name":name})).unwrap();
+            planes.push(Sel::Plane { name: name.into(), feature: reply["feature"].as_u64() });
+        }
+        app.run("occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [0,40,0]})).unwrap();
+        app.run("component.activate", json!({"component": part["component"], "occurrence": part["occurrence"], "path": [part["occurrence"]]}))
+            .unwrap();
+        let mut d = Dialog::for_command(app, "solid.split_body").unwrap();
+        d.kind = Kind::Split { sheet: 0, trim: true };
+        d.inputs[0].items = vec![Sel::Body { name: "Block".into() }];
+        d.inputs[1] = SelInput::new("ui.split_body.trim.planes", PLANES, true);
+        d.inputs[1].items = planes;
+        assert!(dialogs::apply_commands(app, &d).is_err());
+        let commands = dialogs::preview_commands(app, &d).unwrap();
+        assert!(commands[0].1.get("trim_piece").is_none());
+        let mut built = compute_whole(&app.session, &commands, super::colors(app), &[]).unwrap();
+        let evaluation = built.evaluated.as_mut().unwrap();
+        evaluation.revision = app.session.revision;
+        assert_eq!(evaluation.trim_pieces.len(), 3);
+        let piece = evaluation.trim_pieces.iter().find(|p| p.piece.sides == [true, false]).unwrap();
+        assert_eq!(piece.bodies.len(), 2);
+        let copy = piece.bodies.iter().find(|body| body.name != piece.name).unwrap();
+        assert!((copy.bounds.min.y - 40.0).abs() < 1e-6);
+        let middle = copy.name.clone();
+        app.preview.apply(1, Ok(built));
+        assert_eq!(app.preview.row_bodies_boxed().count(), 6);
+        assert!(app.preview.body_mesh(&middle).is_some());
+        app.dialog = Some(d);
+        assert!(dialogs::split_trim::pick_piece(app, &middle));
+        let d = app.dialog.take().unwrap();
+        let apply = dialogs::apply_commands(app, &d).unwrap();
+        assert_eq!(apply, dialogs::preview_commands(app, &d).unwrap());
+        assert_eq!(apply[0].1["trim_piece"]["sides"], json!([true, false]));
+        let mut changed = d;
+        changed.inputs[1].items.swap(0, 1);
+        assert!(dialogs::apply_commands(app, &changed).is_err(), "changing plane order invalidates the pick");
+        app.dialog = Some(changed);
+        assert!(!dialogs::split_trim::pick_piece(app, &middle), "the previous preview cannot choose the current piece");
+        let before = app.session.doc.features.len();
+        let made = app.session.execute(&apply[0].0, &apply[0].1).unwrap();
+        assert_eq!(app.session.doc.features.len(), before + 1);
+        assert_eq!(app.session.model.state().bodies.len(), 1);
+        let edit = dialogs::for_feature(app, made["feature"].as_u64().unwrap(), None).unwrap();
+        let edit = dialogs::apply_commands(app, &edit).unwrap();
+        assert_eq!(edit[0].1["params"]["trim_planes"], apply[0].1["trim_planes"]);
+        assert_eq!(edit[0].1["params"]["trim_piece"], apply[0].1["trim_piece"]);
+    }
 
     #[test]
     fn tool_preview_follows_tab_without_recolouring_removal_or_idle_previews() {

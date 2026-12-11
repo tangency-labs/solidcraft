@@ -4246,7 +4246,7 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
 /// A body of two pieces joined apart, split by a plane through both pieces: the split gives the
 /// halves of every piece, not the halves of one of them (#6738).
 #[test]
-fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
+fn split_body_plane_trim_selects_one_of_two_disconnected_pieces_on_the_same_side() {
     let mut doc = Document::new("split two pieces");
     // One sketch, two squares 20 mm across and 30 mm apart.
     let mut sk = Sketch::new();
@@ -4331,6 +4331,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
                 body: "Body1".into(),
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
                 keep_name_at: None,
+                plane_trim: None,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: Default::default(),
@@ -4357,6 +4358,42 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
         assert!(rel(*volume, 4000.0) < 1e-6, "{name}: {bodies:?}");
         assert_eq!(*lumps, 2, "{name}: {bodies:?}");
     }
+
+    let FeatureKind::Split { plane, plane_trim, .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!("split body") };
+    *plane_trim = Some(PlaneTrim { planes: vec![plane.clone()], keep_piece: None });
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_none(), "{:?}", m.result(split).unwrap().error);
+    let preview = m.state();
+    let choices = &preview.plane_trim_pieces[&split];
+    assert_eq!(choices.len(), 4);
+    assert_eq!(choices.iter().filter(|(_, piece)| piece.sides == [true]).count(), 2);
+    let piece = choices
+        .iter()
+        .find(|(name, piece)| piece.sides == [true] && preview.body(name).unwrap().body.exact_bounds().unwrap().min.x > 40.0)
+        .unwrap()
+        .1
+        .clone();
+    assert!(piece.at.is_some());
+
+    let FeatureKind::Split { plane_trim: Some(trim), .. } = &mut doc.feature_mut(split).unwrap().kind else { panic!("plane trim") };
+    trim.keep_piece = Some(piece);
+    let mut doc = Document::from_json(&doc.to_json()).unwrap();
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_none(), "{:?}", m.result(split).unwrap().error);
+    let kept = m.state();
+    assert_eq!(kept.bodies.len(), 1);
+    let kept = kept.body("Body1").unwrap();
+    let bounds = kept.body.exact_bounds().unwrap();
+    assert!((bounds.min.x - 50.0).abs() < 1e-6 && (bounds.min.z - 5.0).abs() < 1e-6, "{bounds:?}");
+    assert!(rel(measure(&kept.body).unwrap().volume, 2000.0) < 1e-6);
+
+    let FeatureKind::Split { plane_trim: Some(PlaneTrim { keep_piece: Some(piece), .. }), .. } = &mut doc.feature_mut(split).unwrap().kind else {
+        panic!("plane trim with a selected piece")
+    };
+    piece.at = None;
+    m.evaluate(&doc);
+    assert!(m.result(split).unwrap().error.is_some());
+    assert_eq!(m.state().bodies[0].body.lumps().unwrap().len(), 2);
 }
 
 /// A square ring joined with an arm touching its outer corner along an edge and a hub apart in
