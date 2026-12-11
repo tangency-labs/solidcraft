@@ -1319,11 +1319,15 @@ impl<'c> Stitch<'c> {
                 }
             }
         }
+        // (not upstream: the faces' bounds the covers take, worked out ahead beside each other
+        // on the B-rep as the covers start; a cover takes one only where its edge's tolerance
+        // and fit are still those it was taken at, so it takes the bound it would work out)
+        let mut ahead = crate::topology::edgeuse::p3::JoinedBoundsAhead::new(k, b, &edges);
         // (a cover that fails keeps the raises it made before the failure, each to a proved
         // bound, and leaves the rest as upstream leaves it)
         for (e, faces) in &edges {
             ignored(crate::topology::edgeuse::p3::cover_joined_faces(
-                k, b, *e, faces,
+                k, b, *e, faces, &mut ahead,
             ))?;
         }
         outcome
