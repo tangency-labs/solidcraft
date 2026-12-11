@@ -85,6 +85,8 @@ pub use crate::route::retarget_corner_tail;
 pub use crate::route::retarget_corner_tail_with_history;
 pub use crate::route::segment_in_region;
 pub use crate::route::set_back_past;
+pub use crate::route::set_back_past_to_line;
+pub use crate::route::set_back_past_to_line_with_history;
 pub use crate::route::set_back_past_with_history;
 pub use crate::route::shared_edge_ways;
 pub use crate::route::shift_along;

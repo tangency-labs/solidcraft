@@ -395,6 +395,7 @@ pub enum Accessory<'a> {
         preview: bool,
     },
     FilteredChoice {
+        highlighted: &'a mut Option<String>,
         label: &'a str,
         value: &'a mut String,
         placeholder: &'a str,

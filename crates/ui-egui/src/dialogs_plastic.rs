@@ -13,7 +13,7 @@ use solidcraft_engine::doc::plastic::PlasticRule;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, face_sel, shown_expr};
+use crate::dialogs::{Kind, saved_face_sel, shown_expr};
 use crate::selection::{BODIES, FACES, PLANAR_FACES, SelInput, SelectionExt as _, point_value as pt};
 
 crate::dialog_descriptor::dialog_descriptors! {
@@ -491,7 +491,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
     };
     let (_, mut inputs) = start(app, id)?;
     if let Some(i) = inputs.first_mut() {
-        i.items = face_sel(ss, at).into_iter().collect();
+        // On the feature's own body: OK saves the body of this pick.
+        i.items = saved_face_sel(ss, extra.get("body").and_then(Value::as_str), at).into_iter().collect();
     }
     // A pick that no longer finds its face keeps the stored point.
     if let Some(i) = inputs.first_mut().filter(|i| i.items.is_empty()) {
