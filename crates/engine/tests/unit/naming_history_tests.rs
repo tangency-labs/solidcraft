@@ -2477,3 +2477,35 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+/// #11196: two pocket floors share a cap stem but their neighbour-qualified names are
+/// distinct. Only the numbered wall must be whole when recovering its old rim reference.
+#[test]
+fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
+    let mut s = crate::session();
+    block(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+    for x in [10, 30] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4, "start_offset": 6, "operation": "cut", "name": "Pockets"}));
+    let producer = id(&s, "Pockets");
+    run(&mut s, "solid.chamfer", json!({"edges": [[7, 15, 6]], "distance": 1, "name": "Rim"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+    rim["edge_names"] = json!([format!("F{producer}:top#[F{producer}:side:c1]|F{producer}:side:c1#1")]);
+    let reopen = |saved: &Value| crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let cold = reopen(&saved);
+    assert_eq!(error(&cold, "Rim"), None);
+    // 40*30*10 minus two radius-3, depth-4 pockets. The inside chamfer adds
+    // integral_0^1 pi*(3^2-(2+z)^2) dz = 8*pi/3 to the left floor only.
+    let expected = 12000.0 - 72.0 * std::f64::consts::PI + 8.0 * std::f64::consts::PI / 3.0;
+    assert!(has_volume(&cold, "Body1", expected));
+    assert!(solid_at(&cold, [12.8, 15.0, 6.2]));
+    assert!(!solid_at(&cold, [32.8, 15.0, 6.2]));
+    // The other pocket is no substitute for the named cap, even at an exact rim point.
+    let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+    rim["edges"] = json!([[27, 15, 6]]);
+    assert!(reselect(&reopen(&saved), "Rim").is_some());
+}
