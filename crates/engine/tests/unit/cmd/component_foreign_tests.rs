@@ -335,4 +335,22 @@ fn a_material_the_source_design_defines_comes_along() {
     assert_eq!(s.doc.user_materials[0].density, 2.0);
     run(&mut s, "component.paste_from_design", json!({}));
     assert_eq!(s.doc.user_materials.len(), 2);
+
+    // Only a numbered copy counts as one: another material of the same values keeps to itself.
+    let mut s = design("Lab");
+    run(&mut s, "material.create", json!({"name": "Alloy (Lab)", "density_g_cm3": 20.0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.materials["Cube"], "Alloy");
+
+    // A name that already ends in a number is numbered without a space, and found again.
+    run(&mut source, "material.create", json!({"name": "Resin (2)", "density_g_cm3": 20.0}));
+    run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Resin (2)"}));
+    let mut s = design("Resins");
+    run(&mut s, "material.create", json!({"name": "Resin (2)", "density_g_cm3": 2.0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.materials["Cube"], "Resin (2)(2)");
+    assert_eq!(s.doc.user_materials.len(), 2);
 }

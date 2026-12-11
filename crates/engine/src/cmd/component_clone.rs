@@ -319,14 +319,24 @@ fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<S
             Some(name) => name.clone(),
             None => {
                 // Short enough that a number keeps it within a material name's 128 characters.
-                let stem: String = definition.name.chars().take(120).collect();
-                let numbered = format!("{stem} (");
-                let same = scratch.doc.user_materials.iter().find(|m| {
-                    (m.name.eq_ignore_ascii_case(&definition.name) || m.name.starts_with(&numbered))
-                        && m.density == definition.density
-                        && m.appearance == definition.appearance
-                        && m.physical_card == definition.physical_card
-                });
+                let stem: String = definition.name.chars().take(120).collect::<String>().trim().to_string();
+                // `stem (2)` as `copy_name` spells it: no space after a name ending in `)`.
+                let numbered = format!("{stem}{}(", if stem.ends_with(')') { "" } else { " " });
+                let is_numbered = |name: &str| {
+                    name.strip_prefix(&numbered)
+                        .and_then(|rest| rest.strip_suffix(')'))
+                        .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                };
+                let same_values = |m: &&solidcraft_doc::UserMaterial| {
+                    m.density == definition.density && m.appearance == definition.appearance && m.physical_card == definition.physical_card
+                };
+                let materials = &scratch.doc.user_materials;
+                // Its own name first, then a numbered copy an earlier paste made.
+                let same = materials
+                    .iter()
+                    .filter(same_values)
+                    .find(|m| m.name.eq_ignore_ascii_case(&definition.name))
+                    .or_else(|| materials.iter().filter(same_values).find(|m| is_numbered(&m.name)));
                 let name = match same {
                     Some(material) => material.name.clone(),
                     None => {
