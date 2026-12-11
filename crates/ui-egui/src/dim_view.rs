@@ -1631,6 +1631,9 @@ struct Drag {
     /// The view the drag started in and its camera at the drag's last step: a camera that
     /// differs at the next step moved the view, not the value.
     view: Option<(View, solidcraft_viewport::Camera)>,
+    /// The drag's view got a new canvas since its last step (see [`value_drag_in`]): the same
+    /// pointer then stands over another sketch point, so the next step rebases, as after a pan.
+    relaid: bool,
 }
 
 /// Whether the Dimension tool `tool` lets a press on an existing dimension edit or move it: only
@@ -1753,7 +1756,10 @@ pub(crate) fn value_drag_in(view: View) -> bool {
         g.borrow_mut().as_mut().is_some_and(|d| match d.view.as_mut() {
             None => true,
             Some(((owner, canvas), _)) if *owner == view.0 && (*canvas == view.1 || view.1.contains(canvas.center())) => {
-                *canvas = view.1;
+                if *canvas != view.1 {
+                    *canvas = view.1;
+                    d.relaid = true;
+                }
                 true
             }
             Some(_) => false,
@@ -1762,13 +1768,17 @@ pub(crate) fn value_drag_in(view: View) -> bool {
 }
 
 /// Whether the drag's view has a camera other than `cam`'s since its last step (a pan, an
-/// orbit or a zoom moved it), and from now on `cam` is the camera of its last step. Called only
-/// at a step of the drag, so a navigation between steps shows at the first step after it.
+/// orbit or a zoom moved it) or a new canvas (a layout change), and from now on `cam` is the
+/// camera of its last step. Called only at a step of the drag, so a navigation or a layout change
+/// between steps shows at the first step after it.
 pub(crate) fn drag_view_moved(cam: solidcraft_viewport::Camera) -> bool {
     DRAG.with(|g| {
-        g.borrow_mut().as_mut().is_some_and(|d| match d.view.as_mut() {
-            Some((_, before)) => std::mem::replace(before, cam) != cam,
-            None => false,
+        g.borrow_mut().as_mut().is_some_and(|d| {
+            let relaid = std::mem::take(&mut d.relaid);
+            match d.view.as_mut() {
+                Some((_, before)) => std::mem::replace(before, cam) != cam || relaid,
+                None => false,
+            }
         })
     })
 }
@@ -1785,7 +1795,10 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, applied: Vec2::ZERO, view: None }));
+    DRAG.with(|g| {
+        *g.borrow_mut() =
+            Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, applied: Vec2::ZERO, view: None, relaid: false })
+    });
 }
 
 /// The view moved under a value drag (a trackpad pan or zoom, which leaves the pointer and the
@@ -1896,19 +1909,21 @@ pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plan
 }
 
 thread_local! {
-    /// The press under way was found off every value (see [`decline_value_drag`]).
-    static VALUE_DRAG_DECLINED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The window whose press under way was found off every value (see [`decline_value_drag`]).
+    static VALUE_DRAG_DECLINED: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
 }
 
-/// The Dimension tool's press under way did not start on a value: it stays the tool's until it
-/// is let go, rather than being tested again on every frame of its drag.
-pub(crate) fn decline_value_drag() {
-    VALUE_DRAG_DECLINED.set(true);
+/// The Dimension tool's press under way in the window `viewport` did not start on a value: it
+/// stays the tool's until that window's button is let go, rather than being tested again on every
+/// frame of its drag. Each window has its own button, so another window's paint, its Primary up,
+/// does not end it.
+pub(crate) fn decline_value_drag(viewport: egui::ViewportId) {
+    VALUE_DRAG_DECLINED.set(Some(viewport));
 }
 
-/// Whether [`decline_value_drag`] was called for the press under way.
-pub(crate) fn value_drag_declined() -> bool {
-    VALUE_DRAG_DECLINED.get()
+/// Whether [`decline_value_drag`] was called for the press under way in the window `viewport`.
+pub(crate) fn value_drag_declined(viewport: egui::ViewportId) -> bool {
+    VALUE_DRAG_DECLINED.get() == Some(viewport)
 }
 
 thread_local! {
@@ -1928,9 +1943,11 @@ pub(crate) fn value_drag_owned_by(viewport: egui::ViewportId) -> bool {
     VALUE_DRAG_OWNER.get().is_none_or(|owner| owner == viewport)
 }
 
-/// The press was let go: the next one may start a value drag again.
-pub(crate) fn forget_declined_value_drag() {
-    VALUE_DRAG_DECLINED.set(false);
+/// The window `viewport`'s press was let go: its next one may start a value drag again.
+pub(crate) fn forget_declined_value_drag(viewport: egui::ViewportId) {
+    if VALUE_DRAG_DECLINED.get() == Some(viewport) {
+        VALUE_DRAG_DECLINED.set(None);
+    }
 }
 
 pub fn drag_end() {
@@ -3325,6 +3342,37 @@ mod tests {
         assert!(value_drag_in((window, resized)), "the same view, resized");
         assert_eq!(DRAG.with(|g| g.borrow().as_ref().unwrap().view.map(|(v, _)| v)), Some((window, resized)), "it now holds the new canvas");
         drag_end();
+    }
+
+    /// #29997 review: a layout change with the camera unchanged still rebases the drag's next
+    /// step, as a pan does: the same pointer now stands over another sketch point, which the
+    /// drag must not take for value movement. Only once: the step after it moves the value again.
+    #[test]
+    fn a_layout_change_mid_drag_rebases_its_next_step() {
+        let h = crate::scenario::Harness::new();
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let lower = Rect::from_min_size(Pos2::new(0.0, 40.0), egui::vec2(800.0, 560.0));
+        let window = egui::ViewportId::ROOT;
+        begin_drag(&h.app, Dragged::Sketch("c3".into()), Vec2::ZERO, Vec2::ZERO);
+        DRAG.with(|g| g.borrow_mut().as_mut().unwrap().view = Some(((window, canvas), h.app.cam)));
+        assert!(!drag_view_moved(h.app.cam), "nothing changed");
+        assert!(value_drag_in((window, lower)));
+        assert!(drag_view_moved(h.app.cam), "the new canvas rebases the next step");
+        assert!(!drag_view_moved(h.app.cam), "and only that one");
+        drag_end();
+    }
+
+    /// #29997 review: a press declined in one window stays declined while another window paints
+    /// with its own button up, and only its own window's release forgets it.
+    #[test]
+    fn a_declined_press_belongs_to_its_window() {
+        let (one, two) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("second window"));
+        decline_value_drag(one);
+        forget_declined_value_drag(two);
+        assert!(value_drag_declined(one), "another window's paint keeps it");
+        assert!(!value_drag_declined(two), "the other window's own presses are not declined");
+        forget_declined_value_drag(one);
+        assert!(!value_drag_declined(one), "its own release forgets it");
     }
 
     /// Automatic placement leaves an angle where the pointer put it: its spot chooses the sector

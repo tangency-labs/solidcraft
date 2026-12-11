@@ -576,16 +576,11 @@ pub(crate) fn check_projectable(points: &[Vec3], uv: &[[f64; 2]]) -> SplineResul
     Ok(())
 }
 
-/// Whether the closed segments `ab` and `cd` share a point.
+/// Whether the closed segments `ab` and `cd` share a point: solidcore's
+/// [`cad_geom::label_place::segments_meet`] on this module's plain pairs.
 pub(crate) fn segments_meet(a: [f64; 2], b: [f64; 2], c: [f64; 2], d: [f64; 2]) -> bool {
-    let orient = |p: [f64; 2], q: [f64; 2], r: [f64; 2]| (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
-    let within =
-        |p: [f64; 2], q: [f64; 2], r: [f64; 2]| r[0] >= p[0].min(q[0]) && r[0] <= p[0].max(q[0]) && r[1] >= p[1].min(q[1]) && r[1] <= p[1].max(q[1]);
-    let (d1, d2, d3, d4) = (orient(c, d, a), orient(c, d, b), orient(a, b, c), orient(a, b, d));
-    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
-        return true;
-    }
-    (d1 == 0.0 && within(c, d, a)) || (d2 == 0.0 && within(c, d, b)) || (d3 == 0.0 && within(a, b, c)) || (d4 == 0.0 && within(a, b, d))
+    let v = |p: [f64; 2]| cad_values::Vec2::new(p[0], p[1]);
+    cad_geom::label_place::segments_meet(v(a), v(b), v(c), v(d))
 }
 
 /// A bicubic height field's grid: uniform clamped knots over `[lo, hi]` in each direction,

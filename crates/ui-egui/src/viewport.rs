@@ -12671,7 +12671,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && resp.dragged_by(egui::PointerButton::Primary)
         && moved_from_press
         && crate::dim_view::dragged().is_none()
-        && !crate::dim_view::value_drag_declined()
+        && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
         && let Some(a) = ui.input(|i| i.pointer.press_origin())
         && let Some(q) = active_sketch_point(app, &proj, a)
     {
@@ -12683,11 +12683,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.viewport.tool_click = false;
         } else {
             // Not on a value: this press is the tool's, asked once rather than every frame.
-            crate::dim_view::decline_value_drag();
+            crate::dim_view::decline_value_drag(ui.ctx().viewport_id());
         }
     }
     if !ui.input(|i| i.pointer.primary_down()) {
-        crate::dim_view::forget_declined_value_drag();
+        crate::dim_view::forget_declined_value_drag(ui.ctx().viewport_id());
     }
     // Only the window the drag started in reads its button: another Design window has its own
     // pointer, whose Primary is up while this one's is held.
@@ -12703,7 +12703,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect))
             && primary_nav.is_none()
             && mode.is_none()
-            && (resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped())
+            // Primary's own state, not egui's drag: egui ends its drag on any button's release
+            // (a Middle click to navigate), while Primary still holds the value.
+            && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
             && let Some(q) = drag_at.and_then(|p| active_sketch_point(app, &proj, p))
         {
             if crate::dim_view::drag_view_moved(app.cam) {
@@ -12714,7 +12716,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // The release ends the drag whatever tool is on by then: a tool picked by key during the
         // drag must not leave it held, to move the value again on a later drag.
-        if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+        if !ui.input(|i| i.pointer.primary_down()) {
             crate::dim_view::drag_end();
             if dimension_tool {
                 app.viewport.tool_click = false;

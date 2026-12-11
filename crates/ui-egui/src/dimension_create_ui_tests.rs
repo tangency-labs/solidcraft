@@ -530,6 +530,39 @@ fn dimension_tool_drag_moves_an_existing_value_and_keeps_the_tool() {
     crate::dim_view::cancel();
 }
 
+/// #29997 review: a Middle click during a value drag (to navigate) does not end it. egui ends
+/// its drag on any button's release, so on the old code the value stopped at the Middle click
+/// and the rest of the Primary drag moved nothing; the drag now ends only when Primary is let go.
+#[test]
+fn a_middle_click_during_a_value_drag_does_not_end_it() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let button = |at: egui::Pos2, button: egui::PointerButton, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![button(p(0.0, 0.0), egui::PointerButton::Primary, true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    h.frame_with(vec![button(p(20.0, 0.0), egui::PointerButton::Middle, true)]);
+    h.frame_with(vec![button(p(20.0, 0.0), egui::PointerButton::Middle, false)]);
+    assert!(crate::dim_view::dragging(), "a Middle click leaves the drag under way while Primary is held");
+    for k in 5..=8 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * f64::from(k), 0.0))]);
+    }
+    h.frame_with(vec![button(p(40.0, 0.0), egui::PointerButton::Primary, false)]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "Primary's release ends it");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value follows the whole drag: {from:?} -> {to:?}");
+}
+
 /// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation
 /// keeps the measurement the draft showed. The command reads Auto's axis from where the value
 /// goes, so a spot that Automatic placement moves the value to could turn the shown horizontal
