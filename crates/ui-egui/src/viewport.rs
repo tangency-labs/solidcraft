@@ -1032,7 +1032,8 @@ pub(crate) fn scene_pick_slack(app: &SolveApp) -> f64 {
 /// including its saved/custom FOV.
 pub(crate) fn drawn_camera(app: &SolveApp) -> Camera {
     let mut cam = app.cam;
-    if !crate::render_workspace::active(app) {
+    // The flat pattern's own camera is drawn flat: the model view's perspective is not its.
+    if !crate::render_workspace::active(app) && !crate::dialogs_sheet::flat_active(app) {
         cam.fov = app.view_fov();
     }
     cam
@@ -4173,7 +4174,13 @@ fn thin_edges(
         cache.world = Some(world.clone());
         cache.view = None;
     }
-    if cache.view != Some(key) {
+    // A moving camera keeps the mask it had: a body crossing the thin-edge size changes the scene
+    // key, and the whole model scene is built again for it, which in a large assembly costs a
+    // hundred milliseconds or more on every frame of an orbit or a zoom. The mask follows once
+    // the camera has stood still for [`REFINE_STILL_MS`], as the display refinement does (the
+    // refinement asks for that frame).
+    let moving = cache.view.is_some() && crate::now_ms() - app.viewport.lod_rest.moved_at < REFINE_STILL_MS;
+    if cache.view != Some(key) && !moving {
         let limit = f64::from(THIN_BODY_PX / pixels_per_point);
         let screen = Vec2::new(f64::from(rect.width()), f64::from(rect.height()));
         let bodies: std::collections::BTreeSet<String> = cache
@@ -8265,20 +8272,6 @@ fn analysis_uniform(app: &SolveApp) -> [f32; 8] {
     solidcraft_viewport_gpu::view::analysis_uniform(app.session.analysis_mode(), crate::access::map(app).as_ref())
 }
 
-/// Why the model cannot be placed, across the bottom of the viewport, while it cannot: the
-/// viewport then shows no placed bodies (see `open_meshing::session_world`). Not asked while a
-/// joint drag is drawn by moving its bodies: the world shown is the one the drag began on, and
-/// asking would place the drag's frame in every frame (#6325).
-fn placement_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
-    if joint_motions::world(app).is_some() {
-        return;
-    }
-    let Some(why) = crate::open_meshing::placement_error(&app.session) else { return };
-    let t = Tokens::get();
-    let text = format!("The model cannot be placed: {why}");
-    painter.text(pos2(rect.center().x, rect.bottom() - 24.0), Align2::CENTER_BOTTOM, text, FontId::proportional(t.font_button), t.error);
-}
-
 /// While a surface analysis has a colour key, what each of its colours means and
 /// the values it stands for, at the bottom left of the viewport (#973). The colours alone don't
 /// say, and with colour vision loss they can be hard to tell apart.
@@ -11384,21 +11377,6 @@ pub(crate) fn preview_should_roll_back(
         && crate::tool_modifiers::preview_reselect(app.preferences.preview_reselect_modifier, held, platform, manipulator_dragging)
 }
 
-/// The view has no GPU pipelines (their compile failed at start, #1210): it says so in its middle,
-/// in the theme's text colour, rather than showing an empty view.
-fn unavailable_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
-    let t = Tokens::get();
-    let galley =
-        painter.layout(tr!(app, "starting.view_unavailable").to_owned(), FontId::proportional(t.font_body), t.text, (rect.width() * 0.6).max(200.0));
-    painter.galley(rect.center() - galley.size() / 2.0, galley, t.text);
-}
-
-/// The view's pipelines are still compiling: a quiet line where the model will be drawn.
-fn preparing_note(app: &SolveApp, painter: &egui::Painter, rect: Rect) {
-    let t = Tokens::get();
-    painter.text(rect.center(), Align2::CENTER_CENTER, tr!(app, "starting.view"), FontId::proportional(t.font_body), t.text_dim);
-}
-
 impl ViewportState {
     #[cfg(test)]
     pub(crate) fn upload_slots_for_test(&self) -> [SceneSlot; 4] {
@@ -11929,10 +11907,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             app.viewport.lowered_noted = true;
             app.set_status(tr!(app, "ui.gpu_memory_lowered"), false);
         }
-    } else if app.viewport.gpu_unavailable {
-        unavailable_note(app, &painter, rect);
-    } else if app.viewport.gpu_preparing {
-        preparing_note(app, &painter, rect);
+    } else if let Some(node) = crate::modules::viewport_overlay::gpu_note(app) {
+        crate::ui_kit::present::viewport_overlay::note(&painter, rect, &node);
     }
     app.viewport.backdrop = app.viewport.tile.map(|_| backdrop_from..ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0));
     // The notices and legends belong to the window, not to a view: a card leaves them to the focused one.
@@ -11942,7 +11918,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let mut legends = Vec::new();
     if !card {
         legends.extend(crate::viewport_details::legacy_legends(app, ui, overlay_rect));
-        placement_note(app, &painter, overlay_rect);
+        if let Some(node) = crate::modules::viewport_overlay::placement_note(app) {
+            crate::ui_kit::present::viewport_overlay::note(&painter, overlay_rect, &node);
+        }
         crate::frame_rate::paint(app, ui, &painter, overlay_rect);
     }
 
@@ -13188,6 +13166,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::sketch_dims::show(app, ui, &proj);
     if !card {
         crate::select_other::show(app, ui.ctx());
+        app.record_viewport_module(ui.ctx(), "viewport_overlay");
         crate::viewport_status::show(app, ui.ctx(), notice);
         crate::viewport_status_fixture::show(app, ui.ctx(), notice);
     }
@@ -13352,7 +13331,8 @@ fn agent_chip(app: &mut SolveApp, ui: &egui::Ui, view: Rect, taken: &[Rect]) -> 
 }
 
 /// How long a status message stays in the view (milliseconds).
-const STATUS_TOAST_MS: f64 = 6000.0;
+#[cfg(test)]
+const STATUS_TOAST_MS: f64 = crate::notice_host::STATUS_MS as f64;
 
 /// The selection's measurement in the view's bottom right corner (`quick_measure`), clear of the
 /// panels and cards over the view and its navigation bar.
@@ -13394,8 +13374,15 @@ fn usage_notice_pending(_app: &SolveApp) -> bool {
 }
 
 pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect, readout: Option<Rect>) -> Vec<Rect> {
-    let placement_hint =
-        app.tool.as_ref().filter(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal")).map(|tool| crate::tools::hint(tool.cmd));
+    app.record_viewport_module(ui.ctx(), "notices");
+
+    if app.computing_since().is_none() {
+        app.notice_frame.dismissed_computing = None;
+    }
+    let placement_hint = app.tool.as_ref().is_some_and(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal"));
+    if !placement_hint {
+        app.notice_frame.dismissed_placement = None;
+    }
     // The operations panel shows the work computing, with its Cancel, instead of the computing
     // toast and the agent's chip — where it has rows and room to draw them. A panel that cannot
     // fit must not take away the only control the toast and the chip still give.
@@ -13404,7 +13391,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     let agent_computing = app.agent_computing().is_some() && !panel;
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
     // runs from the frames `due` sees.
-    if placement_hint.is_none()
+    if !placement_hint
         && app.status.is_none()
         && computing_since.is_none()
         && !agent_computing
@@ -13430,262 +13417,9 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     if ToastPlace::current(ui.ctx()) == ToastPlace::Corner {
         free = corner_free(view, &obstacles);
     }
-    // Safe graphics mode (`safe_graphics`): one line with its one button, until closed.
-    if let Some(line) = crate::safe_graphics::line(app) {
-        let (text, button) = crate::safe_graphics::line_text(app, line);
-        let actions: Vec<(&str, ToastKind)> = button.into_iter().map(|label| (label, ToastKind::Secondary)).collect();
-        let extras = ToastExtras { close: Some("toast:safe_graphics:close"), ..Default::default() };
-        if let Some(toast) = paint_toast_ext(ui, free, text.to_string(), ToastLead::Dot(false), &actions, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:safe_graphics", r);
-            if let Some(button) = toast.buttons.first() {
-                crate::scenario::publish_target("toast:safe_graphics:button", *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            if toast.clicked == Some(0) {
-                crate::safe_graphics::act(app, line);
-            } else if toast.closed {
-                app.safe_graphics_dismissed = true;
-            }
-        }
-    }
-    // The note offering to stand up a file just opened from a program not known to save Y up
-    // (#7717): the shared toast with its buttons, which go by themselves and never block input.
-    if let Some(text) = crate::stand_up::note_due(app, ui.ctx()) {
-        let labels = crate::stand_up::note_labels();
-        let actions = [(labels[0].as_str(), ToastKind::Primary), (labels[1].as_str(), ToastKind::Secondary)];
-        let [close, dismiss] = crate::stand_up::NOTE_CLOSE_HANDLES;
-        let extras = ToastExtras {
-            close: Some(close),
-            countdown: Some((crate::stand_up::note_left(app, ui.ctx()), crate::stand_up::NOTE_SECONDS)),
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(ui, free, text, ToastLead::Dot(false), &actions, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:stand_up", r);
-            for (handle, button) in crate::stand_up::NOTE_HANDLES.iter().zip(&toast.buttons) {
-                crate::scenario::publish_handle(handle, button.center());
-            }
-            if let Some(at) = toast.close {
-                crate::scenario::publish_handle(dismiss, at.center());
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::stand_up::note_keep(app, ui.ctx(), r);
-            if let Some(index) = toast.clicked {
-                crate::stand_up::note_act(app, index);
-            } else if toast.closed {
-                crate::stand_up::leave(app);
-            }
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-    }
-    // The one-time notice that usage statistics are on (`usage_stats`).
-    #[cfg(feature = "usage-stats")]
-    if let Some(r) = crate::usage_stats::notice_toast(app, ui, free) {
-        obstacles.push(r);
-        free.max.y = r.top() - t.space_8;
-        shown.push(r);
-    }
-    // The 3D mouse calibration offer: text and actions from its module, drawn by the shared toast.
-    if let Some(offer) = crate::space_mouse_offer::due(app, ui.ctx()) {
-        let labels: Vec<String> = offer.actions.iter().map(|action| solidcraft_ui_text::tr_by_id(action.label()).to_string()).collect();
-        let labels: Vec<(&str, ToastKind)> = labels.iter().map(String::as_str).zip(offer.actions.iter().map(|action| action.kind())).collect();
-        let tips: Vec<&str> = offer.actions.iter().map(|action| action.tip().map_or("", solidcraft_ui_text::tr_by_id)).collect();
-        let extras = ToastExtras {
-            close: Some("toast:space_mouse_offer:close"),
-            countdown: Some((crate::space_mouse_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
-            tips: &tips,
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(ui, free, tr!("ui.3d_mouse_offer").to_string(), ToastLead::Dot(false), &labels, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:space_mouse_offer", r);
-            for (index, button) in toast.buttons.iter().enumerate() {
-                crate::scenario::publish_rect(&format!("toast:space_mouse_offer:button:{index}"), *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::space_mouse_offer::keep(app, ui.ctx(), r);
-            // The close (×) does what the Close button did (#7971).
-            let action =
-                if toast.closed { Some(crate::space_mouse_offer::Action::Close) } else { toast.clicked.and_then(|i| offer.actions.get(i).copied()) };
-            if let Some(action) = action {
-                crate::space_mouse_offer::act(app, ui.ctx(), &offer, action);
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        }
-    }
-    // The first-pen offer of Pencil mode: drawn like the 3D mouse offer above.
-    if crate::pen_offer::due(app, ui.ctx()) {
-        use crate::pen_offer::Action;
-        let label = solidcraft_ui_text::tr_by_id(Action::TurnOn.label()).to_string();
-        let extras = ToastExtras {
-            close: Some("toast:pen_offer:close"),
-            countdown: Some((crate::pen_offer::left(app, ui.ctx()), crate::space_mouse_offer::SHOW_SECONDS)),
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(
-            ui,
-            free,
-            tr!("ui.pen_navigation_offer").to_string(),
-            ToastLead::Dot(false),
-            &[(label.as_str(), ToastKind::Primary)],
-            extras,
-        ) {
-            let r = toast.rect;
-            crate::scenario::publish_rect("toast:pen_offer", r);
-            for (index, button) in toast.buttons.iter().enumerate() {
-                crate::scenario::publish_rect(&format!("toast:pen_offer:button:{index}"), *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::pen_offer::keep(app, ui.ctx(), r);
-            let action = if toast.closed { Some(Action::Close) } else { toast.clicked.map(|_| Action::TurnOn) };
-            if let Some(action) = action {
-                crate::pen_offer::act(app, ui.ctx(), action);
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        }
-    }
-    // The one-time question to make a smooth-scrolling mouse wheel zoom (browser only).
-    if let Some(text) = crate::wheel_hint::due(app, ui.ctx()) {
-        use crate::wheel_hint::Action;
-        let actions = [Action::Zoom, Action::Dismiss];
-        let labels: Vec<String> = actions.iter().map(|action| solidcraft_ui_text::tr_by_id(action.label()).to_string()).collect();
-        let labels: Vec<(&str, ToastKind)> = labels.iter().map(String::as_str).zip(actions.iter().map(|action| action.kind())).collect();
-        let extras = ToastExtras {
-            close: Some("toast:wheel_hint:close"),
-            countdown: Some((crate::wheel_hint::left(app, ui.ctx()), crate::wheel_hint::SHOW_SECONDS)),
-            ..Default::default()
-        };
-        if let Some(toast) = paint_toast_ext(ui, free, text, ToastLead::Dot(false), &labels, extras) {
-            let r = toast.rect;
-            crate::scenario::publish_rect(crate::wheel_hint::HANDLES[0], r);
-            for (handle, button) in crate::wheel_hint::HANDLES[1..].iter().zip(&toast.buttons) {
-                crate::scenario::publish_rect(handle, *button);
-            }
-            obstacles.push(r);
-            free.max.y = r.top() - t.space_8;
-            shown.push(r);
-            crate::wheel_hint::keep(app, ui.ctx(), r);
-            // The close (x) never asks again, as the second button.
-            let action = if toast.closed { Some(Action::Dismiss) } else { toast.clicked.and_then(|i| actions.get(i).copied()) };
-            if let Some(action) = action {
-                crate::wheel_hint::act(app, action);
-            }
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
-        }
-    }
-    if let Some(hint) = placement_hint
-        && let Some(r) = paint_toast(ui, free, hint, false, false)
-    {
-        crate::scenario::publish_rect("toast:placement", r);
-        obstacles.push(r);
-        shown.push(r);
-        free.max.y = r.top() - t.space_8;
-    }
-    if let Some((msg, at, error)) =
-        app.status.clone().filter(|(_, _, error)| *error || !app.status_is_tool_hint || crate::workspace::tool_receives_input(app))
-    {
-        let shown_ms = app.status_now_ms() - at;
-        let sticky = app.status_sticky_at == Some(at);
-        if sticky || shown_ms < STATUS_TOAST_MS {
-            let undo = app.status_undo;
-            // A JSON save refused for its binary data offers to save the design as a container.
-            let save_sc = app.status_save_sc && !undo;
-            // An error offers Report…: the report dialog, filled in with it (when tickets work here
-            // and the organization's policy allows problem reports).
-            let report = error && !undo && !save_sc && crate::issue_report::toast_offers_report(app);
-            let actions = if undo {
-                vec![(solidcraft_ui_text::tr_label("Undo"), ToastKind::Secondary)]
-            } else if save_sc {
-                vec![(tr!("document.save_as_sc"), ToastKind::Primary)]
-            } else if report {
-                vec![(tr!("report.report_action"), ToastKind::Secondary)]
-            } else {
-                Vec::new()
-            };
-            let extras = ToastExtras {
-                close: Some("toast:status:close"),
-                countdown: (!sticky).then(|| (countdown_left(0.0, shown_ms / 1000.0, STATUS_TOAST_MS / 1000.0), STATUS_TOAST_MS / 1000.0)),
-                // Without Undo, a click anywhere else on it opens the run's messages.
-                card_hint: (!undo).then(|| tr!("messages.chip_hint")),
-                ..Default::default()
-            };
-            let reported = report.then(|| msg.clone());
-            if let Some(toast) = paint_toast_ext(ui, free, msg, ToastLead::Dot(error), &actions, extras) {
-                let r = toast.rect;
-                if undo && toast.clicked == Some(0) {
-                    app.status = None;
-                    app.status_undo = false;
-                    let _ = app.run("edit.undo", json!({}));
-                }
-                if save_sc && toast.clicked == Some(0) {
-                    app.status = None;
-                    app.status_save_sc = false;
-                    let name = app.session.save_as_name();
-                    crate::toolbar::save_as_named(app, &name, solidcraft_engine::io::DESIGN_EXT);
-                }
-                if report && toast.clicked == Some(0) {
-                    app.status = None;
-                    let dialog = app.dialog.clone();
-                    crate::issue_report::begin(app, ui.ctx(), dialog.as_ref(), reported.as_deref());
-                }
-                obstacles.push(r);
-                crate::scenario::publish_rect("toast", r);
-                free.max.y = r.top() - t.space_8;
-                shown.push(r);
-                // Open the run's messages from the tokenised status toast.
-                crate::scenario::publish_handle("status:chip", r.center());
-                if toast.card_clicked {
-                    app.messages.open = true;
-                }
-                if toast.closed {
-                    app.status = None;
-                    app.status_undo = false;
-                    app.status_save_sc = false;
-                    app.status_sticky_at = None;
-                }
-            }
-            // One frame when it is due to go, not a frame every half second while it shows.
-            if !sticky {
-                let left_ms = STATUS_TOAST_MS - shown_ms;
-                let left_ms = if (0.0..=STATUS_TOAST_MS).contains(&left_ms) { left_ms } else { STATUS_TOAST_MS };
-                ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(left_ms / 1000.0 + 0.01));
-            }
-        } else {
-            app.status = None;
-        }
-    }
-    if let Some(since) = computing_since {
-        let seconds = ((crate::now_ms() - since) / 1000.0).floor().max(0.0);
-        let text = tr!("dialog.computing", seconds = &format!("{seconds:.0}"));
-        // A history command or a delete's check can be given up on (#8266); a feature edit
-        // applying has the dialog's Cancel instead.
-        let cancel = app.tr_label("Cancel").to_string();
-        let actions: Vec<(&str, ToastKind)> = if app.can_cancel_computing() { vec![(cancel.as_str(), ToastKind::Secondary)] } else { Vec::new() };
-        if let Some((r, clicked, buttons)) = paint_toast_with(ui, free, text, ToastLead::Spinner, &actions) {
-            if let Some(button) = buttons.first() {
-                crate::scenario::publish_handle("toast:computing:cancel", button.center());
-            }
-            if clicked == Some(0) {
-                app.cancel_computing();
-            }
-            obstacles.push(r);
-            crate::scenario::publish_rect("toast:computing", r);
-            if app.status.is_none() {
-                crate::scenario::publish_rect("toast", r);
-            }
-            shown.push(r);
-        }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-    }
+    crate::notice_host::prepare(app, ui.ctx());
+    shown.extend(crate::notice_host::paint(app, ui, free, None));
+    obstacles.extend_from_slice(&shown);
     // The navigation bar is the chip's anchor, so it doesn't count as something to move past.
     let nav = app.viewport.layout.as_ref().map(|l| l.navigation);
     obstacles.retain(|o| Some(*o) != nav);
@@ -13721,11 +13455,7 @@ impl ToastPlace {
 // The view toast is the kit's (`ui_kit::toast`): its card, buttons, × and countdown ring. Every
 // toast's width in the corner stack (`TOAST_WIDTH`) leaves room for three buttons on one row (the 3D
 // mouse offer's Calibrate…, Use Direct Driver and Never show again, #7971); longer text wraps.
-pub(crate) use crate::ui_kit::toast::{
-    Action as ToastKind, Extras as ToastExtras, Lead as ToastLead, Shown as ToastShown, WIDTH as TOAST_WIDTH, countdown_left,
-};
-#[cfg(test)]
-use crate::ui_kit::toast::{action_spots as toast_action_spots, action_spots_trailing as toast_action_spots_trailing, countdown_arc};
+pub(crate) use crate::ui_kit::toast::{WIDTH as TOAST_WIDTH, countdown_left};
 
 /// Where the corner stack may go: the largest free rect in a `TOAST_WIDTH` column at the right of
 /// `view`, clear of `obstacles` (the axis view at the top, the view toolbar when a narrow
@@ -13764,42 +13494,6 @@ pub(crate) fn corner_free(view: Rect, obstacles: &[Rect]) -> Rect {
         }
     }
     best
-}
-
-fn paint_toast(ui: &egui::Ui, free: Rect, text: String, error: bool, computing: bool) -> Option<Rect> {
-    let lead = if computing { ToastLead::Spinner } else { ToastLead::Dot(error) };
-    paint_toast_with(ui, free, text, lead, &[]).map(|(rect, _, _)| rect)
-}
-
-/// [`paint_toast_ext`] with no close (×), countdown, hover texts or card click: the card, which
-/// button was clicked, if any, and where each button is.
-fn paint_toast_with(
-    ui: &egui::Ui,
-    free: Rect,
-    text: String,
-    lead: ToastLead,
-    actions: &[(&str, ToastKind)],
-) -> Option<(Rect, Option<usize>, Vec<Rect>)> {
-    paint_toast_ext(ui, free, text, lead, actions, ToastExtras::default()).map(|toast| (toast.rect, toast.clicked, toast.buttons))
-}
-
-/// The one toast painter: the kit's toast ([`crate::ui_kit::toast::show`]) in `free`, where
-/// Preferences › Interface › Notices places it ([`ToastPlace`]). With no actions and no extras the
-/// card is exactly the status and computing toast it always was. The buttons and the × are not
-/// live while an issue report holds CAD input.
-pub(crate) fn paint_toast_ext(
-    ui: &egui::Ui,
-    free: Rect,
-    text: String,
-    lead: ToastLead,
-    actions: &[(&str, ToastKind)],
-    extras: ToastExtras<'_>,
-) -> Option<ToastShown> {
-    let place = match ToastPlace::current(ui.ctx()) {
-        ToastPlace::Corner => crate::ui_kit::toast::Place::Corner,
-        ToastPlace::Centre => crate::ui_kit::toast::Place::Centre,
-    };
-    crate::ui_kit::toast::show(ui, free, place, text, lead, actions, extras)
 }
 
 /// A click on a joint's glyph: the joint becomes the pick, as its Browser row would (Ctrl/Cmd

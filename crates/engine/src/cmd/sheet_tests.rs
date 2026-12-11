@@ -649,6 +649,24 @@ fn a_refused_rule_names_the_value_at_fault() {
     assert!(e.contains("the bend radius must be more than 0") && !e.contains("negative"), "{e}");
 }
 
+/// A feature that names the built-in steel rule is built of steel, 2.5 mm thick, in a design that
+/// has rules of its own too, whichever of them is active. An 80 x 50 base flange is then
+/// 80 · 50 · 2.5 = 10000 mm³; at the design's 1 mm rule it would be 4000 mm³.
+#[test]
+fn a_feature_naming_the_built_in_steel_rule_is_steel_beside_the_designs_own_rules() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "1 mm", "active": true}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let steel = solidcraft_doc::sheet::SheetRule::steel().name;
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "rule": steel}));
+    assert!(rel(volume(&mut s), 10000.0) < 1e-9, "{}", volume(&mut s));
+    // Another rule made active changes nothing for it.
+    run(&mut s, "sheet.manage_rules", json!({"name": "Mid", "thickness": "2 mm", "active": true}));
+    assert!(rel(volume(&mut s), 10000.0) < 1e-9, "{}", volume(&mut s));
+}
+
 /// A rule made from the standard library (#18304) takes the gauge's thickness and keeps its own
 /// working radius; its K-factor is the bend model's estimate at that R/T, said so in the reply.
 /// An edge flange's flat is then the closed form: the base and the leg, each short of the outer
@@ -13910,4 +13928,32 @@ fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_
             run(&mut s, "sheet.refold", json!({}));
         }
     }
+}
+
+/// Redefining an unfold that named no body with its one sheet named keeps the fixed point.
+#[test]
+fn redefining_unfold_with_its_own_sheet_named_keeps_the_fixed_point() {
+    let mut s = Session::default();
+    hat(&mut s);
+    run(&mut s, "sheet.unfold", json!({"fixed": [0, 0, 57.5], "name": "Flat"}));
+    let before = bbox(&mut s);
+    run(&mut s, "timeline.redefine", json!({"feature": "Flat", "command": "sheet.unfold", "params": {"body": "Hat"}}));
+    assert_eq!(bbox(&mut s), before);
+}
+
+/// With the history marker before an unfold that named no body, the one body left in the model
+/// need not be the one it unfolded: its fixed point is not carried over to it.
+#[test]
+fn redefining_a_rolled_back_unfold_does_not_move_its_fixed_point_to_another_sheet() {
+    let mut s = Session::default();
+    hat(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [200, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Other"}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [20, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Other", "curves": ["l1", "l2"], "distance": "40 mm", "body_name": "Ell"}));
+    run(&mut s, "sheet.unfold", json!({"fixed": [200, 0, 0], "name": "Flat"}));
+    // Back to before the second flange: only the hat is left.
+    let second = s.doc.features.len() - 2;
+    run(&mut s, "timeline.roll_to", json!({"position": second}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Flat", "command": "sheet.unfold", "params": {"body": "Hat"}}));
 }
