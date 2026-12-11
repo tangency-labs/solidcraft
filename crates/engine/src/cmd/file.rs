@@ -5008,10 +5008,19 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
                     modelled += 1;
                 } else {
                     // Put the thread back, so the file holds the features as the design builds them.
-                    let back = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}}));
-                    let note = if back.is_ok() { "" } else { "; putting it back failed too" };
+                    // If it cannot be put back, the copy no longer holds what the design builds: stop
+                    // before anything is written, rather than write a file the warning would misdescribe.
+                    if let Err(e) = copy.execute("timeline.edit", &json!({"feature": id, "set": {"modeled": false}})) {
+                        return Err(bad(
+                            cmd,
+                            format!(
+                                "{name} could not be put back as a cosmetic thread after modelling it made {} fail ({e}); no file was written",
+                                broken.join(", ")
+                            ),
+                        ));
+                    }
                     warnings.push(Value::String(format!(
-                        "{name} stays a cosmetic thread in the file: modelling it made {} fail{note}",
+                        "{name} stays a cosmetic thread in the file: modelling it made {} fail",
                         broken.join(", ")
                     )));
                 }
@@ -5025,6 +5034,8 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     // The copy stamps its STEP bytes in memory with the design's stamp and writes the destination
     // once, as a plain stamped export does: no other file is made, read back or removed.
     copy.stamp_as = stamp;
+    // The file shows the poses a previewed motion shows, as a plain export does (`scratch` drops them).
+    copy.pending_poses = s.pending_poses.clone();
     let mut out = export(&mut copy, &rest)?;
     if let Some(m) = out.as_object_mut() {
         m.insert("modelled_threads".into(), json!(modelled));
@@ -5670,7 +5681,7 @@ fn robot_options(s: &Session, cmd: &str, p: &Value) -> Result<solidcraft_io::urd
         Some(_) => return Err(bad(cmd, "`expand_linked` must be true or false")),
     };
     let loader = std::sync::Arc::new(super::component_link::robot_links::RobotDesigns { validation: s.validation() });
-    Ok(RobotOptions { pose, expand: expand.then(|| LinkedExpansion { loader, file: s.path.clone() }) })
+    Ok(RobotOptions { pose, expand: expand.then(|| LinkedExpansion { loader, file: s.path.clone().or_else(|| s.source_path.clone()) }) })
 }
 
 /// The URDF or MJCF export report a reply carries: only when the call gave `expand_linked` or
