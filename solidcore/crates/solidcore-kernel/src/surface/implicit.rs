@@ -185,6 +185,45 @@ impl BPoly {
 ///
 /// `SM_ERR` without NURB data; those of the Bézier decomposition.
 pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
+    every_patch_on(form, a)
+}
+
+/// Not upstream (#30689): whether `form` lies on the conic section `c`, as [`lies_on`] proves it
+/// lies on an analytic surface: every Bernstein coefficient of `c`'s equation on every Bézier
+/// patch within the rounding of computing it.
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data; those of the Bézier decomposition.
+pub fn lies_on_conic(form: &BSplineSurface, c: &ConicSection) -> Result<bool> {
+    every_patch_on(form, c)
+}
+
+/// An equation a Bézier patch's points are checked against: its residual on a patch of degrees
+/// `p`, `q` with control points `points` (row by row, homogeneous where rational).
+trait PatchEquation {
+    fn residual<'a>(
+        &self,
+        p: usize,
+        q: usize,
+        points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    ) -> Residual;
+}
+
+impl PatchEquation for Implicit {
+    fn residual<'a>(
+        &self,
+        p: usize,
+        q: usize,
+        points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    ) -> Residual {
+        bezier_residual(p, q, points, self)
+    }
+}
+
+/// [`lies_on`] and [`lies_on_conic`]: every Bézier patch of `form`'s residual of `e` within its
+/// rounding.
+fn every_patch_on(form: &BSplineSurface, e: &impl PatchEquation) -> Result<bool> {
     let nurb = form.gw_nurb().ok_or_else(|| {
         Failure::new(OP, SurfaceFailure::NoNurb)
             .with_status(SM_ERR)
@@ -193,12 +232,195 @@ pub fn lies_on(form: &BSplineSurface, a: &Implicit) -> Result<bool> {
     for row in decompose_to_bez(nurb)? {
         for patch in row {
             let (p, q) = patch.degrees();
-            if !bezier_on(p, q, patch.rows().flatten(), a) {
+            if !e.residual(p, q, patch.rows().flatten()).within() {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+/// Not upstream (#30689): the section of a fillet of two distances, the rational quadratic
+/// through its feet, tangent there to the faces, its middle control point where the tangents
+/// meet and its middle weight `w` (Piegl and Tiller, The NURBS Book, 1997, §7.2). In the
+/// section's plane the barycentric coordinates `t` of its control triangle (foot, corner, foot)
+/// meet `t_1^2 = 4 w^2 t_0 t_2` on it, a conic of the triangle's plane.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConicSection {
+    /// Between two planes, swept along the line they meet in: `t_i = forms[i] . X + offsets[i]`
+    /// with `X` from `origin` (each form square to the line).
+    Sweep {
+        /// The triangle's corner.
+        origin: Vec3,
+        /// Each barycentric coordinate's gradient.
+        forms: [Vec3; 3],
+        /// Each barycentric coordinate at `origin`.
+        offsets: [f64; 3],
+        /// The middle weight `w`.
+        weight: f64,
+    },
+    /// Turned about the unit `axis` through `origin`: in the half-plane of `rho` (from the
+    /// axis) and `z` (along it from `origin`), `t_i = a_i rho + b_i z + c_i` (`forms[i] = [a_i,
+    /// b_i, c_i]`). Writing `t_1^2 - 4 w^2 t_0 t_2 = G + rho H` with `G`, `H` polynomial in
+    /// `X`, the surface is `G^2 = rho^2 H^2` (`rho^2 = |X|^2 - (X . axis)^2`), the conic and its
+    /// mirror image across the axis, as the torus's equation holds both its circles.
+    Turn {
+        /// A point of the axis, where `z` is 0.
+        origin: Vec3,
+        /// The unit axis.
+        axis: Vec3,
+        /// Each barycentric coordinate's `[a, b, c]`.
+        forms: [[f64; 3]; 3],
+        /// The middle weight `w`.
+        weight: f64,
+    },
+}
+
+impl ConicSection {
+    /// A first-order estimate of how far `x` is from the surface, `|F| / |grad F|` of the
+    /// section's equation in its plane: exact to first order near the surface and 0 on it (the
+    /// distance to a conic needs a quartic's roots).
+    #[must_use]
+    pub fn distance(&self, x: Vec3) -> f64 {
+        let (t, g, weight) = match *self {
+            Self::Sweep {
+                origin,
+                forms,
+                offsets,
+                weight,
+            } => {
+                let v = x - origin;
+                let ([f0, f1, f2], [o0, o1, o2]) = (forms, offsets);
+                (
+                    [f0.dot(v) + o0, f1.dot(v) + o1, f2.dot(v) + o2],
+                    forms,
+                    weight,
+                )
+            }
+            Self::Turn {
+                origin,
+                axis,
+                forms,
+                weight,
+            } => {
+                let v = x - origin;
+                let z = v.dot(axis);
+                let rho = (v - axis * z).length();
+                (
+                    forms.map(|[a, b, c]| a * rho + b * z + c),
+                    forms.map(|[a, b, _]| Vec3::new(a, b, 0.0)),
+                    weight,
+                )
+            }
+        };
+        let k = 4.0 * weight * weight;
+        let ([t0, t1, t2], [g0, g1, g2]) = (t, g);
+        let f = t1 * t1 - k * t0 * t2;
+        let grad = (g1 * (2.0 * t1) - (g0 * t2 + g2 * t0) * k).length();
+        if grad > 0.0 {
+            f.abs() / grad
+        } else {
+            f.abs()
+        }
+    }
+}
+
+impl PatchEquation for ConicSection {
+    /// The section's equation on the patch, its terms' sizes as the cone's and the torus's in
+    /// [`bezier_residual`]: each factor bounded by the patch's coordinates (`size`), one of each
+    /// product by their absolute size (`absolute`), a form's length taken as its components' sum.
+    fn residual<'a>(
+        &self,
+        p: usize,
+        q: usize,
+        points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    ) -> Residual {
+        let origin = match *self {
+            Self::Sweep { origin, .. } | Self::Turn { origin, .. } => origin,
+        };
+        let Moved {
+            xs,
+            ws,
+            size,
+            absolute,
+            wmax,
+        } = moved(p, q, points, origin);
+        let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
+        let (f, scale, degree) = match *self {
+            Self::Sweep {
+                forms,
+                offsets,
+                weight,
+                ..
+            } => {
+                let k = 4.0 * weight * weight;
+                let ([f0, f1, f2], [o0, o1, o2]) = (forms, offsets);
+                let t = |v: Vec3, o: f64| dot(v).combine(1.0, &ws, o);
+                let (t0, t1, t2) = (t(f0, o0), t(f1, o1), t(f2, o2));
+                let f = t1.mul(&t1).combine(1.0, &t0.mul(&t2), -k);
+                let m = |v: Vec3, o: f64, at: f64| {
+                    (v.x.abs() + v.y.abs() + v.z.abs()) * at + o.abs() * wmax
+                };
+                let scale = m(f1, o1, size) * m(f1, o1, absolute)
+                    + k * (m(f0, o0, size) * m(f2, o2, absolute)
+                        + m(f0, o0, absolute) * m(f2, o2, size));
+                (f, scale, 2)
+            }
+            Self::Turn {
+                axis,
+                forms,
+                weight,
+                ..
+            } => {
+                let k = 4.0 * weight * weight;
+                let along = dot(axis);
+                let norm2 = xs[0]
+                    .mul(&xs[0])
+                    .combine(1.0, &xs[1].mul(&xs[1]), 1.0)
+                    .combine(1.0, &xs[2].mul(&xs[2]), 1.0);
+                let rho2 = norm2.combine(1.0, &along.mul(&along), -1.0);
+                let [[a0, b0, c0], [a1, b1, c1], [a2, b2, c2]] = forms;
+                // t_i = a_i rho + M_i, M_i = b_i z + c_i W
+                let (m0, m1, m2) = (
+                    along.combine(b0, &ws, c0),
+                    along.combine(b1, &ws, c1),
+                    along.combine(b2, &ws, c2),
+                );
+                let g = rho2
+                    .combine(a1 * a1 - k * a0 * a2, &m1.mul(&m1), 1.0)
+                    .combine(1.0, &m0.mul(&m2), -k);
+                let h = m1
+                    .combine(2.0 * a1, &m2, -k * a0)
+                    .combine(1.0, &m0, -k * a2);
+                let f = g.mul(&g).combine(1.0, &rho2.mul(&h.mul(&h)), -1.0);
+                // rho^2 <= |X|^2 <= 3 size^2
+                let (r2, r2a) = (3.0 * size * size, 3.0 * size * absolute);
+                let mm = |b: f64, c: f64, at: f64| b.abs() * at + c.abs() * wmax;
+                let (n0, n1, n2) = (mm(b0, c0, size), mm(b1, c1, size), mm(b2, c2, size));
+                let (x0, x1, x2) = (
+                    mm(b0, c0, absolute),
+                    mm(b1, c1, absolute),
+                    mm(b2, c2, absolute),
+                );
+                let ka = a1 * a1 + k * (a0 * a2).abs();
+                let gm = ka * r2 + n1 * n1 + k * n0 * n2;
+                let gma = ka * r2a + n1 * x1 + k * (n0 * x2 + x0 * n2);
+                let hm = 2.0 * a1.abs() * n1 + k * (a0.abs() * n2 + a2.abs() * n0);
+                let hma = 2.0 * a1.abs() * x1 + k * (a0.abs() * x2 + a2.abs() * x0);
+                (f, gm * gma + r2 * hm * hma, 4)
+            }
+        };
+        let tol = gamma(4 * degree * (p + 1) * (q + 1) + 16) * scale;
+        let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
+        Residual {
+            coefficients: f.c,
+            tol,
+            degree,
+            absolute,
+            wmax,
+            least_weight,
+        }
+    }
 }
 
 /// Whether the rational curve `curve` lies on `a`, as [`lies_on`] checks it of a surface:
@@ -263,18 +485,24 @@ pub fn plane_of_net(form: &BSplineSurface) -> Result<Option<Implicit>> {
     Ok(lies_on(form, &plane)?.then_some(plane))
 }
 
-/// The [`Residual`] of `a`'s equation over the Bézier patch of degrees `(p, q)` with
-/// homogeneous points `points` (row by row).
-fn bezier_residual<'a>(
+/// A Bezier patch's control points `points` moved to `origin` in homogeneous coordinates
+/// (`X W = H - O W`), as [`bezier_residual`] and the conic sections' residual read them, with
+/// their sizes: the largest coordinate (`size`), the largest absolute homogeneous term of the
+/// move (`absolute`, `|H| + |O| W`, at least `size`) and the largest weight.
+struct Moved {
+    xs: [BPoly; 3],
+    ws: BPoly,
+    size: f64,
+    absolute: f64,
+    wmax: f64,
+}
+
+fn moved<'a>(
     p: usize,
     q: usize,
     points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
-    a: &Implicit,
-) -> Residual {
-    let origin = match *a {
-        Implicit::Plane { origin, .. } | Implicit::Cone { origin, .. } => origin,
-        Implicit::Sphere { centre, .. } | Implicit::Torus { centre, .. } => centre,
-    };
+    origin: Vec3,
+) -> Moved {
     let mut x = [Vec::new(), Vec::new(), Vec::new()];
     let mut w = Vec::new();
     // the largest absolute homogeneous term of the move to O, `|H| + |O| W`: the
@@ -300,6 +528,34 @@ fn bezier_residual<'a>(
     let size = xs.iter().map(BPoly::max_abs).fold(0.0_f64, f64::max);
     let absolute = absolute.max(size);
     let wmax = ws.max_abs();
+    Moved {
+        xs,
+        ws,
+        size,
+        absolute,
+        wmax,
+    }
+}
+
+/// The [`Residual`] of `a`'s equation over the Bézier patch of degrees `(p, q)` with
+/// homogeneous points `points` (row by row).
+fn bezier_residual<'a>(
+    p: usize,
+    q: usize,
+    points: impl Iterator<Item = &'a crate::nurbs::math::CPoint>,
+    a: &Implicit,
+) -> Residual {
+    let origin = match *a {
+        Implicit::Plane { origin, .. } | Implicit::Cone { origin, .. } => origin,
+        Implicit::Sphere { centre, .. } | Implicit::Torus { centre, .. } => centre,
+    };
+    let Moved {
+        xs,
+        ws,
+        size,
+        absolute,
+        wmax,
+    } = moved(p, q, points, origin);
     let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
     let norm2 = || {
         xs[0]
@@ -4361,6 +4617,134 @@ mod tests {
             axis: Vec3::Z,
             radius,
             tan_angle,
+        }
+    }
+
+    /// The barycentric coordinates' `[a, b, c]` (`t = a x + b y + c`) of the triangle `p0`,
+    /// `p1`, `p2` in a plane, derived here on their own from the areas, for the conic tests.
+    fn barycentric(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2]) -> [[f64; 3]; 3] {
+        let area = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+            (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+        };
+        let whole = area(p0, p1, p2);
+        // t_i is the area of the triangle with p_i replaced by the point, over the whole
+        let form = |b: [f64; 2], c: [f64; 2]| {
+            [
+                (b[1] - c[1]) / whole,
+                (c[0] - b[0]) / whole,
+                (b[0] * c[1] - c[0] * b[1]) / whole,
+            ]
+        };
+        [form(p1, p2), form(p2, p0), form(p0, p1)]
+    }
+
+    /// (#30689) A two-distance fillet's section between two planes, the rational quadratic
+    /// from foot (3, 0) to foot 2 (cos 110°, sin 110°) with its middle point at the edge and
+    /// middle weight sin(110° / 2), swept 5 along z (also 150 off the origin): it lies on
+    /// [`ConicSection::Sweep`] of that triangle and weight, and not on the one of a weight
+    /// 1 % larger (a different conic through the same feet with the same tangents) nor of
+    /// a foot moved by 1e-6.
+    #[test]
+    fn a_swept_conic_section_lies_on_its_conic_sweep_only() {
+        let wedge = 110.0_f64.to_radians();
+        let w = det::sin(0.5 * wedge);
+        for shift in [Vec3::ZERO, Vec3::new(150.0, -150.0, 40.0)] {
+            let f0 = [3.0, 0.0];
+            let f2 = [2.0 * det::cos(wedge), 2.0 * det::sin(wedge)];
+            let at = |p: [f64; 2], z: f64| Point3::new(p[0] + shift.x, p[1] + shift.y, z + shift.z);
+            let points: Vec<Point3> = [f0, [0.0, 0.0], f2]
+                .iter()
+                .flat_map(|&p| [at(p, 0.0), at(p, 5.0)])
+                .collect();
+            let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 1,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[2, 2],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&[1.0, 1.0, w, w, 1.0, 1.0]),
+                uv_domain: None,
+            })
+            .unwrap();
+            let sweep = |f0: [f64; 2], weight: f64| {
+                let [t0, t1, t2] = barycentric(f0, [0.0, 0.0], f2);
+                ConicSection::Sweep {
+                    origin: Vec3::new(shift.x, shift.y, shift.z),
+                    forms: [t0, t1, t2].map(|[a, b, _]| Vec3::new(a, b, 0.0)),
+                    offsets: [t0[2], t1[2], t2[2]],
+                    weight,
+                }
+            };
+            assert!(
+                lies_on_conic(&net, &sweep(f0, w)).unwrap(),
+                "shift {shift:?}"
+            );
+            assert!(
+                !lies_on_conic(&net, &sweep(f0, w * 1.01)).unwrap(),
+                "shift {shift:?}: weight 1 % off"
+            );
+            assert!(
+                !lies_on_conic(&net, &sweep([3.0 + 1e-6, 0.0], w)).unwrap(),
+                "shift {shift:?}: foot 1e-6 off"
+            );
+        }
+    }
+
+    /// (#30689) A two-distance fillet round a cylinder's foot on a plane, turned a quarter
+    /// about the cylinder's axis: in the half-plane of (rho, z) the rational quadratic from
+    /// the plane's foot (6, 0) to the cylinder's (4, 1), its middle point the edge (4, 0) and
+    /// its middle weight sin(90° / 2), turned by the exact quarter circle (weights 1, √½, 1,
+    /// so the net's weights are the products). It lies on [`ConicSection::Turn`] of that
+    /// triangle and weight, about an axis through (0, 0, 2) or (150, 150, 2), and not on
+    /// the one of a weight 1 % larger.
+    #[test]
+    fn a_turned_conic_section_lies_on_its_conic_turn_only() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (feet, corner) = ([[6.0, 0.0], [4.0, 1.0]], [4.0, 0.0]);
+        let quarter = [([1.0, 0.0], 1.0), ([1.0, 1.0], w), ([0.0, 1.0], 1.0)];
+        for centre in [Vec3::new(0.0, 0.0, 2.0), Vec3::new(150.0, 150.0, 2.0)] {
+            let section = [(feet[0], 1.0), (corner, w), (feet[1], 1.0)];
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
+            for &([rho, z], ws) in &section {
+                for &([cx, cy], wc) in &quarter {
+                    points.push(Point3::new(
+                        centre.x + rho * cx,
+                        centre.y + rho * cy,
+                        centre.z + z,
+                    ));
+                    weights.push(ws * wc);
+                }
+            }
+            let net = BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                u_degree: 2,
+                v_degree: 2,
+                control_points: &points,
+                form: BSplineSurfaceForm::Unspecified,
+                u_multiplicities: &[3, 3],
+                v_multiplicities: &[3, 3],
+                u_knots: &[0.0, 1.0],
+                v_knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(&weights),
+                uv_domain: None,
+            })
+            .unwrap();
+            let turn = |weight: f64| ConicSection::Turn {
+                origin: centre,
+                axis: Vec3::Z,
+                forms: barycentric(feet[0], corner, feet[1]),
+                weight,
+            };
+            assert!(lies_on_conic(&net, &turn(w)).unwrap(), "centre {centre:?}");
+            assert!(
+                !lies_on_conic(&net, &turn(w * 1.01)).unwrap(),
+                "centre {centre:?}: weight 1 % off"
+            );
         }
     }
 
