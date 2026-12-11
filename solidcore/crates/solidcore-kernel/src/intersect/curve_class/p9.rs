@@ -942,7 +942,17 @@ impl<O: ClassObject> CurveClassification<O> {
         }
         // A seam the other face's surface provably misses is not met, whatever the curve's
         // stated tolerance; its material ends keep the tolerant rule (a seam with no material
-        // ends has none to check, so that part holds vacuously).
+        // ends has none to check, so that part holds vacuously). Where the curve's reach
+        // across itself is proved, the surfaces cross at a proved angle and the intersector
+        // keeps the curve off the seam to rounding (#25023), so the surface need only clear
+        // the seam to rounding. Where it is not (the surfaces are tangent or nearly so along
+        // the curve) the curve may lie anywhere within `tolerance` across itself, so the
+        // surface must clear the seam by more than that: two equal holes whose axes miss by
+        // 1e-7 have the one's seam that close to the other's wall, and the curve meets it.
+        let clearance = match reach {
+            SourceReach::Across(r) if r.is_finite() => 0.0,
+            _ => tolerance,
+        };
         if let (true, Some(ends)) = (ordinary, edge.seam) {
             if let (Some((support, foreign_zone)), Some(source_zone)) = (
                 self.native_foreign_support(),
@@ -957,7 +967,13 @@ impl<O: ClassObject> CurveClassification<O> {
                     )
                 });
                 if ends_outside
-                    && NativeSupport::clear_of_surface(k, target, &edge.interval, support)?
+                    && NativeSupport::clear_of_surface(
+                        k,
+                        target,
+                        &edge.interval,
+                        support,
+                        clearance,
+                    )?
                 {
                     return Ok((Vec::new(), tolerance));
                 }

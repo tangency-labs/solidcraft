@@ -211,9 +211,10 @@ impl<'a> NativeSupport<'a> {
             && distance.mig() > coincidence_reach_3d(k, zone, surface_zone, size)
     }
 
-    /// Proves that `curve` over `interval` has no point within the rounding of copies of a
-    /// foreign plane, sphere or cylinder, by halving the interval until each piece's hull
-    /// clears the surface; unsupported curves and surfaces and exhausted work prove nothing.
+    /// Proves that `curve` over `interval` has no point within `clearance` plus the rounding
+    /// of copies of a foreign plane, sphere or cylinder, by halving the interval until each
+    /// piece's hull clears the surface by that much; unsupported curves and surfaces, a
+    /// negative or unknown `clearance` and exhausted work prove nothing.
     ///
     /// # Errors
     /// The kernel's cancellation.
@@ -222,10 +223,14 @@ impl<'a> NativeSupport<'a> {
         curve: &Curve,
         interval: &Extent1d,
         support: &AnalyticSupport,
+        clearance: f64,
     ) -> Result<bool> {
         let Some((origin, radius, axis)) = frame(support) else {
             return Ok(false);
         };
+        if !(clearance.is_finite() && clearance >= 0.0) {
+            return Ok(false);
+        }
         let plane = matches!(support, AnalyticSupport::Plane { .. });
         let cylinder = matches!(support, AnalyticSupport::Cylinder { .. });
         let [ox, oy, oz] = xyz(origin);
@@ -269,7 +274,7 @@ impl<'a> NativeSupport<'a> {
                 .fold(0.0_f64, |m, (p, e)| m.max(p.max_dimension() + e))
                 .max(origin.max_dimension())
                 + radius;
-            let margin = zone_reach_3d(0.0, size);
+            let margin = round_up(zone_reach_3d(0.0, size) + clearance);
             if !margin.is_finite() {
                 return Ok(false);
             }
@@ -496,7 +501,7 @@ mod tests {
         let (arc, interval) = upper_half(&k);
         let x = 37.988_123_118_605_57;
         let clear = |y: f64| {
-            NativeSupport::clear_of_surface(&k, &arc, &interval, &cylinder_at(x, y)).unwrap()
+            NativeSupport::clear_of_surface(&k, &arc, &interval, &cylinder_at(x, y), 0.0).unwrap()
         };
         assert!(clear(0.950_001_013_507_406_8));
         assert!(!clear(0.95));
@@ -514,7 +519,24 @@ mod tests {
     fn clear_of(support: &AnalyticSupport) -> bool {
         let k = Kernel::default();
         let (arc, interval) = upper_half(&k);
-        NativeSupport::clear_of_surface(&k, &arc, &interval, support).unwrap()
+        NativeSupport::clear_of_surface(&k, &arc, &interval, support, 0.0).unwrap()
+    }
+
+    /// An arc a micron clear of a cylinder is not clear of it once it must clear it by more
+    /// than that: by an intersection curve's tolerance where its reach is not proved.
+    #[test]
+    fn an_arc_a_micron_clear_of_a_cylinder_is_not_clear_by_a_tolerance() {
+        let k = Kernel::default();
+        let (arc, interval) = upper_half(&k);
+        let cylinder = cylinder_at(37.988_123_118_605_57, 0.950_001_013_507_406_8);
+        let clear =
+            |by: f64| NativeSupport::clear_of_surface(&k, &arc, &interval, &cylinder, by).unwrap();
+        assert!(clear(0.0));
+        assert!(clear(5e-7));
+        assert!(!clear(2e-6));
+        assert!(!clear(2e-5));
+        assert!(!clear(-1.0));
+        assert!(!clear(f64::NAN));
     }
 
     #[test]
