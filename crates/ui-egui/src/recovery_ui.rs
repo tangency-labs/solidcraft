@@ -310,7 +310,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
         return unkept;
     };
+    // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
+    // is kept, as when its tab is closed (#15111). A restart the app forces keeps it.
+    let quit = app.quit_requested;
+    let looked_at = |session: &Session| quit && session.unchanged_import();
     for slot in app.docs.background_mut() {
+        if looked_at(&slot.session) {
+            if let Some(saver) = slot.autosave.take() {
+                saver.discard();
+            }
+            continue;
+        }
         if let Err(e) = save_slot(&a.dir, &mut slot.autosave, &slot.session, true, None) {
             lost(&slot.session, e.to_string());
         }
@@ -318,11 +328,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
             saver.close(&slot.session);
         }
     }
-    if let Err(e) = a.save(&app.session) {
-        lost(&app.session, e.to_string());
-    }
-    if let Some(saver) = a.active.take() {
-        saver.close(&app.session);
+    if looked_at(&app.session) {
+        if let Some(saver) = a.active.take() {
+            saver.discard();
+        }
+    } else {
+        if let Err(e) = a.save(&app.session) {
+            lost(&app.session, e.to_string());
+        }
+        if let Some(saver) = a.active.take() {
+            saver.close(&app.session);
+        }
     }
     if a.keep_current {
         // The writer removes the record after anything it still had to write, so nothing brings it
@@ -1177,6 +1193,39 @@ mod tests {
         assert_eq!(entries(&dir).len(), 2, "changed preferences apply to every tab");
         drop(app);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An opened STEP file only looked at: quit asks nothing about it, so no copy of it is left
+    /// to offer, as when its tab is closed. A shutdown without a quit keeps it, and a Form on it
+    /// is work to ask about.
+    #[test]
+    fn quitting_with_an_unchanged_import_open_leaves_nothing_to_recover() {
+        let step = std::env::temp_dir().join(format!("solidcraft-recovery-import-{}.step", std::process::id()));
+        let mut maker = solidcraft_engine_app::session();
+        maker.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        maker.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
+        for quit in [false, true] {
+            let (mut app, dir) = app(if quit { "import-quit" } else { "import-shutdown" }, Duration::ZERO);
+            app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+            tick_and_wait(&mut app);
+            assert_eq!(entries(&dir).len(), 1, "a crash now brings the import back");
+            if quit {
+                documents::request_quit(&mut app);
+                assert!(app.quit_requested, "nothing to ask about");
+            }
+            assert_eq!(close(&mut app), Vec::<String>::new());
+            assert_eq!(recovery::orphans(&dir).len(), usize::from(!quit));
+            fs::remove_dir_all(dir).unwrap();
+        }
+
+        let (mut app, dir) = app("import-form", Duration::ZERO);
+        app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
+        app.run("form.prototype.create", json!({"size": 10, "segments": [1, 1, 1], "levels": 1})).unwrap();
+        documents::request_quit(&mut app);
+        assert!(!app.quit_requested && app.docs.closing == Some(0), "the Form is asked about");
+        close(&mut app);
+        fs::remove_dir_all(dir).unwrap();
+        fs::remove_file(step).unwrap();
     }
 
     #[test]
