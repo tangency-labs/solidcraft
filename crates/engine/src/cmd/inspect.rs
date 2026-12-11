@@ -531,6 +531,17 @@ fn sketch_json(s: &Session, world: &solidcraft_doc::ModelState, id: u64) -> Opti
                     end_at: at(b),
                     radius: sk.radius(i),
                 },
+                CurveKind::EllipticalArc { c: cc, m, r, a, b } => CurveShape::EllipticalArc {
+                    center: pid(cc),
+                    major: pid(m),
+                    start: pid(a),
+                    end: pid(b),
+                    center_at: at(cc),
+                    major_at: at(m),
+                    start_at: at(a),
+                    end_at: at(b),
+                    minor_radius: r,
+                },
                 CurveKind::Ellipse { c: cc, m, r } => {
                     CurveShape::Ellipse { center: pid(cc), major: pid(m), center_at: at(cc), major_at: at(m), minor_radius: r }
                 }

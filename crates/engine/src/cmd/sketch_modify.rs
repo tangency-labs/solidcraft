@@ -1815,6 +1815,11 @@ fn line_aim(sk: &Sketch, ci: usize, at: Vec2) -> Result<Option<LineAim>> {
 /// is not a line to extend, when it is an infinite line, or when the extension has nowhere to go
 /// (the end is connected to a line running on from it).
 pub fn extend_preview(sk: &solidcraft_sketch::Sketch, ci: usize, hover_pos: Vec2) -> Option<Vec2> {
+    if matches!(sk.curves.get(ci)?.kind, CurveKind::EllipticalArc { .. }) {
+        let mut grown = sk.clone();
+        let id = super::sketch_freeform::extend_ellipse(&mut grown, ci, hover_pos, "sketch.extend").ok()?;
+        return grown.point(grown.point_index(&id)?);
+    }
     line_aim(sk, ci, hover_pos).ok().flatten().map(|aim| aim.hit)
 }
 
@@ -1826,7 +1831,9 @@ pub fn extend_end_at(sk: &Sketch, ci: usize, at: Vec2) -> Option<bool> {
     if let Some(at_b) = super::sketch_extend_freeform::spline_end_at(sk, ci, at).or_else(|| super::sketch_extend_freeform::conic_end_at(sk, ci, at)) {
         return Some(at_b);
     }
-    let (CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. }) = sk.curves.get(ci)?.kind else { return None };
+    let (CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } | CurveKind::EllipticalArc { a, b, .. }) = sk.curves.get(ci)?.kind else {
+        return None;
+    };
     let (qa, qb) = (sk.point(a)?, sk.point(b)?);
     Some(at.dist(qb) <= at.dist(qa))
 }
@@ -2121,6 +2128,16 @@ fn grow_arc(sk: &mut Sketch, ci: usize, aim: ArcAim) -> Result<String> {
 /// show before the click: the new arc as points, the growing end first. `None` when the arc cannot
 /// grow (it is already a whole circle).
 pub fn extend_arc_preview(sk: &solidcraft_sketch::Sketch, ci: usize, hover_pos: Vec2) -> Option<Vec<Vec2>> {
+    if let CurveKind::EllipticalArc { c, m, r, a, b } = sk.curves.get(ci)?.kind {
+        let at_end = extend_end_at(sk, ci, hover_pos)?;
+        let mut grown = sk.clone();
+        let stop = super::sketch_freeform::extend_ellipse(&mut grown, ci, hover_pos, "sketch.extend").ok()?;
+        let hit = grown.point(grown.point_index(&stop)?)?;
+        let (center, major) = (sk.point(c)?, sk.point(m)?);
+        let (start, end) = if at_end { (sk.point(b)?, hit) } else { (hit, sk.point(a)?) };
+        let interval = cad_geom::sketch::ellipse_interval(center, major, r, start, end)?;
+        return Some(cad_geom::sketch::ellipse_spans(center, major, r, interval).iter().flat_map(|s| s.polyline(1e-3)).collect());
+    }
     let aim = arc_aim(sk, ci, hover_pos, "sketch.extend").ok().flatten()?;
     Some(aim.points())
 }
@@ -2184,6 +2201,9 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         // a new arc when the end already carries geometry.
         if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Arc { .. })) {
             return extend_arc(sk, ci, at);
+        }
+        if matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::EllipticalArc { .. })) {
+            return super::sketch_freeform::extend_ellipse(sk, ci, at, cmd);
         }
         // The line grows past one end, out to the first geometry on the way, or the reach the
         // preview draws when nothing is in the way. A stop where the sketch already has a point
@@ -3244,7 +3264,7 @@ fn kind_name(c: &Curve) -> &'static str {
         CurveKind::Line { .. } => "a line",
         CurveKind::Arc { .. } => "an arc",
         CurveKind::Circle { .. } => "a circle",
-        CurveKind::Ellipse { .. } => "an ellipse",
+        CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "an ellipse",
         CurveKind::Conic { .. } => "a conic",
         CurveKind::Spline { periodic: true, .. } => "a closed spline",
         CurveKind::Spline { control: true, .. } => "a control point spline",
@@ -5866,8 +5886,12 @@ fn copy_through(
         kind.map_points(&m);
         let helper_line = cu.spline_guide_owner().is_some();
         let (kind, prefix) = match cu.kind {
+            CurveKind::EllipticalArc { c, m: major, r, a, b } => {
+                let (a, b) = if flip { (m(b), m(a)) } else { (m(a), m(b)) };
+                (CurveKind::EllipticalArc { c: m(c), m: m(major), r: r * scale_r, a, b }, "e")
+            }
             CurveKind::Ellipse { r, .. } => {
-                if let CurveKind::Ellipse { r: slot, .. } = &mut kind {
+                if let (CurveKind::Ellipse { r: slot, .. } | CurveKind::EllipticalArc { r: slot, .. }) = &mut kind {
                     *slot = r * scale_r;
                 }
                 (kind, "e")
@@ -5966,7 +5990,10 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
         }
         // A circle's radius and an ellipse's minor radius are not points: Equal ties them (#24228).
         for (o, n) in cs.iter().zip(&made) {
-            if matches!(sk.curves.get(*o).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. })) {
+            if matches!(
+                sk.curves.get(*o).map(|c| &c.kind),
+                Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. })
+            ) {
                 cons.push(add_c(sk, ConstraintKind::Equal { a: *o, b: *n })?);
             }
         }
@@ -6034,7 +6061,9 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
         }
     }
     for c in cs {
-        if let Some(Curve { kind: CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, .. }) = sk.curves.get_mut(*c) {
+        if let Some(Curve { kind: CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }, .. }) =
+            sk.curves.get_mut(*c)
+        {
             *r *= k;
         }
     }
@@ -6520,7 +6549,7 @@ fn stretch_round_curves(sk: &mut Sketch, cs: &[usize], released: &mut Vec<Value>
                 }
             }
             // An ellipse stays one: its constraints keep their meaning.
-            CurveKind::Ellipse { c, m, r } => {
+            CurveKind::Ellipse { c, m, r } | CurveKind::EllipticalArc { c, m, r, .. } => {
                 let major = pos(sk, m) - pos(sk, c);
                 let len = major.len().max(1e-12);
                 ellipses.push((i, pos(sk, c), major, Vec2::new(-major.y, major.x) * (r / len)));
@@ -6552,7 +6581,7 @@ fn stretched_ellipse_axes(
 ) -> Result<Vec<(usize, f64, Vec<(usize, Vec2)>)>> {
     let mut out = Vec::with_capacity(ellipses.len());
     for &(i, o, u, v) in ellipses {
-        let Some(CurveKind::Ellipse { m, .. }) = sk.curves.get(i).map(|x| &x.kind) else { continue };
+        let Some(CurveKind::Ellipse { m, .. } | CurveKind::EllipticalArc { m, .. }) = sk.curves.get(i).map(|x| &x.kind) else { continue };
         let c = f(o);
         let axes = sk.ellipse_axis_lines(i);
         let minor_line = axes.and_then(|(_, minor)| minor);
@@ -6584,7 +6613,7 @@ fn stretched_ellipse_axes(
 /// [`stretched_ellipse_axes`] found.
 fn place_stretched_ellipses(sk: &mut Sketch, axes: Vec<(usize, f64, Vec<(usize, Vec2)>)>) {
     for (i, radius, at) in axes {
-        if let Some(CurveKind::Ellipse { r, .. }) = sk.curves.get_mut(i).map(|x| &mut x.kind) {
+        if let Some(CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }) = sk.curves.get_mut(i).map(|x| &mut x.kind) {
             *r = radius;
         }
         for (q, to) in at {
@@ -6616,7 +6645,7 @@ fn scale_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, curves:
                 // A circle's centre may move with another curve while its radius stays put.
                 && c.kind.indices().1.iter().all(|i| {
                     curves.contains(i)
-                        || !matches!(sk.curves.get(*i).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. }))
+                        || !matches!(sk.curves.get(*i).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }))
                 })
         })
         .map(|(i, _)| i)

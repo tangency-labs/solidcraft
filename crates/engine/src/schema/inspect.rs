@@ -1811,6 +1811,17 @@ pub enum CurveShape {
         end_at: Option<[f64; 2]>,
         radius: Option<f64>,
     },
+    EllipticalArc {
+        center: String,
+        major: String,
+        start: String,
+        end: String,
+        center_at: Option<[f64; 2]>,
+        major_at: Option<[f64; 2]>,
+        start_at: Option<[f64; 2]>,
+        end_at: Option<[f64; 2]>,
+        minor_radius: f64,
+    },
     Ellipse {
         center: String,
         /// The end of the major axis.

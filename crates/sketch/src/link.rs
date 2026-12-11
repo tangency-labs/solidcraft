@@ -949,9 +949,11 @@ impl CurveKind {
         let close = |x: f64, y: f64| (x - y).abs() <= SAME_TOL * (1.0 + x.abs().max(y.abs()));
         match (self, other) {
             (CurveKind::Line { .. }, CurveKind::Line { .. }) | (CurveKind::Arc { .. }, CurveKind::Arc { .. }) => true,
-            (CurveKind::Circle { r: a, .. }, CurveKind::Circle { r: b, .. }) | (CurveKind::Ellipse { r: a, .. }, CurveKind::Ellipse { r: b, .. }) => {
-                close(*a, *b)
-            }
+            (CurveKind::Circle { r: a, .. }, CurveKind::Circle { r: b, .. })
+            | (
+                CurveKind::Ellipse { r: a, .. } | CurveKind::EllipticalArc { r: a, .. },
+                CurveKind::Ellipse { r: b, .. } | CurveKind::EllipticalArc { r: b, .. },
+            ) => close(*a, *b),
             (CurveKind::Conic { rho: a, .. }, CurveKind::Conic { rho: b, .. }) => close(*a, *b),
             (
                 CurveKind::Spline { control: ca, degree: da, periodic: pa, nurbs: ka, .. },
@@ -1471,6 +1473,12 @@ impl Sketch {
             CurveKind::Circle { c, r } => LinkGeom::Circle(p(c)?, *r),
             CurveKind::Arc { c, a, b } => LinkGeom::Arc { c: p(c)?, a: p(a)?, b: p(b)? },
             CurveKind::Conic { a, b, apex, rho } => LinkGeom::Conic { a: p(a)?, apex: p(apex)?, b: p(b)?, rho: *rho },
+            CurveKind::EllipticalArc { c, m, r, a, b } => {
+                let (center, major) = (p(c)?, p(m)?);
+                let interval = cad_geom::sketch::ellipse_interval(center, major, *r, p(a)?, p(b)?)?;
+                let (pts, knots, weights) = cad_geom::sketch::ellipse_nurbs(center, major, *r, interval)?;
+                LinkGeom::Spline { pts, control: true, degree: 2, periodic: false, nurbs: Some(crate::Nurbs { knots, weights }) }
+            }
             CurveKind::Ellipse { c, m, r } => LinkGeom::Ellipse { c: p(c)?, major: p(m)?, minor: *r },
             CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => LinkGeom::Spline {
                 pts: pts.iter().map(p).collect::<Option<_>>()?,
@@ -1491,6 +1499,7 @@ impl Sketch {
             CurveKind::Circle { c, r } => (LCurve::Circle(0, *r), vec![p(c)?]),
             CurveKind::Arc { c, a, b } => (LCurve::Arc(0, 0, 0), vec![p(c)?, p(a)?, p(b)?]),
             CurveKind::Conic { a, b, apex, rho } => (LCurve::Conic(0, 0, 0, *rho), vec![p(a)?, p(b)?, p(apex)?]),
+            CurveKind::EllipticalArc { c, m, r, a, b } => (LCurve::Ellipse(0, 0, *r), vec![p(c)?, p(m)?, p(a)?, p(b)?]),
             CurveKind::Ellipse { c, m, r } => (LCurve::Ellipse(0, 0, *r), vec![p(c)?, p(m)?]),
             CurveKind::Spline { pts, control, degree, periodic, nurbs, .. } => {
                 (LCurve::Spline(0, 0, 0, 0, *control, *degree, *periodic, nurbs.clone()), pts.iter().map(p).collect::<Option<Vec<_>>>()?)
@@ -2456,7 +2465,9 @@ impl Sketch {
                         for (ci, c) in curves.iter().zip(&lay.curves) {
                             match (self.curves.get_mut(*ci).map(|c| &mut c.kind), c) {
                                 (Some(CurveKind::Circle { r, .. }), LCurve::Circle(_, value))
-                                | (Some(CurveKind::Ellipse { r, .. }), LCurve::Ellipse(.., value)) => *r = *value,
+                                | (Some(CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }), LCurve::Ellipse(.., value)) => {
+                                    *r = *value
+                                }
                                 (Some(CurveKind::Conic { rho, .. }), LCurve::Conic(.., value)) => *rho = *value,
                                 // A spline read again takes its fresh knots and weights, as its
                                 // points take their fresh places.
@@ -2550,7 +2561,9 @@ impl Sketch {
                     if let (Some(Curve { kind: CurveKind::Conic { rho, .. }, .. }), LCurve::Conic(.., value)) = (self.curves.get_mut(*ci), c) {
                         *rho = *value;
                     }
-                    if let (Some(Curve { kind: CurveKind::Ellipse { r, .. }, .. }), LCurve::Ellipse(.., value)) = (self.curves.get_mut(*ci), c) {
+                    if let (Some(Curve { kind: CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }, .. }), LCurve::Ellipse(.., value)) =
+                        (self.curves.get_mut(*ci), c)
+                    {
                         *r = *value;
                     }
                     if let (
@@ -2676,8 +2689,10 @@ impl Sketch {
                         {
                             *rho = *value;
                         }
-                        if let (Some(Curve { kind: CurveKind::Ellipse { r, .. }, .. }), Some(LCurve::Ellipse(.., value))) =
-                            (self.curves.get_mut(*ci), lay.curves.get(li))
+                        if let (
+                            Some(Curve { kind: CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }, .. }),
+                            Some(LCurve::Ellipse(.., value)),
+                        ) = (self.curves.get_mut(*ci), lay.curves.get(li))
                         {
                             *r = *value;
                         }
@@ -2748,7 +2763,11 @@ impl Sketch {
                 if let (LCurve::Conic(.., r), Some(Curve { kind: CurveKind::Conic { rho, .. }, .. })) = (c, self.curves.get_mut(*ci)) {
                     *rho = *r;
                 }
-                if let (LCurve::Ellipse(.., r), Some(Curve { kind: CurveKind::Ellipse { r: slot, .. }, .. })) = (c, self.curves.get_mut(*ci)) {
+                if let (
+                    LCurve::Ellipse(.., r),
+                    Some(Curve { kind: CurveKind::Ellipse { r: slot, .. } | CurveKind::EllipticalArc { r: slot, .. }, .. }),
+                ) = (c, self.curves.get_mut(*ci))
+                {
                     *slot = *r;
                 }
                 if let (LCurve::Spline(.., k), Some(Curve { kind: CurveKind::Spline { nurbs, .. }, .. })) = (c, self.curves.get_mut(*ci)) {
@@ -2880,9 +2899,11 @@ impl Sketch {
         for c in out.curves.iter_mut().filter(|c| !in_text(&c.link)) {
             let Some(d) = curves.get(c.id.as_str()) else { continue };
             match (&mut c.kind, &d.kind) {
-                (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
-                    *r = *s
-                }
+                (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. })
+                | (
+                    CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. },
+                    CurveKind::Ellipse { r: s, .. } | CurveKind::EllipticalArc { r: s, .. },
+                ) => *r = *s,
                 (CurveKind::Conic { rho, .. }, CurveKind::Conic { rho: s, .. }) => *rho = *s,
                 _ => {}
             }

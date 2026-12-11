@@ -1266,6 +1266,7 @@ fn sketch_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
             solidcraft_doc::sketch::CurveKind::Circle { .. }
                 | solidcraft_doc::sketch::CurveKind::Arc { .. }
                 | solidcraft_doc::sketch::CurveKind::Ellipse { .. }
+                | solidcraft_doc::sketch::CurveKind::EllipticalArc { .. }
         ) {
             return Err(bad(cmd, format!("sketch curve `{c}` is not a circle, arc or ellipse")));
         }

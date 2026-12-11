@@ -4254,7 +4254,7 @@ fn quantize(sk: &mut solidcraft_sketch::Sketch) {
         p.pos = Vec2::new(q(p.pos.x), q(p.pos.y));
     }
     for c in &mut sk.curves {
-        if let CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } = &mut c.kind {
+        if let CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } = &mut c.kind {
             *r = q(*r);
         }
     }
@@ -4544,9 +4544,11 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
     }
     for (c, d) in stored.curves.iter_mut().zip(&solved.curves) {
         match (&mut c.kind, &d.kind) {
-            (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. }) | (CurveKind::Ellipse { r, .. }, CurveKind::Ellipse { r: s, .. }) => {
-                *r = *s
-            }
+            (CurveKind::Circle { r, .. }, CurveKind::Circle { r: s, .. })
+            | (
+                CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. },
+                CurveKind::Ellipse { r: s, .. } | CurveKind::EllipticalArc { r: s, .. },
+            ) => *r = *s,
             (CurveKind::Arc { a, b, .. }, CurveKind::Arc { a: sa, b: sb, .. }) => {
                 (*a, *b) = (*sa, *sb);
                 c.reversed = d.reversed;

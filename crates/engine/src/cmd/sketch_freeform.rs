@@ -1,6 +1,6 @@
 //! Trim and Break on free-form curves. Split the exact spans at the boundaries of the selected
 //! piece. The remaining intervals of a spline each form one editable control spline, and those of
-//! an ellipse one conic (inside one quarter) or one rational control spline.
+//! an ellipse one associative elliptical arc.
 
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
@@ -499,7 +499,10 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     // quarters (conics) into one rational spline. An interval inside one quarter of an ellipse
     // stays the conic it is.
     let spline = matches!(curve.kind, CurveKind::Spline { .. });
-    let ellipse = matches!(curve.kind, CurveKind::Ellipse { .. });
+    let ellipse = match curve.kind {
+        CurveKind::Ellipse { c, m, r } | CurveKind::EllipticalArc { c, m, r, .. } => Some((c, m, r)),
+        _ => None,
+    };
     let mut bounds = Vec::new();
     if !closed {
         bounds.push((0.0, ends.map(|e| e.0)));
@@ -529,16 +532,35 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
         if removed_interval.is_some_and(|(from, _)| from == *a) {
             continue;
         }
+        if let Some((c, m, r)) = ellipse {
+            let (a, b) = (start.ok_or_else(|| bad(cmd, "ellipse interval start"))?, end.ok_or_else(|| bad(cmd, "ellipse interval end"))?);
+            let id = sk.fresh("s")?;
+            let piece = sk.add_curve(CurveKind::EllipticalArc { c, m, r, a, b }, Some(&id))?;
+            if let Some(curve) = sk.curves.get_mut(piece) {
+                curve.construction = construction;
+            }
+            made.push(piece);
+            continue;
+        }
         match &geo {
             Geometry::Rational(curve) => made.push(sketch_rational::add_interval(sk, curve, [*a, *b], *start, *end, construction, cmd)?),
             Geometry::Spans(segs) => {
                 let sub = span(segs, *a, *b);
-                if spline || (ellipse && sub.len() > 1) {
+                if spline {
                     made.push(add_spline(sk, &sub, *start, *end, construction, cmd)?);
                 } else {
                     made.extend(add_pieces(sk, &sub, *start, *end, construction)?);
                 }
             }
+        }
+    }
+    if ellipse.is_some() {
+        let first = made.first().copied().ok_or_else(|| bad(cmd, "empty ellipse interval"))?;
+        for constraint in &mut sk.constraints {
+            constraint.kind.remap(&Some, &|c| Some(if c == ci { first } else { c }));
+        }
+        for &other in made.iter().skip(1) {
+            sk.add_constraint(ConstraintKind::Equal { a: first, b: other }, None)?;
         }
     }
     // The original spline goes away. A cut can now use the held point as its endpoint.
@@ -580,4 +602,39 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let removed: Vec<[f64; 2]> = removed.into_iter().map(|q| [q.x, q.y]).collect();
     sk.remove_curves(&[ci]);
     Ok(json!({"curves": ids, "removed": removed}))
+}
+
+/// Grow a bounded ellipse along its exact support, preserving its shape drivers.
+pub(super) fn extend_ellipse(sk: &mut Sketch, ci: usize, at: Vec2, cmd: &str) -> Result<String> {
+    let Some(CurveKind::EllipticalArc { c, m, r, a, b }) = sk.curves.get(ci).map(|c| c.kind.clone()) else {
+        return Err(bad(cmd, "expected an elliptical arc"));
+    };
+    let mut support = sk.clone();
+    if let Some(curve) = support.curves.get_mut(ci) {
+        curve.kind = CurveKind::Ellipse { c, m, r };
+    }
+    let geo = Geometry::new(&support, ci, cmd)?;
+    let cuts = cuts(&support, ci, &geo, cmd)?;
+    let points: Vec<_> = cuts.iter().map(|cut| cut.position).collect();
+    let p = |i| sk.point(i).ok_or_else(|| bad(cmd, "ellipse point"));
+    let (at_end, hit, cutter) =
+        cad_geom::sketch::ellipse_extension(p(c)?, p(m)?, r, p(a)?, p(b)?, at, &points).ok_or_else(|| bad(cmd, "invalid elliptical arc"))?;
+    let end = if at_end { b } else { a };
+    let held = super::sketch_corner_freeform::held_by(sk, end, &[ci]).is_some();
+    let stop = if held {
+        let stop = sk.add_point(hit, None)?;
+        let (a, b) = if at_end { (end, stop) } else { (stop, end) };
+        let new = sk.add_curve(CurveKind::EllipticalArc { c, m, r, a, b }, None)?;
+        sk.add_constraint(ConstraintKind::Equal { a: ci, b: new }, None)?;
+        stop
+    } else {
+        if let Some(point) = sk.points.get_mut(end) {
+            point.pos = hit;
+        }
+        end
+    };
+    if let Some(cut) = cutter.and_then(|i| cuts.get(i)).and_then(|cut| cut.cutter) {
+        pin(sk, stop, cut)?;
+    }
+    Ok(sk.points.get(stop).map(|p| p.id.clone()).unwrap_or_default())
 }

@@ -272,7 +272,7 @@ fn check_payload(record: &SheetSketch) -> Result<()> {
         require(curve.kind.point_ids().iter().all(|&i| i < sk.points.len()), || "sheet sketch curve references an unknown point".into())?;
         match curve.kind {
             CurveKind::Line { a, b } => require(a != b, || "sheet sketch line needs distinct point identities".into())?,
-            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => {
+            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => {
                 require(r.is_finite() && r > 0.0 && r < MAX_COORD, || "sheet sketch radius is out of range".into())?;
             }
             CurveKind::Conic { rho, .. } => require(rho.is_finite() && rho > 0.0 && rho < 1.0, || "sheet sketch conic rho is out of range".into())?,

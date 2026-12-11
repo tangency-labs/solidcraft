@@ -107,7 +107,9 @@ impl Path {
                 }
             }
             Path::Radius { c, from, to } => {
-                if let Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }) = sk.curves.get_mut(*c).map(|x| &mut x.kind) {
+                if let Some(CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. }) =
+                    sk.curves.get_mut(*c).map(|x| &mut x.kind)
+                {
                     *r = from + (to - from) * t;
                 }
             }
@@ -843,7 +845,7 @@ fn plan(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> Option<(Path, Hold)> {
                     let ends = [a, b].into_iter().filter(free).filter_map(|q| Some((q, (sk.point(q)? - o).normalized()?))).collect();
                     Path::ArcRadius { o, ends, from: r, to: radius_to(o, r) }
                 }
-                CurveKind::Ellipse { c: cc, m, r } => {
+                CurveKind::Ellipse { c: cc, m, r } | CurveKind::EllipticalArc { c: cc, m, r, .. } => {
                     // Grabbed on the outline: the minor radius follows (the major stays).
                     let (o, pm) = (sk.point(cc)?, sk.point(m)?);
                     let u = (pm - o).normalized().unwrap_or(Vec2::X);
@@ -902,7 +904,7 @@ fn plan_group(sk: &Sketch, e: Ent, with: &[Ent], d: Vec2) -> Option<(Path, Hold)
             Ent::Curve(c) => {
                 let Some(kind) = sk.curves.get(c).map(|x| &x.kind) else { continue };
                 hold.points.extend(kind.point_ids());
-                if matches!(kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) {
+                if matches!(kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) {
                     hold.radii.push(c);
                 }
                 // An ellipse's axis takes the ellipse and the other axis along, as it does dragged
@@ -973,7 +975,7 @@ fn extent(sk: &Sketch) -> f64 {
         .curves
         .iter()
         .filter_map(|c| match c.kind {
-            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } => Some(r.abs()),
+            CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } | CurveKind::EllipticalArc { r, .. } => Some(r.abs()),
             _ => None,
         })
         .filter(|r| r.is_finite())
@@ -997,7 +999,7 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
     let in_group = |points: &dyn Fn() -> Vec<usize>, curves: &[usize]| group.is_none_or(|g| g.has(&points(), curves));
     // A radius is the circle's own variable, or (an arc's) the distance between its points.
     let radius_in_group = |c: usize| match sk.curves.get(c).map(|x| &x.kind) {
-        Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) => in_group(&Vec::new, &[c]),
+        Some(CurveKind::Circle { .. } | CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. }) => in_group(&Vec::new, &[c]),
         Some(k) => in_group(&|| k.point_ids(), &[]),
         None => false,
     };

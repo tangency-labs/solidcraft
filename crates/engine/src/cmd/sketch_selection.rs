@@ -314,7 +314,7 @@ fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
         return Some(match curves.curve(id)?.kind {
             CurveKind::Line { .. } => Kind::Line,
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => Kind::Round,
-            CurveKind::Ellipse { .. } => Kind::Ellipse,
+            CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => Kind::Ellipse,
             _ => Kind::Curve,
         });
     }

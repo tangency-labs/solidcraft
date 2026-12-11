@@ -9198,6 +9198,10 @@ fn copy_through_reference(
         kind.map_points(&m);
         let helper_line = cu.spline_guide_owner().is_some();
         let (kind, prefix) = match cu.kind {
+            CurveKind::EllipticalArc { c, m: major, r, a, b } => {
+                let (a, b) = if flip { (m(b), m(a)) } else { (m(a), m(b)) };
+                (CurveKind::EllipticalArc { c: m(c), m: m(major), r: r * scale_r, a, b }, "e")
+            }
             CurveKind::Ellipse { r, .. } => {
                 if let CurveKind::Ellipse { r: slot, .. } = &mut kind {
                     *slot = r * scale_r;
@@ -10016,9 +10020,8 @@ fn bench_offset_leaves_out_corner_tests() {
     }
 }
 
-/// The issue's dimensioned ellipse and chord must stay driven after both cap trims.
-#[test]
-fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
+/// The issue's dimensioned ellipse and chord, trimmed and edited through commands.
+fn trimmed_dimensioned_ellipse() -> Session {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor": [0, 10]}));
@@ -10033,10 +10036,17 @@ fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
     run(&mut s, "sketch.dimension", json!({"entities": ["chord"], "type": "length", "value": "20"}));
     assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "before trim");
     run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [5, 9.43]}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after first cap trim");
     run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-5, 9.43]}));
     assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after both cap trims");
     run(&mut s, "parameters.change", json!({"name": "width", "value": "35"}));
     assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after width edit");
+    s
+}
+
+#[test]
+fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
+    let s = trimmed_dimensioned_ellipse();
     let sk = sketch(&s);
     // The kept lower interval includes the negative major-axis extremum. Ellipse
     // quarters meet there, so this checks exact span endpoints rather than a mesh.
@@ -10045,7 +10055,7 @@ fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
         .iter()
         .enumerate()
         .filter(|(_, c)| !c.construction && c.id != "chord")
-        .flat_map(|(i, _)| sk.segs(i))
+        .flat_map(|(i, _)| sk.exact_segs(i).unwrap())
         .flat_map(|seg| [seg.start().x, seg.end().x])
         .fold(f64::INFINITY, f64::min);
     assert!((left + 17.5).abs() < 1e-6, "semi-major axis: {}", -left);
@@ -10057,4 +10067,27 @@ fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
         let residual = q.x * q.x / (17.5 * 17.5) + q.y * q.y / 100.0 - 1.0;
         assert!(residual.abs() < 1e-6, "chord endpoint {q:?}: {residual}");
     }
+}
+
+#[test]
+fn trimmed_dimensioned_ellipse_profile_and_round_trip() {
+    let mut s = trimmed_dimensioned_ellipse();
+    let saved = s.doc.to_json();
+    let restored = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(restored.to_json(), saved);
+    let loaded = restored.sketch(s.active_sketch.unwrap()).unwrap().clone();
+    let arc = loaded.curves.iter().map(|curve| serde_json::to_value(&curve.kind).unwrap()).find(|kind| kind["type"] == "elliptical_arc").unwrap();
+    let point = |key: &str| loaded.point(arc[key].as_u64().unwrap() as usize).unwrap();
+    assert!((point("c").dist(point("m")) - 17.5).abs() < 1e-6);
+    assert!((arc["r"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+    assert!(point("a").dist(point("b")) > 19.999999);
+    // Under x = A cos(t), y = B sin(t), the area below a horizontal chord
+    // of half-width h is A B (pi/2 + acos(h/A) + (h/A) sqrt(1-(h/A)^2)).
+    let ratio = 10.0_f64 / 17.5;
+    let area = 175.0 * (std::f64::consts::FRAC_PI_2 + ratio.det_acos() + ratio * (1.0 - ratio * ratio).det_sqrt());
+    s = Session::new(restored);
+    run(&mut s, "features.extrude", json!({"sketch": "S", "depth": 5}));
+    let actual = run(&mut s, "model.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = area * 5.0;
+    assert!((actual - expected).abs() <= expected * 1e-9, "{actual} != {expected}");
 }

@@ -5734,3 +5734,16 @@ fn one_big_spline_edge_is_read_from_a_fresh_budget() {
     // Without a body budget the plain entry point reads no big net.
     assert!(planar_curves(&k, &r, &xy(), 1e-7, &mut 262_144usize).is_none());
 }
+
+#[test]
+fn an_elliptical_quarter_is_an_exact_ellipse_edge() {
+    let k = Kernel::default();
+    let seg = Seg2::Conic {
+        a: p(15.0, 0.0),
+        apex: p(15.0, 10.0),
+        b: p(0.0, 10.0),
+        w: std::f64::consts::FRAC_1_SQRT_2,
+    };
+    let curve = curve_on_frame(&k, &xy(), 0.0, &seg).unwrap();
+    assert!(matches!(curve.kind(), CurveKind::Ellipse(_)));
+}

@@ -625,7 +625,7 @@ fn liftable(sk: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Curve, cmd: &
         }
         CurveKind::Spline { .. } => "a control-point or closed spline",
         CurveKind::Circle { .. } => "a circle",
-        CurveKind::Ellipse { .. } => "an ellipse",
+        CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "an ellipse",
         CurveKind::Conic { .. } => "a conic",
     };
     Err(bad(cmd, format!("`{}` is {what}: only lines, arcs, fit-point splines and lone points can leave the sketch plane", c.id)))
