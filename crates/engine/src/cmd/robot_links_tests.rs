@@ -658,8 +658,8 @@ fn replies_match_their_output_schemas() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #24613: `file.export` with `model_threads` adds `modelled_threads` to a URDF, MJCF or SDF reply
-/// as to the others, so each of their output schemas declares it (the schemas accept undeclared
+/// #24613: `file.export` with `model_threads` adds `modelled_threads` to a URDF, MJCF, SDF or
+/// exporter plugin's reply as to the others, so each of their output schemas declares it (the schemas accept undeclared
 /// keys, so a reply's conforming alone would not show it), and a reply that carries it conforms.
 #[test]
 fn robot_export_replies_declare_the_modelled_thread_count() {
@@ -681,6 +681,11 @@ fn robot_export_replies_declare_the_modelled_thread_count() {
             "SDF",
             output_schema_for::<SdfExportResult>(),
             json!({"path": "M", "format": "Sdf", "name": "M", "files": ["M/model.sdf"], "bodies": 2, "decals": 0, "warnings": [], "modelled_threads": 1}),
+        ),
+        (
+            "plugin",
+            output_schema_for::<crate::schema::plugin::ExportedFile>(),
+            json!({"path": "a.smp", "files": ["a.smp"], "bytes": 10, "format": "smp.json", "plugin": "Sample", "modelled_threads": 1}),
         ),
     ] {
         let declared = schema.as_value()["properties"].get("modelled_threads").is_some();

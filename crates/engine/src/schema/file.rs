@@ -828,7 +828,10 @@ impl<'de> Deserialize<'de> for ExportParams {
             return Ok(out);
         };
         out.bodies = names::<D::Error>(&m)?;
-        out.model_threads = model_threads(m.get("model_threads"), Some(format)).map_err(refuse::<D::Error>)?;
+        // a dotted `format` may name an installed exporter (`smp.json`), which the handler resolves
+        // first; only it can tell that from a design JSON, so the restriction is left to it
+        let dotted = out.format.as_deref().is_some_and(|f| f.contains('.'));
+        out.model_threads = model_threads(m.get("model_threads"), (!dotted).then_some(format)).map_err(refuse::<D::Error>)?;
         // `solids` is checked for every format, so URDF and SDF refuse `face` as binary STL does.
         out.solids = match m.get("solids") {
             None | Some(Value::Null) => None,

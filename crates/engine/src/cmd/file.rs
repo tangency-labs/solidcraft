@@ -5153,7 +5153,10 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     // Threads modelled for the file only (#24613): the export runs on a scratch copy whose chosen
     // cosmetic threads are modelled, so the design keeps them cosmetic. Without the key nothing
     // here runs.
-    let format_named = Format::from_name(str_(p, "format").unwrap_or(path)).ok();
+    // An installed exporter's id may end like a native format (`smp.json`): it is resolved first,
+    // and only a native design JSON is refused.
+    let plugin_named = str_(p, "format").filter(|f| f.contains('.')).is_some_and(|f| crate::plugin::exporters(s).into_iter().any(|e| e.id == f));
+    let format_named = if plugin_named { None } else { Format::from_name(str_(p, "format").unwrap_or(path)).ok() };
     if let Some(which) = crate::schema::file::model_threads(p.get("model_threads"), format_named).map_err(|e| bad(cmd, e))? {
         return export_with_threads_modelled(s, p, &which);
     }
