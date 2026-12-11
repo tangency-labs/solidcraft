@@ -213,14 +213,21 @@ fn act(app: &mut SolveApp, sketch: u64, entry: Entry, (eye, clicked, secondary):
 
 /// The projections under their sketch in the Browser, beside its patterns. `dim`: the sketch is
 /// hidden (or a placement above it), so its projections fade with it.
-pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64, depth: usize, dim: bool) {
-    for entry in entries(app, sketch) {
-        let key = format!("sketch-link:{sketch}:{}", entry.link);
-        let hit = node_row(rows, Spec { key: &key, ..Default::default() }, row(&entry, depth, dim));
+/// `occurrence`: the placement the sketch is listed under, so a sketch placed twice has a row key
+/// per placement.
+pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64, depth: usize, occurrence: Option<(u64, &[u64])>, dim: bool) {
+    let entries = entries(app, sketch);
+    let key = |entry: &Entry| format!("sketch-link:{sketch}:{}:{}", crate::sketch_group_tree::placement_key(occurrence), entry.link);
+    let range: Vec<(String, Vec<Sel>)> = entries.iter().map(|e| (key(e), e.members.clone())).collect();
+    for entry in entries {
+        let key = key(&entry);
+        let spec = Spec { key: &key, item: true, class: crate::browser::class::SKETCH_LINK, ..Default::default() };
+        let hit = node_row(rows, spec, row(&entry, depth, dim));
         if let Some(rect) = hit.rect {
             crate::scenario::publish_handle(&format!("browser:sketch-link:{sketch}:{}", entry.link), rect.center());
         }
-        act(app, sketch, entry, (hit.eye, hit.clicked, hit.secondary));
+        let ranged = hit.clicked && crate::sketch_group_tree::select_range(app, sketch, hit.how.as_ref(), &range);
+        act(app, sketch, entry, (hit.eye, hit.clicked && !ranged, hit.secondary));
     }
 }
 

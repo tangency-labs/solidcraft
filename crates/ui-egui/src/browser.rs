@@ -1191,13 +1191,32 @@ const DRAG_ITEMS: u32 = 0;
 const DRAG_PLACEMENTS: u32 = 1;
 pub(crate) const DRAG_SHEETS: u32 = 2;
 
+/// The kinds of Browser items a Shift range spans: one kind at a time, so a range from a body
+/// never takes joints. The model's items (placements, bodies, features) are one kind; the rows
+/// picked into their own lists are each theirs.
+pub(crate) mod class {
+    pub(crate) const MODEL: u32 = 0;
+    pub(crate) const COMPONENT: u32 = 1;
+    pub(crate) const JOINT: u32 = 2;
+    pub(crate) const LINK: u32 = 3;
+    pub(crate) const CANVAS: u32 = 4;
+    pub(crate) const HISTORY_FOLDER: u32 = 5;
+    pub(crate) const NOTE: u32 = 6;
+    pub(crate) const SKETCH_GROUP: u32 = 7;
+    pub(crate) const SKETCH_LINK: u32 = 8;
+    pub(crate) const SKETCH_PATTERN: u32 = 9;
+    pub(crate) const VIEW: u32 = 10;
+    pub(crate) const RENDER: u32 = 11;
+}
+
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
-/// (in the order a Shift range spans), the kind it drags as, the drops it takes and its rule for
-/// them.
+/// (in the order a Shift range spans) and of which [`class`], the kind it drags as, the drops it
+/// takes and its rule for them. An item is what the arrow keys select (#27402).
 #[derive(Default)]
 pub(crate) struct Spec<'a> {
     pub(crate) key: &'a str,
     pub(crate) item: bool,
+    pub(crate) class: u32,
     pub(crate) drag: Option<u32>,
     pub(crate) drops: panel::Drops,
     pub(crate) accept: Option<&'a dyn Fn(&Dragged, Zone) -> bool>,
@@ -1221,6 +1240,9 @@ pub(crate) struct Hit {
     /// the slower second click that renames.
     pub(crate) clicked: bool,
     pub(crate) how: Option<How>,
+    /// The click is an arrow key's, which moves onto the row: a host whose plain click on a picked
+    /// row unpicks it picks it instead.
+    pub(crate) keyed: bool,
     pub(crate) double: bool,
     pub(crate) slow_rename: bool,
     pub(crate) secondary: Option<Pos2>,
@@ -1265,13 +1287,13 @@ impl Hit {
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
 pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
-    let Spec { key, item, drag, drops, accept } = spec;
+    let Spec { key, item, class, drag, drops, accept } = spec;
     let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
         row,
-        select: if item { Selectable::Yes(0) } else { Selectable::No },
+        select: if item { Selectable::Yes(class) } else { Selectable::No },
         rename,
         drag,
         drops,
@@ -1291,6 +1313,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit
         eye_at: out.eye_at,
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
+        keyed: out.keyed,
         ..Default::default()
     };
     for event in out.events {
@@ -2346,7 +2369,15 @@ fn component_rows_inner(
             && (item_drag(d).is_some_and(|d| d.comp != id && d.folder != "construction" && d.groups.is_empty())
                 || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, id)))
     };
-    let r = node_row(rows, Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() }, row);
+    let spec = Spec {
+        key,
+        item: true,
+        class: class::COMPONENT,
+        drops: panel::Drops { before: false, into: true },
+        accept: Some(&accept),
+        ..Default::default()
+    };
+    let r = node_row(rows, spec, row);
     if let (Some(resp), Some(link)) = (&r.resp, &link) {
         resp.clone().backing_on_hover_ui(|ui| {
             ui.label(link.tooltip());
@@ -2371,12 +2402,14 @@ fn component_rows_inner(
         // The dialog's pick is offered only when it can take bodies: building the component's body
         // list is every body of the design for the design row, which stalled the click on a large
         // assembly (56,100 names, and a world lookup each, for nothing).
-        let took = dialog_takes_bodies(app) && {
+        // An arrow key moves the Browser's selection: it never hands bodies to the dialog.
+        let took = !r.keyed && dialog_takes_bodies(app) && {
             let names = bodies_of_component(app, id);
             offer_bodies(app, &names, Take::Toggle)
         };
         if !took {
-            let ctrl = rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
+            // A key picks the row alone, Cmd/Ctrl held or not, as the Browser's selection moves.
+            let ctrl = !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
             if !ctrl {
                 app.tree.picked_components.clear();
                 let _ = app.run("select.clear", json!({}));
@@ -2629,7 +2662,14 @@ fn occurrence_rows_inner(
     };
     let r = node_row(
         rows,
-        Spec { key, item: true, drag: Some(DRAG_PLACEMENTS), drops: panel::Drops { before: true, into: true }, accept: Some(&accept) },
+        Spec {
+            key,
+            item: true,
+            class: class::MODEL,
+            drag: Some(DRAG_PLACEMENTS),
+            drops: panel::Drops { before: true, into: true },
+            accept: Some(&accept),
+        },
         row,
     );
     if occurrence_reveal(app).is_some_and(|target| target == path)
@@ -3062,7 +3102,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         let view_key = format!("view:{name}");
         let r = node_row(
             rows,
-            Spec { key: &view_key, ..Default::default() },
+            Spec { key: &view_key, item: true, class: class::VIEW, ..Default::default() },
             Row { depth: depth + 1, icon: "perspective", label: &name, name: true, rename: true, ..Default::default() },
         );
         if r.slow_rename {
@@ -3446,7 +3486,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
-            Spec { key: &canvas_key, ..Default::default() },
+            Spec { key: &canvas_key, item: true, class: class::CANVAS, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -3470,15 +3510,16 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
             if r.slow_rename {
                 app.tree.picked_canvases = vec![id];
             } else {
-                if !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                if r.keyed || !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
                     app.tree.picked_canvases.clear();
                     app.tree.picked_components.clear();
                     app.tree.picked_joints.clear();
                     let _ = app.run("select.clear", json!({}));
                 }
-                if selected {
+                // A plain click on the picked canvas unpicks it; an arrow key moving onto it picks it.
+                if selected && !r.keyed {
                     app.tree.picked_canvases.retain(|c| *c != id);
-                } else {
+                } else if !app.tree.picked_canvases.contains(&id) {
                     app.tree.picked_canvases.push(id);
                 }
             }
@@ -4351,7 +4392,7 @@ fn entry_row(
     .then(|| format!("{}/features", e.row_key));
     let built_open = built_key.as_deref().is_some_and(|key| is_open(app, key, false));
     if !rows.next_visible() && !patterns_open && !revealed && !built_open {
-        rows.skip(node_id(&e.row_key), Selectable::Yes(0));
+        rows.skip(node_id(&e.row_key), depth, Selectable::Yes(0));
         return;
     }
     let built: Vec<u64> = match &built_key {
@@ -4402,6 +4443,7 @@ fn entry_row(
         Spec {
             key: &e.row_key,
             item: true,
+            class: class::MODEL,
             drag: unsearched.then_some(DRAG_ITEMS),
             drops: panel::Drops { before: true, into: false },
             accept: Some(&accept),
@@ -4564,7 +4606,7 @@ fn entry_row(
     if patterns_open && let Some(Sel::Feature { id }) = &e.sel {
         let dim = !visible || parent_hidden;
         crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
-        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, dim);
+        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
         crate::sketch_group_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
     }
     if built_open && built_key.is_some() {

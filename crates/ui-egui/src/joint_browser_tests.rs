@@ -1724,6 +1724,46 @@ fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
     assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
 }
 
+/// The arrow keys reach joints (#27402 follow-up): a joint's row is an item, so Down and Up pick
+/// the joints in turn, Up from the first stops on the Joints folder without changing the pick,
+/// and a key back onto the joint picked alone keeps it picked, where a second plain click would
+/// unpick it. Left goes out to the folder and closes it; Enter on a joint edits it.
+#[test]
+fn the_arrow_keys_pick_joints_and_stop_on_their_folder() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    click(&mut h, "row:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    // A motion link picked as well is let go: the joint a key moves onto is the pick alone.
+    h.app.tree.picked_links = vec![0];
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [glue], "Down picks the next joint");
+    assert!(h.app.tree.picked_links.is_empty(), "alone: the link is let go");
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "on the Joints folder the pick stays");
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "back onto the joint picked alone: still picked");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "out to the folder");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at("row:Hinge").is_none(), "Left again closes the folder");
+    key(&mut h, "ArrowRight");
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "Right opens it and goes in to Hinge");
+    key(&mut h, "Enter");
+    let editing = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))) => f.editing,
+        _ => None,
+    };
+    assert_eq!(editing, Some(hinge), "Enter edits the joint, as a double click does");
+}
+
 /// A joint picked in the browser is no part of the view's selection, yet Delete takes it: the
 /// ring's Delete and a mouse gesture's are on whenever the Delete key has something to act on.
 #[test]
