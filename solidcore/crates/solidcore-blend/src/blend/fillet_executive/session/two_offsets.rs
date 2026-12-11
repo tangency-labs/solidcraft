@@ -1055,10 +1055,10 @@ impl FilletSession<'_> {
             // beyond tolerance (for example, a rim crossing from a flat face onto rounds,
             // #30528) — solve the offset at each station so every edge keeps its setback
             // and meets its neighbours at their common wedge.
-            let equal_chamfer =
-                !conic && uniform && matches!(size, ChamferSize::Distances([a, b]) if a == b);
+            let equal_chamfer = uniform && matches!(size, ChamferSize::Distances([a, b]) if a == b);
             let mut varying_chain = conflicting_planes;
-            if equal_chamfer
+            if !conic
+                && equal_chamfer
                 && !varying_chain
                 && closed_unanchored.get(index).copied().unwrap_or(false)
                 && unanchored_chain_offsets_vary(
