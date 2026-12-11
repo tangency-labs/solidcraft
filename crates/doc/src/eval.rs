@@ -7742,6 +7742,21 @@ fn geo_construction_owners(doc: &Document, comp: u64, g: &crate::construct::GeoR
             }
         }
         crate::construct::GeoRef::Snap { of, .. } => geo_construction_owners(doc, comp, of, out),
+        // A point or curve of a sketch in another component stands where that component is
+        // placed, so a Hole or Extrude To Object on it reads that placement (#29553); wires fixed
+        // in the world are read through the root's.
+        crate::construct::GeoRef::SketchPoint { sketch, .. }
+        | crate::construct::GeoRef::SketchCurve { sketch, .. }
+        | crate::construct::GeoRef::SketchPlane { sketch } => {
+            if let Some(owner) = doc.feature(*sketch).map(|f| f.component)
+                && owner != comp
+            {
+                out.insert(owner);
+            }
+            if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
+                out.insert(0);
+            }
+        }
         _ => {}
     }
 }
@@ -17160,15 +17175,48 @@ fn sketch_plane_follows_face(doc: &Document, sketch: u64) -> bool {
     }
 }
 
-/// Where a hole's To Object is ([`hole_depth_to`]): its stored point, or the construction plane
-/// or point it follows, found again in the hole's component (#8527).
+/// Where a hole's To Object is ([`hole_depth_to`]): its stored point, or the construction plane,
+/// point or sketch point it follows, found again in the hole's component (#8527, #29553).
 pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Option<crate::construct::ObjectAt>> {
     let FeatureKind::Hole { to, to_ref, .. } = &f.kind else { return Ok(None) };
     Ok(match (to_ref, to) {
+        // A sketch's points stand in its own component's frame: moved into the frame the hole
+        // starts in (its spots' sketch's, else its own), as Extrude's To / From are, so the hole
+        // ends where the point is shown (#29553).
+        (Some(r @ crate::ObjectRef(crate::construct::GeoRef::SketchPoint { .. })), _) => {
+            let (frame, offset) = hole_start_frame(doc, st, f);
+            let framed = &*state_in_frame(doc, st, frame)?;
+            let at = crate::construct::object_at(&crate::construct::Ctx { doc, vals, st: framed, depth: 0, component: frame }, r)?;
+            // A start picked on a body with an offset of its own is in that body's frame, past
+            // its component's: the point is taken out of the offset too.
+            match offset.and_then(|m| crate::mat_inverse(&m)) {
+                Some(inv) => Some(moved_object(&at, &inv, None)?),
+                None => Some(at),
+            }
+        }
         (Some(r), _) => Some(crate::construct::object_at(&crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component }, r)?),
         (None, Some(p)) => Some(crate::construct::ObjectAt::Point(Vec3::from(*p))),
         (None, None) => None,
     })
+}
+
+/// The frame a hole starts in: the component of its spots' sketch ([`tools_component`]), else,
+/// for a position picked on a face, the component of the body picked there with that body's own
+/// offset (the command keeps such a pick in the body's frame), else the hole's own component.
+/// The body picked is among the hole's targets ([`hole_targets`]): a pick on a body of another
+/// component is stored as the hole's one participant, so two bodies with the same faces in
+/// their own frames are told apart by it.
+fn hole_start_frame(doc: &Document, st: &ModelState, f: &Feature) -> (u64, Option<Mat>) {
+    if let Some(c) = tools_component(doc, f) {
+        return (c, None);
+    }
+    if let FeatureKind::Hole { position, points: None, position_in_component: false, .. } = &f.kind {
+        let p = position.0;
+        if let Some(b) = hole_targets(st, f).into_iter().find(|b| crate::appearance::face_index_at(b, p).is_some()) {
+            return (doc.model_body_component(b), doc.model_body_offset(b).copied());
+        }
+    }
+    (f.component, None)
 }
 
 /// A hole's depth: down to the To Object (where the hole's axis meets the face there, else the
