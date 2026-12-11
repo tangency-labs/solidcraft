@@ -10719,6 +10719,129 @@ fn cylinder_cut_tangent_to_shelled_spline_wall_across_seams() {
     }
 }
 
+/// Regression for #30084: cutting a small torus (R=0.2, r=0.056) in half by a plane through
+/// its centre that touches it at two points (normal (0.28, 0, 0.96), intersection = two
+/// crossing Villarceau circles) must build a valid closed solid of volume pi^2 * R * r^2,
+/// matching the same cut at larger scales and non-touching angles.
+#[test]
+#[allow(clippy::disallowed_methods)] // unit normalization of the test's cutter frame
+fn small_torus_cut_by_bitangent_villarceau_plane_builds() {
+    all_fixes();
+    let cases = [
+        (
+            "1x touching",
+            0.2,
+            0.056,
+            [0.27999999999999997, 0.0, 0.96],
+            0.4,
+        ),
+        (
+            "1x touching reversed normal",
+            0.2,
+            0.056,
+            [-0.27999999999999997, 0.0, -0.96],
+            0.4,
+        ),
+        (
+            "1x touching rotated 90 deg",
+            0.2,
+            0.056,
+            [0.0, 0.27999999999999997, 0.96],
+            0.4,
+        ),
+        (
+            "0.5x touching",
+            0.1,
+            0.028,
+            [0.27999999999999997, 0.0, 0.96],
+            0.2,
+        ),
+        (
+            "1x 0.27",
+            0.2,
+            0.056,
+            [0.27, 0.0, (1.0_f64 - 0.27 * 0.27).sqrt()],
+            0.4,
+        ),
+        (
+            "1x 0.29",
+            0.2,
+            0.056,
+            [0.29, 0.0, (1.0_f64 - 0.29 * 0.29).sqrt()],
+            0.4,
+        ),
+        (
+            "3x touching",
+            0.6,
+            0.168,
+            [0.27999999999999997, 0.0, 0.96],
+            1.2,
+        ),
+        (
+            "10x touching",
+            2.0,
+            0.56,
+            [0.27999999999999997, 0.0, 0.96],
+            4.0,
+        ),
+        (
+            "100x touching",
+            20.0,
+            5.6,
+            [0.27999999999999997, 0.0, 0.96],
+            40.0,
+        ),
+        ("1x thick touching", 0.2, 0.12, [0.6, 0.0, 0.8], 0.4),
+    ];
+    for (label, major, minor, axis, cyl_r) in cases {
+        let torus = round_tripped(&solidcore_ops::make_torus([0.0; 3], major, minor).unwrap());
+        let ax_len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let n = [axis[0] / ax_len, axis[1] / ax_len, axis[2] / ax_len];
+        let reference = if n[0].abs() <= n[1].abs() {
+            [0.0, n[2], -n[1]]
+        } else {
+            [n[2], 0.0, -n[0]]
+        };
+        let ref_len = (reference[0] * reference[0]
+            + reference[1] * reference[1]
+            + reference[2] * reference[2])
+            .sqrt();
+        let reference = [
+            reference[0] / ref_len,
+            reference[1] / ref_len,
+            reference[2] / ref_len,
+        ];
+        let circle = [Curve::Arc {
+            center: [0.0; 3],
+            axis: n,
+            reference,
+            radius: cyl_r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let cutter =
+            round_tripped(&extrude(&circle, n, cyl_r, 0.0, DraftCorner::Curvature, true).unwrap());
+        let body = boolean(torus, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{label}: boolean failed: {e:?}; detail={:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {}", check.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "{label}: solid_count");
+        let vol = volume(&body);
+        let want = PI * PI * major * minor * minor;
+        assert!(
+            (vol - want).abs() <= 1e-7 * want,
+            "{label}: vol {vol:.12} != expected {want:.12} (diff={:.3e})",
+            (vol - want).abs()
+        );
+    }
+}
+
 /// A straight-to-arc NURBS wall whose vertical seam at `(10, -5)` meets a tongue's top
 /// face edge within tolerance along `y = -5 + dy` splits two vertex images inside the seam
 /// proto vertex's absorbed ball. Keeping the closed-loop partner's live vertex definition and
