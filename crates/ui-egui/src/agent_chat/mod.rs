@@ -4202,6 +4202,16 @@ fn pump_tools_for(
         let refuse = |req: ControlRequest, e: String| {
             let _ = req.reply.send(json!({"ok": false, "error": e}));
         };
+        // The agent's tools watch the design from when they start, a message in progress or not
+        // (#29607): the window answers with the design's id and revision, and the connection is
+        // sent a line on each change. It changes nothing and no message counts it.
+        if req.method == "control.subscribe" {
+            match gate::request(&req.method, &req.params, 0) {
+                gate::Verdict::Refuse(e) => refuse(req, e),
+                _ => foreground_held.as_deref_mut().unwrap_or(&mut *out_held).push_back(req),
+            }
+            continue;
+        }
         let review = req.method == "engine.execute"
             && req.params.get("command").or_else(|| req.params.get("id")).and_then(Value::as_str) == Some(HOLE_REVIEW_COMMAND);
         if !review {

@@ -839,6 +839,10 @@ mod planar_tests {
         bad.outer.segs[0] = Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::X };
         assert!(planar_regions_boolean(&[bad], &[], BoolOp::Union, 1e-7).is_err());
         let many = vec![plate; MAX_PLANAR_SEGMENTS / 4 + 1];
-        assert!(planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).is_err());
+        let error = planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid input: planar boolean: planar profile refused: at least 8196 segments, past the limit of 8192. Simplify the profile."
+        );
     }
 }

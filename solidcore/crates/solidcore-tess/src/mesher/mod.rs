@@ -48,6 +48,7 @@ pub(crate) mod cdt;
 pub(crate) mod collar;
 pub(crate) mod coons;
 pub(crate) mod cutgrid;
+pub(crate) mod division;
 pub(crate) mod edges;
 pub(crate) mod grid;
 pub(crate) mod guided;
@@ -149,6 +150,19 @@ pub(crate) struct Shape<'a> {
     pub(crate) size_at: Option<size::SizeAt<'a>>,
     /// Whether the face's shaping may split its boundary sides.
     pub(crate) sides: Sides,
+    /// How a face on a plane is meshed ([`crate::PlanarFaces`]).
+    pub(crate) planar: Planar,
+}
+
+/// How the mesh path meshes a face that lies on a plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Planar {
+    /// As every face: seeds a side apart, refinement and shaping to the smallest angle.
+    Shaped,
+    /// As the display does (#24520): any triangulation of a flat face's boundary is exact, so it
+    /// takes no size, no interior points and no shaping, and an edge between two flat faces no
+    /// node past its ends. A curved neighbour still sets the nodes of the edges it shares.
+    Compact,
 }
 
 /// Whether the mesh path's shaping of a face may split its boundary sides ([`cdt::mesh`]).
@@ -827,10 +841,19 @@ pub(crate) fn prepare(
         Purpose::Display => (sizes, None),
         Purpose::Mesh(shape) => {
             let side = shape.side.unwrap_or(rules.max_len);
+            // A flat face asks for no size (infinite): compact, a face on a plane keeps none, as
+            // only a plane is meshed from its boundary alone. A flat spline face is shaped as
+            // every curved face is, so it takes the side as they do.
+            let flat_kept = |h: f64, s: &EvalSurface| {
+                shape.planar == Planar::Compact
+                    && h.is_infinite()
+                    && matches!(s, EvalSurface::Plane { .. })
+            };
             (
                 sizes
                     .into_iter()
-                    .map(|(h, speed)| (h.min(side), speed))
+                    .zip(&evals)
+                    .map(|((h, speed), s)| (if flat_kept(h, s) { h } else { h.min(side) }, speed))
                     .collect(),
                 shape.size_at,
             )
@@ -3113,6 +3136,9 @@ fn plan_face(
     // Ruppert refinement.
     let planar = matches!(**s, EvalSurface::Plane { .. });
     let bare = planar && h.is_infinite();
+    // A compact face is its boundary's constrained Delaunay alone: no seeds, no refinement and
+    // no shaping, the flat fill's included.
+    let compact = matches!(purpose, Purpose::Mesh(shape) if planar && shape.planar == Planar::Compact);
     let polys: Vec<&[[f64; 2]]> = ranges.iter().filter_map(|r| uvs.get(r.clone())).collect();
     let step = [h / speed[0], h / speed[1]];
     let delaunay = || {
@@ -3138,7 +3164,7 @@ fn plan_face(
             refine: if bare { None } else { Some((sag, MAX_REFINE)) },
             shape: !matches!(**s, EvalSurface::Plane { .. }),
             lenient: lenient == Lenient::Yes,
-            flat: (bare && lenient == Lenient::No).then(|| cdt::Flat {
+            flat: (bare && !compact && lenient == Lenient::No).then(|| cdt::Flat {
                 min_angle: FLAT_MIN_ANGLE_DEG,
                 max_points: uvs.len(),
                 min_area: cdt::smallest_area(tol),
@@ -3151,7 +3177,9 @@ fn plan_face(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose {
+    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose
+        && !compact
+    {
         // The mesh path: every face, planar ones too, by constrained Delaunay with seeds a side
         // apart in 3D, refined for sag and side length, then shaped by its triangles in 3D.
         if planar {
@@ -3388,15 +3416,11 @@ fn plan_face(
     } else if lenient == Lenient::Yes {
         delaunay()?
     } else {
-        let mut us = uv::divide(s, 0, bbox[0], bbox[1], rules, h, MAX_LINES);
-        let mut vs = uv::divide(s, 1, bbox[1], bbox[0], rules, h, MAX_LINES);
-        let asked = [us.len(), vs.len()];
-        grid::thin(&mut us, &mut vs, grid::MAX_FACE_GRID);
-        if [us.len(), vs.len()] != asked {
-            caps.push(crate::Cap::GridThinned {
-                asked,
-                kept: [us.len(), vs.len()],
-            });
+        // The face's grid lines, divided only as far as a layout reads them. The bound that thins
+        // them is named whether one does or not; a plane's boundary alone has none to name.
+        let mut division = division::Division::new(s, bbox, rules, h);
+        if !bare && let Some(cap) = division.thin(&uvs) {
+            caps.push(cap);
         }
         let structured = match (
             ranges.len(),
@@ -3409,7 +3433,7 @@ fn plan_face(
             (1, Some(q)) => {
                 // Interior lines: the boundary's own where opposite sides agree (refined where the
                 // surface turns more between them inside the face), else the division.
-                let lines = |d: usize, div: &Vec<f64>| {
+                let lines = |d: usize| {
                     let (Some(&(b0, b1)), Some(&across)) = (bbox.get(d), bbox.get(1 - d)) else {
                         return Vec::new();
                     };
@@ -3426,10 +3450,10 @@ fn plan_face(
                                 .collect();
                             inner(uv::refine(s, d, &ends, across, rules, h, MAX_LINES))
                         }
-                        None => inner(div.clone()),
+                        None => inner(division.lines(d).to_vec()),
                     }
                 };
-                let (lu, lv) = (lines(0, &us), lines(1, &vs));
+                let (lu, lv) = (lines(0), lines(1));
                 let strip = match (lu.is_empty(), lv.is_empty()) {
                     (false, true) => grid::strip(&uvs, &q, 0),
                     (true, false) => grid::strip(&uvs, &q, 1),
@@ -3488,11 +3512,13 @@ fn plan_face(
                     rules,
                     h,
                     speed,
-                    us: &us,
-                    vs: &vs,
+                    division: &division,
                 };
                 let room = cdt::has_room(bbox, step, &polys, speed);
-                let strip = !planar && (us.len() <= 2 || vs.len() <= 2) && !room;
+                let strip = !seamed
+                    && !planar
+                    && !room
+                    && (division.lines(0).len() <= 2 || division.lines(1).len() <= 2);
                 let trimmed = if seamed || strip {
                     None
                 } else if planar {
@@ -3504,7 +3530,8 @@ fn plan_face(
                 } else {
                     room.then(|| plan_pieces(&face)).flatten().or_else(|| {
                         let traces = motorcycle::traces(&uvs, &ranges, speed, 0.25 * h);
-                        cutgrid::cut_grid(&uvs, &ranges, &us, &vs, &traces, speed)
+                        let (us, vs) = (division.lines(0), division.lines(1));
+                        cutgrid::cut_grid(&uvs, &ranges, us, vs, &traces, speed)
                     })
                 };
                 match trimmed {
@@ -3524,6 +3551,15 @@ fn plan_face(
             }
         }
     };
+    // A lenient fill leaves out the sides that cross: the boundary is followed everywhere else.
+    // Asked of the whole triangulation: the triangles left out next, with two corners on one
+    // point, have no area and two sides that are one segment run both ways, so the rest closes
+    // up without them. A strip between two straight edges that join the same two vertices (an
+    // imported sliver, its short sides within the vertices' tolerance) is made of them alone:
+    // both edges have the same nodes, and the faces either side of it meet there.
+    if lenient == Lenient::No && !closed_boundary(&ranges, &fixed, &uvs, &triangles) {
+        return Err(fail("triangulation does not follow the boundary"));
+    }
     // At a pole the boundary has two copies of one node: a triangle on both copies has two
     // corners at one point and no area (its other two sides are one segment both ways).
     let pole_pair = |i: u32, j: u32| {
@@ -3536,17 +3572,14 @@ fn plan_face(
     let mut triangles = triangles;
     triangles
         .retain(|t| !(pole_pair(t[0], t[1]) || pole_pair(t[1], t[2]) || pole_pair(t[2], t[0])));
-    // A lenient fill left with nothing (a sliver below the tolerance whose boundary nodes are
+    // A display fill left with nothing (a sliver below the tolerance whose boundary nodes are
     // few points in space, each twice, its pcurves apart in (u, v) where its edges meet: every
     // Delaunay triangle had two corners on one point): the outer loop fanned from its first node, the
     // triangles with no two corners on one node, counter-clockwise in (u, v). The face is drawn
-    // between its own edges' nodes, and still named in the stats as a defect upstream.
-    if lenient == Lenient::Yes && triangles.is_empty() {
+    // between its own edges' nodes. The mesh path leaves it empty: the fan's triangles have no
+    // area, and their sides are no neighbour's.
+    if matches!(purpose, Purpose::Display) && triangles.is_empty() {
         triangles = fan(ranges.first().cloned().unwrap_or(0..0), &uvs, &pole_pair);
-    }
-    // A lenient fill leaves out the sides that cross: the boundary is followed everywhere else.
-    if lenient == Lenient::No && !closed_boundary(&ranges, &fixed, &uvs, &triangles) {
-        return Err(fail("triangulation does not follow the boundary"));
     }
     let mut all = uvs;
     all.extend(extra);
@@ -3633,8 +3666,7 @@ struct Region<'a> {
     rules: &'a size::Rules,
     h: f64,
     speed: [f64; 2],
-    us: &'a [f64],
-    vs: &'a [f64],
+    division: &'a division::Division<'a>,
 }
 
 /// A trimmed face cut into patches (squares round its holes or a butterfly in a round face,
@@ -3655,8 +3687,8 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
         gaps.sort_by(f64::total_cmp);
         gaps.get(gaps.len() / 2).copied().unwrap_or(f64::INFINITY)
     };
-    let seed = median_gap(f.us, f.speed[0])
-        .min(median_gap(f.vs, f.speed[1]))
+    let seed = median_gap(f.division.lines(0), f.speed[0])
+        .min(median_gap(f.division.lines(1), f.speed[1]))
         .min(f.h);
     let segments = collar::segments(
         f.uvs,
@@ -3803,8 +3835,8 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
                 cutgrid::cut_grid(
                     &luv,
                     &ranges,
-                    &clip(f.us, bbox[0]),
-                    &clip(f.vs, bbox[1]),
+                    &clip(f.division.lines(0), bbox[0]),
+                    &clip(f.division.lines(1), bbox[1]),
                     &[],
                     f.speed,
                 )
@@ -3920,7 +3952,7 @@ fn graded(a: [f64; 2], b: [f64; 2], sa: f64, sb: f64, h: f64, speed: [f64; 2], f
 }
 
 /// Every boundary segment (consecutive nodes of a loop) is the side of exactly one triangle (two
-/// for a slit the loops run along both ways):
+/// for a slit the loops run along both ways, none where the slit runs outside the face):
 /// the face covers its boundary with nothing missing or doubled, so it meets its neighbours
 /// exactly. Some boundary nodes are one vertex, a side ending on any of them the same side: pole
 /// copies of one node (consecutive in a loop, at one point, the segment between them of no
@@ -3978,6 +4010,10 @@ fn closed_boundary(
     };
     let mut sides: HashMap<(u32, u32), u32> = HashMap::with_capacity(triangles.len() * 3);
     for t in triangles {
+        // On two copies of one vertex, its other two sides are one side both ways: it bounds nothing.
+        if (0..3).map(|e| rot3(*t, e)).any(|[a, b, _]| side(a, b).is_none()) {
+            continue;
+        }
         for [a, b, _] in (0..3).map(|e| rot3(*t, e)) {
             if let Some(k) = side(a, b) {
                 *sides.entry(k).or_default() += 1;
@@ -3986,17 +4022,44 @@ fn closed_boundary(
     }
     // Each boundary side has a triangle for every time the loops run along it: one, or two for
     // a slit (a side run out and back, where the face meets itself along a line: a hole's wall
-    // touching the wall round it), one triangle either side.
-    let mut runs: HashMap<(u32, u32), u32> = HashMap::new();
+    // touching the wall round it), one triangle either side. Kept: each side's runs, and the
+    // nodes of the first.
+    let mut runs: HashMap<(u32, u32), (u32, (u32, u32))> = HashMap::new();
     for r in ranges {
         for k in 0..r.len() {
             let (a, b) = segment(r, k);
             if let Some(k) = side(a, b) {
-                *runs.entry(k).or_default() += 1;
+                runs.entry(k).or_insert((0, (a, b))).0 += 1;
             }
         }
     }
-    runs.iter().all(|(k, n)| sides.get(k).copied() == Some(*n))
+    // Whether the middle of side `key`, from node `a` to `b`, is outside the loops (even-odd over
+    // the other sides).
+    let outside = |key: (u32, u32), (a, b): (u32, u32)| {
+        let (Some(a), Some(b)) = (uvs.get(a as usize), uvs.get(b as usize)) else {
+            return false;
+        };
+        let (x, y) = (0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]));
+        if !(x.is_finite() && y.is_finite()) {
+            return false;
+        }
+        let crossed = ranges
+            .iter()
+            .flat_map(|r| (0..r.len()).map(|k| segment(r, k)))
+            .filter(|&(a, b)| side(a, b) != Some(key))
+            .filter_map(|(a, b)| Some((uvs.get(a as usize)?, uvs.get(b as usize)?)))
+            .filter(|(a, b)| {
+                (a[1] > y) != (b[1] > y) && x < a[0] + (y - a[1]) * (b[0] - a[0]) / (b[1] - a[1])
+            })
+            .count();
+        crossed % 2 == 0
+    };
+    // A slit that leaves the face (a seam line an importer kept, run out from a corner and back)
+    // has the face on neither side: no triangle, and nothing missing.
+    runs.iter().all(|(k, (n, ends))| match sides.get(k) {
+        Some(t) => t == n,
+        None => n % 2 == 0 && outside(*k, *ends),
+    })
 }
 
 #[cfg(test)]
