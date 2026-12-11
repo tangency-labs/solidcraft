@@ -538,7 +538,7 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
 /// The construction plane a plane is, or is derived from by moving or turning it.
 fn construction_under(plane: &PlaneRef) -> Option<u64> {
     match plane {
-        PlaneRef::Construction { feature, .. } => Some(*feature),
+        PlaneRef::Construction { feature, .. } => Some(**feature),
         PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
             construction_under(base)
         }
@@ -3027,7 +3027,7 @@ mod tests {
     fn a_sketch_on_an_outside_construction_plane_is_refused_by_name() {
         let dir = folder("outside-plane");
         let mut s = Session::default();
-        run(&mut s, "construct.plane.offset", json!({"plane": "XY", "offset": 10, "name": "Ref plane"}));
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
         let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
         run(&mut s, "sketch.create", json!({"plane": "Ref plane"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
