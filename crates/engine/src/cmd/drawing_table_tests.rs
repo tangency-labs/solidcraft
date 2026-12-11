@@ -1010,8 +1010,9 @@ fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model()
     assert_eq!(counted(&mut s), first_level(2));
     assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "a model edit leaves the drawing alone");
 
-    // Saved and opened again: the same SVG, list, revisions, tag and record.
-    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1"}))["svg"].as_str().unwrap().to_string();
+    // Saved and opened again: the same SVG, list, revisions, tag and record. By kind of line, so the
+    // colours below are written (an export is all black when not asked, #18991).
+    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1", "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
     parts_on_paper(&s, "rows");
     revisions_on_paper(&s, &["1", "3"]);
     w23_assert_assembly_annotations(&s, &balloons, tag_id);
@@ -1019,10 +1020,15 @@ fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model()
     // exported once it has its name.
     let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     let before = svg(&mut s);
-    for object in [list_id, revision_table, balloons[0], balloons[1], tag_id] {
+    // The lists' and the tag's words stay in the ink, as the title block's do; a balloon's number takes the
+    // words' colour, as a note's does (#18989).
+    let ink = "<path fill=\"#000\" stroke=\"none\" d=\"";
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.text;
+    let words = format!("<path fill=\"#{r:02X}{g:02X}{b:02X}\" stroke=\"none\" d=\"");
+    for (object, outlines) in [(list_id, ink), (revision_table, ink), (balloons[0], words.as_str()), (balloons[1], words.as_str()), (tag_id, ink)] {
         let marker = format!("data-object=\"{object}\"");
         let group = before.split(&marker).nth(1).unwrap_or_else(|| panic!("missing object {object} in SVG")).split("</g>").next().unwrap();
-        assert!(group.contains("<path fill=\"#000\" stroke=\"none\" d=\""), "missing filled outlines for object {object}");
+        assert!(group.contains(outlines), "missing filled outlines for object {object}");
     }
     assert_eq!(svg(&mut opened), before, "the same SVG after save and reopen");
     parts_on_paper(&opened, "rows");

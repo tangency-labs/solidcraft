@@ -4283,6 +4283,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
+    // Split Body's dialog omits the script's body-local name selector. Keep it when the split
+    // still targets the same body. An explicit point or null takes precedence.
+    if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
+        && cid == "solid.split_body"
+        && str_(&params, "body") == Some(body.as_ref())
+        && let Some(parameters) = params.as_object_mut()
+    {
+        parameters.entry("keep_name_at").or_insert_with(|| json!(point));
+    }
     if let FeatureKind::Revolve { convention, join_profile_arcs, join_profile_curves, .. } = &old.kind
         && cid == "solid.revolve"
         && let Some(parameters) = params.as_object_mut()
@@ -4429,7 +4438,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     if let FeatureKind::SheetUnfold { body, refold: false, fixed: Some(fixed) } = &old.kind
         && cid == "sheet.unfold"
         && let Some(parameters) = params.as_object_mut()
-        && parameters.get("body").and_then(Value::as_str) == body.as_ref().map(|b| b.0.as_str())
+        && {
+            let named = parameters.get("body").and_then(Value::as_str);
+            // An unfold that named no body works on the only one there is. With the marker before
+            // the unfold, the model lacks what the unfold saw, so nothing is assumed.
+            let built = s.doc.marker.is_none_or(|marker| idx < marker);
+            named == body.as_ref().map(|b| b.0.as_str())
+                || (body.is_none() && built && matches!(&s.model.state().bodies[..], [only] if Some(only.name.as_str()) == named))
+        }
     {
         parameters.entry("fixed").or_insert_with(|| json!(fixed));
     }

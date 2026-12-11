@@ -103,6 +103,10 @@ pub(crate) fn control(app: &mut crate::SolveApp, params: &Value) -> Result<Value
     Ok(json!({"preset": preset, "count": app.viewport_status_fixture.items.len()}))
 }
 
+pub(crate) fn described(app: &crate::SolveApp) -> Vec<crate::ui_intent::Node> {
+    app.viewport_status_fixture.items.iter().filter_map(|i| crate::viewport_status::describe_item(i, true).map(|(node, _)| node)).collect()
+}
+
 pub(crate) fn show(app: &mut crate::SolveApp, ctx: &egui::Context, viewport: egui::Rect) {
     let fixture = &mut app.viewport_status_fixture;
     let folded = app.preferences.viewport_status_summary && fixture.items.len() >= 3;
@@ -134,11 +138,8 @@ pub(crate) fn show(app: &mut crate::SolveApp, ctx: &egui::Context, viewport: egu
     // Deliberately use the oldest specimen as newest to exercise chronology/slot divergence.
     // This is explicit specimen metadata, never an engine activation claim.
     let newest = fixture.items.first().map(|item| item.id.as_str()).unwrap_or_default();
-    let actions = if folded {
-        crate::ui_kit::viewport_status_summary(ctx, free, &fixture.items, newest, &mut fixture.presentation, key_contents)
-    } else {
-        crate::ui_kit::viewport_status_row(ctx, free, &fixture.items, &mut fixture.presentation, key_contents)
-    };
+    let items = fixture.items.iter().filter_map(|item| crate::viewport_status::describe_item(item, true)).collect();
+    let actions = crate::ui_kit::present::viewport_overlay::row(ctx, free, items, folded.then_some(newest), &mut fixture.presentation, key_contents);
     for action in actions {
         match action {
             StatusAction::Clear(id) => fixture.items.retain(|item| item.id != id),

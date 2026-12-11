@@ -1008,6 +1008,7 @@ classification replaced the old try-and-fall-through chain.
 | two cones or cylinders with one touching point | a singular quartic | (12, 2) [9, Thms 19–21] |
 | cone/sphere (sphere/cylinder) with one touching point | a singular quartic | (8, 2) [9, Thm 22] |
 | a round of the ball's radius (its offset collapsed onto its spine, a line or a circle) and a face whose offset crosses that spine (solidcore #2403) | a point | the ball's triangle, (4, 2) |
+| two rounds of the ball's radius whose spines cross: two axes, or an axis or a torus's centre circle and a torus's | a point | the ball's arc between their contact circles, revolved about the line square to both |
 
 A rational spine with a rational radius gives a real rational canal surface [35, Thm 5.1], and a
 rolling ball on a surface with rational offsets along a rational rail is rational [35, §4]; minimal
