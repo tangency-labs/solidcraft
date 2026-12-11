@@ -2664,19 +2664,22 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
+/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
+    use crate::viewport::Hit;
+    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
+        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+        _ => None,
+    })
+}
+
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
 /// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
 /// the view's centre when nothing is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
-    use crate::viewport::Hit;
-    for h in crate::viewport::pick(app, proj, at) {
-        match h {
-            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => {
-                return point;
-            }
-            _ => {}
-        }
+    if let Some(point) = model_point_under(app, proj, at) {
+        return point;
     }
     // Over empty space: the middle of the bodies in view, not of everything shown (#2616).
     if let Some(c) = crate::viewport::in_view_centre(app, proj) {
