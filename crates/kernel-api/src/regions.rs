@@ -80,6 +80,12 @@ pub trait Regions: Backend {
     /// read exactly, does not close or whose loops' places are not decided.
     fn plane_section_regions(&self, body: &Self::Form, plane: &Plane, tolerance: f64) -> Result<Vec<Region2>, Self::Error>;
 
+    /// The whole-turn cylinder wall that is face `face` (record order) of `body`, outside or bore,
+    /// measured to the body's length tolerance. An error for a mesh body, a face index past the
+    /// faces, and a face that is not such a wall (not a cylinder, a part of a turn, with openings
+    /// or split), in the kernel's words.
+    fn cylinder_wall(&self, body: &Self::Form, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall, Self::Error>;
+
     /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided.
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool>;
 }

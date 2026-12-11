@@ -2,6 +2,7 @@
 //! onto it in ([`solidcore::surface::cylinder_wall`]).
 
 pub use solidcore::surface::cylinder_wall::WallFrame;
+use solidcore_record::cell_grid_wall::CylinderWall;
 
 /// The frame of the plane with unit `normal`, through the point `w` from a point of the axis
 /// (unit direction `axis`), on the wall of radius `radius` ([`solidcore::surface::cylinder_wall::wall_frame`]);
@@ -94,9 +95,71 @@ pub fn wave_bounds(xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64) -> [f64; 4
     solidcore::surface::cylinder_wall::wave_bounds(xa, xb, r, zc, p, q)
 }
 
+/// The whole-turn cylinder wall that is face `face` (record order, by `order`) of `body`, outside
+/// or bore, measured to the length tolerance `tol`
+/// ([`solidcore::query::cylinder_wall::cylinder_wall`]), as the record's wall. The inner `Err` is
+/// the kernel's refusal in its words: the face is not a cylinder, is a part of a turn, has
+/// openings or is split.
+///
+/// # Errors
+/// [`crate::Error::Argument`] for a face index past the faces; those of the session.
+pub fn wall_of_face(
+    body: &crate::body::Body,
+    order: &crate::order::Order,
+    face: usize,
+    tol: f64,
+) -> crate::Result<Result<CylinderWall, String>> {
+    let id = crate::order::face(order, face)?;
+    let wall = crate::session::read_body("cylinder_wall", body, |k, b| {
+        Ok(Some(solidcore::query::cylinder_wall::cylinder_wall(
+            k, b, id, tol,
+        )))
+    })?;
+    match wall {
+        Some(Ok(w)) => Ok(Ok(CylinderWall {
+            axis_point: w.axis_point,
+            axis: w.axis,
+            x_dir: w.x_dir,
+            tangent: w.tangent,
+            radius: w.radius,
+            convex: w.convex,
+            z_lo: w.z_lo,
+            z_hi: w.z_hi,
+            facing_radius: w.facing_radius,
+            open_lo: w.open_lo,
+            open_hi: w.open_hi,
+            tol: w.tol,
+        })),
+        Some(Err(e)) => Ok(Err(e.0)),
+        None => Err(crate::Error::Exception),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A rod (radius 5, height 10) has one outside wall and no facing wall; its caps are refused
+    /// in words, and a face index past the faces is an argument error.
+    #[test]
+    fn a_rod_reads_as_an_outside_wall_and_its_caps_are_refused() {
+        let rod = crate::body::make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let (record, order) = rod.to_record().unwrap();
+        let mut walls = 0;
+        for face in 0..record.faces.len() {
+            match wall_of_face(&rod, &order, face, 1e-6).unwrap() {
+                Ok(w) => {
+                    walls += 1;
+                    assert!((w.radius - 5.0).abs() < 1e-9 && w.convex);
+                    assert!(((w.z_hi - w.z_lo).abs() - 10.0).abs() < 1e-9);
+                    assert_eq!(w.facing_radius, None);
+                }
+                Err(words) => assert!(!words.is_empty()),
+            }
+        }
+        assert_eq!(walls, 1);
+        assert!(wall_of_face(&rod, &order, record.faces.len(), 1e-6).is_err());
+    }
 
     #[test]
     fn an_outside_wall_and_a_bore_wrap_the_same_way_about_their_own_normals() {

@@ -901,6 +901,14 @@ pub fn segment_closest(_start: Vec3, _end: Vec3, _body: &Body, _to: Members) -> 
     refused("closest point")
 }
 
+/// The whole-turn cylinder wall that is face `face` of `body`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cylinder_wall(_body: &Body, _face: usize) -> Result<solidcraft_kernel_api::record::cell_grid_wall::CylinderWall> {
+    refused("cylinder wall")
+}
+
 /// The regions where `plane` cuts `body`.
 ///
 /// # Errors

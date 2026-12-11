@@ -38,6 +38,10 @@ impl Regions for Solidcore {
         crate::plane_section_regions(body, plane, tolerance)
     }
 
+    fn cylinder_wall(&self, body: &Body, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall> {
+        crate::cylinder_wall(body, face)
+    }
+
     fn regions_overlap(&self, a: &Region2, b: &Region2, eps: f64) -> Option<bool> {
         crate::regions_overlap(a, b, eps)
     }

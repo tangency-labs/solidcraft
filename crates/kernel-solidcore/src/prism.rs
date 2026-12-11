@@ -86,6 +86,22 @@ pub fn plane_section_regions(body: &Body, plane: &Plane, tolerance: f64) -> Resu
     })
 }
 
+/// The whole-turn cylinder wall that is face `face` (record order) of `body`, outside or bore,
+/// measured to the body's length tolerance. A mesh body, a face index past the faces and a face
+/// that is not such a wall are [`KernelError::Invalid`], the last in the kernel's words.
+/// solidcore's ([`solidcore_ops::cylinder_wall::wall_of_face`]).
+pub fn cylinder_wall(body: &Body, face: usize) -> Result<solidcore_record::cell_grid_wall::CylinderWall> {
+    let form = body.ops_body_result("cylinder wall", || KernelError::Invalid("a cell grid on a wall needs an exact body".into()))?;
+    let (ops, order) = &*form;
+    let tol = body.record().tolerance;
+    crate::guard("cylinder wall", || match solidcore_ops::cylinder_wall::wall_of_face(ops, order, face, tol) {
+        Ok(Ok(wall)) => Ok(wall),
+        Ok(Err(words)) => Err(KernelError::Invalid(words)),
+        Err(solidcore_ops::Error::Argument) => Err(KernelError::Invalid(format!("cylinder wall: the body has no face {face}"))),
+        Err(e) => Err(KernelError::Failed(format!("cylinder wall: {e}"))),
+    })
+}
+
 /// Whether `a` and `b` share area, by `eps`; `None` where that is not decided. solidcore's
 /// ([`solidcore_ops::prism::regions_overlap`]).
 #[must_use]
