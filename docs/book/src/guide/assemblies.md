@@ -80,7 +80,9 @@ every part back where it was when the mode began; Undo brings the work back. Sta
 While the mode is open, commands that make or change geometry (Extrude, Fillet, construction
 planes, sheet metal, Forms) are greyed with "Finish Assemble first"; components, joints, positions,
 the view, drawings and rendering still work. Outside the mode, a drag on a free part draws a
-selection box, and Move, Align and Joints still place parts from anywhere. In the mode, Alt + left
+selection box, and Move, Align and Joints still place parts from anywhere. A part that joints hold
+to something grounded still drags along its joints outside the mode: a hinge swings and a slider
+slides, so it never leaves its place. In the mode, Alt + left
 drag on a free part turns it about one steady axis: the world axis that points most at you, through
 the part's centre. Hold Shift too (Shift + Alt) to turn it about the face you grabbed: a flat
 face's normal through its centre, or a round face's own axis. The turn ring shows the axis and the
