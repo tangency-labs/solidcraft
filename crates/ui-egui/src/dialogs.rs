@@ -2497,6 +2497,15 @@ impl Dialog {
         self.inputs.get(self.active)
     }
 
+    /// A pick in the active input takes the whole of what it stands for (a text's letters, a
+    /// surface's faces) rather than the one item clicked. The chat's picks stay what was clicked
+    /// (a rim is one edge there, not its pieces), as do Measure's and the print faces' (a click on
+    /// one takes it out, not the other pieces of its surface in). The viewport lights the same.
+    pub(crate) fn picks_whole(&self) -> bool {
+        let one = matches!(self.kind, Kind::Measure { .. } | Kind::ChatContext | Kind::SaveMesh(_));
+        !one && self.active_input().is_some_and(|i| i.multi)
+    }
+
     /// Solid Extrude can use multiple coplanar body faces together as profiles.
     pub(crate) fn coplanar_face_profiles(&self, input: usize) -> Option<&SelInput> {
         if input == 0 && matches!(self.kind, Kind::Extrude { thin: false, .. }) { self.inputs.first() } else { None }
@@ -3248,11 +3257,10 @@ impl Dialog {
         let measure = matches!(self.kind, Kind::Measure { .. });
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
         // print faces: a click on one takes it out, not the other pieces of its surface in.
-        let one = measure || matches!(self.kind, Kind::ChatContext | Kind::SaveMesh(_));
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         let single =
-            if !one && self.active_input().is_some_and(|i| i.multi) { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+            if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
         let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
         // Extrude and revolve take profiles of one sketch; both lofts take sections

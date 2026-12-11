@@ -9486,6 +9486,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     (app.dialog.is_some(), app.tool.is_some()).hash(&mut h);
     // Which input is active decides what a round edge or face under the cursor stands for.
     app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept).hash(&mut h);
+    // ...and whether a pick there takes a whole text (`hovered_profiles`).
+    app.dialog.as_ref().map(crate::dialogs::Dialog::picks_whole).hash(&mut h);
     // And whether Measure is open, which lights one piece of an edge a seam splits.
     measuring_mesh_edges(app).hash(&mut h);
     solidcraft_theme::is_dark().hash(&mut h);
@@ -11557,6 +11559,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
+    // Shift picks and lights one letter of a text; set before the highlight is keyed and built.
+    crate::sketch_text::set_one_letter(mods.shift);
     // Suppress-snap chord and manipulator-free prefs; Shift midpoint targeting while sketching.
     crate::drag_snap::set_suppressed(crate::prefs::suppress_sketch_snap_held(app, mods));
     crate::tool_modifiers::set_manipulator_free(crate::prefs::manipulator_free_held(app, mods));
@@ -12160,7 +12164,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let held_mods = crate::tool_modifiers::Held::from_modifiers(mods);
     let (add, allow_toggle) = crate::tool_modifiers::selection_click(held_mods, app.preferences.selection_shift_add_only);
     // A plain pick edits the skip list in place. Selection chords share the ordinary toggle policy.
-    crate::sketch_text::set_one_letter(mods.shift);
     // Resting on the Line tool's last point switches lines and tangent arcs (#9489): only a free
     // pointer, nothing held or under way. Not `inside`: on that point the pointer is between the
     // new segment's value boxes, which take it from the view (as a shape being dragged out does).
@@ -13920,7 +13923,7 @@ fn dragged_with(app: &SolveApp, id: &str) -> Vec<String> {
 /// letter and a click would pick the whole text ([`picked_selection`]; an open dialog's input
 /// that takes one item at a time picks the letter alone), else the profile itself.
 fn hovered_profiles(app: &SolveApp, sketch: u64, index: usize) -> Vec<usize> {
-    let whole = app.dialog.as_ref().is_none_or(|d| d.active_input().is_some_and(|i| i.multi));
+    let whole = app.dialog.as_ref().is_none_or(|d| d.picks_whole());
     whole.then(|| crate::sketch_text::whole_text(&app.session, sketch, index)).flatten().unwrap_or_else(|| vec![index])
 }
 
