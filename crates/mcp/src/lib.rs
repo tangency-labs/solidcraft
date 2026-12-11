@@ -30,11 +30,15 @@ mod tools;
 pub use backend::Auto;
 pub use backend::Backend;
 pub use backend::BatchCallError;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::ChangeEvent;
 pub use backend::DesignState;
 pub use backend::DesignStructure;
 pub use backend::Headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Remote;
+#[cfg(not(target_arch = "wasm32"))]
+pub use backend::SubscribeOutcome;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;

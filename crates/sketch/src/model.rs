@@ -1,10 +1,12 @@
+use cad_geom::det::DetMath;
+
 /// The sketch's 2D point type, for the crate's other modules to take from here.
 pub(crate) use cad_values::Vec2;
 use cad_values::{Plane, Seg2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::link::{LinkGeom, LinkKind, LinkSource, sketch_axis_geom};
 use crate::union_find::{find, union};
@@ -65,14 +67,17 @@ pub enum SketchError {
 
 pub(crate) type Result<T> = std::result::Result<T, SketchError>;
 
-/// Adds many points and curves to a sketch at once ([`Sketch::batch`]), for an import of a dense
-/// drawing. It keeps every id the sketch holds in a set, so a new id costs one lookup instead of a
-/// search of the whole sketch, and makes the same ids and checks as [`Sketch::add_point`] and
-/// [`Sketch::add_curve`]. It borrows the sketch for its whole life, so nothing else can change
-/// the ids it keeps.
+/// Adds many points, curves and constraints to a sketch at once ([`Sketch::batch`]), for an import
+/// of a dense drawing. It keeps every id the sketch holds in a set, so a new id costs one lookup
+/// instead of a search of the whole sketch, and makes the same ids and checks as
+/// [`Sketch::add_point`], [`Sketch::add_curve`] and [`Sketch::add_constraint`]. It borrows the
+/// sketch for its whole life, so nothing else can change the ids it keeps.
 pub struct SketchBatch<'a> {
     sketch: &'a mut Sketch,
     taken: HashSet<String>,
+    /// The id of the first constraint of each `same_key`, what [`Sketch::same_constraint`]
+    /// finds: made on the first [`SketchBatch::add_constraint`].
+    same: Option<HashMap<SameKey, String>>,
 }
 
 impl SketchBatch<'_> {
@@ -90,9 +95,60 @@ impl SketchBatch<'_> {
         Ok(i)
     }
 
+    /// [`Sketch::add_line`].
+    pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.sketch.add_line_with(p0, p1, a, b, id, Some(&mut self.taken))
+    }
+
+    /// [`Sketch::fresh`]: the same id, asked of the ids the batch keeps. As there, the sketch
+    /// does not hold the id until the entity that takes it is added.
+    pub fn fresh(&mut self, prefix: &str) -> Result<String> {
+        self.sketch.next_id(prefix, Some(&self.taken))
+    }
+
+    /// [`SketchBatch::add_point`] for a point of link `link`: fixed, and held by the link.
+    pub(crate) fn add_link_point(&mut self, p: Vec2, link: &str) -> Result<usize> {
+        let i = self.add_point(p, None)?;
+        if let Some(sp) = self.sketch.points.get_mut(i) {
+            sp.fixed = true;
+            sp.link = Some(link.to_string());
+        }
+        Ok(i)
+    }
+
+    /// Adds `curve` as it is, with no check: its id is one [`SketchBatch::fresh`] just gave.
+    pub(crate) fn push_curve(&mut self, curve: Curve) {
+        self.taken.insert(curve.id.clone());
+        self.sketch.curves.push(curve);
+    }
+
     /// The sketch as the batch has left it so far.
     pub fn sketch(&self) -> &Sketch {
         self.sketch
+    }
+
+    /// [`Sketch::add_constraint`]: the same checks, id, and constraint returned when the sketch
+    /// already says it, which a table finds instead of a search of every constraint.
+    pub fn add_constraint(&mut self, kind: ConstraintKind, param: Option<String>) -> Result<String> {
+        self.sketch.validate(&kind)?;
+        let key = same_key(&kind);
+        let same = match key {
+            // A pierce, or a dimension (never the same as another): as `same_constraint` does.
+            None => self.sketch.same_constraint(&kind).map(str::to_owned),
+            Some(key) => {
+                let sketch = &*self.sketch;
+                self.same.get_or_insert_with(|| first_of_each_key(sketch)).get(&key).cloned()
+            }
+        };
+        if let Some(same) = same {
+            return Ok(same);
+        }
+        let id = self.sketch.push_constraint(kind, param, Some(&self.taken))?;
+        self.taken.insert(id.clone());
+        if let (Some(key), Some(same)) = (key, self.same.as_mut()) {
+            same.entry(key).or_insert_with(|| id.clone());
+        }
+        Ok(id)
     }
 
     fn keep(&mut self, id: impl FnOnce(&Sketch) -> Option<String>) {
@@ -100,6 +156,47 @@ impl SketchBatch<'_> {
             self.taken.insert(id);
         }
     }
+}
+
+/// What makes two geometric constraints the same for [`Sketch::same_constraint`]: the kind and
+/// its entities, in either order where the order doesn't matter. None for a pierce (it names a
+/// curve of another sketch by id) and a dimension.
+type SameKey = (u8, usize, usize, usize);
+
+fn same_key(k: &ConstraintKind) -> Option<SameKey> {
+    use ConstraintKind::*;
+    let pair = |x: usize, y: usize| if x <= y { (x, y) } else { (y, x) };
+    Some(match *k {
+        Coincident { p, q } => (0, pair(p, q).0, pair(p, q).1, 0),
+        PointOnCurve { p, c } => (1, p, c, 0),
+        Horizontal { l } => (2, l, 0, 0),
+        Vertical { l } => (3, l, 0, 0),
+        HorizontalPoints { p, q } => (4, pair(p, q).0, pair(p, q).1, 0),
+        VerticalPoints { p, q } => (5, pair(p, q).0, pair(p, q).1, 0),
+        Parallel { a, b } => (6, pair(a, b).0, pair(a, b).1, 0),
+        Perpendicular { a, b } => (7, pair(a, b).0, pair(a, b).1, 0),
+        Collinear { a, b } => (8, pair(a, b).0, pair(a, b).1, 0),
+        Tangent { a, b } => (9, pair(a, b).0, pair(a, b).1, 0),
+        Equal { a, b } => (10, pair(a, b).0, pair(a, b).1, 0),
+        Concentric { a, b } => (11, pair(a, b).0, pair(a, b).1, 0),
+        Midpoint { p, l } => (12, p, l, 0),
+        Symmetric { p, q, l } => (13, pair(p, q).0, pair(p, q).1, l),
+        Fix { p } => (14, p, 0, 0),
+        Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
+        SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
+        _ => return None,
+    })
+}
+
+/// The id of the first constraint of each key, the one [`Sketch::same_constraint`] finds.
+fn first_of_each_key(sk: &Sketch) -> HashMap<SameKey, String> {
+    let mut first = HashMap::new();
+    for c in &sk.constraints {
+        if let Some(key) = same_key(&c.kind) {
+            first.entry(key).or_insert_with(|| c.id.clone());
+        }
+    }
+    first
 }
 
 /// A sketch point. `fixed` points are constants for the solver.
@@ -286,6 +383,10 @@ pub struct Curve {
     /// The control spline owning this polygon side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_control_polygon_of: Option<String>,
+    /// The linked curve this sketch-owned piece was cut from (#8979). The piece is tied to it
+    /// by constraints and follows it when the link rebuilds; the source is hidden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut_from: Option<String>,
 }
 
 impl Curve {
@@ -334,7 +435,7 @@ fn arc_extension(p: Vec2, center: Vec2, radius: f64, start: f64, sweep: f64) -> 
     let pieces = (span.abs() / 5f64.to_radians()).ceil().clamp(1.0, 72.0) as usize;
     let at = |k: usize| {
         let a = from + span * k as f64 / pieces as f64;
-        center + Vec2::new(a.cos(), a.sin()) * radius
+        center + Vec2::new(a.det_cos(), a.det_sin()) * radius
     };
     (0..pieces).map(|k| (if k == 0 { p } else { at(k) }, at(k + 1))).collect()
 }
@@ -352,6 +453,13 @@ pub enum TwoCircles {
     /// One inside the other: the narrowest gap between the inner one and the outer one,
     /// `|ra − rb| − distance`.
     Nested,
+    /// From the far edge of `a` to the far edge of `b`: the overall extent of the two,
+    /// `distance + ra + rb` (#26202).
+    Overall,
+    /// From the far edge of `a` to the near edge of `b`: `distance + ra − rb` (#26202).
+    FarA,
+    /// From the near edge of `a` to the far edge of `b`: `distance − ra + rb` (#26202).
+    FarB,
 }
 
 impl TwoCircles {
@@ -376,6 +484,20 @@ impl TwoCircles {
             TwoCircles::Apart => distance - ra - rb,
             TwoCircles::Crossing => ra + rb - distance,
             TwoCircles::Nested => (ra - rb).abs() - distance,
+            TwoCircles::Overall => distance + ra + rb,
+            TwoCircles::FarA => distance + ra - rb,
+            TwoCircles::FarB => distance - ra + rb,
+        }
+    }
+    /// What a dimension with these edges reads as the circles lie: the distance between its two
+    /// edge points. As [`Self::gap`], except that a far edge and a near one stay a distance apart
+    /// when the circles have since moved one inside the other, where the signed gap turns
+    /// negative (radii 1 and 10, centres 2 apart: the far edge of the small one is 7 from the
+    /// near edge of the large one, not -7).
+    pub fn measured(self, distance: f64, ra: f64, rb: f64) -> f64 {
+        match self {
+            TwoCircles::FarA | TwoCircles::FarB => self.gap(distance, ra, rb).abs(),
+            _ => self.gap(distance, ra, rb),
         }
     }
     /// How far apart the centres are when the gap is `value` (the inverse of [`Self::gap`]).
@@ -384,7 +506,29 @@ impl TwoCircles {
             TwoCircles::Apart => ra + rb + value,
             TwoCircles::Crossing => ra + rb - value,
             TwoCircles::Nested => (ra - rb).abs() - value,
+            TwoCircles::Overall => value - ra - rb,
+            TwoCircles::FarA => value - ra + rb,
+            TwoCircles::FarB => value + ra - rb,
         }
+    }
+    /// Which edges a dimension between circles of radii `ra` and `rb` with centres `distance`
+    /// apart measures: the near edges as the circles lie ([`Self::of`]), or the far edge of
+    /// each circle `far_a` / `far_b` says, the edge that faces away from the other circle.
+    pub fn picked(distance: f64, ra: f64, rb: f64, far_a: bool, far_b: bool) -> TwoCircles {
+        match (far_a, far_b) {
+            (true, true) => TwoCircles::Overall,
+            (true, false) => TwoCircles::FarA,
+            (false, true) => TwoCircles::FarB,
+            (false, false) => TwoCircles::of(distance, ra, rb),
+        }
+    }
+    /// Whether the edge of circle `a` measured from goes to its far side.
+    pub fn far_a(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarA)
+    }
+    /// Whether the edge of circle `b` measured to goes to its far side.
+    pub fn far_b(self) -> bool {
+        matches!(self, TwoCircles::Overall | TwoCircles::FarB)
     }
 }
 
@@ -523,13 +667,17 @@ pub enum ConstraintKind {
     /// Distance from line `l` to the edge of circle or arc `c`, along the line's normal: the
     /// gap `|distance from the centre to the line| − radius` while the line misses the circle,
     /// or, `inside`, how far the edge reaches past the line, `radius − |distance|`, while the
-    /// line cuts it. Zero is tangency either way. An arc is measured to its whole circle.
+    /// line cuts it. Zero is tangency either way. With `far`, the distance from the line to the
+    /// far edge of the circle, the side that faces away from the line: `|distance| + radius`
+    /// (#26202). An arc is measured to its whole circle.
     LineCircleDistance {
         l: usize,
         c: usize,
         value: f64,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         inside: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        far: bool,
     },
     /// Distance from point `p` to the edge of circle or arc `c`, along the radius through the
     /// point: `|p − centre| − radius` while the point is outside the circle or, `inside`, how
@@ -545,7 +693,8 @@ pub enum ConstraintKind {
     /// Distance between the edges of circles or arcs `a` and `b`, along the line through their
     /// centres: the gap between them, how far they overlap, or the narrowest gap between the
     /// inner one and the outer one, as `circles` says ([`TwoCircles`]). Zero is tangency in each
-    /// case. Arcs are measured to their whole circles.
+    /// case. `circles` can also take either circle to its far edge, up to the overall extent of
+    /// the two. Arcs are measured to their whole circles.
     CircleCircleDistance {
         a: usize,
         b: usize,
@@ -1100,6 +1249,16 @@ fn is_default_view(v: &SketchView) -> bool {
     *v == SketchView::default()
 }
 
+/// Where a sketch's points, curves and links end, with its id counters ([`Sketch::added_mark`]):
+/// what [`Sketch::drop_added`] takes the sketch back to.
+#[derive(Clone, Debug)]
+pub struct AddedMark {
+    points: usize,
+    curves: usize,
+    links: usize,
+    counters: std::collections::BTreeMap<String, u64>,
+}
+
 impl Default for Sketch {
     fn default() -> Self {
         Sketch::new()
@@ -1143,6 +1302,26 @@ impl Sketch {
     /// what the evaluated sketch does.
     pub fn clear_id_counters(&mut self) {
         self.counters.clear();
+    }
+
+    /// Where the points, curves and links end now, and the id counters: see
+    /// [`Sketch::drop_added`].
+    pub fn added_mark(&self) -> AddedMark {
+        AddedMark { points: self.points.len(), curves: self.curves.len(), links: self.links.len(), counters: self.counters.clone() }
+    }
+
+    /// Drop the points, curves and links added after `mark` and put the id counters back, so a
+    /// link that failed partway ([`Sketch::add_link`] only appends) leaves nothing behind. A
+    /// list no longer than at `mark` is not touched, so a sketch still sharing it isn't copied.
+    pub fn drop_added(&mut self, mark: AddedMark) {
+        if self.points.len() > mark.points {
+            self.points.truncate(mark.points);
+        }
+        if self.curves.len() > mark.curves {
+            self.curves.truncate(mark.curves);
+        }
+        self.links.truncate(mark.links);
+        self.counters = mark.counters;
     }
 
     /// A new unused id with the given prefix (`l` → `l3`).
@@ -1239,7 +1418,7 @@ impl Sketch {
     /// [`SketchBatch`].
     pub fn batch(&mut self) -> SketchBatch<'_> {
         let taken = self.all_ids().map(str::to_owned).collect();
-        SketchBatch { sketch: self, taken }
+        SketchBatch { sketch: self, taken, same: None }
     }
     pub(crate) fn id_taken(&self, id: &str) -> bool {
         #[cfg(test)]
@@ -1291,9 +1470,10 @@ impl Sketch {
 
     /// The id of a curve about to be added, refused once the sketch holds the most curves it
     /// may ([`crate::limits::max_curves`]; past the ceiling a design file is not opened).
-    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str) -> Result<String> {
+    /// `taken`: as [`Sketch::new_id`].
+    pub(crate) fn curve_id(&mut self, id: Option<&str>, prefix: &str, taken: Option<&HashSet<String>>) -> Result<String> {
         self.curve_room()?;
-        self.new_id(id, prefix, None)
+        self.new_id(id, prefix, taken)
     }
 
     /// Room for one more curve under the limit in force.
@@ -1315,21 +1495,32 @@ impl Sketch {
         }
     }
 
-    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`.
-    fn own_point(&mut self, curve: &str, role: &str, p: Vec2) -> Result<usize> {
+    /// Endpoint ids of a curve's own points: `<curve>.start`, `.end`, `.center`. `taken`, when
+    /// given, holds every id the sketch has (a [`SketchBatch`]'s) and gets the new point's.
+    fn own_point(&mut self, curve: &str, role: &str, p: Vec2, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         let id = format!("{curve}.{role}");
-        if self.id_taken(&id) {
-            return self.add_point(p, None);
+        let free = !taken.as_deref().map_or_else(|| self.id_taken(&id), |t| t.contains(&id));
+        let i = self.add_point_with(p, free.then_some(id.as_str()), taken.as_deref())?;
+        if let (Some(t), Some(p)) = (taken, self.points.get(i)) {
+            t.insert(p.id.clone());
         }
-        self.add_point(p, Some(&id))
+        Ok(i)
     }
 
     /// Line between existing points `a` and `b`.
     pub fn add_line_pts(&mut self, a: usize, b: usize, id: Option<&str>) -> Result<usize> {
+        self.add_line_pts_with(a, b, id, None)
+    }
+
+    /// [`Sketch::add_line_pts`]; `taken` as in [`Sketch::own_point`].
+    fn add_line_pts_with(&mut self, a: usize, b: usize, id: Option<&str>, taken: Option<&mut HashSet<String>>) -> Result<usize> {
         if a >= self.points.len() || b >= self.points.len() || a == b {
             return Err(SketchError::Invalid("line needs two distinct points".into()));
         }
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
+        if let Some(t) = taken {
+            t.insert(id.clone());
+        }
         self.curves.push(Curve {
             id,
             kind: CurveKind::Line { a, b },
@@ -1341,34 +1532,49 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
 
     /// Line from `p0` to `p1`, reusing given point indices when provided.
     pub fn add_line(&mut self, p0: Vec2, p1: Vec2, a: Option<usize>, b: Option<usize>, id: Option<&str>) -> Result<usize> {
+        self.add_line_with(p0, p1, a, b, id, None)
+    }
+
+    /// [`Sketch::add_line`]; `taken` as in [`Sketch::own_point`], kept up to date with each id
+    /// made here as its entity joins the sketch.
+    fn add_line_with(
+        &mut self,
+        p0: Vec2,
+        p1: Vec2,
+        a: Option<usize>,
+        b: Option<usize>,
+        id: Option<&str>,
+        mut taken: Option<&mut HashSet<String>>,
+    ) -> Result<usize> {
         Self::check_pos(p0)?;
         Self::check_pos(p1)?;
-        let id = self.curve_id(id, "l")?;
+        let id = self.curve_id(id, "l", taken.as_deref())?;
         let a = match a {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, taken.as_deref_mut())?,
         };
         let b = match b {
             Some(i) if i < self.points.len() && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, taken.as_deref_mut())?,
         };
-        self.add_line_pts(a, b, Some(&id))
+        self.add_line_pts_with(a, b, Some(&id), taken)
     }
 
     pub fn add_circle(&mut self, center: Vec2, r: f64, c: Option<usize>, id: Option<&str>) -> Result<usize> {
         if !radius_in_range(r) {
             return Err(SketchError::Invalid(format!("radius {r}")));
         }
-        let id = self.curve_id(id, "c")?;
+        let id = self.curve_id(id, "c", None)?;
         let c = match c {
             Some(i) if i < self.points.len() => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1381,6 +1587,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1393,19 +1600,19 @@ impl Sketch {
             return Err(SketchError::Invalid("degenerate arc".into()));
         }
         let p1 = center + (p1 - center).normalized().ok_or_else(|| SketchError::Invalid("degenerate arc".into()))? * r;
-        let id = self.curve_id(id, "a")?;
+        let id = self.curve_id(id, "a", None)?;
         let n = self.points.len();
         let c = match pts[0] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "center", center)?,
+            _ => self.own_point(&id, "center", center, None)?,
         };
         let a = match pts[1] {
             Some(i) if i < n => i,
-            _ => self.own_point(&id, "start", p0)?,
+            _ => self.own_point(&id, "start", p0, None)?,
         };
         let b = match pts[2] {
             Some(i) if i < n && i != a => i,
-            _ => self.own_point(&id, "end", p1)?,
+            _ => self.own_point(&id, "end", p1, None)?,
         };
         self.curves.push(Curve {
             id,
@@ -1418,6 +1625,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -1427,10 +1635,16 @@ impl Sketch {
         if let Some(same) = self.same_constraint(&kind) {
             return Ok(same.to_string());
         }
+        self.push_constraint(kind, param, None)
+    }
+
+    /// The rest of [`Sketch::add_constraint`] once `kind` is valid and new: the limit, then the
+    /// id, asking `taken` when a [`SketchBatch`] gives it.
+    fn push_constraint(&mut self, kind: ConstraintKind, param: Option<String>, taken: Option<&HashSet<String>>) -> Result<String> {
         if self.constraints.len() >= crate::limits::max_constraints() {
             return Err(SketchError::TooLarge);
         }
-        let id = self.fresh("k")?;
+        let id = self.next_id("k", taken)?;
         self.constraints.push(Constraint {
             id: id.clone(),
             kind,
@@ -1449,6 +1663,8 @@ impl Sketch {
     /// same kind on the same entities, in either order where the order doesn't matter.
     pub fn same_constraint(&self, kind: &ConstraintKind) -> Option<&str> {
         use ConstraintKind::*;
+        #[cfg(test)]
+        crate::tests::count_constraint_scan();
         // A pierce names a curve of another sketch by id, so its identity is not a pair of
         // indices: the same point pierced by the same curve of the same sketch.
         if let Pierce { p, sketch, curve, .. } = kind {
@@ -1458,31 +1674,8 @@ impl Sketch {
                 .find(|c| matches!(&c.kind, Pierce { p: q, sketch: s, curve: k, .. } if q == p && s == sketch && k == curve))
                 .map(|c| c.id.as_str());
         }
-        let pair = |x: usize, y: usize| if x <= y { (x, y) } else { (y, x) };
-        let key = |k: &ConstraintKind| -> Option<(u8, usize, usize, usize)> {
-            Some(match *k {
-                Coincident { p, q } => (0, pair(p, q).0, pair(p, q).1, 0),
-                PointOnCurve { p, c } => (1, p, c, 0),
-                Horizontal { l } => (2, l, 0, 0),
-                Vertical { l } => (3, l, 0, 0),
-                HorizontalPoints { p, q } => (4, pair(p, q).0, pair(p, q).1, 0),
-                VerticalPoints { p, q } => (5, pair(p, q).0, pair(p, q).1, 0),
-                Parallel { a, b } => (6, pair(a, b).0, pair(a, b).1, 0),
-                Perpendicular { a, b } => (7, pair(a, b).0, pair(a, b).1, 0),
-                Collinear { a, b } => (8, pair(a, b).0, pair(a, b).1, 0),
-                Tangent { a, b } => (9, pair(a, b).0, pair(a, b).1, 0),
-                Equal { a, b } => (10, pair(a, b).0, pair(a, b).1, 0),
-                Concentric { a, b } => (11, pair(a, b).0, pair(a, b).1, 0),
-                Midpoint { p, l } => (12, p, l, 0),
-                Symmetric { p, q, l } => (13, pair(p, q).0, pair(p, q).1, l),
-                Fix { p } => (14, p, 0, 0),
-                Smooth { a, b } => (15, pair(a, b).0, pair(a, b).1, 0),
-                SymmetricLines { a, b, l } => (16, pair(a, b).0, pair(a, b).1, l),
-                _ => return None,
-            })
-        };
-        let want = key(kind)?;
-        self.constraints.iter().find(|c| key(&c.kind) == Some(want)).map(|c| c.id.as_str())
+        let want = same_key(kind)?;
+        self.constraints.iter().find(|c| same_key(&c.kind) == Some(want)).map(|c| c.id.as_str())
     }
 
     /// The meeting end points `(end_of_a, end_of_b)` of two distinct open curves `a` and `b` for a
@@ -1601,6 +1794,8 @@ impl Sketch {
                     return Err(SketchError::Invalid("curvature continuity needs two curves sharing an end point".into()));
                 }
             }
+            // A line perpendicular to a circle or arc is normal to it: through its centre (#29416).
+            Perpendicular { a, b } if is_line(a) && is_round(b) || is_round(a) && is_line(b) => {}
             Parallel { a, b } | Perpendicular { a, b } | Collinear { a, b } | Angle { a, b, .. } => {
                 need_line(a)?;
                 need_line(b)?;
@@ -2152,15 +2347,35 @@ impl Sketch {
                 union(&mut root, p, q);
             }
         }
-        let ends: Vec<Vec<usize>> =
-            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| vec![find(&mut root, a), find(&mut root, b)]).unwrap_or_default()).collect();
-        // Each ellipse with whichever of its axes are left (one may have been deleted).
+        let ends: Vec<Option<[usize; 2]>> =
+            self.curves.iter().map(|c| c.kind.ends().map(|(a, b)| [find(&mut root, a), find(&mut root, b)])).collect();
+        // The curves with an end at each root: a curve's neighbours are the curves listed at its
+        // own ends' roots, the ones that share an end root with it.
+        let mut at: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (j, e) in ends.iter().enumerate() {
+            for p in e.iter().flatten() {
+                let curves = at.entry(*p).or_default();
+                if curves.last() != Some(&j) {
+                    curves.push(j);
+                }
+            }
+        }
+        // Each ellipse with whichever of its axes are left (one may have been deleted), and the
+        // groups each curve is in.
         let ellipses: Vec<Vec<usize>> = (0..self.curves.len())
             .filter_map(|e| {
                 let (major, minor) = self.ellipse_axis_lines(e)?;
                 Some(std::iter::once(e).chain(major.map(|(l, _)| l)).chain(minor.map(|(l, ..)| l)).collect())
             })
             .collect();
+        let mut groups_of: Vec<Vec<usize>> = vec![Vec::new(); self.curves.len()];
+        for (g, group) in ellipses.iter().enumerate() {
+            for &m in group {
+                if let Some(groups) = groups_of.get_mut(m) {
+                    groups.push(g);
+                }
+            }
+        }
         let mut seen = vec![false; self.curves.len()];
         let mut stack = vec![ci];
         let mut out = Vec::new();
@@ -2172,14 +2387,19 @@ impl Sketch {
                 *s = true;
             }
             out.push(i);
-            let mine = ends.get(i).cloned().unwrap_or_default();
-            for (j, e) in ends.iter().enumerate() {
-                if !seen.get(j).copied().unwrap_or(true) && e.iter().any(|p| mine.contains(p)) {
-                    stack.push(j);
+            if let Some(Some([a, b])) = ends.get(i) {
+                for p in [Some(a), (a != b).then_some(b)].into_iter().flatten() {
+                    for &j in at.get(p).into_iter().flatten() {
+                        #[cfg(test)]
+                        crate::tests::count_chain_candidate();
+                        if !seen.get(j).copied().unwrap_or(true) {
+                            stack.push(j);
+                        }
+                    }
                 }
             }
-            for group in &ellipses {
-                if group.contains(&i) {
+            for &g in groups_of.get(i).into_iter().flatten() {
+                if let Some(group) = ellipses.get(g) {
                     stack.extend(group);
                 }
             }
@@ -2604,6 +2824,7 @@ impl Sketch {
             infinite: false,
             spline_handle_of: None,
             spline_control_polygon_of: None,
+            cut_from: None,
         });
         Ok(self.curves.len() - 1)
     }
@@ -2969,6 +3190,8 @@ impl Sketch {
         self.keep_ties_through(&orphans);
         self.remove_points(&orphans);
         self.prune_links();
+        // A source deleted by id leaves its pieces plain curves of the sketch (#8979).
+        self.release_cut_pieces();
         self.prune_patterns();
         let axes = self.prune_groups();
         self.remove_group_axes(axes);

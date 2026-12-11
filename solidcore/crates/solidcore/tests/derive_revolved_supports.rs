@@ -896,9 +896,20 @@ fn a_reader_takes_a_torus_labels_own_numbers_only_where_the_form_is_off_the_toru
                     if arc >= 60.0 {
                         assert!(lies, "{at}: the form lies on the torus found in it");
                         // a tube of radius 1 at 26 from the axis, away from the origin, is found
-                        // 1e-12 to 4e-12 off its parametrisation (margin 1.7 to 2.8): not proved
+                        // 1e-12 to 4e-12 off its parametrisation (margin 1.7 to 2.8): not proved.
+                        // At the origin the same tube sits on the bound: 60 degrees about 137
+                        // gives a margin of 0.84 with glibc's atan2 and 1.39 with the MSVC CRT's,
+                        // whose last bits differ (`det::atan2` still calls the platform's libm,
+                        // #13866). Either answer is right there, and the match below checks each.
                         let unproved = major == 26.0 && minor == 1.0 && origin.length() != 0.0;
-                        assert_eq!(stands, !unproved, "{at}: the form proves the torus found");
+                        let on_the_bound = major == 26.0
+                            && minor == 1.0
+                            && origin.length() == 0.0
+                            && arc == 60.0
+                            && mid == 137.0;
+                        if !on_the_bound {
+                            assert_eq!(stands, !unproved, "{at}: the form proves the torus found");
+                        }
                     }
                     match own {
                         _ if stands => assert!(own.is_none(), "{at}: the torus found is kept"),

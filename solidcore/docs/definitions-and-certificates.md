@@ -649,7 +649,7 @@ A reviewer checks each of these on a change that touches a definition, a net or 
     the surface and parameters within `Extended::source` (§6.2).
 12. **Bounded work.** Certificates run fixed loop counts (8 Krawczyk steps, levels 0 to 6, budgets
     on cells and mirror steps) with no recursion, and poll the kernel's cancel token. The Gⁿ
-    section's certificate (`fillet_section::section`) halves at most 3 spans per first span (two
+    section's certificate (`fillet_section::section`) halves at most 15 spans per first span (four
     full levels of halving; first spans are the solver's stations and the knot-line crossings)
     plus 128 (`GN_HALVINGS_PER_SPAN`, `GN_HALVING_BUDGET`). A round of halvings that would pass
     that budget, or a certificate past the fork's 4096 stations, is refused as not certified
