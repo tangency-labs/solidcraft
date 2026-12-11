@@ -433,3 +433,15 @@ fn a_length_limit_proof_observes_cancellation_during_refinement() {
         );
     }
 }
+
+#[test]
+fn a_narrow_length_proof_observes_cancellation_during_refinement() {
+    let mut k = Kernel::default();
+    let arc = cone_arc();
+    let interval = Extent1d::from_min_max(1.0, 1.25);
+    let token = solidcore::kernel::CancelToken::after_polls(3);
+    k.set_cancel_token(token.clone());
+    let error = arc.length_bound(&k, &interval, 0.0).unwrap_err();
+    assert!(error.is_cancelled());
+    assert_eq!(token.polls(), Some(3));
+}

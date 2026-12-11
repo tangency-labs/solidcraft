@@ -173,10 +173,10 @@ impl Curve {
                     arc_bound(k, self, el.base(), el.x_radius().max(el.y_radius()), a, b)?;
                 Ok(at_floor(bracket, width, pieces))
             }
-            CurveKind::Ellipse(el) => spline_bound(el.base(), a, b, width),
-            CurveKind::BSpline(c) => spline_bound(c, a, b, width),
-            CurveKind::Parabola(c) => spline_bound(c.base(), a, b, width),
-            CurveKind::Hyperbola(c) => spline_bound(c.base(), a, b, width),
+            CurveKind::Ellipse(el) => spline_bound(k, el.base(), a, b, width),
+            CurveKind::BSpline(c) => spline_bound(k, c, a, b, width),
+            CurveKind::Parabola(c) => spline_bound(k, c.base(), a, b, width),
+            CurveKind::Hyperbola(c) => spline_bound(k, c.base(), a, b, width),
             _ => Err(SolidError::Unsupported {
                 operation: OP,
                 reason: "no certified length for this curve kind",
@@ -838,13 +838,14 @@ impl Ord for Queued {
 /// where that part is no more than the piece's rounding, which halving does not narrow
 /// (each piece carries its own): past that the bracket would widen. The result depends on
 /// the widths alone.
-fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached> {
+fn spline_bound(k: &Kernel, c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached> {
     if c.degree()? == 0 {
         return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
     }
     let mut spans: Vec<Span> = Vec::new();
     let mut queue = std::collections::BinaryHeap::new();
     for w in breaks(c, a, b)?.windows(2) {
+        k.check_cancelled(OP)?;
         let [lo, hi] = w else { continue };
         if hi <= lo {
             continue;
@@ -866,6 +867,7 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached>
     // whether the halving stopped because the widest piece is mostly rounding
     let mut floored = false;
     while pieces < MAX_PIECES {
+        k.check_cancelled(OP)?;
         if halvings % 64 == 0 && total(&queue, &done) <= width {
             break;
         }
