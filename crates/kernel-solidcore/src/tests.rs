@@ -5168,3 +5168,38 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     // The words are the library's own, as before.
     assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
 }
+
+/// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
+/// and comes back to it at a sharp tip, so its one face has a pole at each end, shelled closed.
+/// The inward offset of the profile meets the axis short of the tip (at y = 173.494068 for
+/// d = 2); the offset generator was cut at the axis only where it met it once, and this one
+/// also meets it at the nose's offset, (0, d), so it ran on past the axis and the shell was
+/// refused (status 1001). The same curve split in two at t = 1/2 (two faces, one pole
+/// each) was shelled. The wall is the body less the cavity, each pi times the integral of
+/// r^2 dy (r the radius, y along the axis): the body's along the Bézier, the cavity's along its
+/// offset c + d n, whose derivative is c' + d n', from the nose's offset (0, d) to where it
+/// meets the axis (y = 173.494068 for d = 2), by adaptive quadrature to 1e-13: 28161.2768401
+/// for d = 2, 7487.5065305 for d = 0.5. The kernel's offset generator is a B-spline within its
+/// approximation tolerance of the offset: within a millionth.
+#[test]
+fn shell_a_body_revolved_from_one_spline_from_the_axis_back_to_it() {
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    let pts = [(0.0, 0.0), (10.0, 0.0), (24.0, 30.0), (26.0, 90.0), (10.0, 150.0), (0.0, 180.0)];
+    for (i, (x, y)) in pts.iter().enumerate() {
+        p[i] = Vec2::new(*x, *y);
+    }
+    let profile = Region2 {
+        outer: Loop2 { segs: vec![Seg2::Bezier { n: 5, p }, Seg2::Line { a: Vec2::new(0.0, 180.0), b: Vec2::new(0.0, 0.0) }] },
+        holes: vec![],
+    };
+    let b = revolve(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    let m = measure(&b).unwrap();
+    assert_eq!(m.faces, 1);
+    assert!(rel(m.volume, 114905.08514808142) < 1e-9, "{}", m.volume);
+    for (wall, want) in [(2.0, 28161.276840144725), (0.5, 7487.506530504761)] {
+        let s = shell(&b, &[], wall).unwrap_or_else(|e| panic!("wall {wall}: {e}"));
+        let ms = measure(&s).unwrap();
+        assert!(rel(ms.volume, want) < 1e-6, "wall {wall}: {} vs {want}", ms.volume);
+        assert_eq!((ms.faces, ms.shells), (2, 2), "wall {wall}");
+    }
+}

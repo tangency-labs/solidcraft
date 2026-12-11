@@ -55,12 +55,12 @@ pub use build::{
 pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
-pub use offset_backend::{face_inner_points, transform_face};
+pub use offset_backend::transform_face;
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
 pub use point_path::sweep_point_path_with;
-pub use polyhedron::{draft, offset_faces, shell};
+pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -266,6 +266,7 @@ pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;
 pub use blend::SETBACK_AT_LEAST;
+pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
 pub use blend::built_fit_note;
@@ -292,6 +293,7 @@ pub use blend::tangent_chain_closes;
 pub use blend::tangent_chain_edges;
 pub use blend::with_fit_note;
 pub use blend::without_fit_note;
+pub use blend::{FilletOverflow, fillet_overflow_scope};
 pub use blend_corner::fillet_radii;
 pub use blend_variable::RadiusSpline;
 pub use blend_variable::Taper;
@@ -319,6 +321,7 @@ pub use body::MeshTolerance;
 pub use body::OUTLINE_TRIM_SAMPLES;
 pub use body::Paint;
 pub use body::PlanStats;
+pub use body::PlanarFaces;
 pub use body::PointClass;
 pub use body::RayPick;
 pub use body::Refusal;
@@ -336,7 +339,7 @@ pub use body::placed_mesh;
 pub use body::record_curve_heap_bytes;
 pub use body::straight_direction;
 pub use body::transformed_plan;
-pub use body::{KernelFormMask, KernelForms, WeakBodyIdentity};
+pub use body::{KernelFormMask, KernelForms, LetGoForm, WeakBodyIdentity};
 pub use boundary::Boundary;
 pub use boundary::boundary_patch;
 pub use boundary_network::BoundaryCurve;
@@ -609,6 +612,8 @@ pub use solidcraft_kernel_api::EdgeExact;
 pub use solidcraft_kernel_api::FaceExact;
 pub use solidcraft_kernel_api::body_values::EdgeCurveKind;
 pub use solidcraft_kernel_api::body_values::MaterialSides;
+/// What [`fillet_overflow_scope`] holds.
+pub use solidcraft_smlib::OverflowScope as OverflowScopeHandle;
 pub use solidcraft_smlib::hold_a_kernel;
 pub use solidcraft_smlib::start;
 pub use solidcraft_smlib::stop::Stop;
@@ -656,6 +661,7 @@ pub use step_in::StepImport;
 pub use step_in::StepMetadata;
 pub use step_in::StepNode;
 pub use step_in::StepReading;
+pub use step_in::finish_kept_imports;
 pub use step_in::forget_recent_step_imports;
 /// The memory a STEP file may need, checked before it is opened to warn about it (#15588).
 pub use step_in::p21::check_memory as step_check_memory;
@@ -805,7 +811,7 @@ pub use surfaces::sweep_sheet_whole_curves;
 pub use surfaces::sweep_sheet_with;
 pub use surfaces::thicken_opposite_sides;
 pub use surfaces::unstitch;
-pub use surfaces::{check_round_picks, rounded_parts};
+pub use surfaces::{check_round_picks, rounded_parts, sewn_along_whole_edges};
 pub use sweep_path::RailFit;
 pub use sweep_path::SweepControl;
 pub use sweep_path::SweepOrientation;

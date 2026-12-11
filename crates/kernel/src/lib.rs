@@ -125,8 +125,34 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletTurn, OffsetCause, RailFit, SweepOrientation, TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, RailFit, SweepOrientation,
+    TrimKeep,
 };
+
+/// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
+/// dropped.
+#[cfg(feature = "solidcore")]
+pub type FilletOverflowScope = solidcraft_kernel_solidcore::OverflowScopeHandle;
+/// What [`fillet_overflow_scope`] holds (the stub build makes no fillet).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct FilletOverflowScope;
+
+/// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
+/// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
+/// With none held a fillet rolls past it ([`FilletOverflow::RollPast`]), as before the choice.
+#[must_use = "the overflow holds only while the scope is kept"]
+pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::fillet_overflow_scope(overflow)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = overflow;
+        FilletOverflowScope
+    }
+}
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
@@ -218,6 +244,16 @@ pub enum Which {
     /// solidcore removed and runs no modelling operation.
     #[cfg(not(feature = "solidcore"))]
     Stub,
+}
+
+/// The kernel providing the sampled-path and cage queries for a pipe sweep.
+pub fn pipe_geometry() -> Result<&'static dyn solidcraft_kernel_api::pipe::PipeGeometry> {
+    match which(solidcraft_kernel_api::OpKind::Sweep) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(&solidcraft_kernel_solidcore::backend::Solidcore),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(KernelError::Failed(stub::NO_KERNEL.into())),
+    }
 }
 
 /// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub

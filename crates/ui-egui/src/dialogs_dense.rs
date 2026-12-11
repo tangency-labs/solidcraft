@@ -70,7 +70,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Thread { .. } => Some("solid.thread"),
         Kind::ReplaceFace => Some("solid.replace_face"),
         Kind::BoundaryFill { .. } => Some("solid.boundary_fill"),
-        Kind::Align { .. } => Some("solid.align"),
+        // Components align through `occurrence.align`, which Assemble mode allows.
+        Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
@@ -254,6 +255,16 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         }
         _ => true,
     }
+}
+
+/// Whether Keep Edges changes what the fillet `extra` asks for builds today (#30466): a constant
+/// round of the radius asked, whichever way it turns (convex, or concave once a concave round
+/// keeps its edges too). A variable, chord-width or curvature fillet, or a radius reduced or
+/// tapered to fit, rolls past the edge whatever it says (#30612). The one place that decides
+/// where the toggle is live: a kind of fillet that learns to keep its edges is added here.
+pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant")
+        && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
 }
 
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
@@ -1271,20 +1282,32 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer && *ctype > 0 {
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
-            render(
-                host,
-                [Field::section(
-                    "fillet_options",
-                    "Options",
-                    true,
-                    vec![
-                        Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
-                            .with_help(tr!("ui.fillet_color_edges_tip")),
-                    ],
-                )],
+            // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
+            // default for a new fillet; off, it rolls past it, as a fillet saved before the
+            // option does. Kept in `extra` as solid.fillet's `overflow`.
+            let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
+            let mut keep_edges = kept_edges;
+            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if !*chamfer {
+                // Greyed where it has no effect yet: a fillet other than a constant round of the
+                // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
+                // still saves `keep_edges`, so the fillet keeps the edge once those land.
+                // (not an option `fillet_option_applies` drops: a fillet's saved `overflow` is
+                // always sent, so editing it never changes its choice)
+                let lone = d.inputs.first().is_none_or(|i| i.items.len() <= 1);
+                let applies = keep_edges_applies(&d.extra) && lone;
+                let help = if applies { tr!("ui.fillet_keep_edges_tip") } else { tr!("ui.fillet_keep_edges_not_yet") };
+                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).enabled(applies).with_help(help));
+            }
+            options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
+            options.push(
+                Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
+                    .with_help(tr!("ui.fillet_color_edges_tip")),
             );
+            render(host, [Field::section("fillet_options", "Options", true, options)]);
+            if keep_edges != kept_edges {
+                d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
+            }
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
@@ -1417,6 +1440,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
@@ -1585,6 +1609,10 @@ pub(crate) fn primitive_label(key: &str) -> &str {
         "length" => "ui.length",
         "width" => "ui.width",
         "height" => "ui.height",
+        "top_x_min" => "ui.wedge_top_x_min",
+        "top_x_max" => "ui.wedge_top_x_max",
+        "top_z_min" => "ui.wedge_top_z_min",
+        "top_z_max" => "ui.wedge_top_z_max",
         "diameter" => "ui.diameter",
         "radius" => "ui.radius",
         "top_diameter" => "ui.top_diameter",
@@ -2157,21 +2185,35 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *cmd == "solid.coil" {
                 enter |= coil_size_row(host, &mut d.extra, &length_default(&app.session, "20"));
             }
-            for (k, v) in fields.iter_mut() {
-                if from_sketch && (*k == "diameter" || *k == "section_size") {
-                    continue;
+            if *cmd == "solid.wedge" {
+                let mut top_fields = Vec::new();
+                for (k, v) in fields.iter_mut() {
+                    if matches!(*k, "top_x_min" | "top_x_max" | "top_z_min" | "top_z_max") {
+                        top_fields.push(Field::expr(k, primitive_label(k), v, ""));
+                    } else {
+                        enter |= render(host, [Field::expr(k, primitive_label(k), v, "")]);
+                    }
                 }
-                // Sized by height: the Height row takes the slot of the field it replaces.
-                if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
-                    enter |= coil_height_row(host, &mut d.extra, from_sketch);
-                    continue;
+                if !top_fields.is_empty() {
+                    enter |= render(host, [Field::section("wedge_top_face", "ui.wedge_top_face", true, top_fields)]);
                 }
-                // Revolutions steps by whole turns like the other counts (#7481).
-                enter |= if *k == "revolutions" {
-                    count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
-                } else {
-                    render(host, [Field::expr(k, primitive_label(k), v, "")])
-                };
+            } else {
+                for (k, v) in fields.iter_mut() {
+                    if from_sketch && (*k == "diameter" || *k == "section_size") {
+                        continue;
+                    }
+                    // Sized by height: the Height row takes the slot of the field it replaces.
+                    if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
+                        enter |= coil_height_row(host, &mut d.extra, from_sketch);
+                        continue;
+                    }
+                    // Revolutions steps by whole turns like the other counts (#7481).
+                    enter |= if *k == "revolutions" {
+                        count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
+                    } else {
+                        render(host, [Field::expr(k, primitive_label(k), v, "")])
+                    };
+                }
             }
             if *cmd == "solid.coil" {
                 let picked_axis = d.inputs.get(1).is_some_and(|input| !input.items.is_empty());
@@ -3616,6 +3658,28 @@ mod tests {
                     check(&h, &what);
                 }
             }
+        }
+    }
+
+    /// Keep Edges is live for a constant round of the radius asked and greyed for the fillets that
+    /// roll past whatever it says (#30612): variable, chord-width, curvature, spline and two
+    /// distances, and a reduced or tapered radius.
+    #[test]
+    fn keep_edges_is_live_only_where_it_has_an_effect() {
+        let with = |pairs: &[(&str, &str)]| {
+            let mut extra = serde_json::Map::new();
+            for (k, v) in pairs {
+                extra.insert((*k).into(), json!(v));
+            }
+            keep_edges_applies(&extra)
+        };
+        assert!(with(&[]));
+        assert!(with(&[("type", "constant"), ("fit", "exact")]));
+        for t in ["variable", "chord", "curvature", "spline", "two_distance"] {
+            assert!(!with(&[("type", t)]), "{t}");
+        }
+        for fit in ["reduce", "taper"] {
+            assert!(!with(&[("fit", fit)]), "{fit}");
         }
     }
 

@@ -151,6 +151,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h
         }),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
+        // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
+        // position, so the inputs a build before it knew keep theirs.
+        (
+            "thread_with_clearance",
+            json!({"type": "thread", "face": o, "length": "thread.length", "tip": "start", "chamfer_angle": "thread.chamfer_angle",
+                "chamfer_depth": "thread.chamfer_depth", "clearance": "thread.clearance"}),
+        ),
         (
             "shaft_spline",
             json!({"type": "shaft_spline", "shaft": o, "shaft_start": o, "bore": o, "bore_start": o, "form": "involute",

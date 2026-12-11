@@ -2488,6 +2488,27 @@ fn a_sketch_on_a_flange_face_attaches_to_its_panel() {
     assert_eq!(frozen["attachment"], "fixed");
 }
 
+/// The same sketch on the flange face of the design opened again from a file that keeps its
+/// model: the face's frame is still the flat pattern's, so the hole drawn 7 mm up the face in it
+/// is cut where it is in the design never saved, at x = 30, z = 12.
+#[test]
+fn a_sketch_on_a_flange_face_of_a_reopened_design_is_in_the_flat_patterns_frame() {
+    let ba = FRAC_PI_2 * (2.5 + 0.44 * 2.5);
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    let path = std::env::temp_dir().join(format!("solidcraft-flange-frame-{}.solidcraft", std::process::id()));
+    std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+    let mut t = Session::default();
+    let opened = t.execute("doc.open", &json!({"path": path}));
+    std::fs::remove_file(&path).unwrap();
+    opened.unwrap();
+    assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+    let made = circle_sketch(&mut t, "Holes", json!({"face": [50, 2.5, 12]}), [30.0, 5.0 - ba - 7.0], 3.6);
+    assert_eq!(made["attachment"], "exact_face");
+    run(&mut t, "solid.extrude", json!({"sketch": "Holes", "distance": 2.5, "direction": "negative", "operation": "cut"}));
+    assert!(!contains(&t, [30.0, 1.25, 12.0]) && contains(&t, [30.0, 1.25, 14.5]) && contains(&t, [33.0, 1.25, 12.0]));
+}
+
 /// The thickness of a sheet comes from a parameter: the flange's face moves with it, and a
 /// sketch frozen on the old plane cuts a blind pocket in the thicker sheet. The attached
 /// sketch cuts the same hole as one drawn on the thicker sheet in the first place.
@@ -13778,5 +13799,115 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
         let alone = max_x(vec![shallow.clone()]);
         let both = max_x(vec![wall, shallow]);
         assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
+    }
+}
+
+fn u_channel_with_returns(first_pos: &str, second_pos: &str, reverse_returns: bool) -> Session {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S2", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": 0.44, "gap": "2 mm", "active": true}),
+    );
+    base(&mut s, 50.0, 42.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[25.0, 0.0, 2.0], [25.0, 42.0, 2.0]], "height": "40", "angle": "90 deg", "position": first_pos}));
+    let box_bounds = bbox(&mut s);
+    let y_min = box_bounds["min"][1].as_f64().unwrap();
+    let y_max = box_bounds["max"][1].as_f64().unwrap();
+    let mut return_edges = vec![[50.0, y_min + 2.0, 22.0], [50.0, y_max - 2.0, 22.0]];
+    if reverse_returns {
+        return_edges.reverse();
+    }
+    run(&mut s, "sheet.flange", json!({"edges": return_edges, "height": "20", "angle": "90 deg", "position": second_pos}));
+    s
+}
+
+/// #14212: inside-position bends on a U-channel leave the base plate's outer strip edge
+/// `thickness` outside the bend anchor; closing corners against those inside bends must close both
+/// symmetric return corners cleanly, and flush solid cuts on the base plate whose cut wall merges
+/// coplanarly with the bend end walls at x = 46 must succeed.
+#[test]
+fn inside_u_channel_return_flanges_close_corners_and_allow_flush_box_cut() {
+    let x_end = 48.0 - 2.0_f64.sqrt();
+    let expected_delta = -(x_end - 46.0) * 34.0 * 2.0;
+    for corner in [[46.0, 4.0, 0.0], [46.0, 0.0, 0.0]] {
+        let width = if corner[1] == 0.0 { 42.0 } else { 34.0 };
+        let mut s = u_channel_with_returns("inside", "inside", false);
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let pre_cut_vol = volume(&mut s);
+        let bends = bend_lengths(&mut s);
+        assert_eq!(bends.len(), 4);
+        assert!((bends[0] - 46.0).abs() < 1e-6 && (bends[1] - 46.0).abs() < 1e-6, "bends: {bends:?}");
+        assert!((bends[2] - 36.0).abs() < 1e-6 && (bends[3] - 36.0).abs() < 1e-6, "bends: {bends:?}");
+
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 4.0, "width": width, "height": 2.0, "operation": "cut"}));
+        assert!(no_errors_or_warnings(&s), "corner {corner:?}: {:?}", s.model.results);
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1);
+        let delta = volume(&mut s) - pre_cut_vol;
+        assert!((delta - expected_delta).abs() < 1e-4, "corner {corner:?}: delta {delta} vs {expected_delta}");
+        flat(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+    }
+}
+
+#[test]
+fn inside_u_channel_return_flanges_allow_face_extrude_cut_partial_and_flush() {
+    let x_end = 48.0 - 2.0_f64.sqrt();
+    for (distance, expected_delta) in [(-4.0, -4.0 * 34.0 * 2.0), (-(x_end - 46.0), -(x_end - 46.0) * 34.0 * 2.0)] {
+        let mut s = u_channel_with_returns("inside", "inside", false);
+        let pre_cut_vol = volume(&mut s);
+        run(&mut s, "solid.extrude", json!({"face": [x_end, 21.0, 1.0], "distance": distance, "operation": "cut"}));
+        assert!(no_errors_or_warnings(&s), "distance {distance}: {:?}", s.model.results);
+        let body = &s.model.state().bodies[0].body;
+        assert!(body.validity().is_empty() && body.shell_count() == 1);
+        let delta = volume(&mut s) - pre_cut_vol;
+        assert!((delta - expected_delta).abs() < 1e-4, "distance {distance}: delta {delta} vs {expected_delta}");
+        flat(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+    }
+}
+
+#[test]
+fn cut_into_bend_along_coplanar_end_wall_remains_refused() {
+    let mut s = u_channel_with_returns("inside", "inside", false);
+    let err = s
+        .execute("solid.box", &json!({"corner": [44.0, 0.0, 0.0], "length": 6.0, "width": 42.0, "height": 2.0, "operation": "cut"}))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.is_empty());
+}
+
+#[test]
+fn symmetric_double_return_flanges_close_both_corners_across_positions_and_pick_order() {
+    for (first_pos, second_pos) in [("inside", "inside"), ("outside", "inside"), ("material_outside", "inside"), ("outside", "outside")] {
+        for reverse in [false, true] {
+            let mut s = u_channel_with_returns(first_pos, second_pos, reverse);
+            assert!(no_errors_or_warnings(&s), "({first_pos}, {second_pos}, rev={reverse}): {:?}", s.model.results);
+            let body = &s.model.state().bodies[0].body;
+            assert!(body.validity().is_empty() && body.shell_count() == 1);
+            let bends = bend_lengths(&mut s);
+            assert_eq!(bends.len(), 4, "({first_pos}, {second_pos}, rev={reverse}): {bends:?}");
+            assert!(
+                (bends[0] - bends[1]).abs() < 1e-6 && (bends[2] - bends[3]).abs() < 1e-6,
+                "({first_pos}, {second_pos}, rev={reverse}): asymmetric bends {bends:?}"
+            );
+            let mut rip_pairs: Vec<[usize; 2]> = s.model.state().surface_sheets[0]
+                .sheet
+                .joints
+                .iter()
+                .filter_map(|j| {
+                    matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_))
+                        .then_some([j.a.panel.min(j.b.panel), j.a.panel.max(j.b.panel)])
+                })
+                .collect();
+            rip_pairs.sort_unstable();
+            assert_eq!(rip_pairs, vec![[0, 3], [0, 4]], "({first_pos}, {second_pos}, rev={reverse}): missing return corner rips");
+            flat(&mut s);
+            run(&mut s, "sheet.unfold", json!({}));
+            run(&mut s, "sheet.refold", json!({}));
+        }
     }
 }

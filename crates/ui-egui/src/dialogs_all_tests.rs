@@ -1974,6 +1974,11 @@ form_case!(cylinder, "solid.cylinder", ["Size", "ui.diameter", "ui.height", "Ope
 form_case!(sphere, "solid.sphere", ["Size", "ui.diameter", "Operation"]);
 form_case!(torus, "solid.torus", ["ui.major_radius", "ui.minor_radius", "Operation"]);
 form_case!(cone, "solid.cone", ["ui.diameter", "ui.top_diameter", "ui.height", "Operation"]);
+form_case!(
+    wedge,
+    "solid.wedge",
+    ["ui.length", "ui.width", "ui.height", "ui.wedge_top_x_min", "ui.wedge_top_x_max", "ui.wedge_top_z_min", "ui.wedge_top_z_max", "Operation"]
+);
 form_case!(coil, "solid.coil", ["ui.diameter", "ui.revolutions", "ui.pitch", "ui.section_size", "ui.direction", "Operation"]);
 form_case!(combine, "solid.combine", ["Operation"]);
 form_case!(surface_extrude, "surface.extrude", ["Distance", "Direction"]);
@@ -2388,6 +2393,34 @@ fn blend_editor_refills_named_edges_after_sketch_resize() {
     }
 }
 
+/// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
+/// on the solid under the same point.
+#[test]
+fn surface_editor_keeps_the_surface_where_it_lies_on_a_solid() {
+    for (command, params) in [
+        ("surface.reverse_normal", json!({"faces": [[20, 15, 20]]})),
+        ("surface.offset", json!({"faces": [[20, 15, 20]], "distance": 1})),
+        ("surface.untrim", json!({"holes": [], "outer": true})),
+        ("solid.split_face", json!({"faces": [[20, 15, 20]], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}})),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 0})).unwrap();
+        let copy = h.app.session.model.state().bodies.last().unwrap().name.clone();
+        let mut params = params;
+        if command == "surface.untrim" {
+            params["face"] = json!({"body": copy, "point": [20, 15, 20]});
+        } else {
+            params["body"] = json!(copy);
+        }
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1["params"].clone();
+        let body = sent.get("body").or_else(|| sent.pointer("/face/body")).and_then(Value::as_str);
+        assert_eq!(body, Some(copy.as_str()), "{command}: {sent}");
+    }
+}
+
 /// Edit Feature of a fillet on a moved part hands the command its saved setback corner where the
 /// part is shown, as it hands the edges: OK without a change keeps the fillet as it was.
 #[test]
@@ -2419,6 +2452,59 @@ fn fillet_editor_keeps_a_setback_on_a_moved_part() {
     }
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
     assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
+}
+
+/// Edit Feature of a fillet with a radius per edge keeps each edge's own radius on OK; a changed
+/// Radius field gives every edge that radius.
+#[test]
+fn fillet_editor_keeps_each_edges_radius() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    let fillet = json!({"edges": [[20, 0, 20], [20, 30, 20]], "radius": 2, "edge_radii": [2, 5], "tangent_chain": false});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let params = |h: &Harness, radius: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Fillet { radius, .. }) = (radius, &mut d.kind) {
+            *radius = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    h.app.edit_feature(id);
+    assert_eq!(params(&h, None)["edge_radii"], json!(["2", "5"]));
+    assert!(params(&h, Some("3 mm")).get("edge_radii").is_none());
+    // A face added in the window: the command finds its edges, so no radius per edge goes.
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items.push(face);
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+    assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
+}
+
+/// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
+/// Margin field gives every side that margin.
+#[test]
+fn bounding_solid_editor_keeps_each_sides_margin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let margins = json!(["1", "2", "3", "4", "5", "6"]);
+    let made = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margins": margins})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    let params = |h: &Harness, typed: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Stock { margin }) = (typed, &mut d.kind) {
+            *margin = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    assert_eq!(params(&h, None)["margins"], margins);
+    assert!(params(&h, Some("2 mm")).get("margins").is_none());
+    // In an inch design OK rewords a field's bare sum; the field itself is unchanged.
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let id = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margin": "1 + 1", "margins": margins})).unwrap();
+    h.app.edit_feature(id["feature"].as_u64().unwrap());
+    // The margins were saved with the design's unit.
+    assert_eq!(params(&h, None)["margins"], json!(["1 in", "2 in", "3 in", "4 in", "5 in", "6 in"]));
 }
 
 #[test]
@@ -3042,7 +3128,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0, turn: None }),
+                listed: expanded.then_some(PickList { count, label: &label, missing: 0, lit: None, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -5962,4 +6048,21 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}
+
+/// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
+#[test]
+fn editing_a_surface_offset_keeps_its_tolerance() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    let id = app
+        .run("surface.offset", serde_json::json!({"faces": [[0, 0, 10]], "body": "Body1", "distance": "2 mm", "tolerance": "0.5 mm"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = for_feature(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    crate::test_support::run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
