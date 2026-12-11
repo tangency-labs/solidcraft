@@ -1863,10 +1863,10 @@ fn cut_to_breaks(
     use solidcraft_feature_drawing::view_break;
     let mut items = Vec::new();
     let mut owners = Vec::new();
-    let mut retained = Vec::new();
-    // Bounds the work, and what is kept, before anything is kept past a paper scene's records.
+    let (mut retained, mut cut_points) = (Vec::new(), Vec::new());
+    // Bounds the work and what is kept; the record limit is the caller's, after the cut, so a
+    // view that its simplification brings under it draws as it validates.
     let mut left = view_break::MAX_CUT_WORK;
-    let mut kept_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
         let Item::Stroke { path, closed, width_mm, pattern } = item else {
             return Err("not supported yet: a broken view must contain only strokes".into());
@@ -1876,13 +1876,10 @@ fn cut_to_breaks(
         // where the break lines cross it.
         if pattern.is_none() {
             retained.extend(cut.outline);
+            cut_points.extend(cut.cut_points);
         }
         let closed = *closed && cut.ends_at_start;
         for run in cut.runs {
-            kept_segments = kept_segments.saturating_add(run.len());
-            if kept_segments > MAX_RECORDS {
-                return Err(format!("a broken view has more than {MAX_RECORDS} retained segments"));
-            }
             items.push(Item::Stroke { path: run, closed, width_mm: *width_mm, pattern: pattern.clone() });
             owners.push(drew.get(at).copied().flatten());
         }
@@ -1890,7 +1887,7 @@ fn cut_to_breaks(
     if retained.is_empty() {
         return Err("the breaks remove the whole view".into());
     }
-    for marker in view_break::end_markers(frame, map, &retained).map_err(|e| e.to_string())? {
+    for marker in view_break::cut_end_markers(frame, map, &retained, &cut_points).map_err(|e| e.to_string())? {
         items.push(Item::Stroke { path: view_break::zigzag(marker), closed: false, width_mm: LineKind::Visible.width_mm(line_group), pattern: None });
         owners.push(None);
     }
