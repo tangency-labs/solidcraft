@@ -1107,6 +1107,26 @@ checked after the hook. Defaults fill omitted keys; supplied values are preserve
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
 
+#### Start a settings dialog from saved data
+
+No extra storage binding is needed. A command entry can save, for example,
+`{"teeth":24}` with `storage.set {"document":{"teeth":24}}`. On the next opening,
+its dialog hook can call `storage.get {}`, read `document.teeth`, and return
+`{"width":{"default":24}}` for a numeric `width` field. Declare `storage@0.1`,
+`dialog@0.1`, a `runtime.data_format`, and `storage.get` in `runtime.commands`,
+and opt the entry into `dialog_hook`. Declare `storage.set` too if an edit entry saves
+these settings. The hook itself cannot save them.
+
+Return an empty patch when no saved setting exists, so the manifest's defaults still
+apply. Validate the saved value against the current field schema before suggesting it;
+old settings may no longer be valid. Use `default` for a suggestion: a user-edited field
+keeps its value. The hook can run again as other fields change, so do not assume it runs
+only once on opening.
+
+For settings that follow the user between designs, use the existing
+[`user-storage@0.1` interface](#per-user-settings-user-storage01) instead. This requires
+its existing capability, with no new file access or storage location.
+
 #### Choices the hook lists
 
 Some choices come from the user's own data: the tools of a tool library, saved presets, the parts

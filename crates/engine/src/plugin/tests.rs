@@ -2697,6 +2697,59 @@ mod native {
         code + format!("i32.const 2200 i32.const {} i32.const 2400 i32.const {} i32.const 2600 call $run\n", command.len(), args.len()).as_str()
     }
 
+    #[test]
+    fn dialog_hook_starts_from_data_saved_by_a_previous_plugin_run() {
+        // This tiny guest recognises the fixture's two-digit teeth setting in storage.get's
+        // JSON reply and copies it into a width default. No data means the fallback is 12.
+        let reply = r#"{"width":{"default":24},"size":{"choices":["large"]}}"#;
+        let digits = 8192 + reply.find("24").unwrap();
+        let mut code = String::from("(local $at i32) (local $end i32)\n");
+        code.push_str(&hook_runs("storage.get", "{}"));
+        code.push_str(&format!(
+            "i32.const {digits} i32.const 12849 i32.store16
+             i32.const 2600 i32.load if unreachable end
+             i32.const 2604 i32.load local.tee $at
+             i32.const 2608 i32.load i32.add local.set $end
+             block $done loop $scan
+               local.get $at i32.const 10 i32.add local.get $end i32.gt_u br_if $done
+               local.get $at i64.load i64.const {} i64.eq
+               if
+                 i32.const {digits} local.get $at i32.const 8 i32.add i32.load16_u i32.store16
+                 br $done
+               end
+               local.get $at i32.const 1 i32.add local.set $at
+               br $scan
+             end end",
+            u64::from_le_bytes(*b"\"teeth\":"),
+        ));
+        let f = dialog_fixture(&code);
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"] = json!(["commands@0.1", "dialog@0.1", "storage@0.1"]);
+        m["runtime"]["data_format"] = json!(1);
+        m["runtime"]["commands"] = json!(["storage.get"]);
+        std::fs::write(&path, m.to_string()).unwrap();
+        let mut s = Session::default();
+        let package = read_package(&f.path()).unwrap();
+        let empty = BTreeSet::new();
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 12);
+
+        // A separate edit entry of the same plugin saves its settings in an ordinary run.
+        let writer = Fixture::new("");
+        let mut wm = manifest();
+        wm["capabilities"] = json!(["commands@0.1", "storage@0.1"]);
+        wm["runtime"]["data_format"] = json!(1);
+        wm["runtime"]["commands"] = json!(["storage.set"]);
+        std::fs::write(writer.0.join("sample/plugin.json"), wm.to_string()).unwrap();
+        std::fs::write(writer.0.join("sample/plugin.wasm"), storage_component()).unwrap();
+        writer.run(&mut s).unwrap();
+        let before = (s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len());
+        assert_eq!(update_dialog(&s, &package, "make", &json!({}), &empty, false).unwrap().values["width"], 24);
+        let typed = BTreeSet::from(["width".into()]);
+        assert_eq!(update_dialog(&s, &package, "make", &json!({"width":18}), &typed, false).unwrap().values["width"], 18);
+        assert_eq!((s.doc.to_json(), s.doc.plugin_data.clone(), s.undo.len()), before);
+    }
+
     /// #22038: a dialog hook runs as a read entry. It can list the components and read its own
     /// data, and a write is still refused.
     #[test]
