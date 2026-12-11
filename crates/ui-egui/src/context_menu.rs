@@ -763,13 +763,24 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
             if selected.len() > 1 && selected.contains(name) {
                 let all_hidden = selected.iter().all(|b| app.session.visibility.hidden_bodies.contains(b));
                 let all_edgeless = selected.iter().all(|b| app.session.doc.edgeless_bodies.contains(b));
+                let all_locked = selected.iter().all(|b| app.session.visibility.locked_bodies.contains(b));
                 for item in &mut v {
                     match item.id.as_str() {
                         "ui.moveBodies" => {
                             item.enabled = !selected.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
                             item.params = Some(json!({ "bodies": selected }));
                         }
-                        "component.from_bodies" | "ui.export" | "ui.saveMesh" | "ui.sendToSlicer" | "ui.isolate" => {
+                        "component.from_bodies"
+                        | "ui.material"
+                        | "ui.properties"
+                        | "ui.export"
+                        | "ui.saveMesh"
+                        | "ui.sendToSlicer"
+                        | "ui.isolate" => {
+                            item.params = Some(json!({ "bodies": selected }));
+                        }
+                        "ui.lock" => {
+                            item.label = if all_locked { "Unlock" } else { "Lock" }.into();
                             item.params = Some(json!({ "bodies": selected }));
                         }
                         "ui.hide" | "ui.show" => {
