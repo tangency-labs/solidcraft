@@ -1449,15 +1449,13 @@ pub fn offset_brep(
         if let Some(what) = lost_manifold(brep_is_closed_manifold(&result)?, || {
             brep_is_manifold_solid(original)
         })? {
-            if options.extend_convex_edges && options.distance > 0.0 {
-                match executive.separated_mitre_face(kernel, original, options.distance) {
-                    Ok(Some(face)) => {
-                        return Err(Failure::new(OP_OFFSET, OffsetFailure::FacesApart { face })
-                            .into_error());
-                    }
-                    Err(error) if error.is_cancelled() => return Err(error),
-                    _ => {}
-                }
+            let separated_face = if options.extend_convex_edges && options.distance > 0.0 {
+                executive.separated_mitre_face(kernel, original, options.distance)?
+            } else {
+                None
+            };
+            if let Some(face) = separated_face {
+                return Err(Failure::new(OP_OFFSET, OffsetFailure::FacesApart { face }).into_error());
             }
             return Err(Failure::new(OP_OFFSET, OffsetFailure::Unsound { what }).into_error());
         }
@@ -1481,7 +1479,14 @@ impl OffsetExecutive {
 
         let shifted = |face| {
             let use_id = select_offset_faceuse(original, face, true, false, OP_OFFSET)?;
-            faceuse_offset(kernel, original, use_id, distance, original.tolerance())
+            super::p1::ignored_unless_defect(faceuse_offset(
+                kernel,
+                original,
+                use_id,
+                distance,
+                original.tolerance(),
+            ))
+            .map(Option::flatten)
         };
         for &edgeuse in &self.unmated_edgeuses {
             kernel.check_cancelled(OP_OFFSET)?;
