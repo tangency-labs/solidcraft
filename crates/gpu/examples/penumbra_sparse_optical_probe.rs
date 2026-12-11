@@ -1,8 +1,12 @@
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 mod core {
     pub type V3 = [f32; 3];
 }
 mod certificate {
     use super::core::V3;
+    #[cfg(test)]
     use robust::{Coord3D, orient3d};
     use solidcraft_geom::Vec3Geom;
     use solidcraft_kernel_api::Vec3;
@@ -103,6 +107,7 @@ mod certificate {
 
     /// Plane identity only excludes a numerically re-hit interface after a bounce.
     /// It does not replace/interpolate any triangle or weld near-coplanar facets.
+    #[cfg(test)]
     pub(super) fn plane_ids(input: &[[V3; 3]]) -> Vec<f32> {
         let point = |p: V3| Coord3D { x: f64::from(p[0]), y: f64::from(p[1]), z: f64::from(p[2]) };
         let mut planes: Vec<[Coord3D<f64>; 3]> = Vec::new();

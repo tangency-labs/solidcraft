@@ -281,6 +281,8 @@ fn is_untitled_tab_name(name: &str, localized_untitled: &str) -> bool {
 
 #[derive(PartialEq, Eq)]
 struct EntityIndexKey {
+    /// Another design may have the addresses of a closed one.
+    session: u64,
     doc_ptr: usize,
     world_ptr: usize,
     model_ptr: usize,
@@ -305,6 +307,7 @@ pub(crate) fn cached_index(app: &mut SolveApp) -> Arc<EntityIndex> {
         .map(|slot| (slot.tab, crate::documents::tab_name(app, &slot.session), Arc::as_ptr(&slot.session.doc) as usize))
         .collect();
     let key = EntityIndexKey {
+        session: app.session.uid,
         doc_ptr: Arc::as_ptr(&app.session.doc) as usize,
         world_ptr: Arc::as_ptr(&world) as usize,
         model_ptr: Arc::as_ptr(&model) as usize,
@@ -380,7 +383,7 @@ pub(crate) fn apply_hover(app: &mut SolveApp, entity: &EntityRef) {
             if let Some(feature) = app.session.doc.feature(*id) {
                 if feature.kind.is_construction() {
                     match solidcraft_engine::browser_find::construction_sel(feature) {
-                        Sel::Plane { name } => {
+                        Sel::Plane { name, .. } => {
                             app.viewport.hover_plane = Some(name.clone());
                             app.agent_chat.link_hover.plane = Some(name);
                         }

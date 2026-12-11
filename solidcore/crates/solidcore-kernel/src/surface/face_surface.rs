@@ -1241,8 +1241,8 @@ fn normalised_analytic_record(support: AnalyticSupport, ref_pt: Vec3) -> Option<
     }
 }
 
-/// Canonical revolution frame `(origin, axis)` and meridian curve rotated about `(origin, axis)`
-/// into a deterministic half-plane fixed solely by `axis`.
+/// Revolution frame with its origin beside the profile, its axis oriented deterministically,
+/// and its meridian rotated into a deterministic half-plane fixed solely by the axis.
 fn canonical_revolution(
     raw_origin: Vec3,
     raw_axis: Vec3,
@@ -1257,7 +1257,10 @@ fn canonical_revolution(
             break;
         }
     }
-    let origin = raw_origin - axis * raw_origin.dot(axis);
+    // Keep the axis origin beside the profile. Moving it towards the world origin
+    // makes the radial subtraction cancel two large axial vectors for a small,
+    // distant part. Translation along an axis does not change its revolution.
+    let origin = raw_origin;
     let seed = if axis.x.abs() < 0.9 {
         Vec3::new(1.0, 0.0, 0.0)
     } else {

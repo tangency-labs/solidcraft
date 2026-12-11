@@ -14,6 +14,7 @@
 //! client could use (docs/layers.md §1). No recursion. Inputs are hostile: a count of teeth no
 //! outline has, a curve that is not a spline, numbers that are not finite give a refusal or a
 //! plain answer, never a panic.
+use cad_geom::det::DetMath;
 use std::f64::consts::{PI, TAU};
 
 use crate::Refused;
@@ -89,7 +90,7 @@ fn bezier_seg(points: &[Point]) -> Result<Seg2, TeethFailure> {
 fn piece_segs(piece: &Piece, tolerance: f64, out: &mut Vec<Seg2>, joints: &mut Vec<Point>) -> Result<(), TeethFailure> {
     match piece {
         Piece::Line { from, to, .. } => {
-            if (from[0] - to[0]).hypot(from[1] - to[1]) > 1e-12 * (1.0 + from[0].abs() + from[1].abs()) {
+            if (from[0] - to[0]).det_hypot(from[1] - to[1]) > 1e-12 * (1.0 + from[0].abs() + from[1].abs()) {
                 out.push(Seg2::Line { a: v2(*from), b: v2(*to) });
             }
         }
@@ -124,7 +125,7 @@ fn turned_seg(seg: &Seg2, s: f64, c: f64) -> Seg2 {
     let t = |p: Vec2| Vec2::new(p.x * c - p.y * s, p.x * s + p.y * c);
     match *seg {
         Seg2::Line { a, b } => Seg2::Line { a: t(a), b: t(b) },
-        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: t(center), radius, start: start + s.atan2(c), sweep },
+        Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center: t(center), radius, start: start + s.det_atan2(c), sweep },
         Seg2::Cubic { p0, p1, p2, p3 } => Seg2::Cubic { p0: t(p0), p1: t(p1), p2: t(p2), p3: t(p3) },
         Seg2::Conic { a, apex, b, w } => Seg2::Conic { a: t(a), apex: t(apex), b: t(b), w },
         Seg2::Bezier { n, p } => Seg2::Bezier { n, p: p.map(t) },
@@ -168,7 +169,7 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
         let first = template.len();
         let arc_on_top = match piece {
             Piece::Arc { centre, radius, start, sweep, .. }
-                if centre[0].hypot(centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && sweep.abs() > 1e-12 =>
+                if centre[0].det_hypot(centre[1]) <= 1e-9 * (1.0 + top) && (radius - top).abs() <= 1e-6 * (1.0 + top) && sweep.abs() > 1e-12 =>
             {
                 Some((*start, *sweep))
             }
@@ -176,7 +177,8 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
         };
         piece_segs(piece, tolerance, &mut template, &mut points)?;
         // Where the piece starts, when that is a point of the largest circle.
-        let corner = template.get(first).and_then(seg_start).filter(|p| (p.x.hypot(p.y) - top).abs() <= 1e-6 * (1.0 + top)).map(|p| p.y.atan2(p.x));
+        let corner =
+            template.get(first).and_then(seg_start).filter(|p| (p.x.det_hypot(p.y) - top).abs() <= 1e-6 * (1.0 + top)).map(|p| p.y.det_atan2(p.x));
         one.push(LoopPiece {
             top: arc_on_top.is_some(),
             role: piece.role(),
@@ -191,7 +193,7 @@ fn outline_loop_typed(teeth: u32, pitch: f64, tooth: &[Piece], top: f64, turn: f
     let mut joints = Vec::new();
     for k in 0..teeth {
         let by = turn + pitch * f64::from(k);
-        let (s, c) = by.sin_cos();
+        let (s, c) = by.det_sin_cos();
         let start = segs.len();
         segs.extend(template.iter().map(|g| turned_seg(g, s, c)));
         pieces.extend(one.iter().map(|p| LoopPiece {
@@ -232,8 +234,8 @@ fn floor_segs(floor: &[Piece], tolerance: f64) -> Result<Floor, TeethFailure> {
 /// corner `after`, counter-clockwise (0 up to a full turn). Refused: corners whose angles are not
 /// numbers, and a space of no width.
 fn space_width(after: Point, before: Point) -> Result<(f64, f64), TeethFailure> {
-    let from = before[1].atan2(before[0]);
-    let wide = (after[1].atan2(after[0]) - from).rem_euclid(TAU);
+    let from = before[1].det_atan2(before[0]);
+    let wide = (after[1].det_atan2(after[0]) - from).rem_euclid(TAU);
     if !(from.is_finite() && wide.is_finite()) {
         return Err(TeethFailure::Invalid(Why::OutlineNotFinite));
     }
@@ -287,7 +289,7 @@ fn cutter_section_typed(
         return Ok(None);
     }
     let middle = from + 0.5 * wide;
-    let (s, c) = middle.sin_cos();
+    let (s, c) = middle.det_sin_cos();
     let (mut segs, spans, joints) = floor_segs(floor, tolerance)?;
     // Up from a corner along the middle line to `out_to` from the axis.
     let up = |p: Point| {
@@ -336,8 +338,8 @@ fn space_region_typed(floor: &[Piece], after: Point, before: Point, out_to: f64,
     }
     let (mut segs, spans, joints) = floor_segs(floor, tolerance)?;
     // The circle's points straight out from each corner: the arc starts and ends there.
-    let (s0, c0) = from.sin_cos();
-    let (s1, c1) = (from + wide).sin_cos();
+    let (s0, c0) = from.det_sin_cos();
+    let (s1, c1) = (from + wide).det_sin_cos();
     let (out_before, out_after) = (Vec2::new(out_to * c0, out_to * s0), Vec2::new(out_to * c1, out_to * s1));
     segs.push(Seg2::Line { a: v2(before), b: out_before });
     segs.push(Seg2::Arc { center: Vec2::ZERO, radius: out_to, start: from, sweep: wide });
@@ -402,6 +404,6 @@ pub fn chamfer_section(c: &EndChamfer, margin: f64, outside: bool) -> Result<Cha
 /// x towards its y, y along the axis into the face (the plane's normal times `inward`).
 #[must_use]
 pub fn chamfer_plane(plane: &Plane, inward: f64, seam: f64) -> Plane {
-    let (s, c) = seam.sin_cos();
+    let (s, c) = seam.det_sin_cos();
     Plane { origin: plane.origin, x: plane.x * c + plane.y * s, y: normal(plane) * inward }
 }
