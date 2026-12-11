@@ -506,6 +506,29 @@ pub(crate) fn fixture(app: &mut SolveApp) -> Result<(), String> {
     Ok(())
 }
 
+/// `ui.library` `index_fixture: {"items": [...]}`: shows these items, in the signed index's item shape,
+/// in place of the fetched index. The real downloader stays, so a library's picture is fetched and
+/// verified as usual. This lets a screenshot show a real library before the signed index lists it.
+pub(crate) fn fixture_items(app: &mut SolveApp, items: &serde_json::Value) -> Result<(), String> {
+    if !items.is_array() {
+        return Err("`index_fixture.items` must be a list of index items".into());
+    }
+    app.services.workshop_get = Some(Arc::new(|_| Err("index fixture: no index fetch".into())));
+    let index: index::Index = serde_json::from_value(serde_json::json!({
+        "format": "solidcraft-workshop-index/1",
+        "issuer": "https://workshop.solidcraft.io",
+        "key_id": "fixture",
+        "sequence": 1,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "items": items,
+    }))
+    .map_err(|e| e.to_string())?;
+    let items = self::items(&index, &app_version());
+    settle(&mut lock(&app.workshop.browser.shared), Ok((index, items)));
+    app.workshop.browser.open = true;
+    Ok(())
+}
+
 fn artwork_url(url: &str) -> bool {
     let Some(path) = url.strip_prefix("https://github.com/") else { return false };
     let parts: Vec<_> = path.split('/').collect();
