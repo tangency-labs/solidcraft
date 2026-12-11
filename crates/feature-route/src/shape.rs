@@ -636,7 +636,7 @@ fn tied(
                 // is the pose's failure, said as one.
                 let Some((wall, on)) = &held else { return Ok(TiedOutcome::Unsettled { iterations, residual_mm }) };
                 if let Some(run) = crossing_run(free.as_ref().unwrap(), wall, tol)
-                    && run.rows() != on.rows()
+                    && (run.first(), run.last()) != (on.first(), on.last())
                 {
                     // The crossing block's ends alone: the resting answer's own hold.
                     held = Some((*wall, run));
@@ -671,16 +671,23 @@ fn tied(
             // Every hold that pulls lets go — an end or the middle alike: the cable would
             // leave the wall there. A hold that comes back after letting go is the stretch
             // the solve cannot settle, caught by the round bound below.
-            let pulling: Vec<usize> = state.reaction[..on.held.len()].iter().enumerate().filter(|&(_, r)| *r > pull).map(|(idx, _)| idx).collect();
-            if !pulling.is_empty() && pulling.len() < on.held.len() {
+            // The worst puller lets go, one a round - a pair that both pulls (the block's
+            // ends over-held past the true lift-off) shrinks inward towards the answer.
+            let worst = state.reaction[..on.held.len()]
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .filter(|&(_, r)| *r > pull)
+                .map(|(idx, _)| idx);
+            if let Some(idx) = worst
+                && on.held.len() > 1
+            {
                 let mut held_set = on.held.clone();
-                for idx in pulling.iter().rev() {
-                    held_set.remove(*idx);
-                }
+                held_set.remove(idx);
                 held = Some((wall, WallOn { span: on.span, held: held_set }));
                 continue;
             }
-            if !pulling.is_empty() {
+            if worst.is_some() {
                 return Ok(TiedOutcome::Refused("the wall's hold on the cable would pull it onto the wall"));
             }
             // Where the cable still dips: within the stretch it is held there too; beside it

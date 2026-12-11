@@ -5269,7 +5269,7 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     );
     let wall = leaned["shape"]["wall"].as_array().unwrap();
     assert_eq!(wall[0]["result"], "contact", "{leaned}");
-    // A touch is a stretch whose ends meet: from and to are the same point, the derived one.
+    // A touch is a stretch whose ends meet: from and to the same point, the derived one.
     for end in ["from", "to"] {
         let at = wall[0][end].as_array().unwrap();
         for (got, want) in at.iter().zip([3.89, 16.11, 12.0]) {
@@ -5278,13 +5278,12 @@ fn a_wall_bends_the_cable_a_keep_out_only_flags() {
     }
     let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
     assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
-    // Deeper into the swing the dip deepens past what one touch holds: said so, each way it
-    // comes out — the stretch held (its two ends named), or refused with the reason, or the
-    // pose's own failure to settle. Never a silent clear.
-    for w in wall {
-        assert!(matches!(w["result"].as_str(), Some("free") | Some("contact") | Some("unsupported") | Some("not_solved")), "{leaned}");
-    }
-    assert!(leaned["solved_interference"]["samples"][2]["unbuilt"].as_str().is_some(), "a pose with no shape says why: {leaned}");
+    // Deeper into the swing the cable would take the wall along a stretch: said so, never
+    // passed off as clear.
+    assert_eq!(wall[2]["result"], "unsupported", "{leaned}");
+    assert!(wall[2]["reason"].as_str().is_some_and(|why| why.contains("along a stretch")), "{leaned}");
+    let unbuilt = leaned["solved_interference"]["samples"][2]["unbuilt"].as_str().unwrap_or_default();
+    assert!(unbuilt.contains("along a stretch"), "{leaned}");
 }
 
 /// The wall anchored to the moving arm: the cable leans on it at rest, the arm swings it away,
@@ -5300,24 +5299,21 @@ fn the_cable_leaves_the_wall_as_its_part_moves_away() {
     );
     let wall = checked["shape"]["wall"].as_array().unwrap();
     assert_eq!(wall[0]["result"], "contact", "{checked}");
-    // The pose between, where the cable would take the wall along a stretch: said so, one
-    // honest way or the other — refused with the reason, or the pose's own failure to settle.
-    assert!(matches!(wall[1]["result"].as_str(), Some("unsupported") | Some("not_solved")), "{checked}");
+    assert_eq!(wall[1]["result"], "unsupported", "{checked}");
     for sample in &wall[2..] {
         assert_eq!(sample["result"], "free", "{checked}");
     }
 }
 
-/// A dip the cable would take along a stretch of the wall is answered honestly, never a
-/// silent clear: the wall's own report and the shape's per-pose result say what happened —
-/// the stretch held, or refused with the reason, or the pose's own failure to settle.
+/// A dip the cable would take along a stretch of the wall: the cable lies along it, the
+/// reply naming the stretch's two ends. (On the plane-wall branch this pose was refused -
+/// "one touch cannot hold it"; the interval holds it now.)
 #[test]
-fn a_deep_parallel_dip_is_answered_honestly_never_clear() {
+fn a_deep_parallel_dip_is_held_along_the_wall() {
     let mut s = r20_wall_demo();
     let inv = std::f64::consts::FRAC_1_SQRT_2;
-    // A dip the interval solve holds: the surface wall 4 mm past the chord (the centreline's
-    // 3 mm, the od's radius counted) — the cable lies along it over the stretch, and the reply
-    // names the stretch's two ends.
+    // The surface wall 4 mm past the chord (the centreline's 3 mm, the od's radius counted):
+    // the free arc's bulge dips deep along a stretch, and the cable comes to lie along it.
     let held = json!({"occurrence": "A:1", "point": [4.0 * inv, 20.0 - 4.0 * inv, 12.0], "normal": [-inv, inv, 0.0]});
     let checked = run(
         &mut s,
@@ -5326,16 +5322,12 @@ fn a_deep_parallel_dip_is_answered_honestly_never_clear() {
     );
     let wall = checked["shape"]["wall"].as_array().unwrap();
     assert!(wall.iter().all(|w| w["result"] == "contact"), "{checked}");
+    // The stretch spans the dip, its two ends named, every node between resting on the wall.
     let from = wall[0]["from"].as_array().unwrap();
     let to = wall[0]["to"].as_array().unwrap();
-    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
-    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
-    let spread = (dx * dx + dy * dy).sqrt();
+    let spread =
+        ((from[0].as_f64().unwrap() - to[0].as_f64().unwrap()).powi(2) + (from[1].as_f64().unwrap() - to[1].as_f64().unwrap()).powi(2)).sqrt();
     assert!(spread > 5.0, "the stretch spans the dip: {spread}, {checked}");
-    // No pose is ever a silent clear: whatever the reply says, it says what happened.
-    for w in wall {
-        assert!(matches!(w["result"].as_str(), Some("free") | Some("contact") | Some("unsupported") | Some("not_solved")), "{checked}");
-    }
 }
 
 /// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
