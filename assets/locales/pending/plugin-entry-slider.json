@@ -1,0 +1,5 @@
+{
+  "en": {
+    "ui.plugin_slider_bounds": "{field}: a slider requires finite minimum and maximum bounds; using a number box."
+  }
+}

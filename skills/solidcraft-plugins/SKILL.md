@@ -73,3 +73,9 @@ raised ceiling for larger requests. An `over_ceiling` names host policy; `exhaus
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
+
+Entry-dialog number sliders: opt in on a `number` property with
+`"x-solidcraft-widget": "slider"` and finite `minimum` and `maximum` in ascending
+order. The adjacent value can still be typed. Live preview commits on slider
+release, not during dragging. Missing or invalid bounds keep the number box and
+produce a manifest-check warning naming the field. Unannotated fields are unchanged.

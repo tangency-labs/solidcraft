@@ -2155,3 +2155,17 @@ The desktop app fills this cache in the background by itself; existing call beha
 does not change. Scripts and control clients can use `plugin.precompile` with
 `{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
 `written`) and elapsed `seconds`.
+
+### Sliders in entry dialogs
+
+A `number` property can opt into a slider with `"x-solidcraft-widget": "slider"`.
+Supply finite `minimum` and `maximum` values in ascending order, for example:
+
+```json
+{"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}
+```
+
+The value beside the slider remains editable by typing. Dragging updates the live
+preview once on release. Without valid bounds the field remains a number box and
+manifest checking warns with the field name. Fields without the annotation keep
+their existing controls.

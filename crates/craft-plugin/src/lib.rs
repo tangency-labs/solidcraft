@@ -12,6 +12,37 @@ use serde_json::{Map, Value};
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
+/// Optional presentation hint for bounded number fields.
+pub const WIDGET_KEY: &str = "x-solidcraft-widget";
+
+/// A slider requires explicit finite inclusive bounds; other constraints still validate normally.
+pub fn slider_bounds(property: &Value) -> Option<(f64, f64)> {
+    if property.get(WIDGET_KEY)?.as_str()? != "slider" || property.get("type")?.as_str()? != "number" {
+        return None;
+    }
+    let lo = property.get("minimum")?.as_f64()?;
+    let hi = property.get("maximum")?.as_f64()?;
+    (lo.is_finite() && hi.is_finite() && lo <= hi).then_some((lo, hi))
+}
+
+/// Invalid optional widgets never prevent an entry from working.
+pub fn widget_warnings(entries: &[Entry]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for entry in entries {
+        if let Some(properties) = entry.input_schema.get("properties").and_then(Value::as_object) {
+            for (name, property) in properties {
+                if property.get(WIDGET_KEY).is_some() && slider_bounds(property).is_none() {
+                    warnings.push(format!(
+                        "{WIDGET_KEY}: {}.{name}: slider requires a number with finite minimum and maximum in order; using the number box",
+                        entry.name
+                    ));
+                }
+            }
+        }
+    }
+    warnings
+}
+
 pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
