@@ -151,6 +151,15 @@ fn prioritize_grazing_cylinder_corners(intersector: &mut SurfaceIntersector<'_>)
             if point.point_type != IntersectionPointType::Crossing {
                 return false;
             }
+            let a = point.srf_pos(SrfIndex::First);
+            let b = point.srf_pos(SrfIndex::Second);
+            // Starting a trace clears its seed's deviation. Only promote a seed
+            // whose residual is within rounding of the position comparison.
+            let rounding = gamma(16) * a.max_dimension().max(b.max_dimension());
+            if !rounding.is_finite() || !(point.deviation <= rounding && a.distance(b) <= rounding)
+            {
+                return false;
+            }
             [SrfIndex::First, SrfIndex::Second].into_iter().any(|side| {
                 let tangent = point.uv_deriv(side);
                 boundary(point.u_param_type(side))
