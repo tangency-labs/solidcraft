@@ -162,6 +162,10 @@ pub(crate) struct Field {
     pub(crate) kind: Kind,
     /// Installed-family picker for an otherwise ordinary string.
     pub(crate) font: bool,
+    /// A string whose choices the dialog hook lists, each with its title
+    /// (`craft_plugin::HOOK_CHOICES_KEY`): a dropdown while the hook's reply lists some, else a
+    /// text box. The value stays the string sent.
+    pub(crate) listed: bool,
     /// A choice's pictures, one package image path (`x-solidcraft-icon`) per option in order;
     /// empty unless every option names one.
     pub(crate) images: Vec<String>,
@@ -187,6 +191,9 @@ pub(crate) struct Field {
     hook: Option<solidcraft_engine::plugin::dialog::FieldPatch>,
     hook_baseline: Option<Input>,
     pub(crate) layout: Layout,
+    /// A length field's design units per millimetre, as the dialog last drew it: a length typed
+    /// into it while it has no number reads bare numbers in them.
+    pub(crate) length_scale: Option<f64>,
 }
 
 /// How a field sits in the dialog, from the layout annotations of `craft_plugin::layout`.
@@ -347,6 +354,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
     // Only keywords the dialog draws or checks before Run turns on; any other constraint
     // (`pattern`, `const`, `items`, `oneOf`, ...) would let an invalid value through.
     let font = craft_plugin::font_field(property).ok()?;
+    let listed = craft_plugin::hook_choices_field(property).ok()?;
     let kind = p.get("type")?.as_str()?;
     if kind == "array" {
         return selection_field(key, p, required);
@@ -358,7 +366,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         ("boolean", false) => &[],
         // A list of values, or of `{"const": value, "title": shown}` options; not both.
         ("string", true) if p.contains_key("enum") != p.contains_key("oneOf") => &["enum", "oneOf", "minLength", "maxLength", "format"],
-        ("string", false) => &["minLength", "maxLength", "format", craft_plugin::FONT_KEY],
+        ("string", false) => &["minLength", "maxLength", "format", craft_plugin::FONT_KEY, craft_plugin::HOOK_CHOICES_KEY],
         _ => return None,
     };
     const ANNOTATIONS: &[&str] = &[
@@ -495,6 +503,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             required,
             kind,
             font,
+            listed,
             images,
             swatches,
             pictures,
@@ -512,6 +521,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            length_scale: None,
         },
         input,
     ))
@@ -580,6 +590,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             required,
             kind,
             font: false,
+            listed: false,
             images: Vec::new(),
             swatches: Vec::new(),
             pictures: Vec::new(),
@@ -597,6 +608,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            length_scale: None,
         },
         Input::Selection(Vec::new()),
     ))
@@ -673,16 +685,50 @@ fn choices(p: &Map<String, Value>) -> Option<(Vec<String>, Vec<String>, Vec<Stri
     (!values.is_empty() && distinct.len() == values.len()).then_some((values, titles, images))
 }
 
+/// The choices the dialog hook's standing reply lists for a [`Field::listed`] field: each value
+/// sent and the title shown for it (the value itself when the hook gives no title). Empty when the
+/// field isn't listed or the reply lists none.
+fn listed_choices(field: &Field) -> Vec<(String, String)> {
+    if !field.listed {
+        return Vec::new();
+    }
+    let choices = field.hook.as_ref().and_then(|patch| patch.get("choices")).and_then(Value::as_array);
+    choices
+        .into_iter()
+        .flatten()
+        .filter_map(|choice| {
+            let value = solidcraft_engine::plugin::dialog::choice_value(choice).as_str()?;
+            let title = choice.get("title").and_then(Value::as_str).unwrap_or(value);
+            Some((value.to_owned(), title.to_owned()))
+        })
+        .collect()
+}
+
+/// Whether the hook lists an empty value for this field: then an empty field shows that choice
+/// as chosen, and sends it, as a declared `""` const does.
+fn lists_empty(field: &Field) -> bool {
+    listed_choices(field).iter().any(|(value, _)| value.is_empty())
+}
+
+/// A number typed into a field that has none yet: a length in the design's units (millimetres
+/// for the plugin), else a plain number.
+fn typed_number(field: &Field, text: &str) -> Option<f64> {
+    match field.length_scale {
+        Some(scale) => crate::prefs::parse_length_mm(text, scale),
+        None => ui_kit::parse_number(text).filter(|n| n.is_finite()),
+    }
+}
+
 /// A scalar's current value, including partially filled forms, for sibling conditions.
 fn scalar_value(field: &Field, input: &Input) -> Option<Value> {
     match input {
         Input::Number(n) => Some(json!(n)),
         Input::Integer(n) => Some(json!(n)),
         Input::Boolean(b) => Some(json!(b)),
-        Input::Text(s) if !s.is_empty() || field.prefilled => Some(json!(s)),
+        Input::Text(s) if !s.is_empty() || field.prefilled || lists_empty(field) => Some(json!(s)),
         Input::Typed(s) => match field.kind {
             Kind::Integer { .. } => s.trim().parse::<i64>().ok().map(|n| json!(n)),
-            _ => ui_kit::parse_number(s).filter(|n| n.is_finite()).map(|n| json!(n)),
+            _ => typed_number(field, s).map(|n| json!(n)),
         },
         Input::Choice(Some(i)) => {
             if let Kind::Choice { values, .. } = &field.kind {
@@ -797,7 +843,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
             (Kind::Integer { .. }, Input::Integer(n)) => Some(json!(n)),
             (Kind::Number { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
-                t => Some(json!(ui_kit::parse_number(t).filter(|n| n.is_finite()).ok_or_else(invalid)?)),
+                t => Some(json!(typed_number(field, t).ok_or_else(invalid)?)),
             },
             (Kind::Integer { .. }, Input::Typed(text)) => match text.trim() {
                 "" => None,
@@ -811,7 +857,7 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
                 }
                 Some(json!(values.get(*index).ok_or_else(invalid)?))
             }
-            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled => None,
+            (Kind::Text { .. }, Input::Text(text)) if text.is_empty() && !field.prefilled && !lists_empty(field) => None,
             (Kind::Text { .. }, Input::Text(text)) => Some(json!(text)),
             // An optional field with nothing picked is left out; a required one is sent, empty
             // only when `minItems` allows it.
@@ -2172,8 +2218,15 @@ impl EntryDialog {
                         tr!(app, "ui.plugin_start_failed").to_owned()
                     }
                     solidcraft_engine::schema::plugin::FormFieldError::InvalidValue { .. } => {
-                        let label = fields.iter().find(|(field, _)| field.key == key).map(|(field, _)| field.label.as_str()).unwrap_or(&key);
-                        tr!("ui.plugin_dialog_invalid", field = label)
+                        let field = fields.iter().find(|(field, _)| field.key == key);
+                        let label = field.map(|(field, _)| field.label.as_str()).unwrap_or(&key);
+                        // A required text left empty is refused by its `minLength`: it still
+                        // needs filling in, rather than being out of range.
+                        if field.is_some_and(|(field, input)| field.required && matches!(input, Input::Text(text) if text.trim().is_empty())) {
+                            tr!("ui.plugin_dialog_missing", field = label)
+                        } else {
+                            tr!("ui.plugin_dialog_invalid", field = label)
+                        }
                     }
                 };
                 (key, text)
@@ -2875,8 +2928,12 @@ pub(crate) fn poll(app: &mut SolveApp) {
             },
         };
         if value.get("ok") != Some(&Value::Bool(true)) {
-            let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
-            app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            if let Some(reason) = panel_refusal_reason(&value) {
+                app.set_localized_status(reason, false);
+            } else {
+                let error = value.get("error").and_then(Value::as_str).unwrap_or_else(|| tr!("ui.plugin_no_result"));
+                app.set_status(tr!("ui.plugin_dialog_failed", error = error), true);
+            }
             continue;
         }
         // A requested form can hold picks from the action's own design: it opens once that design
@@ -2907,6 +2964,39 @@ pub(crate) fn poll(app: &mut SolveApp) {
         }
         poll_dialog(app, id);
     }
+}
+
+/// A normal refusal (`invalid-input` or `unsupported`) from a plugin panel action's entry:
+/// its reason is shown as a plain message, not as a failure offering a bug report (#29069).
+/// Host-internal wire and package fields stay real failures.
+fn panel_refusal_reason(reply: &Value) -> Option<String> {
+    let plugin_error = reply.get("plugin_error")?;
+    let kind = plugin_error.get("kind").and_then(Value::as_str)?;
+    match kind {
+        "invalid_input" => {
+            if plugin_error.get("field").and_then(Value::as_str).is_some_and(is_host_wire_field) {
+                return None;
+            }
+        }
+        "unsupported" => {}
+        _ => return None,
+    }
+    let reason = plugin_error
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .or_else(|| reply.get("error").and_then(Value::as_str).map(str::trim).filter(|reason| !reason.is_empty()))
+        .unwrap_or_else(|| tr!("ui.plugin_no_result"));
+    Some(reason.to_owned())
+}
+
+/// Host-detected package and wire fields whose `invalid-input` errors indicate a broken plugin
+/// protocol exchange rather than a normal user-facing refusal.
+fn is_host_wire_field(field: &str) -> bool {
+    matches!(field, "component" | "stack_bytes" | "approval" | "result" | "ui" | "ui_event" | "form" | "progress")
+        || field.starts_with("ui.")
+        || field.starts_with("user-storage")
 }
 
 fn poll_dialog(app: &mut SolveApp, id: u64) {
@@ -3023,9 +3113,14 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
     sync_picks(app);
     poll_hooks(app, ctx);
     app.plugin_menu.previewed = preview_commands(app).map(|(id, _, _)| id);
+    // The first dialog takes the docked feature card, like a built-in tool, unless a built-in
+    // tool's dialog holds it; any other open dialog floats.
+    // Redefine Sketch Plane's card sits there too, outside `app.dialog`.
+    let mut dock_free = (app.dialog.is_none() || picking(app).is_some()) && app.tree.redefine.is_none();
     for mut dialog in std::mem::take(&mut app.plugin_menu.dialogs) {
         let id = dialog.id;
-        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog);
+        let docked = std::mem::take(&mut dock_free);
+        let (stays, run_it, claim) = show_dialog(app, ctx, &mut dialog, docked);
         if !stays {
             continue;
         }
@@ -3058,9 +3153,39 @@ fn dialog_window_id(dialog: &EntryDialog, remember_position: bool) -> egui::Id {
     if remember_position { id.with((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.session)) } else { id.with(dialog.id) }
 }
 
+/// The docked feature card a dialog is drawn in, where built-in tools draw theirs: the card, its
+/// drag key, how far it was dragged and where it docks. None when the view has no room for one.
+/// The drag belongs to the window: with "remember position" a reopened entry keeps it.
+fn docked_card<'a>(
+    app: &SolveApp,
+    ctx: &egui::Context,
+    window_id: egui::Id,
+    title: &'a str,
+) -> Option<(ui_kit::Panel<'a>, String, egui::Vec2, egui::Pos2)> {
+    let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    if !vp.is_finite() || !vp.is_positive() {
+        return None;
+    }
+    let placement = crate::shell::editor_space(app, vp);
+    let side = crate::frame::Side::Right;
+    let docked = egui::pos2(side.anchor_x(placement), crate::shell::panel_top(app, placement, placement.bottom(), side));
+    let drag_key = format!("sc_plugin_dialog_{:x}", window_id.value());
+    let moved = crate::frame::dock_offset_of(ctx, &drag_key, window_id.value());
+    let drag_bounds = crate::shell::tool_drag_rect(app, vp);
+    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    let t = solidcraft_theme::Tokens::get();
+    let grow_key = window_id.with("label_grow");
+    let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
+    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
+        .width((t.form_card_width + label_grow).min(max_width))
+        .grow_label(grow_key);
+    Some((panel, drag_key, moved, docked))
+}
+
 /// Draw one dialog. Returns whether it stays open, whether Run was pressed, and a selection field
 /// that asks for the viewport's picks.
-fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog) -> (bool, bool, Claim) {
+fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog, docked: bool) -> (bool, bool, Claim) {
     if dialog.session != app.session.uid
         && let Ok(mut validation) = dialog.validation.lock()
     {
@@ -3117,7 +3242,9 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         valid: ready.is_ok(),
         applying: running,
     };
-    let (closed, action) = ToolHost::window(ctx, dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position), header, actions, |ui| {
+    let window_id = dialog_window_id(dialog, app.preferences.plugin_remember_dialog_position);
+    let docked_card = docked.then(|| docked_card(app, ctx, window_id, &title)).flatten();
+    let mut draw = |ui: &mut egui::Ui| {
         if let Some(source) = &dialog.source {
             let name = dialog
                 .file
@@ -3161,7 +3288,26 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
                 restore_defaults(dialog);
             }
         }
-    });
+    };
+    let (closed, action) = match docked_card {
+        Some((panel, drag_key, moved, docked)) => {
+            let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
+            let mut shown = (false, ui_kit::Action::None);
+            let mut open = true;
+            let card = host.panel.window(ctx).open(&mut open).show(ctx, |ui| {
+                shown = host.show(ui, None, |ui| {
+                    draw(ui);
+                    ui_kit::ComputeStatus { text: None, busy: false, applying: running }
+                });
+            });
+            // Under the name a built-in tool's docked card goes by.
+            if let Some(card) = card {
+                crate::scenario::publish_rect("dialog:outer", card.response.rect);
+            }
+            (shown.0 || !open, shown.1)
+        }
+        None => ToolHost::window(ctx, window_id, header, actions, draw),
+    };
     if let Some(mut picker) = picker {
         take_picks(dialog, &picker, &app.session.doc.clone());
         if dialog.picker_fields != dialog.selection_keys() {
@@ -3260,6 +3406,36 @@ fn follow_units(fields: &mut [(Field, Input)]) {
     }
 }
 
+/// Give each length field the design's units, which a length typed into it is read in.
+fn follow_length_units(fields: &mut [(Field, Input)], units: &str) {
+    let (scale, _) = crate::prefs::unit_scale(units);
+    for (field, _) in fields.iter_mut() {
+        field.length_scale = form_fields::is_length(field).then_some(scale);
+    }
+}
+
+/// What the host's own checks find wrong in a run form, at the field it is about, as the
+/// built-in dialogs say it: every value its schema refuses (`true`: drawn as an error), and the
+/// first required field still empty, the one Run waits for (`false`: drawn as a status). Hidden
+/// fields send nothing and say nothing.
+fn run_field_messages(fields: &[(Field, Input)]) -> std::collections::BTreeMap<String, (String, bool)> {
+    let mut messages = std::collections::BTreeMap::new();
+    let mut waits = false;
+    for (field, input) in fields.iter().filter(|(f, _)| f.visible) {
+        match params(&[(field.clone(), input.clone())]) {
+            Err(Problem::Invalid(label)) => {
+                messages.insert(field.key.clone(), (tr!("ui.plugin_dialog_invalid", field = &label), true));
+            }
+            Err(Problem::Missing(label)) if !waits => {
+                waits = true;
+                messages.insert(field.key.clone(), (tr!("ui.plugin_dialog_missing", field = &label), false));
+            }
+            _ => {}
+        }
+    }
+    messages
+}
+
 fn body(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -3268,7 +3444,10 @@ fn body(
     picker: &mut Option<crate::dialogs::Dialog>,
     claim: &mut Claim,
 ) -> Option<String> {
-    let field_errors = dialog.form_guard.as_ref().map(|_| dialog.field_errors(app)).unwrap_or_default();
+    let field_errors: std::collections::BTreeMap<String, (String, bool)> = match dialog.form_guard {
+        Some(_) => dialog.field_errors(app).into_iter().map(|(key, error)| (key, (error, true))).collect(),
+        None => dialog.fields.as_deref().map(run_field_messages).unwrap_or_default(),
+    };
     let id = dialog.id;
     let plugin = &dialog.plugin;
     // What this command is for, when its schema says so; the plugin's own name, version and
@@ -3301,6 +3480,7 @@ fn body(
         }
         Some(fields) => {
             follow_units(fields);
+            follow_length_units(fields, &app.session.doc.units);
             ui.add_enabled_ui(editable, |ui| {
                 let mut picks = 0;
                 // Whether the fields under the last collapsible heading are folded away.
@@ -3365,8 +3545,9 @@ fn body(
                     if let Some(hint) = &field.hint {
                         render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);
                     }
-                    if let Some(error) = field_errors.get(&field.key) {
-                        render(ui, [ToolField::error_status(&format!("error:{}", field.key), error)]);
+                    if let Some((message, error)) = field_errors.get(&field.key) {
+                        let row = format!("error:{}", field.key);
+                        render(ui, [if *error { ToolField::error_status(&row, message) } else { ToolField::status(&row, message) }]);
                     }
                     if field.grant_read {
                         render(
@@ -3414,6 +3595,11 @@ fn body(
         render(ui, [ToolField::error_status("plugin_error", error)]);
     } else if let Some(why) = why_not
         && dialog.fields.is_some()
+        // Said at its field already; a message for no drawn field (an edit form's check of
+        // the whole input) still goes here.
+        && !field_errors.iter().any(|(key, (message, _))| {
+            message == why && dialog.fields.iter().flatten().any(|(field, _)| field.visible && &field.key == key)
+        })
         && shown(app, plugin)
         && !other_design
         && missing.is_empty()

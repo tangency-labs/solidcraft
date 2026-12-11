@@ -164,6 +164,189 @@ pub struct ColoredComponentsResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Show or hide the Surface Types colours (`inspect.surface_types`), the Inspect panel's toggle.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SurfaceTypesParams {
+    /// True colours every face by how the kernel holds it, false shows the model's own looks;
+    /// left out, the command toggles them.
+    #[serde(default, deserialize_with = "enabled_flag", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub enabled: Option<bool>,
+}
+
+/// What `inspect.surface_types` returns: whether the Surface Types colours are shown now.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SurfaceTypesResult {
+    /// Whether every face is coloured by how the kernel holds it. A view setting: never saved
+    /// with the design, and no appearance is changed.
+    pub enabled: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What the kernel holds for one face (`inspect.face_kernel_info`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct FaceKernelInfoParams {
+    /// The body, by name.
+    pub body: String,
+    /// The face's zero-based index, in `model.faces` order.
+    pub face: usize,
+}
+
+/// The surface label the kernel stores a face on. A flat face held as a B-spline is a `spline`:
+/// the label is read, not the face's shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelFaceKind {
+    /// A plane given by a frame.
+    Plane,
+    /// A plane given by three points, as its producer held it.
+    PlaneThrough,
+    Cylinder,
+    Cone,
+    Sphere,
+    /// The rational patch on a sphere where three equal rounds meet.
+    BallPatch,
+    Torus,
+    /// A non-rational B-spline surface.
+    Spline,
+    /// A rational B-spline (NURBS) surface.
+    Nurbs,
+    /// A profile revolved about an axis and placed.
+    Revolution,
+    /// A blend held by its definition (`blend` says which).
+    Blend,
+    /// A screw-swept wall (a thread flank, a coil) held by its definition.
+    Sweep,
+    /// The one face of a mesh body.
+    Mesh,
+    /// Anything else the kernel holds.
+    Other,
+}
+
+/// The definition a `blend` face is held by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelBlendKind {
+    Procedural,
+    ExactRound,
+    Offset,
+    BlendOffset,
+}
+
+/// The curve label the kernel stores an edge (or a revolved profile) on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelCurveKind {
+    Line,
+    Circle,
+    Ellipse,
+    Polyline,
+    Spline,
+    Nurbs,
+    /// The intersection of two surfaces, traced.
+    Intersection,
+}
+
+/// How many of a face's edges lie on one kind of curve.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelEdgeCurves {
+    pub curve: KernelCurveKind,
+    pub count: usize,
+}
+
+/// The spline net a face's (u, v) are on.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelSplineNet {
+    /// The degree along u and along v.
+    pub degree: [usize; 2],
+    /// Control points along u and along v.
+    pub points: [usize; 2],
+    /// Knots along u and along v, each counted as often as it is repeated.
+    pub knots: [usize; 2],
+    /// Whether it is rational (NURBS).
+    pub rational: bool,
+}
+
+/// A feature of the timeline and how long its last build took.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct KernelFeatureTime {
+    /// The feature's id.
+    pub id: u64,
+    /// Its name in the timeline.
+    pub name: String,
+    /// How long its last build took (ms). A design opened from a file keeps the times it was saved
+    /// with until the feature is built again; `null` when the feature has no result.
+    pub ms: Option<f64>,
+}
+
+/// What `inspect.face_kernel_info` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FaceKernelInfo {
+    pub body: String,
+    /// The face's index.
+    pub face: usize,
+    /// Its persistent name; `null` when it has none.
+    pub name: Option<String>,
+    /// Whether the name follows the face's exact history.
+    pub exact: bool,
+    /// The surface label the kernel stores it on.
+    pub kind: KernelFaceKind,
+    /// For a `blend` face: the definition it is held by.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blend: Option<KernelBlendKind>,
+    /// For a `revolution` face: its profile's curve.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile: Option<KernelCurveKind>,
+    /// Whether the face is parameterised on a NURBS form kept beside its label.
+    pub nurbs_form: bool,
+    /// The spline net its (u, v) are on, when that is a spline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub net: Option<KernelSplineNet>,
+    /// Whether its normal in its shell runs with the surface's natural normal; `null` when no
+    /// shell uses it or the kernel does not say.
+    pub forward: Option<bool>,
+    /// Its loops: one outer, the rest inner.
+    pub loops: usize,
+    /// Distinct edges of its loops.
+    pub edges: usize,
+    /// Edges its loops run along twice (seams).
+    pub seam_edges: usize,
+    /// Distinct vertices of its loops.
+    pub vertices: usize,
+    /// How many of its edges lie on each kind of curve.
+    pub edge_curves: Vec<KernelEdgeCurves>,
+    /// The modelled rectangle in its (u, v): `[[u0, u1], [v0, v1]]`.
+    pub domain: Option<[[f64; 2]; 2]>,
+    /// The largest tolerance of its edges and vertices (mm).
+    pub tolerance: Option<f64>,
+    /// Its area (mm²); `null` when it could not be measured.
+    pub area: Option<f64>,
+    /// For a cylindrical face: its axis and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cylinder: Option<FaceCylinder>,
+    /// For a conical face: its apex, axis and half-angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cone: Option<FaceCone>,
+    /// For a spherical face: its centre and radius.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sphere: Option<FaceSphere>,
+    /// For a toroidal face: its centre, axis and radii.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub torus: Option<FaceTorus>,
+    /// The feature that made the face, read from its name (`F<id>:…`); `null` when the name does
+    /// not say. The kernel keeps no time per face: `ms` is the whole feature's.
+    pub made_by: Option<KernelFeatureTime>,
+    /// The feature that last built the body.
+    pub body_built_by: Option<KernelFeatureTime>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// What `model.body_features` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ModelBodyFeatures {
@@ -1260,10 +1443,10 @@ pub struct MeasuredItems {
     /// Two items: the closest distance, as `distance_mm`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<f64>,
-    /// Two items: `false` when the closest distance between edges, faces or vertices of a solid
-    /// or surface body is approximate, measured on the display mesh because the kernel's exact
-    /// solve gave no answer for them (`closest_note` says why). Absent where it is exact, and for
-    /// mesh bodies, whose triangles are their geometry.
+    /// Two items: `false` when the closest distance between edges, faces, vertices or whole
+    /// bodies of a solid or surface body is approximate, measured on the display mesh because
+    /// the kernel's exact solve gave no answer for them (`closest_note` says why). Absent where
+    /// it is exact, and for mesh bodies, whose triangles are their geometry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closest_exact: Option<bool>,
     /// Two items: why the closest distance is approximate (`closest_exact` false).
@@ -1546,7 +1729,8 @@ pub struct SketchInspected {
     /// Its remaining degrees of freedom (0: fully constrained).
     pub dof: usize,
     pub fully_constrained: bool,
-    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608).
+    /// The planar sketch's own degrees of freedom, its drawn 3D curves' left out (#10608) and
+    /// its infinite lines' points sliding along them counted (#28843).
     pub planar_dof: usize,
     /// The constraints still violated after a failed solve.
     pub failing: Vec<String>,

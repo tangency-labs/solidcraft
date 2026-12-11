@@ -93,9 +93,11 @@ pub struct ConfigConfigureParams {
     /// Parameters to configure, by name, as `parameters.list` gives them.
     #[serde(default)]
     pub params: Option<NameList>,
-    /// Features whose suppression to configure, by name.
-    #[serde(default)]
-    pub features: Option<NameList>,
+    /// Features whose suppression to configure, each by name or id (a name two features share is
+    /// refused).
+    #[serde(default, deserialize_with = "feature_keys", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "feature_keys_schema")]
+    pub features: Option<Vec<FeatureKey>>,
     /// Joints whose suppression to configure, each by id or name. At most 500.
     #[serde(default, deserialize_with = "joint_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "joint_keys_schema")]
@@ -133,10 +135,10 @@ pub struct ConfigColumnParams {
     #[serde(default, deserialize_with = "target_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub param: Option<String>,
-    /// A feature, by name: whether each row suppresses it.
-    #[serde(default, deserialize_with = "target_name", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "String")]
-    pub feature: Option<String>,
+    /// A feature, by name or id (a name two features share is refused): whether each row suppresses it.
+    #[serde(default, deserialize_with = "some_feature_key", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureKey")]
+    pub feature: Option<FeatureKey>,
     /// A joint, by id or name: whether each row suppresses it.
     #[serde(default, deserialize_with = "some_joint_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKey")]
@@ -287,6 +289,67 @@ impl JsonSchema for NameList {
             "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": MAX_STRING_LIST}]
         })
     }
+}
+
+/// A feature, by its name or id, as `config.column` (`feature`) and `config.configure`
+/// (`features`) read it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeatureKey {
+    Id(u64),
+    Name(String),
+}
+
+impl FeatureKey {
+    fn read(v: &Value) -> Option<Self> {
+        v.as_u64().map(FeatureKey::Id).or_else(|| v.as_str().map(|name| FeatureKey::Name(name.to_string())))
+    }
+}
+
+impl<'de> Deserialize<'de> for FeatureKey {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        FeatureKey::read(&Value::deserialize(d)?).ok_or_else(|| D::Error::custom(whole("give `param` or `feature`")))
+    }
+}
+
+impl JsonSchema for FeatureKey {
+    fn schema_name() -> Cow<'static, str> {
+        "FeatureKey".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A feature's name or id.",
+            "anyOf": [{"type": "string"}, {"type": "integer", "minimum": 0}]
+        })
+    }
+}
+
+fn some_feature_key<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FeatureKey>, D::Error> {
+    FeatureKey::deserialize(d).map(Some)
+}
+
+/// `features`: a name or id, or a list of at most 10 000 of them, as `config.configure` reads it,
+/// with its messages ([`NameList`]'s, with ids). `null` is left out.
+fn feature_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<FeatureKey>>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Array(list) if list.len() > MAX_STRING_LIST => Err(D::Error::custom(format!("must list at most {MAX_STRING_LIST} names"))),
+        Value::Array(list) => list
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                FeatureKey::read(v).ok_or_else(|| D::Error::custom(format!("must list names or ids; the entry {} is {}", i + 1, json_brief(v))))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some),
+        v => FeatureKey::read(&v)
+            .map(|key| Some(vec![key]))
+            .ok_or_else(|| D::Error::custom(format!("must be a list of names; it is {}", json_brief(&v)))),
+    }
+}
+
+fn feature_keys_schema(generator: &mut SchemaGenerator) -> Schema {
+    let key = generator.subschema_for::<FeatureKey>();
+    json_schema!({"anyOf": [key.clone(), {"type": "array", "items": key, "maxItems": MAX_STRING_LIST}]})
 }
 
 /// A component's name or id, or an occurrence's name, as `config.column` reads

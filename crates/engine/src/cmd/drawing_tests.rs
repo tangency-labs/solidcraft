@@ -1,6 +1,7 @@
 use super::*;
 use crate::cmd::{Part, command_specs, find_command};
 use crate::tests::Folder;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::{Units, Updates, template};
 use solidcraft_doc::ids::IdSource;
@@ -1387,12 +1388,13 @@ fn inspect_lists_each_sheets_views_in_order() {
         settings: Default::default(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
     // Inspect only lists it, so the part it numbers needn't be in the design.
     let edge = ModelEdge { body: "Block".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
-    d.balloons.add([Arc::new(Balloon { id: balloon, view: right, edge, at: [20.0, 20.0], parts_list: None, along: None })]);
+    d.balloons.add([Arc::new(Balloon { id: balloon, view: right, edge, at: [20.0, 20.0], parts_list: None, along: None, tip: None })]);
     d.validate().unwrap();
     s.doc_mut().put_drawing(Arc::new(d));
     let [front_id, right_id, top_id, left_id] = [front, right, top, left].map(ids::encode);
@@ -1529,6 +1531,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         settings: scale(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -1544,6 +1547,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
             settings: ViewOverrides::default(),
             reference_shown_percent: 0.0,
             centre_marks: None,
+            breaks: None,
             label: None,
             rotation: 0.0,
         })]);
@@ -1565,6 +1569,7 @@ fn inspect_lists_every_view_of_a_deep_or_large_drawing() {
         settings: scale(),
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     };
@@ -1609,6 +1614,7 @@ fn sheet_records_do_not_redirect_the_shared_model_sketch_store() {
                 owner: Owner::Sheet(drawing.sheets[0].id),
                 name: "Sheet sketch".into(),
                 sketch: sheet_sketch.clone(),
+                format: false,
             }));
         }
         Ok(())
@@ -2236,11 +2242,39 @@ fn sheet_hatch_dots_are_eighty_real_disks_and_never_zero_length_strokes() {
         let Item::Fill { region } = item else { panic!("dot became a stroke: {item:?}") };
         assert!(region.holes.is_empty());
         let area = region.outer.signed_area().abs();
-        assert!((area - std::f64::consts::PI * 0.125_f64.powi(2)).abs() < 1e-10, "dot area {area}");
+        assert!((area - std::f64::consts::PI * 0.125_f64.det_powi(2)).abs() < 1e-10, "dot area {area}");
     }
     let prepared = built.scene.prepare().unwrap();
     let (svg, _) = solidcraft_io::paper::paper_svg(&prepared, &solidcraft_geom::paper::NoPictures, 300.0).unwrap();
     assert!(String::from_utf8(svg).unwrap().contains("fill-rule=\"evenodd\""));
+}
+
+#[test]
+fn a_rectangle_with_a_round_hole_takes_a_hatch() {
+    let (mut s, _, _, made) = sheet_editor();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[15,10],"p1":[75,50]}));
+    run(&mut s, "sketch.circle.center", json!({"center":[45,30],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inspected = run(&mut s, "drawing.fill.profiles", json!({"sketch":made["sketch"]}));
+    let boundary = inspected["fill_profiles"]["boundaries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|boundary| boundary["holes"].as_array().unwrap().len() == 1)
+        .unwrap()
+        .clone();
+    let imported = run(&mut s, "drawing.pattern.import", json!({"kind":"builtin","pattern":"lines_45"}));
+    let pattern = imported["patterns"][0]["id"].clone();
+    let result = run(
+        &mut s,
+        "drawing.sketch.fill",
+        json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"hatch","pattern":pattern,"pen_width_mm":0.25}}),
+    );
+    let fill = ids::decode(result["fills"][0]["fill"].as_str().unwrap()).unwrap();
+    let owner = open_one(&s);
+    let built = crate::drawing_scene::build(&s, &owner, owner.sheets[0].id).unwrap();
+    let group = built.scene.groups.iter().find(|group| group.object == fill).unwrap();
+    assert!(group.items.len() > 40, "the plate is hatched: {} lines", group.items.len());
 }
 
 #[test]
@@ -2883,7 +2917,13 @@ fn sheet_editor_same_numeric_id_in_two_drawings_and_model_never_retargets_geomet
     let model = s.doc.sketch(id).unwrap().clone();
     run(&mut s, "drawing.create", json!({"name": "First"}));
     s.edit_drawing("test", |drawing| {
-        drawing.sketches.push(Arc::new(SheetSketch { id, owner: Owner::Sheet(drawing.sheets[0].id), name: "Same id".into(), sketch: Sketch::new() }));
+        drawing.sketches.push(Arc::new(SheetSketch {
+            id,
+            owner: Owner::Sheet(drawing.sheets[0].id),
+            name: "Same id".into(),
+            sketch: Sketch::new(),
+            format: false,
+        }));
         Ok(())
     })
     .unwrap();

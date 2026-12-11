@@ -6,7 +6,7 @@ members = ["crates/*", "crates/kernel/services", "apps/*", "xtask"]
 exclude = ["solidcore", "vendor"]
 
 [workspace.package]
-version = "0.58.3"
+version = "0.60.2"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.95"
@@ -70,8 +70,12 @@ solidcraft-cadmpeg = { path = "crates/cadmpeg", default-features = false }
 solidcraft-exchange = { path = "crates/exchange", default-features = false }
 # A saved design's picture and summary for file browsers, without the kernel (apps/solidcraft-quicklook)
 solidcraft-design-preview = { path = "crates/design-preview" }
+# A PNG or JPEG file's header and EXIF orientation, read the same way by doc and render (#19106)
+solidcraft-image-orientation = { path = "crates/image-orientation" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
 solidcraft-engine = { path = "crates/engine", default-features = false, features = ["plugins"] }
+solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
+solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
@@ -113,7 +117,7 @@ cad-mesh = { path = "solidcore/crates/cad-mesh" }
 # The placement maths kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
 cad-geom = { path = "solidcore/crates/cad-geom" }
 # The B-spline basis kernels and the app share (docs/design/kernel-layer.md §3): neutral, no kernel.
-cad-nurbs = { path = "solidcore/crates/cad-nurbs" }
+solidcore-nurbs = { path = "solidcore/crates/solidcore-nurbs" }
 # Geometry as data (solidcore's layers §1, "Record"): the B-rep record, its structural validation
 # and the native body file. Vendored with solidcore, in the same subtree.
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
@@ -365,6 +369,18 @@ opt-level = 3
 [profile.web-release.package.solidcore-offset]
 opt-level = 3
 [profile.web-release.package.solidcore-deform]
+opt-level = 3
+[profile.web-release.package.solidcore-forms]
+opt-level = 3
+[profile.web-release.package.solidcore-hlr]
+opt-level = 3
+[profile.web-release.package.solidcore-develop]
+opt-level = 3
+[profile.web-release.package.solidcore-threads]
+opt-level = 3
+[profile.web-release.package.solidcore-local]
+opt-level = 3
+[profile.web-release.package.solidcore-meshfit]
 opt-level = 3
 [profile.web-release.package.solidcore-cadir]
 opt-level = 3

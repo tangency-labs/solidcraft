@@ -3467,10 +3467,13 @@ fn heal_curve_cusps_heals_3d_cusp_and_refuses_out_of_tolerance_cusp() {
 }
 
 #[test]
-fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
-    // Smooth R = 0.05 quarter-circle cubic parameterized over a tiny interval [0.0, 8e-5].
-    // The tiny parameter span inflates `bounded_scale` above R, triggering both Test #14
-    // (3D) and Test #13 (2D planar UV) even though the curve is physically smooth.
+fn heal_curve_cusps_keeps_smooth_compressed_domain_curve_and_trim() {
+    // On [0, 1], each first derivative control has nonnegative components
+    // summing to at least 3*r*k_bez. Both second derivative controls have norm
+    // below 3*r. Thus the radius is at least |P'|^2 / |P''| >= 1.5*r*k_bez^2,
+    // above 0.022 throughout the arc. The box diagonal sqrt(2)*r gives a
+    // radius threshold below 8e-6. Compressing the parameter changes neither
+    // this radius bound nor the plane's exact copy of the curve in UV.
     let t_max = 8.0e-5;
     let r = 0.05;
     let k_bez = 0.552_284_749_8;
@@ -3597,20 +3600,17 @@ fn heal_curve_cusps_reparameterizes_compressed_domain_curve_and_trim() {
     };
 
     let (body, order) = Body::from_record(&rec, true).unwrap();
-    let before_chk = body.check(CheckLevel::All).unwrap();
-    assert!(
-        before_chk.text.contains("Test #14") && before_chk.text.contains("Test #13"),
-        "expected Test #14 and Test #13 before heal, got:\n{}",
-        before_chk.text
+    let check = body.check(CheckLevel::All).unwrap();
+    assert_eq!(
+        check.failures, 0,
+        "compressed curve and trim:\n{}",
+        check.text
     );
-
-    let (healed_opt, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
-    assert!(report.kept && report.trimmed_edges >= 1, "{report:?}");
-    let healed = healed_opt.unwrap();
-    let after_chk = healed.body.check(CheckLevel::All).unwrap();
-    assert_eq!(after_chk.failures, 0, "after:\n{}", after_chk.text);
-    let (after_rec, _) = healed.body.to_record().unwrap();
-    no_tolerance_grew(&rec, &after_rec, 0.0);
+    let (before, _) = body.to_record().unwrap();
+    let (healed, report) = solidcore_ops::heal::heal_curve_cusps(&body, &order).unwrap();
+    assert!(healed.is_none() && !report.kept, "{report:?}");
+    let (after, _) = body.to_record().unwrap();
+    assert_eq!(after, before);
 }
 
 #[test]
@@ -4375,6 +4375,240 @@ fn a_degenerate_end_piece_longer_than_edge_tolerance_is_refused() {
 }
 
 #[test]
+fn heal_periodic_seams_fixes_partial_and_full_cylinders_without_tolerance_growth() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_box, make_cylinder, BooleanOp};
+
+    let raise_tols = |rec: &mut Record, tol: f64| {
+        rec.tolerance = rec.tolerance.max(tol);
+        for e in &mut rec.edges {
+            e.tolerance = e.tolerance.max(tol);
+        }
+        for v in &mut rec.vertices {
+            v.tolerance = v.tolerance.max(tol);
+        }
+    };
+
+    // 1. Half cylinder (y >= 0) re-backed with a closed 360-deg periodic cylinder whose
+    // seam sits 0.0005 rad (~0.005 mm on R=10) from the y=0 straight edge (SmFace::Test #36).
+    let cyl = make_cylinder([0.0, 0.0, 0.0], 10.0, 20.0).unwrap();
+    let (cyl_rec, _) = cyl.to_record().unwrap();
+    let cyl_side = cyl_rec
+        .faces
+        .iter()
+        .find(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap()
+        .clone();
+    let cutter = make_box([-15.0, -15.0, -1.0], [30.0, 15.0, 22.0]).unwrap();
+    let half_cyl = boolean(cyl, cutter, BooleanOp::Subtract).unwrap().unwrap();
+    let (mut partial_rec, _) = half_cyl.to_record().unwrap();
+    raise_tols(&mut partial_rec, 0.02);
+
+    let shift_rad = -0.0005_f64;
+    let (s, c) = det::sin_cos(shift_rad);
+    for f in &mut partial_rec.faces {
+        if !matches!(f.surface, Surface::Cylinder { .. }) {
+            continue;
+        }
+        let mut surf = cyl_side.surface.clone();
+        if let Surface::Cylinder { frame, .. } = &mut surf {
+            let rot = |p: [f64; 3]| [p[0] * c - p[1] * s, p[0] * s + p[1] * c, p[2]];
+            frame.x_axis = rot(frame.x_axis);
+            frame.y_axis = rot(frame.y_axis);
+        }
+        let mut nurbs = cyl_side.nurbs.clone();
+        let (u_min, u_period, v_min, v_period) = if let Some(Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        }) = &mut nurbs
+        {
+            for row in homogeneous.iter_mut() {
+                for h in row.iter_mut() {
+                    let nx = h[0] * c - h[1] * s;
+                    let ny = h[0] * s + h[1] * c;
+                    h[0] = nx;
+                    h[1] = ny;
+                }
+            }
+            let du = u_knots.len().saturating_sub(homogeneous.len() + 1);
+            let dv = v_knots
+                .len()
+                .saturating_sub(homogeneous.first().map_or(0, Vec::len) + 1);
+            let n_v = homogeneous.first().map_or(0, Vec::len);
+            (
+                u_knots[du],
+                u_knots[homogeneous.len()] - u_knots[du],
+                v_knots[dv],
+                v_knots[n_v] - v_knots[dv],
+            )
+        } else {
+            (0.0, std::f64::consts::TAU, 0.0, 20.0)
+        };
+        let uv_of = |p: [f64; 3]| -> [f64; 2] {
+            let a = (det::atan2(p[1], p[0]) - shift_rad).rem_euclid(std::f64::consts::TAU);
+            let u = u_min + a * (u_period / std::f64::consts::TAU);
+            let v = v_min + (p[2] / 20.0) * v_period;
+            [u, v]
+        };
+        f.surface = surf;
+        f.nurbs = nurbs;
+        f.domain = [
+            [
+                u_min + 0.0005 * (u_period / std::f64::consts::TAU),
+                u_min + (std::f64::consts::PI + 0.0005) * (u_period / std::f64::consts::TAU),
+            ],
+            [v_min, v_min + v_period],
+        ];
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                let ed = &partial_rec.edges[oe.edge as usize];
+                let p0 = partial_rec.vertices[ed.vertices[0] as usize].point;
+                let p1 = partial_rec.vertices[ed.vertices[1] as usize].point;
+                let [t0, t1] = ed.interval;
+                let uv0 = uv_of(p0);
+                let uv1 = uv_of(p1);
+                oe.pcurve = Curve2::Spline {
+                    knots: vec![t0, t0, t1, t1],
+                    points: vec![uv0, uv1],
+                };
+            }
+        }
+    }
+    let (partial_body, partial_order) = Body::from_record(&partial_rec, true).unwrap();
+    let before_check = partial_body.check(CheckLevel::All).unwrap();
+    assert!(
+        !before_check.is_valid(),
+        "expected near-miss check failure on partial cylinder"
+    );
+    let before_vol = partial_body.volume(1e-6).unwrap();
+    let before_area = partial_body.area(1e-6).unwrap();
+
+    let (healed_opt, report) =
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order).unwrap();
+    assert!(report.kept, "expected seam heal kept: {report:?}");
+    let healed = healed_opt.unwrap();
+    let after_check = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after_check.is_valid(),
+        "expected 0 failures after partial cylinder heal: {}",
+        after_check.text
+    );
+    assert!(healed.record.edges.iter().all(|e| e.uses.len() == 2));
+    assert!((healed.body.volume(1e-6).unwrap() - before_vol).abs() < 1e-4);
+    assert!((healed.body.area(1e-6).unwrap() - before_area).abs() < 1e-4);
+    assert_eq!(healed.face_source.len(), healed.record.faces.len());
+    assert_eq!(
+        healed.face_source,
+        (0..partial_rec.faces.len()).collect::<Vec<_>>()
+    );
+    no_tolerance_grew(&partial_rec, &healed.record, 1e-6);
+
+    // 2. Permuted input order and split full-cylinder seam: descendants must point to the
+    // split cylinder face's permuted input index and untouched cap faces to their own inputs.
+    let mut split_rec = cyl_rec;
+    let seam_idx = split_rec
+        .edges
+        .iter()
+        .position(|e| e.uses.len() == 2 && e.uses[0].face == e.uses[1].face)
+        .unwrap() as u32;
+    let cyl_fi = split_rec.edges[seam_idx as usize].uses[0].face as usize;
+    let Loop::Edges { edges } = &split_rec.faces[cyl_fi].loops[0] else {
+        panic!("expected edge loop on cylinder");
+    };
+    let mut non_seam = edges
+        .iter()
+        .filter(|oe| oe.edge != seam_idx)
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(non_seam.len(), 2);
+    let oe1 = non_seam.pop().unwrap();
+    let oe0 = non_seam.pop().unwrap();
+    for (loop_idx, oe) in [&oe0, &oe1].into_iter().enumerate() {
+        for u in &mut split_rec.edges[oe.edge as usize].uses {
+            if u.face == cyl_fi as u32 {
+                u.r#loop = loop_idx as u32;
+                u.position = 0;
+            }
+        }
+    }
+    split_rec.faces[cyl_fi].loops = vec![
+        Loop::Edges { edges: vec![oe0] },
+        Loop::Edges { edges: vec![oe1] },
+    ];
+    split_rec.edges.remove(seam_idx as usize);
+    for f in &mut split_rec.faces {
+        for lp in &mut f.loops {
+            let Loop::Edges { edges } = lp else { continue };
+            for oe in edges {
+                if oe.edge > seam_idx {
+                    oe.edge -= 1;
+                }
+            }
+        }
+    }
+    let (split_body, split_order) = Body::from_record(&split_rec, true).unwrap();
+    let orig_cyl_idx = split_rec
+        .faces
+        .iter()
+        .position(|f| matches!(f.surface, Surface::Cylinder { .. }))
+        .unwrap();
+    let mut perm_order = split_order.clone();
+    perm_order.faces.rotate_left(1);
+    let expected_cyl_idx = (orig_cyl_idx + split_order.faces.len() - 1) % split_order.faces.len();
+    let (split_healed_opt, split_report) =
+        solidcore_ops::heal::heal_periodic_seams(&split_body, &perm_order).unwrap();
+    assert!(
+        split_report.kept,
+        "expected full-cylinder split heal kept: {split_report:?}"
+    );
+    let split_healed = split_healed_opt.unwrap();
+    assert_eq!(
+        split_healed.face_source.len(),
+        split_healed.record.faces.len()
+    );
+    let cyl_out_count = split_healed
+        .face_source
+        .iter()
+        .filter(|&&idx| idx == expected_cyl_idx)
+        .count();
+    assert!(
+        cyl_out_count >= 1,
+        "expected split cylinder source index {expected_cyl_idx}"
+    );
+    for (out_idx, &src_idx) in split_healed.face_source.iter().enumerate() {
+        if src_idx != expected_cyl_idx {
+            let orig_idx = (src_idx + 1) % split_order.faces.len();
+            assert_eq!(
+                std::mem::discriminant(&split_healed.record.faces[out_idx].surface),
+                std::mem::discriminant(&split_rec.faces[orig_idx].surface)
+            );
+        }
+    }
+
+    // 3. Clean body untouched, cancellation, and invalid face order.
+    let (clean_res, clean_rep) =
+        solidcore_ops::heal::heal_periodic_seams(&healed.body, &healed.body.to_record().unwrap().1)
+            .unwrap();
+    assert!(clean_res.is_none() && !clean_rep.kept);
+
+    let token = solidcore_ops::cancel::CancelToken::new();
+    token.cancel();
+    let cancelled = solidcore_ops::cancel::within(&token, || {
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &partial_order)
+    });
+    assert!(matches!(cancelled, Err(solidcore_ops::Error::Cancelled)));
+
+    let mut bad_order = partial_order.clone();
+    bad_order.faces.pop();
+    assert!(matches!(
+        solidcore_ops::heal::heal_periodic_seams(&partial_body, &bad_order),
+        Err(solidcore_ops::Error::Argument)
+    ));
+}
+
+#[test]
 fn short_rational_arc_edge_far_from_origin_squeezes_cleanly() {
     let shift = [110.0, 117.0, 107.0];
     let step = 3e-4;
@@ -4675,4 +4909,110 @@ fn zero_length_uv_trim_on_valid_edge_rebuilds_cleanly() {
     );
     assert!(healed.body.check(CheckLevel::All).unwrap().is_valid());
     no_tolerance_grew(&rec, &healed.record, 1e-12);
+}
+
+#[test]
+fn heal_tolerance_defects_squeezes_far_origin_arc_edges_on_cylinder_and_plane() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+    use solidcore::topology::{brep::p1, brep::p5, edge, vertex};
+    use solidcore_ops::heal::heal_tolerance_defects;
+
+    // Far-from-origin cylinder cut with a 45-degree notch that leaves two tiny (~3.2e-4 mm)
+    // circular-arc edges where the full-turn cylinder meets vertical and cap planes, while all
+    // adjacent edges stay long (>= 3 mm) and diverge cleanly.
+    let (mut rec, vol_before) = {
+        let mut k = solidcore::Kernel::default();
+        let cyl = create_cylinder(&mut k, Point3::new(120.0, 110.0, 125.0), 25.0, 7.0).unwrap();
+        let half_cut =
+            create_box(&mut k, Point3::new(120.0, 80.0, 124.0), 30.0, 60.0, 9.0).unwrap();
+        let half = boolean_difference(&mut k, cyl, half_cut).unwrap();
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let mut step_cut =
+            create_box(&mut k, Point3::new(-5.0, 0.0, 0.0), 10.0, 10.0, 9.0).unwrap();
+        let placement = Axis2Placement::new(
+            Point3::new(120.0 - 3.2e-4, 135.0, 124.0),
+            Vec3::new(s, s, 0.0),
+            Vec3::new(-s, s, 0.0),
+        );
+        p5::transform(&mut k, &mut step_cut, &placement, None, false).unwrap();
+        let cut = boolean_difference(&mut k, half, step_cut).unwrap();
+        let body = Body::new(cut);
+        let vol = body.mass_properties(1e-6).unwrap().volume;
+        let (rec, _) = body.to_record().unwrap();
+        (rec, vol)
+    };
+
+    // Inflate edge and vertex tolerances to 9e-4 mm so the 3.2e-4 mm circular arcs trigger
+    // SmEdge::Test #7 and SmEdgeuse::Test #11, keeping `rec.tolerance` large enough to wrap them.
+    let defect_tol = 9.0e-4;
+    rec.tolerance = 2.0 * defect_tol;
+    for e in &mut rec.edges {
+        e.tolerance = e.tolerance.max(defect_tol);
+    }
+    for v in &mut rec.vertices {
+        v.tolerance = v.tolerance.max(defect_tol);
+    }
+
+    let (body, order) = Body::from_record(&rec, true).unwrap();
+    let before = body.check(CheckLevel::All).unwrap();
+    assert!(
+        before.text.contains("SmEdge::Test #7") && before.text.contains("SmEdgeuse::Test #11"),
+        "expected #7 and #11 before heal:\n{}",
+        before.text
+    );
+
+    let (healed, report) = heal_tolerance_defects(&body, &order).unwrap();
+    assert!(report.kept, "expected kept=true: {report:?}");
+    assert!(
+        report.squeezed_edges >= 2 && report.refused.is_empty(),
+        "expected >= 2 squeezed edges and no refusals: {report:?}"
+    );
+    let healed = healed.expect("healed body");
+    let after = healed.body.check(CheckLevel::All).unwrap();
+    assert!(
+        after.is_valid(),
+        "expected 0 SMLib failures after heal:\n{}",
+        after.text
+    );
+    let closed = {
+        let g = healed.body.lock();
+        p1::edges(&g, None)
+            .unwrap()
+            .into_iter()
+            .all(|e| edge::edgeuses(&g, e, None, None).unwrap().len() >= 2)
+    };
+    assert!(closed, "healed body should remain closed");
+    let vol_after = healed.body.mass_properties(1e-6).unwrap().volume;
+    assert!(
+        (vol_after - vol_before).abs() < 1e-3,
+        "volume drifted: before={vol_before}, after={vol_after}"
+    );
+
+    // Zero tolerance growth check via kernel entity tolerances.
+    let (e_tols_before, v_tols_before) = {
+        let g = body.lock();
+        let es: Vec<f64> = p1::edges(&g, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| edge::tolerance(&g, e).unwrap())
+            .collect();
+        let vs: Vec<f64> = p1::vertices(&g, None)
+            .unwrap()
+            .into_iter()
+            .map(|v| vertex::tolerance(&g, v).unwrap())
+            .collect();
+        (es, vs)
+    };
+    let max_e_before = e_tols_before.into_iter().fold(0.0_f64, f64::max);
+    let max_v_before = v_tols_before.into_iter().fold(0.0_f64, f64::max);
+    let g_after = healed.body.lock();
+    for e in p1::edges(&g_after, None).unwrap() {
+        assert!(edge::tolerance(&g_after, e).unwrap() <= max_e_before);
+    }
+    for v in p1::vertices(&g_after, None).unwrap() {
+        assert!(vertex::tolerance(&g_after, v).unwrap() <= max_v_before);
+    }
 }

@@ -211,6 +211,14 @@ pub use crate::error::SM_ERR_BAD_FIND_DEGEN_PARAM;
 /// (upstream: unbounded).
 pub const MAX_SPAN_DEPTH: usize = 64;
 
+/// A span shorter than `1/SHORT_SPAN_DIVISOR` of the drop interval passes the accuracy test
+/// whatever its samples say (upstream), unless [`span_proved_off`] proves it off the curve.
+const SHORT_SPAN_DIVISOR: f64 = 8000.0;
+
+/// Most spans shorter than `1/SHORT_SPAN_DIVISOR` of the interval one trace adds: as many
+/// as would cover the whole interval at that length (not upstream, #30139).
+const MAX_SHORT_SPANS: usize = 8000;
+
 /// The operation of a drop the boundary fix-up refused (`boundary_moves`).
 const OP_REFUSED: &str = "intersect::surface_drop_lib::fix_boundary_curves_bounded";
 const OP: &str = "intersect::surface_drop_lib::Surface::drop_curve_base";
@@ -2636,6 +2644,8 @@ impl Surface {
                 }),
             };
             let span_count = cache.span_count();
+            // spans added shorter than the floor of the accuracy test (`MAX_SHORT_SPANS`)
+            let mut short_spans = 0usize;
 
             // drop every curve cache span
             for jj in 0..span_count {
@@ -3242,7 +3252,8 @@ impl Surface {
                                             > srf_nat_domain.v_interval().length() / 2.0);
                                 if !span_passes
                                     && !crosses_closed_seam
-                                    && (end.t - start.t).abs() < s_interval.length() / 8000.0
+                                    && (end.t - start.t).abs()
+                                        < s_interval.length() / SHORT_SPAN_DIVISOR
                                 {
                                     span_passes = true;
                                 }
@@ -3494,6 +3505,22 @@ impl Surface {
                                     operation: OP,
                                     iterations: u32::try_from(stalled).unwrap_or(u32::MAX),
                                 });
+                            }
+
+                            // not upstream (#30139): a curve that `span_proved_off` keeps
+                            // failing below the floor is walked in spans far shorter than it,
+                            // each only passing once too short to prove anything: a grazing
+                            // sphere's drop moved 4e-9 of its interval a span, hours of spans.
+                            // More spans under the floor than the floor's own count in one trace
+                            // cannot cover the interval in reasonable time, so the trace stops
+                            if (end.t - start.t).abs() < s_interval.length() / SHORT_SPAN_DIVISOR {
+                                short_spans += 1;
+                                if short_spans > MAX_SHORT_SPANS {
+                                    return Err(SolidError::NotConverged {
+                                        operation: OP,
+                                        iterations: u32::try_from(short_spans).unwrap_or(u32::MAX),
+                                    });
+                                }
                             }
 
                             // next span starts at this end
