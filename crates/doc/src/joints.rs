@@ -18,7 +18,7 @@ use cad_geom::det;
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -3943,14 +3943,41 @@ fn snap_names(doc: &Document, snap: &Snap, out: &mut Vec<String>) {
     }
 }
 
+/// What the conflicts of one solve ask of the design, looked up once for all of them: searching
+/// it for each conflict made a solve of many take seconds. Where an id comes more than once, the
+/// name is the first's and any of them grounds it, as a search finds.
+struct ConflictLookups<'a> {
+    names: HashMap<u64, &'a str>,
+    grounded: HashSet<u64>,
+    joints: HashSet<u64>,
+}
+
+impl<'a> ConflictLookups<'a> {
+    fn of(doc: &'a Document) -> Self {
+        let mut names = HashMap::new();
+        for o in &doc.occurrences {
+            names.entry(o.id).or_insert(o.name.as_str());
+        }
+        let grounded = doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
+        ConflictLookups { names, grounded, joints: doc.assembly.joints.iter().map(|j| j.id).collect() }
+    }
+
+    fn name(&self, occurrence: u64) -> Option<String> {
+        self.names.get(&occurrence).map(|n| (*n).to_string())
+    }
+
+    /// [`both_held`] of `j`.
+    fn both_held(&self, j: &Joint) -> Option<String> {
+        held_why(j, |o| self.grounded.contains(&o), |o| self.name(o))
+    }
+}
+
 /// The loop behind the conflict of closing joint `j`: its joints, occurrences and origins, named.
-fn conflict_detail(doc: &Document, tree: &Tree, j: &Joint, kind: ConflictKind, why: &str) -> ConflictDetail {
-    let occ_name = |o: u64| -> String {
-        if o == 0 { "root".to_string() } else { doc.occurrences.iter().find(|x| x.id == o).map_or_else(|| o.to_string(), |x| x.name.clone()) }
-    };
+fn conflict_detail(doc: &Document, found: &ConflictLookups, tree: &Tree, j: &Joint, kind: ConflictKind, why: &str) -> ConflictDetail {
+    let occ_name = |o: u64| -> String { if o == 0 { "root".to_string() } else { found.name(o).unwrap_or_else(|| o.to_string()) } };
     let (occ_ids, mut joint_ids) = loop_members(tree, j.id);
     // The rigid groups' own joints have no id of the design's to be addressed by: left out.
-    joint_ids.retain(|id| doc.assembly.joints.iter().any(|x| x.id == *id));
+    joint_ids.retain(|id| found.joints.contains(id));
     let joints: Vec<(u64, String)> =
         joint_ids.iter().map(|id| (*id, tree.joints.get(id).map_or_else(|| id.to_string(), |x| x.name.clone()))).collect();
     let occurrences: Vec<(u64, String)> = occ_ids.iter().map(|o| (*o, occ_name(*o))).collect();
@@ -3984,14 +4011,17 @@ fn conflict_detail(doc: &Document, tree: &Tree, j: &Joint, kind: ConflictKind, w
 /// occurrences (`None` otherwise): "both its parts are grounded (Bin:1, Cover:1), so it can move
 /// neither".
 pub fn both_held(doc: &Document, j: &Joint) -> Option<String> {
-    let (a, b) = (j.a.occurrence, j.b.occurrence);
     let grounded = |o: u64| doc.occurrences.iter().any(|x| x.id == o && x.grounded);
+    held_why(j, grounded, |o| doc.occurrences.iter().find(|x| x.id == o).map(|x| x.name.clone()))
+}
+
+/// [`both_held`], with the design's occurrences asked for as the caller has them.
+fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Option<String>) -> Option<String> {
+    let (a, b) = (j.a.occurrence, j.b.occurrence);
     if a == b || !(a == 0 || grounded(a)) || !(b == 0 || grounded(b)) {
         return None;
     }
-    let name = |o: u64| {
-        if o == 0 { "the root".to_string() } else { doc.occurrences.iter().find(|x| x.id == o).map_or_else(|| o.to_string(), |x| x.name.clone()) }
-    };
+    let name = |o: u64| if o == 0 { "the root".to_string() } else { named(o).unwrap_or_else(|| o.to_string()) };
     let held = if a == 0 || b == 0 { "held in place" } else { "grounded" };
     Some(format!("both its parts are {held} ({}, {}), so it can move neither", name(a), name(b)))
 }
@@ -4071,6 +4101,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
             }
         }
     }
+    let found = LazyCell::new(|| ConflictLookups::of(doc));
     for id in &closing {
         let Some(j) = tree.joints.get(id) else { continue };
         let (Some(ta), Some(tb)) = (placed.get(&j.a.occurrence), placed.get(&j.b.occurrence)) else { continue };
@@ -4080,12 +4111,12 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
         if dt > CONFLICT_MM || da > CONFLICT_RAD {
             // Two grounded parts (or a grounded part and the root) close a loop with nothing on
             // it to move: that, not the other joints, is why it doesn't hold (#12867).
-            let held_by = both_held(doc, j);
+            let held_by = found.both_held(j);
             let why =
                 held_by.clone().unwrap_or_else(|| format!("off by {dt:.4} mm and {:.3}° from the placement the other joints give", da.to_degrees()));
             if analysis != Analysis::Placement {
                 let kind = if held_by.is_some() { ConflictKind::BothPartsHeld } else { ConflictKind::OverConstrainedLoop };
-                sol.conflict_details.push(conflict_detail(doc, &tree, j, kind, &why));
+                sol.conflict_details.push(conflict_detail(doc, &found, &tree, j, kind, &why));
             }
             sol.conflicts.push((j.id, j.name.clone(), why));
         } else if stuck.contains(id) {
@@ -4093,7 +4124,7 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
             // driven a full turn ends where it started).
             let why = "the loop can't stay closed on the way to these values";
             if analysis != Analysis::Placement {
-                sol.conflict_details.push(conflict_detail(doc, &tree, j, ConflictKind::LoopCannotStayClosed, why));
+                sol.conflict_details.push(conflict_detail(doc, &found, &tree, j, ConflictKind::LoopCannotStayClosed, why));
             }
             sol.conflicts.push((j.id, j.name.clone(), why.into()));
         }
