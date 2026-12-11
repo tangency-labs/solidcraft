@@ -416,6 +416,12 @@ pub struct RouteShape {
     /// not solved (too short, straightened, unsettled) are in `samples` only: read them there
     /// before taking `null` for a straight cable.
     pub tightest: Option<RouteBend>,
+    /// The cable's displacement from the accepted installation: the farthest any point of
+    /// the accepted shape lies from a pose's shape, over the poses solved - the one cable
+    /// moving as the assembly prescribes. `null` where no installation was accepted
+    /// (nothing to measure against) or no pose solved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub displacement: Option<RouteDisplacement>,
     /// With `radius`: how many poses bend the cable tighter than it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub poses_below_radius: Option<usize>,
@@ -491,6 +497,16 @@ pub struct RouteBend {
     pub radius_mm: f64,
     /// Where on the cable, as a world point at that pose.
     pub at: [f64; 3],
+}
+
+/// The cable's displacement from its accepted installation at one pose: how far the
+/// farthest point of the accepted shape lies from the pose's own shape, mm.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteDisplacement {
+    /// The pose the cable moved farthest at.
+    pub sample: usize,
+    /// The farthest any accepted point lies from the pose's shape, mm.
+    pub max_mm: f64,
 }
 
 /// Where the cable comes nearest itself.

@@ -9,6 +9,7 @@
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
 use cad_geom::det::DetMath;
+use cad_geom::vec_geom::moved_distance;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor};
 use solidcraft_feature_route::shape::{
@@ -20,9 +21,9 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength, RouteOverlap, RoutePose,
-    RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample,
-    RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded, RouteWallSample,
+    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteDisplacement, RouteJointValues, RouteLength,
+    RouteOverlap, RoutePose, RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape, RouteShapeSample, RouteSlackLoop,
+    RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded, RouteWallSample,
 };
 use crate::{Result, Session, Vec3};
 
@@ -599,6 +600,7 @@ fn shapes(
     let mut solved_at = Vec::with_capacity(sampled.len());
     let mut samples = Vec::with_capacity(sampled.len());
     let mut tightest: Option<RouteBend> = None;
+    let mut displacement: Option<RouteDisplacement> = None;
     let mut below = 0;
     let mut contact: Option<RouteSelfContact> = None;
     let mut wall_samples: Option<Vec<RouteWallSample>> = walls.first().is_some_and(Option::is_some).then(Vec::new);
@@ -630,6 +632,19 @@ fn shapes(
                     }
                     if tightest.as_ref().is_none_or(|t| bend.radius_mm < t.radius_mm) {
                         tightest = Some(RouteBend { sample, span: bend.span, radius_mm: bend.radius_mm, at: world(bend.at) });
+                    }
+                }
+                // The one cable's displacement from where it was accepted: the farthest any
+                // point of the accepted shape lies from this pose's shape (the poses' own
+                // node counts differ - the resting's assembly among them - so the distance
+                // is point-to-polyline, not point-to-point).
+                if let Some(accepted) = initial {
+                    let moved = moved_distance(
+                        &accepted.spans.iter().flat_map(|sp| sp.points.iter()).copied().collect::<Vec<_>>(),
+                        &solved.spans.iter().flat_map(|sp| sp.points.iter()).copied().collect::<Vec<_>>(),
+                    );
+                    if displacement.as_ref().is_none_or(|d| moved > d.max_mm) {
+                        displacement = Some(RouteDisplacement { sample, max_mm: moved });
                     }
                 }
                 if let Some(touch) = od.and_then(|od| solved.closest_contact(od))
@@ -695,6 +710,7 @@ fn shapes(
             self_contact: od.map(|_| contact),
             followed_accepted,
             wall: wall_samples,
+            displacement,
         },
         solved_at,
     ))

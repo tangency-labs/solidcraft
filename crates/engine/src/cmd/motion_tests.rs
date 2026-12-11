@@ -5105,6 +5105,12 @@ fn hairpin_accepted() -> (Session, Value) {
 fn an_accepted_installation_follows_through_save_and_reopen() {
     let (mut s, checked) = hairpin_accepted();
     assert_eq!(checked["shape"]["followed_accepted"], json!(true), "{checked}");
+    // The one cable's displacement from where it was accepted: the farthest any accepted
+    // point lies from a pose's shape, the reply naming the pose it moved farthest at. The
+    // fold swings between the poses - the displacement is real, not zero.
+    let displacement = checked["shape"]["displacement"].as_object().expect("the displacement is read");
+    assert!(displacement["max_mm"].as_f64().is_some_and(|d| d > 0.5), "the fold moves: {checked}");
+    assert!(displacement["sample"].as_u64().is_some(), "the pose is named: {checked}");
     let samples = checked["solved_interference"]["samples"].as_array().unwrap();
     let verdict = |sample: &Value, part: &str| sample["parts"].as_array().unwrap().iter().find(|p| p["part"] == part).unwrap().clone();
     for sample in samples {
