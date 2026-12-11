@@ -27,9 +27,14 @@ pub enum GuestEvent {
     Close,
 }
 
+/// What device to ask the GPU for, given the adapter: the same function eframe's
+/// `WgpuSetupCreateNew::device_descriptor` holds, so an app passes its window's own.
+pub type DeviceDescriptor = std::sync::Arc<dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static> + Send + Sync>;
+
 pub struct Guest {
     tx: Sender,
     rx: mpsc::Receiver<Option<HostToGuest>>,
+    pub instance: wgpu::Instance,
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -50,6 +55,8 @@ pub struct Guest {
     /// The tool sets the host asked for in `Welcome` (empty: use the embedded default).
     pub requested_tool_sets: Vec<String>,
     closed: bool,
+    /// The host's end of the channel closed (it exited or crashed), as opposed to a `Close` it sent.
+    host_gone: bool,
     /// How long the last [`Guest::present`] waited for the GPU to finish the frame.
     pub last_gpu_wait: Duration,
 }
@@ -59,6 +66,16 @@ impl Guest {
     ///
     /// Blocks until the host has answered and the first texture pool has been sent.
     pub fn connect(app: &str, tool_sets: Vec<ToolSet>) -> Result<Guest> {
+        Self::connect_with_device(app, tool_sets, &|_| wgpu::DeviceDescriptor { label: Some("craft-embed guest"), ..Default::default() })
+    }
+
+    /// [`Guest::connect`], opening the device `device` describes: an app whose drawing needs GPU
+    /// features or limits beyond the defaults passes its window's own description.
+    pub fn connect_with_device(
+        app: &str,
+        tool_sets: Vec<ToolSet>,
+        device: &dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+    ) -> Result<Guest> {
         let (mut tx, mut receiver) = channel::connect_to_host()?;
         tx.send(&GuestToHost::Hello { protocol: PROTOCOL_VERSION, app: app.to_owned(), tool_sets })?;
 
@@ -70,7 +87,7 @@ impl Guest {
             return Err(Error(format!("the host speaks protocol {protocol}, this guest {PROTOCOL_VERSION}")));
         }
 
-        let (adapter, device, queue) = open_device(&wanted)?;
+        let (instance, adapter, device, queue) = open_device(&wanted, device)?;
 
         // From here on a thread owns the receiving half, so the main loop can wait with a timeout.
         let (forward, rx) = mpsc::channel();
@@ -97,6 +114,7 @@ impl Guest {
         let mut guest = Guest {
             tx,
             rx,
+            instance,
             adapter,
             device,
             queue,
@@ -112,6 +130,7 @@ impl Guest {
             dark_mode,
             requested_tool_sets: tool_sets,
             closed: false,
+            host_gone: false,
             last_gpu_wait: Duration::ZERO,
         };
         guest.new_pool()?;
@@ -183,6 +202,7 @@ impl Guest {
                 Some(HostToGuest::Welcome { .. }) => log::warn!("a second Welcome was ignored"),
                 Some(HostToGuest::DrawNext { .. }) => events.push(GuestEvent::DrawNext),
                 Some(HostToGuest::Close) | None => {
+                    self.host_gone |= message.is_none();
                     self.closed = true;
                     events.push(GuestEvent::Close);
                     break;
@@ -191,6 +211,16 @@ impl Guest {
             next = self.rx.try_recv().ok();
         }
         events
+    }
+
+    /// Whether the host's end of the channel has closed: there is nobody left to draw for.
+    pub fn host_gone(&self) -> bool {
+        self.host_gone
+    }
+
+    /// The size of the textures frames are drawn into, at least the panel's ([`Guest::width`]).
+    pub fn texture_size(&self) -> (u32, u32) {
+        (self.pool_width, self.pool_height)
     }
 
     /// A texture that is free to draw the next frame into, if the host has released one.
@@ -250,15 +280,18 @@ fn pool_size_for(pixels: u32) -> u32 {
 const POOL_STEP: u32 = 256;
 
 /// Open a device on the adapter the host named. Sharing only works within one GPU and backend.
-fn open_device(wanted: &AdapterId) -> Result<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
+fn open_device(
+    wanted: &AdapterId,
+    describe: &dyn Fn(&wgpu::Adapter) -> wgpu::DeviceDescriptor<'static>,
+) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
     let adapters = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()));
     let seen: Vec<String> = adapters.iter().map(|a| format!("{:?}", AdapterId::of(a))).collect();
     let Some(adapter) = adapters.into_iter().find(|a| AdapterId::of(a) == *wanted) else {
         return Err(Error(format!("the host renders on {wanted:?}, which this process cannot see (it sees {seen:?})")));
     };
-    let descriptor = wgpu::DeviceDescriptor { label: Some("craft-embed guest"), ..Default::default() };
+    let descriptor = describe(&adapter);
     let (device, queue) =
         pollster::block_on(adapter.request_device(&descriptor)).map_err(|e| Error(format!("could not open the GPU device: {e}")))?;
-    Ok((adapter, device, queue))
+    Ok((instance, adapter, device, queue))
 }

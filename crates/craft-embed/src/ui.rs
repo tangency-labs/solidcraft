@@ -7,8 +7,10 @@
 //!   and forwards the pointer and keyboard to it.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use egui::mutex::RwLock;
 use egui_wgpu::wgpu;
 
 use crate::Result;
@@ -22,21 +24,65 @@ use crate::surface;
 
 pub struct OffscreenUi {
     pub ctx: egui::Context,
-    renderer: egui_wgpu::Renderer,
+    /// Shared with the app through [`OffscreenUi::render_state`], so its paint callbacks keep their
+    /// resources in it as they would in a window's.
+    renderer: Arc<RwLock<egui_wgpu::Renderer>>,
+    options: egui_wgpu::RendererOptions,
+    /// The multisampled colour and the depth targets, sized like the guest's textures.
+    targets: Option<Targets>,
     started: Instant,
     events: Vec<egui::Event>,
     focused: bool,
 }
 
+/// The attachments a pass needs beside the shared texture it ends in.
+struct Targets {
+    size: (u32, u32),
+    /// Drawn into and resolved into the shared texture, when the app draws with MSAA.
+    msaa: Option<wgpu::TextureView>,
+    depth: Option<wgpu::TextureView>,
+}
+
+/// What one pass of the interface asked for.
+pub struct FrameOutput {
+    /// How soon egui wants to run again (animations ask for "at once", idle for `Duration::MAX`).
+    pub repaint_delay: Duration,
+    /// The root viewport's commands (a `Close` from the app, for example).
+    pub commands: Vec<egui::ViewportCommand>,
+    /// Text the app copied or cut.
+    pub copied: Option<String>,
+}
+
 impl OffscreenUi {
+    /// An egui interface drawn at one sample with no depth buffer.
     pub fn new(guest: &Guest) -> Self {
-        let ctx = egui::Context::default();
-        ctx.set_theme(if guest.dark_mode { egui::Theme::Dark } else { egui::Theme::Light });
-        let renderer = egui_wgpu::Renderer::new(&guest.device, surface::FORMAT, egui_wgpu::RendererOptions::default());
-        Self { ctx, renderer, started: Instant::now(), events: Vec::new(), focused: false }
+        Self::with_options(guest, egui_wgpu::RendererOptions::default())
     }
 
-    /// Queue input the host forwarded; it is consumed by the next [`OffscreenUi::frame`].
+    /// An egui interface drawn as a window with these renderer options would be: the same MSAA
+    /// sample count and depth format, which an app's paint callbacks build their pipelines for.
+    pub fn with_options(guest: &Guest, options: egui_wgpu::RendererOptions) -> Self {
+        let ctx = egui::Context::default();
+        ctx.set_theme(if guest.dark_mode { egui::Theme::Dark } else { egui::Theme::Light });
+        let renderer = egui_wgpu::Renderer::new(&guest.device, surface::FORMAT, options);
+        Self { ctx, renderer: Arc::new(RwLock::new(renderer)), options, targets: None, started: Instant::now(), events: Vec::new(), focused: false }
+    }
+
+    /// What eframe hands an app as `CreationContext::wgpu_render_state` and
+    /// `Frame::wgpu_render_state`: the guest's device and this interface's renderer.
+    pub fn render_state(&self, guest: &Guest) -> egui_wgpu::RenderState {
+        egui_wgpu::RenderState {
+            adapter: guest.adapter.clone(),
+            available_adapters: vec![guest.adapter.clone()],
+            instance: guest.instance.clone(),
+            device: guest.device.clone(),
+            queue: guest.queue.clone(),
+            target_format: surface::FORMAT,
+            renderer: self.renderer.clone(),
+        }
+    }
+
+    /// Queue input the host forwarded; it is consumed by the next frame.
     pub fn push_input(&mut self, events: Vec<egui::Event>, focused: bool) {
         self.events.extend(events);
         self.focused = focused;
@@ -44,7 +90,21 @@ impl OffscreenUi {
 
     /// Run the interface once and draw it into pool texture `index`, then hand that texture to
     /// the host. Returns how soon egui wants to be run again (animations ask for "at once").
-    pub fn frame(&mut self, guest: &mut Guest, index: usize, add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
+    pub fn frame(&mut self, guest: &mut Guest, index: usize, mut add_ui: impl FnMut(&mut egui::Ui)) -> Result<Duration> {
+        let output = self.frame_with(guest, index, [0.0, 0.0, 0.0, 1.0], |ctx, input| ctx.run_ui(input, |ui| add_ui(ui)))?;
+        Ok(output.repaint_delay)
+    }
+
+    /// [`OffscreenUi::frame`] for a caller that runs the pass itself: `run` gets the context and
+    /// this frame's input and returns egui's output (an eframe app's `raw_input_hook`, `logic` and
+    /// `ui` all go there). The frame is cleared to `clear` (linear RGBA, as `App::clear_color`).
+    pub fn frame_with(
+        &mut self,
+        guest: &mut Guest,
+        index: usize,
+        clear: [f32; 4],
+        run: impl FnOnce(&egui::Context, egui::RawInput) -> egui::FullOutput,
+    ) -> Result<FrameOutput> {
         let pixels_per_point = guest.pixels_per_point.max(0.1);
         let size_points = egui::vec2(guest.width as f32 / pixels_per_point, guest.height as f32 / pixels_per_point);
 
@@ -53,47 +113,108 @@ impl OffscreenUi {
             time: Some(self.started.elapsed().as_secs_f64()),
             events: std::mem::take(&mut self.events),
             focused: self.focused,
+            max_texture_side: Some(guest.device.limits().max_texture_dimension_2d as usize),
             ..Default::default()
         };
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(pixels_per_point);
+        let root = input.viewports.entry(egui::ViewportId::ROOT).or_default();
+        root.native_pixels_per_point = Some(pixels_per_point);
+        // Shown in the host's panel: as far as the app can tell, its window is visible and has
+        // the keyboard while the panel does.
+        root.minimized = Some(false);
+        root.occluded = Some(false);
+        root.focused = Some(self.focused);
 
-        let mut output = self.ctx.run_ui(input, add_ui);
+        let mut output = run(&self.ctx, input);
+        let commands = output.viewport_output.remove(&egui::ViewportId::ROOT).map(|root| (root.repaint_delay, root.commands));
+        let (repaint_delay, commands) = commands.unwrap_or((Duration::MAX, Vec::new()));
+        let copied = output.platform_output.commands.iter().find_map(|command| match command {
+            egui::OutputCommand::CopyText(text) => Some(text.clone()),
+            _ => None,
+        });
 
+        let texture_size = guest.texture_size();
+        self.ensure_targets(guest, texture_size);
+        let mut renderer = self.renderer.write();
         // Both lists must be drained: this egui's `TexturesDelta` asserts on drop that nothing
         // in it was left unapplied.
         for (id, deltas) in output.textures_delta.set.drain() {
             for delta in deltas {
-                self.renderer.update_texture(&guest.device, &guest.queue, id, &delta);
+                renderer.update_texture(&guest.device, &guest.queue, id, &delta);
             }
         }
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [guest.width, guest.height], pixels_per_point: output.pixels_per_point };
 
         let mut encoder = guest.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("craft-embed guest frame") });
-        let callbacks = self.renderer.update_buffers(&guest.device, &guest.queue, &mut encoder, &primitives, &screen);
+        let callbacks = renderer.update_buffers(&guest.device, &guest.queue, &mut encoder, &primitives, &screen);
         {
+            let targets = self.targets.as_ref();
+            let shared = guest.view(index);
+            let (view, resolve_target) = match targets.and_then(|targets| targets.msaa.as_ref()) {
+                Some(msaa) => (msaa, Some(shared)),
+                None => (shared, None),
+            };
+            let clear = wgpu::Color { r: f64::from(clear[0]), g: f64::from(clear[1]), b: f64::from(clear[2]), a: f64::from(clear[3]) };
+            // A multisampled image is only needed until it is resolved.
+            let store = if resolve_target.is_some() { wgpu::StoreOp::Discard } else { wgpu::StoreOp::Store };
+            let depth_stencil_attachment = targets.and_then(|targets| targets.depth.as_ref()).map(|depth| {
+                let format = self.options.depth_stencil_format;
+                wgpu::RenderPassDepthStencilAttachment {
+                    view: depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: format
+                        .is_some_and(|format| format.has_stencil_aspect())
+                        .then_some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
+                }
+            });
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("craft-embed guest ui"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: guest.view(index),
+                    view,
                     depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    resolve_target,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(clear), store },
                 })],
+                depth_stencil_attachment,
                 ..Default::default()
             });
-            self.renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
+            renderer.render(&mut pass.forget_lifetime(), &primitives, &screen);
         }
         guest.queue.submit(callbacks.into_iter().chain(std::iter::once(encoder.finish())));
 
         for id in output.textures_delta.free.drain() {
-            self.renderer.free_texture(&id);
+            renderer.free_texture(&id);
         }
+        drop(renderer);
 
         guest.present(index)?;
+        Ok(FrameOutput { repaint_delay, commands, copied })
+    }
 
-        let delay = output.viewport_output.get(&egui::ViewportId::ROOT).map_or(Duration::MAX, |viewport| viewport.repaint_delay);
-        Ok(delay)
+    /// Make the MSAA and depth targets match the guest's textures (they change on a large resize).
+    fn ensure_targets(&mut self, guest: &Guest, size: (u32, u32)) {
+        if self.targets.as_ref().is_some_and(|targets| targets.size == size) {
+            return;
+        }
+        let samples = self.options.msaa_samples.max(1);
+        let target = |label: &'static str, format: wgpu::TextureFormat| {
+            guest
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let msaa = (samples > 1).then(|| target("craft-embed guest msaa", surface::FORMAT));
+        let depth = self.options.depth_stencil_format.map(|format| target("craft-embed guest depth", format));
+        self.targets = Some(Targets { size, msaa, depth });
     }
 }
 

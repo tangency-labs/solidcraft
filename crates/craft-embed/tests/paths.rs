@@ -497,6 +497,110 @@ fn tool_sets_travel_both_ways() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// A real eframe::App as the guest, with its window's MSAA and depth buffer
+// ---------------------------------------------------------------------------------------------
+
+const MSAA: u32 = 4;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// The near triangle's colour; the far one is blue and drawn after it.
+const NEAR: egui::Color32 = egui::Color32::from_rgb(240, 30, 30);
+
+/// Two triangles covering the whole viewport: a red one at depth 0.2, then a blue one at 0.8. With
+/// a working depth test the red one stays in front.
+const DEPTH_SHADER: &str = r"
+struct Out { @builtin(position) pos: vec4<f32>, @location(0) color: vec4<f32> };
+@vertex fn vs(@builtin(vertex_index) i: u32) -> Out {
+    var corners = array<vec2<f32>, 3>(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
+    let corner = corners[i % 3u];
+    var out: Out;
+    if i < 3u {
+        out.pos = vec4(corner, 0.2, 1.0);
+        out.color = vec4(240.0 / 255.0, 30.0 / 255.0, 30.0 / 255.0, 1.0);
+    } else {
+        out.pos = vec4(corner, 0.8, 1.0);
+        out.color = vec4(30.0 / 255.0, 30.0 / 255.0, 240.0 / 255.0, 1.0);
+    }
+    return out;
+}
+@fragment fn fs(in: Out) -> @location(0) vec4<f32> { return in.color; }
+";
+
+/// The pipeline the app registers in the renderer's callback resources, as a 3D view does.
+struct DepthPipeline(wgpu::RenderPipeline);
+
+struct DepthCallback;
+
+impl egui_wgpu::CallbackTrait for DepthCallback {
+    fn paint(&self, _info: egui::PaintCallbackInfo, pass: &mut wgpu::RenderPass<'static>, resources: &egui_wgpu::CallbackResources) {
+        if let Some(DepthPipeline(pipeline)) = resources.get() {
+            pass.set_pipeline(pipeline);
+            pass.draw(0..6, 0..1);
+        }
+    }
+}
+
+struct DepthApp;
+
+impl eframe::App for DepthApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let rect = ui.max_rect();
+        ui.painter().add(egui_wgpu::Callback::new_paint_callback(rect, DepthCallback));
+    }
+}
+
+/// The app's creator, as its window would call it: the pipeline is built for the render pass the
+/// window was promised (MSAA and depth format) and registered with the renderer.
+fn make_depth_app(creation: &eframe::CreationContext<'_>) -> Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> {
+    let state = creation.wgpu_render_state.as_ref().ok_or("no wgpu render state")?;
+    let module = state
+        .device
+        .create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("depth test"), source: wgpu::ShaderSource::Wgsl(DEPTH_SHADER.into()) });
+    let pipeline = state.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("depth test"),
+        layout: None,
+        vertex: wgpu::VertexState { module: &module, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs"),
+            compilation_options: Default::default(),
+            targets: &[Some(state.target_format.into())],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: DEPTH,
+            depth_write_enabled: Some(true),
+            depth_compare: Some(wgpu::CompareFunction::Less),
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample: wgpu::MultisampleState { count: MSAA, ..Default::default() },
+        multiview_mask: None,
+        cache: None,
+    });
+    state.renderer.write().callback_resources.insert(DepthPipeline(pipeline));
+    Ok(Box::new(DepthApp))
+}
+
+/// A real `eframe::App`, made by its creator from an `eframe::CreationContext`, runs as the guest:
+/// its paint callback's pipeline, built for 4x MSAA and a 32-bit depth buffer, draws in the guest's
+/// pass, the depth test keeps the near triangle in front, and the resolved frame reaches the host.
+#[test]
+fn eframe_app_draws_with_msaa_and_depth() {
+    if craft_embed::is_embedded() {
+        let options = craft_embed::eframe_guest::Options {
+            renderer: egui_wgpu::RendererOptions { msaa_samples: MSAA, depth_stencil_format: Some(DEPTH), ..Default::default() },
+            device: None,
+        };
+        craft_embed::eframe_guest::run("DepthApp", Vec::new(), options, Box::new(make_depth_app)).expect("eframe guest");
+        return;
+    }
+    let Some(gpu) = host_gpu() else { return };
+    let mut host = spawn(&gpu, "eframe_app_draws_with_msaa_and_depth", config(SIZE.0, SIZE.1, Vec::new()));
+    until_frame(&gpu, &mut host, SIZE, bgra(NEAR), "the near triangle in front");
+    close(&mut host);
+}
+
+// ---------------------------------------------------------------------------------------------
 // The host's GuestPanel inside a host egui pass
 // ---------------------------------------------------------------------------------------------
 

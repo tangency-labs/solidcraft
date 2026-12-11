@@ -1,0 +1,182 @@
+//! Run a real `eframe::App` as a guest: the app a window would run, drawn into the host's panel.
+//!
+//! The app is made by the same creator function its window uses, from an `eframe::CreationContext`
+//! whose `wgpu_render_state` is the guest's device and this crate's renderer, and each pass calls
+//! `raw_input_hook`, then `logic` and `ui` inside one egui pass, as eframe and SolidCraft's own
+//! runner do. The pass is drawn with the window's renderer options (MSAA sample count, depth
+//! format), so the app's paint callbacks (a 3D view) find the render pass they were built for.
+//!
+//! Child viewports (pop-out windows) are drawn inside the panel (`Context::set_embed_viewports`):
+//! a guest has no windows of its own.
+
+use std::time::{Duration, Instant};
+
+use crate::guest::{DeviceDescriptor, Guest, GuestEvent};
+use crate::protocol::ToolSet;
+use crate::ui::OffscreenUi;
+use crate::{Error, Result};
+
+/// How the guest draws: what the app's window would be given.
+#[derive(Clone)]
+pub struct Options {
+    /// The window's renderer options: MSAA sample count, depth and stencil format, dithering.
+    pub renderer: egui_wgpu::RendererOptions,
+    /// The window's device description (`WgpuSetupCreateNew::device_descriptor`), when the app
+    /// needs GPU features or limits beyond wgpu's defaults.
+    pub device: Option<DeviceDescriptor>,
+}
+
+/// The app a window would run, made from the creation context.
+pub type Creator<'a> =
+    Box<dyn FnOnce(&eframe::CreationContext<'_>) -> std::result::Result<Box<dyn eframe::App>, Box<dyn std::error::Error + Send + Sync>> + 'a>;
+
+/// Connect to the host that started this process and run the app in its panel until the host
+/// closes it or the app closes itself.
+pub fn run(app_name: &str, tool_sets: Vec<ToolSet>, options: Options, creator: Creator<'_>) -> Result<()> {
+    let mut guest = match &options.device {
+        Some(device) => Guest::connect_with_device(app_name, tool_sets, device.as_ref())?,
+        None => Guest::connect(app_name, tool_sets)?,
+    };
+    let mut offscreen = OffscreenUi::with_options(&guest, options.renderer);
+    offscreen.ctx.set_embed_viewports(true);
+    let render_state = offscreen.render_state(&guest);
+
+    let mut creation = eframe::CreationContext::_new_kittest(offscreen.ctx.clone());
+    creation.wgpu_render_state = Some(render_state.clone());
+    let mut app = creator(&creation).map_err(|e| Error(format!("the app could not start: {e}")))?;
+    let mut frame = eframe::Frame::_new_kittest();
+    frame.wgpu_render_state = Some(render_state);
+
+    let result = pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
+        let close = step.closing;
+        let clear = app.clear_color(&offscreen.ctx.global_style().visuals);
+        let output = offscreen.frame_with(guest, index, clear, |ctx, mut input| {
+            if close {
+                input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+            }
+            app.raw_input_hook(ctx, &mut input);
+            ctx.run_ui(input, |ui| {
+                app.logic(ui.ctx(), &mut frame);
+                app.ui(ui, &mut frame);
+            })
+        })?;
+        if let Some(text) = &output.copied {
+            log::debug!("the app copied {} bytes (not passed to the host yet)", text.len());
+        }
+        Ok(Pass { repaint_delay: output.repaint_delay, close: output.commands.contains(&egui::ViewportCommand::Close) })
+    });
+    app.on_exit();
+    result
+}
+
+/// What the host asked for since the last frame, handed to the frame that answers it.
+pub(crate) struct Step {
+    /// The host asked the app to close: this is its last pass, in which it sees a close request.
+    pub closing: bool,
+    /// The host's new choice of tool sets, when it changed.
+    pub tool_sets: Option<Vec<String>>,
+}
+
+/// What one drawn frame asked for.
+pub(crate) struct Pass {
+    pub repaint_delay: Duration,
+    /// The app closed itself.
+    pub close: bool,
+}
+
+/// How long to wait for a texture to come back when the host holds all of them.
+const TEXTURE_WAIT: Duration = Duration::from_millis(4);
+/// The longest the guest sleeps with nothing to do, so a missed wake-up cannot stall it.
+const IDLE: Duration = Duration::from_millis(250);
+/// How long a closing guest waits for a texture to draw its last frame into.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
+
+/// The guest's frame loop, paced by the host: when something changed, the guest asks for a frame
+/// (`RequestFrame`) and draws when the host answers (`DrawNext`), once per host frame. Only the
+/// first frame is drawn unasked, so the panel has something to show.
+///
+/// `draw` draws frame `index` with what the host asked for since the last one ([`Step`]).
+pub(crate) fn pace(
+    guest: &mut Guest,
+    offscreen: &mut OffscreenUi,
+    mut draw: impl FnMut(&mut Guest, &mut OffscreenUi, usize, Step) -> Result<Pass>,
+) -> Result<()> {
+    let mut tool_sets = None;
+    let mut changed = true;
+    let mut may_draw = true;
+    let mut requested = false;
+    let mut closing: Option<Instant> = None;
+    let mut repaint_at: Option<Instant> = None;
+    let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
+    loop {
+        // Ask before waiting: the answer is what ends the wait.
+        if changed && !may_draw && !requested && closing.is_none() {
+            guest.request_frame()?;
+            requested = true;
+        }
+        let ready = (changed && may_draw) || closing.is_some();
+        let timeout = match (ready, repaint_at) {
+            (true, _) if guest.acquire().is_some() => Duration::ZERO,
+            // Every texture is with the host: wait for a release rather than spin.
+            (true, _) => TEXTURE_WAIT,
+            (false, Some(at)) => at.saturating_duration_since(Instant::now()).min(IDLE),
+            (false, None) => IDLE,
+        };
+        for event in guest.wait(timeout) {
+            match event {
+                GuestEvent::Close => {
+                    closing.get_or_insert_with(Instant::now);
+                }
+                GuestEvent::Resized => changed = true,
+                GuestEvent::Input { events, focused } => {
+                    offscreen.push_input(events, focused);
+                    changed = true;
+                }
+                GuestEvent::ToolSets(enabled) => {
+                    tool_sets = Some(enabled);
+                    changed = true;
+                }
+                GuestEvent::DrawNext => {
+                    may_draw = true;
+                    requested = false;
+                }
+            }
+        }
+        if let Some(since) = closing {
+            // The host is gone: there is nobody to draw a last frame for. Or it keeps every
+            // texture: leave without one.
+            if guest.host_gone() {
+                return Ok(());
+            }
+            if guest.acquire().is_none() && since.elapsed() >= CLOSE_WAIT {
+                guest.goodbye();
+                return Ok(());
+            }
+        }
+        if repaint_at.is_some_and(|at| Instant::now() >= at) {
+            repaint_at = None;
+            changed = true;
+        }
+        if changed && !may_draw && !requested && closing.is_none() {
+            guest.request_frame()?;
+            requested = true;
+        }
+        if !((changed && may_draw) || closing.is_some()) {
+            continue;
+        }
+        let Some(index) = guest.acquire() else { continue };
+
+        let started = Instant::now();
+        let pass = draw(guest, offscreen, index, Step { closing: closing.is_some(), tool_sets: tool_sets.take() })?;
+        frame_rate.frame(&[("frame", started.elapsed()), ("of it waiting for the GPU", guest.last_gpu_wait)]);
+        if closing.is_some() || pass.close {
+            guest.goodbye();
+            return Ok(());
+        }
+        may_draw = false;
+        // egui asks for its next pass now (an animation) or after a delay (a blinking cursor, a
+        // tooltip); either way the frame is asked of the host when it is due.
+        changed = pass.repaint_delay.is_zero();
+        repaint_at = (!changed && pass.repaint_delay < Duration::from_secs(3600)).then(|| started + pass.repaint_delay);
+    }
+}
