@@ -933,12 +933,14 @@ pub(crate) fn command_title(plugin: &Listed, entry: &solidcraft_engine::plugin::
         .unwrap_or_else(|| standalone_ribbon_title(plugin, entry))
 }
 
-// Standalone ribbon buttons retain their existing label and hover-name fallback.
+// Standalone ribbon buttons retain their existing label and hover-name fallback, with the
+// schema's title before the bare entry id (#29501), so a button never shows a raw id when its
+// entry has a title.
 fn standalone_ribbon_title(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> String {
     match slot_name(entry, "menu") {
         Some(name) => name,
         None if plugin.entries.len() == 1 => plugin.name.clone(),
-        None => entry.name.clone(),
+        None => schema_text(entry, "title").map_or_else(|| entry.name.clone(), str::to_owned),
     }
 }
 
