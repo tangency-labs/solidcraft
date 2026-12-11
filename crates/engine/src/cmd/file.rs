@@ -4665,7 +4665,11 @@ fn export_to(
 /// The STEP text `bytes` with the design's provenance stamp in its FILE_DESCRIPTION
 /// (`solidcraft_io::export_stamp`), and the stamp as the reply reports it.
 fn stamp_step(s: &Session, cmd: &str, bytes: Vec<u8>) -> Result<(Vec<u8>, Option<crate::schema::export_stamp::StampReport>)> {
-    let stamp = super::export_stamp::design_stamp(s).map_err(|why| bad(cmd, format!("the provenance stamp could not be made: {why}")))?;
+    // a copy exporting for its design carries the design's stamp (`Session::stamp_as`)
+    let stamp = match &s.stamp_as {
+        Some(stamp) => stamp.clone(),
+        None => super::export_stamp::design_stamp(s).map_err(|why| bad(cmd, format!("the provenance stamp could not be made: {why}")))?,
+    };
     let text = String::from_utf8(bytes).map_err(|e| EngineError::Other(e.to_string()))?;
     let stamped = stamp.into_step(&text).map_err(|why| bad(cmd, why))?;
     Ok((stamped.into_bytes(), Some(super::export_stamp::report(&stamp, None))))
@@ -4970,9 +4974,9 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     let threads = cosmetic_threads(s, which)?;
     // A STEP stamp names the design as saved, not the copy with its threads modelled: the copy
     // has no path and modelling edits it, so its content hash would make `file.verify_export`
-    // report an unchanged design as changed. The stamp is made here, the copy exports without it
-    // to a scratch file beside the destination, and the stamped bytes are written to the
-    // destination once: the destination is never read back, and never left unstamped.
+    // report an unchanged design as changed. The stamp is made here and the copy's export carries
+    // it (`Session::stamp_as`): the STEP bytes are stamped in memory and the destination written
+    // once, never read back and never left unstamped, and no other file is touched.
     let format = Format::from_name(str_(p, "format").unwrap_or(path_arg(p, cmd)?)).ok();
     let stamped = match format {
         Some(format) => {
@@ -5014,38 +5018,14 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
             }
         }
     }
-    let path = path_arg(p, cmd)?;
-    // The scratch file keeps the destination's extension, which may name the format.
-    let scratch = match path.rsplit_once('.') {
-        Some((stem, ext)) if !ext.contains(['/', '\\']) => format!("{stem}.stamping.{ext}"),
-        _ => format!("{path}.stamping"),
-    };
     let mut rest = p.clone();
     if let Some(m) = rest.as_object_mut() {
         m.remove("model_threads");
-        if stamp.is_some() {
-            m.remove("stamp");
-            m.insert("path".into(), json!(scratch));
-        }
     }
-    let exported = export(&mut copy, &rest);
-    if exported.is_err() && stamp.is_some() {
-        let _ = solidcraft_io::vfs::remove(&scratch);
-    }
-    let mut out = exported?;
-    if let Some(stamp) = stamp {
-        // Through the file layer the export wrote it to: in the browser that is memory, not disk.
-        let text =
-            solidcraft_io::vfs::read_to_string(&scratch, solidcraft_io::MAX_STEP_BYTES).map_err(|e| EngineError::Other(format!("{scratch}: {e}")));
-        let _ = solidcraft_io::vfs::remove(&scratch);
-        let stamped = stamp.into_step(&text?).map_err(|why| bad(cmd, why))?;
-        write_export_file(path, stamped.as_bytes())?;
-        if let Some(m) = out.as_object_mut() {
-            m.insert("path".into(), json!(path));
-            m.insert("bytes".into(), json!(stamped.len()));
-            m.insert("stamp".into(), serde_json::to_value(super::export_stamp::report(&stamp, None)).map_err(|e| EngineError::Other(e.to_string()))?);
-        }
-    }
+    // The copy stamps its STEP bytes in memory with the design's stamp and writes the destination
+    // once, as a plain stamped export does: no other file is made, read back or removed.
+    copy.stamp_as = stamp;
+    let mut out = export(&mut copy, &rest)?;
     if let Some(m) = out.as_object_mut() {
         m.insert("modelled_threads".into(), json!(modelled));
         if !warnings.is_empty() {
@@ -7214,9 +7194,8 @@ Shape { geometry Box { size 2 2 2 } }",
         let text = std::fs::read_to_string(path("modelled.step")).unwrap();
         assert_eq!(reply["bytes"], json!(text.len()), "{reply}");
         assert!(text.contains(&format!("'solidcraft:design-hash={}'", plain["stamp"]["design_hash"].as_str().unwrap())));
-        // #30145 review: the copy writes a scratch file beside the destination and the stamped
-        // bytes go to the destination once; the reply names the destination and no scratch file
-        // is left behind.
+        // #30145 review: the stamped bytes go to the destination once; the reply names the
+        // destination and no scratch file is left behind.
         assert_eq!(reply["path"], json!(path("modelled.step")), "{reply}");
         let left: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
@@ -7228,6 +7207,29 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(text.len() > std::fs::read_to_string(path("plain.step")).unwrap().len(), "the modelled thread is in the file");
         let checked = run("file.verify_export", json!({"path": path("modelled.step")}));
         assert_eq!((checked["kind"].as_str(), checked["status"].as_str()), (Some("step"), Some("match")), "{checked}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #30145 review: a stamped STEP export with `model_threads` touches no file but its
+    /// destination. A file already named as the old scratch file beside it (`<stem>.stamping.step`)
+    /// keeps its bytes, and the destination is stamped. Before, the export overwrote that file with
+    /// the unstamped copy and then deleted it.
+    #[test]
+    fn a_stamped_step_with_modelled_threads_leaves_other_files_alone() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-model-threads-alone-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        std::fs::write(path("part.stamping.step"), "the user's own file").unwrap();
+        let mut s = Session::default();
+        let mut run = |c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run("solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run("solid.thread", json!({"face": [3, 0, 8], "designation": "M6", "length": 10, "from": [3, 0, 0], "name": "Thread"}));
+        run("file.save_as", json!({"path": path("Stud.sc")}));
+        let reply = run("file.export", json!({"path": path("part.step"), "stamp": true, "model_threads": "all"}));
+        assert_eq!(reply["modelled_threads"], json!(1), "{reply}");
+        assert_eq!(std::fs::read_to_string(path("part.stamping.step")).ok().as_deref(), Some("the user's own file"));
+        let text = std::fs::read_to_string(path("part.step")).unwrap();
+        assert!(text.contains("solidcraft:design-hash="), "the destination is stamped");
         std::fs::remove_dir_all(&dir).ok();
     }
 
