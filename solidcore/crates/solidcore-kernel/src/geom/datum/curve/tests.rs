@@ -183,11 +183,11 @@ fn quarter_ellipse_nurbs(radius_x: f64, radius_y: f64) -> eval::Curve {
 }
 
 #[test]
-fn large_sketch_ellipse_has_certified_path_stations() -> Result<()> {
+fn large_sketch_ellipse_has_certified_path_stations() {
     let k = Kernel::default();
     let tol = Tolerances::of_model(&k);
     let w = std::f64::consts::FRAC_1_SQRT_2;
-    for (a, b) in [(10_000.0, 5_000.0), (4_000.0, 4_000.0)] {
+    for (a, b) in [(10_000.0, 5_000.0), (4_000.0, 4_000.0), (4_000.0, 2_000.0)] {
         // A sketch represents an ellipse by four rational quadratic quarter arcs.
         let axes = [[a, 0.0], [0.0, b], [-a, 0.0], [0.0, -b], [a, 0.0]];
         let arcs = axes.windows(2).map(|ends| {
@@ -205,25 +205,41 @@ fn large_sketch_ellipse_has_certified_path_stations() -> Result<()> {
         let path: Vec<_> = arcs.iter().map(|arc| (arc, [0.0, 1.0])).collect();
         // Reflection makes all four quarters equally long. At half length the ellipse
         // reaches its opposite vertex, travelling down. The circle also has linear angle.
-        let mut stations = vec![(0.5, Point3::new(-a, 0.0, 0.0), -Vec3::Y)];
+        let mut stations = vec![(0.5, Point3::new(-a, 0.0, 0.0), -Vec3::Y, 0.0)];
         if a == b {
-            stations.push((0.125, Point3::new(a * w, a * w, 0.0), Vec3::new(-w, w, 0.0)));
+            stations.push((
+                0.125,
+                Point3::new(a * w, a * w, 0.0),
+                Vec3::new(-w, w, 0.0),
+                0.0,
+            ));
+        } else if a == 4_000.0 {
+            // Reflect the 0.1 station across X. Independently integrate the analytic
+            // speed b * sqrt(1 + 3 sin² θ) and solve for 0.4 of its quarter length.
+            // Composite Simpson with 8192 panels on [0, π/2] and |f''''| < 273 b
+            // bounds the integration error below 1e-11 mm. Allow 1e-9 mm for rounding.
+            stations.push((
+                0.9,
+                Point3::new(2822.734355209418, -1417.0542297245076, 0.0),
+                Vec3::new(0.8951445319035723, 0.4457760278470955, 0.0),
+                1e-9,
+            ));
         }
-        for (fraction, point, tangent) in stations {
+        for (fraction, point, tangent, reference_error) in stations {
             let along = point_at_fraction_of_chain(&k, &path, fraction, &tol)
                 .unwrap_or_else(|e| panic!("ellipse {a} x {b}, fraction {fraction}: {e}"));
-            assert!((along.point - point).length() <= along.bound, "{along:?}");
+            let distance = along.bound + reference_error;
+            assert!((along.point - point).length() <= distance, "{along:?}");
             assert!(along.bound <= tol.linear, "{along:?}");
             // The maximum curvature is a/b², so the tangent rotates by at most
             // that times the length error. Allow rounding of the test's unit vector.
-            let tangent_bound = a / (b * b) * along.bound + gamma(32);
+            let tangent_bound = a / (b * b) * distance + gamma(32);
             assert!(
                 (along.tangent - tangent).length() <= tangent_bound,
                 "{along:?}"
             );
         }
     }
-    Ok(())
 }
 
 #[test]
