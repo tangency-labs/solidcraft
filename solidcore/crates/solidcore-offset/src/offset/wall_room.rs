@@ -38,7 +38,10 @@ use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
-use crate::topology::face::{p1::certified_uv_trim_domain, p2::outer_faceuse};
+use crate::topology::face::{
+    p1::certified_uv_trim_domain,
+    p2::{interior_line_samples, outer_faceuse},
+};
 use crate::topology::trimming_tools::create_uv_trim_curves;
 use crate::topology::{Brep, BrepId, FaceId};
 use crate::{Result, SolidError};
@@ -491,21 +494,8 @@ fn wall_room(
         let dom = b.face(f)?.uv_domain;
         let first = samples.len();
         sample_wall(k, b, f, dom, inward, own, &mut samples)?;
-        // A cap from a split can have a domain much wider than its trim. Refining a grid
-        // over that domain can still miss the entire face. Only sample locations change:
-        // the trim classification and witness certificate are the same for both grids.
         if planar_face_offset && samples.len() == first {
-            // Preparing trims can repair their end points and adjust edge tolerances. The
-            // offset must still build on the original body, where the witness is certified.
-            let mut probe = b.clone_standing_for_self_keeping_definitions()?;
-            if native_failure(create_uv_trim_curves(k, &mut probe, f))?.is_some() {
-                let domain = native_failure(certified_uv_trim_domain(k, &probe, f))?
-                    .flatten()
-                    .and_then(|trim| dom.intersect(&trim).ok());
-                if let Some(domain) = domain.filter(|domain| *domain != dom) {
-                    sample_wall(k, &mut probe, f, domain, inward, own, &mut samples)?;
-                }
-            }
+            sample_planar_trim(k, b, f, dom, inward, own, &mut samples)?;
         }
     }
     let query = BrepQuery::of_brep(b);
@@ -680,6 +670,56 @@ fn sample_wall(
             }
         }
         side *= 2;
+    }
+    Ok(())
+}
+
+/// A cap can occupy a small portion of its plane's chart or have arms shorter across than
+/// the grid spacing even in its trim box. Classify whole isoparameter lines across the box
+/// and choose the midpoints of their interior intervals. Only candidate points leave the
+/// copy: the trim queries can adjust edge tolerances, and certification uses the input body.
+fn sample_planar_trim(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    dom: Extent2d,
+    inward: f64,
+    own: usize,
+    samples: &mut Vec<(Point3, Vec3, usize)>,
+) -> Result<()> {
+    k.check_cancelled(OP)?;
+    let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+    if native_failure(create_uv_trim_curves(k, &mut probe, f))?.is_none() {
+        return Ok(());
+    }
+    let domain = native_failure(certified_uv_trim_domain(k, &probe, f))?
+        .flatten()
+        .and_then(|trim| dom.intersect(&trim).ok());
+    let Some(domain) = domain else {
+        return Ok(());
+    };
+    let face = probe.face_mut(f)?;
+    face.uv_domain = domain;
+    let Some(surf) = face.surface.as_ref() else {
+        return Ok(());
+    };
+    // The normal of a plane is constant over its chart.
+    let Some(normal) = native_failure(surf.evaluate_normal(
+        k,
+        domain.evaluate(0.5, 0.5),
+        Side::Left,
+        Side::Left,
+    ))? else {
+        return Ok(());
+    };
+    let len = normal.length();
+    if !above(len, 0.0) || !len.is_finite() {
+        return Ok(());
+    }
+    if let Some(points) = native_failure(interior_line_samples(k, &mut probe, f, 0.5))? {
+        let direction = normal * (inward / len);
+        let available = MAX_SAMPLES.saturating_sub(samples.len());
+        samples.extend(points.into_iter().take(available).map(|p| (p, direction, own)));
     }
     Ok(())
 }
