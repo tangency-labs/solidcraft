@@ -311,7 +311,8 @@ pub fn paint_figure_marks(p: &Painter, rect: Rect, marks: &[FigureMark]) {
         return;
     }
     let side = rect.width().min(rect.height());
-    let half = side * 0.47;
+    // The marks span about -0.85 to 0.85: they fill the rect.
+    let half = side * 0.58;
     let place = |q: &[f32; 2]| rect.center() + vec2(q[0], -q[1]) * half;
     // About 1.5 points on an icon a text row tall, heavier on a larger one.
     let weight = (side * 0.055).clamp(1.5, 2.5);
@@ -372,7 +373,7 @@ pub fn form_picture_choices(ui: &mut Ui, label: &str, options: &[PictureOption],
                         StrokeKind::Inside,
                     );
                 }
-                let figure = rect.shrink(t.space_4);
+                let figure = rect.shrink(t.space_2);
                 paint_figure_marks(&p.with_clip_rect(figure.intersect(p.clip_rect())), figure, &option.figure);
                 if !enabled {
                     p.rect_filled(rect, radius, t.control_fill.gamma_multiply(0.5));
