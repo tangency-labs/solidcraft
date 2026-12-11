@@ -2587,10 +2587,13 @@ fn roll_over(
         let chain = concave_chain(k, &mut fresh, &remnants, &first)?;
         // the chain's V, where it meets the cliff: none, and it is not the ledge's. The cusp's
         // (#22151) has no cliff: its ball rolls off the common face onto B1's surface and down
-        // to the tangent seam, a plain pass of the chain, handed the first pass's faces.
+        // to the tangent seam, a plain pass of the chain, handed the first pass's faces. The
+        // notch's (#23148) has none either: its ball rolls over B1 down to the notch's seam.
         let ends = concave_chain_ends(k, &mut fresh, &chain)?;
-        let cusps_only = roll_overs.iter().all(|r| r.kind == RollOverKind::Cusp);
-        if ends.is_empty() && !cusps_only {
+        let no_cliff = roll_overs
+            .iter()
+            .all(|r| matches!(r.kind, RollOverKind::Cusp | RollOverKind::Notch));
+        if ends.is_empty() && !no_cliff {
             return Ok(Err(Error::Unsupported(
                 "a roll-over's concave chain that does not meet the cliff",
             )));

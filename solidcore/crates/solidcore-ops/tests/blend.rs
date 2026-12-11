@@ -6949,6 +6949,133 @@ fn a_ledge_twin_whose_roll_over_does_not_build_keeps_its_refusal() {
     assert!(rel(b.volume(1e-12).unwrap(), 3000.0) < 1e-12);
 }
 
+/// A sloped rib on a block (#23148): the block [-20, 0] x [-10, 10] x [-5, 0] and the rib
+/// x <= z, 0 <= z <= 6, x >= -15, |y| <= 1 (its slope z = x rises from the block's front
+/// x = 0). Four edges meet at V = (0, 1, 0): B1 (the rib's side y = 1 and its slope, convex),
+/// B2 (the side and the block's top, concave), the seam of the slope and the block's front
+/// (sharp and concave, 225 degrees) and the front's edge with the top (sharp and convex): the
+/// notch, the third Roll-over.
+fn sloped_rib() -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let block = make_box([-20.0, -10.0, -5.0], [20.0, 20.0, 5.0]).unwrap();
+    let at = |x: f64, z: f64| [x, -1.0, z];
+    let corners = [at(0.0, 0.0), at(6.0, 6.0), at(-15.0, 6.0), at(-15.0, 0.0)];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let rib = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        2.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    boolean(block, rib, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// The sloped rib's B1 and B2 rounded at r = 0.3 in one call build as the notch's Roll-over
+/// (before #23148 the corner of four edges was refused). The volume is derived apart from the
+/// kernel. With A = (1 - pi/4) r^2 and x0 = r - sqrt(2) r (where B2's ball, rolling on the
+/// side and the top, first touches B1's cylinder):
+/// - the joined body: 20 * 20 * 5 + (6 * 6 / 2 + 15 * 6) * 2 = 2216;
+/// - B1's strip, A over the slope's length 6 sqrt(2) (cut by the top z = 0 and the rib's top
+///   z = 6 alike: each line along the axis keeps that length), is taken away;
+/// - B2's fillet, A from x = -15 to x0, is added;
+/// - the corner: a ball of radius r rolling on the top and on B1's cylinder, its centre on
+///   the quarter ellipse c(t) = (x0 + 2 sqrt(2) r sin t, 1 - r + 2 r cos t, r), t in
+///   [0, pi/2], from B2's ball path to the slope. For y >= 1 the corner adds the canal's
+///   material between the top and the cylinder, z >= x: integrated over t (Gauss-Legendre,
+///   10 points on 20 panels) and over the normal plane's sector between the two contacts
+///   (10 points on 20 panels), with the canal's Jacobian |c'| (1 - kappa rho cos) rho:
+///   `FILL_HI` = 0.003113903742. For y < 1 it adds the pocket under the canal, between the
+///   top, B1's cylinder and the side: each line along B1's axis through the strip's section
+///   is filled from the top z = 0 to where it first meets the swept ball; integrated in
+///   polar coordinates about the axis over the strip's section (10 points on 4 x 4 panels):
+///   `FILL_LO` = 0.008045231 (8 points on 3 x 3 panels: 1.0e-7 less).
+///
+/// The kernel's corner face lies on that canal (7e-8 from it, sampled), and a box cut at
+/// y >= 1 measures `FILL_HI` apart from the pocket: (0.5 + x0) A + `FILL_HI` there.
+#[test]
+fn a_sloped_rib_rounds_its_notch_as_a_roll_over() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let r = 0.3;
+    let b = sloped_rib();
+    assert!(rel(b.volume(1e-12).unwrap(), 2216.0) < 1e-12);
+    let b1 = nearest_edge(&b, [3.0, 1.0, 3.0]);
+    let b2 = nearest_edge(&b, [-5.0, 1.0, 0.0]);
+    blend(&b, Blend::Round, &[b1, b2], &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (fill_hi, fill_lo) = (0.003113903742, 0.008045231);
+    let area = (1.0 - PI / 4.0) * r * r;
+    let x0 = r - 2.0_f64.sqrt() * r;
+    let want = 2216.0 - 6.0 * 2.0_f64.sqrt() * area + (15.0 + x0) * area + fill_hi + fill_lo;
+    let v = b.volume(1e-12).unwrap();
+    assert!((v - want).abs() < 1e-6, "{v} {want}");
+    let top = make_box([-0.5, 1.0, 0.0], [1.5, 1.0, 1.0]).unwrap();
+    let corner = boolean(b, top, BooleanOp::Intersect).unwrap().unwrap();
+    let want = (0.5 + x0) * area + fill_hi;
+    let v = corner.volume(1e-12).unwrap();
+    assert!((v - want).abs() < 2e-7, "{v} {want}");
+}
+
+/// A wall on a plate's notch (#23148): the plate (0, 0), (15, 0), (15, 4), (27.5, 14),
+/// (0, 14), 4 thick, and the wall [0, 15] x [0, 4] x [0, 21.5]. At V = (15, 4, 4) the wall's
+/// vertical edge above the plate (convex) and the plate's notch edge below it (concave, the
+/// air between x = 15 and the slant opening alpha = acos(-10 / |(12.5, 10)|)) are collinear;
+/// the plate's slant and the wall's side y = 4 meet them there: a notch. Rounded at r = 0.5 in
+/// one call, the two rounds meet end to end on the plate's top, so the volume is closed form:
+/// 272.5 * 4 + 15 * 4 * 17.5 = 2140, less the wall's strip (1 - pi/4) r^2 over 17.5, plus the
+/// notch's fillet r^2 (cot(alpha / 2) - (pi - alpha) / 2) over 4.
+#[test]
+fn a_wall_on_a_plates_notch_rounds_its_two_edges_end_to_end() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    rig_fixes();
+    let r = 0.5;
+    let corners = [
+        [0.0, 0.0],
+        [15.0, 0.0],
+        [15.0, 4.0],
+        [27.5, 14.0],
+        [0.0, 14.0],
+    ];
+    let profile: Vec<Curve> = (0..5)
+        .map(|i| {
+            let (a, b) = (corners[i], corners[(i + 1) % 5]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    let plate = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        4.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let wall = make_box([0.0, 0.0, 0.0], [15.0, 4.0, 21.5]).unwrap();
+    let b = boolean(plate, wall, BooleanOp::Union).unwrap().unwrap();
+    assert!(rel(b.volume(1e-12).unwrap(), 2140.0) < 1e-12);
+    let up = nearest_edge(&b, [15.0, 4.0, 12.75]);
+    let down = nearest_edge(&b, [15.0, 4.0, 2.0]);
+    blend(&b, Blend::Round, &[up, down], &[r], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let alpha = det::acos(-10.0 / 12.5_f64.hypot(10.0));
+    let fill = r * r * (1.0 / det::tan(alpha / 2.0) - (PI - alpha) / 2.0);
+    let want = 2140.0 - 17.5 * (1.0 - PI / 4.0) * r * r + 4.0 * fill;
+    let v = b.volume(1e-12).unwrap();
+    assert!(rel(v, want) < 1e-11, "{v} {want}");
+}
+
 /// The four-edge twin's seam runs from its corner V = 0 to B = (0, 10, 0), where the imprint
 /// split the wall's back edge x = 0, y = 10 in two. With E1, E2 and both halves of that back
 /// edge picked, two picks meet at each end of the seam: at B only the seam meets them (a split
