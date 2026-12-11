@@ -8,7 +8,7 @@ use solidcraft_engine::geom::prelude::*;
 use crate::scenario::Harness;
 
 fn run(h: &mut Harness, id: &str, p: Value) -> Value {
-    h.app.run(id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+    crate::test_support::run_around_assemble(&mut h.app, id, p.clone()).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
 
 fn screen(h: &mut Harness, p: Vec3) -> egui::Pos2 {
@@ -66,7 +66,6 @@ fn release(h: &mut Harness, b: egui::Pos2) {
 #[test]
 fn one_finish_click_after_a_drag_leaves_assemble_mode() {
     let (mut h, _, free) = two_parts();
-    h.app.ui.tab = "ASSEMBLE".into();
     let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
     press_and_move(&mut h, a, b, Default::default());
     release(&mut h, b);
@@ -74,6 +73,40 @@ fn one_finish_click_after_a_drag_leaves_assemble_mode() {
     crate::test_support::click(&mut h, "button:assemble.finish");
     assert!(!h.app.session.assembling(), "one click finishes the mode");
     assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+}
+
+/// Assemble mode opens its own tab, as a sketch opens SKETCH: the assembly tools, with Finish and
+/// Cancel pinned at the ribbon's right end in the Exit group, as Finish Sketch is. Finish and
+/// Cancel each go back to the tab the mode was started from; the ASSEMBLE tab keeps only Start.
+#[test]
+fn assemble_mode_opens_its_own_tab_with_finish_at_the_right_like_a_sketch() {
+    let tab = crate::workspace::ASSEMBLE_MODE_TAB;
+    let (mut h, _, _) = two_parts();
+    for exit in ["assemble.finish", "assemble.cancel"] {
+        h.app.run("assemble.finish", json!({})).ok();
+        h.settle();
+        assert!(!crate::workspace::visible_tabs(&h.app).contains(&tab), "no mode tab outside the mode");
+        crate::test_support::click(&mut h, "tab:ASSEMBLE");
+        h.settle();
+        assert!(crate::scenario::rect_of("button:assemble.finish").is_none(), "the ASSEMBLE tab keeps only Start");
+        crate::test_support::click(&mut h, "button:assemble.begin");
+        h.settle();
+        assert!(h.app.session.assembling());
+        assert_eq!(h.app.ui.tab, tab, "the mode opens its own tab");
+        assert!(crate::toolbar::contextual_tab(&h.app, tab), "styled as SKETCH is");
+        assert!(crate::toolbar::exit_panel(tab, "FINISH ASSEMBLE"), "the Exit group, as FINISH SKETCH");
+        for id in ["joint.create", "joint.rigid_group", "occurrence.ground", "explode.create"] {
+            assert!(crate::scenario::rect_of(&format!("button:{id}")).is_some(), "{id} on the mode tab");
+        }
+        let finish = crate::scenario::rect_of("button:assemble.finish").expect("Finish shown");
+        let cancel = crate::scenario::rect_of("button:assemble.cancel").expect("Cancel shown");
+        let joint = crate::scenario::rect_of("button:joint.create").expect("Joint shown");
+        assert!(finish.left() > joint.right() && cancel.left() > joint.right(), "Finish and Cancel at the right end");
+        crate::test_support::click(&mut h, &format!("button:{exit}"));
+        h.settle();
+        assert!(!h.app.session.assembling(), "{exit} leaves the mode");
+        assert_eq!(h.app.ui.tab, "ASSEMBLE", "{exit} goes back to the tab the mode was started from");
+    }
 }
 
 /// Dragged by its top face, a free part follows the pointer in the plane facing the view, in one
@@ -151,8 +184,8 @@ fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// A drag from empty space, or with Shift, Ctrl or Alt held on a free part, draws a selection box
-/// and moves nothing.
+/// A drag from empty space, with Alt held there, or with Shift or Ctrl held on a free part, draws
+/// a selection box and moves nothing. (Alt held on a free part turns it: `occurrence_rotate`.)
 #[test]
 fn empty_space_and_modifier_drags_draw_a_selection_box() {
     let (mut h, base, free) = two_parts();
@@ -161,7 +194,7 @@ fn empty_space_and_modifier_drags_draw_a_selection_box() {
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::SHIFT),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::CTRL),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers { command: true, mac_cmd: true, ..Default::default() }),
-        (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::ALT),
+        (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::ALT),
     ];
     for (at, modifiers) in cases {
         let undo = h.app.session.undo.len();

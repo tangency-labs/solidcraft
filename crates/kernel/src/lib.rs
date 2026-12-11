@@ -26,7 +26,7 @@
 //! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
 //! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
 //! check after a split, [`splitface::has_cap_at`]; joining pieces, [`ops::join_pieces`]; the rigid
-//! transform, [`transform`].
+//! transform, [`transform`]; the offset of faces picked by index, [`surfaces::offset_faces`].
 //!
 //! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
 //! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
@@ -39,10 +39,6 @@
 /// panics are it too (solidcore's adapter, re-exported below, names the same type).
 #[cfg(not(feature = "solidcore"))]
 pub use solidcraft_kernel_api::error::{KernelError, Result};
-/// The record's history types and their builders, kernel-api's, as `solidcraft_kernel::history`
-/// as in the solidcore build.
-#[cfg(not(feature = "solidcore"))]
-pub use solidcraft_kernel_api::history;
 #[cfg(feature = "solidcore")]
 pub use solidcraft_kernel_solidcore::*;
 /// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
@@ -66,6 +62,7 @@ pub use stub::query;
 pub mod affine;
 #[cfg(feature = "solidcore")]
 pub mod assemble;
+pub mod axes;
 #[cfg(feature = "solidcore")]
 mod blends;
 #[cfg(feature = "solidcore")]
@@ -79,21 +76,24 @@ mod closest;
 pub use closest::point_closest;
 pub mod continuity;
 pub mod curves;
+pub mod datum;
 pub mod developables;
+pub mod evaluate;
 #[cfg(feature = "solidcore")]
 mod exchange;
+pub mod failure;
 #[cfg(feature = "solidcore")]
 pub use exchange::{decode_native_body, step_brep_with_forms, step_string};
 #[cfg(feature = "solidcore")]
 pub mod dxf;
-pub mod evaluate;
 /// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
 #[cfg(feature = "backend-occt")]
 pub mod foreign;
 pub mod form_maths;
-#[cfg(feature = "solidcore")]
 pub mod hatch;
 pub mod held_kernel;
+pub mod history;
+pub mod measure;
 #[cfg(feature = "solidcore")]
 mod modelling;
 #[cfg(feature = "solidcore")]
@@ -112,20 +112,24 @@ pub use solidcraft_kernel_api as api;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
-/// kernel-api's fit words (a blend's size notes) and a sketch segment's record curve, in every
-/// build: the same items the solidcore adapter re-exports.
 pub use solidcraft_kernel_api::brep_values::sketch_record_curve;
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
+/// The largest-size-that-fits words a refusal carries, read and written the same in every build.
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
+/// The record's planar region boundaries and their history, as solidcore's adapter names them.
+pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::Validation;
+pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
     ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletTurn, RailFit, SweepOrientation, TrimKeep,
 };
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
+/// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
+pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
 /// Meshes fitted as solids and repaired, by the kernel that runs the call.
 pub mod mesh_fit;
 /// A morph's checks, answered by the kernel that runs the call.
@@ -136,12 +140,11 @@ pub mod nets;
 pub mod ops;
 #[cfg(feature = "solidcore")]
 pub use ops::transform;
-#[cfg(feature = "solidcore")]
+pub mod picks;
 pub mod planar;
 pub mod points;
 pub mod probe;
 pub mod profiles;
-#[cfg(feature = "solidcore")]
 pub mod projection;
 #[cfg(feature = "solidcore")]
 pub mod query;
@@ -150,10 +153,10 @@ pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_curve,
 #[cfg(feature = "solidcore")]
 mod report;
 pub mod result_versions;
+pub mod rigor;
 pub mod runtime;
 #[cfg(feature = "solidcore")]
 pub use report::{KernelRoute, active_backend, kernel_route, persistent_cache_backend, route_spelling, route_spelling_words};
-#[cfg(feature = "solidcore")]
 pub mod sections;
 #[cfg(feature = "solidcore")]
 mod sheets;
@@ -175,15 +178,30 @@ pub use surface_ops::{
     blend_between, copy_faces, extend, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
 };
 #[cfg(feature = "solidcore")]
+pub mod surfaces;
 pub mod tessellate;
-#[cfg(feature = "solidcore")]
 pub mod threads;
+pub mod topology;
+pub mod validity;
 
+pub use axes::{
+    AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, meeting_levels,
+    meeting_levels_on_axis, points_round_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
+};
 pub use continuity::{Builds, built_by, continuity_levels};
-pub use runtime::stop_token;
-/// Progress and cancellation for long kernel work, kernel-api's in every build: the same watch the
-/// solidcore adapter's work checks.
-pub use solidcraft_kernel_api::watch;
+pub use measure::{
+    BodyMeasure, MassMeasure, TopoCounts, box_levels, levels_along, levels_along_direction, measure, measure_inertia, measure_many, measure_mass,
+    measure_mass_many, reach_past, reaches_past_plane,
+};
+pub use picks::{
+    CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
+    cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, face_edge_indices, material_in_ring,
+    split_piece_sides,
+};
+pub use projection::{PlanarPiece, PlanarSpline};
+pub use rigor::with_rigor;
+pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
+pub use validity::{SmlibCheck, Validity, largest_gap, validity};
 
 use solidcraft_kernel_api::OpKind;
 
@@ -198,6 +216,16 @@ pub enum Which {
     /// solidcore removed and runs no modelling operation.
     #[cfg(not(feature = "solidcore"))]
     Stub,
+}
+
+/// The kernel providing the sampled-path and cage queries for a pipe sweep.
+pub fn pipe_geometry() -> Result<&'static dyn solidcraft_kernel_api::pipe::PipeGeometry> {
+    match which(solidcraft_kernel_api::OpKind::Sweep) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(&solidcraft_kernel_solidcore::backend::Solidcore),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(KernelError::Failed(stub::NO_KERNEL.into())),
+    }
 }
 
 /// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub

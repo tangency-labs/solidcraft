@@ -354,7 +354,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     let mut output = None;
     for _ in 0..3 {
         output = Some(form_frame(&h.ctx, |ui| {
-            show_dialog(&mut h.app, ui.ctx(), &mut dialog);
+            show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
         }));
     }
     let output = output.unwrap();
@@ -371,7 +371,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     poll(&mut h.app);
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     let output = form_frame(&h.ctx, |ui| {
-        show_dialog(&mut h.app, ui.ctx(), &mut dialog);
+        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
     });
     assert!(crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
     let id = dialog.id;
@@ -379,7 +379,7 @@ fn design_change_notice_only_requests_another_apply_after_stale_reply() {
     run_dialog(&mut h.app, id).unwrap();
     let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
     let output = form_frame(&h.ctx, |ui| {
-        show_dialog(&mut h.app, ui.ctx(), &mut dialog);
+        show_dialog(&mut h.app, ui.ctx(), &mut dialog, true);
     });
     assert!(!crate::test_support::text_shapes(&output).any(|t| t.galley.text() == tr!(h.app, "ui.plugin_edit_revalidated")));
 }
@@ -438,7 +438,7 @@ fn a_required_empty_field_says_so_at_the_field_until_it_is_filled() {
         let mut output = None;
         for _ in 0..2 {
             output = Some(form_frame(&h.ctx, |ui| {
-                show_dialog(&mut h.app, ui.ctx(), dialog);
+                show_dialog(&mut h.app, ui.ctx(), dialog, true);
             }));
         }
         output.unwrap()
@@ -1231,6 +1231,8 @@ fn swatch_dialog_dropdown_and_filtered_grid_render_and_send_const_values() {
     let ctx = crate::fonts::test_context();
     let mut textures = std::collections::HashMap::new();
     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    // The harness's view is larger: the docked card sits at the view's right edge.
+    h.app.viewport.rect = Some(bounds);
     let output_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/plugin-swatches");
     std::fs::create_dir_all(&output_dir).unwrap();
     let mut tick = 0;
@@ -1362,6 +1364,8 @@ fn option_swatch_is_the_fallback_for_a_missing_picture_and_oversized_swatches_ar
     open_entry(&mut h.app, 0, 0);
     let ctx = crate::fonts::test_context();
     let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+    // The harness's view is larger: the docked card sits at the view's right edge.
+    h.app.viewport.rect = Some(bounds);
     let mut tick = 0;
     let mut frame = |app: &mut SolveApp, events: Vec<egui::Event>| {
         tick += 1;
@@ -1870,6 +1874,62 @@ fn dialog_hook_narrowing_preserves_an_edited_choice_until_the_user_selects_an_av
         assert_eq!(fields.iter().find(|(f, _)| f.key == "size").unwrap().1, Input::Choice(Some(2)), "picker indices map to schema indices");
         assert_eq!(params(fields).unwrap()["size"], "large");
     }
+}
+
+#[test]
+fn dialog_hook_lists_a_strings_choices_by_title_and_sends_the_chosen_value() {
+    let mut h = hook_dialog_harness();
+    let plugin = &mut h.app.plugin_menu.listed[0];
+    plugin.entries[0].input_schema["properties"]["tool"] = json!({"type":"string","title":"Tool","default":"T9","x-solidcraft-choices":"hook"});
+    h.app.plugin_menu.dialogs.clear();
+    open_entry(&mut h.app, 0, 0);
+    let drawn = |h: &crate::scenario::Harness, dialog: &mut EntryDialog| {
+        let output = form_frame(&h.ctx, |ui| {
+            let _ = body(&h.app, ui, dialog, None, &mut None, &mut None);
+        });
+        crate::test_support::text_shapes(&output).map(|t| t.galley.text().to_owned()).collect::<Vec<_>>()
+    };
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let field = &dialog.fields.as_ref().unwrap().iter().find(|(f, _)| f.key == "tool").unwrap().0;
+    assert!(field.listed && matches!(field.kind, Kind::Text { .. }), "a text box until the hook lists choices");
+    assert!(!drawn(&h, &mut dialog).iter().any(|t| t == "T2 1/4 in end mill"));
+    let update = solidcraft_engine::plugin::dialog::apply(
+        &dialog.hook.as_ref().unwrap().schema,
+        &json!({"width":1,"size":"large","tool":"T9"}),
+        &Default::default(),
+        Some(r#"{"tool":{"choices":[{"const":"T2","title":"T2 1/4 in end mill"},{"const":"T8","title":"T8 60 deg V-bit"}]}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(update.warning.is_none());
+    assert!(apply_hook_reply(&mut dialog, 0, update));
+    let texts = drawn(&h, &mut dialog);
+    assert!(texts.iter().any(|t| t == "T9"), "a value the list doesn't offer stays shown: {texts:?}");
+    h.app.plugin_menu.dialogs.push(dialog);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:tool"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Tool:T8 60 deg V-bit"}})).unwrap();
+    let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+    assert_eq!(params(fields).unwrap()["tool"], "T8", "the title is shown, the value sent");
+    // A listed empty value is sent when chosen, as a declared `""` const is.
+    let mut dialog = h.app.plugin_menu.dialogs.pop().unwrap();
+    let update = solidcraft_engine::plugin::dialog::apply(
+        &dialog.hook.as_ref().unwrap().schema,
+        &json!({"width":1,"size":"large","tool":"T8"}),
+        &Default::default(),
+        Some(r#"{"tool":{"choices":[{"const":"","title":"No tool"},{"const":"T8","title":"T8 60 deg V-bit"}]}}"#),
+        false,
+    )
+    .unwrap();
+    assert!(update.warning.is_none());
+    let generation = dialog.hook.as_ref().unwrap().generation;
+    assert!(apply_hook_reply(&mut dialog, generation, update));
+    h.app.plugin_menu.dialogs.push(dialog);
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"plugin_dialog:field:tool"}})).unwrap();
+    h.step(&json!({"click":{"handle":"dialog:Tool:No tool"}})).unwrap();
+    let fields = h.app.plugin_menu.dialog().unwrap().fields.as_ref().unwrap();
+    assert_eq!(params(fields).unwrap()["tool"], "", "the empty choice is sent, not left out");
 }
 
 #[test]
@@ -3016,6 +3076,50 @@ fn each_plugin_entry_has_its_own_dialog_with_its_own_values() {
     assert_eq!(h.app.plugin_menu.dialogs.iter().map(|d| d.entry.as_str()).collect::<Vec<_>>(), ["hex"]);
 }
 
+/// A plugin command's dialog opens in the docked feature card at the view's right edge, where
+/// built-in tools open theirs. A second dialog open at the same time floats.
+#[test]
+fn plugin_dialog_opens_docked_like_a_built_in_tool() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(4);
+    let first = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+    let card = h.ctx.memory(|m| m.area_rect(first)).expect("the dialog is drawn");
+    let (_, docked) = crate::shell::floating_editor_anchor(&h.app, &h.ctx);
+    // The card's frame margin lies between its drawn edge and the anchor.
+    assert!((docked.x - card.right()).abs() <= 12.0 && (card.top() - docked.y).abs() <= 2.0, "docked at {docked:?}: {card:?}");
+
+    open_entry(&mut h.app, 0, 1);
+    h.frames(4);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 2);
+    let second = dialog_window_id(&h.app.plugin_menu.dialogs[1], false);
+    let floating = h.ctx.memory(|m| m.area_rect(second)).expect("the second dialog is drawn");
+    assert!((floating.right() - docked.x).abs() > 12.0, "the second dialog floats: {floating:?}");
+    assert_eq!(h.ctx.memory(|m| m.area_rect(first)).map(|r| r.min), Some(card.min), "the first one stays docked");
+}
+
+/// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
+/// rather than over it.
+#[test]
+fn plugin_dialog_floats_while_redefine_sketch_plane_is_docked() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let sketch = h.app.session.doc.features.last().unwrap().id;
+    h.app.tree.redefine = Some(sketch);
+    h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([]))])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    h.frames(4);
+    assert_eq!(h.app.tree.redefine, Some(sketch), "Redefine Sketch Plane is still open");
+    let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+    let card = h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+    let (_, docked) = crate::shell::floating_editor_anchor(&h.app, &h.ctx);
+    assert!((card.right() - docked.x).abs() > 12.0 || (card.top() - docked.y).abs() > 2.0, "the dialog floats: {card:?}, dock at {docked:?}");
+}
+
 /// A reopened plugin command keeps its window position within the design. Another entry gets
 /// a separate window, while the serial id of each new run still changes (#18684).
 #[test]
@@ -3230,7 +3334,7 @@ fn a_files_export_dialog_offers_folder_and_zip_pickers_and_queues_file_export() 
         }
         let out = raster::paint(&mut h, &mut textures, vec![]);
         let image = raster::raster(&mut h, &textures, out);
-        let card = crate::scenario::rect_of("dialog:window").unwrap();
+        let card = crate::scenario::rect_of("dialog:outer").unwrap();
         let ppp = h.ctx.pixels_per_point();
         let image = image::imageops::crop_imm(
             &image,
@@ -5053,6 +5157,46 @@ fn interactive_open_and_drop_reuse_the_file_and_do_not_start_importing_before_th
     let shown = h.app.plugin_menu.dialogs.len();
     let _ = h.call("doc.open", json!({"path":path,"allow_paths":[root]}));
     assert_eq!(h.app.plugin_menu.dialogs.len(), shown, "scripts and MCP calls are unchanged");
+    h.app.plugin_menu.dialogs.clear();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A file named on the command line, handed over by a second launch, or opened by the system
+/// (`open_chosen_file`, with or without `--read-only`) goes where File > Open sends it: to the
+/// importer plugin that claims its extension. Plugins installed after the first look are seen.
+#[test]
+fn a_file_given_at_launch_goes_to_the_importer_that_claims_it() {
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-plugin-launch-file-{}", std::process::id()));
+    let folder = root.join("plugins/sample");
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("part.smp").to_string_lossy().into_owned();
+    std::fs::write(&path, b"header").unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.plugin_state.plugins_dir = Some(root.join("plugins"));
+    // No plugin installed yet: nothing claims the file, so no form opens.
+    h.app.open_chosen_file(&path);
+    assert!(h.app.plugin_menu.dialogs.is_empty());
+    h.app.file_load.cancel();
+    // The plugin turns up afterwards: the next launch file finds it, read-only or not.
+    std::fs::create_dir_all(&folder).unwrap();
+    let manifest = json!({"id":"sample","name":"Sample","version":"1","capabilities":["formats@0.2"],"runtime":{
+        "module":"sample.wasm","commands":[],"entries":[file_first_entry()]}});
+    std::fs::write(folder.join("plugin.json"), manifest.to_string()).unwrap();
+    std::fs::write(folder.join("sample.wasm"), b"not run while choosing a file").unwrap();
+    for read_only in [false, true] {
+        h.app.plugin_menu.dialogs.clear();
+        if read_only {
+            h.app.open_chosen_file_read_only(&path);
+        } else {
+            h.app.open_chosen_file(&path);
+        }
+        let dialog = h.app.plugin_menu.dialog().expect("the claiming importer takes the launch file");
+        assert_eq!(dialog.source.as_deref(), Some(path.as_str()), "read_only={read_only}");
+        assert!(h.app.file_load.idle(), "the form holds the path until Open is pressed");
+        if let Some(job) = h.app.plugin_menu.dialogs.last_mut().and_then(|d| d.file_job.take()) {
+            let _ = job.reply.recv();
+        }
+    }
     h.app.plugin_menu.dialogs.clear();
     std::fs::remove_dir_all(root).unwrap();
 }

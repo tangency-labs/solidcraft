@@ -64,8 +64,6 @@ mod control_joint_pose;
 mod control_params;
 pub mod control_switch;
 pub mod crash_ui;
-pub mod creative_mode;
-pub(crate) mod creative_tools;
 pub mod deferred;
 pub mod delete;
 pub mod design_properties;
@@ -123,7 +121,6 @@ mod dimension_create_ui_tests;
 mod dock_dialog_ui_tests;
 pub mod documents;
 pub mod drag_extrude;
-pub mod drag_fillet;
 pub mod drag_snap;
 pub mod easyprint_ui;
 pub mod edit_clipboard;
@@ -299,6 +296,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
+mod drawing_parts_list_tool_panel;
 pub mod drawing_sheet_page;
 mod drawing_tool_panel;
 pub mod drawing_workspace;
@@ -450,6 +448,7 @@ mod sketch_moving_click_tests;
 mod sketch_notice;
 pub mod sketch_palette;
 mod sketch_pattern_tree;
+mod sketch_pick_scope;
 pub mod sketch_report;
 #[cfg(test)]
 mod sketch_side_ui_tests;
@@ -474,6 +473,7 @@ pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
 pub mod starting;
 mod status_bar;
+pub(crate) mod surface_types_view;
 #[cfg(test)]
 mod sweep_dialog_tests;
 pub(crate) mod test_boat;
@@ -536,7 +536,7 @@ pub mod weld_symbol_paint;
 pub mod wheel_hint;
 pub use solidcraft_ui_kit::window_chrome;
 mod wireframe_silhouettes;
-pub(crate) mod worker;
+pub mod worker;
 pub mod workshop;
 pub mod workspace;
 
@@ -562,10 +562,10 @@ pub struct UiState {
     pub layout: ui_kit::LayoutMode,
     /// Ribbon tab; SHEET METAL and the contextual SKETCH join the seven design tabs.
     pub tab: String,
-    /// The toolbar tab a sketch was started from; finishing the sketch goes back to it (#3250).
-    /// Not saved: it only lives while a sketch is open.
+    /// The toolbar tab a sketch or Assemble mode was started from; finishing goes back to it
+    /// (#3250). Not saved: it only lives while a sketch or Assemble mode is open.
     #[serde(skip)]
-    pub sketch_return_tab: Option<String>,
+    pub mode_return_tab: Option<String>,
     /// The folded ribbon's panels are open over the view (`ribbon_tabs_only`, #10112). Not saved:
     /// a tab click opens them, and a command starting or the pointer leaving closes them.
     #[serde(skip)]
@@ -644,7 +644,7 @@ impl UiState {
     /// Palette's display choices and the open ribbon state back to their defaults.
     pub(crate) fn keep_session_only(&mut self, now: &UiState) {
         let UiState {
-            sketch_return_tab,
+            mode_return_tab,
             ribbon_open,
             spline_degree,
             spline_degree_last,
@@ -655,7 +655,7 @@ impl UiState {
             sketch_open_view,
             ..
         } = now;
-        self.sketch_return_tab.clone_from(sketch_return_tab);
+        self.mode_return_tab.clone_from(mode_return_tab);
         self.ribbon_open = *ribbon_open;
         self.spline_degree.clone_from(spline_degree);
         self.spline_degree_last = *spline_degree_last;
@@ -673,7 +673,7 @@ impl Default for UiState {
             layout: Default::default(),
             tab: "MODEL".into(),
             ribbon_context: None,
-            sketch_return_tab: None,
+            mode_return_tab: None,
             ribbon_open: false,
             spline_degree: "3".into(),
             spline_degree_last: 3,
@@ -779,8 +779,12 @@ pub struct Services {
     /// or the kinds of file a person picks one of (Insert PCB), and `&[]` for designs, CAD files and
     /// meshes (#1801). The host adds the kinds of file every Open offers after them.
     pub pick_open: Option<Box<dyn Fn(&[OpenFilter]) -> FilePickerFuture>>,
-    /// Open a dialog asking for a program (a slicer); `None` when the host has no such dialog.
-    pub pick_program: Option<Box<dyn Fn() -> FilePickerFuture>>,
+    /// Ask for several files to open. Insert Mesh uses this so the dialog allows several meshes.
+    /// `None`: [`Self::pick_open`] (one file).
+    pub pick_open_many: Option<Box<dyn Fn(&[OpenFilter]) -> FilesPickerFuture>>,
+    /// Open a dialog asking for a program (a slicer or an app), titled as given; `None` when the
+    /// host has no such dialog.
+    pub pick_program: Option<Box<dyn Fn(&str) -> FilePickerFuture>>,
     pub pick_save: Option<Box<dyn Fn(&str, &[&str]) -> FilePickerFuture>>,
     /// Lazy background observation; `needed` arms polling, the return is cached only.
     pub reduce_transparency: Option<Box<dyn Fn(bool) -> Option<bool>>>,
@@ -988,6 +992,8 @@ pub struct SolveApp {
     file_picker: Option<file_picker::Pending>,
     /// A slicer started alone and waited for before the file is sent (Send to Slicer).
     pub(crate) slicer_wait: Option<dialogs_save_mesh::SlicerWait>,
+    /// Send to App: the program just started, whose early exit is read without blocking the window.
+    pub(crate) app_exit: Option<dialogs_save_mesh::AppExit>,
     /// Open with EasyPrint: the upload in flight and the question before the first one.
     pub(crate) easyprint: easyprint_ui::State,
     /// Install plugin…: the plugin waiting for the user's answer.
@@ -1106,6 +1112,9 @@ pub struct SolveApp {
     pub deferred: Option<deferred::Deferred>,
     /// Commands waiting their turn, each with its operation's serial ([`operations::serial`]).
     pub deferred_queue: Vec<(String, Value, u64)>,
+    /// Dimension values whose change computes off the window thread, their boxes waiting for the
+    /// outcome ([`dim_view::Waiting`], #29138).
+    pub(crate) dim_waiting: Vec<dim_view::Waiting>,
     /// Commands asked for while a tab showed its saved model during a rebuild, each with that
     /// tab: they run, in order, once the rebuilt design is in it ([`file_load::run_after_rebuild`]).
     pub(crate) rebuild_queue: Vec<(u64, String, Value)>,
@@ -1433,6 +1442,22 @@ impl Drop for SolveApp {
 }
 
 impl SolveApp {
+    /// For a host that ends the process without dropping the app: waits for the GPU work
+    /// dropping it waits for, the Home pictures and the plan evaluation's compile. Either one cut
+    /// off can crash the graphics driver.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn finish_gpu_work(&mut self) {
+        // One wait for both.
+        let within = std::time::Duration::from_secs(10);
+        let start = std::time::Instant::now();
+        home::finish_pictures(&mut self.home, within);
+        if let Some(rs) = self.plugin_shaders.render_state()
+            && !solidcraft_viewport_egui::finish_tessellation(rs, within.saturating_sub(start.elapsed()))
+        {
+            log::warn!("the GPU tessellation was still compiling as the app closed");
+        }
+    }
+
     /// What a click on a face picks now, seen as the selection filter's `"face"`, `"body"` or
     /// `"component"`. In the Render workspace that is Render's own choice; elsewhere Modelling's
     /// selection mode ([`selection_mode::picks`]).
@@ -1522,6 +1547,7 @@ impl SolveApp {
             services,
             file_picker: None,
             slicer_wait: None,
+            app_exit: None,
             easyprint: Default::default(),
             plugin_install: Default::default(),
             plugin_updates: Default::default(),
@@ -1586,6 +1612,7 @@ impl SolveApp {
             op_check: op_auto::OpCheck::default(),
             deferred: None,
             deferred_queue: Vec::new(),
+            dim_waiting: Vec::new(),
             rebuild_queue: Vec::new(),
             start_after_roll: None,
             command_tab_before_start: None,
@@ -2317,6 +2344,9 @@ impl SolveApp {
         if matches!(id, "file.save_mesh" | "file.send_to_slicer") {
             solidcraft_engine::slicers::set_chosen_programs(&self.preferences.custom_slicers);
         }
+        // Commands may start only the apps the user added in Send to App.
+        // Every command, so a question asked before an agent's send can show what would start.
+        solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
@@ -3609,6 +3639,7 @@ impl SolveApp {
         let choice = match id {
             "view.visual_style" => Some(context_menu::Target::VisualStyle),
             "view.apply" => Some(context_menu::Target::RestoreView),
+            "view.frame" => Some(context_menu::Target::SetViewOrientation),
             "view.tool" => Some(context_menu::Target::ViewTool),
             "select.filter" => Some(context_menu::Target::SelectionFilter),
             "select.mode" => Some(context_menu::Target::SelectionMode),
@@ -3644,7 +3675,7 @@ impl SolveApp {
             }
             return;
         }
-        if id == "inspect.colored_components" {
+        if id == "inspect.colored_components" || id == "inspect.surface_types" {
             drop(self.run(id, serde_json::json!({})));
             return;
         }
@@ -3690,6 +3721,11 @@ impl SolveApp {
         // Send to Slicer always asks which slicer (the dialog pre-selects the last one).
         if matches!(id, "file.send_to_slicer" | "file.open_in_easyprint") && !dialogs_save_mesh::available(self) {
             self.set_status(tr!(self, "ui.send_to_slicer_unavailable").to_string(), true);
+            self.restore_command_tab();
+            return;
+        }
+        if id == "file.send_to_app" && !dialogs_save_mesh::apps_available(self) {
+            self.set_status(tr!(self, "ui.send_to_app_unavailable").to_string(), true);
             self.restore_command_tab();
             return;
         }
@@ -3843,12 +3879,8 @@ impl SolveApp {
             // Like Insert SVG it asks the host for its own kind of file (on the web a file dialog,
             // not the window that also opens and downloads designs), so the file comes straight
             // back here and nothing has to remember which command asked.
-            self.pick_open_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, path| {
-                if let Some(path) = path
-                    && !mesh_units::ask_ply_as_mesh(app, &path)
-                {
-                    app.insert_path_async(&path);
-                }
+            self.pick_open_many_for(&["3mf", "stl", "obj", "ply", "glb", "gltf", "usd", "usda", "usdc", "usdz"], |app, paths| {
+                mesh_units::insert_chosen(app, paths);
             });
             return;
         }
@@ -3983,7 +4015,7 @@ impl SolveApp {
         let starts_edit = solidcraft_engine_app::find_command(id).is_some_and(|spec| self.session.command_starts_edit(spec, &Value::Null));
         let previous_sketch = self.session.active_sketch.filter(|_| starts_edit);
         self.pre_command_cam = previous_sketch.is_some().then(|| self.settled_cam());
-        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus") = (previous_sketch, id) {
+        if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
                     *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
@@ -4002,20 +4034,24 @@ impl SolveApp {
         self.prepared_edit_starts.remove(&self.session.uid);
         // Finishing the sketch puts the timeline back and drops the selection, because a face
         // picked on a later feature would no longer exist. A profile of this sketch still does,
-        // and Extrude and Revolve are started to use it (#22673).
-        let kept_profiles = if matches!(id, "solid.extrude" | "solid.revolve") {
-            previous_sketch
-                .map(|sketch| {
-                    self.session
-                        .selection
-                        .iter()
-                        .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        } else {
-            Vec::new()
+        // and Extrude and Revolve are started to use it (#22673); a point of this sketch likewise
+        // places Box, Sphere, Torus and Wedge (#9403).
+        let kept_sketch_sels: Vec<_> = match (previous_sketch, id) {
+            (Some(sketch), "solid.extrude" | "solid.revolve") => self
+                .session
+                .selection
+                .iter()
+                .filter(|sel| matches!(sel, solidcraft_engine::Sel::Profile { sketch: owner, .. } if *owner == sketch))
+                .cloned()
+                .collect(),
+            (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") => self
+                .session
+                .selection
+                .iter()
+                .filter(|sel| matches!(sel, solidcraft_engine::Sel::ExternalSketchPoint { sketch: owner, .. } if *owner == sketch))
+                .cloned()
+                .collect(),
+            _ => Vec::new(),
         };
         let finished = match crate::sketch_view::prepare_edit(self, id, &Value::Null) {
             Ok(event) => event,
@@ -4024,7 +4060,7 @@ impl SolveApp {
                 return;
             }
         };
-        for sel in kept_profiles {
+        for sel in kept_sketch_sels {
             if !self.session.selection.iter().any(|have| crate::selection::same_item(have, &sel)) {
                 self.session.selection.push(sel);
             }
@@ -4104,7 +4140,7 @@ impl SolveApp {
                 let Some(sketch) = self.session.active_sketch else { return };
                 self.ink_sketches.insert(self.session.uid, sketch);
                 // Started from the Annotate tab, it stays there: its panel has Done.
-                if self.ui.tab == "SKETCH" && self.ui.sketch_return_tab.as_deref() == Some("ANNOTATE") {
+                if self.ui.tab == "SKETCH" && self.ui.mode_return_tab.as_deref() == Some("ANNOTATE") {
                     self.ui.tab = "ANNOTATE".into();
                 }
             }
@@ -4233,6 +4269,19 @@ impl SolveApp {
             }
             return;
         }
+        // Installed Slicers only answers with what it found: started from command search or a
+        // key the user bound, it says so in the status line instead of doing nothing visible
+        // (#29524).
+        if id == "file.slicers" {
+            match self.run(id, json!({})) {
+                Ok(found) => {
+                    let text = self.slicers_found_status(&found);
+                    self.set_localized_status(text, false);
+                }
+                Err(_) => self.restore_command_tab(),
+            }
+            return;
+        }
         // Change Part Size with no standard part selected (its dialog had nothing to open on).
         if id == "parts.resize" {
             dialogs_part_size::needs_a_part(self);
@@ -4244,6 +4293,16 @@ impl SolveApp {
         // (#10540).
         if self.run(id, json!({})).is_err() {
             self.restore_command_tab();
+        }
+    }
+
+    /// The status line for Installed Slicers' result: the slicers' names, or that none was found.
+    pub(crate) fn slicers_found_status(&self, found: &Value) -> String {
+        let names: Vec<&str> = found["slicers"].as_array().into_iter().flatten().filter_map(|s| s["name"].as_str()).collect();
+        if names.is_empty() {
+            tr!(self, "ui.no_slicer_found").to_owned()
+        } else {
+            tr!(self, "ui.slicers_found", slicers = &names.join(", ")).to_owned()
         }
     }
 
@@ -4937,22 +4996,26 @@ impl SolveApp {
     /// that isn't installed, is turned off, or is older than the data. The data is kept and saved
     /// back unchanged either way; nothing is installed or run.
     pub(crate) fn say_plugin_data(&mut self) {
-        if self.session.doc.plugin_data.is_empty() {
-            return;
+        if !self.session.doc.plugin_data.is_empty()
+            && let Ok(listed) = self.session.execute("storage.list", &serde_json::json!({}))
+        {
+            for plugin in listed.get("plugins").and_then(serde_json::Value::as_array).into_iter().flatten() {
+                let text = |key: &str| plugin.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
+                let key = match (text("status"), text("plugin_version").is_empty()) {
+                    ("missing", false) => "plugin_data.missing",
+                    ("missing", true) => "plugin_data.missing_unversioned",
+                    ("disabled", _) => "plugin_data.disabled",
+                    ("older", _) => "plugin_data.older",
+                    _ => continue,
+                };
+                let message = solidcraft_ui_text::format(key, &[("name", text("name")), ("version", text("plugin_version"))]);
+                self.messages.push(&message, false, now_ms());
+                self.set_status(message, false);
+            }
         }
-        let Ok(listed) = self.session.execute("storage.list", &serde_json::json!({})) else { return };
-        for plugin in listed.get("plugins").and_then(serde_json::Value::as_array).into_iter().flatten() {
-            let text = |key: &str| plugin.get(key).and_then(serde_json::Value::as_str).unwrap_or_default();
-            let key = match (text("status"), text("plugin_version").is_empty()) {
-                ("missing", false) => "plugin_data.missing",
-                ("missing", true) => "plugin_data.missing_unversioned",
-                ("disabled", _) => "plugin_data.disabled",
-                ("older", _) => "plugin_data.older",
-                _ => continue,
-            };
-            let message = solidcraft_ui_text::format(key, &[("name", text("name")), ("version", text("plugin_version"))]);
-            self.messages.push(&message, false, now_ms());
-            self.set_status(message, false);
+        if let Some((count, file, reason)) = self.session.doc.plugin_data.omission_summary() {
+            let warning = tr!("plugin_data.not_loaded", count = &count.to_string(), file = file, reason = reason);
+            self.set_localized_status(warning, false);
         }
     }
 
@@ -5102,12 +5165,14 @@ impl SolveApp {
     /// Open a chosen file read-only (`solidcraft --read-only`): a design's Save then asks for a new
     /// file. A file the format registry imports (STEP, mesh, KiCad, DXF, ...) opens as
     /// [`Self::open_chosen_file`] opens it: it becomes a new, unsaved design, with no file of its own
-    /// to protect. Any other file is read as a design, whatever its name (`part.sc.bak`), so it opens
-    /// read-only too.
+    /// to protect, and so does a file an installed importer plugin claims (it takes the same route as
+    /// File > Open, including a `file_first` importer's form). Any other file is read as a design,
+    /// whatever its name (`part.sc.bak`), so it opens read-only too.
     pub fn open_chosen_file_read_only(&mut self, path: &str) {
         use solidcraft_engine::io::formats::{ImportTarget, import_for_path};
         let import = import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target);
-        if import.is_none_or(|target| target == ImportTarget::Design) {
+        let plugin = solidcraft_engine::cmd::runs_plugin_importer(&self.session, "doc.open", &json!({"path": path}));
+        if !plugin && import.is_none_or(|target| target == ImportTarget::Design) {
             self.open_path_async_with_options(path, json!({"read_only": true}));
         } else {
             self.open_chosen_file(path);
@@ -5660,6 +5725,7 @@ impl SolveApp {
         file_picker::tick(self, ctx);
         forms_prototype::background_tick(self, ctx);
         dialogs_save_mesh::tick_wait(self, ctx);
+        dialogs_save_mesh::tick_app_exit(self, ctx);
         easyprint_ui::tick(self, ctx);
         render_workspace::sync_backend(self);
         render_workspace::tick(self, ctx);
@@ -6086,6 +6152,11 @@ impl SolveApp {
         }
         let mut slots = documents::live_view_picture_slots(self);
         slots.extend(view_windows::retain_picture_slots(self));
+        // The last design's picture goes with it: the blank design has the same slot, but behind
+        // the start page its view draws nothing to replace it.
+        if std::mem::take(&mut self.docs.last_closed) {
+            slots.clear();
+        }
         if let Some(state) = state
             && let Some(renderer) = state.renderer.write().callback_resources.get_mut::<solidcraft_viewport_gpu::view::Renderer>()
         {
@@ -6277,8 +6348,6 @@ impl SolveApp {
         if render_workspace::active(self) {
             render_workspace::inspector_panel::owner_overlays(self, ui.ctx());
             render_ui::overlays(self, ui);
-        } else {
-            creative_mode::overlays(self, ui);
         }
         // Refresh persistent chrome before the host's early confirmation pair.
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());

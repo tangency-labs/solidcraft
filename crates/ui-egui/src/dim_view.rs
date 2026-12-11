@@ -15,6 +15,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -250,6 +251,8 @@ struct DimensionDraft {
     radial_diameter: Option<bool>,
     /// Orientation forced before placing (`Auto` follows `text_at`, #26398).
     orientation: DimensionOrientation,
+    /// The picked circles or arcs measured to their far edge (`sketch.dimension`'s `far`).
+    far: Vec<String>,
 }
 
 impl DimensionDraft {
@@ -283,6 +286,7 @@ impl DimensionDraft {
         }
         previous_axis(self.sketch, &self.entities, &mut params);
         ellipse_as_before(self.half_axes, &mut params);
+        with_far(&self.far, &mut params);
         params
     }
     fn evaluate(&self, app: &SolveApp, expr: &str) -> Result<solidcraft_engine::Session, String> {
@@ -434,7 +438,9 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         }
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
+        with_far(&draft.far, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
+        PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
         app.run("sketch.dimension", params)?;
         if on_text {
@@ -627,8 +633,12 @@ fn dimension_draft(
 }
 
 /// Default radial representation when `entities` is a single circle (`Some(true)` = diameter)
-/// or arc (`Some(false)` = radius); `None` for any other selection.
+/// or arc (`Some(false)` = radius), or a point or parallel line dimensioned to a reference line
+/// ([`about_axis_default`]); `None` for any other selection.
 fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
+    if let [a, b] = entities {
+        return about_axis_default(app, a, b);
+    }
     let [id] = entities else { return None };
     let sid = app.session.active_sketch?;
     let state = crate::open_meshing::session_world(&app.session);
@@ -639,6 +649,38 @@ fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
         solidcraft_engine::sketch::CurveKind::Arc { .. } => Some(false),
         _ => None,
     }
+}
+
+/// A point, or a line parallel to it, dimensioned to a centerline, a construction line or an
+/// origin or sketch axis: the distance a revolve turns into a diameter (#29334). `Some(true)` when
+/// it is placed as a diameter by default (to a centerline, as `sketch.dimension` does), else
+/// `Some(false)`; `None` for any other pair. The references are those Toggle Radius / Diameter
+/// takes (#20660).
+fn about_axis_default(app: &SolveApp, a: &str, b: &str) -> Option<bool> {
+    use solidcraft_engine::sketch::{CurveKind, LinkSource};
+    let sid = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(sid)?.sketch;
+    let line = |id: &str| sk.curve_index(id).and_then(|i| sk.curves.get(i)).filter(|c| matches!(c.kind, CurveKind::Line { .. }));
+    let reference = |id: &str| {
+        line(id).filter(|c| {
+            c.construction
+                || c.centerline
+                || c.link
+                    .as_deref()
+                    .and_then(|k| sk.link(k))
+                    .is_some_and(|k| matches!(k.source, LinkSource::Axis { .. } | LinkSource::SketchAxis { .. }))
+        })
+    };
+    let parallel = |r: &str, o: &str| {
+        let mut input = crate::selection::SelInput::new("", crate::selection::CURVES, true);
+        input.items = [r, o].iter().map(|id| solidcraft_engine::Sel::SketchCurve { id: (*id).to_owned(), sketch: None }).collect();
+        crate::sketch_modify_ui::picks_two_parallel_lines(app, &[input])
+    };
+    [(a, b), (b, a)].into_iter().find_map(|(r, o)| {
+        let c = reference(r)?;
+        (sk.resolve_point(o).is_some() || line(o).is_some() && parallel(r, o)).then_some(c.centerline)
+    })
 }
 
 /// If `curve_id` is a circle or arc of `sk` with **exactly one** `Radius` or `Diameter`
@@ -796,6 +838,8 @@ fn draft_of_kind(
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
+    let far = far_picks(app, sketch, entities);
+    with_far(&far, &mut params);
     let result = scratch.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
     remember_axis(sketch, entities, &params, &result);
     let (param, expr) = if driven {
@@ -829,6 +873,7 @@ fn draft_of_kind(
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
         radial_diameter,
         orientation,
+        far,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
@@ -900,6 +945,9 @@ thread_local! {
     /// The half-axis of an ellipse the last placed draft for these picks in this sketch
     /// measured (see `previous_axis`).
     static AXIS: RefCell<Option<(u64, Vec<String>, String)>> = const { RefCell::new(None) };
+    /// Where the Dimension tool's curve picks were clicked, in sketch coordinates: on a circle
+    /// or arc, the side clicked chooses its near or far edge (#26202).
+    static PICKED_AT: RefCell<Vec<(String, Vec2)>> = const { RefCell::new(Vec::new()) };
     /// Value texts of finished sketches' shown dimensions (Show Dimensions), as the model view
     /// drew them last frame: sketch, constraint id, parameter (None: driven), text box.
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
@@ -1448,6 +1496,13 @@ fn create_variable_button(ui: &mut egui::Ui, offer: Option<&VariableOffer>) -> b
 
 /// Set dimension parameter `param` to the expression typed for it, in the parameter's unit.
 fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_json::Value, String> {
+    let change = value_change(app, param, typed);
+    app.run("parameters.change", change).map_err(|err| shown_error("parameters.change", &err))
+}
+
+/// The `parameters.change` that sets dimension parameter `param` to the expression typed for it,
+/// in the parameter's unit.
+fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
     let kind = app
         .session
         .doc
@@ -1456,7 +1511,37 @@ fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_js
         .map(|(k, _)| k)
         .unwrap_or(solidcraft_engine::doc::expr::Kind::Unitless);
     let expression = crate::length_input::expression(&app.session.doc, typed, kind);
-    app.run("parameters.change", json!({"name": param, "expression": expression})).map_err(|err| shown_error("parameters.change", &err))
+    json!({"name": param, "expression": expression})
+}
+
+/// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
+/// closed, for the outcome of the operation `serial` ([`heavy_finished`]).
+pub(crate) struct Waiting {
+    serial: u64,
+    edit: Edit,
+}
+
+/// The outcome of the operation `serial`, run once its evaluation came in: a value waiting for
+/// it answers as it did when it ran at once ([`answered`]). Refused while another box opened
+/// meanwhile, that box keeps the keyboard and the refusal shows in the status line.
+pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<serde_json::Value, String>) {
+    let Some(at) = app.dim_waiting.iter().position(|w| w.serial == serial) else { return };
+    let edit = app.dim_waiting.remove(at).edit;
+    match result.clone().map_err(|err| shown_error("parameters.change", &err)) {
+        Err(err) if editing() => app.set_status(err, true),
+        result => answered(app, edit, result),
+    }
+}
+
+/// Values whose computation was dropped (Cancel on the Computing toast or in the operations
+/// panel, a sketch left): their boxes go with it, the design as it was.
+pub(crate) fn forget_dropped(app: &mut SolveApp) {
+    if app.dim_waiting.is_empty() {
+        return;
+    }
+    let mut waiting = std::mem::take(&mut app.dim_waiting);
+    waiting.retain(|w| app.heavy_waiting(w.serial));
+    app.dim_waiting = waiting;
 }
 
 /// What a drag moves: one drag for a sketch's dimension text and for anything on a drawing's sheet,
@@ -1471,6 +1556,9 @@ pub(crate) enum Dragged {
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
+    /// A drawing balloon's arrow tip, by its id: `drawing.balloon.edit` with `set.tip` in mm from
+    /// the balloon's view centre.
+    BalloonTip(u64),
     /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
     /// `sketch.dimension_text` with the plane's id as the sketch.
     Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
@@ -1555,6 +1643,10 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
             }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
+            Dragged::BalloonTip(id) => {
+                let at = *from + by;
+                let _ = app.session.execute("drawing.balloon.edit", &json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
+            }
         }
     }
     // The sheet's things all move by one command, by the way the pointer has gone since the last step:
@@ -1895,7 +1987,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // The arc-length mark over the value.
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
-                .map(|i| c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).sin()))
+                .map(|i| {
+                    c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).det_cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).det_sin())
+                })
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }
@@ -2651,36 +2745,18 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(constraint) = &e.driven {
                 make_driving(app, constraint, &submitted)
             } else {
-                change_value(app, &e.param, &submitted)
+                // The rebuild computes off the window thread when it takes a while, as the
+                // parameter table's change does (#29138): the box waits, closed, for the outcome.
+                let serial = crate::operations::serial();
+                let change = value_change(app, &e.param, &submitted);
+                let result = app.run_heavy_as("parameters.change", change, serial);
+                if app.heavy_waiting(serial) {
+                    app.dim_waiting.push(Waiting { serial, edit: e });
+                    return;
+                }
+                result.map_err(|err| shown_error("parameters.change", &err))
             };
-            match result {
-                Err(err) => {
-                    e.create_variable = variable_offer(app, &e, &err);
-                    app.set_status(err, true);
-                    // Keep the refused expression until the person corrects or opts in.
-                    EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
-                }
-                Ok(_) if e.sheet.is_some() => {}
-                Ok(reply) => {
-                    finish_dimension(app);
-                    // A new dimension defines its parameter; an edited one renames its own (#4071).
-                    // The sentence comes from the catalog, so it reads in the interface language (#8863).
-                    let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
-                    let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
-                        (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
-                        (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
-                        (None, None) => tr!("sketch.dimension_applied").to_string(),
-                    };
-                    // A tool that stays on asks for its next picks again, as the other sketch tools
-                    // do once they finish; the confirmation alone read as the tool having ended,
-                    // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
-                    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
-                        app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
-                    } else {
-                        app.set_status(status, false);
-                    }
-                }
-            }
+            answered(app, e, result);
         }
         Some(false) if escaped => clear_picks(app),
         Some(false) => {}
@@ -2688,9 +2764,80 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     }
 }
 
+/// The Dimension tool picked curve `id` at `at` (sketch coordinates). A later click on the same
+/// curve replaces the place.
+pub(crate) fn note_pick(id: &str, at: Vec2) {
+    PICKED_AT.with(|picked| {
+        let mut picked = picked.borrow_mut();
+        picked.retain(|(was, _)| was != id);
+        picked.push((id.to_string(), at));
+    });
+}
+
+/// The circles or arcs among two picked `entities` that were clicked on their far side from the
+/// other entity (`sketch.dimension`'s `far`, #26202). A pick with no click (a preselection) is on
+/// its near side.
+fn far_picks(app: &SolveApp, sketch: u64, entities: &[String]) -> Vec<String> {
+    let [a, b] = entities else { return Vec::new() };
+    let Ok(sk) = app.session.doc.sketch(sketch) else { return Vec::new() };
+    PICKED_AT.with(|picked| {
+        let picked = picked.borrow();
+        let at = |id: &str| picked.iter().find(|(was, _)| was == id).map(|(_, at)| *at);
+        [(a, b), (b, a)]
+            .into_iter()
+            .filter(|(this, other)| {
+                let (Some(c), Some(o), Some(at)) = (sk.curve_index(this), sk.curve_index(other), at(this)) else { return false };
+                solidcraft_engine::sketch::picked_far_side(sk, c, o, at)
+            })
+            .map(|(this, _)| this.clone())
+            .collect()
+    })
+}
+
+/// `far` for a dimension's parameters, when any pick is on its far side.
+fn with_far(far: &[String], params: &mut serde_json::Value) {
+    if !far.is_empty() {
+        params["far"] = json!(far);
+    }
+}
+
+/// What the box does with the outcome of its value: refused, it opens again with the value and
+/// the error; applied, it says so (the Dimension tool asks for its next picks).
+fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, String>) {
+    match result {
+        Err(err) => {
+            e.create_variable = variable_offer(app, &e, &err);
+            app.set_status(err, true);
+            // Keep the refused expression until the person corrects or opts in.
+            EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
+        }
+        Ok(_) if e.sheet.is_some() => {}
+        Ok(reply) => {
+            finish_dimension(app);
+            // A new dimension defines its parameter; an edited one renames its own (#4071).
+            // The sentence comes from the catalog, so it reads in the interface language (#8863).
+            let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
+            let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
+                (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
+                (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
+                (None, None) => tr!("sketch.dimension_applied").to_string(),
+            };
+            // A tool that stays on asks for its next picks again, as the other sketch tools
+            // do once they finish; the confirmation alone read as the tool having ended,
+            // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
+            if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
+            } else {
+                app.set_status(status, false);
+            }
+        }
+    }
+}
+
 /// The Dimension tool starts over (its picks became a dimension, or were cancelled).
 fn clear_picks(app: &mut SolveApp) {
     AXIS.with(|axis| *axis.borrow_mut() = None);
+    PICKED_AT.with(|picked| picked.borrow_mut().clear());
     RADIAL_MODE.with(|mode| mode.set(None));
     if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Dimension) {
         tool.picks.clear();

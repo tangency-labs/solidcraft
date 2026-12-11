@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 use super::{body_with_face_at, out_of_pick_reach};
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::appearance::{nearest_face, pick_tolerance};
@@ -108,7 +109,7 @@ impl Rng {
     }
     /// A vector of size `10^e`, `e` taken in `lo..hi`.
     fn scaled(&mut self, lo: f64, hi: f64) -> Vec3 {
-        let size = 10f64.powf(self.range(lo, hi));
+        let size = 10f64.det_powf(self.range(lo, hi));
         self.vec(size)
     }
 }
@@ -299,7 +300,7 @@ fn no_nearest_point_of_a_triangle_lies_in_reach_of_a_point_said_out_of_reach() {
             _ => (Vec3::new(a.x + d.x, a.y + d.y, a.z), Vec3::new(a.x - d.y, a.y + d.x * rng.unit(), a.z)),
         };
         let bounds: Aabb3 = [a, b, c].into_iter().collect();
-        let far = 10f64.powf(rng.range(-3.0, 1.0));
+        let far = 10f64.det_powf(rng.range(-3.0, 1.0));
         let p = bounds.center() + rng.vec((bounds.diagonal() + 1e-9) * far);
         let q = closest_on_triangle(p, a, b, c);
         // The point lies in the corners' box, up to rounding: what `out_of_pick_reach` rests on.
@@ -379,7 +380,7 @@ fn bench_triangles_read_by_a_pick() {
     let ring: Vec<Vec3> = (0..500)
         .map(|_| {
             let (angle, r) = (rng.range(0.0, std::f64::consts::TAU), rng.range(140.0, 160.0));
-            Vec3::new(r * angle.cos(), r * angle.sin(), rng.range(-2.0, 12.0))
+            Vec3::new(r * angle.det_cos(), r * angle.det_sin(), rng.range(-2.0, 12.0))
         })
         .collect();
     let scenarios: [(&str, Vec<Vec3>); 4] = [

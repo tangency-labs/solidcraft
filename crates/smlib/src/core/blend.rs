@@ -188,7 +188,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         // the kernel's refusal of its input (`SM_ERR_INVALID_INPUT`), with its reason
         Ops::Refused { operation, reason } => Error::Rejected { operation, reason },
         Ops::NoRoom | Ops::SetbackTooLong { .. } => Error::NoRoom,
-        Ops::TooLarge { size, kind, at, face, why, builds } => Error::TooLarge { size, kind, at, face, why, builds },
+        Ops::TooLarge { size, kind, at, face, why, builds, below: _ } => Error::TooLarge { size, kind, at, face, why, builds },
         Ops::SetbackTooShort { least, at, builds, rails_cross, .. } => Error::SetbackTooShort { least, at, builds, rails_cross },
         Ops::CornerUnsupported { why, at } => Error::CornerUnsupported { why, at },
         Ops::FaceClosesToPoint { at } => Error::FaceClosesToPoint { at },
@@ -202,6 +202,7 @@ pub(super) fn refused(call: &'static str, e: solidcore_ops::Error, detail: Optio
         | Ops::EdgeNotBlendable { .. }
         | Ops::ContinuesInto { .. }
         | Ops::RoundTooSmall { .. }
+        | Ops::LawCornerWhereItCloses { .. }
         | Ops::ChamferAngleTooLarge { .. }
         | Ops::RoundsCross { .. }) => Error::Refused(e),
         e => super::call::error(call, e, detail),

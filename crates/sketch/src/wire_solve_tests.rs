@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 use super::*;
@@ -688,7 +689,7 @@ fn an_angle_stalled_beside_a_solved_distance_is_still_turned() {
     let rep = sk.solve_wires(None);
     assert!(rep.ok, "{rep:?}");
     let w = at(&sk, &format!("{b}.end"));
-    assert!((w.len() - 700.0).abs() < 1e-6 && (w.dot(dir) / w.len() - 40f64.to_radians().cos()).abs() < 1e-9, "{w:?}");
+    assert!((w.len() - 700.0).abs() < 1e-6 && (w.dot(dir) / w.len() - 40f64.to_radians().det_cos()).abs() < 1e-9, "{w:?}");
 }
 
 #[test]
@@ -817,7 +818,7 @@ fn angles_to_a_plane_drive_from_lying_in_it_to_standing_square() {
         let d = at(&sk, &format!("{l}.end")) - at(&sk, &format!("{l}.start"));
         d * (1.0 / d.len())
     };
-    assert!((dir(&flat).z - 80f64.to_radians().sin()).abs() < 1e-9, "{:?}", dir(&flat));
+    assert!((dir(&flat).z - 80f64.to_radians().det_sin()).abs() < 1e-9, "{:?}", dir(&flat));
     assert!(dir(&slope).z.abs() < 1e-9, "{:?}", dir(&slope));
     assert!((dir(&up).z - 1.0).abs() < 1e-9, "{:?}", dir(&up));
 }
@@ -977,7 +978,7 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
     let rim_pts: Vec<Vec3> = (0..=16)
         .map(|k| {
             let t = k as f64 * std::f64::consts::TAU / 16.0;
-            v(20.0 * t.cos(), 20.0 * t.sin(), 30.0)
+            v(20.0 * t.det_cos(), 20.0 * t.det_sin(), 30.0)
         })
         .collect();
     let circle = Curve::Circle { frame: Frame { origin: [0.0, 0.0, 30.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 20.0 };
@@ -1032,7 +1033,7 @@ fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
     let end = at(&sk, &format!("{a}.end"));
     assert!((end.y - 20.0).abs() < 1e-7 && (end.z - 10.0).abs() < 1e-7, "on the 2D line, in the sketch plane: {end:?}");
     let qa = at(&sk, &q);
-    assert!((qa.z - 10.0).abs() < 1e-7 && (((qa.x - 40.0).powi(2) + qa.y * qa.y).sqrt() - 8.0).abs() < 1e-7, "{qa:?}");
+    assert!((qa.z - 10.0).abs() < 1e-7 && (((qa.x - 40.0).det_powi(2) + qa.y * qa.y).sqrt() - 8.0).abs() < 1e-7, "{qa:?}");
     // Without the sketch's plane the 2D geometry has no place: the constraints do not solve.
     sk.frame = crate::model::SketchFrame(None);
     let rep = sk.solve_wires(None);
@@ -1122,7 +1123,7 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
     let q = sk.add_drawn_wire_in(&[v(3.0, 4.0, 20.0)], WireSpace::World).unwrap();
     let p = sk.wire_point(&q).unwrap();
     let plane = PlaneOf::Model(Box::new(ModelPlane {
-        source: crate::LinkSource::Plane { name: "Shelf".into() },
+        source: crate::LinkSource::ConstructionPlane { feature: 7 },
         face_name: None,
         resolved_face: None,
         resolved: Some(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
@@ -1190,7 +1191,7 @@ fn staircase_chain(segments: usize) -> (Sketch, Vec<String>, Vec<Vec3>) {
             p
         } else {
             let f = m as f64;
-            p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+            p + v(0.8 * (f * 0.7).det_sin(), 0.8 * (f * 1.1).det_cos(), 0.8 * (f * 0.5).det_sin())
         }
     };
     let expected: Vec<Vec3> = (0..=segments).map(target).collect();
@@ -1226,7 +1227,7 @@ fn staircase_lm_problem(segments: usize) -> (Vec<WireConstraintKind>, Vec<f64>, 
     let init = |m: usize| {
         let p = target(m);
         let f = m as f64;
-        p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+        p + v(0.8 * (f * 0.7).det_sin(), 0.8 * (f * 1.1).det_cos(), 0.8 * (f * 0.5).det_sin())
     };
     let expected: Vec<Vec3> = (1..=segments).map(target).collect();
     let mut x0 = vec![0.0; 3 * segments];

@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
     Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
@@ -95,7 +95,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?, text?: centred or {at: [x, y]}, decimals?: 0..6, override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?, text?: centred or {at: [x, y]}, decimals?: 0..6, override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -749,16 +749,22 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
-    dragged(dimension, &r, &on.frame, on.rotation, on.breaks.as_ref(), TextDirection::of(d), &lettering, drag.seen_from(on.centre)).map_err(|why| {
-        let words = match why {
-            NotDragged::NoPlace => NO_PLACE,
-            NotDragged::ChainText => "a chain's texts sit on its members: drag its line",
-            NotDragged::Set => "not supported yet: dragging a baseline or ordinate set; set its `offset_mm`",
-            NotDragged::BetweenEnds => "the line between silhouettes or faces runs beyond their ends: drag it past one of them",
-            NotDragged::TextWaits => TEXT_WAITS,
-        };
-        bad(cmd, words)
-    })
+    // What an ordinate set's leaders stand off, as its layout reads it.
+    let drawn =
+        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
+    dragged(dimension, &r, &on.frame, on.rotation, on.breaks.as_ref(), TextDirection::of(d), &lettering, shape, drag.seen_from(on.centre)).map_err(
+        |why| {
+            let words = match why {
+                NotDragged::NoPlace => NO_PLACE,
+                NotDragged::MemberTexts => "a chain's or a set's texts sit on their members: drag its line",
+                NotDragged::BetweenEnds => "the line between silhouettes or faces runs beyond their ends: drag it past one of them",
+                NotDragged::WithinSet => "a set's lines stand outside what it measures: drag past its outermost point on one side",
+                NotDragged::TextWaits => TEXT_WAITS,
+            };
+            bad(cmd, words)
+        },
+    )
 }
 
 /// A new radial dimension's default from its arc as read (its centre, start and middle): a diameter
@@ -1198,15 +1204,53 @@ impl Outline {
 /// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner: of the
 /// silhouettes of the cylinder the face lies on that lie on the body's faces, the one on that side
 /// of the axis, or the only one. None for a face on no cylinder (a cone's), or a view that can't place it.
-pub fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+#[cfg(test)]
+fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<Outline> {
+    picked_outline(s, view, body, face, path, at_mm)?.outline
+}
+
+/// What a picked outline is: the surface its face lies on and, on a cylinder, its [`Outline`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PickedOutline {
+    pub round: RoundFace,
+    pub outline: Option<Outline>,
+    /// The face's two round edges, by their index among the picked body's edges on the placed
+    /// design ([`solidcraft_doc::Document::face_round_ends`]): a whole cylinder's rims or a rounded
+    /// corner's end arcs, between whose centres the outline's length runs. None unless it has two.
+    pub ends: Option<[usize; 2]>,
+}
+
+/// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
+/// `view` draws through `at_mm`, a point of the sheet in paper mm from its lower-left corner. The face
+/// is named once, on the placed design, as `drawing.dimension.add` names a picked face, then read on
+/// the session its view draws, where the surface it lies on and, on a cylinder, which of its
+/// silhouettes on the body's faces the stroke is (the one on `at_mm`'s side of the axis, or the
+/// only one) are found. None when the face can't be named or read there (a lost or mesh body), or
+/// the view can't be placed.
+pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm: Vec2) -> Option<PickedOutline> {
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
     let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
-    // Named as `drawing.dimension.add` names a picked face, then read on the session its view draws.
-    let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: body.to_owned(), index: face }, path).ok()?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: face };
+    let ends = s.doc.face_round_ends(&s.model, &pick, path);
+    let face = s.doc.face_reference(&s.model, &pick, path).ok()?;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let from = sessions.of_view(d, view);
-    let seen = from.doc.seen_cylinder(&from.model, &face, &basis).ok()?;
+    let round = from.doc.face_round(&from.model, &face)?;
+    let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
+    Some(PickedOutline { round, outline, ends })
+}
+
+/// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed
+/// `on` its sheet, draws through `at_mm` ([`picked_outline`]).
+fn cylinder_outline(
+    from: &Session,
+    face: &ModelFace,
+    basis: &cad_values::Plane,
+    on: &crate::drawing_view::ViewOnSheet,
+    at_mm: Vec2,
+) -> Option<Outline> {
+    let seen = from.doc.seen_cylinder(&from.model, face, basis).ok()?;
     let c = seen.cylinder;
     let way = match seen.on {
         [true, false] => seen.way,
