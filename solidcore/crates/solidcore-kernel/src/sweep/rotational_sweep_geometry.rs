@@ -110,6 +110,7 @@ use super::topology_sweep::{SweepCheckType, SweepGeometryCreation};
 const OP_LINE: &str = "sweep::rotational_sweep_geometry::check_edge_curve_line";
 const OP_VERTS: &str = "sweep::rotational_sweep_geometry::check_edge_vertices_on_axis";
 const OP_ON_AXIS: &str = "sweep::rotational_sweep_geometry::check_edge_on_axis";
+const OP_AXIS_ENDS: &str = "sweep::rotational_sweep_geometry::ends_on_axis";
 const OP_ROT_SRF: &str = "sweep::rotational_sweep_geometry::create_rot_srf";
 const OP_CLOSED: &str =
     "sweep::rotational_sweep_geometry::RotationalSweepGeometry::is_sweep_closed";
@@ -403,12 +404,12 @@ pub(crate) fn ends_on_axis(
             .then(|| axis_base + line_closest_point(axis_base, axis, end) * axis)
     };
     let ends = curve.ends(k)?;
-    let (spline, circular) = match curve.kind() {
-        CurveKind::BSpline(spline) => (spline, false),
+    let (spline, circle_normal) = match curve.kind() {
+        CurveKind::BSpline(spline) => (spline, None),
         // A circular arc already has an exact rational spline. With weights fixed,
         // each point moves by a convex combination of the moved control points.
         CurveKind::Ellipse(arc) if arc.is_circle_class() && !axis_joints.is_empty() => {
-            (arc.base(), true)
+            (arc.base(), Some(arc.canonical().position.z_axis()))
         }
         CurveKind::Line(_) => {
             let near = |end: Point3| line_point_distance(axis_base, axis, end).0 < tolerance;
@@ -440,14 +441,13 @@ pub(crate) fn ends_on_axis(
         ControlPointForm::NonRational
     };
     let mut moved: Option<BSplineCurve> = None;
-    for (end, index) in [
-        (ends.start, Some(0)),
-        (ends.end, points.len().checked_sub(1)),
-    ] {
+    let mut snapped = [false; 2];
+    let endpoints = [(ends.start, Some(0)), (ends.end, points.len().checked_sub(1))];
+    for ((end, index), snapped) in endpoints.into_iter().zip(&mut snapped) {
         let (Some(index), Some(foot)) = (index, off_axis(end)) else {
             continue;
         };
-        if circular {
+        if circle_normal.is_some() {
             let parameter = line_closest_point(axis_base, axis, end);
             let after = axis_joints.partition_point(|&joint| joint < parameter);
             let before = after.checked_sub(1).and_then(|i| axis_joints.get(i));
@@ -468,8 +468,51 @@ pub(crate) fn ends_on_axis(
         }
         let target = moved.get_or_insert_with(|| spline.clone());
         target.set_control_point(form, index, foot, weight)?;
+        *snapped = true;
+    }
+    if let (Some(normal), Some(spline)) = (circle_normal, &moved) {
+        if !circular_profile_has_one_side(k, spline, axis_base, axis, normal, snapped)? {
+            return Ok(None);
+        }
     }
     Ok(moved.map(Curve::from))
+}
+
+/// The earlier crossing check sees the original curve. Certify the meridian of
+/// the corrected circle too: a positive-weight spline stays in its control hull.
+/// The projected endpoints are constructed on the axis. Enclose the signed side
+/// of every other homogeneous control point directly.
+fn circular_profile_has_one_side(
+    k: &Kernel,
+    spline: &BSplineCurve,
+    origin: Point3,
+    axis: Vec3,
+    normal: Vec3,
+    snapped: [bool; 2],
+) -> Result<bool> {
+    use cad_geom::interval::box3::{boxed, cross, dot, scale, subtract};
+    use cad_geom::interval::Ivl;
+
+    let origin = boxed([origin.x, origin.y, origin.z]);
+    let radial = cross(boxed([axis.x, axis.y, axis.z]), boxed([normal.x, normal.y, normal.z]));
+    let points = spline.nurb_ref()?.cpts();
+    let [start, end] = snapped;
+    let mut positive = true;
+    let mut negative = true;
+    for (index, point) in points.iter().enumerate() {
+        k.check_cancelled(OP_AXIS_ENDS)?;
+        if !(point.w > 0.0 && point.w.is_finite()) {
+            return Ok(false);
+        }
+        if (start && index == 0) || (end && Some(index) == points.len().checked_sub(1)) {
+            continue;
+        }
+        let relative = subtract(boxed([point.x, point.y, point.z]), scale(origin, Ivl::from(point.w)));
+        let side = dot(relative, radial);
+        positive &= side.lo >= 0.0;
+        negative &= side.hi <= 0.0;
+    }
+    Ok(positive != negative)
 }
 
 /// `sm_CheckEdgeOnAxis`: whether the edge is coincident with the rotation axis.
