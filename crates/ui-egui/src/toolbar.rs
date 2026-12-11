@@ -5945,6 +5945,32 @@ mod dropdown_tests {
         assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.line.midpoint"));
     }
 
+    #[test]
+    fn sketch_create_offers_interactive_splines_and_keeps_data_commands_for_scripts() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
+        h.frames(4);
+        for (id, input) in [
+            ("sketch.spline.fit_tolerance", json!({"points":[[0,0],[5,2],[10,0]],"tolerance":0.01})),
+            ("sketch.spline.control_knots", json!({"points":[[0,10],[5,12],[10,10]],"degree":2,"knots":[0,0,0,1,1,1]})),
+        ] {
+            assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "the menu cannot supply arguments for {id}");
+            assert!(!crate::shortcut_box::search(&h.app, id).iter().any(|row| row.0 == id), "search cannot start {id} either");
+            let result = h.app.run(id, input).unwrap();
+            assert_eq!(result["curves"].as_array().map(Vec::len), Some(1), "{id} still runs with explicit data");
+        }
+        h.step(&json!({"click":{"handle":"create_family:Spline"}})).unwrap();
+        h.frames(4);
+        for id in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+            assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "missing interactive tool {id}");
+        }
+        h.step(&json!({"click":{"handle":"dropdown:sketch.spline.fit_point"}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.spline.fit_point"));
+    }
+
     /// Plain rows (Point) and family rows (Slot) span the same width, so a plain row's hover
     /// background and pin reach the drop-down's right edge.
     #[test]

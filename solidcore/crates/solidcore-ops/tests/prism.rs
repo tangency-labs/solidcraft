@@ -1676,6 +1676,70 @@ fn planar_region_api_rejects_hostile_values_and_budgets() {
 }
 
 #[test]
+fn planar_profile_refusal_counts_segments_across_operands() {
+    // A rectangle with 8,189 segments along its lower edge and three other sides.
+    let points: Vec<_> = (0..=8_189)
+        .map(|x| v(f64::from(x), 0.0))
+        .chain([v(8_189.0, 2.0), v(0.0, 2.0)])
+        .collect();
+    let plate = Region2 {
+        outer: Loop2::polygon(&points),
+        holes: vec![],
+    };
+    let kept =
+        planar_regions_boolean(std::slice::from_ref(&plate), &[], BooleanOp::Union, 1e-7).unwrap();
+    assert_eq!(kept.as_slice(), std::slice::from_ref(&plate));
+
+    // A second rectangle with a split side adds five segments.
+    let other = Region2 {
+        outer: Loop2::polygon(&[
+            v(0.0, 3.0),
+            v(1.0, 3.0),
+            v(2.0, 3.0),
+            v(2.0, 4.0),
+            v(0.0, 4.0),
+        ]),
+        holes: vec![],
+    };
+    // The limit check stops at the second rectangle, before counting the third.
+    let later = rectangle(v(0.0, 5.0), v(2.0, 6.0));
+    let error =
+        planar_regions_boolean(&[plate], &[other, later], BooleanOp::Union, 1e-7).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: at least 8197 segments, past the limit of 8192. Simplify the profile."
+    );
+}
+
+#[test]
+fn planar_profile_refusal_identifies_an_empty_hole() {
+    let mut plate = rectangle(Vec2::ZERO, v(12.0, 10.0));
+    plate.holes.push(Loop2 { segs: vec![] });
+    let error = planar_regions_boolean(&[plate], &[], BooleanOp::Union, 1e-7).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: loop 2 is empty. Remove it or give it a closed boundary."
+    );
+}
+
+#[test]
+fn planar_profile_refusal_identifies_the_open_join() {
+    let mut plate = rectangle(Vec2::ZERO, v(12.0, 10.0));
+    let mut hole = rectangle(v(2.0, 2.0), v(4.0, 4.0)).outer;
+    // The first segment stops 1 mm before the start of the second.
+    hole.segs[0] = Seg2::Line {
+        a: v(2.0, 2.0),
+        b: v(3.0, 2.0),
+    };
+    plate.holes.push(hole);
+    let error = planar_regions_boolean(&[plate], &[], BooleanOp::Union, 1e-7).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "planar profile refused: loop 2 does not close after segment 1. Join the adjacent ends."
+    );
+}
+
+#[test]
 fn a_prism_section_does_not_depend_on_the_query_frame_origin() {
     all_fixes();
     let body = make_cylinder([50.0, 50.0, -3.0], 5.0, 6.0).unwrap();

@@ -3714,3 +3714,189 @@ fn mounting_plate_dialog_requires_a_face_and_whole_hole_count() {
     plate.count = "4.5".into();
     assert!(apply_commands(&app, &dialog).unwrap_err().contains("whole number"));
 }
+
+/// A ladder of fourteen 300 mm lines along Y on XY, 60 mm apart, framed with the tube, and the
+/// Frame Member open for editing, its preview done; seen from straight above, and the Path's
+/// fourteen picks.
+fn ladder() -> (crate::scenario::Harness, Vec<Sel>) {
+    let mut h = tall_harness();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Ladder"})).unwrap();
+    for i in 0..14 {
+        h.app.run("sketch.line", json!({"points": [[60 * i, 0], [60 * i, 300]]})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("frame.member", json!({"sketch": "Ladder", "profile": tube()})).unwrap();
+    let f = h.app.session.doc.features.last().unwrap().id;
+    h.app.cam = solidcraft_viewport::Camera {
+        target: Vec3::new(390.0, 150.0, 0.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 1600.0,
+        fov: 0.0,
+        up: Default::default(),
+        ..h.app.cam
+    };
+    h.app.edit_feature(f);
+    h.frames_after_preview(30);
+    let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
+    assert_eq!(items.len(), 14, "{items:?}");
+    (h, items)
+}
+
+/// The body the preview built for the line `item` picks, with its mesh.
+fn member_of(h: &crate::scenario::Harness, item: &Sel) -> (String, std::sync::Arc<solidcraft_engine::geom::Mesh>) {
+    let line = line_id(Some(item)).unwrap();
+    let (_, body, mesh) = h.app.preview.members.iter().find(|(id, ..)| id == line).unwrap_or_else(|| panic!("{:?}", h.app.preview.members));
+    (body.clone(), mesh.clone())
+}
+
+/// The lit triangles: the Path's sketch lines are picked, so the highlight is drawn as projected
+/// sketch feedback, in the scene's own triangles.
+fn opaque(h: &crate::scenario::Harness) -> usize {
+    crate::viewport::build_highlight(&h.app).tris.len()
+}
+
+/// Hovering a Path row lights its line's member in the view, as the preview built it: the row's
+/// hover lights the tube, not only the sketch line under it.
+#[test]
+fn hovering_a_path_row_lights_its_member() {
+    let (mut h, items) = ladder();
+    let (body, _) = member_of(&h, &items[3]);
+    let unlit = opaque(&h);
+    h.app.dialog.as_mut().unwrap().list_hover = Some((0, items[3].clone()));
+    assert_eq!(super::hovered_members(&h.app), [body.as_str()]);
+    let lit = opaque(&h);
+    assert!(lit > unlit, "the hovered row's member lights: {lit} > {unlit}");
+    h.app.preview.members.retain(|(_, b, _)| *b != body);
+    assert!(opaque(&h) < lit, "what lit is the member's mesh");
+}
+
+/// The pointer over a member in the view lights its Path row, the list scrolled to show it: the
+/// last of fourteen, below the ten rows in view. The member lights as the row's hover lights it.
+#[test]
+fn a_member_under_the_pointer_lights_and_reveals_its_row() {
+    let (mut h, items) = ladder();
+    h.step(&json!({"click": {"handle": "dialog:list_toggle:Path"}})).unwrap();
+    h.frames(2);
+    let (body, mesh) = member_of(&h, &items[13]);
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center();
+    h.step(&json!({"move": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().view_hover, Some((0, items[13].clone())));
+    assert_eq!(h.app.viewport.hover_preview_body.as_deref(), Some(body.as_str()));
+    let row = crate::scenario::rect_of("dialog:lit:Path:13").expect("its row is lit");
+    let view = crate::scenario::rect_of("dialog:list_view:Path").expect("the list's view");
+    assert!(row.top() >= view.top() - 0.5 && row.bottom() <= view.bottom() + 0.5, "scrolled into view: {row:?} in {view:?}");
+    let lit = opaque(&h);
+    h.app.preview.members.retain(|(_, b, _)| *b != body);
+    assert!(opaque(&h) < lit, "the member under the pointer is lit");
+}
+
+/// A plain click on a picked member keeps it picked and marks its Path row, the list opened and
+/// scrolled to it, until the pointer is on another row or item; Ctrl+click takes it out.
+#[test]
+fn a_click_on_a_picked_member_marks_its_row_and_ctrl_click_takes_it_out() {
+    let (mut h, items) = ladder();
+    let (_, mesh) = member_of(&h, &items[13]);
+    // Off the line's middle, where a click would take its midpoint.
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center() - Vec3::new(0.0, 70.0, 0.0);
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), items.as_slice(), "still picked");
+    assert_eq!(d.marked, Some((0, items[13].clone())));
+    let row = crate::scenario::rect_of("dialog:lit:Path:13").expect("its row is marked");
+    let view = crate::scenario::rect_of("dialog:list_view:Path").expect("the list is open");
+    assert!(row.top() >= view.top() - 0.5 && row.bottom() <= view.bottom() + 0.5, "scrolled into view: {row:?} in {view:?}");
+    // Off the ladder the row stays marked.
+    h.step(&json!({"move": {"world": [390.0, 450.0, 0.0]}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dialog:lit:Path:13").is_some(), "marked until another row or item is under the pointer");
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "ctrl": true})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), &items[..13], "Ctrl+click takes it out");
+}
+
+/// The box's top diagonal from (0, 0) to (600, 400), as a pair.
+fn diagonal_pair() -> Value {
+    json!({"a": vertex(0., 0., 400.), "b": vertex(600., 400., 400.)})
+}
+
+/// Tubes between the points of `pairs` on the box's top, their Frame Member open for editing and
+/// seen from straight above; its Path's points, and a point over the [`diagonal_pair`] tube's body
+/// off its centreline (a click there is on the body, not on the centreline Remove Tube picks).
+fn pair_tubes(pairs: Value) -> (crate::scenario::Harness, Vec<Sel>, Vec3) {
+    let mut h = tall_harness();
+    for (id, p) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [600, 400]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 400, "name": "Box", "body_name": "Box"})),
+        ("frame.member", json!({"profile": tube(), "pairs": pairs})),
+    ] {
+        h.app.run(id, p).unwrap();
+    }
+    let f = h.app.session.doc.features.last().unwrap().id;
+    h.app.cam = solidcraft_viewport::Camera {
+        target: Vec3::new(300.0, 200.0, 400.0),
+        yaw: 0.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        roll: 0.0,
+        distance: 500.0,
+        fov: 0.0,
+        up: Default::default(),
+        ..h.app.cam
+    };
+    h.app.edit_feature(f);
+    h.frames_after_preview(30);
+    let items = path(h.app.dialog.as_ref().unwrap()).to_vec();
+    assert!(h.app.preview.members.iter().any(|(id, ..)| id == "pair1"), "{:?}", h.app.preview.members);
+    // 12 mm across the diagonal from its middle.
+    (h, items, Vec3::new(300.0 - 6.66, 200.0 + 9.98, 400.0))
+}
+
+/// A click on a picked point-to-point tube's body stands for its whole row: a plain click marks
+/// the row and adds no point, Shift+click (a toggle by default) takes the row out; with Corner
+/// Overrides active the click offers it nothing.
+#[test]
+fn a_click_on_a_pair_tube_marks_its_row_and_shift_click_takes_it_out() {
+    let (mut h, items, at) = pair_tubes(json!([diagonal_pair()]));
+    assert_eq!(items.len(), 2, "{items:?}");
+    let click = |h: &mut crate::scenario::Harness, chord: Option<&str>| {
+        let mut step = json!({"click": {"world": [at.x, at.y, at.z]}});
+        if let Some(key) = chord {
+            step[key] = json!(true);
+        }
+        h.step(&step).unwrap();
+        h.frames(3);
+    };
+    h.app.dialog.as_mut().unwrap().active = 2;
+    click(&mut h, None);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!((path(d), d.inputs[2].items.len(), d.marked.clone()), (items.as_slice(), 0, None), "Corner Overrides is offered nothing");
+    h.app.dialog.as_mut().unwrap().active = 0;
+    click(&mut h, None);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(path(d), items.as_slice(), "no point is added");
+    assert_eq!(d.error, None, "nothing waits for a second point");
+    assert_eq!(d.marked, Some((0, items[0].clone())), "the tube's row is marked");
+    assert!(crate::scenario::rect_of("dialog:lit:Path:0").is_some(), "and lit");
+    click(&mut h, Some("shift"));
+    assert!(path(h.app.dialog.as_ref().unwrap()).is_empty(), "Shift+click takes the tube's row out");
+}
+
+/// Two tubes from one point, the second along the box's top diagonal: Shift+click on the second's
+/// body takes out its own row, not the first, which starts at the same point.
+#[test]
+fn shift_click_on_the_second_of_two_tubes_from_one_point_takes_out_that_tube() {
+    let edge = json!({"a": vertex(0., 0., 400.), "b": vertex(600., 0., 400.)});
+    let (mut h, items, at) = pair_tubes(json!([edge, diagonal_pair()]));
+    assert_eq!(items, [corner(0., 0., 400.), corner(600., 0., 400.), corner(0., 0., 400.), corner(600., 400., 400.)]);
+    h.step(&json!({"move": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}, "shift": true})).unwrap();
+    h.frames(3);
+    assert_eq!(path(h.app.dialog.as_ref().unwrap()), &items[..2], "the first tube stays");
+}

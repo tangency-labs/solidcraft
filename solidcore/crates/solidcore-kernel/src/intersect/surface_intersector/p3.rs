@@ -1525,8 +1525,11 @@ impl SurfaceIntersector<'_> {
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
-        // previous point)
+        // previous point). Reset `point_type` to `Unknown` before evaluating a freshly
+        // refined point so a reused `next` slot cannot inherit a stale `Singularity`
+        // flag (and frozen tangent) from an earlier trial step.
         let mut next_tsp = self.point(next)?.clone();
+        next_tsp.point_type = IntersectionPointType::Unknown;
         let r =
             self.compute_point_values(k, next_uvs, &mut next_tsp, Some(&prev_tsp), Some(step_size));
         *self.point_mut(next)? = next_tsp.clone();

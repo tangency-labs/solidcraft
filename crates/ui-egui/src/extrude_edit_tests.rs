@@ -197,7 +197,11 @@ fn a_history_step_cancels_the_editor_and_steps_from_the_design_marker() {
 #[test]
 fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
     use std::io::{Read as _, Write as _};
-    let built = make(json!({}));
+    let mut built = make(json!({}));
+    // The window leaves the SMLib checks of the last features running beside it, and a model is
+    // kept only once they have passed (`Model::saved_now`): a few frames end before them on a
+    // loaded machine, so wait for them.
+    built.app.session.settle_feature_checks(true);
     let s = &built.app.session;
     let saved = s.model.saved(&s.doc).unwrap();
     let bytes =

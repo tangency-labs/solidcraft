@@ -1117,6 +1117,38 @@ fn a_circle_passing_near_a_spheres_poles_gets_a_trim_curve_on_the_circle() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// tangency-labs/solidcraft#30139: a sphere of radius 37999.99998 less the torus about z
+/// with radii 30000 and 8000, both at the origin. The torus's outer equator, at 38000,
+/// comes 2e-5 out through the sphere all round. Dropping the boolean's curves onto the
+/// sphere, `span_proved_off` failed every span under the accuracy test's 1/8000 floor down
+/// to about 1e-8 of the curve, and the walk crept on 4e-9 of the curve a span: about
+/// 2e8 spans, hours, ended only by a cancel. A trace now adds at most as many spans under
+/// the floor as the floor's own count, and the difference answers (a refusal, as with a
+/// gap of 3e-5) within about 1e5 polls of the kernel's token, where the unbounded walk
+/// polled past 4e5 within a minute. A gap of 5e-5 still builds.
+#[test]
+fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
+    use solidcore::error::SolidError;
+    use solidcore::kernel::CancelToken;
+    const POLLS: u64 = 400_000;
+    for (radius, builds) in [(37_999.999_98, false), (37_999.999_95, true)] {
+        let mut k = Kernel::default();
+        let token = CancelToken::after_polls(POLLS);
+        k.set_cancel_token(token.clone());
+        let a = api::create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), radius).unwrap();
+        let b = api::create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 30_000.0, 8_000.0).unwrap();
+        let result = boolean_difference(&mut k, a, b);
+        let polls = token.polls();
+        assert!(
+            !matches!(result, Err(SolidError::Cancelled { .. })),
+            "radius {radius}: still running after {polls:?} polls"
+        );
+        if builds {
+            assert!(result.is_ok(), "radius {radius}: {:?}", result.err());
+        }
+    }
+}
+
 /// `ub175` of the golden unit `boolean.api_brep`: a sphere of radius 6.8e-4 and a box whose
 /// edge along y runs 1.5e-4 inside it, 4.2e-6 deep, across the sphere's seam. Three points
 /// lie on the seam there: where the box edge meets it, where the circle of the box's

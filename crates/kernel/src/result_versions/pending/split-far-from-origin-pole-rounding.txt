@@ -1,0 +1,1 @@
+split: account for rational pole coordinate rounding in Surface::find_singularities so splits crossing rational poles far from the origin see exact poles (#29999)

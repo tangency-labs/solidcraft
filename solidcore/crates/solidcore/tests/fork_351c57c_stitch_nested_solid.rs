@@ -20,8 +20,8 @@ use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::Vec3;
 use solidcore::heal::stitch::p2::stitch_into_solid;
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
-use solidcore::math::{Point2, Point3, PI};
-use solidcore::primitive::api_primitives::create_cylinder;
+use solidcore::math::{det, Point2, Point3, PI};
+use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::face::p1::calculate_shell_bounding_box;
 use solidcore::surface::plane::Plane;
 use solidcore::surface::surface::Surface;
@@ -164,4 +164,42 @@ fn a_round_on_a_solid_with_a_cavity_keeps_the_outer_shell_first() {
     let want = PI * 100.0 * 25.0 - PI * 4.0 - 2.0 * PI * (10.0 - inset) * (1.0 - PI / 4.0) * r * r;
     let v = volume(&k, &mut b);
     assert!((v - want).abs() <= 1e-6 * want, "volume {v}, want {want}");
+}
+
+/// A closed hollow cylinder (R20 x 60, wall 2.4) with a notch in its top rim as deep as the
+/// wall, so the notch's flat side touches the hollow along a line, rounded or chamfered on a
+/// rim (tangency-labs/solidcraft#29713). The blend takes a few mm^3 off and the hollow stays
+/// a hollow; it came back inside out, adding the hollow's volume instead.
+#[test]
+fn a_rim_blend_beside_a_notch_touching_the_hollow_keeps_its_volume() {
+    for z in [60.0, 0.0] {
+        let mut k = Kernel::default();
+        let origin = |z: f64| Point3::new(0.0, 0.0, z);
+        let body = create_cylinder(&mut k, origin(0.0), 20.0, 60.0).unwrap();
+        let hollow = create_cylinder(&mut k, origin(2.4), 17.6, 55.2).unwrap();
+        let body = boolean_difference(&mut k, body, hollow).unwrap();
+        let corner = Point3::new(-2.4, 17.6, 40.0);
+        let notch = create_box(&mut k, corner, 4.8, 4.8, 20.0).unwrap();
+        let mut b = boolean_difference(&mut k, body, notch).unwrap();
+        let before = volume(&k, &mut b);
+        let rim: Vec<_> = b
+            .edges()
+            .ids()
+            .filter(|&e| {
+                let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                [s, t].iter().all(|v| {
+                    let p = vertex::point(&b, v.unwrap()).unwrap();
+                    (p.z - z).abs() < 1e-9 && (det::hypot(p.x, p.y) - 20.0).abs() < 1e-9
+                })
+            })
+            .collect();
+        assert!(!rim.is_empty(), "no rim edge at z = {z}");
+        fillet_edges(&mut k, &mut b, &rim, 0.28, 1, 1, 1.0).unwrap();
+        let after = volume(&k, &mut b);
+        // at most (1 - pi/4) r^2 * 2 pi 20, about 2.1
+        assert!(
+            after < before && after > before - 2.2,
+            "z = {z}: {after} from {before}"
+        );
+    }
 }

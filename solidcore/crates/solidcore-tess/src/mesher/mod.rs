@@ -48,6 +48,7 @@ pub(crate) mod cdt;
 pub(crate) mod collar;
 pub(crate) mod coons;
 pub(crate) mod cutgrid;
+pub(crate) mod division;
 pub(crate) mod edges;
 pub(crate) mod grid;
 pub(crate) mod guided;
@@ -149,6 +150,19 @@ pub(crate) struct Shape<'a> {
     pub(crate) size_at: Option<size::SizeAt<'a>>,
     /// Whether the face's shaping may split its boundary sides.
     pub(crate) sides: Sides,
+    /// How a face on a plane is meshed ([`crate::PlanarFaces`]).
+    pub(crate) planar: Planar,
+}
+
+/// How the mesh path meshes a face that lies on a plane.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Planar {
+    /// As every face: seeds a side apart, refinement and shaping to the smallest angle.
+    Shaped,
+    /// As the display does (#24520): any triangulation of a flat face's boundary is exact, so it
+    /// takes no size, no interior points and no shaping, and an edge between two flat faces no
+    /// node past its ends. A curved neighbour still sets the nodes of the edges it shares.
+    Compact,
 }
 
 /// Whether the mesh path's shaping of a face may split its boundary sides ([`cdt::mesh`]).
@@ -827,10 +841,19 @@ pub(crate) fn prepare(
         Purpose::Display => (sizes, None),
         Purpose::Mesh(shape) => {
             let side = shape.side.unwrap_or(rules.max_len);
+            // A flat face asks for no size (infinite): compact, a face on a plane keeps none, as
+            // only a plane is meshed from its boundary alone. A flat spline face is shaped as
+            // every curved face is, so it takes the side as they do.
+            let flat_kept = |h: f64, s: &EvalSurface| {
+                shape.planar == Planar::Compact
+                    && h.is_infinite()
+                    && matches!(s, EvalSurface::Plane { .. })
+            };
             (
                 sizes
                     .into_iter()
-                    .map(|(h, speed)| (h.min(side), speed))
+                    .zip(&evals)
+                    .map(|((h, speed), s)| (if flat_kept(h, s) { h } else { h.min(side) }, speed))
                     .collect(),
                 shape.size_at,
             )
@@ -3113,6 +3136,9 @@ fn plan_face(
     // Ruppert refinement.
     let planar = matches!(**s, EvalSurface::Plane { .. });
     let bare = planar && h.is_infinite();
+    // A compact face is its boundary's constrained Delaunay alone: no seeds, no refinement and
+    // no shaping, the flat fill's included.
+    let compact = matches!(purpose, Purpose::Mesh(shape) if planar && shape.planar == Planar::Compact);
     let polys: Vec<&[[f64; 2]]> = ranges.iter().filter_map(|r| uvs.get(r.clone())).collect();
     let step = [h / speed[0], h / speed[1]];
     let delaunay = || {
@@ -3138,7 +3164,7 @@ fn plan_face(
             refine: if bare { None } else { Some((sag, MAX_REFINE)) },
             shape: !matches!(**s, EvalSurface::Plane { .. }),
             lenient: lenient == Lenient::Yes,
-            flat: (bare && lenient == Lenient::No).then(|| cdt::Flat {
+            flat: (bare && !compact && lenient == Lenient::No).then(|| cdt::Flat {
                 min_angle: FLAT_MIN_ANGLE_DEG,
                 max_points: uvs.len(),
                 min_area: cdt::smallest_area(tol),
@@ -3151,7 +3177,9 @@ fn plan_face(
     // The lenient fill is the constrained Delaunay alone: the caller names the face in the stats.
     // What limited the mesh path's shaping of the face, where it was shaped.
     let mut unshaped: Option<Vec<crate::ShapeLimit>> = None;
-    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose {
+    let (extra, triangles) = if let Purpose::Mesh(shape) = purpose
+        && !compact
+    {
         // The mesh path: every face, planar ones too, by constrained Delaunay with seeds a side
         // apart in 3D, refined for sag and side length, then shaped by its triangles in 3D.
         if planar {
@@ -3388,15 +3416,11 @@ fn plan_face(
     } else if lenient == Lenient::Yes {
         delaunay()?
     } else {
-        let mut us = uv::divide(s, 0, bbox[0], bbox[1], rules, h, MAX_LINES);
-        let mut vs = uv::divide(s, 1, bbox[1], bbox[0], rules, h, MAX_LINES);
-        let asked = [us.len(), vs.len()];
-        grid::thin(&mut us, &mut vs, grid::MAX_FACE_GRID);
-        if [us.len(), vs.len()] != asked {
-            caps.push(crate::Cap::GridThinned {
-                asked,
-                kept: [us.len(), vs.len()],
-            });
+        // The face's grid lines, divided only as far as a layout reads them. The bound that thins
+        // them is named whether one does or not; a plane's boundary alone has none to name.
+        let mut division = division::Division::new(s, bbox, rules, h);
+        if !bare && let Some(cap) = division.thin(&uvs) {
+            caps.push(cap);
         }
         let structured = match (
             ranges.len(),
@@ -3409,7 +3433,7 @@ fn plan_face(
             (1, Some(q)) => {
                 // Interior lines: the boundary's own where opposite sides agree (refined where the
                 // surface turns more between them inside the face), else the division.
-                let lines = |d: usize, div: &Vec<f64>| {
+                let lines = |d: usize| {
                     let (Some(&(b0, b1)), Some(&across)) = (bbox.get(d), bbox.get(1 - d)) else {
                         return Vec::new();
                     };
@@ -3426,10 +3450,10 @@ fn plan_face(
                                 .collect();
                             inner(uv::refine(s, d, &ends, across, rules, h, MAX_LINES))
                         }
-                        None => inner(div.clone()),
+                        None => inner(division.lines(d).to_vec()),
                     }
                 };
-                let (lu, lv) = (lines(0, &us), lines(1, &vs));
+                let (lu, lv) = (lines(0), lines(1));
                 let strip = match (lu.is_empty(), lv.is_empty()) {
                     (false, true) => grid::strip(&uvs, &q, 0),
                     (true, false) => grid::strip(&uvs, &q, 1),
@@ -3488,11 +3512,13 @@ fn plan_face(
                     rules,
                     h,
                     speed,
-                    us: &us,
-                    vs: &vs,
+                    division: &division,
                 };
                 let room = cdt::has_room(bbox, step, &polys, speed);
-                let strip = !planar && (us.len() <= 2 || vs.len() <= 2) && !room;
+                let strip = !seamed
+                    && !planar
+                    && !room
+                    && (division.lines(0).len() <= 2 || division.lines(1).len() <= 2);
                 let trimmed = if seamed || strip {
                     None
                 } else if planar {
@@ -3504,7 +3530,8 @@ fn plan_face(
                 } else {
                     room.then(|| plan_pieces(&face)).flatten().or_else(|| {
                         let traces = motorcycle::traces(&uvs, &ranges, speed, 0.25 * h);
-                        cutgrid::cut_grid(&uvs, &ranges, &us, &vs, &traces, speed)
+                        let (us, vs) = (division.lines(0), division.lines(1));
+                        cutgrid::cut_grid(&uvs, &ranges, us, vs, &traces, speed)
                     })
                 };
                 match trimmed {
@@ -3633,8 +3660,7 @@ struct Region<'a> {
     rules: &'a size::Rules,
     h: f64,
     speed: [f64; 2],
-    us: &'a [f64],
-    vs: &'a [f64],
+    division: &'a division::Division<'a>,
 }
 
 /// A trimmed face cut into patches (squares round its holes or a butterfly in a round face,
@@ -3655,8 +3681,8 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
         gaps.sort_by(f64::total_cmp);
         gaps.get(gaps.len() / 2).copied().unwrap_or(f64::INFINITY)
     };
-    let seed = median_gap(f.us, f.speed[0])
-        .min(median_gap(f.vs, f.speed[1]))
+    let seed = median_gap(f.division.lines(0), f.speed[0])
+        .min(median_gap(f.division.lines(1), f.speed[1]))
         .min(f.h);
     let segments = collar::segments(
         f.uvs,
@@ -3803,8 +3829,8 @@ fn plan_pieces(f: &Region) -> Option<(Vec<[f64; 2]>, Vec<[u32; 3]>)> {
                 cutgrid::cut_grid(
                     &luv,
                     &ranges,
-                    &clip(f.us, bbox[0]),
-                    &clip(f.vs, bbox[1]),
+                    &clip(f.division.lines(0), bbox[0]),
+                    &clip(f.division.lines(1), bbox[1]),
                     &[],
                     f.speed,
                 )

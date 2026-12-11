@@ -2973,6 +2973,29 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
+/// found again, so OK never fills a cell of the tools as they were.
+#[test]
+fn boundary_fill_finds_the_cells_again_when_the_tools_change() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new"}}
+    ]));
+    let mut d = start(&mut app, vec![], "solid.boundary_fill");
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    let count = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::BoundaryFill { cells, .. }) => cells.len(),
+        _ => panic!("open"),
+    };
+    assert_eq!(count(&app), 3);
+    app.run("solid.move", json!({"bodies": ["Body2"], "translate": [100, 0, 0]})).unwrap();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    assert_eq!(count(&app), 2, "apart, the tools make two cells: no overlap is left to fill");
+}
+
 #[test]
 fn align_snaps_to_centres_and_edge_middles() {
     let mut app = boxed();
@@ -7352,6 +7375,46 @@ fn shell_lists_the_faces_its_chip_counts() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![back]);
     assert!(h.widget("1 selected").is_some());
+}
+
+/// The list of picked items shows ten rows before it scrolls, in every dialog (it is the one
+/// pick list): Fillet's ten edges are all in view, and of twelve the last two are below.
+#[test]
+fn the_picked_list_shows_ten_rows_before_it_scrolls() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.frames(2);
+    let mids = [
+        [20., 0., 0.],
+        [20., 30., 0.],
+        [20., 0., 20.],
+        [20., 30., 20.],
+        [0., 15., 0.],
+        [40., 15., 0.],
+        [0., 15., 20.],
+        [40., 15., 20.],
+        [0., 0., 10.],
+        [40., 0., 10.],
+        [0., 30., 10.],
+        [40., 30., 10.],
+    ];
+    let edges: Vec<Sel> = mids.iter().map(|&[x, y, z]| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, z)).unwrap()).collect();
+    for n in [10, 12] {
+        h.app.dialog = None;
+        h.frames(2);
+        h.app.session.selection = edges[..n].to_vec();
+        h.app.start("solid.fillet");
+        h.frames(3);
+        let label = open_list(&mut h, 0);
+        let view = crate::scenario::rect_of(&format!("dialog:list_view:{label}")).expect("the list's view");
+        let shown = (0..n)
+            .filter_map(|i| crate::scenario::rect_of(&format!("dialog:list:{label}:{i}")))
+            .filter(|r| r.top() >= view.top() - 0.5 && r.bottom() <= view.bottom() + 0.5)
+            .count();
+        assert_eq!(shown, 10, "{n} picks: rows wholly in view");
+    }
 }
 
 /// A selected point and circle go to Coincident from the toolbar at once, as before the quick

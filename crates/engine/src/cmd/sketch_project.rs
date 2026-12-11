@@ -664,8 +664,9 @@ fn state_for_sketch_scoped<'a>(
 /// name, component, occurrence path and frame.
 pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>;
 
-/// Sketch links and combine tools keep a further placement's body by the name the world gives it
-/// (`Block (Part:2)`, #9957), which a rename of the body or of its component changes: each link naming one of
+/// Sketch links and 3D constraints' faces, combine tools and Split Body's other surface bodies keep a
+/// further placement's body by the name the world gives it (`Block (Part:2)`, #9957), which a rename
+/// of the body or of its component changes: each reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
@@ -734,9 +735,17 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                         changed = true;
                     }
                 }
+                // So do the model faces its 3D constraints hold points to (#9957).
+                for constraint in &mut sketch.wire_constraints {
+                    if let Some(solidcraft_sketch::PlaneOf::Model(plane)) = constraint.kind.plane_mut()
+                        && rename_link_body(&mut plane.source, renames)
+                    {
+                        changed = true;
+                    }
+                }
             }
-            // So do a combine's tools (#20040).
-            FeatureKind::Combine { tools, .. } => {
+            // So do a combine's tools (#20040), and a Split Body's other surface bodies.
+            FeatureKind::Combine { tools, .. } | FeatureKind::Split { tool_bodies: tools, .. } => {
                 for tool in tools {
                     if let Some(new) = renames.get(tool.0.as_str()) {
                         tool.0.clone_from(new);

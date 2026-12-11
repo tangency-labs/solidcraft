@@ -212,6 +212,8 @@ pub enum Asm {
         shown: Vec<Mesh>,
         /// The picks the result is for.
         of: Vec<Sel>,
+        /// The design the result is for.
+        design: std::sync::Weak<solidcraft_engine::doc::Document>,
         /// The diameter, length and flip the result, or the check under way, is for.
         asked: (String, String, bool),
         check: Option<Check>,
@@ -548,6 +550,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 result: None,
                 shown: Vec::new(),
                 of: Vec::new(),
+                design: std::sync::Weak::new(),
                 asked: Default::default(),
                 check: None,
             },
@@ -2433,7 +2436,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
             }
         }
-        Asm::SocketReach { diameter, length, flip, result, shown, of, asked, check } => {
+        Asm::SocketReach { diameter, length, flip, result, shown, of, design, asked, check } => {
             let picked: Vec<Sel> = inputs.iter().flat_map(|i| i.items.clone()).collect();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2444,7 +2447,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // Shown unless the design changed meanwhile, as Interference's.
                     Ok(Some((r, m))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *shown, *of) = (Some(r), m, c.of);
+                            (*result, *shown, *of, *design) = (Some(r), m, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
@@ -2453,9 +2456,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             }
             enter |= host.show([Field::expr("diameter", "Diameter", diameter, ""), Field::expr("length", "Length", length, "")]);
             enter |= host.show([Field::toggle("flip", "Flip", flip)]);
-            // A result for other picks, another diameter, length or side is not this socket's:
-            // dropped with its shapes, so the dialog never shows it beside inputs it wasn't for.
-            let stale = result.is_some() && (*of != picked || *asked != (diameter.clone(), length.clone(), *flip));
+            // A result for other picks, another diameter, length or side, or a design since changed
+            // (undo, a script, an agent) is not this socket's: dropped with its shapes, so the
+            // dialog never shows it beside inputs it wasn't for.
+            let changed = !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc));
+            let stale = result.is_some() && (changed || *of != picked || *asked != (diameter.clone(), length.clone(), *flip));
             if stale {
                 (*result, *shown) = (None, Vec::new());
             }

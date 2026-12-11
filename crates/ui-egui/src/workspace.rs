@@ -695,8 +695,16 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
 /// Offset Curve has no dialog yet to pick its face, source and distance, so a ribbon button could
-/// only fail; it goes on the ribbon with its dialog. [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "surface.offset_curve", "view.toolbar_reset_all"];
+/// only fail; it goes on the ribbon with its dialog. The bulk fit and explicit-knot spline
+/// commands also need data the Sketch tools cannot collect. [`destination`] gives none of these a place.
+pub const AGENT_ONLY: &[&str] = &[
+    "sketch.solve",
+    "sketch.move3d",
+    "sketch.spline.control_knots",
+    "sketch.spline.fit_tolerance",
+    "surface.offset_curve",
+    "view.toolbar_reset_all",
+];
 
 pub const SECTIONS: &[Section] = &[
     Section {

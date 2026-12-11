@@ -712,6 +712,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             components: pat_components,
             occurrences: _,
             join: _,
+            blend_copies_together: _,
         } => {
             if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;

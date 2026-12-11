@@ -37,7 +37,7 @@ use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
-    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_with_corner,
+    CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
 };
 use solidcore::sweep::api_surfaces::create_skin_primitive;
 use solidcore::topology::brep::p1 as brep_p1;
@@ -301,7 +301,10 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
         if along.abs() < 1.0 - 1e-9 {
             return Ok(Err(Error::Argument));
         }
-        let height = if along > 0.0 { distance } else { -distance };
+        // The extrusion's normal is the direction, given (#29562): left to work it out from the
+        // curves, the taper extrusion snaps one within about 11.5° of ±Z to ±Z, and a profile
+        // on a plane tilted less than that rose straight up.
+        let (height, side) = if along > 0.0 { (distance, dir) } else { (-distance, -dir) };
         let angle = draft * 180.0 / PI;
         // The fork's corner rules (54148db, e8f23e0): the curvature rule continues each wall as
         // itself, the tangent rule a profile of lines and arcs as their tangent planes
@@ -312,7 +315,7 @@ fn drafted(profile: &[Profile], direction: [f64; 3], distance: f64, draft: f64, 
             DraftCorner::Tangent => OffsetCornerType::LinearExtension,
             DraftCorner::Round => OffsetCornerType::FilletCorner,
         };
-        match create_taper_extrude_with_corner(k, &refs, height, angle, if cap { 3 } else { 0 }, rule) {
+        match create_taper_extrude_along(k, &refs, side, height, angle, if cap { 3 } else { 0 }, rule) {
             Ok(TaperExtrude::Solid(r)) => finish(r, cap),
             Ok(TaperExtrude::Refused(r)) => Ok(Err(refused(r))),
             Err(e) => Ok(Err(status(e))),

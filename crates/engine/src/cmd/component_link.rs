@@ -3933,6 +3933,7 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         feature.link_threads = threads;
         changed = true;
     }
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (name, slot) in &body_slots {
         let slot = *slot;
         let Some(source) = sources.get(slot) else { continue };
@@ -3961,7 +3962,9 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
             next.material = material;
         }
         if s.doc.appearances.bodies.get(name) == old.and_then(|old| old.appearance.as_ref()) {
-            changed |= s.doc.appearances.bodies.get(name) != source.appearance.as_ref();
+            let previous_look = s.doc.appearances.bodies.get(name).cloned();
+            let look_changed = previous_look.as_ref() != source.appearance.as_ref();
+            changed |= look_changed;
             match &source.appearance {
                 Some(look) if s.doc.appearances.bodies.get(name) != Some(look) => {
                     s.doc_mut().appearances.bodies.insert(name.clone(), look.clone());
@@ -3971,6 +3974,9 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
                 }
                 _ => {}
             }
+            if look_changed {
+                appearance_changes.push((name.clone(), previous_look));
+            }
             next.appearance.clone_from(&source.appearance);
         }
         let (faces, face_changed) = inherit_faces(s, name, source, old);
@@ -3979,6 +3985,11 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(n, old)| (n.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     changed |= inherit_body_groups(s, component, &body_slots, sources, &link.inherited, &mut inherited)?;
     if s.doc.links.get(&component).is_some_and(|l| l.inherited != inherited)

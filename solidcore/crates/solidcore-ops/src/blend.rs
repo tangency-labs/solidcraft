@@ -75,6 +75,8 @@ use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
 use solidcore::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::blend::fit_search::candidate_under;
+use solidcore::blend::pinched_wall::{plan as pinched_wall_plan, PinchedWall};
 use solidcore::blend::round_room::rounds_cross;
 use solidcore::blend::seam_pieces::{chain_off_short_seam_pieces, short_seam_piece_faces};
 use solidcore::blend::touching_faces::{plan as touching_plan, round_face, TouchingRound};
@@ -592,6 +594,8 @@ pub enum Refusal {
         face: Option<[f64; 3]>,
         /// Why there is no room.
         why: Option<RoomReason>,
+        /// [`Error::TooLarge::below`].
+        below: Option<f64>,
     },
     /// [`Error::SetbackTooShort`].
     SetbackTooShort {
@@ -627,6 +631,7 @@ impl From<Refusal> for Error {
                 at,
                 face,
                 why,
+                below,
             } => Error::TooLarge {
                 size,
                 kind,
@@ -634,6 +639,7 @@ impl From<Refusal> for Error {
                 face,
                 why,
                 builds: false,
+                below,
             },
             Refusal::SetbackTooShort {
                 vertex,
@@ -677,6 +683,7 @@ impl SessionRefusal {
                     kind,
                     face,
                     why,
+                    below,
                     ..
                 },
                 Some(edge),
@@ -686,6 +693,7 @@ impl SessionRefusal {
                 at: edge_point(k, b, edge)?,
                 face,
                 why,
+                below,
             },
             (r, _) => r,
         })
@@ -781,12 +789,18 @@ fn session_refusal_in(
             let why = reason.and_then(room_reason);
             let site = s.error_site();
             let face = site.face.and(site.at).map(|p| [p.x, p.y, p.z]);
+            // the open bound of the fit the session noted, which is not always the fit a
+            // typed refusal carries
+            let below = s
+                .fit_open_limit()
+                .filter(|_| s.fit_size().is_some_and(|noted| noted.size == fit.size));
             let refusal = Refusal::TooLarge {
                 size: fit.size,
                 kind,
                 at: None,
                 face,
                 why,
+                below,
             };
             return Ok(SessionRefusal {
                 refusal: chamfer_sized(s, call.chamfer, fit.edge, refusal),
@@ -1041,12 +1055,14 @@ fn chamfer_sized(
     e: Refusal,
 ) -> Refusal {
     match e {
+        // (the bound is the offset's, not the distance's: not carried)
         Refusal::TooLarge {
             size,
             kind: FitKind::Radius,
             at,
             face,
             why,
+            below: _,
         } if chamfer => {
             let fit = KernelFitSize {
                 size,
@@ -1060,6 +1076,7 @@ fn chamfer_sized(
                     at,
                     face,
                     why,
+                    below: None,
                 },
                 None => Refusal::NoRoom,
             }
@@ -1077,6 +1094,7 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
         face,
         why,
         builds,
+        below,
         ..
     } = e
     else {
@@ -1092,6 +1110,7 @@ pub fn sized_on(k: &Kernel, b: &Brep, edge: Option<EdgeId>, e: Error) -> solidco
         face,
         why,
         builds,
+        below,
     })
 }
 
@@ -1813,6 +1832,7 @@ fn separated_end_passes(
                 face: None,
                 why: Some(RoomReason::RailLeavesFace),
                 builds: false,
+                below: None,
             })));
         }
         Ok(SeparateEndPlan::Ends(groups)) => groups,
@@ -2882,6 +2902,7 @@ fn blend_impl(
             face: None,
             why: Some(RoomReason::CornerNotBuilt),
             builds: false,
+            below: None,
         }),
         made => made,
     };
@@ -2912,17 +2933,19 @@ fn blend_impl(
         face,
         why,
         builds: false,
+        below,
     }) = made
     else {
         return made;
     };
-    let refused = || Error::TooLarge {
-        size: estimate,
+    let too_large = |size: f64, builds: bool| Error::TooLarge {
+        size,
         kind: fit,
         at,
         face,
         why,
-        builds: false,
+        builds,
+        below,
     };
     // one size for every edge, and a size the blend's own size is (a two-sided chamfer's scale,
     // a bead's leg, are not)
@@ -2937,55 +2960,56 @@ fn blend_impl(
             | (Blend::Chamfer, FitKind::Distance)
     );
     let Some(asked) = asked.filter(|_| sized && !estimated_sizes()) else {
-        return Err(refused());
+        return Err(too_large(estimate, false));
     };
     // The kernel's estimate, built once at the rigor of the blend asked (its contract): named
     // where it builds, else no size at all. One blend more for a refusal, never a search.
     if !(estimate.is_finite() && estimate > 0.0 && estimate < asked) {
-        return Err(refused());
+        return Err(too_large(estimate, false));
     }
-    // on a copy: a blend that builds changes the body it is given
-    let copied = match order {
-        Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
-        None => body.copy().map(|c| (c, None)),
-    };
-    let Ok((copy, mapped)) = copied else {
-        // a copy the kernel could not make: the refusal as the kernel gave it
-        return Err(refused());
-    };
-    let each = vec![estimate; sizes.len()];
-    match blend_impl_in(
-        &copy,
-        mapped.as_ref(),
-        kind,
-        edges,
-        &each,
-        edge_turns,
-        setbacks,
-        corners,
-        options,
-        InTurn::No,
-    ) {
-        Ok(_) => Err(Error::TooLarge {
-            size: estimate,
-            kind: fit,
-            at,
-            face,
-            why,
-            builds: true,
-        }),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        // the estimate does not build: the refusal keeps where and why, and names no size
-        // (0) rather than one not shown to build
-        Err(_) => Err(Error::TooLarge {
-            size: 0.0,
-            kind: fit,
-            at,
-            face,
-            why,
-            builds: false,
-        }),
+    // (not upstream, #27832) The estimate is the kernel's open bound less its fit margin (0.01
+    // at the default tolerance), and a caller that reduces the size to fit searches the sizes of
+    // three significant digits of the size asked ([`largest_that_fits`]), which lie closer than
+    // that margin: it starts from the estimate and climbs past it, so the refusal named
+    // 0.994347 (the bound 1.004347 less 0.01) where the reduced round was then built at 1.004.
+    // Where the refusal carries the bound, the size built first is the search's own next under
+    // it, the size that search ends on where every size under the bound builds; the estimate is
+    // built only where that one is not. Two blends more for a refusal at most, never a search.
+    let under_the_bound = below
+        .filter(|_| kind == Blend::Round && fit == FitKind::Radius)
+        .and_then(|bound| candidate_under(bound, asked, estimate));
+    for size in under_the_bound.into_iter().chain([estimate]) {
+        // on a copy: a blend that builds changes the body it is given
+        let copied = match order {
+            Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
+            None => body.copy().map(|c| (c, None)),
+        };
+        let Ok((copy, mapped)) = copied else {
+            // a copy the kernel could not make: the refusal as the kernel gave it
+            return Err(too_large(estimate, false));
+        };
+        let each = vec![size; sizes.len()];
+        match blend_impl_in(
+            &copy,
+            mapped.as_ref(),
+            kind,
+            edges,
+            &each,
+            edge_turns,
+            setbacks,
+            corners,
+            options,
+            InTurn::No,
+        ) {
+            Ok(_) => return Err(too_large(size, true)),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            // not built at this size: the next, or no size
+            Err(_) => {}
+        }
     }
+    // the estimate does not build: the refusal keeps where and why, and names no size (0)
+    // rather than one not shown to build
+    Err(too_large(0.0, false))
 }
 
 /// Not the kernel's: where one of the edges of `body` at record indices `edges` (through
@@ -3173,6 +3197,33 @@ fn blend_impl_in(
             return Ok(made);
         }
     }
+    // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
+    // that turns into a curved one: the executives would cap it with a wall in that face's
+    // plane, so it is carried on past the face first ([`blend_running_out`])
+    if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
+        match blend_running_out(
+            body,
+            order,
+            kind,
+            edges,
+            &each,
+            options.contract,
+            options.judge,
+            true,
+        ) {
+            Ok(Some(made)) => {
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
     let mut crossing = Vec::new();
     // whether a session built an Auto turn other than as the Mitre: where none did, the blend
     // with Auto's turns mitred is the one already refused, and is not built again (T-5606)
@@ -3314,6 +3365,34 @@ fn blend_impl_in(
         }
         other => other,
     };
+    let blended = match blended {
+        // (not upstream, #27832) rounds refused for a vertex no corner kind builds, where their
+        // chain passes a vertex at which its side wall has no height: the rounds either side
+        // of the vertex in turns, each ending there on the face that stands in its way
+        Err(refused @ Error::CornerUnsupported { .. })
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && !any_swept(turn, edge_turns) =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+            };
+            match pinched_wall_in_turns(body, asked, options) {
+                Ok(Some(made)) => return made,
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    return Err(e)
+                }
+                // a vertex whose plan cannot be read: the kernel's refusal stands
+                Ok(None) | Err(_) => Err(refused),
+            }
+        }
+        other => other,
+    };
     match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
@@ -3338,6 +3417,7 @@ fn blend_impl_in(
                 &each,
                 options.contract,
                 options.judge,
+                false,
             ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
@@ -3532,7 +3612,7 @@ fn crossing_in_turns(
             caps: None,
             whole: kind == Blend::Chamfer,
         };
-        if let Some((out, made)) = in_turns(body, turned, &sequence)? {
+        if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
             return Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
@@ -3821,6 +3901,147 @@ fn touching_faces_first(
     }))
 }
 
+/// (#27832) The rounds of `asked` built in two turns where their chain passes a vertex at
+/// which its side wall has no height ([`pinched_wall_plan`]): a window's side wall that a
+/// joined ring's ridge just reaches, so the wall is left in two plane parts (two faces, or one
+/// whose outline touches itself) that only touch at a point of the edge the round follows. Five edges meet there, two of them rounded, a
+/// vertex no corner kind builds, and no smaller radius fits, since the room on the wall goes
+/// to nothing at the vertex. Each side of the chain alone ends at the vertex as the End of one
+/// edge does: its rail on the wall stops where it meets the face standing in front of the wall,
+/// and that face, carried on behind the wall, closes the round. So the chain either side of
+/// the vertex is a blend of its own ([`in_turns`], the edges found again by their tags,
+/// `options` the options of both), the second on what the first left: the body with its edge
+/// rounded, less what the faces in front of the wall, carried on, keep. The turns are tried
+/// in the plan's order, then the other way round: which End builds on the body as it is
+/// depends on the faces there (on a revolved ring's cones only one order does).
+///
+/// `body` takes the result only if nothing has opened it to change since the turns' copy was
+/// taken ([`Body::take_from_unchanged`]). `None`, `body` untouched, where no vertex is planned.
+/// `Some(Err)`, `body` untouched, where one is and the turns build in neither order: the
+/// refusal of a side that is too large alone ([`Error::TooLarge`], else [`Error::NoRoom`]),
+/// else [`Error::CornerUnsupported`] naming the first planned vertex and why.
+///
+/// # Errors
+/// A turn's cancellation, and the session running out of fuel; the kernel's errors from the
+/// plan; [`Error::ChangedMeanwhile`], `body` as the other call left it, where another call
+/// changed `body` while the turns were built.
+fn pinched_wall_in_turns(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Result<Blended>>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    // the copy keeps the order: an edge's place in it is its place in the body
+    let planned = measure_body("blend_pinched_wall", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        Ok(Ok(pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)?))
+    });
+    let Some(PinchedWall { pinches, turn_of }) = planned?? else {
+        return Ok(None);
+    };
+    let Some(first) = pinches.first() else {
+        return Ok(None);
+    };
+    let turn_of: Vec<Option<usize>> = turn_of.into_iter().map(Some).collect();
+    for sequence in [[0, 1], [1, 0]] {
+        let turned = Turned {
+            places: &places,
+            turn_of: &turn_of,
+            build: TurnBuild::Blend {
+                kind: Blend::Round,
+                each,
+                edge_turns,
+                options,
+            },
+            caps: None,
+            whole: false,
+        };
+        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            return Ok(Some(Ok(Blended {
+                dropped: vec![false; edges.len()],
+                holes: Vec::new(),
+                made,
+            })));
+        }
+    }
+    // Neither order builds. Where a side alone is refused as too large, the rounds together
+    // are too (they are that side's and more): that refusal, of the two sides' the one naming
+    // the smaller size (one that names none only where neither names one), so a caller that
+    // reduces the size to fit has a size to look under.
+    let mut too_large: Option<(f64, Error)> = None;
+    let mut no_room = false;
+    for turn in [0, 1] {
+        let mine: Vec<usize> = (0..edges.len())
+            .filter(|&i| turn_of.get(i).copied().flatten() == Some(turn))
+            .collect();
+        let side = |of: &[usize]| -> Vec<usize> {
+            mine.iter().filter_map(|&i| of.get(i).copied()).collect()
+        };
+        let side_each: Vec<f64> = mine.iter().filter_map(|&i| each.get(i).copied()).collect();
+        let side_turns: Vec<EdgeTurn> = mine
+            .iter()
+            .filter_map(|&i| edge_turns.get(i).copied())
+            .collect();
+        let (copy, mapped) = match order {
+            Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m)))?,
+            None => (body.copy()?, None),
+        };
+        match blend_impl_in(
+            &copy,
+            mapped.as_ref(),
+            Blend::Round,
+            &side(edges),
+            &side_each,
+            &side_turns,
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::Yes,
+        ) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(e @ Error::TooLarge { size, .. }) => {
+                // a refusal that names no size (0) is past any that names one
+                let named = if size > 0.0 { size } else { f64::INFINITY };
+                if too_large.as_ref().is_none_or(|&(least, _)| named < least) {
+                    too_large = Some((named, e));
+                }
+            }
+            Err(Error::NoRoom) => no_room = true,
+            Ok(_) | Err(_) => {}
+        }
+    }
+    if let Some((_, refused)) = too_large {
+        return Ok(Some(Err(refused)));
+    }
+    if no_room {
+        return Ok(Some(Err(Error::NoRoom)));
+    }
+    Ok(Some(Err(Error::CornerUnsupported {
+        why: Some(
+            "the face beside the rounded edges has no height at this point (its parts either \
+             side only touch there), and the rounds either side of it, each ending there, \
+             could not be built one after the other"
+                .into(),
+        ),
+        at: Some([first.at.x, first.at.y, first.at.z]),
+    })))
+}
+
 /// Each of `edges`' place in `body`'s native edge list (a copy keeps it): the edges at those
 /// record indices through `order`, or in the body's own edge order. `None` where one is not
 /// found.
@@ -3908,7 +4129,7 @@ fn turned_over_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made))) => {
+        Ok(Some((out, made, _))) => {
             body.take_from(&out);
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
@@ -4024,7 +4245,7 @@ fn sides_turned_over_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, _))) => {
+        Ok(Some((out, ..))) => {
             body.take_from(&out);
             Ok(true)
         }
@@ -4098,10 +4319,12 @@ fn along_place(b: &Brep, e: EdgeId, i: usize) -> solidcore::Result<Option<usize>
 }
 
 /// The turns of [`crossing_in_turns`], [`turned_over_in_turns`] or
-/// [`sides_turned_over_in_turns`] in the order `sequence`, on a copy of `body`: the copy and the
+/// [`sides_turned_over_in_turns`] in the order `sequence`, on a copy of `body`: the copy, the
 /// faces the turns made (by index in its face list; none for [`TurnBuild::Sides`], whose
-/// chamfers do not report them), or `None` where an asked edge (or, for [`TurnBuild::Sides`],
-/// its first face) is not found again or a turn is refused.
+/// chamfers do not report them) and how often `body` had been opened to change when the copy
+/// was taken ([`Body::copy_counted`], for [`Body::take_from_unchanged`]), or `None` where an
+/// asked edge (or, for [`TurnBuild::Sides`], its first face) is not found again or a turn is
+/// refused.
 ///
 /// # Errors
 /// The kernel's errors from tagging and reading the copy; a turn's cancellation.
@@ -4109,7 +4332,7 @@ fn in_turns(
     body: &Body,
     turned: Turned<'_>,
     sequence: &[usize],
-) -> Result<Option<(Body, Vec<usize>)>> {
+) -> Result<Option<(Body, Vec<usize>, u64)>> {
     let Turned {
         places,
         turn_of,
@@ -4117,7 +4340,7 @@ fn in_turns(
         caps,
         whole,
     } = turned;
-    let out = body.copy()?;
+    let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
     with_body("blend_in_turns", &out, |_, b| {
         let native = b.edge_list().to_vec();
@@ -4310,7 +4533,7 @@ fn in_turns(
         }
         Ok(Ok::<_, Error>(made))
     })??;
-    Ok(Some((out, made)))
+    Ok(Some((out, made, seen)))
 }
 
 /// The points of `e`'s two vertices; `None` for an edge without both.
@@ -4415,7 +4638,7 @@ fn full_round_in_turns(
         whole: false,
     };
     match in_turns(body, turned, &[0, 1]) {
-        Ok(Some((out, made))) => {
+        Ok(Some((out, made, _))) => {
             body.take_from(&out);
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
@@ -6193,8 +6416,9 @@ fn blend_running_out(
     each: &[f64],
     contract: Contract,
     judge: Option<FinishJudge>,
+    narrow_only: bool,
 ) -> Result<Option<Vec<usize>>> {
-    use solidcore::blend::run_out::{plan, RunOutKind};
+    use solidcore::blend::run_out::{plan, plan_past_narrow_ends, RunOutKind};
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
         Blend::Round => RunOutKind::Round,
@@ -6221,7 +6445,12 @@ fn blend_running_out(
                 _ => return Ok(Ok(None)),
             }
         }
-        let Some(plans) = plan(k, b, &picked, kind, each)? else {
+        let planned = if narrow_only {
+            plan_past_narrow_ends(k, b, &picked, kind, each)?
+        } else {
+            plan(k, b, &picked, kind, each)?
+        };
+        let Some(plans) = planned else {
             return Ok(Ok(None));
         };
         let expect = blend_expect(k, b, contract)?.judged_by(judge);
@@ -7064,6 +7293,8 @@ fn chamfer_sides_impl(
                         face,
                         why,
                         builds,
+                        // (the scale's bound, not the distance's: not carried)
+                        below: _,
                     },
                 ) => Error::TooLarge {
                     size: solidcore::prism::transform::scale_value(distance, size),
@@ -7072,6 +7303,7 @@ fn chamfer_sides_impl(
                     face,
                     why,
                     builds,
+                    below: None,
                 },
                 (_, e) => e,
             };

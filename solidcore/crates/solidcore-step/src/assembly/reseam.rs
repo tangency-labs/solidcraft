@@ -91,6 +91,11 @@ pub(crate) fn gap_middle_of(spans: &[[f64; 2]], [a, b]: [f64; 2]) -> Option<f64>
 }
 
 /// Clamped `knots` and closed `lines` started at `at`: the new knots, the lines rewritten.
+/// `items` without the one at `index` (all of them when `index` is past the end).
+fn without_index<T: Copy>(items: &[T], index: usize) -> Vec<T> {
+    items.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, t)| *t).collect()
+}
+
 fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64>> {
     let n = lines.first()?.len();
     let p = knots.len().checked_sub(n)?.checked_sub(1)?;
@@ -98,6 +103,15 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         return None;
     }
     let (a, b) = (*knots.get(p)?, *knots.get(n)?);
+    // A start within rounding of an interior knot is that knot (the middle of a gap placed
+    // symmetrically about one comes out a rounding off it): raised beside it, the two leave a
+    // span with no width to speak of, which reads as one knot repeated past the degree + 1.
+    let at = knots
+        .iter()
+        .copied()
+        .filter(|&k| a < k && k < b && (k - at).abs() <= 1e-9 * (b - a))
+        .min_by(|x, y| (x - at).abs().total_cmp(&(y - at).abs()))
+        .unwrap_or(at);
     if !(a < at && at < b) {
         return None;
     }
@@ -110,8 +124,22 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
     }
     // `at` raised to the degree (Boehm's insertion, one at a time).
     let mut knots = knots.to_vec();
-    let given = knots.iter().filter(|t| **t == at).count();
-    if given > p {
+    let mut given = knots.iter().filter(|t| **t == at).count();
+    if given == p + 1 {
+        // A full interior run splits the patch. If its two endpoint control lines agree
+        // exactly (including weights), one knot and the duplicate point on every line
+        // are redundant: removing them joins the same two polynomial pieces at degree p.
+        let s = knots.iter().position(|t| *t == at)?;
+        let left = s.checked_sub(1)?;
+        if !lines.iter().all(|line| matches!((line.get(left), line.get(s)), (Some(a), Some(b)) if a == b)) {
+            return None;
+        }
+        knots = without_index(&knots, s);
+        for line in lines.iter_mut() {
+            *line = without_index(line, s);
+        }
+        given -= 1;
+    } else if given > p {
         return None;
     }
     for _ in given..p {
@@ -135,6 +163,11 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         .chain(inner_left.iter().map(|t| t + period))
         .chain(std::iter::repeat_n(at + period, p + 1))
         .collect();
+    // Period translation can round a distinct inner knot onto the end clamp. Never
+    // publish that collapsed span as an over-multiple knot (nor any other invalid run).
+    if new_knots.iter().zip(new_knots.iter().skip(p + 1)).any(|(lo, hi)| lo == hi) {
+        return None;
+    }
     for line in lines.iter_mut() {
         // The old seam, one point of the line now: its two ends are the same point.
         let joint = *line.first()?;
@@ -146,4 +179,55 @@ fn reseam_direction(knots: &[f64], lines: &mut Lines, at: f64) -> Option<Vec<f64
         *line = out;
     }
     (new_knots.len() == lines.first()?.len() + p + 1).then_some(new_knots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // De Boor evaluation of a homogeneous quadratic line, independent of reseaming.
+    fn point(knots: &[f64], line: &[[f64; 4]], t: f64) -> [f64; 4] {
+        let k = knots.iter().rposition(|&u| u <= t).unwrap().min(line.len() - 1);
+        let mut work = [line[k - 2], line[k - 1], line[k]];
+        for r in 1..=2 {
+            for j in (r..=2).rev() {
+                let i = k - 2 + j;
+                let alpha = (t - knots[i]) / (knots[i + 3 - r] - knots[i]);
+                let prev = work[j - 1];
+                for (w, p) in work[j].iter_mut().zip(prev) {
+                    *w = (1.0 - alpha) * p + alpha * *w;
+                }
+            }
+        }
+        work[2]
+    }
+
+    #[test]
+    fn reseam_at_full_interior_multiplicity_preserves_patch() {
+        let pi = std::f64::consts::PI;
+        let knots = [0.0, 0.0, 0.0, pi, pi, pi, 2.0 * pi, 2.0 * pi, 2.0 * pi];
+        let lines: Lines = [0.0, 0.5]
+            .into_iter()
+            .map(|z| {
+                [[0.0, 0.0, z, 1.0], [1.0, 1.0, z, 1.0], [2.0, 0.0, z, 1.0], [2.0, 0.0, z, 1.0], [1.0, -1.0, z, 1.0], [0.0, 0.0, z, 1.0]].to_vec()
+            })
+            .collect();
+        for at in [pi, f64::from_bits(pi.to_bits() + 1)] {
+            let mut moved = lines.clone();
+            let result = reseam_direction(&knots, &mut moved, at).expect("continuous full-multiplicity seam");
+            assert_eq!(result[0], pi);
+            assert!(result.windows(4).all(|w| w[0] != w[3]));
+            for (old, new) in lines.iter().zip(&moved) {
+                for t in [0.0, 0.25 * pi, 0.75 * pi, pi, 1.25 * pi, 1.75 * pi] {
+                    let shifted = if t < pi { t + 2.0 * pi } else { t };
+                    for (a, b) in point(&knots, old, t).into_iter().zip(point(&result, new, shifted)) {
+                        assert!((a - b).abs() < 32.0 * f64::EPSILON, "{a} vs {b}");
+                    }
+                }
+            }
+        }
+        let mut broken = lines;
+        broken[1][3][0] += 0.25;
+        assert!(reseam_direction(&knots, &mut broken, pi).is_none());
+    }
 }

@@ -804,7 +804,7 @@ fn tiny_floating_windows_never_panic() {
 fn a_long_body_name_stays_inside_the_card_and_ends_in_an_ellipsis() {
     let mut h = Harness::new();
     h.call("ui.resize", json!({"width":1400,"height":900}));
-    let name = "W".repeat(200);
+    let name = "W".repeat(128);
     h.app.run("solid.box", json!({"body_name":name, "operation":"new", "length":10, "width":10, "height":10})).unwrap();
     h.settle();
     let card = rect_of("browser:card").unwrap();

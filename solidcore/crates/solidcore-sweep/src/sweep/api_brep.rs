@@ -19,6 +19,7 @@
 //! | [`create_curve_sweep_from_edges`]            | `SmApiCreateCurveSweepFromEdges`               |
 //! | [`create_taper_extrude`]                     | `SmApiCreateTaperExtrude`                      |
 //! | [`create_taper_extrude_with_corner`], [`TaperExtrude`] | `SmApiCreateTaperExtrude` (fork: `eCorner`, `pOptRefusal`, `pOptRefusedCorner`) |
+//! | [`create_taper_extrude_along`]               | `SmApiCreateTaperExtrude` (not upstream: the normal given, #29562) |
 //! | [`create_linear_sweep_with_repetitions`]     | `SmApiCreateLinearSweepWithRepetitions`        |
 //! | [`create_rotational_sweep_with_repetitions`] | `SmApiCreateRotationalSweepWithRepetitions`    |
 //! | `selection_is_owned_by` (private)            | `smApiSweepSelectionIsOwnedBy` (static template) |
@@ -793,14 +794,59 @@ pub fn create_taper_extrude_with_corner(
     end_caps: i32,
     corner: OffsetCornerType,
 ) -> Result<TaperExtrude> {
+    create_taper_extrude_along(
+        k,
+        curves,
+        Vec3::ZERO,
+        height,
+        draft_angle_deg,
+        end_caps,
+        corner,
+    )
+}
+
+/// [`create_taper_extrude_with_corner`] along a given unit `normal` of the profile's plane
+/// (not upstream, #29562): the extrusion rises `height` along it. With the zero vector the
+/// normal is worked out from the curves, as upstream does, and one within about 11.5° of
+/// ±Z (a z over 0.98) is snapped to ±Z there, so a profile on a plane tilted less than
+/// that rises straight up. A caller that knows the plane gives its normal, which is taken
+/// as it is (the curves are reversed when they run the other way round it), except that one
+/// within the kernel's angular zero of ±Z ([`crate::math::EFF_ZERO_RAD`]) is ±Z, as a
+/// normal along it to rounding is.
+///
+/// # Errors
+///
+/// `InvalidInput` for a normal with a component that is not finite; else as
+/// [`create_taper_extrude_with_corner`].
+pub fn create_taper_extrude_along(
+    k: &mut Kernel,
+    curves: &[Option<&Curve>],
+    normal: Vec3,
+    height: f64,
+    draft_angle_deg: f64,
+    end_caps: i32,
+    corner: OffsetCornerType,
+) -> Result<TaperExtrude> {
     if curves.is_empty() {
         return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
+    }
+    if ![normal.x, normal.y, normal.z].iter().all(|x| x.is_finite()) {
+        return Err(SolidError::invalid_input(
+            OP_TAPER,
+            "a normal that is not finite",
+        ));
     }
 
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves)?;
 
-    let mut normal = Vec3::new(0.0, 0.0, 0.0);
+    let mut normal = if normal != Vec3::ZERO
+        && crate::math::det::hypot(normal.x, normal.y) <= crate::math::EFF_ZERO_RAD
+    {
+        Vec3::new(0.0, 0.0, normal.z.signum())
+    } else {
+        normal
+    };
     let (mut brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
         pc.create_taper_extrude_with_refusal(
             model,

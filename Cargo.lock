@@ -6196,6 +6196,7 @@ name = "solidcore-forms"
 version = "1.0.1"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "solidcore-kernel",
 ]
 
@@ -6480,6 +6481,7 @@ version = "0.60.2"
 dependencies = [
  "cad-geom",
  "cad-values",
+ "getrandom 0.2.17",
  "log",
  "serde",
  "serde_json",
@@ -6693,6 +6695,7 @@ dependencies = [
  "serde",
  "serde_json",
  "solidcraft-geom",
+ "solidcraft-kernel-api",
  "thiserror 2.0.21",
 ]
 

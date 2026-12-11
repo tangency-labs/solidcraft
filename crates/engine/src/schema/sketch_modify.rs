@@ -773,6 +773,14 @@ pub struct OffsetParams {
     /// false.
     #[serde(default)]
     pub construction: Option<bool>,
+    /// The name of the parameter that holds `distance` and drives the offset. Default: a
+    /// generated name.
+    #[serde(default)]
+    pub param: Option<String>,
+    /// The name of the parameter that holds `distance2`, which it needs. Default: a generated
+    /// name.
+    #[serde(default)]
+    pub param2: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -805,6 +813,15 @@ fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     }
 }
 
+/// `key` as the offset reads a parameter's name: text, and `null` is left out.
+fn name_or_null(p: &Value, key: &str) -> Read<Option<String>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a parameter name (a string)")),
+    }
+}
+
 impl OffsetParams {
     fn read(p: &Value) -> Read<Self> {
         let curves = names(p, "curves")?;
@@ -828,8 +845,10 @@ impl OffsetParams {
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
         let construction = flag(p, "construction")?;
+        let param = name_or_null(p, "param")?;
+        let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a

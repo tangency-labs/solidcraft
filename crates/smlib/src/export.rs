@@ -752,7 +752,9 @@ fn mapped(
             // not the edge's own unit trim is refused as before.
             let far = |x: f64, t: f64| end(x, t).is_some() || (x - t).abs() >= 0.25 * (t1 - t0).abs();
             if a == 0.0 && z == 1.0 && t1 - t0 > 1e-6 && far(a, t0) && far(z, t1) {
-                let carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
+                let mut carried: Vec<f64> = k.iter().map(|x| t0 * (1.0 - *x) + t1 * *x).collect();
+                let mut points = points.clone();
+                solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut carried, &mut points);
                 if carried_along_edge(&build(&carried, &points)) {
                     return Ok((carried, points));
                 }
@@ -780,16 +782,9 @@ fn mapped(
                 *x = t1;
             }
         }
+        // The end spans left without length, and any the map's rounding closed inside.
         let mut points = points;
-        let run_at_start = k.iter().take_while(|x| **x == t0).count();
-        let surplus = run_at_start.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
-        k.drain(..surplus);
-        points.drain(..surplus);
-        let run_at_end = k.iter().rev().take_while(|x| **x == t1).count();
-        let n = points.len();
-        let surplus = run_at_end.saturating_sub(degree + 1).min(n.saturating_sub(degree + 1));
-        k.truncate(k.len() - surplus);
-        points.truncate(n - surplus);
+        solidcore_ops::pcurve::drop_unsupported_knots(degree, &mut k, &mut points);
         Ok((k, points))
     }
     Ok(match trim {

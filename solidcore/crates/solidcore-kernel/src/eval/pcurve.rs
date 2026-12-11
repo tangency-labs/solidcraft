@@ -2209,7 +2209,7 @@ pub(crate) use solidcore_nurbs::find_span;
 pub(crate) use solidcore_nurbs::knot_cut::insert_guide_knot;
 #[cfg(test)]
 use solidcore_nurbs::knot_cut::insert_knot;
-pub use solidcore_nurbs::knot_cut::segment;
+pub use solidcore_nurbs::knot_cut::{drop_unsupported_knots, segment};
 use solidcore_nurbs::knot_cut::{segment_data, SegmentError};
 
 /// The kernel's error for a cut refusal of `operation`.
@@ -2367,9 +2367,17 @@ mod tests;
 /// Moves the end knots of a clamped knot vector onto `interval`'s ends when both lie within
 /// `rounding` of them and are not already there: a trim built over an edge whose parameter
 /// range starts a rounding error off the record's (`5.6e-17` where the record says `0`) then
-/// covers the interval exactly. Every knot equal to the first (last) moves with it. Returns
-/// whether a knot moved; a vector or interval that is not ascending is left alone.
-pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> bool {
+/// covers the interval exactly. Every knot equal to the first (last) moves with it, and so does
+/// one the move would leave outside the interval. Where that joins an end's run to an interior
+/// knot already on the interval's end, the run passes `degree + 1`: the basis functions left
+/// without support go with their control points ([`drop_unsupported_knots`]). Returns whether a
+/// knot moved; a vector or interval that is not ascending is left alone.
+pub fn snap_end_knots<T>(
+    knots: &mut Vec<f64>,
+    points: &mut Vec<T>,
+    interval: [f64; 2],
+    rounding: f64,
+) -> bool {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return false;
     };
@@ -2381,12 +2389,16 @@ pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> b
     if !(near(first, lo) && near(last, hi)) || (first == lo && last == hi) {
         return false;
     }
+    let Some(degree) = knots.len().checked_sub(points.len() + 1) else {
+        return false;
+    };
     for knot in knots.iter_mut() {
-        if *knot == first {
+        if *knot == first || *knot < lo {
             *knot = lo;
-        } else if *knot == last {
+        } else if *knot == last || *knot > hi {
             *knot = hi;
         }
     }
+    drop_unsupported_knots(degree, knots, points);
     true
 }

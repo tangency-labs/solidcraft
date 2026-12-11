@@ -1379,9 +1379,15 @@ impl Document {
     }
 
     /// Move the occurrences as [`Document::expressed_move_shifts`] worked out.
+    /// Each occurrence is found by its id from one look through the design (the first with the
+    /// id, as a search finds it): a parameter can move every placement.
     pub fn apply_expressed_shifts(&mut self, shifts: &[ExpressedShift]) {
+        let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(self.occurrences.len());
+        for (i, o) in self.occurrences.iter().enumerate() {
+            at.entry(o.id).or_insert(i);
+        }
         for s in shifts {
-            let Some(o) = self.occurrences.iter_mut().find(|o| o.id == s.occurrence) else { continue };
+            let Some(o) = at.get(&s.occurrence).and_then(|&i| self.occurrences.get_mut(i)) else { continue };
             for (i, v) in [s.shift.x, s.shift.y, s.shift.z].into_iter().enumerate() {
                 if let Some(t) = o.transform[3].get_mut(i) {
                     *t += v;
@@ -1642,7 +1648,7 @@ thread_local!(pub(crate) static VISITED: std::cell::Cell<usize> = const { std::c
 mod occurrence_batch_tests;
 
 /// The most occurrences a design holds.
-pub(crate) const MAX_OCCURRENCES: usize = 100_000;
+pub const MAX_OCCURRENCES: usize = 100_000;
 
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000

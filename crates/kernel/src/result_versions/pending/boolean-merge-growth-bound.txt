@@ -1,0 +1,1 @@
+boolean: a merge caps a stored edge, vertex or face tolerance at the two inputs' summed certificates and refuses a gap past that bound (#23891)

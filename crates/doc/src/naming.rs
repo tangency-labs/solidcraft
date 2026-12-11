@@ -1443,7 +1443,7 @@ pub fn edge_names(b: &ModelBody) -> Vec<String> {
 }
 
 /// Names of a body's edges from its faces' names `faces`.
-fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
+pub(crate) fn edge_names_from(b: &ModelBody, faces: &[String]) -> Vec<String> {
     let name = |fs: &[u32]| {
         let mut n: Vec<&str> = fs.iter().filter_map(|f| faces.get(*f as usize).map(String::as_str)).collect();
         n.sort();

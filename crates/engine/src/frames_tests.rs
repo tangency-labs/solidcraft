@@ -478,6 +478,21 @@ fn one_move_of_bodies_in_differently_turned_frames_moves_each_in_the_world() {
     }
 }
 
+/// A move split into one feature per frame names, in its reply, the feature its `feature` gives.
+#[test]
+fn a_move_split_by_frame_replies_with_its_first_features_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    let screw = json!({"family": "socket_head_cap_screw", "size": "M3", "length": 12, "point": [0, 0, 10], "direction": [1, 0, 0], "name": "screw"});
+    run(&mut s, "parts.insert", screw);
+    let reply = run(&mut s, "solid.move", json!({"bodies": ["Block", "Body1"], "translate": [0, 0, 3]}));
+    let features = reply["features"].as_array().cloned().unwrap_or_default();
+    assert_eq!(features.len(), 2, "{reply}");
+    let first = features[0].as_u64().unwrap();
+    assert_eq!(reply["feature"], first, "{reply}");
+    assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
+}
+
 /// Edit Feature passes a primitive's placement through as saved, so changing the radius of
 /// Leaf B's rod in the Hinge Assembly leaves the leaf where it was (#2926).
 #[test]
@@ -1828,6 +1843,23 @@ fn already_refreshed_is_guarded_against_pending_and_unsettled_import_checks() {
     assert!(!s.already_refreshed());
     s.refresh();
     assert!(s.already_refreshed());
+}
+
+/// Storing solved sketch points after a refresh replaces the document with the same evaluated
+/// model. The command's end must not evaluate the timeline again for that document.
+#[test]
+fn a_stored_solved_sketch_keeps_the_refresh_current() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    s.refresh();
+    assert!(s.already_refreshed());
+    let before = std::sync::Arc::as_ptr(&s.doc) as usize;
+    let stored = (*s.doc).clone();
+    s.doc = std::sync::Arc::new(stored);
+    assert!(!s.already_refreshed(), "a new document is not the refreshed one");
+    s.model.refingerprint_shared(&s.doc, 0);
+    s.keep_refreshed_doc(before);
+    assert!(s.already_refreshed(), "the model already holds the solved sketch");
 }
 
 /// How a block's component is placed for the placed-copy tests (placed copies).

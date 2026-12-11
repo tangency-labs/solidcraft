@@ -1,0 +1,1 @@
+make: a taper whose walls close exactly at the far end closes there, at its apex or ridge, where it was refused (#29957)

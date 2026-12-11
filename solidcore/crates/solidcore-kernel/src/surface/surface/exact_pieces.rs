@@ -2002,7 +2002,7 @@ pub(crate) fn point_at_trim(
 /// non-finite or negative `tol`, a lift proved farther than `tol` at an endpoint or a
 /// part's middle, or a part still above `tol` after [`LIFT_MAX_DEPTH`] halvings or past
 /// [`LIFT_MAX_PARTS`] parts; [`SolidError::PortInvariant`] for an empty or non-finite
-/// `ivl`; those of the enclosures.
+/// `ivl`; [`SolidError::Cancelled`] when the kernel is cancelled; those of the enclosures.
 pub fn certified_lift(
     k: &Kernel,
     surface: &Surface,
@@ -2011,6 +2011,7 @@ pub fn certified_lift(
     ivl: Extent1d,
     tol: f64,
 ) -> Result<f64> {
+    k.check_cancelled(OP)?;
     let (lo, hi) = (ivl.min(), ivl.max());
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
         return Err(SolidError::port_invariant(
@@ -2078,6 +2079,9 @@ pub fn certified_lift(
     let (mut parts, mut worst) = (0_usize, 0.0_f64);
     while let Some((a, b, depth)) = todo.pop() {
         parts += 1;
+        if parts % 64 == 0 {
+            k.check_cancelled(OP)?;
+        }
         if parts > LIFT_MAX_PARTS {
             return Err(lift_not_certified());
         }

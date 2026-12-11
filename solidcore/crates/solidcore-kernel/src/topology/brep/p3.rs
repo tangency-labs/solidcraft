@@ -6852,7 +6852,14 @@ fn orient_ray_votes(
         if r1 == b.infinite_region() {
             return Ok(RayVotes::Skip);
         }
-        // point into different Regions and the first is NOT the infinite region
+        // (not upstream, #29713) a face of a cavity looks into the cavity's own void
+        // region, which is as right as looking into the infinite one
+        if let Some(r) = r1 {
+            if region_is_void(b, r)? {
+                return Ok(RayVotes::Skip);
+            }
+        }
+        // point into different Regions and the first is NOT a void one
         face1::swap_uv_with_notifications(k, b, face, env)?;
         marks.mark(k, Entity::Face(face), mark);
         return Ok(RayVotes::Skip);

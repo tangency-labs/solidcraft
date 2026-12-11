@@ -4083,3 +4083,50 @@ fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
     bad[0].tolerance = f64::NAN;
     assert!(boundary_covers(&surface, &bad, None, margin, 1.0).is_err());
 }
+
+/// Snapping a start that is a rounding before the interval's, where an interior knot already sits
+/// on the interval's start (and the same at the end), once made a run of `degree + 2`, which the
+/// record refuses. The curve on the interval is the one it was.
+#[test]
+fn snapping_end_knots_never_passes_the_degree_plus_one() {
+    let e = 5.5e-17;
+    for degree in [1, 3] {
+        for (first, last) in [(-e, 1.0), (0.0, 1.0 + 4e-16)] {
+            // The interval's end that is off carries an interior knot exactly on it.
+            let mut knots = vec![first; degree + 1];
+            if first != 0.0 {
+                knots.push(0.0);
+            }
+            knots.push(0.5);
+            if last != 1.0 {
+                knots.push(1.0);
+            }
+            knots.extend(std::iter::repeat_n(last, degree + 1));
+            let points: Vec<[f64; 2]> = (0..knots.len() - degree - 1)
+                .map(|i| [i as f64, (i * i) as f64])
+                .collect();
+            let before = Curve2::Spline {
+                knots: knots.clone(),
+                points: points.clone(),
+            };
+            let (mut k, mut p) = (knots, points);
+            assert!(snap_end_knots(&mut k, &mut p, [0.0, 1.0], 1e-9));
+            assert_eq!(k.first(), Some(&0.0));
+            assert_eq!(k.last(), Some(&1.0));
+            assert_eq!(k.len(), p.len() + degree + 1);
+            assert!((0..p.len()).all(|i| k[i] < k[i + degree + 1]), "{k:?}");
+            let after = Curve2::Spline {
+                knots: k,
+                points: p,
+            };
+            for s in 1..64 {
+                let t = f64::from(s) / 64.0;
+                let (a, b) = (eval(&before, t).unwrap(), eval(&after, t).unwrap());
+                assert!(
+                    (a[0] - b[0]).abs() <= 1e-9 && (a[1] - b[1]).abs() <= 1e-9,
+                    "degree {degree} at {t}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+}

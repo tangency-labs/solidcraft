@@ -1,0 +1,1 @@
+blend: a fillet's or chamfer's feature executive merges its neighbour sheets through the boolean piecewise merge, so the body's stored tolerances come out smaller where the old growth was past the bound, and a gap past it is refused (#23891)

@@ -8,7 +8,7 @@
 //! | `edge` | `SmEdge::AssertValid` |
 //! | `assert_test_edge14` | `sm_AssertTestEdge14` |
 //! | `edgeuse` | `SmEdgeuse::AssertValid` |
-//! | `edge_ends`, `faces_tangent_at` (fork, WR-668) | the edge lookups of `sm_IsZeroSpeedTangentEnd` |
+//! | `edge_ends`, `faces_tangent_at` (fork, WR-668); `bounds_plane` (not in the fork, tangency-labs/solidcraft#26442) | the edge lookups of `sm_IsZeroSpeedTangentEnd` |
 //! | `tangent_sections::tangent_directions` (not upstream, #18639) | none: test 9's directions past the contact band of tangent planes and cylinders |
 //! | `curve`, `curve_in_walk` | the virtual `SmCurve::AssertValid` (`m_pCurve->AssertValid`, `m_pUVTrimCurve->AssertValid`; the compound and Hermite overrides are in `curves`) |
 //!
@@ -51,7 +51,7 @@ use crate::math::{rad_to_deg, Point3, EFF_ZERO, PI, UNDEF_DOUBLE};
 use crate::nurbs::b_spline_curve::p3::{DerivedOverrides, EdgeEnds};
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::{
@@ -260,7 +260,36 @@ pub(crate) fn edge_ends(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EdgeEnds> {
             faces_tangent_at(k, b, e, interval.min()),
             faces_tangent_at(k, b, e, interval.max()),
         ],
+        bounds_plane: bounds_plane(b, e)?,
     })
+}
+
+/// Whether the edge bounds a planar outline, excluding an edge supported entirely
+/// by two or more planes. Distinct intersecting planes constrain their common edge
+/// to a line: coincident poles there are a removable parametrisation defect, not
+/// the intrinsic zero-speed end of a curved glyph. Coplanar supports still use the
+/// existing tangent-face rule. A sheet outline and a cap adjoining a curved wall
+/// retain the planar-boundary exemption.
+///
+/// # Errors
+///
+/// The arena lookups'.
+fn bounds_plane(b: &Brep, e: EdgeId) -> Result<bool> {
+    let mut planes = BTreeSet::new();
+    let mut has_other_support = false;
+    for &eu in &b.edge(e)?.edgeuses {
+        let Some(f) = eu1::face(b, eu)? else {
+            continue;
+        };
+        match b.face(f)?.surface.as_ref().map(Surface::kind) {
+            Some(SurfaceKind::Plane(_)) => {
+                planes.insert(f);
+            }
+            Some(_) => has_other_support = true,
+            None => {}
+        }
+    }
+    Ok(!planes.is_empty() && (planes.len() == 1 || has_other_support))
 }
 
 /// Whether the faces of the edge `e`'s uses are tangent at its parameter `edge_end`:

@@ -36,6 +36,36 @@ pub fn wall_point(
     ))
 }
 
+/// How far a region reaches from its `centre` across a wall's tangent plane, at the widest: the
+/// larger of its two distances from the centre to the bounds `lo` and `hi` (corners, `[x, y]` on
+/// the sketch), measured along the sketch's y where `along_axis` (the text runs along the axis)
+/// and along x otherwise.
+#[must_use]
+pub fn region_half_width(
+    [cx, cy]: [f64; 2],
+    [lox, loy]: [f64; 2],
+    [hix, hiy]: [f64; 2],
+    along_axis: bool,
+) -> f64 {
+    if along_axis {
+        (cy - loy).max(hiy - cy)
+    } else {
+        (cx - lox).max(hix - cx)
+    }
+}
+
+/// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
+/// of the region's tangent plane, so it covers the ring under a region `w` wide at its widest (see
+/// [`region_half_width`]), for an emboss `reach` deep (its depth and overlap) and overlapping the
+/// wall by `overlap`: past the ring's inside, which falls `sag` away from the tangent plane at
+/// `w`, and short of the ring's far side.
+#[must_use]
+pub fn ring_pad(r: f64, r_in: f64, w: f64, reach: f64, overlap: f64) -> f64 {
+    let sag = r - (r_in * r_in - w * w).max(0.0).sqrt();
+    let far = (r + (r_in * r_in - w * w).max(0.0).sqrt() - overlap).max(r);
+    (reach * 2.5 + 2.0 + sag).min(far)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +113,25 @@ mod tests {
             wall_point([5.0, 0.0, 4.0], [0.0; 3], Z, 2.0, 0.0, f64::INFINITY),
             None
         );
+    }
+
+    #[test]
+    fn the_half_width_is_the_wider_side_along_the_reading_direction() {
+        let (c, lo, hi) = ([1.0, 2.0], [-3.0, -1.0], [2.0, 9.0]);
+        assert_eq!(region_half_width(c, lo, hi, false), 4.0);
+        assert_eq!(region_half_width(c, lo, hi, true), 7.0);
+    }
+
+    #[test]
+    fn the_ring_pad_covers_the_sag_and_stops_short_of_the_far_side() {
+        // r 30, r_in 28, a region 20 wide: the inside falls 30 - sqrt(784 - 400) from the tangent plane.
+        let sag = 30.0 - 384.0_f64.sqrt();
+        let got = ring_pad(30.0, 28.0, 20.0, 0.7, 0.2);
+        assert!((got - (0.7 * 2.5 + 2.0 + sag)).abs() < 1e-12, "{got}");
+        // Past the ring's inner circle the sag is the whole radius, capped at the far side: r.
+        assert_eq!(ring_pad(30.0, 28.0, 29.0, 10.0, 2.0), 30.0);
+        // A wide reach is cut at the far side, 30 + sqrt(784 - 100) - 0.2.
+        let far = 30.0 + 684.0_f64.sqrt() - 0.2;
+        assert!((ring_pad(30.0, 28.0, 10.0, 100.0, 0.2) - far).abs() < 1e-12);
     }
 }

@@ -142,7 +142,6 @@ crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	curve::curve::p7	2
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	curve::curve::p8	1
 crates/solidcore-kernel/src/nurbs/b_spline_curve/p3.rs	surface::surface::p2	1
 crates/solidcore-kernel/src/nurbs/b_spline_curve/speed.rs	mass::integrator	1
-crates/solidcore-kernel/src/nurbs/b_spline_curve/trim_image.rs	blend::fillet_section::certificate	2
 crates/solidcore-kernel/src/nurbs/b_spline_curve/trim_image.rs	blend::fillet_section::station	4
 crates/solidcore-kernel/src/nurbs/b_spline_curve/trim_image.rs	surface::surface::p2	2
 crates/solidcore-kernel/src/nurbs/b_spline_curve_n_lib.rs	curve::curve::p2	1

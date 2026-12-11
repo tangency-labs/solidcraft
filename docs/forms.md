@@ -188,6 +188,29 @@ Detached pieces exclude the sibling's material from selection and automatic
 Fill Hole. Use **New cap** to close a qualifying rim. Refined Unweld is a
 desktop tool and requires one complete native edge per logical seam side.
 
+### Symmetry
+
+**Symmetry** in the Edit Form panel turns on a mirror about the Form's own YZ,
+XZ or XY plane when the cage is already mirror-symmetric about it. While it is
+on, a moved point carries its partner, points on the plane stay on it, and a
+mirrored face or free edge extrudes with its partner.
+
+**Make symmetric…** sets up the mirror on a cage that is not symmetric yet,
+about one of the Form's own planes, a named origin or construction plane, or a
+planar CAD face picked in the view. Choose the side that keeps its shape
+(**Positive side** is the side the plane's normal points to) or **Average of
+both**. Points pair by the cage layout, not by distance, so a side that was
+pulled far out still finds its counterpart. The other side becomes the mirror
+image, points paired with themselves move onto the plane, creases follow, and
+symmetry stays on through later edits, Finish and reopening. A point of the kept
+side that strayed onto the plane or across it is put back beside its neighbours.
+Both sides must have the same layout, and the plane must lie between them: when
+it cuts into the kept side, move the plane or keep the other side. The symmetry
+row shows a plane other than the Form's own three as **Other plane**.
+
+Make symmetric works on an unrefined Form without Match or Form Surface, and
+Apply is one Undo step.
+
 ## Geometry and source references
 
 Local refinement retains logical leaf identities and sparse details over
@@ -288,6 +311,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
+| `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
 | `form.surface`, `form.pipe` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
@@ -305,6 +329,9 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
+- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
+  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
+  Make symmetric does not add or remove points.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

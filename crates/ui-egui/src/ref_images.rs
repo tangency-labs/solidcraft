@@ -214,8 +214,10 @@ fn placed_canvases(app: &SolveApp) -> Vec<(&Canvas, solidcraft_engine::doc::canv
             continue;
         }
         // Moved off its face in the Canvas panel, the picture being edited shows whole, so the
-        // edit stays in sight.
-        let shown = if decal { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
+        // edit stays in sight. So does one whose points are being picked (Calibrate and
+        // Straighten): they can lie outside the face (#30270).
+        let picking = edited && app.tree.canvas_panel.as_ref().is_some_and(|p| p.picks_points());
+        let shown = if decal && !picking { cover(app, c, &state).filter(|region| !(edited && region.is_empty())) } else { None };
         // A picture on a plane derived from a face hides with the body only under an Isolate (#24879).
         let face_own = face_own.filter(|_| decal || isolated);
 
@@ -702,6 +704,28 @@ mod codec_tests {
         let images = super::gpu_images(&h.app);
         assert_eq!(images.len(), 1);
         assert!(images[0].region.is_none(), "the decal being edited shows whole");
+    }
+
+    /// A decal reaching past its face shows whole while Calibrate picks its points, and is cut
+    /// to the face again afterwards (#30270).
+    #[test]
+    fn a_decal_shows_whole_while_it_is_calibrated() {
+        use serde_json::json;
+
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgba8(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let data = crate::scenario::image_file(png.get_ref());
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("canvas.decal", json!({"path": data, "face": [20, 15, 10], "width": 100, "name": "Decal"})).unwrap();
+        let id = h.app.session.doc.canvases[0].id;
+        assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face");
+
+        h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(&h.app, id, true));
+        assert!(super::gpu_images(&h.app)[0].region.is_none(), "whole while its points are picked");
+
+        h.app.tree.canvas_panel = None;
+        assert!(super::gpu_images(&h.app)[0].region.is_some(), "cut to the face again");
     }
 
     /// A decal is part of its body's look (#25562): it hides with the body and in Wireframe,

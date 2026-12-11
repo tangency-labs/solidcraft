@@ -1214,6 +1214,10 @@ fn outline(s: &Session, view: u64, body: &str, face: usize, path: &[u64], at_mm:
 pub struct PickedOutline {
     pub round: RoundFace,
     pub outline: Option<Outline>,
+    /// The face's two round edges, by their index among the picked body's edges on the placed
+    /// design ([`solidcraft_doc::Document::face_round_ends`]): a whole cylinder's rims or a rounded
+    /// corner's end arcs, between whose centres the outline's length runs. None unless it has two.
+    pub ends: Option<[usize; 2]>,
 }
 
 /// The outline of face `face` (its index among body `body`'s faces, placed through `path`) that view
@@ -1227,12 +1231,14 @@ pub fn picked_outline(s: &Session, view: u64, body: &str, face: usize, path: &[u
     let d = s.drawing(ADD).ok()?;
     let basis = d.resolve_view(view).ok()?.basis;
     let on = crate::drawing_view::view_on_sheet(s, d, view, true, ADD).ok()?;
-    let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: body.to_owned(), index: face }, path).ok()?;
+    let pick = EdgePick::Index { body: body.to_owned(), index: face };
+    let ends = s.doc.face_round_ends(&s.model, &pick, path);
+    let face = s.doc.face_reference(&s.model, &pick, path).ok()?;
     let mut sessions = crate::drawing_view::ViewSessions::new(s);
     let from = sessions.of_view(d, view);
     let round = from.doc.face_round(&from.model, &face)?;
     let outline = (round == RoundFace::Cylinder).then(|| cylinder_outline(from, &face, &basis, &on, at_mm)).flatten();
-    Some(PickedOutline { round, outline })
+    Some(PickedOutline { round, outline, ends })
 }
 
 /// The outline of the cylinder `face` lies on, read on `from`, that the view through `basis`, placed

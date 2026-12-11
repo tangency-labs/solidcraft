@@ -3067,4 +3067,330 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn set_relationships_combines_vertex_images_inside_absorbed_reach_and_refuses_outside_or_foreign(
+    ) {
+        use crate::boolean::topology_intersector::p1::IntersectorBrep;
+        use crate::intersect::point_class::{PointClassType, PointClassification};
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::brep::p1 as bp1;
+        use crate::topology::proto_topology::p1::proto::ProtoTopology;
+        use crate::topology::proto_topology::p1::{
+            ProtoTopologyManager, VertexDefId, VertexDefinition,
+        };
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::{edge as ed, vertex as vx};
+
+        let setup_boxes_and_split = |a_origin: Point3, split_dist: f64| {
+            let mut k = Kernel::default();
+            let mut other_k = Kernel::default();
+            let mut a = create_box(&mut k, a_origin, 2.0, 2.0, 2.0).unwrap();
+            a.set_editing_enabled(true);
+            let mut b = create_box(&mut other_k, Point3::ZERO, 2.0, 2.0, 2.0).unwrap();
+            b.set_editing_enabled(true);
+
+            let v_shared_id = bp1::vertices(&a, None)
+                .unwrap()
+                .into_iter()
+                .find(|&v| vx::point(&a, v).unwrap().distance(a_origin) < 1e-9)
+                .expect("a origin vertex");
+            let (w1_id, split_edge_id) = bp1::edges(&b, None)
+                .unwrap()
+                .into_iter()
+                .find_map(|e| {
+                    let v0 = ed::start_vertex(&b, e).unwrap()?;
+                    let v1 = ed::end_vertex(&b, e).unwrap()?;
+                    let p0 = vx::point(&b, v0).unwrap();
+                    let p1 = vx::point(&b, v1).unwrap();
+                    if p0.distance(Point3::ZERO) < 1e-9 && (p1.x - 2.0).abs() < 1e-9 {
+                        Some((v0, e))
+                    } else {
+                        None
+                    }
+                })
+                .expect("b origin +X edge");
+
+            let brep_h = arena_pair::brep_h(0);
+            let other_h = arena_pair::brep_h(1);
+            let v_shared_h = arena_pair::encode(EntityRef::Vertex(v_shared_id), false);
+            let w1_h = arena_pair::encode(EntityRef::Vertex(w1_id), true);
+            let edge_h = arena_pair::encode(EntityRef::Edge(split_edge_id), true);
+
+            let w2_h = {
+                let curve = ed::curve(&b, split_edge_id).unwrap().unwrap();
+                let t0 = b.edge(split_edge_id).unwrap().interval.min();
+                let mut records = NotifyRecords::default();
+                let mut attrs = AttributeStore::default();
+                let mut curves = Vec::new();
+                let mut extra = Vec::new();
+                let p_at_0 = curve.evaluate_point(&other_k, t0).unwrap();
+                let t1 = b.edge(split_edge_id).unwrap().interval.max();
+                let p_at_1 = curve.evaluate_point(&other_k, t1).unwrap();
+                let param = if p_at_0.distance(Point3::ZERO) < 1e-9 {
+                    t0 + split_dist * ((t1 - t0) / p_at_0.distance(p_at_1))
+                } else {
+                    t1 - split_dist * ((t1 - t0) / p_at_0.distance(p_at_1))
+                };
+                let (_e_out1, _e_out2, new_v) =
+                    Context::with_notification_context(&mut k, |k, ctx| {
+                        let settings = cache_kernels(k, Some(&other_k), ctx);
+                        let mut pair = ArenaPair::new(
+                            &mut a,
+                            Some(&mut b),
+                            &mut curves,
+                            &mut extra,
+                            &mut records,
+                            &mut attrs,
+                            settings,
+                            ctx,
+                            Some(&mut other_k.context),
+                            NotificationKeys::Namespace(8),
+                        );
+                        pair.make_vertex_split_edge(k, other_h, edge_h, param)
+                    })
+                    .unwrap()
+                    .unwrap();
+                new_v
+            };
+            (k, other_k, a, b, brep_h, other_h, v_shared_h, w1_h, w2_h)
+        };
+
+        let populate_mgr = |k: &Kernel,
+                            pair: &ArenaPair<'_>,
+                            mgr: &mut ProtoTopologyManager<H>,
+                            v1: H,
+                            w1: H,
+                            w2: H,
+                            absorbed_pts: &[Point3],
+                            foreign_pt: Option<(Point3, H, H)>| {
+            let p0 = pair.vertex_point(v1).unwrap();
+            let region = arena_pair::brep_h(0);
+            let make_pc = || {
+                let mut pc = PointClassification::new(1e-5);
+                pc.set_class_object(PointClassType::Region, Some(region));
+                pc
+            };
+            let pv = mgr.new_proto_vertex(p0, 1e-5).unwrap();
+            mgr.add_proto_vertex(pv);
+            if !absorbed_pts.is_empty() {
+                mgr.proto_vertex_mut(pv).unwrap().absorb(absorbed_pts, true);
+            }
+            for (b_v, o_v) in [(v1, w1), (v1, w2)] {
+                let mut vd = VertexDefinition::new(
+                    k,
+                    pair,
+                    &make_pc(),
+                    &make_pc(),
+                    p0,
+                    1e-5,
+                    1e-6,
+                    Some(pv),
+                )
+                .unwrap();
+                vd.set_final_vertex(1, Some(b_v));
+                vd.set_final_vertex(2, Some(o_v));
+                let id: VertexDefId = mgr.insert_vertex_definition(vd).unwrap();
+                mgr.add_vertex_definition(pv, id).unwrap();
+            }
+            if let Some((f_pt, fb, fo)) = foreign_pt {
+                let pv2 = mgr.new_proto_vertex(f_pt, 1e-5).unwrap();
+                mgr.add_proto_vertex(pv2);
+                let mut vd = VertexDefinition::new(
+                    k,
+                    pair,
+                    &make_pc(),
+                    &make_pc(),
+                    f_pt,
+                    1e-5,
+                    1e-6,
+                    Some(pv2),
+                )
+                .unwrap();
+                vd.set_final_vertex(1, Some(fb));
+                vd.set_final_vertex(2, Some(fo));
+                let id = mgr.insert_vertex_definition(vd).unwrap();
+                mgr.add_vertex_definition(pv2, id).unwrap();
+            }
+        };
+
+        // 1. Inside `absorbed_reach` (6.89e-5 > 1e-5 vertex tolerance) with no foreign vertex in the
+        // grown ball: combines `w2` into `w1` and relates `v_shared` to `w1`.
+        {
+            let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
+                setup_boxes_and_split(Point3::ZERO, 6.89e-5);
+            let b_v_before = bp1::vertices(&b, None).unwrap().len();
+            let b_e_before = bp1::edges(&b, None).unwrap().len();
+            let mut mgr =
+                ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
+                    .unwrap();
+            let mut records = NotifyRecords::default();
+            let mut attrs = AttributeStore::default();
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut ti = TopologyIntersector::new(Some(brep_h), Some(other_h), 1e-5, 0.1);
+            let res: Result<()> = Context::with_notification_context(&mut k, |k, ctx| {
+                let settings = cache_kernels(k, Some(&other_k), ctx);
+                let mut pair = ArenaPair::new(
+                    &mut a,
+                    Some(&mut b),
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    ctx,
+                    Some(&mut other_k.context),
+                    NotificationKeys::Namespace(9),
+                );
+                let w2_pt = pair.vertex_point(w2)?;
+                populate_mgr(&*k, &pair, &mut mgr, v_shared, w1, w2, &[w2_pt], None);
+                ti.set_proto_topology_manager(Some(mgr));
+                ti.set_relationships(k, &mut pair)
+            })
+            .unwrap();
+            assert!(res.is_ok(), "combine inside absorbed_reach failed: {res:?}");
+            assert_eq!(ti.other_mate(Some(v_shared)), Some(w1));
+            assert_eq!(bp1::vertices(&b, None).unwrap().len(), b_v_before - 1);
+            assert_eq!(bp1::edges(&b, None).unwrap().len(), b_e_before - 1);
+        }
+
+        // 2a. Without absorbed points covering 6.89e-5: refuses to combine outside vertex tolerance.
+        {
+            let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
+                setup_boxes_and_split(Point3::ZERO, 6.89e-5);
+            let mut mgr =
+                ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
+                    .unwrap();
+            let mut records = NotifyRecords::default();
+            let mut attrs = AttributeStore::default();
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut ti = TopologyIntersector::new(Some(brep_h), Some(other_h), 1e-5, 0.1);
+            let res: Result<()> = Context::with_notification_context(&mut k, |k, ctx| {
+                let settings = cache_kernels(k, Some(&other_k), ctx);
+                let mut pair = ArenaPair::new(
+                    &mut a,
+                    Some(&mut b),
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    ctx,
+                    Some(&mut other_k.context),
+                    NotificationKeys::Namespace(10),
+                );
+                populate_mgr(&*k, &pair, &mut mgr, v_shared, w1, w2, &[], None);
+                ti.set_proto_topology_manager(Some(mgr));
+                ti.set_relationships(k, &mut pair)
+            })
+            .unwrap();
+            assert!(
+                res.is_err(),
+                "expected refusal when outside vertex tolerance without absorbed point"
+            );
+        }
+
+        // 2b. With absorbed point covering 6.89e-5, a foreign vertex definition inside the
+        // post-combination ball `2 * 6.89e-5 = 1.378e-4` (at 5e-5 inside 6.89e-5, or at 1.0e-4 in
+        // the outer interval) blocks combining before any B-rep edit occurs.
+        for foreign_y in [5.0e-5, 1.0e-4] {
+            let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
+                setup_boxes_and_split(Point3::ZERO, 6.89e-5);
+            let mut mgr =
+                ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
+                    .unwrap();
+            let mut records = NotifyRecords::default();
+            let mut attrs = AttributeStore::default();
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut ti = TopologyIntersector::new(Some(brep_h), Some(other_h), 1e-5, 0.1);
+            let res: Result<()> = Context::with_notification_context(&mut k, |k, ctx| {
+                let settings = cache_kernels(k, Some(&other_k), ctx);
+                let mut pair = ArenaPair::new(
+                    &mut a,
+                    Some(&mut b),
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    ctx,
+                    Some(&mut other_k.context),
+                    NotificationKeys::Namespace(11),
+                );
+                let w2_pt = pair.vertex_point(w2)?;
+                let foreign_pt = Point3::new(0.0, foreign_y, 0.0);
+                populate_mgr(
+                    &*k,
+                    &pair,
+                    &mut mgr,
+                    v_shared,
+                    w1,
+                    w2,
+                    &[w2_pt],
+                    Some((foreign_pt, v_shared, w1)),
+                );
+                ti.set_proto_topology_manager(Some(mgr));
+                ti.set_relationships(k, &mut pair)
+            })
+            .unwrap();
+            assert!(
+                res.is_err(),
+                "expected refusal when foreign vertex at y={foreign_y:e} sits inside post-combination ball"
+            );
+        }
+
+        // 2c. When `survivor` (`w2`, 2 edges) moves to `deleted` (`w1`, 3 edges) at `(0, 0, 0)`,
+        // its moved ball reaches `(-1e-4, 0, 0)` even though `shared` at `(6.89e-5, 0, 0)` is
+        // `1.689e-4 > 1.378e-4` away: `growth_reaches_another` refuses before combining.
+        {
+            let (mut k, mut other_k, mut a, mut b, brep_h, other_h, v_shared, w1, w2) =
+                setup_boxes_and_split(Point3::new(6.89e-5, 0.0, 0.0), 6.89e-5);
+            let mut mgr =
+                ProtoTopologyManager::new(&k, (brep_h, &a), (other_h, &b), brep_h, 1e-5, 0.1, -1.0)
+                    .unwrap();
+            let mut records = NotifyRecords::default();
+            let mut attrs = AttributeStore::default();
+            let mut curves = Vec::new();
+            let mut extra = Vec::new();
+            let mut ti = TopologyIntersector::new(Some(brep_h), Some(other_h), 1e-5, 0.1);
+            let res: Result<()> = Context::with_notification_context(&mut k, |k, ctx| {
+                let settings = cache_kernels(k, Some(&other_k), ctx);
+                let mut pair = ArenaPair::new(
+                    &mut a,
+                    Some(&mut b),
+                    &mut curves,
+                    &mut extra,
+                    &mut records,
+                    &mut attrs,
+                    settings,
+                    ctx,
+                    Some(&mut other_k.context),
+                    NotificationKeys::Namespace(12),
+                );
+                let w1_pt = pair.vertex_point(w1)?;
+                let foreign_pt = Point3::new(-1.0e-4, 0.0, 0.0);
+                populate_mgr(
+                    &*k,
+                    &pair,
+                    &mut mgr,
+                    v_shared,
+                    w2,
+                    w1,
+                    &[w1_pt],
+                    Some((foreign_pt, v_shared, w2)),
+                );
+                ti.set_proto_topology_manager(Some(mgr));
+                ti.set_relationships(k, &mut pair)
+            })
+            .unwrap();
+            assert!(
+                res.is_err(),
+                "expected refusal when moved survivor ball reaches foreign vertex at -1e-4"
+            );
+        }
+    }
 }

@@ -65,7 +65,8 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     }
     let mut sources: Vec<u64> = Vec::new();
     for n in &names {
-        let id = source_occurrence(s, n).ok_or_else(|| bad(cmd, format!("no component or occurrence `{n}`")))?;
+        let id =
+            source_occurrence(s, n).map_err(|e| bad(cmd, e.to_string()))?.ok_or_else(|| bad(cmd, format!("no component or occurrence `{n}`")))?;
         if s.doc.inactive_pattern_occurrences().contains(&id) {
             return Err(bad(cmd, format!("`{n}` is a copy of a suppressed or rolled-back pattern")));
         }
@@ -175,16 +176,18 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-/// The occurrence a name means: an occurrence by name or id, else a component's first one.
-fn source_occurrence(s: &Session, key: &str) -> Option<u64> {
+/// The occurrence a name means: an occurrence by name or id, else a component's first one. A
+/// component name several components share is refused with their ids, as other component
+/// commands refuse it ([`solidcraft_doc::Document::resolve_component`]).
+fn source_occurrence(s: &Session, key: &str) -> solidcraft_doc::Result<Option<u64>> {
     let key = key.trim();
     if key.is_empty() || key == "0" || key.eq_ignore_ascii_case("root") {
-        return None;
+        return Ok(None);
     }
     if let Some(o) = s.doc.occurrences.iter().find(|o| o.name == key || o.id.to_string() == key) {
-        return Some(o.id);
+        return Ok(Some(o.id));
     }
-    s.doc.find_component(key).filter(|c| *c != 0).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id)
+    Ok(s.doc.resolve_component(key)?.filter(|c| *c != 0).and_then(|c| s.doc.occurrence_of(c)).map(|o| o.id))
 }
 
 /// A new component `<part> (mirror)` in `parent`, holding a Mirror feature of `component`'s own
@@ -230,6 +233,18 @@ fn opposite_hand(
 /// the pass before placed its source, so the passes repeat until nothing moves: a chain of
 /// mirrors settles in as many passes as it is long.
 pub(crate) fn follow(s: &mut Session) {
+    place(s, true);
+}
+
+/// [`follow`] for a drive's trial placements: the mirrored occurrences move with their sources,
+/// and the model is not rebuilt, as the drive moves the other parts without rebuilding it. So a
+/// study exported, traced, plotted, checked for collisions or previewed places a mirrored part
+/// where playing the study does.
+pub(crate) fn follow_in_drive(s: &mut Session) {
+    place(s, false);
+}
+
+fn place(s: &mut Session, rebuild: bool) {
     for _ in 0..=s.doc.assembly.mirrors.len().min(occurrence_mirror::MAX_MIRRORS) {
         if s.doc.assembly.mirrors.is_empty() {
             return;
@@ -251,7 +266,7 @@ pub(crate) fn follow(s: &mut Session) {
             }
         }
         // A feature that reads where a part is placed sees the new placements.
-        if !moves.is_empty() {
+        if rebuild && !moves.is_empty() {
             s.model.evaluate(&s.doc);
         }
     }

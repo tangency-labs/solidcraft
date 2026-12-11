@@ -61,11 +61,16 @@ screenshot is a render of the view), sends it as a draft, opens it in the person
 answers `{report, status: "pending"}`. `diagnostics.report_issue_status {report}` says where it is:
 `sending`, `opened` (with the draft's `url`), `filed`, `queued` (offline) or `failed`.
 
-An agent cannot agree to send the person's design or crash report. Asking for them (`design` or
-`crash: true`) sends nothing: the report dialog opens filled in with those boxes unticked
-(`awaiting_user`), and only the person can tick them and press Send report. The ticket's
-`consent` records `via: "agent"` and, when the person sent it from the dialog,
-`confirmed_by: "user"`. The command needs the app; a headless session refuses it.
+An agent cannot agree to send the person's design or crash report. The design goes with an
+agent's report only on the person's saved choice (the model box as they last left it in a report
+dialog, even one they cancelled): `design` omitted follows that choice, and `design: false` leaves
+the design out of a report sent directly. Asking for it (`design: true`) without that saved choice,
+or for the crash report (`crash: true`), sends nothing: the report dialog opens filled in
+(`awaiting_user`), with the model box as the person left it whatever `design` says, and only the
+person can tick the boxes and press Send report. The ticket's `consent` records `via: "agent"` and `confirmed_by`:
+`"saved_choice"` when the design went on that choice, `"user"` when the person sent it from the
+dialog. `repro` sends the failed command's parameters as they are, file paths included, even
+without the design. The command needs the app; a headless session refuses it.
 
 ## Replaying a failure
 

@@ -606,10 +606,17 @@ fn near_edges(
             }
             if last_edge != Some(ei) {
                 last_edge = Some(ei);
-                for v in crate::viewport::vertex_ends(e, ei, &b.running_on()).map(|v| at(*v)) {
+                // Whether an end is a vertex at all reads the body's exact faces: asked only for
+                // an end within reach (as hover does).
+                for (end, p) in [e.first(), e.last()].into_iter().enumerate() {
+                    let Some(v) = p.map(|p| at(*p)) else { continue };
                     if let Some(sp) = proj.to_screen(v) {
                         let dd = sp.distance(pos);
-                        if dd <= edge_px + 1.0 && visible(v, body_slack) && best_v.as_ref().is_none_or(|x| dd < x.dist_px) {
+                        if dd <= edge_px + 1.0
+                            && visible(v, body_slack)
+                            && best_v.as_ref().is_none_or(|x| dd < x.dist_px)
+                            && !b.running_on().at(ei, end)
+                        {
                             best_v = Some(VertexHit { body: b.name.clone(), dist_px: dd, point: v });
                         }
                     }

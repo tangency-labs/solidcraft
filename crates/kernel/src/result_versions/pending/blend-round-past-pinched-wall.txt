@@ -1,0 +1,1 @@
+blend: a round whose tangent chain passes a point where its side wall has no height (a ridge joined in front of the wall just reaches the edge, as a ring's lip touching the face it stands on) builds, the rounds either side of the point in two turns, where it was refused as a corner no blend builds (#27832)

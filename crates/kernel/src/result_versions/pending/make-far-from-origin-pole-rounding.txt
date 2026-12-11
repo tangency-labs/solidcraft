@@ -1,0 +1,1 @@
+make: account for rational pole coordinate rounding in Surface::find_singularities so spheres, cones, lofts and revolves to the axis far from the origin recognize exact poles (#29999)

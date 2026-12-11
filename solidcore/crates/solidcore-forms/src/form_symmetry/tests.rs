@@ -1,0 +1,571 @@
+//! Expected positions are the cage before it was pulled apart, or written out by hand.
+use super::*;
+use crate::form_cage::{build, CageGeometry, Primitive};
+use cad_geom::det;
+
+/// A cage that owns its controls and faces.
+#[derive(Clone, Default)]
+struct Net {
+    points: Vec<Vec3>,
+    faces: Vec<Vec<usize>>,
+}
+impl Net {
+    fn view(&self) -> Cage<'_> {
+        Cage {
+            points: &self.points,
+            faces: &self.faces,
+        }
+    }
+}
+
+fn primitive(kind: Primitive, dimensions: [f64; 3], segments: [usize; 3], radii: [f64; 2]) -> Net {
+    let CageGeometry { points, faces } = build(kind, dimensions, segments, radii, &[]).unwrap();
+    let points = points.into_iter().map(|p| p.to_array().into()).collect();
+    Net { points, faces }
+}
+fn block(dimensions: [f64; 3], segments: [usize; 3]) -> Net {
+    primitive(Primitive::Box, dimensions, segments, [0.0; 2])
+}
+/// The cage once for each map, as separate pieces.
+fn pieces(net: &Net, maps: &[&dyn Fn(Vec3) -> Vec3]) -> Net {
+    let mut out = Net::default();
+    for map in maps {
+        let first = out.points.len();
+        out.points.extend(net.points.iter().map(|&p| map(p)));
+        out.faces.extend(
+            net.faces
+                .iter()
+                .map(|face| face.iter().map(|v| v + first).collect()),
+        );
+    }
+    out
+}
+fn across_x(p: Vec3) -> Vec3 {
+    Vec3::new(-p.x, p.y, p.z)
+}
+/// The partner of each control by brute force: the control nearest its image.
+fn nearest(net: &Net, image: impl Fn(Vec3) -> Vec3) -> Vec<usize> {
+    let points = &net.points;
+    let near = |q: Vec3| {
+        (0..points.len()).min_by(|&a, &b| points[a].dist(q).total_cmp(&points[b].dist(q)))
+    };
+    points.iter().map(|&p| near(image(p)).unwrap()).collect()
+}
+fn find(net: &Net, wanted: impl Fn(Vec3) -> bool) -> usize {
+    net.points.iter().position(|&p| wanted(p)).unwrap()
+}
+fn plane(normal: Vec3, offset: f64) -> MirrorPlane {
+    MirrorPlane::new(normal, offset).unwrap()
+}
+fn assert_points(after: &[Vec3], expected: &Net) {
+    assert_eq!(after.len(), expected.points.len());
+    for (a, b) in after.iter().zip(&expected.points) {
+        assert!(a.dist(*b) < 1e-12, "{a:?} {b:?}");
+    }
+}
+
+/// One side pulled 25 mm out and 3 mm down, one seam control 0.4 mm off the plane.
+#[test]
+fn a_pulled_side_returns_to_the_kept_half() {
+    let original = block([350.0, 80.0, 80.0], [6, 2, 2]);
+    let mut net = original.clone();
+    let mut pulled = 0;
+    for p in net.points.iter_mut().filter(|p| p.y > 1.0) {
+        *p += Vec3::new(0.0, 25.0, -3.0);
+        pulled += 1;
+    }
+    let seam = find(&original, |p| p.y == 0.0 && p.x > 100.0);
+    net.points[seam].y = 0.4;
+    let made = mirrored(
+        net.view(),
+        plane(Vec3::Y * 2.0, 0.0),
+        MirrorKeep::Negative,
+        1e-6,
+    )
+    .unwrap();
+    assert_points(&made.points, &original);
+    assert_eq!(
+        made.partners,
+        nearest(&original, |p| Vec3::new(p.x, -p.y, p.z))
+    );
+    let fixed = original.points.iter().filter(|p| p.y == 0.0).count();
+    let report = made.report;
+    assert_eq!(
+        (report.groups, report.fixed),
+        ((original.points.len() - fixed) / 2, fixed)
+    );
+    assert_eq!(
+        (report.moved, report.mismatched),
+        (pulled + 1, 2 * pulled + 1)
+    );
+    // The pulled controls miss by the pull, 25 and 3 mm.
+    assert!(
+        (report.largest_move - 634.0_f64.sqrt()).abs() < 1e-12
+            && (report.deviation - 634.0_f64.sqrt()).abs() < 1e-12
+    );
+
+    // The seam belongs to either kept side.
+    for (keep, sign) in [(MirrorKeep::Negative, -1.0), (MirrorKeep::Positive, 1.0)] {
+        let made = mirrored(original.view(), plane(Vec3::Y, 0.0), keep, 1e-6).unwrap();
+        let kept: Vec<bool> = original.points.iter().map(|p| p.y * sign >= 0.0).collect();
+        assert_eq!(made.kept, kept);
+    }
+}
+
+/// Odd segment counts put no control on x = 0: the faces that cross it go onto themselves.
+#[test]
+fn a_plane_through_face_centres_pairs_across_the_faces() {
+    for segments in [[1, 1, 1], [3, 2, 1]] {
+        let original = block([6.0, 4.0, 2.0], segments);
+        let mut net = original.clone();
+        let pulled = find(&original, |p| p.x < 0.0);
+        net.points[pulled] += Vec3::new(-0.5, 0.25, 0.0);
+        let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Positive, 1e-6).unwrap();
+        assert_eq!(made.partners, nearest(&original, across_x));
+        assert_eq!(made.report.fixed, 0);
+        assert_points(&made.points, &original);
+    }
+}
+
+#[test]
+fn a_tilted_plane_keeps_the_pairs_of_the_layout() {
+    let net = block([4.0, 2.0, 2.0], [2, 1, 1]);
+    let (sin, cos) = det::sin_cos(20.0_f64.to_radians());
+    let (normal, offset) = (Vec3::new(cos, 0.0, sin), 0.1 * cos);
+    let height = |p: Vec3| normal.dot(p) - offset;
+    let made = mirrored(
+        net.view(),
+        plane(normal, offset),
+        MirrorKeep::Positive,
+        1e-6,
+    )
+    .unwrap();
+    assert_eq!(made.partners, nearest(&net, across_x));
+    assert_eq!(made.report.fixed, 4);
+    for (v, &w) in made.partners.iter().enumerate() {
+        let (p, q) = (made.points[v], made.points[w]);
+        assert!((p - normal * (2.0 * height(p))).dist(q) < 1e-12);
+        if height(net.points[v]) > height(net.points[w]) {
+            assert_eq!(p, net.points[v]);
+        }
+    }
+}
+
+/// A corner 0.2 mm off: two controls miss for a tolerance of 0.15 mm, none for 0.3 mm.
+#[test]
+fn averaging_meets_halfway_and_the_tolerance_only_counts() {
+    let mut net = block([4.0, 2.0, 2.0], [2, 1, 1]);
+    let corner = find(&net, |p| p.x > 1.0 && p.y > 0.0 && p.z > 0.0);
+    net.points[corner].x = 2.2;
+    for (tolerance, counted) in [(0.15, (2, 0)), (0.3, (0, 0)), (0.01, (2, 2))] {
+        let made = mirrored(
+            net.view(),
+            plane(Vec3::X, 0.0),
+            MirrorKeep::Average,
+            tolerance,
+        )
+        .unwrap();
+        assert_eq!(
+            (made.report.mismatched, made.report.moved),
+            counted,
+            "{tolerance}"
+        );
+        assert!(
+            (made.report.deviation - 0.2).abs() < 1e-12
+                && (made.report.largest_move - 0.1).abs() < 1e-12
+        );
+        let partner = made.partners[corner];
+        assert!(made.points[corner].dist(Vec3::new(2.1, 1.0, 1.0)) < 1e-12);
+        assert!(made.points[partner].dist(Vec3::new(-2.1, 1.0, 1.0)) < 1e-12);
+    }
+}
+
+#[test]
+fn cages_that_are_not_mirrored_are_refused() {
+    let refused = |net: &Net, x: f64| {
+        mirrored(net.view(), plane(Vec3::X, x), MirrorKeep::Positive, 1e-6).unwrap_err()
+    };
+    // A quad with a triangle on one edge and a quad on the next.
+    let xy = [
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+        [2.0, 0.5],
+        [1.0, 2.0],
+        [0.0, 2.0],
+    ];
+    let uneven = Net {
+        points: xy.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec(),
+        faces: vec![vec![0, 1, 2, 3], vec![2, 1, 4], vec![3, 2, 5, 6]],
+    };
+    assert_eq!(refused(&uneven, 0.5), Unsymmetric::NotMirrored);
+    // A quad and a triangle in a row along x. The layout mirrors about y = 0 only, which leaves
+    // every control on its side of x = 1.
+    let xy = [[0.0, -1.0], [2.0, -1.0], [2.0, 1.0], [0.0, 1.0], [3.0, 0.0]];
+    let row = Net {
+        points: xy.map(|[x, y]| Vec3::new(x, y, 0.0)).to_vec(),
+        faces: vec![vec![0, 1, 2, 3], vec![2, 1, 4]],
+    };
+    assert_eq!(refused(&row, 1.0), Unsymmetric::NotMirrored);
+    // Beside the cage, and touching its end faces.
+    for x in [5.0, -5.0, 2.0, -2.0] {
+        assert_eq!(
+            refused(&block([4.0, 2.0, 2.0], [2, 1, 1]), x),
+            Unsymmetric::PlaneMisses
+        );
+    }
+}
+
+/// Two controls of the ring at x = 1 drift to `x`: across the plane, level with their partners or
+/// exactly onto it. The layout still knows their side, so either half returns.
+#[test]
+fn controls_drifted_across_or_onto_the_plane_return() {
+    let original = block([6.0, 2.0, 2.0], [3, 1, 1]);
+    for x in [-0.2, -1.0, 0.0, 1e-10] {
+        let mut net = original.clone();
+        let ring = net.points.iter_mut().filter(|p| (p.x - 1.0).abs() < 1e-9);
+        ring.filter(|p| p.z > 0.0).for_each(|p| p.x = x);
+        for keep in [MirrorKeep::Negative, MirrorKeep::Positive] {
+            let made = mirrored(net.view(), plane(Vec3::X, 0.0), keep, 0.01).unwrap();
+            assert_eq!(made.partners, nearest(&original, across_x));
+            assert_eq!((made.report.mismatched, made.report.fixed), (4, 0));
+            // The image of (x, ..) is at -x, its partner at -1.
+            assert!((made.report.deviation - (1.0 - x)).abs() < 1e-12);
+            assert_points(&made.points, &original);
+        }
+    }
+}
+
+/// A strayed control of the kept half is placed as most of its neighbours are, not as the one that
+/// was pulled away.
+#[test]
+fn a_strayed_control_ignores_one_pulled_neighbour() {
+    let mut expected = block([6.0, 4.0, 2.0], [3, 2, 1]);
+    let pulled = find(&expected, |p| p.x > 2.0 && p.y == 0.0 && p.z > 0.0);
+    let strayed = find(&expected, |p| {
+        (p.x - 1.0).abs() < 1e-9 && p.y == 0.0 && p.z > 0.0
+    });
+    let partners = nearest(&expected, across_x);
+    let mut net = expected.clone();
+    net.points[pulled].z += 5.0;
+    net.points[strayed].x = -0.5;
+    expected.points[pulled].z += 5.0;
+    expected.points[partners[pulled]].z += 5.0;
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Positive, 1e-6).unwrap();
+    assert_points(&made.points, &expected);
+}
+
+/// Rings at x = -3, -1, 1 and 3. A plane between the two middle rings passes between the halves:
+/// either one is kept, or both move to the plane. On a middle ring or beyond it the halves meet
+/// beside the plane, so the layout is not mirrored about it. The tolerance changes nothing.
+#[test]
+fn a_plane_off_the_middle_must_pass_between_the_halves() {
+    let net = block([6.0, 2.0, 2.0], [3, 1, 1]);
+    let planes = [
+        (0.6, true),
+        (-0.9, true),
+        (1.0, false),
+        (-1.0, false),
+        (1.4, false),
+        (2.9, false),
+    ];
+    for (x, between) in planes {
+        for tolerance in [0.0, 10.0] {
+            let made = |keep| mirrored(net.view(), plane(Vec3::X, x), keep, tolerance);
+            if !between {
+                for keep in [
+                    MirrorKeep::Negative,
+                    MirrorKeep::Average,
+                    MirrorKeep::Positive,
+                ] {
+                    assert_eq!(made(keep).unwrap_err(), Unsymmetric::NotMirrored, "{x}");
+                }
+                continue;
+            }
+            let check = |keep, image: &dyn Fn(f64) -> f64| {
+                let points = made(keep).unwrap().points;
+                for (p, q) in points.iter().zip(&net.points) {
+                    assert!(p.dist(Vec3::new(image(q.x), q.y, q.z)) < 1e-12, "{x}");
+                }
+            };
+            check(MirrorKeep::Negative, &|at| {
+                if at < 0.0 {
+                    at
+                } else {
+                    2.0 * x + at
+                }
+            });
+            // Both halves move to the plane.
+            check(MirrorKeep::Average, &|at| at + x);
+            check(MirrorKeep::Positive, &|at| {
+                if at > 0.0 {
+                    at
+                } else {
+                    2.0 * x + at
+                }
+            });
+        }
+    }
+}
+
+/// A box of two segments with one end extruded by 8 mm has its rings at x = -20, 0, 20 and 28. Its
+/// layout is mirrored between the rings at 0 and 20. About the ring at x = 0, the middle of the box
+/// before, it is not, whichever side is kept; nor is the box extruded twice, whose middle ring is the
+/// one at x = 20. A plane between the rings at 0 and 20 mirrors the kept half.
+#[test]
+fn a_box_with_an_extruded_end_is_not_mirrored_about_its_old_middle() {
+    let bar = |rings: &[f64]| {
+        let segments = rings.len() - 1;
+        let mut net = block([segments as f64, 20.0, 20.0], [segments, 1, 1]);
+        // The rings of the block are 1 mm apart.
+        for p in &mut net.points {
+            p.x = rings[(p.x + segments as f64 / 2.0).round() as usize];
+        }
+        net
+    };
+    let once = bar(&[-20.0, 0.0, 20.0, 28.0]);
+    let twice = bar(&[-20.0, 0.0, 20.0, 28.0, 36.0]);
+    for keep in [
+        MirrorKeep::Positive,
+        MirrorKeep::Negative,
+        MirrorKeep::Average,
+    ] {
+        // A ring within 1e-10 mm of the plane lies on it.
+        let on_a_ring = [0.0, 1e-10, 20.0, 20.0 - 1e-10].map(|x| (&once, x));
+        for (net, x) in on_a_ring.into_iter().chain([(&twice, 0.0)]) {
+            let made = mirrored(net.view(), plane(Vec3::X, x), keep, 1e-6);
+            assert_eq!(made.unwrap_err(), Unsymmetric::NotMirrored, "{x}");
+        }
+    }
+    // The rings at 20 and 28 stay, their images about x = 5 lie at -10 and -18.
+    let made = mirrored(once.view(), plane(Vec3::X, 5.0), MirrorKeep::Positive, 1e-6).unwrap();
+    for (p, q) in made.points.iter().zip(&once.points) {
+        let x = [(-20.0, -18.0), (0.0, -10.0), (20.0, 20.0), (28.0, 28.0)]
+            .into_iter()
+            .find(|&(before, _)| before == q.x)
+            .unwrap()
+            .1;
+        assert!(p.dist(Vec3::new(x, q.y, q.z)) < 1e-12);
+    }
+}
+
+/// The far end of a bar pushed through to x = -2 turns its faces over, and a kept control 1.5 mm
+/// across the plane strays. Only faces that also turned against their own former side count as folded,
+/// so the kept half returns.
+#[test]
+fn a_folded_far_end_still_returns_to_the_kept_half() {
+    let original = block([6.0, 2.0, 2.0], [3, 1, 1]);
+    let mut net = original.clone();
+    for p in net.points.iter_mut().filter(|p| p.x > 2.5) {
+        p.x = -2.0;
+    }
+    let inner = find(&original, |p| p.x < -0.5 && p.x > -1.5);
+    net.points[inner].x = 0.5;
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Negative, 1e-6).unwrap();
+    assert_points(&made.points, &original);
+}
+
+/// Averaging, a control dragged 2.5 mm across the plane and past its partner. The partner, placed by its
+/// own neighbours first, brings it back.
+#[test]
+fn a_control_dragged_past_its_partner_is_averaged_back() {
+    let original = block([6.0, 2.0, 2.0], [3, 1, 1]);
+    let mut net = original.clone();
+    let dragged = find(&original, |p| p.x > 0.5 && p.x < 1.5);
+    net.points[dragged].x -= 2.5;
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Average, 1e-6).unwrap();
+    assert_points(&made.points, &original);
+}
+
+/// Rings at x = -10 and x = 14, both within the tolerance of the plane.
+#[test]
+fn a_tolerance_wider_than_the_cage_still_pairs() {
+    let original = block([20.0, 2.0, 2.0], [1, 1, 1]);
+    let mut net = original.clone();
+    net.points
+        .iter_mut()
+        .filter(|p| p.x > 0.0)
+        .for_each(|p| p.x = 14.0);
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Positive, 12.0).unwrap();
+    assert_eq!(made.partners, nearest(&original, across_x));
+    assert_eq!(made.report.mismatched, 0);
+    assert!(made.points.iter().all(|p| p.x.abs() == 14.0));
+}
+
+/// Parts of small cages moved farther than the cage is large. Each case needs another part of the
+/// search: to count the controls that miss before adding up by how much, more than one image, the
+/// face nearest to the plane as a start besides the farthest one, the farthest one, starts with rare
+/// corners, and images taken in the order of their place in the shell.
+#[test]
+fn parts_moved_far_away_keep_their_pairs() {
+    let check = |original: Net, moves: &dyn Fn(Vec3) -> bool, by: Vec3| {
+        let mut net = original.clone();
+        for p in net.points.iter_mut().filter(|p| moves(**p)) {
+            *p += by;
+        }
+        let pairing = pair(net.view(), &plane(Vec3::X, 0.0), &mut Work::new()).unwrap();
+        assert_eq!(pairing.partners, nearest(&original, across_x));
+    };
+    let sheet = |rows: usize| {
+        let size = [2.0, rows as f64, 1.0];
+        primitive(Primitive::Plane, size, [2, rows, 1], [0.0; 2])
+    };
+    let right = |p: Vec3| p.x > 0.5;
+    let left_top = |p: Vec3| p.z > 0.5 && p.x < -0.5;
+    let right_top = |p: Vec3| p.z > 1.5 && p.x > -0.5 && p.y < 0.5;
+    check(sheet(2), &right, Vec3::Y * 4.0);
+    check(block([4.0; 3], [2, 2, 2]), &left_top, Vec3::X * 30.0);
+    check(block([4.0; 3], [2, 2, 2]), &right_top, Vec3::Z * 30.0);
+    check(sheet(8), &right, Vec3::Y * -40.0);
+    let ring = primitive(Primitive::Torus, [40.0, 40.0, 30.0], [1, 1, 1], [20.0, 7.0]);
+    check(ring, &right, Vec3::Y * 4.0);
+}
+
+/// The right end of a bar turned by half a turn. Each corner then lies exactly at the mirror image of the
+/// opposite one, but those pairs do not split the bar into two halves.
+#[test]
+fn a_twisted_bar_is_untwisted() {
+    let original = block([20.0, 4.0, 2.0], [1, 1, 1]);
+    let mut net = original.clone();
+    for p in net.points.iter_mut().filter(|p| p.x > 0.0) {
+        *p = Vec3::new(p.x, -p.y, -p.z);
+    }
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Negative, 1e-6).unwrap();
+    assert_eq!(made.partners, nearest(&original, across_x));
+    assert_points(&made.points, &original);
+}
+
+/// Two wing halves 10 mm apart with nothing on the plane, one tip pulled.
+#[test]
+fn separate_halves_pair_with_each_other() {
+    let wing = block([4.0, 2.0, 2.0], [2, 1, 1]);
+    let original = pieces(&wing, &[&|p| p + Vec3::X * 5.0, &|p| p - Vec3::X * 5.0]);
+    let mut net = original.clone();
+    let tip = find(&original, |p| p.x < -6.0);
+    net.points[tip] += Vec3::new(-3.0, 0.5, 0.0);
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Positive, 1e-6).unwrap();
+    assert_eq!(made.partners, nearest(&original, across_x));
+    assert_eq!(
+        (made.report.groups, made.report.mismatched),
+        (wing.points.len(), 2)
+    );
+    assert_points(&made.points, &original);
+}
+
+/// Two halves 0.6 mm apart, the right one moved by 0.1 mm, so that every control misses its partner, and
+/// one corner of each 0.1 mm across the plane: each half still pairs with the other one, not with
+/// itself.
+#[test]
+fn drifted_separate_halves_pair_with_each_other() {
+    let wing = block([4.0, 2.0, 2.0], [2, 1, 1]);
+    let original = pieces(&wing, &[&|p| p + Vec3::X * 2.3, &|p| p - Vec3::X * 2.3]);
+    let mut net = original.clone();
+    for p in net.points.iter_mut().filter(|p| p.x > 0.0) {
+        p.y += 0.1;
+    }
+    let inner = |side: f64| {
+        find(&original, |p| {
+            p.x.abs() < 1.0 && p.x * side > 0.0 && p.y * side > 0.0
+        })
+    };
+    net.points[inner(1.0)].x -= 0.4;
+    net.points[inner(-1.0)].x += 0.4;
+    let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Average, 1e-6).unwrap();
+    assert_eq!(made.partners, nearest(&original, across_x));
+}
+
+/// A bar across the plane and two equal sheets beside it, every second sheet listing its corners the
+/// other way round, as a mirror image does. With both sheets on one side of the plane the layout
+/// still pairs them, but the plane does not pass between them: that pairing would carry one sheet
+/// across instead of mirroring it. So it is for two rows of two sheets, one row on either side and
+/// 10 mm along the plane from the other, where each sheet is nearest to the image of its neighbour.
+/// With one sheet on either side they mirror each other.
+#[test]
+fn separate_pieces_on_one_side_of_the_plane_are_not_mirrored() {
+    // Unit sheets parallel to the plane at `x`, from `y` on.
+    let with_sheets = |mut net: Net, sheets: &[[f64; 2]]| {
+        for (index, &[x, y]) in sheets.iter().enumerate() {
+            let first = net.points.len();
+            let mut corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                .map(|[along, up]| Vec3::new(x, y + along, up));
+            if index % 2 == 1 {
+                corners.reverse();
+            }
+            net.points.extend(corners);
+            net.faces.push((first..first + 4).collect());
+        }
+        net
+    };
+    let bar = || block([4.0, 2.0, 2.0], [2, 1, 1]);
+    let keeps = [
+        MirrorKeep::Positive,
+        MirrorKeep::Negative,
+        MirrorKeep::Average,
+    ];
+    let rows = [[1.0, 0.0], [2.0, 0.0], [-1.0, 10.0], [-2.0, 10.0]];
+    let on_one_side = [
+        with_sheets(bar(), &[[5.0, 3.0], [6.0, 3.0]]),
+        with_sheets(bar(), &[[-5.0, 3.0], [-6.0, 3.0]]),
+        with_sheets(Net::default(), &rows),
+    ];
+    for (net, keep) in on_one_side
+        .iter()
+        .flat_map(|net| keeps.map(|keep| (net, keep)))
+    {
+        let made = mirrored(net.view(), plane(Vec3::X, 0.0), keep, 1e-6);
+        assert_eq!(made.unwrap_err(), Unsymmetric::NotMirrored, "{keep:?}");
+    }
+    // Sheets at x = 5 and x = -6: the kept one stays, or both meet 5.5 mm from the plane.
+    let net = with_sheets(bar(), &[[5.0, 3.0], [-6.0, 3.0]]);
+    for (keep, x) in keeps.into_iter().zip([5.0, 6.0, 5.5]) {
+        let made = mirrored(net.view(), plane(Vec3::X, 0.0), keep, 1e-6).unwrap();
+        assert_points(&made.points, &with_sheets(bar(), &[[x, 3.0], [-x, 3.0]]));
+    }
+}
+
+/// Bars at x = -20 and 20 with two cubes between them, whose faces have the same corners as the ends
+/// of the bars. The right bar is three times as long, and moved along the plane by up to 500 mm.
+#[test]
+fn a_changed_part_finds_its_counterpart_among_others() {
+    let (bar, cube) = (
+        block([4.0, 2.0, 2.0], [2, 1, 1]),
+        block([2.0; 3], [1, 1, 1]),
+    );
+    let parts = |right: &dyn Fn(Vec3) -> Vec3| {
+        let mut net = pieces(&bar, &[&|p| p - Vec3::X * 20.0, right]);
+        let cubes = pieces(&cube, &[&|p| p, &|p| p + Vec3::Z * 4.0]);
+        let first = net.points.len();
+        net.points.extend(cubes.points);
+        let faces = cubes.faces.into_iter();
+        net.faces
+            .extend(faces.map(|face| face.iter().map(|v| v + first).collect()));
+        net
+    };
+    let original = parts(&|p| p + Vec3::X * 20.0);
+    for away in [0.0, 10.0, 500.0] {
+        let net = parts(&|p| Vec3::new(3.0 * p.x + 20.0, p.y + away, p.z));
+        let made = mirrored(net.view(), plane(Vec3::X, 0.0), MirrorKeep::Negative, 1e-6).unwrap();
+        assert_points(&made.points, &original);
+    }
+}
+
+/// A plane tilted until it cuts through the corners of both halves. The corners of the kept half
+/// beyond it would fold the faces beside them, wherever they go.
+#[test]
+fn a_plane_through_the_corners_of_both_halves_is_refused() {
+    let net = block([8.0, 4.0, 2.0], [1, 4, 1]);
+    let tilted = |x: f64| {
+        mirrored(
+            net.view(),
+            plane(Vec3::new(x, 24.0, 0.0), 0.0),
+            MirrorKeep::Positive,
+            1e-6,
+        )
+    };
+    assert_eq!(tilted(7.0).unwrap_err(), Unsymmetric::Across(2));
+    assert_eq!(
+        tilted(3.0).unwrap().partners,
+        nearest(&net, |p| Vec3::new(p.x, -p.y, p.z))
+    );
+}

@@ -373,7 +373,24 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
-        return Err(bad(cmd, "unknown body name"));
+        // A body its feature failed to build is named by the feature's error, not as unknown
+        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
+        // body's own or, for a component placed more than once, its name in a placement
+        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
+        let placements = s.doc.placements();
+        let names = |f: &solidcraft_doc::Feature, name: &str| {
+            f.body_names.iter().any(|own| {
+                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+            })
+        };
+        let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
+        let failed = missing.into_iter().find_map(|name| {
+            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
+                let error = s.model.result(f.id)?.error.as_ref()?;
+                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
+            })
+        });
+        return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
     if let Some((region, inside)) = region {
         let bounds_list: Vec<solidcraft_kernel::Result<solidcraft_geom::Aabb3>> = if selected.len() > 1 {
@@ -1181,11 +1198,22 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
     let doc = s.doc_mut();
+    let assigned: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
+    let mut deferred_copies = Vec::new();
     for b in &bodies {
-        if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.has_copy_material_lineage(b) {
+        if doc.copy_material_sources_covered_by(b, &assigned) {
+            doc.materials.remove(b);
+            deferred_copies.push(b.as_str());
+        } else if canonical == solidcraft_doc::DEFAULT_MATERIAL && !doc.has_copy_material_lineage(b) {
             doc.materials.remove(b);
         } else {
             doc.materials.insert(b.clone(), canonical.clone());
+        }
+    }
+    for b in deferred_copies {
+        let resolved = doc.resolved_body_material(b).unwrap_or(solidcraft_doc::DEFAULT_MATERIAL);
+        if !resolved.eq_ignore_ascii_case(&canonical) {
+            doc.materials.insert(b.to_string(), canonical.clone());
         }
     }
     typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, param_warnings: Vec::new() })
@@ -1288,18 +1316,30 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
             (b.clone(), *pt, n)
         })
         .collect();
-    let a = &mut s.doc_mut().appearances;
+    let previous_body_looks: Vec<(String, Option<solidcraft_doc::appearance::Look>)> =
+        bodies.iter().map(|b| (b.clone(), s.doc.appearances.bodies.get(b).cloned())).collect();
+    let doc = s.doc_mut();
     for b in &bodies {
         match &look {
-            Some(l) => a.bodies.insert(b.clone(), l.clone()),
-            None => a.bodies.remove(b),
+            Some(l) => doc.appearances.bodies.insert(b.clone(), l.clone()),
+            None => doc.appearances.bodies.remove(b),
         };
         // A mesh body has one face, the whole body: a look on that face would hide every body
         // look from then on, so the body's look replaces it (#22573).
         if st.body(b).is_some_and(|mb| mb.body.is_mesh()) {
-            a.faces.retain(|f| f.body != *b);
+            doc.appearances.faces.retain(|f| f.body != *b);
         }
     }
+    if !previous_body_looks.is_empty() {
+        let changed: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            previous_body_looks.iter().map(|(b, old)| (b.as_str(), old.clone())).collect();
+        for copy in doc.propagate_copy_appearances(&changed) {
+            if st.body(&copy).is_some_and(|mb| mb.body.is_mesh()) {
+                doc.appearances.faces.retain(|f| f.body != copy);
+            }
+        }
+    }
+    let a = &mut doc.appearances;
     for (body, pt) in &faces {
         // One entry per face: a new one replaces any at the same spot.
         a.faces.retain(|f| !(f.body == *body && f.point.dist(*pt) < 1e-9));

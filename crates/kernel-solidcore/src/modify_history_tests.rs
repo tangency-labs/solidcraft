@@ -9,7 +9,7 @@ use cad_geom::det::DetMath;
 #[path = "../../../solidcore/crates/solidcore/tests/support/annular_samples.rs"]
 mod annular_samples;
 
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::body::Body;
@@ -1079,6 +1079,52 @@ mod smlib {
         assert!((volume(&frustum) - exact).abs() < 1e-3, "{} vs {exact}", volume(&frustum));
         let e = offset_backend::draft(&b, &[Vec3::new(20.0, 15.0, 20.0)], &Plane::XY, Vec3::Z, 5.0 * deg).unwrap_err();
         assert!(e.to_string().contains("not supported yet"), "{e}");
+    }
+
+    /// A 1 mm plate, 31.785 long and 3.05 wide, whose far end is an R4.65 arc tangent to its
+    /// long side at (31.785, 3.05): its top face ends in a tip that thins as d² / 2R. SMLib was
+    /// given a point inside the face and picked the face again; here that point fell 3 µm from
+    /// the tip, 4e-7 mm from the long side, and Draft and Offset Face were refused as "equally
+    /// near two faces". The face is now handed over by its index.
+    #[test]
+    fn a_top_face_ending_in_a_tangent_tip_drafts_and_offsets() {
+        let (l, w, r) = (31.785_f64, 3.05_f64, 4.65_f64);
+        // The arc's centre is (l, c), c = w - r; it meets y = 0 at x = l - h.
+        let c = w - r;
+        let h = (r * r - c * c).sqrt();
+        let (from, to) = (cad_geom::det::atan2(-c, -h), std::f64::consts::FRAC_PI_2);
+        let outer = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::ZERO, b: Vec2::new(l - h, 0.0) },
+                Seg2::Arc { center: Vec2::new(l, c), radius: r, start: from, sweep: to - from },
+                Seg2::Line { a: Vec2::new(l, w), b: Vec2::new(0.0, w) },
+                Seg2::Line { a: Vec2::new(0.0, w), b: Vec2::ZERO },
+            ],
+        };
+        let plate = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 1.0).unwrap().pop().unwrap();
+        // The outline is 0 <= x <= l - sqrt(r² - (y - c)²) over 0 <= y <= w: its area, and the
+        // moment of that area about the long side y = w, from the antiderivatives of
+        // sqrt(r² - t²) and t sqrt(r² - t²), t = y - c.
+        let s = |t: f64| 0.5 * (t * (r * r - t * t).sqrt() + r * r * cad_geom::det::asin(t / r));
+        let ts = |t: f64| -cad_geom::det::powf(r * r - t * t, 1.5) / 3.0;
+        let area = l * w - (s(w - c) - s(-c));
+        let moment = l * w * w / 2.0 - ((w - c) * (s(w - c) - s(-c)) - (ts(w - c) - ts(-c)));
+        assert!((volume(&plate) - area).abs() < 1e-6, "{} vs {area}", volume(&plate));
+        let top = Vec3::new(0.4 * l, w / 2.0, 1.0);
+
+        // Drafted 10° about its line on the plane y = w, pull +y: a positive angle leans a face
+        // in going along the pull, so the top, which lies against the pull from that line, rises
+        // (w - y) tan 10° above z = 1.
+        let deg = std::f64::consts::PI / 180.0;
+        let neutral = Plane { origin: Vec3::new(0.0, w, 0.0), x: Vec3::X, y: Vec3::Z };
+        let drafted = offset_backend::draft(&plate, &[top], &neutral, Vec3::Y, 10.0 * deg).unwrap_or_else(|e| panic!("{e}"));
+        let exact = area + cad_geom::det::tan(10.0 * deg) * moment;
+        assert!((volume(&drafted) - exact).abs() < 1e-6, "{} vs {exact}", volume(&drafted));
+
+        // Moved up 0.2: the plate is 1.2 thick.
+        let (moved, faces) = offset_backend::offset_faces(&plate, &[top], 0.2).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(faces, [face_at(&plate, top)]);
+        assert!((volume(&moved) - 1.2 * area).abs() < 1e-6, "{} vs {}", volume(&moved), 1.2 * area);
     }
 
     /// #22807: drafting an Ø20 x 100 mm cylinder by 6° about XY closes the cone to an apex at

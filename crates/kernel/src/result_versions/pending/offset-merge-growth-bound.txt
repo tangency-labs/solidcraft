@@ -1,0 +1,1 @@
+offset: a shell, thicken or face offset runs the boolean union, difference and piecewise merge, so a wall's stored tolerances come out smaller where the old growth was past the bound, and a gap past it is refused (#23891)

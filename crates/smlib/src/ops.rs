@@ -696,10 +696,7 @@ impl Brep {
     /// body's face order. An empty selection gives a closed hollow body.
     pub fn shell_faces(&self, open: &[usize], thickness: f64) -> Result<Brep> {
         let r = core::offset::shell_faces(self.core(), open, thickness).map(Brep::made_core);
-        trace::made("shell", &[self], &r, || {
-            let picked: Vec<_> = open.iter().map(|face| json!({"index": face, "at": []})).collect();
-            json!({"open_faces": {"kind": "face", "picked": picked}, "thickness": thickness})
-        });
+        trace::made("shell", &[self], &r, || json!({"open_faces": traced_face_indices(open), "thickness": thickness}));
         r
     }
 
@@ -710,6 +707,15 @@ impl Brep {
     pub fn offset_faces(&self, faces: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {
         let r = core::offset::offset_faces(self.core(), faces, tolerance, distance).map(Brep::made_core);
         trace::made("offset_faces", &[self], &r, || json!({"faces": trace::picks(self, PickKind::Face, faces, tolerance), "distance": distance}));
+        r
+    }
+
+    /// [`Brep::offset_faces`] of the faces at the given indices in this body's face order, for an
+    /// application that already knows which faces it means: no point is picked again, so a face
+    /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still moves.
+    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<Brep> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(Brep::made_core);
+        trace::made("offset_faces", &[self], &r, || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }
 
@@ -806,6 +812,23 @@ impl Brep {
         r
     }
 
+    /// [`Brep::draft`] of the faces at the given indices in this body's face order, for an
+    /// application that already knows which faces it means: no point is picked again, so a face
+    /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still drafts.
+    pub fn draft_faces(&self, faces: &[usize], neutral_origin: [f64; 3], neutral_normal: [f64; 3], pull: [f64; 3], angle: f64) -> Result<Brep> {
+        if faces.is_empty() {
+            return Err(Error::Argument);
+        }
+        let r = core::offset::draft_faces(self.core(), faces, neutral_origin, neutral_normal, pull, angle).map(Brep::made_core);
+        trace::made(
+            "draft",
+            &[self],
+            &r,
+            || json!({"faces": traced_face_indices(faces), "neutral_origin": neutral_origin, "neutral_normal": neutral_normal, "pull": pull, "angle": angle}),
+        );
+        r
+    }
+
     /// [`Brep::blend`] and its kin on solidcore (`core::blend::blend`).
     #[allow(clippy::too_many_arguments)]
     fn core_blend(
@@ -823,6 +846,11 @@ impl Brep {
         }
         core::blend::blend(self.core(), kind, edges, sizes, tolerance, corners, setbacks, open).map(Brep::made_core)
     }
+}
+
+fn traced_face_indices(faces: &[usize]) -> serde_json::Value {
+    let picked: Vec<_> = faces.iter().map(|face| json!({"index": face, "at": []})).collect();
+    json!({"kind": "face", "picked": picked})
 }
 
 fn traced_edge_indices(edges: &[usize]) -> serde_json::Value {

@@ -44,6 +44,7 @@
 //! | [`WEIGHT_MIN`], [`WEIGHT_MAX`], [`WEIGHT_TOL`] | `NL_WMIN`, `NL_WMAX`, `NL_WTOL` |
 //! | [`Surface::displace_cpts`]                   | none                              |
 //! | [`falloff_weight`], [`FalloffShape`]         | none                              |
+//! | [`Surface::clamped_collapsed_side`], [`Surface::clamped_collapsed_sides`], [`NetSide`] | none |
 //!
 //! Deviations:
 //! - [`Surface`] owns its control net and knot arrays (upstream points at caller- or
@@ -1089,6 +1090,178 @@ impl Surface {
         self.cpt(i, j)
             .map_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN), CPoint::to_euclid)
     }
+
+    /// Returns the collapsed 3D point `Some(p0)` if `side` is a clamped natural boundary
+    /// of this NURBS net whose control points all represent the same point `p0` within
+    /// `exact_tol` (plus the rational rounding bound on homogeneous coordinates below;
+    /// zero coordinate-scale allowance on non-rational nets). Returns `None` if `side` is
+    /// unclamped, has fewer than two control points, has a non-finite or non-positive
+    /// weight / non-3D point, disagrees with `expected_param` beyond [`EFF_ZERO`], or its
+    /// control points are separated beyond that bound.
+    ///
+    /// Evaluating a rational NURBS surface far from the origin divides `sum(N_i w_i P_i)`
+    /// by `sum(N_i w_i)`, which introduces `O(eps * |P|)` rounding across sample points
+    /// even when every control point on the clamped boundary represents the same point `P`.
+    /// Checking the boundary control points directly avoids evaluation-sum drift and keeps
+    /// zero coordinate-scale allowance on non-rational nets (so a translated, genuinely
+    /// separated non-rational boundary is never collapsed). On rational boundaries, storing
+    /// `(fl(w_i P), w_i)` and recovering `p0 = fl(H_0 / w_0)` satisfies
+    /// `|H_i.a - w_i p0.a| <= w_i * 4u * |p0.a|` per axis (`u = eps / 2`, Higham 2002 §3.1
+    /// Theorem 3.1; `8u = 4 * eps` after one rigid transform or knot refinement).
+    #[must_use]
+    pub fn clamped_collapsed_side(
+        &self,
+        side: NetSide,
+        expected_param: Option<f64>,
+        exact_tol: f64,
+    ) -> Option<Vec3> {
+        let is_clamped_start = |knots: &[f64], order: usize| -> bool {
+            let Some(head) = knots.get(..order) else {
+                return false;
+            };
+            let Some(&k0) = head.first() else {
+                return false;
+            };
+            if expected_param.is_some_and(|t| (t - k0).abs() > crate::math::EFF_ZERO) {
+                return false;
+            }
+            head.iter().all(|&t| t == k0)
+        };
+        let is_clamped_end = |knots: &[f64], order: usize| -> bool {
+            let Some(start) = knots.len().checked_sub(order) else {
+                return false;
+            };
+            let Some(tail) = knots.get(start..) else {
+                return false;
+            };
+            let Some(&kn) = tail.last() else {
+                return false;
+            };
+            if expected_param.is_some_and(|t| (t - kn).abs() > crate::math::EFF_ZERO) {
+                return false;
+            }
+            tail.iter().all(|&t| t == kn)
+        };
+
+        let (clamped, count) = match side {
+            NetSide::UMin => (
+                is_clamped_start(self.u_knots(), self.p + 1),
+                self.m.checked_add(1)?,
+            ),
+            NetSide::VMin => (
+                is_clamped_start(self.v_knots(), self.q + 1),
+                self.n.checked_add(1)?,
+            ),
+            NetSide::UMax => (
+                is_clamped_end(self.u_knots(), self.p + 1),
+                self.m.checked_add(1)?,
+            ),
+            NetSide::VMax => (
+                is_clamped_end(self.v_knots(), self.q + 1),
+                self.n.checked_add(1)?,
+            ),
+        };
+        if !clamped || count < 2 {
+            return None;
+        }
+        let side_cpt = |idx: usize| -> Option<CPoint> {
+            match side {
+                NetSide::UMin => self.cpt(0, idx).ok(),
+                NetSide::VMin => self.cpt(idx, 0).ok(),
+                NetSide::UMax => self.cpt(self.n, idx).ok(),
+                NetSide::VMax => self.cpt(idx, self.m).ok(),
+            }
+        };
+
+        let first = side_cpt(0)?;
+        let mut rational = self.is_rational();
+        if !rational {
+            for idx in 0..count {
+                if side_cpt(idx)?.w != NOW {
+                    rational = true;
+                    break;
+                }
+            }
+        }
+        if !rational {
+            if first.z == NOZ
+                || !first.x.is_finite()
+                || !first.y.is_finite()
+                || !first.z.is_finite()
+            {
+                return None;
+            }
+            let p0 = Vec3::new(first.x, first.y, first.z);
+            for idx in 0..count {
+                let c = side_cpt(idx)?;
+                if c.z == NOZ
+                    || !c.x.is_finite()
+                    || !c.y.is_finite()
+                    || !c.z.is_finite()
+                    || (Vec3::new(c.x, c.y, c.z) - p0).length() > exact_tol
+                {
+                    return None;
+                }
+            }
+            return Some(p0);
+        }
+
+        let w0 = if first.w == NOW { 1.0 } else { first.w };
+        if first.z == NOZ || !w0.is_finite() || w0 <= 0.0 {
+            return None;
+        }
+        let p0 = Vec3::new(first.x / w0, first.y / w0, first.z / w0);
+        if !p0.x.is_finite() || !p0.y.is_finite() || !p0.z.is_finite() {
+            return None;
+        }
+        let rel_bound = 4.0 * f64::EPSILON;
+        let tol_x = exact_tol + rel_bound * p0.x.abs();
+        let tol_y = exact_tol + rel_bound * p0.y.abs();
+        let tol_z = exact_tol + rel_bound * p0.z.abs();
+        for idx in 0..count {
+            let c = side_cpt(idx)?;
+            let w = if c.w == NOW { 1.0 } else { c.w };
+            if c.z == NOZ
+                || !w.is_finite()
+                || w <= 0.0
+                || !c.x.is_finite()
+                || !c.y.is_finite()
+                || !c.z.is_finite()
+                || (c.x - w * p0.x).abs() > w * tol_x
+                || (c.y - w * p0.y).abs() > w * tol_y
+                || (c.z - w * p0.z).abs() > w * tol_z
+            {
+                return None;
+            }
+        }
+        Some(p0)
+    }
+
+    /// Collapsed point of each clamped natural boundary of this net, in
+    /// `[UMin, VMin, UMax, VMax]` order ([`Surface::clamped_collapsed_side`]).
+    #[must_use]
+    pub fn clamped_collapsed_sides(&self, exact_tol: f64) -> [Option<Vec3>; 4] {
+        [
+            self.clamped_collapsed_side(NetSide::UMin, None, exact_tol),
+            self.clamped_collapsed_side(NetSide::VMin, None, exact_tol),
+            self.clamped_collapsed_side(NetSide::UMax, None, exact_tol),
+            self.clamped_collapsed_side(NetSide::VMax, None, exact_tol),
+        ]
+    }
+}
+
+/// One of the four natural boundaries of a NURBS surface net (`u = u_min`, `v = v_min`,
+/// `u = u_max`, `v = v_max`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetSide {
+    /// Constant `u = u_min` (row `0`).
+    UMin,
+    /// Constant `v = v_min` (column `0`).
+    VMin,
+    /// Constant `u = u_max` (row `n`).
+    UMax,
+    /// Constant `v = v_max` (column `m`).
+    VMax,
 }
 
 /// One direction of `N_SrfReparamToInterval`: `U[0..=p] = lo`,
@@ -1533,5 +1706,107 @@ mod tests {
             s.enet(0, 9, 0, 0),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Index))
         ));
+    }
+
+    #[test]
+    fn clamped_collapsed_side_rational_and_nonrational_bounds() {
+        let x_far = f64::from(1_i32 << 27);
+        let gap = 1.0 / f64::from(1_i32 << 20);
+        let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+
+        // Rational clamped net with VMin collapsed at x_far and distinct weights: exact
+        // collapse returns Some(p0), while a 2^-20 separation returns None.
+        let make_rat = |sep: f64| {
+            let weights = [1.0, w_mid, 1.0];
+            let xs = [x_far, x_far + 0.5 * sep, x_far + sep];
+            let net = (0..3)
+                .map(|i| {
+                    let w = weights[i];
+                    vec![
+                        CPoint::new(xs[i] * w, 0.0, 0.0, w),
+                        CPoint::new(xs[i] * w, w, 0.0, w),
+                    ]
+                })
+                .collect();
+            Surface::new(
+                net,
+                2,
+                1,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                vec![0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap()
+        };
+        let collapsed = make_rat(0.0);
+        assert_eq!(
+            collapsed.clamped_collapsed_side(NetSide::VMin, Some(0.0), 0.0),
+            Some(Vec3::new(x_far, 0.0, 0.0))
+        );
+        // Mismatched expected_param rejects an interior/trimmed slice.
+        assert_eq!(
+            collapsed.clamped_collapsed_side(NetSide::VMin, Some(0.25), 0.0),
+            None
+        );
+        assert_eq!(
+            collapsed.clamped_collapsed_sides(0.0),
+            [
+                None,
+                Some(Vec3::new(x_far, 0.0, 0.0)),
+                None,
+                Some(Vec3::new(x_far, 1.0, 0.0)),
+            ]
+        );
+        // 2^-20 separation on rational net at 2^27 is not collapsed.
+        let separated_rat = make_rat(gap);
+        assert_eq!(
+            separated_rat.clamped_collapsed_side(NetSide::VMin, Some(0.0), 1e-10),
+            None
+        );
+
+        // Non-rational net with 2^-20 separation at 2^27 keeps zero scale allowance.
+        let separated_nr = Surface::new(
+            vec![
+                vec![
+                    CPoint::from_point(Vec3::new(x_far, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far, 1.0, 0.0)),
+                ],
+                vec![
+                    CPoint::from_point(Vec3::new(x_far + gap, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far + gap, 1.0, 0.0)),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        assert_eq!(
+            separated_nr.clamped_collapsed_side(NetSide::VMin, Some(0.0), 1e-10),
+            None
+        );
+
+        // Unclamped v knot vector must return None even with identical boundary control points.
+        let unclamped = Surface::new(
+            vec![
+                vec![
+                    CPoint::from_point(Vec3::new(x_far, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far, 1.0, 0.0)),
+                ],
+                vec![
+                    CPoint::from_point(Vec3::new(x_far, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(x_far, 1.0, 0.0)),
+                ],
+            ],
+            1,
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![0.0, 0.25, 0.75, 1.0],
+        )
+        .unwrap();
+        assert_eq!(
+            unclamped.clamped_collapsed_side(NetSide::VMin, None, 1e-10),
+            None
+        );
     }
 }

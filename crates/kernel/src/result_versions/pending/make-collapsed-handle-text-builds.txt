@@ -1,0 +1,1 @@
+make: an extruded letter whose font curve stops at a corner with its handle collapsed onto it (zero speed) passes the solid check, so text the check refused now builds (#26442)

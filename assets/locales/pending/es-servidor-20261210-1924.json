@@ -1,0 +1,26 @@
+{
+  "es": {
+    "FINISH ASSEMBLE": "FINALIZAR ENSAMBLAJE",
+    "dialog.custom_axis_help": "Eje personalizado\nHaz clic para seleccionar un eje de reemplazo",
+    "dialog.custom_axis_help_at": "Eje personalizado\nLa arista o cara en {point}\nHaz clic para seleccionar un eje de reemplazo",
+    "dialog.custom_axis_help_line": "Eje personalizado\nOrigen: {origin}\nDirección: {direction}\nHaz clic para seleccionar un eje de reemplazo",
+    "drawing_export.batch_cancelled": "Exportación cancelada. Se han escrito {done} de {total} archivos.",
+    "drawing_export.batch_changed": "El dibujo o las hojas seleccionadas han cambiado. Vuelve a abrir Exportar dibujo.",
+    "drawing_export.batch_exists": "El destino ya existe. Elige otra carpeta o mueve el archivo existente.",
+    "drawing_export.batch_failed": "Se han escrito {done} de {total} archivos. No se pudo escribir {path}. {reason}",
+    "drawing_export.batch_outside": "{status} Objetos fuera de la hoja: {count}.",
+    "drawing_export.batch_preparing": "Preparando la exportación de hojas",
+    "drawing_export.batch_progress": "Exportando la hoja {sheet} de {total}",
+    "drawing_export.batch_requires_folder": "Para exportar las hojas seleccionadas se necesita una carpeta de destino.",
+    "help.solid.wedge": "Crea una cuña a partir del tamaño de una caja y la extensión en X y Z de su cara a lo largo de Y, desde un punto de esquina. Úsala para rampas, bloques ahusados y prismas triangulares sin dibujar antes un boceto.",
+    "thread.series.camera_filter": "Filtro de cámara (ISO 1948)",
+    "ui.drawing_export.selected_note": "Cada hoja seleccionada se escribe como un archivo independiente en la carpeta de destino.",
+    "ui.drawing_export.selected_sheets": "Hojas seleccionadas",
+    "ui.wedge_title": "CUÑA",
+    "ui.wedge_top_face": "Cara superior",
+    "ui.wedge_top_x_max": "X máx. superior",
+    "ui.wedge_top_x_min": "X mín. superior",
+    "ui.wedge_top_z_max": "Z máx. superior",
+    "ui.wedge_top_z_min": "Z mín. superior"
+  }
+}

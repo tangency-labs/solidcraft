@@ -1799,6 +1799,28 @@ mod tests {
     }
 
     #[test]
+    fn deleting_both_ring_chamfers_from_an_imported_annulus_restores_the_sharp_end() {
+        // The STEP round trip bounds both cylindrical walls at their chamfer rails.
+        let bevelled = turned(&[(6.0, 0.0), (12.0, 0.0), (12.0, 7.0), (11.0, 8.0), (7.0, 8.0), (6.0, 7.0)]);
+        let imported = step_roundtrip(&bevelled);
+        assert_eq!(imported.face_count(), 6);
+        let chamfers = picked_faces(&imported, &[Vec3::new(11.5, 0.0, 7.5), Vec3::new(6.5, 0.0, 7.5)]);
+        assert_ne!(chamfers[0], chamfers[1]);
+
+        let healed = delete_faces(&imported, &chamfers).unwrap();
+        let record = healed.record();
+        assert_eq!((record.faces.len(), record.edges.len(), record.vertices.len(), record.shells.len()), (4, 6, 4, 1));
+        assert_eq!(cylinder_faces(&healed).len(), 2);
+        for radius in [6.0, 12.0] {
+            assert_eq!(healed.classify_point(Vec3::new(radius, 0.0, 8.0)).unwrap(), crate::PointClass::OnBoundary);
+        }
+        assert!(crate::failing_check(&healed).unwrap().is_none());
+        let expected = 8.0 * (12.0 * 12.0 - 6.0 * 6.0) * std::f64::consts::PI;
+        let measured = healed.volume_at(1e-8).unwrap();
+        assert!((measured - expected).abs() < 1e-6, "{measured} vs {expected}");
+    }
+
+    #[test]
     fn delete_one_round_or_its_ball_corner_on_a_rounded_housing() {
         use solidcraft_geom::Vec3Geom;
 

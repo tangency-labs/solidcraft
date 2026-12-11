@@ -1181,6 +1181,129 @@ fn unequal_convex_chamfers_at_an_l_block_s_inner_corner_are_refused_past_their_f
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
+/// The L block's upright (concave, size c) chamfered with one top edge at its top end (convex,
+/// size s), the other top edge there left sharp (SolidCraft #23136, case 2). In V's frame of
+/// [`an_l_block_s_inner_corner_of_three_chamfers_is_mitred`], with the convex edge along u, the
+/// concave chamfer adds the wedge `u, v > 0, u + v < c` the whole height, `20 c^2 / 2`, and the
+/// convex one takes the strip `v > w - s` along its edge, `L s^2 / 2` (L the edge's length). Its
+/// rail on the top meets the sharp edge's line at `P = (0, -s, 0)`, the concave chamfer's rail
+/// on the wall `u = 0` meets the sharp edge at `R = (0, c, 0)`, and the two rails on the wall
+/// `v = 0` cross at `X = (c, 0, s)`. The corner's face is the triangle P X R, in the plane
+/// `w = s u / c`. Over `v < 0` the strip ends on that plane, which leaves the tetrahedron P V X
+/// and the point s below V of it, `c s^2 / 6`; over `v > 0` the plane takes the tetrahedron
+/// V X R and that point's foot (c, 0, 0) of the wedge, `s c^2 / 6`. So the solid is
+/// `18000 + 10 c^2 - L s^2 / 2 + c s (s - c) / 6`, with three more faces. The same holds with
+/// the other top edge chamfered (L = 15).
+#[test]
+fn an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane() {
+    all_fixes();
+    for (convex_at, length, c, s) in [
+        ([30.0, 15.0, 20.0], 20.0, 2.0, 2.0),
+        ([20.0, 22.5, 20.0], 15.0, 1.5, 1.0),
+        ([30.0, 15.0, 20.0], 20.0, 0.5, 2.0),
+    ] {
+        let want = 18000.0 + 10.0 * c * c - length * s * s / 2.0 + c * s * (s - c) / 6.0;
+        let b = l_block();
+        let e = [[20.0, 15.0, 10.0], convex_at].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &e, &[c, s], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{convex_at:?} c {c} s {s}: {err:?}"));
+        let v = b.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "{convex_at:?} c {c} s {s}: {v} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], 11, "{convex_at:?} c {c} s {s}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{convex_at:?} c {c} s {s}"
+        );
+    }
+}
+
+/// The L block's upright chamfered (size c) with the top edge along x at both its ends, the
+/// top edge at z = 20 and the bottom edge at z = 0: two corners of
+/// [`an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane`]
+/// that share the concave chamfer, the bottom one its mirror image in `z = 10`:
+/// `18000 + 10 c^2 - 2 (20 s^2 / 2 - c s (s - c) / 6)`, with five more faces.
+#[test]
+fn an_l_block_s_concave_chamfer_meets_a_convex_chamfer_at_both_its_ends() {
+    all_fixes();
+    let (c, s) = (2.0_f64, 1.5_f64);
+    let want = 18000.0 + 10.0 * c * c - 2.0 * (10.0 * s * s - c * s * (s - c) / 6.0);
+    let b = l_block();
+    let e = [[20.0, 15.0, 10.0], [30.0, 15.0, 20.0], [30.0, 15.0, 0.0]].map(|p| edge_at(&b, p));
+    blend(&b, Blend::Chamfer, &e, &[c, s, s], &[], Corners::Filled).unwrap();
+    let v = b.volume(1e-10).unwrap();
+    assert!((v - want).abs() <= 1e-9 * want, "{v} vs {want}");
+    assert_eq!(b.counts().unwrap()[0], 13);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// The pillar's foot of [`a_pillar_s_foot_corner_of_three_chamfers_is_mitred`] with its upright
+/// (convex, size c) and one foot edge (concave, size s) chamfered, the other foot edge left
+/// sharp: the L block's corner of
+/// [`an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane`]
+/// with material and space exchanged, the upright the L's upright and the foot edge its top
+/// edge (both 20 long). So the volume moves by the opposite of the L's:
+/// `14400 - 10 c^2 + 10 s^2 - c s (s - c) / 6`, with three more faces.
+#[test]
+fn a_pillar_s_upright_chamfer_and_one_foot_chamfer_are_closed_by_a_plane() {
+    all_fixes();
+    for (c, s) in [(2.0_f64, 2.0_f64), (1.5, 1.0), (0.5, 2.0)] {
+        let want = 14400.0 - 10.0 * c * c + 10.0 * s * s - c * s * (s - c) / 6.0;
+        let b = built(|k| {
+            let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 40.0, 4.0)?;
+            let pillar = create_box(k, Point3::new(0.0, 0.0, 4.0), 20.0, 20.0, 20.0)?;
+            boolean_union(k, plate, pillar)
+        });
+        let faces = b.counts().unwrap()[0];
+        let e = [[20.0, 20.0, 14.0], [10.0, 20.0, 4.0]].map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &e, &[c, s], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("c {c} s {s}: {err:?}"));
+        let v = b.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-9 * want,
+            "c {c} s {s}: {v} vs {want}"
+        );
+        assert_eq!(b.counts().unwrap()[0], faces + 3, "c {c} s {s}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "c {c} s {s}");
+    }
+}
+
+/// A plate h thick with a slot 24 x 14 through it, the four edges of the slot's end wall
+/// chamfered at d = 1: four corners of
+/// [`an_l_block_s_concave_chamfer_and_one_convex_chamfer_at_its_top_are_closed_by_a_plane`]
+/// (tangency-labs/solidcore#3456). The uprights add `2 h d^2 / 2`, the top and the bottom edge
+/// take `2 * 14 d^2 / 2`, and with one size the corners add nothing: `864 h + h - 14`, with
+/// eight more faces. The uprights' chamfers keep their height h on the side walls, so a plate
+/// thinner than 4 d is no other case; past h = 2 d the end wall has no height left.
+#[test]
+fn a_slot_s_end_wall_is_chamfered_on_its_four_edges_in_a_thin_plate() {
+    all_fixes();
+    for h in [5.0, 4.0, 3.0, 2.2] {
+        let want = 864.0 * h + h - 14.0;
+        let b = built(|k| {
+            let plate = create_box(k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, h)?;
+            let slot = create_box(k, Point3::new(8.0, 8.0, -1.0), 24.0, 14.0, h + 2.0)?;
+            boolean_difference(k, plate, slot)
+        });
+        let faces = b.counts().unwrap()[0];
+        let e = [
+            [8.0, 8.0, h / 2.0],
+            [8.0, 22.0, h / 2.0],
+            [8.0, 15.0, 0.0],
+            [8.0, 15.0, h],
+        ]
+        .map(|p| edge_at(&b, p));
+        blend(&b, Blend::Chamfer, &e, &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("h {h}: {err:?}"));
+        let v = b.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "h {h}: {v} vs {want}");
+        assert_eq!(b.counts().unwrap()[0], faces + 8, "h {h}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "h {h}");
+    }
+}
+
 /// Past s = 1 the bands of two top chamfers reach past each other across the short top edge
 /// of the vertical chamfer between them, and their planes meet that chamfer's plane at
 /// (1, 1, 21 - s), joined to their rails' crossing (s, s, 20) by a new edge. The four

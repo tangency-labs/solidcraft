@@ -743,6 +743,11 @@ pub struct FilletExecutive<O> {
     pub fit_edge: Option<O>,
     /// `m_lFitKind`: what [`Self::fit_radius`] sizes.
     pub fit_kind: FitKind,
+    /// Not the fork's (SolidCraft #27832): the open bound [`Self::fit_radius`] was taken from
+    /// (`NoteOpenFit`'s `dLimit`, in the fit's own units), before the fit margin came off it;
+    /// `< 0` where the fit is no open bound less its margin. Read it with
+    /// [`Self::fit_open_limit`].
+    pub fit_open_limit: f64,
     /// `m_dFitSetBack` (the fork's, smlib#104 f1d81f4; `-1` from the constructor): with a
     /// setback corner refused as too short for a convex fill ([`FilletErrorType::NoRoom`]),
     /// the least setback that builds one: `> 0`, `0` when none does, `< 0` when not that
@@ -762,6 +767,16 @@ impl<O: Copy> FilletExecutive<O> {
         self.fit_radius = radius;
         self.fit_edge = edge;
         self.fit_kind = kind;
+        self.fit_open_limit = -1.0;
+    }
+
+    /// Not the fork's (SolidCraft #27832): the open bound the noted fit is a margin under
+    /// ([`Self::note_open_fit`]): no size at or past it builds, and the sizes between the fit
+    /// and it may. `None` where the fit noted is not such a bound less its margin.
+    #[must_use]
+    pub fn fit_open_limit(&self) -> Option<f64> {
+        (self.fit_radius >= 0.0 && self.fit_open_limit > self.fit_radius)
+            .then_some(self.fit_open_limit)
     }
 
     /// The largest size that builds the refused blend, when the refusal's cause has one
@@ -4790,6 +4805,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         let fit_size = smos_max(0.0, limit - fit.fit_margin / per_unit);
         if self.fit_radius < 0.0 || fit_size < self.fit_radius {
             self.note_fit_radius(fit_size, Some(fit.edge), kind);
+            self.fit_open_limit = limit;
         }
         Ok(())
     }

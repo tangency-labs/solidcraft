@@ -1104,8 +1104,10 @@ mod tests {
         let clear = on_base(6.5);
         let e = imp::blend(&clear, "fillet", Kind::Round(FilletTurn::Mitre), &[Vec3::new(17.5, -6.5, 15.0)], &[2.0]).unwrap_err();
         let KernelError::TooLarge(text) = &e else { panic!("{e:?}") };
-        // 0.99, solidcore's estimate, as a radius it built the round at
-        assert!(text.contains("it builds at a radius of 0.99 mm"), "{text}");
+        // 0.999, a radius solidcore built the round at: the one next under the 1 mm the rim
+        // leaves that "reduce to fit" takes (it steps by 0.001 for a 2 mm round), not
+        // solidcore's estimate, 0.99 (1 less its margin), which reduce then passed (#27832)
+        assert!(text.contains("it builds at a radius of 0.999 mm"), "{text}");
     }
 
     /// A fixed-angle chamfer's refusal identifies the edge, limiting top face and first

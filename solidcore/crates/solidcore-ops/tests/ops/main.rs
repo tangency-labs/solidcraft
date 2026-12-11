@@ -97,6 +97,8 @@ mod heal;
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]
 mod issue_22820_dome_boolean_regression;
+#[path = "../issue_27832_round_past_touching_ridge.rs"]
+mod issue_27832_round_past_touching_ridge;
 #[path = "../issue_2843_round_on_tangent_line.rs"]
 mod issue_2843_round_on_tangent_line;
 #[path = "../issue_2844_loft_rim.rs"]

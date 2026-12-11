@@ -1293,6 +1293,83 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
     sum
 }
 
+// The distance-to-segment neighborhood is convex. De Casteljau control hulls
+// therefore certify a bound on the whole curve, not just sampled positions.
+// Projection along the chord is continuous from one end to the other, so the
+// same bound holds in both directions between the curve and the replacement.
+fn cubic_near_chord(points: [Vec2; 4], a: Vec2, b: Vec2, tolerance: f64, depth: u8) -> bool {
+    let chord = b - a;
+    let length = chord.len();
+    if length <= 1e-12 || tolerance <= 0.0 {
+        return false;
+    }
+    let near = |p: Vec2| {
+        let along = (p - a).dot(chord) / length;
+        let across = (p - a).cross(chord).abs() / length;
+        // L1 bounds Euclidean distance, including beyond either end.
+        across + (-along).max(0.0) + (along - length).max(0.0) <= tolerance
+    };
+    if points.iter().all(|p| near(*p)) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let [p0, p1, p2, p3] = points;
+    let q0 = (p0 + p1) * 0.5;
+    let q1 = (p1 + p2) * 0.5;
+    let q2 = (p2 + p3) * 0.5;
+    let r0 = (q0 + q1) * 0.5;
+    let r1 = (q1 + q2) * 0.5;
+    let mid = (r0 + r1) * 0.5;
+    cubic_near_chord([p0, q0, r0, mid], a, b, tolerance, depth - 1)
+        && cubic_near_chord([mid, r1, q2, p3], a, b, tolerance, depth - 1)
+}
+
+/// Certify a short or reversing cubic's replacement by its chord, with clearance
+/// from other contours. Control hull boxes enclose lines and polynomial Beziers;
+/// unsupported segments conservatively prevent cleanup.
+pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2>]) -> bool {
+    if !tolerance.is_finite() || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return false;
+    }
+    let [a, c1, c2, b] = points;
+    let chord = b - a;
+    let start = c1 - a;
+    let end = b - c2;
+    let middle = c2 - c1;
+    let suspect = start.dot(chord) < 0.0
+        || end.dot(chord) < 0.0
+        || start.dot(middle) < 0.0
+        || end.dot(middle) < 0.0
+        || (start.len() > 0.0 && start.len() < tolerance)
+        || (end.len() > 0.0 && end.len() < tolerance);
+    if !suspect || !cubic_near_chord(points, a, b, tolerance, 10) {
+        return false;
+    }
+    others.iter().flatten().all(|seg| {
+        let controls = match seg {
+            Seg2::Line { a, b } => vec![*a, *b],
+            Seg2::Cubic { p0, p1, p2, p3 } => vec![*p0, *p1, *p2, *p3],
+            Seg2::Conic { a, apex, b, w } if *w > 0.0 => vec![*a, *apex, *b],
+            _ => return false,
+        };
+        if !controls.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return false;
+        }
+        // Disjoint expanded boxes prove Euclidean clearance greater than the
+        // cleanup bound. Failure to prove clearance retains the original curve.
+        let min_x = controls.iter().fold(f64::INFINITY, |v, p| v.min(p.x));
+        let max_x = controls.iter().fold(f64::NEG_INFINITY, |v, p| v.max(p.x));
+        let min_y = controls.iter().fold(f64::INFINITY, |v, p| v.min(p.y));
+        let max_y = controls.iter().fold(f64::NEG_INFINITY, |v, p| v.max(p.y));
+        max_x < a.x.min(b.x) - tolerance
+            || min_x > a.x.max(b.x) + tolerance
+            || max_y < a.y.min(b.y) - tolerance
+            || min_y > a.y.max(b.y) + tolerance
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

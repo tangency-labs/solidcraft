@@ -11,8 +11,10 @@ rust-version.workspace = true
 profile = ["solidcore-kernel/profile"]
 
 [dependencies]
-# The parallel transport the pipe sweep shares with the frame maths.
+# The parallel transport the pipe sweep shares with the frame maths, and the mirror plane
+# with its points.
 cad-geom = { version = "0.1.0", path = "../cad-geom" }
+cad-values = { version = "0.1.0", path = "../cad-values" }
 solidcore-kernel = { version = "1.0.1", path = "../solidcore-kernel" }
 
 [lints]

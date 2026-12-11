@@ -521,6 +521,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 operation: usize,
                 cells: Vec<(Vec3, String, bool)>,
                 of: Vec<Sel>,
+                /// The design the cells were found in ([`measured_design`]).
+                at: Option<(String, usize, u64)>,
             },
             /// Move bodies or component occurrences so a face or point meets another.
             Align {
@@ -578,6 +580,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 spacing: bool,
                 result: Option<Value>,
                 of: Vec<Sel>,
+                /// The design `result` measured ([`measured_design`]).
+                at: Option<(String, usize, u64)>,
                 /// The measure chosen in the panel (centre, min or max); `None` follows the result's
                 /// own default (centre where a round item gives one).
                 show: Option<Shown>,
@@ -1003,6 +1007,12 @@ pub struct Dialog {
     /// The listed item (and its input) whose row is under the pointer: the view lights it as a
     /// hover (`viewport::list_hover`).
     pub(crate) list_hover: Option<(usize, Sel)>,
+    /// The listed item (and its input) whose member or plate is under the pointer in the view:
+    /// its row is lit and scrolled into sight (`viewport::preview_row_hover`).
+    pub(crate) view_hover: Option<(usize, Sel)>,
+    /// The listed item a plain click in the view picked again: kept, and its row lit and scrolled
+    /// into sight until the pointer is on another row or item (`viewport::mark_picked_row`).
+    pub(crate) marked: Option<(usize, Sel)>,
     /// Shell feedback is derived from the picks, never saved as additional face references.
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
@@ -1416,6 +1426,8 @@ impl Dialog {
             pattern_marker_owner: std::sync::Arc::new(()),
             listed: None,
             list_hover: None,
+            view_hover: None,
+            marked: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
             pick_listing: Default::default(),
@@ -1585,9 +1597,10 @@ impl Dialog {
                 vec![SelInput::new("Faces", PLANAR_FACES, true), SelInput::new("Target", PLANES | PLANAR_FACES, false)],
             ),
             "face.delete" => Dialog::new(Kind::DeleteFaces { heal: true }, vec![SelInput::new("Faces", FACES, true)]),
-            "solid.boundary_fill" => {
-                Dialog::new(Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new() }, vec![SelInput::new("Tools", FILL_TOOLS, true)])
-            }
+            "solid.boundary_fill" => Dialog::new(
+                Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
+                vec![SelInput::new("Tools", FILL_TOOLS, true)],
+            ),
             "solid.align" => {
                 let components = s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
@@ -1686,7 +1699,7 @@ impl Dialog {
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), show: None, labels: Default::default() },
+                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
                 vec![SelInput::new(
                     "Items",
                     FACES
@@ -3228,6 +3241,45 @@ impl Dialog {
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
     }
 
+    /// Thread's faces turn grouped, so faces add up: a box with the add key (Ctrl/Shift), or an
+    /// add pick of another face ([`Dialog::add_thread_face`]). The face already in is regrouped
+    /// as a grouped pick takes it, with the other pieces of its surface.
+    fn group_thread_faces(&mut self, s: &Session) {
+        if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) {
+            return;
+        }
+        let Some(inp) = self.inputs.first_mut() else { return };
+        if inp.multi {
+            return;
+        }
+        inp.multi = true;
+        let mut items: Vec<Sel> = Vec::new();
+        for item in std::mem::take(&mut inp.items) {
+            for piece in crate::viewport::picked_selection(s, &item) {
+                if !items.iter().any(|x| selection::same_item(x, &piece)) {
+                    items.push(piece);
+                }
+            }
+        }
+        inp.items = items;
+    }
+
+    /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
+    /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
+    /// replaces the face; so does an add pick of the first face or of the face already in, which
+    /// keeps a single-face thread, and a pick the input refuses changes nothing.
+    pub(crate) fn add_thread_face(&mut self, s: &Session, sel: &Sel) {
+        let Some(inp) = self.inputs.first() else { return };
+        if self.active != 0 || !matches!(self.kind, Kind::Thread { .. }) || inp.multi || inp.items.is_empty() || !matches!(sel, Sel::Face { .. }) {
+            return;
+        }
+        let picked = crate::viewport::picked_selection(s, sel);
+        if inp.items.iter().all(|x| picked.iter().any(|p| selection::same_item(x, p))) {
+            return;
+        }
+        self.group_thread_faces(s);
+    }
+
     /// Box selection result: replace (or add to) the active input.
     pub fn take_box(&mut self, s: &Session, sels: Vec<Sel>, add: bool) {
         self.drag_undo.picked();
@@ -3272,11 +3324,10 @@ impl Dialog {
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
-        let Some(inp) = self.inputs.get_mut(self.active) else { return };
-        // Only an explicit add opts into grouped Thread selection; a replacement keeps one face.
-        if self.active == 0 && matches!(self.kind, Kind::Thread { .. }) && add {
-            inp.multi = true;
+        if add {
+            self.group_thread_faces(s);
         }
+        let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
             inp.items.clear();
             // A replacing marquee starts the chains afresh: each item it takes is a new pick,
@@ -5577,6 +5628,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             }
         };
         let count = gone + faces.map_or_else(|| listing.as_ref().map_or(0, |rows| rows.len()), <[Sel]>::len);
+        // The row of the item lit from the view (under the pointer there, or clicked again).
+        let lit = d
+            .view_hover
+            .as_ref()
+            .or(d.marked.as_ref())
+            .filter(|(j, _)| *j == i)
+            .and_then(|(_, item)| (0..count).find(|&row| item_at(row) == Some(item)));
         let turn_at = |index: usize| item_at(index).and_then(|item| crate::dialogs_frame::row_turn(s, &d.kind, i, item));
         let mut outcome = solidcraft_panel_layout::form::PickOutcome::default();
         let pick = solidcraft_panel_layout::form::GeometryPick {
@@ -5589,7 +5647,13 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
             clearable: text.clearable,
             expanded,
             chain: inp.chain,
-            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList { count, label: &label_at, missing: gone, turn: Some(&turn_at) }),
+            listed: (count != 0).then_some(solidcraft_panel_layout::form::PickList {
+                count,
+                label: &label_at,
+                missing: gone,
+                lit,
+                turn: Some(&turn_at),
+            }),
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -5639,6 +5703,7 @@ impl PickSlot {
                 count: self.listed.len(),
                 label: &*self.list_label,
                 missing: 0,
+                lit: None,
                 turn: Some(&*self.list_turn),
             }),
         }
@@ -6256,14 +6321,22 @@ fn shown_error(error: &str) -> String {
     crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_label(msg))
 }
 
-/// Find the Boundary Fill cells again when the tool bodies changed (keeping the choices of
-/// cells that are still there).
+/// The design as the quick readout keys its measurement: the document, its address and the
+/// model's revision (selecting or hiding an item leaves it).
+pub(crate) fn measured_design(s: &solidcraft_engine::Session) -> (String, usize, u64) {
+    (s.document_id.clone(), std::sync::Arc::as_ptr(&s.doc) as usize, s.model_revision())
+}
+
+/// Find the Boundary Fill cells again when the tool bodies or the design changed (keeping the
+/// choices of cells that are still there): OK never fills cells of the tools as they were.
 fn update_fill_cells(app: &SolveApp, d: &mut Dialog) {
     let tools: Vec<Sel> = sels(d, 0).to_vec();
-    let Kind::BoundaryFill { cells, of, .. } = &mut d.kind else { return };
-    if *of == tools {
+    let now = Some(measured_design(&app.session));
+    let Kind::BoundaryFill { cells, of, at, .. } = &mut d.kind else { return };
+    if *of == tools && *at == now {
         return;
     }
+    *at = now;
     let names: Vec<String> = tools.body_names();
     // Editing: the tools as they were before this feature (it may have removed them).
     let st = match d.editing {
@@ -6506,16 +6579,21 @@ fn fill_cells_between(
 /// The most picks Measure keeps with its spacing option on: what `inspect.measure` takes.
 const MEASURE_SPACING_ITEMS: usize = 64;
 
-/// Measure again when the picked items changed.
+/// Measure again when the picked items or the design changed (a parameter edited, undo, a script
+/// or an agent), as the quick readout does: the panel never shows the design as it was.
 fn update_measure(app: &SolveApp, d: &mut Dialog) {
     let items: Vec<Sel> = sels(d, 0).to_vec();
-    if let Kind::Measure { result, of, labels, .. } = &mut d.kind
-        && *of != items
+    let now = Some(measured_design(&app.session));
+    if let Kind::Measure { result, of, at, labels, .. } = &mut d.kind
+        && (*of != items || *at != now)
     {
         // Another measurement: its labels start in their own places.
-        *labels = Default::default();
+        if *of != items {
+            *labels = Default::default();
+        }
         *result = if items.is_empty() { None } else { Some(app.session.measure_items(&items)) };
         *of = items;
+        *at = now;
     }
 }
 
@@ -7668,9 +7746,10 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             *of = fresh_of.clone();
             *side = fresh_side.clone();
         }
-        (Kind::BoundaryFill { cells, of, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, .. }) => {
+        (Kind::BoundaryFill { cells, of, at, .. }, Kind::BoundaryFill { cells: fresh_cells, of: fresh_of, at: fresh_at, .. }) => {
             *cells = fresh_cells.clone();
             *of = fresh_of.clone();
+            *at = fresh_at.clone();
         }
         (
             Kind::SketchModify(crate::sketch_modify_ui::Mod::Equation { three_d, z, .. }),
@@ -10210,6 +10289,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     need(0, "a plane")?;
                     match sels(d, 0).first() {
                         Some(Sel::Plane { name, feature }) => shown_origin_plane(app, name).unwrap_or_else(|| json!(Sel::pick_key(name, *feature))),
+                        // "Use fixed plane" chosen for this face: its plane as it is now (#29494).
+                        Some(face @ Sel::Face { .. }) if offset_plane_fixed(d) => {
+                            let mut base = plane_arg(app, Some(face))?;
+                            base["fixed"] = json!(true);
+                            base
+                        }
                         pick => plane_arg(app, pick)?,
                     }
                 }
@@ -11265,7 +11350,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             // So is an older Offset Plane's kept origin: it goes as `centred` (above).
-            if matches!(d.kind, Kind::OffsetPlane { .. }) && k == "keep_origin" {
+            if matches!(d.kind, Kind::OffsetPlane { .. }) && (k == "keep_origin" || k == OFFSET_FIXED_FACE) {
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
@@ -12336,6 +12421,60 @@ fn plane_arg(app: &SolveApp, sel: Option<&Sel>) -> Result<Value, String> {
 pub(crate) fn offset_base_sketch(s: &Session, sel: &Sel) -> Option<u64> {
     let Sel::Feature { id } = sel else { return None };
     s.doc.feature(*id).filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).map(|f| f.id)
+}
+
+/// The face an Offset Plane dialog was told to use as a fixed plane ("Use fixed plane"), kept in
+/// `extra` as the pick it was chosen for: picking another face drops the choice (#29494).
+pub(crate) const OFFSET_FIXED_FACE: &str = "fixed_face";
+
+/// What the command says when a face can't keep an attachment and a fixed plane would do: the
+/// refusal that "Use fixed plane" answers.
+const FIXED_PLANE_REMEDY: &str = "\"fixed\": true to the face pick";
+
+/// The Offset Plane's Plane pick when it is a face, as `extra` keeps it.
+fn offset_plane_face(d: &Dialog) -> Option<Value> {
+    sels(d, 0).first().filter(|sel| matches!(sel, Sel::Face { .. })).and_then(|sel| serde_json::to_value(sel).ok())
+}
+
+/// Whether the Offset Plane's picked face goes to the command as a fixed plane.
+pub(crate) fn offset_plane_fixed(d: &Dialog) -> bool {
+    offset_plane_face(d).is_some_and(|face| d.extra.get(OFFSET_FIXED_FACE) == Some(&face))
+}
+
+/// Offset Plane on a face whose history can't name it: OK is refused with a fixed plane named as
+/// the way out, and the panel offers it as Create Sketch does ("Use fixed plane"). Once chosen, the
+/// refusal is cleared, OK offsets the plane from the face's plane as it is now, and the panel says
+/// so (#29494).
+pub(crate) fn offset_plane_fixed_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl tool_body::ToolBody) {
+    use crate::tool_form::Field;
+    use tool_body::render;
+    // An edited plane keeps the base it was made from (`extra.base`): no face pick to fix.
+    if !matches!(d.kind, Kind::OffsetPlane { .. }) || d.extra.contains_key("base") {
+        return;
+    }
+    let explained = || Field::hint("fixed_plane_explanation", tr!("ui.offset_plane_use_fixed_plane_explained"));
+    if offset_plane_fixed(d) {
+        render(host, [explained()]);
+        return;
+    }
+    // The Plane pick was cleared or replaced: the choice was for the face it held, and goes with it.
+    d.extra.remove(OFFSET_FIXED_FACE);
+    let Some(face) = offset_plane_face(d) else { return };
+    // Offset Plane has no live preview: the refusal comes on OK, and stays while the picks do.
+    if !d.error.as_ref().or(app.preview.error.as_ref()).is_some_and(|error| error.contains(FIXED_PLANE_REMEDY)) {
+        return;
+    }
+    render(
+        host,
+        [Field::hint("attachment", tr!("This face cannot provide a durable attachment. Choose another face or explicitly use a fixed plane."))],
+    );
+    render(host, [explained()]);
+    let mut use_fixed = false;
+    render(host, [Field::action("fixed_plane", solidcraft_ui_text::tr_label("Use fixed plane"), true, &mut use_fixed)]);
+    if use_fixed {
+        d.extra.insert(OFFSET_FIXED_FACE.into(), face);
+        d.error = None;
+    }
 }
 
 /// The point an Offset Plane dialog puts its plane through, when one is picked.
@@ -13557,6 +13696,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 operation: op_index(operation),
                 cells: found.into_iter().map(|(p, l)| (p, l.clone(), filled.contains(&l))).collect(),
                 of: items.clone(),
+                at: Some(measured_design(s)),
             };
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = items;

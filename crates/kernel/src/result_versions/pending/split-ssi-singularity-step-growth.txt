@@ -1,0 +1,1 @@
+split: a surface-surface trace no longer inherits a stale singularity tag on a reused step, so it crosses a saddle point without splitting into sliver loops (#30084)
