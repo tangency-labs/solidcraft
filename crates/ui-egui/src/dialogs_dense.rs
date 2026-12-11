@@ -1416,6 +1416,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    offset_plane_fixed_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
@@ -1584,6 +1585,10 @@ pub(crate) fn primitive_label(key: &str) -> &str {
         "length" => "ui.length",
         "width" => "ui.width",
         "height" => "ui.height",
+        "top_x_min" => "ui.wedge_top_x_min",
+        "top_x_max" => "ui.wedge_top_x_max",
+        "top_z_min" => "ui.wedge_top_z_min",
+        "top_z_max" => "ui.wedge_top_z_max",
         "diameter" => "ui.diameter",
         "radius" => "ui.radius",
         "top_diameter" => "ui.top_diameter",
@@ -1697,7 +1702,10 @@ fn coil_rows(
         extra.get("axis").or(placed_axis.as_ref()).map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string())).unwrap_or_default()
     };
     let before = axis.clone();
-    let axis_enter = !picked_axis && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
+    // A saved line, or a model edge no longer found, is no direction: the Axis row holds it and
+    // describes it, as it does a pick, and the saved axis stays as it is until replaced (#29824).
+    let held_by_axis_row = picked_axis || (!unresolved_axis && extra.get("axis").is_some_and(Value::is_object));
+    let axis_enter = !held_by_axis_row && render(host, [Field::text("axis", "ui.direction", &mut axis, "Z (X, Y, Z, [x, y, z])")]);
     if axis != before {
         if axis.trim().is_empty() {
             extra.remove("axis");
@@ -2120,21 +2128,35 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if *cmd == "solid.coil" {
                 enter |= coil_size_row(host, &mut d.extra, &length_default(&app.session, "20"));
             }
-            for (k, v) in fields.iter_mut() {
-                if from_sketch && (*k == "diameter" || *k == "section_size") {
-                    continue;
+            if *cmd == "solid.wedge" {
+                let mut top_fields = Vec::new();
+                for (k, v) in fields.iter_mut() {
+                    if matches!(*k, "top_x_min" | "top_x_max" | "top_z_min" | "top_z_max") {
+                        top_fields.push(Field::expr(k, primitive_label(k), v, ""));
+                    } else {
+                        enter |= render(host, [Field::expr(k, primitive_label(k), v, "")]);
+                    }
                 }
-                // Sized by height: the Height row takes the slot of the field it replaces.
-                if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
-                    enter |= coil_height_row(host, &mut d.extra, from_sketch);
-                    continue;
+                if !top_fields.is_empty() {
+                    enter |= render(host, [Field::section("wedge_top_face", "ui.wedge_top_face", true, top_fields)]);
                 }
-                // Revolutions steps by whole turns like the other counts (#7481).
-                enter |= if *k == "revolutions" {
-                    count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
-                } else {
-                    render(host, [Field::expr(k, primitive_label(k), v, "")])
-                };
+            } else {
+                for (k, v) in fields.iter_mut() {
+                    if from_sketch && (*k == "diameter" || *k == "section_size") {
+                        continue;
+                    }
+                    // Sized by height: the Height row takes the slot of the field it replaces.
+                    if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
+                        enter |= coil_height_row(host, &mut d.extra, from_sketch);
+                        continue;
+                    }
+                    // Revolutions steps by whole turns like the other counts (#7481).
+                    enter |= if *k == "revolutions" {
+                        count_row_to(host, &app.session.doc, k, primitive_label(k), v, MAX_COIL_REVOLUTIONS)
+                    } else {
+                        render(host, [Field::expr(k, primitive_label(k), v, "")])
+                    };
+                }
             }
             if *cmd == "solid.coil" {
                 let picked_axis = d.inputs.get(1).is_some_and(|input| !input.items.is_empty());

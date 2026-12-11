@@ -2796,6 +2796,30 @@ fn a_linked_assembly_shows_each_placement_as_it_saved_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #29450: a linked subassembly's pin, a component placed three times in it, keeps its body's
+/// name in the design that links it, and its other placements are named from it, not from the
+/// subassembly's name.
+#[test]
+fn a_linked_subassembly_keeps_the_names_of_its_components_bodies() {
+    let dir = scratch("placed-names");
+    let sub = dir.join("sub.sc");
+    let mut source = Session::default();
+    run(&mut source, "solid.box", json!({"length": 40, "width": 4, "height": 4, "body_name": "Tube"}));
+    run(&mut source, "component.create", json!({"name": "Pin"}));
+    run(&mut source, "solid.box", json!({"length": 2, "width": 2, "height": 6, "corner": [0, 0, 4], "body_name": "Body1"}));
+    run(&mut source, "component.activate", json!({"component": "root"}));
+    run(&mut source, "solid.pattern.rectangular", json!({"components": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10}));
+    run(&mut source, "file.save", json!({"path": &sub}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": &sub, "name": "SUB", "structure": true}));
+    let measured = run(&mut s, "inspect.measure", json!({"names_only": true}));
+    let names: Vec<&str> = measured["bodies"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["Tube", "Body1", "Body1 (SUB:1/Pin:2)", "Body1 (SUB:1/Pin:3)"]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #29575: when intermediate assemblies are saved without linked bodies (`linked_bodies: false`),
 /// adding or removing bodies in a leaf part or adding a component to a reused subassembly must
 /// propagate to every placement of that subassembly when opened or updated from a deeper assembly.
