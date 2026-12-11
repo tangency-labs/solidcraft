@@ -235,6 +235,32 @@ fn a_view_with_hidden_lines_exports_dashed() {
     // round caps (`Dashes::under_round_caps`).
     assert_eq!(svg.matches("stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"").count(), 7, "{svg}");
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
+    // A file's lines are black unless asked for by kind (#18991): `lines: kinds` draws each hidden
+    // line in the hidden lines' colour (#18989), with the same dashes. A print is black too.
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.hidden;
+    let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
+    assert_eq!(svg.matches(&hidden).count(), 0, "black when not asked: {svg}");
+    let kinds = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
+    let dashed = "stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"";
+    assert_eq!((kinds.matches(&hidden).count(), kinds.matches(dashed).count()), (7, 7), "kinds keeps the same dashes: {kinds}");
+    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str(), Some(svg));
+    let print: crate::schema::drawing_export::PrintParams = serde_json::from_value(json!({"path": "Drawing.pdf"})).unwrap();
+    assert_eq!(print.lines, crate::schema::drawing_export::ExportLines::Black, "a print's lines are black when not asked");
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
+    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours, by kind of line;
+    // none in black, chosen or by default.
+    let colours = json!({"hidden": [0x12, 0x34, 0x56]});
+    let mine = json!({"sheet": ids::encode(sheet), "lines": "kinds", "line_colours": colours.clone()});
+    let chosen = run(&mut s, CMD, mine)["svg"].as_str().unwrap().to_string();
+    assert_eq!((chosen.matches("stroke=\"#123456\" stroke-width").count(), chosen.matches(&hidden).count()), (7, 0), "{chosen}");
+    for lines in [json!("black"), Value::Null] {
+        let mut params = json!({"sheet": ids::encode(sheet), "line_colours": colours.clone()});
+        if !lines.is_null() {
+            params["lines"] = lines;
+        }
+        assert!(!run(&mut s, CMD, params)["svg"].as_str().unwrap().contains("#123456"));
+    }
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
@@ -2605,4 +2631,52 @@ fn a_signed_designs_export_names_the_signed_save_it_came_from() {
     let later = folder.path("Later.pdf");
     let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": later}))["stamp"].clone();
     assert!(stamp.get("signer").is_none() && stamp["line"].as_str().unwrap().ends_with("| Not signed"), "{stamp}");
+}
+
+/// The sheet's SVG for a box with the views `place` makes, without the object ids each group names
+/// (a PDF doesn't hold them).
+fn svg_without_ids(place: impl FnOnce(&mut Session, &str)) -> String {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 16, "corner": [-25, -15, 0]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    place(&mut s, &sheet);
+    let svg = run(&mut s, CMD, json!({"sheet": sheet}))["svg"].as_str().unwrap().to_string();
+    assert_eq!(svg.matches("data-kind=\"view\"").count(), 2, "both views draw");
+    let mut parts = svg.split("data-object=\"");
+    let start = parts.next().unwrap_or_default().to_string();
+    parts.fold(start, |all, part| all + part.split_once('"').map_or(part, |(_, rest)| rest))
+}
+
+/// #30857: view ids are random, so the order they sort in must not show in the file.
+#[test]
+fn the_same_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 0], [30, 0]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+        })
+    };
+    let first = export();
+    // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
+
+/// Two views with one centre have no position to tell them apart by: what they drew does.
+#[test]
+fn views_sharing_a_centre_export_the_same_bytes_too() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for view in ["top", "front"] {
+                run(s, "drawing.view.base", json!({"sheet": sheet, "view": view, "scale": "1:1", "position_mm": [150, 100]}));
+            }
+        })
+    };
+    let first = export();
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
 }
