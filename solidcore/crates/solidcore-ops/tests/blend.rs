@@ -19414,6 +19414,143 @@ fn cylinder_far_from_origin_in_x_and_y_takes_unequal_distance_chamfer() {
     );
 }
 
+/// Regression for #30044: a hole-rim chamfer on a 0.3 mm bossed plate that uses up the 0.01 mm
+/// flat ring beside a 0.03 mm rim round — where the boss seam (0.6131 rad) and hole seam
+/// (0.613 rad) sit 1.1e-5 mm apart on the shared r = 0.11 circle — must build a valid closed
+/// solid matching the exact analytical volume, along with narrow-ring and scaled variants.
+#[test]
+fn hole_rim_chamfer_meeting_rim_round_on_small_boss_builds() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    rig_fixes();
+    let expected_vol = |s: f64, hole_r: f64, d: f64| {
+        let r_plate = 0.3 * s;
+        let h_plate = 0.08 * s;
+        let r_boss = 0.14 * s;
+        let h_boss = 0.2 * s;
+        let r_base = 0.04 * s;
+        let r_top = 0.03 * s;
+        let v_plate = PI * r_plate * r_plate * h_plate;
+        let v_boss = PI * r_boss * r_boss * h_boss;
+        let v_base_fillet =
+            PI * r_base * r_base * (2.0 * (r_boss + r_base) * (1.0 - PI / 4.0) - r_base / 3.0);
+        let v_top_fillet =
+            PI * r_top * r_top * (2.0 * (r_boss - r_top) * (1.0 - PI / 4.0) + r_top / 3.0);
+        let v_hole = PI * hole_r * hole_r * (h_plate + h_boss);
+        let v_chamfer = PI * (hole_r * d * d + d * d * d / 3.0);
+        v_plate + v_boss + v_base_fillet - v_top_fillet - v_hole - v_chamfer
+    };
+
+    for (label, s, hole_r, d, hole_seam) in [
+        (
+            "10x exact ring (0.6131 vs 0.613)",
+            10.0,
+            1.0,
+            0.1,
+            0.613_f64,
+        ),
+        ("1x exact ring (0.6131 vs 0.613)", 1.0, 0.1, 0.01, 0.613_f64),
+        (
+            "1x 0.00001 ring (0.6131 vs 0.613)",
+            1.0,
+            0.09999,
+            0.01,
+            0.613_f64,
+        ),
+        (
+            "1x 0.00002 ring (0.6131 vs 0.613)",
+            1.0,
+            0.09998,
+            0.01,
+            0.613_f64,
+        ),
+        (
+            "1x 0.00999 chamfer (0.6131 vs 0.613)",
+            1.0,
+            0.1,
+            0.00999,
+            0.613_f64,
+        ),
+        (
+            "1x 0.0099 chamfer (0.6131 vs 0.613)",
+            1.0,
+            0.1,
+            0.0099,
+            0.613_f64,
+        ),
+        ("1x exact ring same seam", 1.0, 0.1, 0.01, 0.6131_f64),
+        ("1x exact ring opposite seam", 1.0, 0.1, 0.01, 0.0_f64),
+    ] {
+        let rt = |b: Body| {
+            let (rec, _) = b.to_record().unwrap();
+            Body::from_record(&rec, true).unwrap().0
+        };
+        let cyl_at = |z0: f64, r: f64, h: f64, seam: f64| {
+            let circle = [Curve::Arc {
+                center: [0.0, 0.0, z0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: seam,
+                end: seam + 2.0 * PI,
+            }];
+            rt(extrude(
+                &circle,
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap())
+        };
+        let plate = cyl_at(0.0, 0.3 * s, 0.08 * s, 0.6131);
+        let boss = cyl_at(0.08 * s, 0.14 * s, 0.2 * s, 0.6131);
+        let b = rt(boolean(plate, boss, BooleanOp::Union).unwrap().unwrap());
+        let base_e = edge_at(&b, [0.084 * s, 0.112 * s, 0.08 * s]);
+        blend(
+            &b,
+            Blend::Round,
+            &[base_e],
+            &[0.04 * s],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let b = rt(b);
+        let top_e = edge_at(&b, [0.084 * s, 0.112 * s, 0.28 * s]);
+        blend(
+            &b,
+            Blend::Round,
+            &[top_e],
+            &[0.03 * s],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let b = rt(b);
+        let size = 0.6 * s;
+        let lo = -(size * 2.0 + 1.0);
+        let hi = (size * 0.01).max(0.1);
+        let drill = cyl_at(0.28 * s + lo, hole_r, hi - lo, hole_seam);
+        let b = rt(boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap());
+        let rim = edge_at(&b, [0.6 * hole_r, 0.8 * hole_r, 0.28 * s]);
+        blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: chamfer failed: {e:?}"));
+
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: invalid result:\n{check}");
+        let want = expected_vol(s, hole_r, d);
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() <= want * 1e-10,
+            "{label}: volume mismatch got={got:.15} want={want:.15} diff={:.3e}",
+            (got - want).abs()
+        );
+    }
+}
+
 /// #29999: rounding three or all twelve edges of a box far from the origin (or a large
 /// block whose far corners lie tens of metres from the origin) must build a valid closed
 /// solid matching the exact closed-form volume. At a ball-patch corner pole far from the
