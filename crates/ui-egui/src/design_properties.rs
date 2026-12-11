@@ -258,6 +258,13 @@ fn follow_design(app: &mut SolveApp) {
     }
     let Some(asked) = app.menu.props_of.as_ref().filter(|asked| asked.design != design(app)) else { return };
     let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
+    // A deleted component's window closes: the number it was asked by could else be read as
+    // the name of another component.
+    let gone = |id: u64| id != 0 && !app.session.doc.components.iter().any(|c| c.id == id);
+    if command == "component.properties" && params["component"].as_u64().is_some_and(gone) {
+        close_object(app);
+        return;
+    }
     open_object(app, &command, &params, fallback);
 }
 
@@ -1101,6 +1108,21 @@ mod tests {
         h.app.run("component.activate", json!({"component": "Y"})).unwrap();
         h.frames(3);
         assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), Some("X"));
+    }
+
+    /// The window of a component since deleted closes, and does not show a component whose name
+    /// is that number.
+    #[test]
+    fn the_open_window_closes_with_its_component() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "X", "activate": true})).unwrap();
+        let x = h.app.session.active_component;
+        h.app.run("component.create", json!({"name": x.to_string(), "parent": 0, "activate": false})).unwrap();
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        h.app.run("component.delete", json!({"component": "X"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), None);
     }
 
     /// #5203: Properties on a large assembly took seconds on the window thread, which froze it.
