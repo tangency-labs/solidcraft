@@ -1131,7 +1131,8 @@ pub fn refine_snap(
     // 2. Non-locked candidates: curve "On", Line-tool H/V or directional inference, and point alignment.
     // The free coordinate still follows the grid: on a crossing of the drawn grid's lines when
     // the point can be on one, and on the finer lattice between the crossings otherwise (#7114).
-    let (minor, fine) = solidcraft_engine::view::sketch_grid_step(app.cam.half_height());
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, 0.0);
+    let (minor, fine) = solidcraft_engine::view::sketch_grid_step_with(app.cam.half_height(), grid_ctx);
     // `fixed` is the coordinate the point lines up with, on the other axis: the crossing has to
     // run through it. With Snap off (Sketch Palette) the grid holds the point as before.
     let g = |free: f64, fixed: f64| {

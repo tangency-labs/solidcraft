@@ -376,6 +376,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             crate::scenario::publish_target("dialog:Show reference geometry through bodies", reference.rect);
             ui.add_enabled_ui(app.ui.show_grid, |ui| {
                 setting::grid_follows_view(app, ui).backing_on_hover_text(tr!(app, "ui.grid_follows_view_hint"));
+                ui_kit::row(ui, tr!(app, "prefs.grid_unit"), |ui| ui_kit::number_field(ui, &mut app.preferences.grid_unit, 1e-9..=1e9, 0.1, ""))
+                    .backing_on_hover_text(tr!(app, "prefs.grid_unit_hint"));
+                ui_kit::row(ui, tr!(app, "prefs.grid_subdivisions"), |ui| {
+                    ui_kit::whole_number_field(ui, &mut app.preferences.grid_subdivisions, 2..=1000, "")
+                })
+                .backing_on_hover_text(tr!(app, "prefs.grid_subdivisions_hint"));
             });
             let response = setting::single_surface_analysis(app, ui).backing_on_hover_text(tr!(app, "prefs.single_surface_analysis_help"));
             crate::scenario::publish_target("prefs:single_surface_analysis", response.rect);

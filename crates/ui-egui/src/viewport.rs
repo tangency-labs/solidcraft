@@ -10,7 +10,7 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
-    GridFade, GridPlane, colors, grid_ext, grid_lines, grid_plane, grid_step, sketch_lines_in_own_color, sketch_lines_with_sampler,
+    GridFade, GridPlane, colors, grid_ext, grid_lines_with, grid_plane, sketch_grid_step_with, sketch_lines_in_own_color, sketch_lines_with_sampler,
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
@@ -1518,7 +1518,8 @@ fn base_scene_key_with_names(
 /// the sketch scene whenever the snapped grid and its fade stay identical.
 fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64) {
     let half_height = app.cam.half_height();
-    let major = grid_step(half_height).1;
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, 0.0);
+    let major = grid_ctx.grid_step(half_height).1;
     let tf = app.cam.to_frame(app.cam.target);
     let back = app.cam.to_frame(app.cam.back());
     let plane = if app.preferences.grid_follows_view {
@@ -1624,6 +1625,8 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     app.ui.show_grid.hash(&mut h);
     hide_grid.hash(&mut h);
     app.preferences.grid_follows_view.hash(&mut h);
+    app.preferences.grid_unit.to_bits().hash(&mut h);
+    app.preferences.grid_subdivisions.hash(&mut h);
     // Finished sketches are drawn over the bodies when the preference says so.
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
@@ -4806,7 +4809,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     // An open sketch has its grid whatever the Grid switch says, unless the sketch's own Sketch
     // Grid option (Sketch panel) is off (#9147); outside a sketch that option is never off.
     if (sketch_plane.is_some() || app.ui.show_grid) && !active_view(app).hide_grid {
-        let major = grid_step(app.cam.half_height()).1;
+        let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+        let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, viewport_px);
+        let major = grid_ctx.grid_step(app.cam.half_height()).1;
         // An open sketch has its grid on its own plane, and so does the plane Create Sketch
         // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
         // camera's Z-up frame), or the upright origin plane facing the view when the ground is
@@ -4877,7 +4882,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             }
         };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            let lines = grid_lines(app.cam.half_height(), at, fade.end, 300);
+            let lines = grid_lines_with(app.cam.half_height(), at, fade.end, 300, grid_ctx);
             sc.under.reserve(lines.len() * 25 * crate::gpu::LINE_SIZE);
             for line in lines {
                 let t = line.offset;
@@ -5010,7 +5015,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // When enabled, a finished sketch's own curves sit on a wider halo (#4862) to read on a
         // shaded face. Projected (reference) curves get none: they trace the face's own edges.
         // All the halos go first, so one curve's halo never cuts into another where they meet.
-        let unit = grid_step(app.cam.half_height()).0;
+        let unit = crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height()).0;
         let mut strokes = Vec::new();
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
@@ -5065,7 +5070,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
-    let guide_unit = grid_step(app.cam.half_height()).0;
+    let guide_unit = crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height()).0;
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
         for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
@@ -10613,7 +10618,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     multi_sel_faces.retain(|_, faces| faces.len() > 1);
     let mut emitted_sel_face_bodies: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(multi_sel_faces.len());
-    let (unit, proj) = (grid_step(app.cam.half_height()).0, display_proj(app));
+    let (unit, proj) = (crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height()).0, display_proj(app));
     // Keep a picked profile visible through a body, including when Select Other closes.
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
@@ -10778,7 +10783,9 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
-                        for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
+                        for (a, b) in
+                            sketch_segments(pts, mode, crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height()).0, phase)
+                        {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
@@ -10798,13 +10805,17 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                         let pts = [ss.plane.to_world(a), ss.plane.to_world(b)];
                         let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &pts);
-                        for (p, q) in sketch_segments(&pts, mode, grid_step(app.cam.half_height()).0, phase) {
+                        for (p, q) in
+                            sketch_segments(&pts, mode, crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height()).0, phase)
+                        {
                             feedback.line(p.to_f32(), q.to_f32(), sel_edge, 3.5, true);
                         }
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
                             let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
-                            for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
+                            for (a, b) in
+                                sketch_segments(pts, mode, crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height()).0, phase)
+                            {
                                 feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                             }
                         }
@@ -11367,7 +11378,9 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     if crate::drag_snap::suppressed() {
         return Some((lp, None));
     }
-    let (minor, fine) = solidcraft_engine::view::sketch_grid_step(app.cam.half_height());
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, viewport_px);
+    let (minor, fine) = sketch_grid_step_with(app.cam.half_height(), grid_ctx);
     if let Some(p) = crate::sketch_tools::refine_snap(app, proj, &ss.sketch, &ss.plane, lp) {
         return Some(p);
     }
@@ -27472,7 +27485,7 @@ mod grid_plane_tests {
         let mean = |v: &[(f64, u8)]| v.iter().map(|(_, a)| f64::from(*a)).sum::<f64>() / v.len().max(1) as f64;
         assert!(mean(near) > mean(far) + 10.0, "the grid fades: {} near the middle, {} far from it", mean(near), mean(far));
         // The grid is gone before the distance where it used to stop, so its edge never shows.
-        let (_, major) = grid_step(app.cam.half_height());
+        let (_, major) = crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height());
         let cut = (app.cam.half_height() * 3.0 / major).ceil() * major;
         let farthest = pieces.last().map(|(d, _)| *d).unwrap_or(0.0);
         assert!(farthest < cut, "the grid fades out at {farthest}, short of the cut at {cut}");
@@ -27542,7 +27555,7 @@ mod grid_plane_tests {
         app.cam.distance = 100.0;
         // The grid's centre, as both draw it: the sketch plane's, round the view's target.
         let plane = solidcraft_engine::view::open_sketch_plane(&app.session).unwrap().unwrap();
-        let (_, major) = grid_step(app.cam.half_height());
+        let (_, major) = crate::prefs::grid_ladder(&app.preferences).grid_step(app.cam.half_height());
         let (centre, _, _) = solidcraft_engine::view::sketch_grid_frame(&plane, app.cam.target, major);
         // How far the picture's grid reaches from that centre.
         let scene = solidcraft_engine::view::scene(&app.session, &app.cam).unwrap();

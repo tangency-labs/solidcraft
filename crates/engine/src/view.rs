@@ -13,7 +13,27 @@ use solidcraft_sketch::{CurveKind, Sketch};
 use solidcraft_viewport::{AnalysisMode, Camera, Rgb, Scene, SceneAnalysis, SceneLine, SceneMesh};
 
 /// The grid's spacing and reach for a view, shared with the other apps that draw a grid.
-pub use solidcraft_viewport::grid::{grid_ext, grid_step};
+pub use solidcraft_viewport::grid::{GridLadder, grid_ext, grid_step};
+
+/// Parameters for drawing and snapping the viewport grid.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GridDrawContext {
+    pub ladder: GridLadder,
+    /// Viewport height in pixels; `0` skips minor screen-space fade.
+    pub viewport_height_px: f64,
+}
+
+impl Default for GridDrawContext {
+    fn default() -> Self {
+        Self { ladder: GridLadder::DEFAULT, viewport_height_px: 0.0 }
+    }
+}
+
+impl GridDrawContext {
+    pub fn grid_step(&self, half_height: f64) -> (f64, f64) {
+        self.ladder.grid_step(half_height)
+    }
+}
 
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
@@ -496,40 +516,29 @@ fn smoothstep(x: f64) -> f64 {
 }
 
 /// The cross-fade the view of the given half height is in, if any (#9570).
-fn grid_blend(half_height: f64) -> Option<GridBlend> {
-    let (minor, _) = grid_step(half_height);
+fn grid_blend(half_height: f64, ctx: GridDrawContext) -> Option<GridBlend> {
+    let (minor, _) = ctx.grid_step(half_height);
     let raw = half_height / 10.0;
     // grid_step's floor: no finer level is ever drawn, so there is nothing to fade to.
-    if !raw.is_finite() || !minor.is_finite() || raw <= 1e-3 || minor <= 0.0 {
+    if !raw.is_finite() || !minor.is_finite() || raw <= ctx.ladder.base_unit * 1e-6 || minor <= 0.0 {
         return None;
     }
-    let p = 10f64.det_powf((minor.det_log10() + 1e-9).floor());
-    let mantissa = (minor / p).round();
-    // The neighbouring steps of the 1, 2, 5 sequence.
-    let (finer, coarser) = if mantissa < 1.5 {
-        (minor * 0.5, minor * 2.0)
-    } else if mantissa < 3.5 {
-        (minor * 0.5, minor * 2.5)
-    } else {
-        (minor * 0.4, minor * 2.0)
-    };
+    let n = f64::from(ctx.ladder.uniform_factor());
+    let finer = minor / n;
+    let coarser = minor * n;
     let half = GRID_LEVEL_BLEND * 0.5;
     let l = raw.det_log10();
     // Zooming out, the switch into the coarser level comes at `log10(coarser)`; zooming in,
     // the switch into this level was at `log10(minor)`, below which the finer level returns.
     let (lo, hi) = if coarser.det_log10() - l < half {
         (minor, coarser)
-    } else if l - minor.det_log10() < half && finer >= 1e-3 * (1.0 - 1e-9) {
+    } else if l - minor.det_log10() < half && finer >= ctx.ladder.base_unit * 1e-9 {
         (finer, minor)
     } else {
         return None;
     };
     let s = ((l - hi.det_log10()) / GRID_LEVEL_BLEND + 0.5).clamp(0.0, 1.0);
-    // The switch from 2 to 5 is the only one whose coarser step is not a whole multiple of the
-    // finer one. It takes the same zoom range as the others, so the grid is cross-fading at the
-    // same zooms as before; its two halves are each as long as half a nested cross-fade.
-    let nested = ((hi / lo) - (hi / lo).round()).abs() < 1e-6;
-    Some(GridBlend { lo, hi, s, nested })
+    Some(GridBlend { lo, hi, s, nested: true })
 }
 
 /// The grid levels drawn for a view of the given half height (#9570).
@@ -543,12 +552,17 @@ fn grid_blend(half_height: f64) -> Option<GridBlend> {
 /// [`grid_step`]'s, which sketch snapping, dash lengths and the tools keep using unchanged: only
 /// the drawing fades.
 pub fn grid_levels(half_height: f64) -> Vec<GridLevel> {
-    let Some(b) = grid_blend(half_height) else {
-        let (minor, major) = grid_step(half_height);
+    grid_levels_with(half_height, GridDrawContext::default())
+}
+
+pub fn grid_levels_with(half_height: f64, ctx: GridDrawContext) -> Vec<GridLevel> {
+    let n = f64::from(ctx.ladder.uniform_factor());
+    let Some(b) = grid_blend(half_height, ctx) else {
+        let (minor, major) = ctx.grid_step(half_height);
         return vec![GridLevel { minor, major, weight: 1.0 }];
     };
     let w_hi = b.share_hi();
-    [GridLevel { minor: b.lo, major: b.lo * 5.0, weight: 1.0 - w_hi }, GridLevel { minor: b.hi, major: b.hi * 5.0, weight: w_hi }]
+    [GridLevel { minor: b.lo, major: b.lo * n, weight: 1.0 - w_hi }, GridLevel { minor: b.hi, major: b.hi * n, weight: w_hi }]
         .into_iter()
         .filter(|g| g.weight > 0.0)
         .collect()
@@ -574,16 +588,21 @@ pub struct GridLineAt {
 /// with their weights added; a line only one level has is drawn as strongly as that level's own
 /// lines, which from 2 to 5 fade one after the other, never both at once.
 pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLineAt> {
+    grid_lines_with(half_height, at, reach, cap, GridDrawContext::default())
+}
+
+pub fn grid_lines_with(half_height: f64, at: f64, reach: f64, cap: i64, ctx: GridDrawContext) -> Vec<GridLineAt> {
     if !at.is_finite() {
         return Vec::new();
     }
+    let radix = ctx.ladder.uniform_factor() as i64;
     // (minor step, share of the cross-fade, strength of its own lines) per level.
-    let levels: Vec<(f64, f32, f32)> = match grid_blend(half_height) {
+    let levels: Vec<(f64, f32, f32)> = match grid_blend(half_height, ctx) {
         Some(b) => {
             let (share_hi, (own_lo, own_hi)) = (b.share_hi(), b.own());
             vec![(b.lo, 1.0 - share_hi, own_lo), (b.hi, share_hi, own_hi)]
         }
-        None => vec![(grid_step(half_height).0, 1.0, 1.0)],
+        None => vec![(ctx.grid_step(half_height).0, 1.0, 1.0)],
     };
     // (line, own strength, shared by two levels)
     let mut out: Vec<(GridLineAt, f32, bool)> = Vec::new();
@@ -595,8 +614,9 @@ pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLi
         let n = ((reach / step) as i64).clamp(1, cap.max(1));
         for i in -n..=n {
             let k = (k0 as i64).saturating_add(i);
-            let major = if k.rem_euclid(5) == 0 { 1.0 } else { 0.0 };
-            out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own, false));
+            let major = if radix > 0 && k.rem_euclid(radix) == 0 { 1.0 } else { 0.0 };
+            let fade = if major > 0.0 { 1.0 } else { ctx.ladder.minor_screen_fade(step, half_height, ctx.viewport_height_px) };
+            out.push((GridLineAt { offset: k as f64 * step - at, weight: share, major }, own * fade, false));
         }
     }
     out.sort_by(|a, b| a.0.offset.total_cmp(&b.0.offset));
@@ -624,9 +644,9 @@ pub fn grid_lines(half_height: f64, at: f64, reach: f64, cap: i64) -> Vec<GridLi
 /// half of the cross-fade, and at the middle of it only the lines the two share (every 10 mm)
 /// are drawn. The crossings the user can see are then those, and there is no crossing at 5 mm
 /// to snap to.
-fn grid_drawn_step(half_height: f64) -> f64 {
-    let (minor, _) = grid_step(half_height);
-    let Some(b) = grid_blend(half_height) else {
+fn grid_drawn_step(half_height: f64, ctx: GridDrawContext) -> f64 {
+    let (minor, _) = ctx.grid_step(half_height);
+    let Some(b) = grid_blend(half_height, ctx) else {
         return minor;
     };
     let (own_lo, own_hi) = b.own();
@@ -646,7 +666,7 @@ fn grid_drawn_step(half_height: f64) -> f64 {
 /// do not nest (2 and 5) share only the lines every 10 mm, which is the finer level's major
 /// step.
 fn grid_shared_step(b: &GridBlend) -> f64 {
-    if b.nested { b.hi } else { b.lo * 5.0 }
+    if b.nested { b.hi } else { b.lo * (b.hi / b.lo) }
 }
 
 /// The grid a sketch's points snap to: the crossings of the lines the viewport draws, and the
@@ -656,8 +676,13 @@ fn grid_shared_step(b: &GridBlend) -> f64 {
 /// are drawn ([`grid_drawn_step`]). The finer lattice is a tenth of the level the grid is drawn
 /// at, so a value that is not on a crossing (an exact inch, say) can still be placed.
 pub fn sketch_grid_step(half_height: f64) -> (f64, f64) {
-    let (minor, _) = grid_step(half_height);
-    (grid_drawn_step(half_height), minor / 10.0)
+    sketch_grid_step_with(half_height, GridDrawContext::default())
+}
+
+pub fn sketch_grid_step_with(half_height: f64, ctx: GridDrawContext) -> (f64, f64) {
+    let (minor, _) = ctx.grid_step(half_height);
+    let fine_divisor = f64::from(ctx.ladder.uniform_factor().max(2));
+    (grid_drawn_step(half_height, ctx), minor / fine_divisor)
 }
 
 /// The crossing of the drawn grid's lines nearest `p`, when the pointer means that crossing:
@@ -1360,7 +1385,7 @@ fn build_scene(
         let (at_u, at_v) = ((c - origin).dot(u), (c - origin).dot(v));
         // Two lines through the point `c + u * t`: one along v, one along u.
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            for line in grid_lines(cam.half_height(), at, fade.end, 400) {
+            for line in grid_lines_with(cam.half_height(), at, fade.end, 400, GridDrawContext::default()) {
                 let t = line.offset;
                 // The viewport's widths (pixels). The headless picture keeps the palette's two
                 // grid colours: a line two levels share with different kinds is drawn as both,
@@ -2584,24 +2609,17 @@ mod tests {
 
     /// A point snaps only to a crossing the grid draws (#7114).
     ///
-    /// At the middle of the cross-fade between the levels 2 and 5 the grid draws only the lines
-    /// the two levels share, every 10 mm: the level of 5 mm is not drawn there, so there is no
-    /// crossing at 5 mm for the point to land on. The step the sketch snaps to is the step of
-    /// the lines that are drawn, not the step of the level that is fading out.
+    /// At the middle of a nested cross-fade the finer level's lines are still drawn, so a crossing
+    /// on them can take the pointer.
     #[test]
     fn a_point_snaps_only_to_a_crossing_the_grid_draws() {
-        // The lines the viewport draws at that zoom: the ones the two levels share.
-        let drawn: Vec<f64> = grid_lines(50.0, 0.0, 40.0, 8).iter().map(|l| l.offset).collect();
-        assert!(drawn.iter().all(|o| (o / 10.0).round() * 10.0 == *o), "the lines drawn: {drawn:?}");
-        assert!(!drawn.iter().any(|o| (*o - 5.0).abs() < 1e-9), "there is no line at 5 mm");
-        // The step the sketch snaps to: the one of the lines that are drawn.
-        let (minor, fine) = sketch_grid_step(50.0);
-        assert_eq!(minor, 10.0, "the step of the lines that are drawn");
-        assert_eq!(fine, 0.5, "the finer lattice's step");
-        // A pointer at 5.3125 is not near a crossing of the drawn grid: it does not land on the
-        // crossing 5 that is not drawn.
-        let p = sketch_grid_point(Vec2::new(5.3125, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.0, 10.0)) > 1e-9, "the point landed on the crossing 5 that is not drawn: {p:?}");
+        let drawn: Vec<f64> = grid_lines(100.0, 0.0, 40.0, 40).iter().map(|l| l.offset).collect();
+        assert!(drawn.iter().any(|o| (*o - 5.0).abs() < 1e-9), "there is a line at 5 mm while 1 and 10 mm cross-fade: {drawn:?}");
+        let (minor, fine) = sketch_grid_step(100.0);
+        assert_eq!(minor, 1.0, "the finer level's lines are still drawn");
+        assert_eq!(fine, 0.1, "the finer lattice's step");
+        let p = sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine);
+        assert!(p.dist(Vec2::new(5.0, 10.0)) < 1e-9, "the point snaps to the visible crossing: {p:?}");
     }
 
     /// The finer lattice holds the point when the grid refuses the crossing (#7114).
@@ -2611,10 +2629,9 @@ mod tests {
     #[test]
     fn the_fine_lattice_holds_the_point_when_the_grid_refuses_the_crossing() {
         let (minor, fine) = sketch_grid_step(50.0);
-        // At that zoom the grid draws the lines every 10 mm only: there is no crossing at 5 mm,
-        // so the point lands on the lattice's own point 5.5.
+        // Away from a cross-fade, a pointer between crossings lands on the finer lattice.
         let p = sketch_grid_point(Vec2::new(5.3125, 10.0), minor, fine);
-        assert!(p.dist(Vec2::new(5.5, 10.0)) < 1e-9, "the point lands at {p:?}");
+        assert!(p.dist(Vec2::new(5.3, 10.0)) < 1e-9, "the point lands at {p:?}");
         // The pointer itself is never the answer.
         assert!(p.dist(Vec2::new(5.3125, 10.0)) > 1e-9, "the point landed on the pointer");
     }
@@ -2636,8 +2653,8 @@ mod tests {
     /// user sees are the finer ones, so a point snaps to them (#9843).
     #[test]
     fn a_nested_cross_fade_snaps_to_the_visible_crossing() {
-        let (minor, fine) = sketch_grid_step(110.0);
-        assert_eq!(minor, 5.0, "the finer level's lines are still drawn");
+        let (minor, fine) = sketch_grid_step(100.0);
+        assert_eq!(minor, 1.0, "the finer level's lines are still drawn");
         assert_eq!(sketch_grid_point(Vec2::new(5.7, 10.0), minor, fine), Vec2::new(5.0, 10.0));
     }
 

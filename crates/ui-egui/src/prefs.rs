@@ -1557,6 +1557,18 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
     if accepted::perspective_fov(p) { p.perspective_fov } else { PERSPECTIVE_FOV }
 }
 
+/// The nested viewport grid ladder from Graphics preferences, with hostile values clamped.
+pub fn grid_ladder(p: &Prefs) -> solidcraft_viewport::grid::GridLadder {
+    let base = if accepted::grid_unit(p) { p.grid_unit } else { 1.0 };
+    let radix = if accepted::grid_subdivisions(p) { p.grid_subdivisions } else { 10 };
+    solidcraft_viewport::grid::GridLadder::sanitized(base, radix)
+}
+
+/// Draw and snap the viewport grid with the user's Graphics settings.
+pub fn grid_draw_context(p: &Prefs, viewport_height_px: f64) -> solidcraft_engine::view::GridDrawContext {
+    solidcraft_engine::view::GridDrawContext { ladder: grid_ladder(p), viewport_height_px }
+}
+
 /// The factor a sketch dimension's text is scaled by: the preference, or 1 when a saved value is
 /// outside the accepted range (a hand edit). Applies in the open sketch and to Show Dimensions.
 pub fn dimension_text_scale(p: &Prefs) -> f32 {

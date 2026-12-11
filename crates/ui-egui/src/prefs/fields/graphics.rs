@@ -34,6 +34,11 @@ macro_rules! graphics_preferences {
             graphics_adapter: String = String::new(), PAGE_GRAPHICS;
             /// Graphics API for the next start; Automatic preserves the platform startup order.
             graphics_backend: String = "auto".into(), PAGE_GRAPHICS;
+            /// Spacing at grid level 0 in design units (default one millimetre); zoom steps subdivide
+            /// or multiply by [`grid_subdivisions`] from this anchor.
+            grid_unit: f64 = 1.0, PAGE_GRAPHICS, accept(1e-9..=1e9);
+            /// How many minor grid steps between major lines (default 10); at least 2.
+            grid_subdivisions: u32 = 10, PAGE_GRAPHICS, accept(2..=1000);
             /// Restore the shadow plane at the lowest visible body, including above the origin (#9838).
             ground_shadow_follows_model: bool = false, PAGE_GRAPHICS => check_id("prefs.ground_shadow_follows_model");
             ground_shadow_style: GroundShadowStyle = GroundShadowStyle::Ellipse, PAGE_GRAPHICS;
