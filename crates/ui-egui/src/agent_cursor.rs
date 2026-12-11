@@ -24,10 +24,10 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Stroke, pos2, vec2};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::{Vec2, Vec3};
 
 use crate::SolveApp;
 use crate::control::ControlResponse;
@@ -406,7 +406,13 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     let (method, params, reply) = (req.method.as_str(), &req.params, &req.reply);
     let ticket = &req.ticket;
     let s = app.ui.agent_cursor;
-    if !s.show || req.design_guard.is_some() || params.get("animate").and_then(Value::as_bool) == Some(false) {
+    if !s.show
+        || app.agent.busy()
+        || crate::control_job::is_read_only_request(req)
+        || req.design_guard.is_some()
+        || params.get("animate").and_then(Value::as_bool) == Some(false)
+        || crate::control::request_scope_for_control(&app.session, req).is_err()
+    {
         return false;
     }
     let stops: VecDeque<_> = match method {
@@ -443,7 +449,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     }
     let from = app.cursor_start();
     // Computed ahead (a command or a batch's steps) while the pointer glides (#1989).
-    let ahead = crate::control_job::Ahead::begin(app, method, params, ticket);
+    let ahead = crate::control_job::Ahead::begin(app, req);
     ticket.computing(false);
     let (glide, click) = leg_times(s.speed, stops.len());
     app.agent.job = Some(Job {
@@ -581,7 +587,7 @@ fn ahead_is_in(app: &mut SolveApp) -> bool {
     if !ahead.stale(app) {
         return true;
     }
-    let Some(again) = ahead.restart(app, &job.params, &job.ticket) else { return true };
+    let Some(again) = ahead.restart(app, &job.method, &job.params, job.chat_turn.is_some(), &job.ticket) else { return true };
     if let Some(job) = app.agent.job.as_mut() {
         job.ahead = Some(again);
     }
@@ -666,10 +672,10 @@ pub fn paint(app: &SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use crate::Services;
-    use solidcraft_engine::Session;
+    use cad_geom::det::DetMath;
 
     fn app() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 20})).unwrap();
         let mut a = SolveApp::new(s, Services::default());
         a.viewport.rect = Some(egui::Rect::from_min_size(pos2(250.0, 120.0), vec2(1100.0, 760.0)));
@@ -708,7 +714,7 @@ mod tests {
         (0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * std::f64::consts::TAU;
-                [20.0 + 12.0 * t.cos(), 15.0 + 12.0 * t.sin()]
+                [20.0 + 12.0 * t.det_cos(), 15.0 + 12.0 * t.det_sin()]
             })
             .collect()
     }

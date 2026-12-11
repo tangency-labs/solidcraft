@@ -68,7 +68,19 @@ pub(crate) fn add_number<'a>(
                 None => parse(text),
             }
         });
+    // The wheel steps a field being edited as the arrow keys do (`DragValue` takes those itself).
+    if let Some(host) = crate::expressions(ui.ctx()) {
+        let hovered = ui.ctx().read_response(id).is_some_and(|last| ui.input(|i| i.pointer.hover_pos()).is_some_and(|p| last.rect.contains(p)));
+        let notches = host.wheel_steps(ui, id, hovered).clamp(-100, 100);
+        let key = if notches > 0 { egui::Key::ArrowUp } else { egui::Key::ArrowDown };
+        ui.ctx().input_mut(|i| {
+            for _ in 0..notches.unsigned_abs() {
+                i.events.push(egui::Event::Key { key, physical_key: Some(key), pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+            }
+        });
+    }
     let response = ui.add(drag);
+    note_value_focus(ui.ctx(), &response);
     let (pass, focus) = (ui.ctx().cumulative_pass_nr(), ui.memory(|memory| memory.has_focus(id)));
     ui.data_mut(|data| {
         let Some(shown) = data.get_temp::<Shown>(key) else { return };
@@ -206,4 +218,24 @@ pub fn canvas_value_fields(ctx: &egui::Context) -> Vec<(egui::Id, usize)> {
         .filter(|(pass, _)| *pass == ctx.cumulative_pass_nr())
         .map(|(_, fields)| fields)
         .unwrap_or_default()
+}
+
+fn value_focus_id() -> egui::Id {
+    egui::Id::unique("sc_value_focus")
+}
+
+/// Note a value field (an expression, a number, a value box on the canvas) that holds the
+/// keyboard, so the app knows a number pad can type into it (#24022).
+pub fn note_value_focus(ctx: &egui::Context, response: &egui::Response) {
+    // The widget's own focus, not `Response::has_focus`, which also asks that the window have it.
+    if ctx.memory(|memory| memory.has_focus(response.id)) {
+        ctx.data_mut(|data| data.insert_temp(value_focus_id(), response.id));
+    }
+}
+
+/// The field that holds the keyboard, if it is a value field.
+pub fn focused_value_field(ctx: &egui::Context) -> Option<egui::Id> {
+    // The last value field to hold the keyboard: ids are per field, so it still holding it means
+    // the one holding it now is that value field.
+    ctx.data(|data| data.get_temp::<egui::Id>(value_focus_id())).filter(|id| ctx.memory(|memory| memory.has_focus(*id)))
 }

@@ -23,16 +23,12 @@
 pub mod accuracy;
 #[allow(missing_docs)]
 pub mod brep;
-pub mod cell_grid;
 pub mod cell_grid_wall;
 pub mod curve_query;
 // A sheet metal part's surfaces are SolidCraft's saved-model wire format, carried over as it is:
 // each type says what it is, and its fields are the names it says.
 #[allow(missing_docs)]
-pub mod develop;
 pub mod facets;
-pub mod frame;
-pub mod hole_stacks;
 pub mod native;
 pub mod plane;
 // Profiles are SolidCraft's sketch wire format, carried over as it is: each variant says what it
@@ -40,11 +36,8 @@ pub mod plane;
 #[allow(missing_docs)]
 pub mod profile;
 pub mod projection;
-pub mod round_face;
-pub mod shaft_spline;
 pub mod step;
 pub mod threads;
-pub mod tube_cope;
 pub mod vec;
 
 pub use accuracy::CurveAccuracy;

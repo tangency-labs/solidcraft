@@ -419,8 +419,9 @@ pub struct ReportIssueParams {
     /// Attach a screenshot of the window. Default: true.
     #[serde(default)]
     pub screenshot: Option<bool>,
-    /// Ask to attach the design file. Default: false. Only the person can agree to it, in the
-    /// report dialog.
+    /// Ask to attach the design file. Default: the person's saved choice (the report dialog's model
+    /// box as they left it). Only the person can agree to it: by that saved choice, or in the
+    /// report dialog, which asking for it opens when they have not.
     #[serde(default)]
     pub design: Option<bool>,
     /// Ask to attach the latest crash report. Default: false. Only the person can agree to it.

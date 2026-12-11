@@ -1801,7 +1801,7 @@ pub fn stitch_into_solid(k: &mut Kernel, b: &mut Brep) -> Result<AdvancedStitch>
 /// # Errors
 ///
 /// Those of [`stitch_into_solid`].
-pub(crate) fn stitch_into_solid_with(
+pub fn stitch_into_solid_with(
     k: &mut Kernel,
     b: &mut Brep,
     mut edits: Option<&mut dyn super::p1::StitchEditContext>,
@@ -1858,12 +1858,35 @@ pub(crate) fn stitch_into_solid_with(
         // region's outer shell first.
         let old = b.editing_enabled();
         b.set_editing_enabled(false);
-        let r = find_and_set_infinite_region(k, b, None, SetRegionVoidType::NestedSolid, None);
+        let r = finalize_stitched_regions(k, b);
         b.set_editing_enabled(old);
         r?;
         out.produces_a_solid = true;
     }
     Ok(out)
+}
+
+/// The stitch's last pass classifies the outside before covering the joined edges.
+/// On the two sides of one closed shell, continue with the same classified region:
+/// covering the edges establishes their tolerances, which cannot change the outside.
+fn finalize_stitched_regions(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    k.check_cancelled(OP)?;
+    let regions = bp1::regions(b, None)?;
+    if regions.len() == 2 && b.infinite_region() == regions.first().copied() {
+        let shells = bp1::shells(k, b, None)?;
+        match shells.as_slice() {
+            [a, c]
+                if b.shell(*a)?.is_faceuse_shell()
+                    && b.shell(*c)?.is_faceuse_shell()
+                    && b.shell(*a)?.is_closed(b, *a)?
+                    && b.shell(*c)?.is_closed(b, *c)? =>
+            {
+                return bp1::set_region_is_void_flags_for_nested_solids(k, b);
+            }
+            _ => {}
+        }
+    }
+    find_and_set_infinite_region(k, b, None, SetRegionVoidType::NestedSolid, None)
 }
 
 /// `SmStitch::StitchIntoShell`: stitches with the default callback, no region nesting,
@@ -1890,7 +1913,7 @@ pub fn stitch_into_shell(
 /// # Errors
 ///
 /// Those of [`stitch_into_shell`].
-pub(crate) fn stitch_into_shell_with(
+pub fn stitch_into_shell_with(
     k: &mut Kernel,
     b: &mut Brep,
     shell_is_well_formed: bool,
@@ -1993,7 +2016,7 @@ pub(super) fn delete_face(
 /// `SmBrep::FindAndSetInfiniteRegion(pOptShellToTest, eVoidSettingFlag, pOptBrepBBox)`
 /// (upstream defaults `NULL`, `SM_VS_INFINITEREGION_SWAP`, `NULL`), on a fresh
 /// [`crate::query::brep::BrepQuery`] of the B-rep.
-pub(crate) fn find_and_set_infinite_region(
+pub fn find_and_set_infinite_region(
     k: &mut Kernel,
     b: &mut Brep,
     shell_to_test: Option<ShellId>,

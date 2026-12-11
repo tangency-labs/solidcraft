@@ -58,6 +58,7 @@ use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
 use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::Surface;
@@ -70,6 +71,7 @@ use crate::sweep::topology_sweep::{
 };
 use crate::sweep::trans_sweep_geometry::TranslationalSweepGeometry;
 use crate::topology::{BrepId, FaceId};
+use cad_geom::interval::Ivl;
 const OP: &str = "primitive::primitive_creation::p3::sweeps";
 const OP_SPLIT_ON_AXIS: &str = "primitive::primitive_creation::p3::sweeps::split_curves_on_axis";
 
@@ -127,6 +129,30 @@ impl Default for RepeatedSweepOptions {
     }
 }
 
+/// How far a piece of a profile may lie from its chord and still be straight
+/// ([`joined_free_form`]): [`STRAIGHT_ULPS`] units in the last place of its largest coordinate
+/// (at least 1), the rounding a line held in a spline carries, and never more than a thousandth
+/// of `tol`, the body's tolerance.
+///
+/// # Errors
+///
+/// Those of reading the piece's control points.
+fn straight_bound(piece: &BSplineCurve, tol: f64) -> Result<f64> {
+    let size = piece.control_points()?.iter().fold(1.0_f64, |m, c| {
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        let z = if c.z == NOZ { 0.0 } else { c.z };
+        m.max((c.x / w).abs())
+            .max((c.y / w).abs())
+            .max((z / w).abs())
+    });
+    Ok((STRAIGHT_ULPS * f64::EPSILON * size).min(tol * 1e-3))
+}
+
+/// How far from its chord, in units in the last place of its largest coordinate, a profile
+/// piece that is a line held in a spline lies: rounding, the allowance a joint knot's removal
+/// has in a loft's section curves (`sweep::loft_sections::runs::REMOVAL`).
+const STRAIGHT_ULPS: f64 = 128.0;
+
 /// Not upstream (owner report 2026-11-28): `curve` cut where upstream cuts it
 /// (`SubdivideAtDiscontinuity` at `SM_CT_C1`: every joint C1 or worse, also one that is C1 or
 /// G1 without matching curvature), except where two free-form pieces meet smoothly: a joint
@@ -157,8 +183,11 @@ fn joined_free_form(k: &Kernel, curve: &BSplineCurve, tol: f64) -> Result<Vec<BS
             // polynomial piece only comes near a circle, and short Hermite pieces of a
             // free-form curve come within the tolerance of one.
             // Straight to rounding, as a line held in a spline is: a short Hermite piece near
-            // an inflection lies within the body's tolerance of its chord without being one.
-            Ok(p.is_rational()? || p.is_line(16, tol * 1e-3)?.is_some())
+            // an inflection lies within the body's tolerance of its chord without being one,
+            // and so does any piece short enough (a piece of chord c bending at radius r lies
+            // c^2 / 8r from its chord: 3e-9 at c = 1.5e-4, r = 1), so the bound is the
+            // rounding of the piece's own coordinates ([`straight_bound`]).
+            Ok(p.is_rational()? || p.is_line(16, straight_bound(p, tol)?)?.is_some())
         })
         .collect::<Result<Vec<bool>>>()?;
     let mut cuts = Vec::new();
@@ -315,6 +344,48 @@ pub fn split_curves_on_axis(
     }
     *curves = out;
     Ok(())
+}
+
+/// A lone full tangent circle can move its seam without changing the swept shape.
+/// At the contact the pole bounds the torus instead of collapsing an interior row.
+fn tangent_circle_at_axis(
+    k: &Kernel,
+    curve: &Curve,
+    axis_base: Point3,
+    axis: Vec3,
+    tol: f64,
+) -> Result<Option<Curve>> {
+    let CurveKind::Ellipse(circle) = curve.kind() else {
+        return Ok(None);
+    };
+    let data = circle.canonical();
+    if !circle.is_circle_class()
+        || data.inside_out
+        || (data.domain.length() - 360.0).abs() > EFF_ZERO
+    {
+        return Ok(None);
+    }
+    let axis = axis.unitize()?;
+    let centre = data.position.origin();
+    let normal = data.position.z_axis();
+    let radius = data.radius_x;
+    let toward_axis = axis_base + axis * line_closest_point(axis_base, axis, centre) - centre;
+    let gap = toward_axis.length() - radius;
+    let fit = tol.min(crate::sweep::analytic_revolution::FIT_REL * (1.0 + radius));
+    // Do not move the circle's centre or radius, or change the crossing-profile path.
+    if !(0.0..=fit).contains(&gap)
+        || normal.dot(axis).abs() > EFF_ZERO
+        || normal.dot(toward_axis).abs() > fit
+        || line_point_distance(axis_base, axis, curve.ends(k)?.start).0 <= fit
+    {
+        return Ok(None);
+    }
+    let in_plane = toward_axis - normal * normal.dot(toward_axis);
+    let x = in_plane.unitize()?;
+    let frame = Axis2Placement::new(centre, x, normal.cross(x));
+    Ok(Some(Curve::from(Ellipse::create_canonical_circle(
+        k, &frame, radius, None, None,
+    )?)))
 }
 
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
@@ -552,11 +623,23 @@ impl PrimitiveCreation {
     ) -> Result<()> {
         self.init_entity_maps();
         let _ = target(self, brep)?;
+        // Not upstream (#30535): a full revolution bypasses the partial-turn cap checks, so
+        // a closed profile lying in a plane square to the axis (such as a circle in z = 0
+        // turned a full turn about Z) would otherwise sweep a flat self-overlapping surface
+        // of revolution that folds back onto itself with no volume and broken topology.
+        let tolerance = a.brep(brep)?.tolerance();
+        if closed_profile_normal_to_axis(a.kernel(brep)?, curves, axis, tolerance)? {
+            return Err(SolidError::primitive(
+                OP,
+                PrimitiveFailure::AxisNormalToProfile,
+            ));
+        }
         a.set_editing(brep, true)?;
         // Not upstream (#1491): fork 9853e54 deletes the one-curve special case
         // (sm_CreateAnalyticRotationalSweep), whose whole-circle torus puts its seam a
         // quarter turn from the profile; the per-curve rule below covers a one-curve
-        // profile too
+        // profile too. Keep its seam unless a tangent circle needs it at the pole.
+        let single_curve = curves.len() == 1;
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -618,6 +701,12 @@ impl PrimitiveCreation {
                     // Not upstream (WR-448, #545): the curve's cylinder, cone,
                     // sphere or torus, else the surface of revolution
                     let tolerance = a.brep(brep)?.tolerance();
+                    let reseamed = if single_curve {
+                        tangent_circle_at_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                    } else {
+                        None
+                    };
+                    let curve = reseamed.as_ref().unwrap_or(curve);
                     let analytic = analytic_revolution(
                         a.kernel(brep)?,
                         curve,
@@ -700,7 +789,7 @@ impl PrimitiveCreation {
 
     /// [`Self::create_partial_rotational_sweep`] with the path arc's radius as the
     /// omitted-corner scale. Only a closed path of lines and arcs calls this.
-    pub(crate) fn create_partial_rotational_sweep_at_scale(
+    pub fn create_partial_rotational_sweep_at_scale(
         &mut self,
         a: &mut impl PrimitiveAccess,
         brep: BrepId,
@@ -974,14 +1063,176 @@ fn turn_keeps_face_in_plane(
     })
 }
 
+/// Not upstream (#30535): whether `curves` contains any connected closed profile component
+/// whose entire axial extent along `axis` fits within `tolerance`.
+///
+/// Rotation about `axis` leaves every point's axial coordinate `(p - ref_pt) · unit_axis`
+/// invariant. A closed loop contained in a slab perpendicular to `axis` of thickness at most
+/// `tolerance` therefore sweeps a flat self-overlapping sheet in its own plane enclosing no
+/// volume. Open profiles in that plane (such as a radial line segment sweeping a flat annular
+/// disk) have unmatched endpoints and are not refused. Profiles containing a missing (`None`)
+/// slot, a curve whose certified convex hull ([`Curve::piece_hull_points`]) is unavailable, or
+/// a degenerate zero-length curve return `Ok(false)` so valid curves are never falsely refused
+/// and the sweep's own input errors keep precedence.
+fn closed_profile_normal_to_axis(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    axis: Vec3,
+    tolerance: f64,
+) -> Result<bool> {
+    if curves.is_empty() || !tolerance.is_finite() || tolerance < 0.0 {
+        return Ok(false);
+    }
+    let Ok(unit_axis) = axis.unitize() else {
+        return Ok(false);
+    };
+    let mut endpoints: Vec<(Point3, Point3)> = Vec::new();
+    for slot in curves {
+        let Some(curve) = slot.as_ref() else {
+            return Ok(false);
+        };
+        let ends = curve.ends(k)?;
+        endpoints.push((ends.start, ends.end));
+    }
+
+    let n = endpoints.len();
+    let mut visited = vec![false; n];
+    let mut queue: Vec<usize> = Vec::new();
+    let mut component: Vec<usize> = Vec::new();
+
+    for start_idx in 0..n {
+        if visited.get(start_idx).copied().unwrap_or(true) {
+            continue;
+        }
+        queue.clear();
+        component.clear();
+        if let Some(flag) = visited.get_mut(start_idx) {
+            *flag = true;
+        }
+        queue.push(start_idx);
+
+        while let Some(cur) = queue.pop() {
+            k.check_cancelled(OP)?;
+            component.push(cur);
+            let Some(&(ca, cb)) = endpoints.get(cur) else {
+                continue;
+            };
+            for (other, &(oa, ob)) in endpoints.iter().enumerate() {
+                if visited.get(other).copied().unwrap_or(true) {
+                    continue;
+                }
+                if ca.distance(oa) <= tolerance
+                    || ca.distance(ob) <= tolerance
+                    || cb.distance(oa) <= tolerance
+                    || cb.distance(ob) <= tolerance
+                {
+                    if let Some(flag) = visited.get_mut(other) {
+                        *flag = true;
+                    }
+                    queue.push(other);
+                }
+            }
+        }
+
+        // First check whether the component's certified axial span fits within `tolerance`.
+        let Some(&(ref_pt, _)) = component.first().and_then(|&i| endpoints.get(i)) else {
+            continue;
+        };
+        let mut lo = f64::INFINITY;
+        let mut hi = f64::NEG_INFINITY;
+        let mut range_known = true;
+        for &idx in &component {
+            let Some(curve) = curves.get(idx).and_then(Option::as_ref) else {
+                range_known = false;
+                break;
+            };
+            let Some(hull) = curve.piece_hull_points(&curve.natural_interval()) else {
+                range_known = false;
+                break;
+            };
+            if hull.is_empty() {
+                range_known = false;
+                break;
+            }
+            for (p, err) in hull {
+                if !(p.x.is_finite()
+                    && p.y.is_finite()
+                    && p.z.is_finite()
+                    && err.is_finite()
+                    && err >= 0.0)
+                {
+                    range_known = false;
+                    break;
+                }
+                let slack = Ivl::new(-err, err);
+                let proj = (Ivl::from(p.x) + slack - Ivl::from(ref_pt.x)) * Ivl::from(unit_axis.x)
+                    + (Ivl::from(p.y) + slack - Ivl::from(ref_pt.y)) * Ivl::from(unit_axis.y)
+                    + (Ivl::from(p.z) + slack - Ivl::from(ref_pt.z)) * Ivl::from(unit_axis.z);
+                if !(proj.lo.is_finite() && proj.hi.is_finite()) {
+                    range_known = false;
+                    break;
+                }
+                if proj.lo < lo {
+                    lo = proj.lo;
+                }
+                if proj.hi > hi {
+                    hi = proj.hi;
+                }
+            }
+            if !range_known {
+                break;
+            }
+        }
+        if !(range_known && lo.is_finite() && hi.is_finite() && hi - lo <= tolerance) {
+            continue;
+        }
+
+        // Check whether every endpoint in this flat component meets another endpoint in the
+        // component within `tolerance` (a single closed curve matches its own start and end).
+        let mut pts: Vec<Point3> = Vec::new();
+        for &idx in &component {
+            if let Some(&(a, b)) = endpoints.get(idx) {
+                pts.push(a);
+                pts.push(b);
+            }
+        }
+        let mut is_closed = !pts.is_empty();
+        for (ai, &pa) in pts.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            let matched = pts
+                .iter()
+                .enumerate()
+                .any(|(bi, &pb)| bi != ai && pa.distance(pb) <= tolerance);
+            if !matched {
+                is_closed = false;
+                break;
+            }
+        }
+        if !is_closed {
+            continue;
+        }
+
+        // Preserve `"degenerate revolved curve"` error precedence when any input curve has
+        // vanishing length.
+        for slot in curves {
+            if let Some(curve) = slot.as_ref() {
+                if curve.length(k, &curve.natural_interval(), 0.001)? < EFF_ZERO {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use crate::curve::curve::Curve;
     use crate::kernel::Kernel;
-    use crate::math::det;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_curves;
-    use crate::sweep::api_brep::create_rotational_sweep;
 
     fn segment(a: [f64; 3], b: [f64; 3]) -> Curve {
         let [ax, ay, az] = a;
@@ -990,356 +1241,6 @@ mod tests {
             api_curves::create_line_segment(Point3::new(ax, ay, az), Point3::new(bx, by, bz))
                 .expect("segment"),
         )
-    }
-
-    /// #21671 (goldens `primitive.primitive_creation_p3`
-    /// `capped_rot_square_axis_tilted_through_face_{90,270}`): a capped partial revolve
-    /// whose axis crosses the profile's plane inside the profile is refused with
-    /// `AxisInsideFace`. The square [2,4] x [0,2] at z 0 about the axis (1, 0, 1)
-    /// through its centre (3, 1, 0): the rotation fixes the centre, so both caps contain
-    /// it; after 90 degrees the end cap's normal is (1/2, -1/sqrt 2, 1/2), at 60 degrees
-    /// to the start cap's, and the caps cross along a segment of length sqrt 6 through
-    /// the centre that is no edge. Before, the 90 degree turn returned that body. The
-    /// axis (0, 0, 1) through the centre turns the square in its own plane: the caps
-    /// overlap, refused the same way.
-    /// Controls that still build, by Pappus (an axis in the profile's plane, a quarter
-    /// turn: volume = area 4 * centroid distance * pi / 2): the y axis outside the square
-    /// (centroid 3 from it, 6 pi), and the y axis along the edge x 0 of [0,2]^2
-    /// (centroid 1 from it, 2 pi).
-    #[test]
-    fn issue_21671_an_axis_through_the_capped_profile_is_refused() {
-        use crate::error::primitive::PrimitiveFailure;
-        use crate::mass::integrator::properties::brep_volume_default;
-
-        let square = |x0: f64| {
-            [
-                segment([x0, 0.0, 0.0], [x0 + 2.0, 0.0, 0.0]),
-                segment([x0 + 2.0, 0.0, 0.0], [x0 + 2.0, 2.0, 0.0]),
-                segment([x0 + 2.0, 2.0, 0.0], [x0, 2.0, 0.0]),
-                segment([x0, 2.0, 0.0], [x0, 0.0, 0.0]),
-            ]
-        };
-        let off = square(2.0);
-        let curves: Vec<Option<&Curve>> = off.iter().map(Some).collect();
-        let centre = Point3::new(3.0, 1.0, 0.0);
-        let mut k = Kernel::default();
-        for (axis, angle) in [
-            (Vec3::new(1.0, 0.0, 1.0), 90.0),
-            (Vec3::new(1.0, 0.0, 1.0), 270.0),
-            (Vec3::new(-1.0, 0.0, 1.0), 45.0),
-            (Vec3::new(0.0, 0.0, 1.0), 90.0),
-        ] {
-            let got = create_rotational_sweep(&mut k, &curves, centre, axis, angle, true);
-            assert_eq!(
-                got.as_ref()
-                    .err()
-                    .and_then(|e| e.primitive_failure())
-                    .copied(),
-                Some(PrimitiveFailure::AxisInsideFace),
-                "axis {axis:?} through the centre, {angle} degrees: {:?}",
-                got.map(|_| ())
-            );
-        }
-
-        // #22035 review: a profile of two loops in one plane gives two cap faces; the axis
-        // through the second square's centre (7, 1, 0) is refused as well
-        let two: Vec<Curve> = square(2.0).into_iter().chain(square(6.0)).collect();
-        let two: Vec<Option<&Curve>> = two.iter().map(Some).collect();
-        let got = create_rotational_sweep(
-            &mut k,
-            &two,
-            Point3::new(7.0, 1.0, 0.0),
-            Vec3::new(1.0, 0.0, 1.0),
-            90.0,
-            true,
-        );
-        assert_eq!(
-            got.as_ref()
-                .err()
-                .and_then(|e| e.primitive_failure())
-                .copied(),
-            Some(PrimitiveFailure::AxisInsideFace),
-            "the axis through the second square: {:?}",
-            got.map(|_| ())
-        );
-
-        let pi = std::f64::consts::PI;
-        let on_edge = square(0.0);
-        let on_edge: Vec<Option<&Curve>> = on_edge.iter().map(Some).collect();
-        let (o, y) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        for (curves, want, what) in [
-            (&curves, 6.0 * pi, "outside"),
-            (&on_edge, 2.0 * pi, "on edge"),
-        ] {
-            let mut body = create_rotational_sweep(&mut k, curves, o, y, 90.0, true)
-                .unwrap_or_else(|e| panic!("y axis {what}: {e}"));
-            assert!(
-                crate::topology::brep::p2::is_manifold_solid(&body).unwrap(),
-                "{what}"
-            );
-            // signed: an inward-facing solid fails too
-            let volume = brep_volume_default(&k, &mut body, 1e-8).unwrap();
-            assert!(
-                (volume - want).abs() < 1e-6 * want,
-                "y axis {what}: volume {volume}, want {want}"
-            );
-        }
-    }
-
-    /// #22036 (goldens `primitive.primitive_creation_p3`
-    /// `capped_rot_square_axis_z_outside_{90,270}`): a capped partial revolve whose axis is
-    /// square to the profile's plane and meets it outside the profile turns the profile in
-    /// its own plane, and is refused with `AxisNormalToProfile`. The square [2,4] x [0,2]
-    /// at z 0 about the z axis: every point keeps z 0, so both caps lie in z 0 and the body
-    /// between them has no volume. Before, the 90 degree turn returned that body. The same
-    /// is refused about the reversed axis through a base off the plane, (0, 0, 5), and about
-    /// an axis tilted 1e-12 rad from the normal, which lifts no point by more than
-    /// (1 + sqrt 2) * 1e-12 * (sqrt 10 + sqrt 2), about 1.1e-11, far within the tolerance.
-    /// Control that still builds: the axis (sin e, 0, cos e) through the origin, tilted
-    /// e = 0.4 degrees (inside the kernel's 0.5 degree parallel tolerance, so the check is
-    /// not an angle test). A rigid turn by theta about the unit axis a through P sweeps
-    /// the planar region F of unit normal n through the volume theta * area(F) *
-    /// (c - P) . (n x a), c its centroid (the flux of the velocity a x (p - P) through F,
-    /// the same at every instant as the turn moves F and n together; Pappus' theorem when a
-    /// lies in the plane). Here n x a = (0, sin e, 0) and c - P = (3, 1, 0), and the flux
-    /// y sin e is nowhere negative on F, so the swept body is the turned region once over:
-    /// a quarter turn gives pi / 2 * 4 * sin e = 2 pi sin e, about 0.0439.
-    #[test]
-    fn issue_22036_an_axis_square_to_the_capped_profile_outside_it_is_refused() {
-        use crate::error::primitive::PrimitiveFailure;
-        use crate::mass::integrator::properties::brep_volume_default;
-
-        let square = [
-            segment([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
-            segment([4.0, 0.0, 0.0], [4.0, 2.0, 0.0]),
-            segment([4.0, 2.0, 0.0], [2.0, 2.0, 0.0]),
-            segment([2.0, 2.0, 0.0], [2.0, 0.0, 0.0]),
-        ];
-        let curves: Vec<Option<&Curve>> = square.iter().map(Some).collect();
-        let origin = Point3::new(0.0, 0.0, 0.0);
-        let mut k = Kernel::default();
-        for (base, axis, angle) in [
-            (origin, Vec3::new(0.0, 0.0, 1.0), 90.0),
-            (origin, Vec3::new(0.0, 0.0, 1.0), 270.0),
-            (Point3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, -1.0), 90.0),
-            (origin, Vec3::new(1e-12, 0.0, 1.0), 90.0),
-        ] {
-            let got = create_rotational_sweep(&mut k, &curves, base, axis, angle, true);
-            assert_eq!(
-                got.as_ref()
-                    .err()
-                    .and_then(|e| e.primitive_failure())
-                    .copied(),
-                Some(PrimitiveFailure::AxisNormalToProfile),
-                "axis {axis:?} through {base:?}, {angle} degrees: {:?}",
-                got.map(|_| ())
-            );
-        }
-
-        let e = 0.4_f64.to_radians();
-        let tilted = Vec3::new(det::sin(e), 0.0, det::cos(e));
-        let mut body = create_rotational_sweep(&mut k, &curves, origin, tilted, 90.0, true)
-            .unwrap_or_else(|e| panic!("axis tilted 0.4 degrees: {e}"));
-        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
-        // signed: an inward-facing solid fails too
-        let want = 2.0 * std::f64::consts::PI * det::sin(e);
-        let volume = brep_volume_default(&k, &mut body, 1e-8).unwrap();
-        assert!(
-            (volume - want).abs() < 1e-6 * want,
-            "axis tilted 0.4 degrees: volume {volume}, want {want}"
-        );
-    }
-
-    /// WR-776: a line skew to the axis sweeps a hyperboloid of one sheet. Every point of
-    /// the result is as far from the axis as the profile's point at the same axial
-    /// coordinate, both measured here from the profile's and the axis's own numbers.
-    /// Upstream's one-curve special case made the cone through the end circles, 3.85 mm
-    /// off its hyperboloid half way along this line; the analytic rule leaves the line
-    /// its surface of revolution.
-    #[test]
-    fn a_line_skew_to_the_axis_revolves_onto_its_hyperboloid() {
-        let (p0, p1) = ([600.0, 0.0, 0.0], [700.0, 0.0, 200.0]);
-        let o = [500.0, -50.0, 0.0];
-        let n = (40.0_f64 * 40.0 + 80.0 * 80.0 + 300.0 * 300.0).sqrt();
-        let a = [40.0 / n, 80.0 / n, 300.0 / n];
-        let dot = |u: [f64; 3], v: [f64; 3]| u[0] * v[0] + u[1] * v[1] + u[2] * v[2];
-        // the axial coordinate of p and its distance from the axis
-        let polar = |p: [f64; 3]| {
-            let q = [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
-            let h = dot(q, a);
-            (h, (dot(q, q) - h * h).max(0.0).sqrt())
-        };
-        let ((h0, _), (h1, _)) = (polar(p0), polar(p1));
-        let profile = segment(p0, p1);
-        let mut k = Kernel::default();
-        let sheet = create_rotational_sweep(
-            &mut k,
-            &[Some(&profile)],
-            Point3::new(o[0], o[1], o[2]),
-            Vec3::new(a[0], a[1], a[2]),
-            360.0,
-            false,
-        )
-        .unwrap();
-        let faces = crate::topology::brep::p1::faces(&sheet, None).unwrap();
-        assert!(!faces.is_empty());
-        let mut worst = 0.0_f64;
-        for f in faces {
-            let surface = crate::topology::face::p2::surface(&sheet, f)
-                .unwrap()
-                .expect("a surface");
-            let d = surface.natural_uv_domain_with_nurb(&k).unwrap();
-            for i in 0..=24 {
-                for j in 0..=24 {
-                    let uv = crate::geom::vector2d::Point2::new(
-                        d.u_min() + (d.u_max() - d.u_min()) * f64::from(i) / 24.0,
-                        d.v_min() + (d.v_max() - d.v_min()) * f64::from(j) / 24.0,
-                    );
-                    let x = surface.evaluate_point(&k, uv).unwrap();
-                    let (h, r) = polar([x.x, x.y, x.z]);
-                    let t = (h - h0) / (h1 - h0);
-                    assert!((-1e-9..=1.0 + 1e-9).contains(&t), "past the profile: {x:?}");
-                    let on = [0, 1, 2].map(|c| p0[c] + t * (p1[c] - p0[c]));
-                    worst = worst.max((r - polar(on).1).abs());
-                }
-            }
-        }
-        assert!(worst <= 1e-6, "{worst} mm off the hyperboloid");
-    }
-
-    /// A full turn of a half annulus about its diameter is a hollow ball; upstream
-    /// makes the inner ball a second solid.
-    #[test]
-    fn issue_478_full_turn_nested_shell_is_a_cavity() {
-        use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-
-        let (o, x) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
-        let arc = |r: f64| Curve::from(api_curves::create_arc(o, r, 0.0, 180.0).unwrap());
-        let profile = [
-            segment([18.5, 0.0, 0.0], [40.0, 0.0, 0.0]),
-            arc(40.0),
-            segment([-40.0, 0.0, 0.0], [-18.5, 0.0, 0.0]),
-            arc(18.5),
-        ];
-        let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
-
-        let mut k = Kernel::default();
-        let mut ball = create_rotational_sweep(&mut k, &curves, o, x, 360.0, true).unwrap();
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        let volume = brep_volume(&k, &mut ball, 1e-6, &attributes).unwrap();
-        // 4/3 pi (40^3 - 18.5^3)
-        let want =
-            4.0 / 3.0 * std::f64::consts::PI * (det::powi(40.0_f64, 3) - det::powi(18.5_f64, 3));
-        assert!(
-            (volume - want).abs() < 1e-3 * want,
-            "volume {volume}, want {want}"
-        );
-        assert!(crate::topology::brep::p2::is_manifold_solid(&ball).unwrap());
-
-        // WR-443: a difference with the hollow ball as the tool keeps what lies in the
-        // hollow. A block wholly inside it keeps its 512; one crossing the inner sphere
-        // loses only its part outside r 18.5 (the reference's sphere-difference control).
-        for (corner, size, want) in [
-            ([-4.0, -4.0, -4.0], 8.0, 512.0),
-            ([8.0, -4.0, -4.0], 12.0, 653.342_908_027_093_8),
-        ] {
-            let [x0, y0, z0] = corner;
-            let block = crate::primitive::api_primitives::create_box(
-                &mut k,
-                Point3::new(x0, y0, z0),
-                size,
-                8.0,
-                8.0,
-            )
-            .unwrap();
-            let mut cut = crate::boolean::api_brep::boolean_difference(
-                &mut k,
-                block,
-                ball.clone_standing_for_self().unwrap(),
-            )
-            .unwrap();
-            let got = brep_volume(&k, &mut cut, 1e-8, &attributes).unwrap();
-            assert!(
-                (got - want).abs() < 1e-6 * want,
-                "block at {corner:?} minus the hollow ball: volume {got}, want {want}"
-            );
-        }
-    }
-
-    /// A dome turned a whole turn about z: a cubic Bezier from the pole on the axis down
-    /// to the rim at r 10, a line across the base and one up the axis. With the spline's
-    /// pole a hair past the axis (3.4e-11 mm on the far side, as a sketch solver leaves
-    /// it; SolidCraft puts the lines' ends on the axis, not a spline's, #17204), well
-    /// within the B-rep's tolerance, the body is the one built with the pole on the axis:
-    /// the surface of revolution's frame faces the profile.
-    /// Before, the frame faced the pole's side, half a turn from the profile, and the
-    /// check found the face's edges 10.7 mm off its surface.
-    #[test]
-    fn issue_17204_dome_pole_a_hair_past_the_axis() {
-        use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-        use crate::nurbs::b_spline_curve::BSplineCurve;
-        use crate::nurbs::crv_basic::Curve as NurbCurve;
-        use crate::nurbs::math::{CPoint, NOW};
-
-        let dome = |x: f64| {
-            let pts = [
-                [x, 0.0, 5.0],
-                [5.0, 0.0, 5.0],
-                [10.0, 0.0, 3.0],
-                [10.0, 0.0, 0.0],
-            ];
-            let pw = pts
-                .iter()
-                .map(|&[x, y, z]| CPoint::new(x, y, z, NOW))
-                .collect();
-            let nurb = NurbCurve::new(pw, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
-            let profile = [
-                Curve::from(BSplineCurve::from_nurb(nurb, 3, false)),
-                segment([10.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
-                segment([0.0, 0.0, 0.0], [0.0, 0.0, 5.0]),
-            ];
-            let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
-            let (o, z) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-            // with the fixes SolidCraft runs
-            let mut k = Kernel {
-                fixes: crate::kernel::UpstreamFixes::all(),
-                ..Kernel::default()
-            };
-            let mut b = create_rotational_sweep(&mut k, &curves, o, z, 360.0, true).unwrap();
-            let check = crate::topology::brep::validation::check_brep(
-                &mut k,
-                &mut b,
-                crate::topology::brep::validation::CheckLevel::Level2,
-            )
-            .unwrap();
-            assert_eq!(
-                check.failure_count(),
-                0,
-                "pole at x {x}: {:?}",
-                check.lines()
-            );
-            let store = AttributeStore::default();
-            let key_of = |_| ObjectKey(0);
-            let attributes = PropertyAttributes {
-                store: &store,
-                key_of: &key_of,
-            };
-            brep_volume(&k, &mut b, 1e-8, &attributes).unwrap()
-        };
-        let on = dome(0.0);
-        let past = dome(-3.4e-11);
-        assert!(on > 0.0, "volume {on}");
-        assert!(
-            (past - on).abs() <= 1e-6 * on,
-            "volume {past}, on the axis {on}"
-        );
     }
 
     /// The on-axis tolerance of a surface of revolution is a finite, non-negative
@@ -1362,288 +1263,5 @@ mod tests {
             );
             assert!(r.is_err(), "tolerance {tol} accepted");
         }
-    }
-
-    /// A square with a square hole (20 x 20 at r 10 to 30, the hole 8 x 8 centred in it)
-    /// turned a whole turn about z is a ring with a ring-shaped void: with the opt-ins
-    /// (WR-529, the fork's tangency-labs/smlib@38b4212) the void is not counted as
-    /// material, and the volume is Pappus's, area 336 about the centroid at r 20.
-    #[test]
-    fn holed_profile_full_turn_leaves_the_hole_a_void() {
-        use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-
-        let square = |x0: f64, z0: f64, side: f64| {
-            let (x1, z1) = (x0 + side, z0 + side);
-            [
-                segment([x0, 0.0, z0], [x1, 0.0, z0]),
-                segment([x1, 0.0, z0], [x1, 0.0, z1]),
-                segment([x1, 0.0, z1], [x0, 0.0, z1]),
-                segment([x0, 0.0, z1], [x0, 0.0, z0]),
-            ]
-        };
-        let mut profile = square(10.0, 0.0, 20.0).to_vec();
-        profile.extend(square(16.0, 6.0, 8.0));
-        let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
-        let (o, z) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-
-        let mut k = Kernel::default();
-        let mut ring = create_rotational_sweep(&mut k, &curves, o, z, 360.0, true).unwrap();
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        let volume = brep_volume(&k, &mut ring, 1e-6, &attributes).unwrap();
-        let want = (400.0 - 64.0) * 2.0 * std::f64::consts::PI * 20.0;
-        assert!(
-            (volume - want).abs() < 1e-3 * want,
-            "volume {volume}, want {want}"
-        );
-        let check = crate::topology::brep::validation::check_brep(
-            &mut k,
-            &mut ring,
-            crate::topology::brep::validation::CheckLevel::Level2,
-        )
-        .unwrap();
-        assert_eq!(check.failure_count(), 0, "{:?}", check.lines());
-    }
-
-    /// An open chain of two lines (out from r 6 to 8, then up 2) revolved half a turn into
-    /// a sheet joins at its meeting vertex (WR-409): two faces, the flat ring sector and
-    /// the cylinder, of area (8^2 - 6^2) pi / 2 + 8 pi 2. Upstream left the two wires
-    /// apart and the sweep failed.
-    #[test]
-    fn issue_1113_open_chain_revolves_into_a_joined_sheet() {
-        use crate::mass::integrator::properties::{face_area, face_properties};
-        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-        use crate::topology::face::p2::PPF_AREA;
-
-        let chain = [
-            segment([6.0, 0.0, 0.0], [8.0, 0.0, 0.0]),
-            segment([8.0, 0.0, 0.0], [8.0, 0.0, 2.0]),
-        ];
-        let curves: Vec<Option<&Curve>> = chain.iter().map(Some).collect();
-        let (o, z) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
-
-        let mut k = Kernel::default();
-        let mut sheet = create_rotational_sweep(&mut k, &curves, o, z, 180.0, false).unwrap();
-        let faces = crate::topology::brep::p1::faces(&sheet, None)
-            .unwrap()
-            .len();
-        assert_eq!(faces, 2);
-        // Joined at (8, 0, 0): the profile's three vertices and their copies at 180
-        // degrees (unjoined, the coincident ends are two vertices and the sweep fails).
-        let vertices = crate::topology::brep::p1::vertices(&sheet, None)
-            .unwrap()
-            .len();
-        assert_eq!(vertices, 6);
-        let edges = crate::topology::brep::p1::edges(&sheet, None)
-            .unwrap()
-            .len();
-        assert_eq!(edges, 7);
-        // The area is 14 pi (the half annulus) plus 16 pi (the half cylinder), per face
-        // through `face_properties` at accuracy 1e-9: `brep_area` / `face_area` clamp the
-        // accuracy to [1e-4, 1e-1] (`SmApiFaceComputeArea`), which allows 7.7e-5 here.
-        // The bound 1e-8 relative is ten times the integration accuracy.
-        let pi = std::f64::consts::PI;
-        let mut areas = Vec::new();
-        for f in crate::topology::brep::p1::faces(&sheet, None).unwrap() {
-            let est = face_area(&k, &mut sheet, f, 1e-4).unwrap();
-            let a = face_properties(
-                &k,
-                &mut sheet,
-                f,
-                OrientType::Same,
-                1e-9,
-                Point3::new(0.0, 0.0, 0.0),
-                est,
-                0.0,
-                PPF_AREA,
-            )
-            .unwrap()
-            .area
-            .abs();
-            areas.push(a);
-        }
-        areas.sort_by(f64::total_cmp);
-        for (got, want) in areas.iter().zip([14.0 * pi, 16.0 * pi]) {
-            assert!(
-                (got - want).abs() <= 1e-8 * want,
-                "face area {got}, want {want}"
-            );
-        }
-    }
-
-    /// Goldens `sweep.api_brep` `issue1463_drilled_hole_{pz,mz}_120` (WR-409): a drilled
-    /// hole's open profile, the wall r 2 from z 5 down to 1 and the cone from there to the
-    /// axis at the origin, turned 120 degrees about +z and about -z, is a sheet of two
-    /// cone faces (the wall's of half-angle 0) meeting at the profile's middle vertex:
-    /// 5 vertices (the apex is one), 6 edges, valid at Level 2.
-    /// By Pappus the wall is 2 pi / 3 * 2 * 4 = 16 pi / 3 and the cone, slant sqrt 5
-    /// about radius 1, is 2 pi sqrt 5 / 3. Upstream left the two wires apart and both
-    /// sweeps failed (1001).
-    #[test]
-    fn issue_1463_drilled_hole_profile_revolves_part_way_into_a_joined_sheet() {
-        use crate::mass::integrator::properties::{face_area, face_properties};
-        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-        use crate::surface::surface::SurfaceKind;
-        use crate::topology::brep::validation::{check_brep, CheckLevel};
-        use crate::topology::face::p2::PPF_AREA;
-
-        let chain = [
-            segment([2.0, 0.0, 5.0], [2.0, 0.0, 1.0]),
-            segment([2.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
-        ];
-        let curves: Vec<Option<&Curve>> = chain.iter().map(Some).collect();
-        let pi = std::f64::consts::PI;
-        let want = [2.0 * pi * 5.0_f64.sqrt() / 3.0, 16.0 * pi / 3.0];
-        for z in [1.0, -1.0] {
-            let mut k = Kernel::default();
-            let (o, axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, z));
-            let mut sheet = create_rotational_sweep(&mut k, &curves, o, axis, 120.0, false)
-                .unwrap_or_else(|e| panic!("axis z {z}: {e}"));
-            let faces = crate::topology::brep::p1::faces(&sheet, None).unwrap();
-            assert_eq!(faces.len(), 2, "axis z {z}");
-            let edges = crate::topology::brep::p1::edges(&sheet, None).unwrap();
-            assert_eq!(edges.len(), 6, "axis z {z}");
-            let vertices = crate::topology::brep::p1::vertices(&sheet, None).unwrap();
-            assert_eq!(vertices.len(), 5, "axis z {z}");
-            // The profile's top end (2, 0, 5) turned 120 degrees the axis's way round.
-            let top = Point3::new(-1.0, z * 3.0_f64.sqrt(), 5.0);
-            let turned = vertices.iter().any(|&v| {
-                crate::topology::vertex::point(&sheet, v).is_ok_and(|p| p.distance(top) < 1e-9)
-            });
-            assert!(turned, "axis z {z}: no vertex at {top:?}");
-            let check = check_brep(&mut k, &mut sheet, CheckLevel::Level2).unwrap();
-            assert!(check.is_valid(), "axis z {z}: {:?}", check.lines());
-            let mut areas = Vec::new();
-            for &f in &faces {
-                let surface = crate::topology::face::p2::surface(&sheet, f)
-                    .unwrap()
-                    .expect("face surface");
-                assert!(
-                    matches!(surface.kind(), SurfaceKind::Cone(_)),
-                    "axis z {z}: face {f:?} is not a cone"
-                );
-                // `face_properties` at accuracy 1e-9, as in the test above.
-                let est = face_area(&k, &mut sheet, f, 1e-4).unwrap();
-                let a = face_properties(
-                    &k,
-                    &mut sheet,
-                    f,
-                    OrientType::Same,
-                    1e-9,
-                    Point3::new(0.0, 0.0, 0.0),
-                    est,
-                    0.0,
-                    PPF_AREA,
-                )
-                .unwrap()
-                .area
-                .abs();
-                areas.push(a);
-            }
-            areas.sort_by(f64::total_cmp);
-            for (got, want) in areas.iter().zip(want) {
-                assert!(
-                    (got - want).abs() <= 1e-8 * want,
-                    "axis z {z}: face area {got}, want {want}"
-                );
-            }
-        }
-    }
-
-    /// #21672: a capped revolve by 0 degrees, or by less than the circle builder's
-    /// `CONIC_ANGLE_TOL_DEG`, is refused by name. Before, every rail and side face came
-    /// out a full turn (an arc below 1e-6 degrees is a whole circle) while the end cap was
-    /// the start cap in place: for the unit square [0,1]^2 at z 0 about the x axis through
-    /// (0, -5, 0), a ring of volume 11 pi with both caps on its seam (6 faces, 8 edges,
-    /// 4 vertices), for a request of no volume. A partial sphere of radius 1e6 turned
-    /// 2e-12 degrees was a whole sphere with two half discs through its axis. Turns of
-    /// 90 and 360 degrees still build, with their closed-form volumes: the square is 5 to
-    /// 6 from the axis, so a turn of t radians sweeps t / 2 (6^2 - 5^2) = 5.5 t.
-    #[test]
-    fn issue_21672_a_revolve_by_almost_nothing_is_refused() {
-        use crate::error::primitive::PrimitiveFailure;
-        use crate::geom::attribute::{AttributeStore, ObjectKey};
-        use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
-        use crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG;
-        use crate::primitive::api_primitives::create_partial_sphere;
-
-        let square = [
-            segment([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]),
-            segment([1.0, 0.0, 0.0], [1.0, 1.0, 0.0]),
-            segment([1.0, 1.0, 0.0], [0.0, 1.0, 0.0]),
-            segment([0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
-        ];
-        let curves: Vec<Option<&Curve>> = square.iter().map(Some).collect();
-        let (base, axis) = (Point3::new(0.0, -5.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
-        let too_small = |angle: f64| PrimitiveFailure::SweepAngleTooSmall {
-            angle,
-            minimum: CONIC_ANGLE_TOL_DEG,
-        };
-
-        let mut k = Kernel::default();
-        for angle in [0.0, 1e-7, -1e-7, 2e-12, 0.99e-6] {
-            for cap in [true, false] {
-                let got = create_rotational_sweep(&mut k, &curves, base, axis, angle, cap);
-                let failure = got
-                    .as_ref()
-                    .err()
-                    .and_then(|e| e.primitive_failure())
-                    .copied();
-                assert_eq!(
-                    failure,
-                    Some(too_small(angle)),
-                    "a turn of {angle} degrees (caps {cap}): {:?}",
-                    got.map(|_| ())
-                );
-            }
-        }
-        let got = create_partial_sphere(
-            &mut k,
-            Point3::new(0.0, 0.0, 0.0),
-            1e6,
-            30.0,
-            30.000000000002,
-        );
-        assert!(
-            matches!(
-                got.as_ref().err().and_then(|e| e.primitive_failure()),
-                Some(PrimitiveFailure::SweepAngleTooSmall { angle, minimum })
-                    if *angle < 1e-11 && *minimum == CONIC_ANGLE_TOL_DEG
-            ),
-            "a partial sphere turned 2e-12 degrees: {:?}",
-            got.map(|_| ())
-        );
-
-        let store = AttributeStore::default();
-        let key_of = |_| ObjectKey(0);
-        let attributes = PropertyAttributes {
-            store: &store,
-            key_of: &key_of,
-        };
-        for (angle, cap) in [(90.0, true), (360.0, true)] {
-            let mut ring = create_rotational_sweep(&mut k, &curves, base, axis, angle, cap)
-                .unwrap_or_else(|e| panic!("a turn of {angle} degrees: {e}"));
-            assert!(crate::topology::brep::p2::is_manifold_solid(&ring).unwrap());
-            let volume = brep_volume(&k, &mut ring, 1e-8, &attributes).unwrap();
-            let want = 5.5 * f64::to_radians(angle);
-            assert!(
-                (volume - want).abs() < 1e-6 * want,
-                "a turn of {angle} degrees: volume {volume}, want {want}"
-            );
-        }
-        // a quarter of the unit ball, pi / 3
-        let mut wedge =
-            create_partial_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 0.0, 90.0).unwrap();
-        let volume = brep_volume(&k, &mut wedge, 1e-8, &attributes).unwrap();
-        let want = std::f64::consts::PI / 3.0;
-        assert!(
-            (volume - want).abs() < 1e-6 * want,
-            "volume {volume}, want {want}"
-        );
     }
 }

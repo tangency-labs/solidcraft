@@ -25,7 +25,7 @@
 //!
 //! Consumer entry points are explicitly re-exported from their named modules, for
 //! example [`topology::brep::faces`], [`topology::face::uv_domain`] and
-//! [`blend::fillet_executive::FilletLaw`]. These paths are the supported API and
+//! [`blend::fillet_law::FilletLaw`]. These paths are the supported API and
 //! remain available when implementation partitions change. Numbered `p1`, `p2`,
 //! etc. modules remain public for compatibility; prefer the named-module exports
 //! for new code. A stable path does not imply that every algorithm branch is
@@ -45,18 +45,15 @@ pub mod limits;
 pub mod math;
 pub mod topology;
 
+mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
-pub mod deform;
 pub mod eval;
 pub mod faceted_exchange;
-pub mod gap_wedge;
 pub mod geom;
 pub mod heal;
-pub mod hlr;
 pub mod intersect;
-pub mod line_split;
 pub mod mass;
 pub mod mesh_reduce;
 pub mod nurbs;
@@ -67,9 +64,8 @@ pub mod profile;
 pub mod query;
 pub mod surface;
 pub mod sweep;
-pub mod threads;
-pub mod vertex_chamfer;
 
+pub use beside::{count_apart, work_out_beside, works_alone, Beside};
 pub use error::EntityRef;
 pub use error::Result;
 pub use error::SolidError;

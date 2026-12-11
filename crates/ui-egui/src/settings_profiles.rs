@@ -45,6 +45,8 @@ const MAX_ID: usize = 200;
 /// settings. Device-specific space_mouse_* and orbit_cursor stay outside profiles. Page moves
 /// and title tags never remove stored keys such as the bridge, origin names and direct interaction.
 const PROFILE_KEYS: &[&str] = &[
+    "arcball_orbit",
+    "arcball_sensitivity",
     "browser_bodies_folders",
     "browser_eye_left",
     "browser_scroll_wheel",
@@ -103,11 +105,13 @@ const PROFILE_KEYS: &[&str] = &[
     "quick_measure",
     "radial_context_menu",
     "ribbon_click_ends_tool",
+    "ribbon_help",
     "ribbon_icon_grid",
     "ribbon_labels",
     "ribbon_menus_follow_hover",
     "ribbon_menus_skip_pinned",
     "ribbon_reveal",
+    "ribbon_small_icons",
     "ribbon_tabs_only",
     "right_drag_orbits",
     "roll_key",
@@ -143,6 +147,8 @@ const PROFILE_KEYS: &[&str] = &[
     "theme_options",
     "timeline_origin_bodies",
     "toast_place",
+    "touch_twist_snap",
+    "touch_twist_turns",
     "trackpad_pan",
     "trackpad_twist_rolls",
     "trackpad_twist_turns",

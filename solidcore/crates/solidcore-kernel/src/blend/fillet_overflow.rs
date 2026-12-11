@@ -158,7 +158,7 @@ pub fn plane_of(k: &Kernel, surface: &Surface) -> Result<Option<(Point3, Vec3)>>
 }
 
 /// The plane of a cliff, with the normal facing the body's exterior.
-pub(crate) fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
+pub fn outward_plane(k: &Kernel, body: &Brep, f: FaceId) -> Result<(Point3, Vec3)> {
     let missing = |input| SolidError::blend(OP, BlendFailure::CliffInputMissing { face: f, input });
     let surface = face::p2::surface(body, f)?.ok_or_else(|| missing(CliffInput::Surface))?;
     let (origin, normal) = plane_of(k, surface)?.ok_or_else(|| missing(CliffInput::Plane))?;
@@ -441,7 +441,7 @@ pub struct LoopCurve {
 /// `sm_Extension`: a support face continued to the rails that run past its foot into the
 /// material: the loop on its plane and the face's edges along that loop.
 #[derive(Debug, Clone)]
-pub(crate) struct Extension {
+pub struct Extension {
     /// A point of the face's plane.
     pub at: Point3,
     /// The plane's unit normal.
@@ -535,7 +535,8 @@ fn side_line_through(
     blended: &[EdgeId],
     tol: f64,
 ) -> Result<Option<(EdgeId, VertexId)>> {
-    let mut found = None;
+    // the lines that hold the point, each with its distance from it
+    let mut found: Vec<(f64, EdgeId, VertexId)> = Vec::new();
     for e in face::p4::edges(b, f, None, false, None)? {
         if blended.contains(&e) {
             continue;
@@ -559,20 +560,30 @@ fn side_line_through(
         if off.length() > tol {
             continue;
         }
-        if found.is_some() {
-            return Err(SolidError::blend(
-                OP,
-                BlendFailure::ExtensionEndOnTwoSideLines,
-            ));
-        }
         let foot = if point.distance(a) <= point.distance(bb) {
             sv
         } else {
             ev
         };
-        found = Some((e, foot));
+        found.push((off.length(), e, foot));
     }
-    Ok(found)
+    // Not the fork's (SolidCraft #27668): a point just past a vertex of the face on one
+    // edge's line lies within `tol` of the line of the next edge there too. Two lines that
+    // share the foot are told apart by which holds the point (the other's distance from it
+    // is the point's run past the vertex, seen across that line): the nearer by more than a
+    // hundredth of `tol`. Two lines as near as that are still two.
+    found.sort_by(|x, y| x.0.total_cmp(&y.0));
+    match found.as_slice() {
+        [] => Ok(None),
+        [(_, e, foot)] => Ok(Some((*e, *foot))),
+        [(d0, e, foot), (d1, _, other), ..] if foot == other && d1 - d0 > 0.01 * tol => {
+            Ok(Some((*e, *foot)))
+        }
+        _ => Err(SolidError::blend(
+            OP,
+            BlendFailure::ExtensionEndOnTwoSideLines,
+        )),
+    }
 }
 
 /// `sm_OffRun`: a run of a kept rail off its support face, in the material: its curve, and
@@ -758,7 +769,7 @@ fn plane_axes(normal: Vec3) -> Result<(Vec3, Vec3)> {
 /// A kept rail of the sheet that lies on the face [`extend`] continues: its curve over its
 /// interval ([`edge_curve`]) and its start and end vertices in the sheet.
 #[derive(Debug, Clone)]
-pub(crate) struct Rail {
+pub struct Rail {
     /// The rail's curve over its edge's interval.
     pub curve: Curve,
     /// Its start vertex in the sheet.
@@ -773,7 +784,7 @@ pub(crate) struct Rail {
 
 /// What [`extend`] makes of one face.
 #[derive(Debug)]
-pub(crate) enum ExtendOutcome {
+pub enum ExtendOutcome {
     /// The extensions (none when no rail runs off the face into the material).
     Extended(Vec<Extension>),
     /// Not an extension this builds: the fork's `rcWhy`.
@@ -808,7 +819,7 @@ struct Way {
 /// rails that lie on the face (`edge_on_surface`), so no caller hands it the rail off the
 /// plane its tangent Defect names.
 #[allow(clippy::too_many_lines)] // one fork routine
-pub(crate) fn extend(
+pub fn extend(
     k: &Kernel,
     target: &mut Brep,
     f: FaceId,
@@ -1112,6 +1123,27 @@ pub(crate) fn extend(
             }
         }
 
+        // Not the fork's (SolidCraft #27668): no way round, and one of the two side edges
+        // itself runs from one end's foot to the other's (an end rib of a blend left open
+        // at an end of mixed convexity, on the end face continued into the material: from
+        // its rail's end on the side edge's line continued, to its other rail's end on the
+        // line of the end face's edge with the blend's other face; the two edges meet at
+        // the blended edge's end): the way is back along that side edge
+        if ways.is_empty() {
+            if let (Some(f0), Some(f1)) = (feet[0], feet[1]) {
+                for side in sides.iter().flatten() {
+                    let (s, t) = ends_of(target, *side)?;
+                    if f0 != f1 && ((s == f1 && t == f0) || (s == f0 && t == f1)) {
+                        ways.push(Way {
+                            edges: vec![*side],
+                            verts: vec![f1, f0],
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
         // the chain's curves, as the loop runs, into a new candidate
         let chain_loop = |ext: &mut Extension| -> Result<()> {
             for &(r, rev) in &chain {
@@ -1356,7 +1388,7 @@ fn takes_off(
 /// # Errors
 /// A [`BlendFailure::Defect`] for an empty loop or a zero axis; those of
 /// `MakeFaceWithCurves`.
-pub(crate) fn make_extension_face(
+pub fn make_extension_face(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,

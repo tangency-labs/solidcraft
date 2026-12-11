@@ -153,10 +153,18 @@ fn extend_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
 /// A point inside each face, in the body's face order (`smlib_brep_face_points`:
 /// `SmFace::CalculateAnInternalPoint`, [`Body::face_internal_points`]).
 pub(crate) fn face_points(body: &Body) -> Result<Vec<[f64; 3]>> {
+    finished(body)?;
+    points_inside(body, &body.own_order())
+}
+
+fn finished(body: &Body) -> Result<()> {
     if body.kernel_left_unfinished() {
         return Err(Error::Internal("smlib_brep_face_points: the body was left unfinished by an earlier panic".to_owned()));
     }
-    let order = body.own_order();
+    Ok(())
+}
+
+fn points_inside(body: &Body, order: &solidcore_ops::Order) -> Result<Vec<[f64; 3]>> {
     // A query on a body itself is not stopped by a cancelled token (as before with `with_body`).
-    crate::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.face_internal_points(&order)))
+    crate::stop::unstoppable(|| ops_on("smlib_brep_face_points", &[("brep", body)], || body.face_internal_points(order)))
 }

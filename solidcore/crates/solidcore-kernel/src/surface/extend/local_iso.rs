@@ -6,16 +6,20 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::math::gamma;
 use crate::surface::side::BoxSide;
 
-pub(super) struct Made {
+/// A natural continuation made in a local frame.
+pub struct Made {
+    /// The continuation in world coordinates.
     pub world: BSplineSurface,
+    /// The continuation in the local frame.
     pub local: BSplineSurface,
+    /// The 3D bound of the construction.
     pub bound: f64,
 }
 
 /// Solve on a local continuation, returning the original controls bit for bit and
 /// restoring only new controls. The actual restoration residual remains in the
 /// geometric certificate, never a resolution or stop allowance.
-pub(super) fn natural(source: &Local, side: BoxSide, origin: Vec3, e: f64) -> Result<Option<Made>> {
+pub fn natural(source: &Local, side: BoxSide, origin: Vec3, e: f64) -> Result<Option<Made>> {
     let o = [origin.x, origin.y, origin.z];
     let mut translated = source.clone();
     let mut mag = 0.0_f64;
@@ -96,34 +100,4 @@ pub(super) fn natural(source: &Local, side: BoxSide, origin: Vec3, e: f64) -> Re
         local: BSplineSurface::from_nurb(local.surface(side)?, true),
         bound,
     }))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_common_frame_continuation_keeps_the_source_even_for_large_probes() {
-        let centre = Vec3::new(1e5, 1e5, 0.0);
-        let (surface, _, _) = crate::blend::blend_corner::ball::ball_triangle_patch(
-            centre,
-            2.0,
-            &[Vec3::X, Vec3::Y, Vec3::Z],
-            0,
-            false,
-        )
-        .unwrap();
-        let net = surface.gw_nurb().unwrap();
-        for side in [BoxSide::UMin, BoxSide::UMax] {
-            let source = Local::of(net, side).unwrap();
-            for e in [source.least_step().unwrap(), 1.0, 1e12] {
-                let made = natural(&source, side, centre, e).unwrap().unwrap();
-                assert!(
-                    crate::surface::extend::keeps(net, made.world.gw_nurb().unwrap(), side)
-                        .unwrap(),
-                    "{side:?} by {e:e}"
-                );
-            }
-        }
-    }
 }

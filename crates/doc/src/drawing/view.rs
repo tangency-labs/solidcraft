@@ -35,12 +35,14 @@
 //! turned view is placed at a point, no view lines up with a turned view, and no section or auxiliary view
 //! is made from one yet; at most [`MAX_VIEWS`] views, listed by id ([`Drawing::add_views`]).
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::cell::{Projection, check_label};
+use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_detail::Boundary;
 use solidcraft_geom::drawing_sheet::view_letter;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, is_paper_coordinate, projected_basis};
@@ -49,12 +51,12 @@ use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
 use super::cutting_line::CuttingLine;
-use super::dimension::{ModelEdge, check_edge};
-use super::fold::{Axonometry, auxiliary_basis, pictorial_basis};
+use super::dimension::{DimensionKind, ModelEdge, check_edge};
+use super::fold::{Axonometry, auxiliary_basis, looking_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
 use crate::drawing_view::{
-    Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT, OccurrencePaths, Pose, Shows,
-    TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides, ViewSettings,
+    Exploded, HiddenBodies, HiddenBody, MAX_JOINT_VALUES, MAX_OVERLAYS, MAX_POSE_JOINTS, MAX_POSE_VALUE, MAX_REFERENCE_SHOWN_PERCENT,
+    OccurrencePaths, Pose, Shows, TangentEdges, ViewConfiguration, ViewDirection, ViewOverrides, ViewSettings,
 };
 use crate::{DocError, MAX_PLACEMENT_DEPTH, Result, ids};
 
@@ -103,6 +105,58 @@ pub struct View {
     /// as paper offsets from its centre, so an edit of its turn turns those offsets with it.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rotation: f64,
+    /// Its own presentation breaks, never inherited by a view projected from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks: Option<ViewBreaks>,
+}
+
+/// Parallel breaks owned by one view. Coordinates are absolute model millimetres on its
+/// unbroken, unturned view plane, before scaling and sheet placement. Gaps are paper millimetres
+/// along `shortening_axis`; neither model measurements nor a child's projection change.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewBreaks {
+    /// Cut-line angle, anticlockwise in radians on the unbroken plane.
+    pub line_angle: f64,
+    pub shortening_axis: [f64; 2],
+    #[serde(deserialize_with = "read_break_bands")]
+    pub bands: Vec<Band>,
+}
+
+impl ViewBreaks {
+    /// Validate the saved definition at the view's resolved scale and make its presentation map.
+    pub fn map(&self, scale: Scale) -> Result<BreakMap> {
+        require(!self.bands.is_empty(), || "a broken view has at least one break band".into())?;
+        BreakMap::new(self.line_angle, Vec2::from(self.shortening_axis), scale, &self.bands).map_err(|error| DocError::Invalid(error.to_string()))
+    }
+}
+
+/// Refuse an oversized saved list before growing its typed allocation past the break cap.
+fn read_break_bands<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Vec<Band>, D::Error> {
+    struct Bands;
+    impl<'de> serde::de::Visitor<'de> for Bands {
+        type Value = Vec<Band>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("at most 64 view break bands")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error> {
+            use serde::de::Error as _;
+            if sequence.size_hint().is_some_and(|size| size > MAX_BREAKS) {
+                return Err(A::Error::custom("a view has at most 64 break bands"));
+            }
+            let mut bands = Vec::new();
+            while let Some(band) = sequence.next_element::<Band>()? {
+                if bands.len() >= MAX_BREAKS {
+                    return Err(A::Error::custom("a view has at most 64 break bands"));
+                }
+                bands.push(band);
+            }
+            Ok(bands)
+        }
+    }
+    deserializer.deserialize_seq(Bands)
 }
 
 /// Automatic centre marks on a view. Only the rule and exclusions are saved; the marks are derived.
@@ -258,12 +312,27 @@ pub enum ViewKind {
         parent: u64,
         toward: [f64; 2],
     },
+    /// A view of `parent` that looks along `look` (a unit in the design's frame: an edge's direction,
+    /// or into a face, against its outward normal, read exactly from the model), its paper x
+    /// horizontal in the parent, at its scale and settings, placed apart on the side `toward` of it
+    /// ([`looking_basis`]). An edge along `look` is seen end-on and a face square to it at its true
+    /// shape.
+    Looking {
+        #[serde(with = "crate::ids")]
+        parent: u64,
+        toward: [f64; 2],
+        look: [f64; 3],
+    },
     /// A region of `parent` inside `boundary`, drawn again at its own scale and placed apart: the
     /// parent shows the boundary and the detail's letter, the detail what lies inside it.
     Detail {
         #[serde(with = "crate::ids")]
         parent: u64,
         boundary: DetailBoundary,
+        /// Whether the region's outline is drawn round the detail itself, thin (#25423); saved only
+        /// when it is.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        border: bool,
     },
     /// The flat pattern of sheet-metal body `body` of the design of `source` (#13030), turned `turn`.
     Flat {
@@ -282,7 +351,7 @@ impl ViewKind {
             ViewKind::Projected { .. } => "projected",
             ViewKind::Section { .. } => "section",
             ViewKind::Pictorial { .. } => "pictorial",
-            ViewKind::Auxiliary { .. } => "auxiliary",
+            ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } => "auxiliary",
             ViewKind::Detail { .. } => "detail",
             ViewKind::Flat { .. } => "flat",
         }
@@ -298,6 +367,7 @@ impl ViewKind {
             | ViewKind::Section { parent, .. }
             | ViewKind::Pictorial { parent, .. }
             | ViewKind::Auxiliary { parent, .. }
+            | ViewKind::Looking { parent, .. }
             | ViewKind::Detail { parent, .. } => Some(*parent),
         }
     }
@@ -307,7 +377,12 @@ impl ViewKind {
     /// command puts it.
     pub fn beside(&self) -> Option<Beside> {
         match self {
-            ViewKind::Base { .. } | ViewKind::Flat { .. } | ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. } => None,
+            ViewKind::Base { .. }
+            | ViewKind::Flat { .. }
+            | ViewKind::Section { .. }
+            | ViewKind::Auxiliary { .. }
+            | ViewKind::Looking { .. }
+            | ViewKind::Detail { .. } => None,
             ViewKind::Projected { side, .. } => Some(Beside::Side(*side)),
             ViewKind::Pictorial { diagonal, .. } => Some(Beside::Diagonal(*diagonal)),
         }
@@ -322,6 +397,7 @@ impl ViewKind {
             | ViewKind::Section { .. }
             | ViewKind::Pictorial { .. }
             | ViewKind::Auxiliary { .. }
+            | ViewKind::Looking { .. }
             | ViewKind::Detail { .. } => None,
         }
     }
@@ -514,6 +590,7 @@ pub struct ResolvedView {
     pub visual_style: Setting<VisualStyle>,
     pub reference_style: Setting<VisualStyle>,
     pub reference_hides_model: Setting<bool>,
+    /// Whether it draws tangent edges: the chain's, else the drawing's, else the default (hide).
     pub tangent_edges: Setting<TangentEdges>,
     /// The subtrees it draws: every body when None.
     pub occurrences: Setting<Option<OccurrencePaths>>,
@@ -530,14 +607,20 @@ pub struct ResolvedView {
     pub exploded: Setting<Exploded>,
     /// The position of its assembly it draws: the design's, or its joints at values of its own.
     pub pose: Setting<Pose>,
+    /// The other positions of its assembly it draws over its own, in phantom lines: none by default.
+    pub overlays: Setting<Arc<[Pose]>>,
     /// The configuration of the design it draws: the active one, or a row of its table.
     pub configuration: Setting<ViewConfiguration>,
     /// A flat pattern view's body and turn; none for a view of the model.
     pub flat: Option<FlatOf>,
     /// A detail view's region of its parent, on the parent's plane: none for any other view.
     pub detail: Option<Boundary>,
+    /// Whether a detail view draws its region's outline round itself: never inherited.
+    pub border: bool,
     /// How far the view itself is turned on its sheet, in degrees anticlockwise: never inherited.
     pub rotation: f64,
+    /// Presentation breaks of this view alone; included in resolved-view cache identity.
+    pub breaks: Option<ViewBreaks>,
 }
 
 impl ResolvedView {
@@ -564,7 +647,7 @@ pub fn turn_sin_cos(degrees: f64) -> (f64, f64) {
         90.0 => (1.0, 0.0),
         180.0 => (0.0, -1.0),
         270.0 => (-1.0, 0.0),
-        d => d.to_radians().sin_cos(),
+        d => d.to_radians().det_sin_cos(),
     }
 }
 
@@ -588,6 +671,19 @@ pub enum DetailBoundary {
 }
 
 impl DetailBoundary {
+    /// The other shape with the same centre and size: a circle of radius r becomes the square of
+    /// side 2r, and a rectangle the circle of radius half its longer side, so a square switches back
+    /// and forth exactly.
+    pub fn switched(self) -> DetailBoundary {
+        match self {
+            DetailBoundary::Circle { centre: [x, y], radius: r } => DetailBoundary::Rectangle { min: [x - r, y - r], max: [x + r, y + r] },
+            DetailBoundary::Rectangle { min, max } => DetailBoundary::Circle {
+                centre: [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5],
+                radius: (max[0] - min[0]).abs().max((max[1] - min[1]).abs()) * 0.5,
+            },
+        }
+    }
+
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
         let made = match *self {
@@ -603,6 +699,14 @@ fn is_zero(v: &f64) -> bool {
 }
 
 impl View {
+    /// Its own break map at the resolved scale. Children keep their independent projections.
+    pub fn break_map(&self, scale: Scale) -> Result<Option<BreakMap>> {
+        let Some(breaks) = &self.breaks else { return Ok(None) };
+        require(matches!(self.kind, ViewKind::Base { .. }), || "not supported yet: breaks on a view other than a base view".into())?;
+        require(self.rotation == 0.0, || "not supported yet: breaks on a turned view".into())?;
+        breaks.map(scale).map(Some)
+    }
+
     /// Whether its label names it: it stands apart from its projection place, a projected view placed
     /// at a point, or it is a section view, which its cutting line names (`A–A`). A base view is the
     /// principal view and a view lined up with its parent is where its projection puts it, so neither
@@ -614,7 +718,8 @@ impl View {
         self.shows_turn()
             || matches!(
                 (&self.kind, self.place),
-                (ViewKind::Projected { .. }, ViewPlace::At(_)) | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Detail { .. }, _)
+                (ViewKind::Projected { .. }, ViewPlace::At(_))
+                    | (ViewKind::Section { .. } | ViewKind::Auxiliary { .. } | ViewKind::Looking { .. } | ViewKind::Detail { .. }, _)
             )
     }
 
@@ -623,6 +728,18 @@ impl View {
     /// view reads as an unturned one (#23254).
     pub fn shows_turn(&self) -> bool {
         self.rotation != 0.0 && !matches!(self.kind, ViewKind::Flat { .. })
+    }
+
+    /// What its label calls it: its words and letter (`VIEW B`). A section is named by its cutting
+    /// line, so its letter reads twice about a dash (`B-B`, #26386): the words a made label carries
+    /// are not its name and read as none, and words of its own read before it. None without a label.
+    /// The sheet label and every list that names the view read this, so they agree (#28975).
+    pub fn called(&self) -> Option<String> {
+        let label = self.label.as_ref()?;
+        let section = matches!(self.kind, ViewKind::Section { .. });
+        let words = if section && label.words == VIEW_WORDS { "" } else { label.words.as_str() };
+        let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
+        Some(if words.is_empty() { named } else { format!("{words} {named}") })
     }
 }
 
@@ -671,6 +788,13 @@ pub fn check_pose(pose: &Pose) -> Result<()> {
     })?;
     let listed: BTreeSet<u64> = joints.iter().map(|j| j.joint).collect();
     require(listed.len() == joints.len(), || "a position lists each joint once".into())
+}
+
+/// What a view's overlays may hold, saved or asked for: at most [`MAX_OVERLAYS`] positions, each one
+/// a view's position may be ([`check_pose`]).
+pub fn check_overlays(overlays: &[Pose]) -> Result<()> {
+    require(overlays.len() <= MAX_OVERLAYS, || format!("a view has at most {MAX_OVERLAYS} overlays"))?;
+    overlays.iter().try_for_each(check_pose)
 }
 
 /// The views from `id` up to its base view, nearest first, each found by `find`: refused when a
@@ -767,10 +891,14 @@ impl Drawing {
         require(self.views.len() <= MAX_VIEWS, || format!("a drawing has at most {MAX_VIEWS} views"))?;
         // In id order, so each view after this is found by halves.
         require(in_id_order(&self.views, |v| v.id), || "a drawing lists its views by id".into())?;
+        let mut broken = Vec::new();
         for view in &self.views {
             self.check_view(view).map_err(|e| DocError::Invalid(format!("view {}: {e}", ids::encode(view.id))))?;
+            if view.breaks.is_some() {
+                broken.push(view.id);
+            }
         }
-        Ok(())
+        self.check_broken_view_contents(broken)
     }
 
     fn check_view(&self, view: &View) -> Result<()> {
@@ -800,6 +928,8 @@ impl Drawing {
         check_occurrence_paths(view.settings.occurrences.as_deref().unwrap_or_default(), view.settings.hide.as_deref().unwrap_or_default())?;
         check_hidden_bodies(view.settings.hide_bodies.as_deref().unwrap_or_default())?;
         view.settings.pose.as_ref().map_or(Ok(()), check_pose)?;
+        view.settings.overlays.as_deref().map_or(Ok(()), check_overlays)?;
+        self.check_view_breaks(view)?;
         if let Some(label) = &view.label {
             let letter = (1..=MAX_LETTERS).contains(&label.letter.len()) && label.letter.bytes().all(|b| b.is_ascii_uppercase());
             require(letter, || "its letter is one to three capital letters A to Z".into())?;
@@ -854,7 +984,21 @@ impl Drawing {
                 })?;
                 require(matches!(view.place, ViewPlace::At(_)), || "an auxiliary view is placed at a point: it isn't lined up with its parent".into())
             }
-            ViewKind::Detail { parent, boundary } => {
+            ViewKind::Looking { parent, toward, look } => {
+                self.chain_of(view.id)?;
+                self.can_project_from(*parent)?;
+                self.drawn_on_unturned(*parent)?;
+                let unit = |v: &[f64]| v.iter().all(|c| c.is_finite() && c.abs() <= 1.0) && v.iter().any(|c| c.abs() >= 0.5);
+                require(unit(toward) && unit(look), || {
+                    "a view looking along a reference has a toward and a look of about unit length: each number at most 1 either way, one at least 0.5".into()
+                })?;
+                // The rule the view resolves with: a look the parent's frame can't hold up is refused here.
+                looking_basis(&NamedView::Front.basis(), *look)?;
+                require(matches!(view.place, ViewPlace::At(_)), || {
+                    "a view looking along a reference is placed at a point: it isn't lined up with its parent".into()
+                })
+            }
+            ViewKind::Detail { parent, boundary, .. } => {
                 self.chain_of(view.id)?;
                 self.can_detail(*parent)?;
                 self.drawn_on_unturned(*parent)?;
@@ -865,6 +1009,53 @@ impl Drawing {
                 require(matches!(view.place, ViewPlace::At(_)), || "a detail view is placed at a point: it isn't lined up with its parent".into())
             }
         }
+    }
+
+    /// Temporary presentation limits until each dependent mark has a break-aware layout.
+    fn check_view_breaks(&self, view: &View) -> Result<()> {
+        if view.breaks.is_none() {
+            return Ok(());
+        }
+        let resolved = self.resolve_view(view.id)?;
+        view.break_map(resolved.scale.value)?;
+        let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
+        require(lines_only(resolved.visual_style.value) && lines_only(resolved.reference_style.value), || {
+            "not supported yet: broken views with shading".into()
+        })?;
+        require(resolved.overlays.value.is_empty(), || "not supported yet: overlays on a broken view".into())?;
+        require(view.centre_marks.is_none(), || "not supported yet: automatic centre marks on a broken view".into())
+    }
+
+    /// Walk annotation and child records once, even when a drawing contains many broken views.
+    fn check_broken_view_contents(&self, broken: Vec<u64>) -> Result<()> {
+        if broken.is_empty() {
+            return Ok(());
+        }
+        let marked_child = self.views.iter().any(|child| {
+            matches!(child.kind, ViewKind::Section { .. } | ViewKind::Detail { .. })
+                && child.kind.parent().is_some_and(|id| broken.binary_search(&id).is_ok())
+        });
+        require(!marked_child, || "not supported yet: a section trace or detail marker on a broken parent view".into())?;
+        let linear = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
+            // Each of these is laid out between its anchors, which the break moves with the
+            // geometry; a shaft's length between its end faces and its diameter between its
+            // silhouettes are among them.
+            matches!(
+                dimension.kind,
+                DimensionKind::Linear { .. }
+                    | DimensionKind::Length { .. }
+                    | DimensionKind::Faces { .. }
+                    | DimensionKind::Silhouettes { .. }
+                    | DimensionKind::Cylinder { .. }
+            )
+        });
+        require(linear, || {
+            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
+        })?;
+        let mut contents = self.with_contents(broken);
+        contents.views.clear();
+        contents.dimensions.clear();
+        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear dimensions".into())
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a
@@ -890,12 +1081,12 @@ impl Drawing {
         require(!section, || "not supported yet: a detail of a section view".into())
     }
 
-    /// Whether a section, auxiliary or detail view can be made from view `parent`: its cutting line,
+    /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,
     /// its side or its region is drawn on the parent's paper, which a turned parent turns, so not from a
     /// turned view yet.
     fn drawn_on_unturned(&self, parent: u64) -> Result<()> {
         let turned = self.view(parent).is_some_and(|p| p.rotation != 0.0);
-        require(!turned, || "not supported yet: a section, auxiliary or detail view of a turned view".into())
+        require(!turned, || "not supported yet: a section, auxiliary, looking or detail view of a turned view".into())
     }
 
     /// The rules of a view that ends a chain, a base or flat pattern view: it draws one of the
@@ -938,6 +1129,7 @@ impl Drawing {
                     cut = (view.id == id).then(|| Cut { line: line.clone(), parent });
                 }
                 ViewKind::Auxiliary { toward: [x, y], .. } => basis = auxiliary_basis(&basis, Vec2::new(*x, *y), self.projection)?,
+                ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
             }
         }
         let scale = inherited(&chain, |s| s.scale).ok_or_else(|| DocError::Invalid(format!("view {} has no scale", ids::encode(id))))?;
@@ -955,7 +1147,10 @@ impl Drawing {
             visual_style: or_default(&chain, |s| s.visual_style, defaults.visual_style),
             reference_style: or_default(&chain, |s| s.reference_style, defaults.reference_style),
             reference_hides_model: or_default(&chain, |s| s.reference_hides_model, defaults.reference_hides_model),
-            tangent_edges: or_default(&chain, |s| s.tangent_edges, defaults.tangent_edges),
+            tangent_edges: inherited(&chain, |s| s.tangent_edges).unwrap_or(match self.tangent_edges {
+                Some(value) => Setting { value, set_by: SetBy::Drawing },
+                None => Setting { value: defaults.tangent_edges, set_by: SetBy::Default },
+            }),
             occurrences: or_default(&chain, |s| s.occurrences.clone().map(Some), None),
             hide: or_default(&chain, |s| s.hide.clone().map(Some), None),
             hide_bodies: or_default(&chain, |s| s.hide_bodies.clone().map(Some), None),
@@ -964,11 +1159,14 @@ impl Drawing {
             reference_shown_percent: chain.first().map_or(0.0, |view| view.reference_shown_percent),
             exploded: or_default(&chain, |s| s.exploded, Exploded::Assembled),
             pose: or_default(&chain, |s| s.pose.clone(), Pose::Designed),
+            overlays: or_default(&chain, |s| s.overlays.clone(), Arc::from([])),
             configuration: or_default(&chain, |s| s.configuration, ViewConfiguration::Active),
             flat,
             detail,
+            border: matches!(chain.first().map(|view| &view.kind), Some(ViewKind::Detail { border: true, .. })),
             // The view's own, as its cut is: the views made from it aren't turned.
             rotation: chain.first().map_or(0.0, |view| view.rotation),
+            breaks: chain.first().and_then(|view| view.breaks.clone()),
         })
     }
 
@@ -990,6 +1188,7 @@ impl Drawing {
                     | ViewKind::Section { .. }
                     | ViewKind::Pictorial { .. }
                     | ViewKind::Auxiliary { .. }
+                    | ViewKind::Looking { .. }
                     | ViewKind::Detail { .. },
                 ) => {
                     return Err(DocError::Invalid(format!("{} view {} isn't placed at a point", view.kind.name(), ids::encode(view.id))));
@@ -1075,15 +1274,17 @@ impl Drawing {
     /// What view `id`'s label reads, a line for each part shown: its words and letter (`VIEW B`) and
     /// its turn when it gives it ([`View::shows_turn`]; `VIEW B 30°`, to two decimals at most), its name, then its scale
     /// when that isn't its sheet's ([`Drawing::sheet_scale`]), written as the sheet's scale field writes
-    /// it (`SCALE 2:1`). None when it draws no label: it has none, doesn't need one, is hidden, or
-    /// shows no part.
+    /// it (`SCALE 2:1`). A section is named by its cutting line, so its letter reads twice about a
+    /// dash (`B-B`, #26386): the words a made label carries are not its name and print as none, and
+    /// words of its own print before it. None when it draws no label: it has none, doesn't need one,
+    /// is hidden, or shows no part.
     pub fn label_text(&self, id: u64) -> Option<String> {
         let view = self.view(id).filter(|view| view.needs_letter())?;
         let label = view.label.as_ref().filter(|label| label.shown)?;
         let after = |words: &str, what: String| if words.is_empty() { what } else { format!("{words} {what}") };
         let scale = self.resolve_view(id).ok().map(|resolved| resolved.scale.value).filter(|scale| self.sheet_scale(view.sheet) != Some(*scale));
         let turn = view.shows_turn().then(|| format!("{}°", format!("{:.2}", view.rotation).trim_end_matches('0').trim_end_matches('.')));
-        let letter = label.show_letter.then(|| after(&label.words, label.letter.clone()));
+        let letter = label.show_letter.then(|| view.called()).flatten();
         let lines: Vec<String> = [
             match (letter, turn) {
                 (Some(letter), Some(turn)) => Some(format!("{letter} {turn}")),

@@ -28,6 +28,8 @@ pub struct Progress {
     item: std::sync::Mutex<Option<(String, usize, usize)>>,
     /// Importer name and whether it is preparing its component rather than converting.
     importer: std::sync::Mutex<Option<(String, bool)>>,
+    /// When the importer began, preparing included: how long a plugin import has run.
+    importer_since: std::sync::Mutex<Option<web_time::Instant>>,
     /// A window wants the model as far as it is built, to show while the rest is ([`Progress::want_partial`]).
     partial_wanted: AtomicBool,
     /// The latest such model and when it was offered.
@@ -59,6 +61,7 @@ impl Default for Progress {
             work_total: AtomicUsize::new(0),
             item: std::sync::Mutex::new(None),
             importer: std::sync::Mutex::new(None),
+            importer_since: std::sync::Mutex::new(None),
             partial_wanted: AtomicBool::new(false),
             partial: std::sync::Mutex::new((None, None)),
             stop: solidcraft_kernel::Stop::new(),
@@ -106,6 +109,12 @@ impl Progress {
         self.importer.lock().ok().and_then(|stage| stage.clone())
     }
 
+    /// How long the running importer has run, preparing its component included; `None` when no
+    /// importer runs.
+    pub fn importer_elapsed(&self) -> Option<std::time::Duration> {
+        self.importer().and(self.importer_since.lock().ok().and_then(|since| *since)).map(|since| since.elapsed())
+    }
+
     /// The item being worked on, as [`item`] reported it: (name, index from 0, count).
     pub fn item(&self) -> Option<(String, usize, usize)> {
         self.item.lock().ok().and_then(|i| i.clone())
@@ -130,6 +139,10 @@ pub fn importer_stage(stage: Option<(&str, bool)>) {
     if let Some(progress) = current()
         && let Ok(mut slot) = progress.importer.lock()
     {
+        if let Ok(mut since) = progress.importer_since.lock() {
+            // From the first stage on: preparing the component, then converting, is one import.
+            *since = if stage.is_none() { None } else { since.or_else(|| Some(web_time::Instant::now())) };
+        }
         *slot = stage.map(|(name, preparing)| (name.to_owned(), preparing));
     }
 }
@@ -348,7 +361,7 @@ mod tests {
     /// running to its end.
     #[test]
     fn cancel_stops_the_kernel_work_under_the_watch() {
-        use solidcraft_kernel::api::record::Vec3;
+        use cad_values::Vec3;
         // Two cylinders crossing at right angles: a boolean only the kernel answers.
         let a = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::Z, 3.0, 20.0).unwrap();
         let b = solidcraft_kernel::cylinder(Vec3::new(-10.0, 0.0, 0.0), Vec3::X, 2.0, 20.0).unwrap();
@@ -369,9 +382,7 @@ mod tests {
     fn cancel_stops_a_sketch_solve_under_the_watch() {
         use solidcraft_sketch::{ConstraintKind, Sketch, SolveStatus};
         let mut sk = Sketch::new();
-        let l = sk
-            .add_line(solidcraft_kernel::api::record::Vec2::new(0.0, 0.0), solidcraft_kernel::api::record::Vec2::new(10.0, 1.0), None, None, None)
-            .unwrap();
+        let l = sk.add_line(cad_values::Vec2::new(0.0, 0.0), cad_values::Vec2::new(10.0, 1.0), None, None, None).unwrap();
         sk.add_constraint(ConstraintKind::Horizontal { l }, None).unwrap();
         sk.add_constraint(ConstraintKind::Vertical { l }, None).unwrap();
         sk.add_constraint(ConstraintKind::Length { l, value: 10.0 }, None).unwrap();
@@ -421,7 +432,7 @@ mod tests {
     fn partial_models_go_only_to_a_watcher_that_wants_them() {
         let mut doc = crate::Document::new("partial");
         let block = crate::FeatureKind::Box {
-            corner: crate::point_expr(solidcraft_kernel::api::record::Vec3::ZERO),
+            corner: crate::point_expr(cad_values::Vec3::ZERO),
             length: "2 mm".into(),
             width: "3 mm".into(),
             height: "4 mm".into(),

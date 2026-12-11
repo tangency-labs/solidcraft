@@ -1,15 +1,53 @@
-# goldens — every unit's cases against their expected outputs
+# goldens — every unit's cases, checked nightly against the night before
 
-`goldens` runs every case of every unit on solidcore and checks each output against the
-unit's **golden**, `expected/<unit>.jsonl`: the output solidcore produced for that case
-when the golden was blessed. A unit passes when every case it produces is in its golden,
-every case in its golden is produced, no case breaks (a harness error or a panic) and
-every output agrees with the golden (below). CI's `goldens` job runs every unit on every
-pull request.
+`goldens` runs every case of every unit on solidcore and records each output: the case's
+status and a few measures of what solidcore produced (the line format is below). Nothing is
+committed. Pull requests and the merge queue do not run these workloads: the kernel's unit
+tests and the kernel rig are their gate. SolidCraft's `solidcore-nightly.yml` runs every unit once a night on main,
+with the truth and soundness checks, and compares the results with the night before's.
 
-A golden proves that a result is unchanged, not that it is correct: correctness is proved
-by closed forms, geometric checks and invariants (`docs/definitions-and-certificates.md`).
-A pull request that changes a golden says why, with numbers and, for geometry, pictures.
+## The nightly results check
+
+* Every night (and on Run workflow), `solidcore-nightly.yml` builds the goldens binary, fetches
+  the last run's `solidcore-results` artifact, blesses tonight's run into a copy of it (a case
+  that agrees within the tolerance below keeps the old line byte for byte) and keeps the result
+  as tonight's artifact. `scripts/ci/results_diff.py` compares the two.
+* **Always fails:** a case that breaks (a harness error or a panic).
+* **Always fails, whatever any PR says:** a result body that is not sound where it was, or a
+  case that now builds into a body that is not sound. The run uses `--soundness`: every body
+  the B-rep runners record is measured on a copy, and sound means the kernel's level 2 check is
+  clean and a manifold body has a positive volume (`src/soundness.rs`). The line's `soundness`
+  field holds the count; it is never compared as a result.
+* **Fails unless a PR named it:** a case that built and is refused now (an error, a rejection,
+  a deferral, or a `status` array that was all zero and no longer is): valid input never becomes
+  a refusal. A change that means it names each case on its own PR body line,
+  `New refusal: <unit>/<case>: <why>`.
+* **Fails unless a PR declared it:** any other moved, added or removed case. The PRs merged that
+  day that touched `solidcore/` declare together: a body line `Results change: yes`, with the
+  cases, why the new results are right and, for geometry, pictures. A speed-up or a refactor
+  says nothing and must move nothing.
+* A case refused before that builds now never fails: it is listed as fixed.
+* Any move at all opens the issue "SolidCore nightly: results moved", or comments on it while
+  it is open, with the changed rows and the day's pull requests, so a move is traced to the PR
+  that made it the next morning.
+
+The goldens crate's own tests (certificates and row checks that run units) run nightly too
+(`goldens-tests`); the pull request test runs exclude the crate.
+
+To see what a kernel change moves before it merges, run the units it touches on main and on
+the branch:
+
+```sh
+G="nice -n 10 cargo run --profile goldens -p goldens --"
+git switch main  && $G --unit 'blend.*' --bless --goldens-dir /tmp/base     # main's results
+cp -r /tmp/base /tmp/head
+git switch -      && $G --unit 'blend.*' --bless --goldens-dir /tmp/head     # yours, over main's
+python3 scripts/ci/results_diff.py /tmp/base /tmp/head --body /dev/null      # what the nightly would say
+```
+
+A result is right because closed forms, geometric checks and invariants say so
+(`docs/definitions-and-certificates.md`), never because it matches an earlier run. The nightly
+check only shows what moved, so every move and every new refusal is seen and traced.
 
 The cases come from upstream SMLib's tests re-expressed as data (`fixtures/<unit>/`),
 from upstream's `TestFiles` (read from the `upstream/` checkout, see
@@ -23,10 +61,10 @@ linked or run here.
 export CARGO_BUILD_JOBS=2                     # shared machine
 G="nice -n 10 cargo run --profile goldens -p goldens --"
 $G --list                                     # registered units and their case counts
-$G --unit nlib.knots --goldens                # one unit against its golden
-$G --unit 'nlib.*' --goldens                  # globs (`*`, `?`) over the registered units
-$G --all --goldens --jobs 0                   # every unit, one child process per core (CI)
-$G --unit nlib.knots --bless                  # rewrite the unit's changed and added cases from this run
+$G --unit nlib.knots --bless --goldens-dir /tmp/base         # record one unit's results
+$G --unit 'nlib.*' --bless --goldens-dir /tmp/base           # globs (`*`, `?`) over the units
+$G --unit nlib.knots --goldens --goldens-dir /tmp/base       # check a run against those results
+$G --all --bless --soundness --goldens-dir DIR --jobs 0      # every unit, one child per core (nightly)
 nice -n 10 cargo test -p goldens              # the harness's and the runners' own tests
 ```
 
@@ -37,12 +75,13 @@ nice -n 10 cargo test -p goldens              # the harness's and the runners' o
 |---|---|
 | `--unit <id>` | one unit (repeatable; `*` and `?` match several registered units) |
 | `--all` | every registered unit |
-| `--goldens` | check each unit against `expected/<unit>.jsonl` |
-| `--bless` | rewrite each unit's golden from this run: changed cases are rewritten, added ones added, unchanged ones keep their old line (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
-| `--reverse` | run each unit's cases in reverse order: a result that depends on what ran before shows as a change |
-| `--goldens-dir <dir>` | read and write goldens there instead of `expected/` |
+| `--goldens` | check each unit against its result file in the `--goldens-dir` directory (recorded earlier with `--bless`; nothing is committed under `expected/`) |
+| `--bless` | write each unit's result file from this run: changed cases are rewritten, added ones added, unchanged ones keep their old line (with `--filter`, only the cases it ran); a unit with a broken case is never blessed |
+| `--soundness` | measure every result body the B-rep runners record (each once) and add the line's `soundness` field ([above](#the-nightly-results-check)) |
+| `--reverse` | run each unit's cases in reverse order: a result that depends on what ran before shows as a change (beyond the tolerance) |
+| `--goldens-dir <dir>` | read and write the result files there (`expected/` holds only `known_failing.json`) |
 | `--filter S` | only cases whose name contains `S` |
-| `--seeds N` | generated cases per unit (default 16; the goldens hold 16) |
+| `--seeds N` | generated cases per unit (default 16; the nightly runs 16) |
 | `--jobs N` / `-j N` | N units at a time, each in its own child process (default 1; 0 = every core); the output is the same as a serial run's |
 | `--report-dir D` / `--no-report` | where `--jobs` keeps each unit's wall time (`times.tsv`, default `reports/goldens/`), which orders the next run's queue / keep none |
 | `--digest-dir D` | Rust outputs as digests, no golden ([below](#digests-native-against-wasm32)) |
@@ -62,14 +101,47 @@ blessed), `1` any failure, `2` usage or setup error.
 
 ## Checking and blessing
 
-* **Agreement.** Integers, topology, the operation's error status, deferrals and
-  rejection reasons agree exactly. Each float agrees when `a == b`, both are NaN, or
-  `|a-b| <= 1e-9 * max(|a|,|b|)`, plus an absolute floor only where the runner documents
-  one for that key in `abs_floors()`. Never loosen either to make a case pass.
-* **File format** (`src/golden.rs`): line 1 `{"unit": <id>, "format": 1}`, then one
-  JSON object per case, sorted by name. Arrays of up to 16 entries are stored in full;
-  longer ones as per-block sums (`[sum, abs_sum, weighted_sum]` per 256 entries), so a
-  change in any block, or entries swapped within one, shows.
+`expected/` now holds only `known_failing.json`: no outputs are committed. `--goldens` and
+`--bless` work on any directory given with `--goldens-dir`, which is how the nightly check uses
+them; `certified/` holds the few rows whose values are proved right, for the tests that check a
+computation against them.
+
+* **What a line keeps** (format 2, `src/golden.rs`): line 1 `{"unit": <id>, "format": 2}`,
+  then one JSON object per case, sorted by name, with only the fields that say something:
+  * the **status**: `error` (the operation failed, with its normalised code), `deferred`
+    (it reached unported code), `rejected` (the fixture was refused before the operation ran,
+    with its exact reason), or none of them (it built); plus `input_hash`, a fingerprint of
+    the case's inputs;
+  * `values`: each float array of up to 16 entries in full, rounded to 8 significant
+    digits; a longer one as its length and measures,
+    `{"n": n, "m": [sum, abs, moment, log, min, max]}`: `sum` Σx, `abs` Σ|x|, `moment`
+    Σ(j+1)x/n, which shows a reversal, `log` Σ ln(1 + |x|/s) with `s` a power of two near
+    `1e-9` of the median magnitude, which shows a small entry such as an edge tolerance
+    among coordinates, and the extremes;
+  * `ints`: each integer array of up to 16 entries in full, a longer one as `{n, sum, moment}`;
+  * `topology`: each entity list's count and each adjacency list's `[rows, links]`.
+
+  What a runner records is its unit's measures: B-rep runners record the status, the body's
+  counts and geometry, some also its mass properties (volume, area, centroid,
+  inertia); curve and numeric units record their key scalars.
+* **Agreement.** The status, deferrals, rejection reasons, integers, topology counts, key
+  sets and array lengths agree exactly: built → refused, refused → built, a changed refusal
+  code or a moved count always fails. Floats agree within `TOL = 1e-6` relative:
+  * an entry stored in full: `|a-b| <= 1e-6 * max(|a|,|b|)` plus `1e-6` times its array's
+    median magnitude (a near-zero centroid coordinate beside a volume may move by rounding;
+    a scalar is plain relative);
+  * `sum`, `abs`, `moment`: within `1e-6` of the larger `abs`; `min`, `max`: within `1e-6`
+    of the largest extreme; `log`: within `1e-6 * n`, an average relative move of `1e-6` per
+    entry;
+  * plus an absolute floor only where the runner documents one for that key in
+    `abs_floors()`.
+
+  Why `1e-6`: it is a thousand times the old per-entry `1e-9`, wide enough that most
+  rounding-sized moves (another machine, another case order, a reordered sum) pass, and
+  narrow enough that the regressions the goldens have caught (status moves, count moves, an
+  edge tolerance that doubles) still fail. A value that is rounding noise around zero and
+  alone in its array (a centroid coordinate stored as a scalar) still fails on any move.
+  Never loosen the tolerance to make a case pass.
 * **Blessing.** A change that moves a result on purpose blesses the units it moves
   (`--unit <id> --bless`) and commits the golden with its reason: the commit message and
   the pull request list the cases that changed with their old and new values, why the new
@@ -77,9 +149,10 @@ blessed), `1` any failure, `2` usage or setup error.
   A golden change without that justification is not reviewed. A bless rewrites only the
   cases the check reports as changed and adds the added ones; a case whose output still
   agrees with its golden line (the agreement rule above) keeps that line byte for byte, so
-  float noise never reaches the diff. An unfiltered bless drops the cases the run no longer
-  produces; a bless with `--filter` keeps every case it did not run. A bless never hides a
-  broken case: a unit with one is refused.
+  float noise never reaches the diff. A move within the tolerance needs no bless at all.
+  An unfiltered bless drops the cases the run no longer produces; a bless with `--filter`
+  keeps every case it did not run. A bless never hides a broken case: a unit with one is
+  refused.
 * **Known failures.** A case whose result is wrong is never blessed. It is listed in
   `expected/known_failing.json` (`{"<unit>": {"<case>": "<issue>: <what is wrong>"}}`)
   and has no golden line. It still runs, so a harness error or panic still fails, and
@@ -274,7 +347,7 @@ for harness errors; verdicts never fail the run.
   * `rust` (`src/ssi/engine.rs`): the case's surfaces with solidcore's types and
     `Surface::global_surface_intersect`, after the input contract ported from the
     reference's corpus wrapper. Any `SolidError::Unported` makes the case `DEFERRED`.
-  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`crates/ssi`, a method of its own,
+  * `ssi` (`src/ssi/ssi_engine.rs`): the `ssi` crate (`solidcore-ssi`'s `patches` module, a method of its own,
     not a port; see its README), as its own corpus runner runs it.
   * `solidcore-ssi` (`src/ssi/solidcore_ssi_engine.rs`): the `ssi` crate on solidcore's
     own surfaces, into the port's output form.
@@ -433,7 +506,7 @@ nice -n 10 cargo run --profile goldens -p goldens -- --step-corpus 'ap203/block*
 nice -n 10 cargo run --profile goldens -p goldens -- --step-corpus --constructor --jobs 4
 ```
 
-* **Import.** `solidcore-record`'s Part 21 parser (`step::p21`) and `step-export`'s mapper (`map`) parse
+* **Import.** `solidcore-record`'s Part 21 parser (`step::p21`) and `solidcore-step-export`'s mapper (`map`) parse
   each file and maps its `MANIFOLD_SOLID_BREP`, `BREP_WITH_VOIDS`, `FACETED_BREP` and
   `SHELL_BASED_SURFACE_MODEL` bodies to a plain-data model in millimetres. A body that
   reaches an unsupported entity is skipped with `unsupported: <ENTITY>`. Assembly

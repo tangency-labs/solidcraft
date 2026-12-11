@@ -27,8 +27,8 @@ use super::definition_box::{definition_enclosable, gn_def_face_of, GnDefs};
 use super::form::{gn_form, gn_form_normalized, hermite_knots, hermite_points_sided};
 use super::series::{Trunc, VSer};
 use super::station::{
-    feet_on_knots, gn_solve_station_with, smax, surface_partials, vec3, GnStation, Nurbs,
-    StationOptions,
+    feet_on_knots, gn_solve_station_with, knot_line_turns, may_kink, smax, surface_partials, vec3,
+    GnStation, Nurbs, StationOptions,
 };
 use super::tay::{
     acos_clamped, gn_area_sum, gn_half_angle, gn_invert, gn_target, gn_wedge_cos, GnAreaCells,
@@ -102,7 +102,12 @@ const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
 /// just under the round's tube, the case the stall stop above was added for; measured
 /// 2026-11-15, release build) is not refused either: its two certificates take 23 halvings
 /// of 209 and 19 of 188, and it builds the same body, to every printed digit, with the budget
-/// lifted. A budget predicted from each span's own bound (a halving
+/// lifted. The longest measured round, a curvature-continuous fillet along a car body's 6.4 m
+/// shoulder (`solidcore-ops/tests/fillet_sheets_long_run.rs`, measured 2026-12-09 with the
+/// budget lifted), certifies after 928 halvings on 130 first spans, 7.1 per first span, in six
+/// rounds, and builds (G2 with both sheets). Under two levels per first span its budget was
+/// 518 and it was refused at 301 halvings; four levels give it 2,078 (2.24 times). A budget
+/// predicted from each span's own bound (a halving
 /// divides a proved span's bound by 16, the Hermite remainder's `h^4`) was tried before #16652
 /// and did not refuse that round: once proved, its spans converge at that rate, so the
 /// prediction allowed its whole cost. Counted, not timed: the kernel has no clock, and a count
@@ -110,10 +115,15 @@ const OP_CERTIFY: &str = "blend::fillet_section::GnSectionFsg::certify";
 pub const GN_HALVING_BUDGET: usize = 128;
 
 /// The halvings a G^n section certificate may make per first span, beyond
-/// [`GN_HALVING_BUDGET`]: three, two full levels of halving (a span halved, then both its
-/// halves), so a long round that needs two levels on every first span builds on the per-span
-/// part alone, however many first spans it has.
-pub const GN_HALVINGS_PER_SPAN: usize = 3;
+/// [`GN_HALVING_BUDGET`]: fifteen, four full levels of halving (1 + 2 + 4 + 8: a span halved,
+/// then its halves, its quarters and its eighths), so a long round that needs four levels on
+/// every first span builds on the per-span part alone, however many first spans it has. Four,
+/// not two: the 6.4 m shoulder round (see [`GN_HALVING_BUDGET`]) needs 7.1 halvings per first
+/// span, more than the 3 of two levels; with three levels (7) it would fit only through the
+/// fixed part, by 1.12 times. Each level divides a proved span's bound by 16 or more in the
+/// typical case (the Hermite remainder's `h^4`), so four levels cover a first span up to
+/// 16^4 = 65,536 times over its target.
+pub const GN_HALVINGS_PER_SPAN: usize = 15;
 
 /// The fork's stop: a certificate past this many stations is refused
 /// ([`crate::error::blend::BlendFailure::NotCertified`]), whatever its halvings.
@@ -242,7 +252,7 @@ type Built = (Surface, Option<BSplineCurve>);
 /// contains every point the trace evaluated), the section rolls on it. A plane, cylinder,
 /// cone, sphere or torus continues as itself and keeps its analytic kind, and a blend by its
 /// definition keeps its definition.
-pub(crate) fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
+pub fn rolled_on(offset: &OffsetSurface) -> Cow<'_, Surface> {
     let base = offset.base_surface();
     let extends = matches!(
         base.kind(),
@@ -293,6 +303,7 @@ fn solve_top(
         equal_setback: law.and_then(GnLaw::equal_setback),
         top: n,
         sides,
+        pin: None,
         before,
     };
     gn_solve_station_with(k, faces, center, s, seed, r, side, tr, tol, opts)
@@ -383,6 +394,9 @@ const GN_W_MEMO: usize = 65536;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThumbweightMemo {
     roots: BTreeMap<(usize, u64), f64>,
+    /// The area integral's series in w at a thumbweight ([`gn_area_series`]), by order and
+    /// w's bits: not the fork's, which sums it again at every station.
+    series: BTreeMap<(usize, u64), Tay<f64>>,
 }
 
 impl ThumbweightMemo {
@@ -447,6 +461,27 @@ pub(crate) fn gn_equal_area_w(k: &Kernel, order: usize, u: f64) -> Result<f64> {
     Ok(w)
 }
 
+/// `sm_GnAreaSum(n, sm_TayOf(w, 1))`: `I(w + x)`'s Taylor series in x (`d_m = I^(m)(w) / m!`),
+/// each order and w summed once in an operation and kept in the kernel's
+/// [`ThumbweightMemo`] (the fork sums it again at every station). The sum is a pure
+/// function of exactly the key (the order and w's bits), so a kept series is the series a
+/// new sum gives: the memo cannot change a result. A station's w is a root the memo keeps
+/// ([`gn_equal_area_w`]), so stations on a wedge of one angle (a boss's or a hole's rim)
+/// share one sum.
+pub(crate) fn gn_area_series(k: &Kernel, order: usize, w: f64) -> Tay<f64> {
+    let key = (order, w.to_bits());
+    if let Some(&d) = k.blend_w_memo.borrow().series.get(&key) {
+        return d;
+    }
+    let d = gn_area_sum(order, Tay::of_terms(w, 1.0));
+    let mut memo = k.blend_w_memo.borrow_mut();
+    if memo.series.len() >= GN_W_MEMO {
+        memo.series.clear();
+    }
+    memo.series.insert(key, d);
+    d
+}
+
 /// `sm_GnEqualAreaWSolve`: the thumbweight at which the order-n section takes off what
 /// the ball's circle does, for half the angle u between the ball's radii
 /// ([`GnSectionFsg::equal_area_thumbweight`]): the root of `I(w) = target(u)`.
@@ -489,7 +524,7 @@ fn gn_equal_area_w_solve(order: usize, u: f64) -> Result<f64> {
 fn gn_station_thumbweight(k: &Kernel, n: usize, rr: f64, st: &mut GnStation) -> Result<()> {
     let u = gn_half_angle(&gn_wedge_cos::<f64>(&st.f, &st.v, rr, 1));
     let w = gn_equal_area_w(k, n, u.at(0))?;
-    let d = gn_area_sum(n, Tay::of_terms(w, 1.0));
+    let d = gn_area_series(k, n, w);
     let falls = d.at(1) < 0.0;
     if !falls {
         // "the section's area does not fall with its thumbweight"
@@ -1856,6 +1891,7 @@ impl GnSectionFsg {
                 equal_setback: gn_law.and_then(GnLaw::equal_setback),
                 top: n,
                 sides: None,
+                pin: None,
                 before: false,
             };
             let solved =
@@ -2138,7 +2174,10 @@ impl GnSectionFsg {
         let input = BlendDefinitionInput {
             supports: faces,
             sides: side,
-            offsets: r,
+            offsets: match chamfer {
+                Some(c) => c.signed_lengths(r)?,
+                None => r,
+            },
             law: law_round.map(|l| l.law),
             order: n as u32,
             thumbweight: self.thumbweight,
@@ -2212,6 +2251,7 @@ impl GnSectionFsg {
         // a station wherever a foot crosses a knot line of its face: the face is only as
         // smooth there as the knot allows, and a span's enclosures are taken on one side
         for (f, nf) in face_n.iter().enumerate() {
+            let turns = faces.get(f).copied().is_some_and(may_kink);
             for c in 0..2 {
                 let inner = inner_knots(nf, c);
                 let mut next: Vec<GnStation> = Vec::new();
@@ -2226,14 +2266,30 @@ impl GnSectionFsg {
                         if !crosses_knot(xa, xb, dk) {
                             continue;
                         }
+
+                        // Only a crossing station needs the interval turn test.
+                        // (on the line's spans the feet's other parameter is in at either station)
+                        let other = q ^ 1;
+                        let turns_at = |station| {
+                            k.work_counters.add_blend_knot_line_check();
+                            knot_line_turns(nf, c, dk, param(station, other, 0, 0))
+                        };
+                        let kinks = turns && (turns_at(a) || turns_at(b));
                         // the parameter where that foot is on the knot line: the secant,
                         // kept in its bracket. Every trial station is solved on the piece
-                        // the foot comes from (xa's side of the line), carried on past the
+                        // the foot moves into (xb's side of the line), carried back past the
                         // line: the face is only as smooth across the line as its knot
                         // allows, so a solve that takes the piece each iterate's value is
                         // in has no fixed point once the trial is within the jump of the
                         // face's normal of the line (each piece's foot lies on the other's
-                        // side), while the one piece's foot is smooth in s through it
+                        // side), while the one piece's foot is smooth in s through it. It
+                        // is that piece's foot the station keeps, the value the feet's uv
+                        // curves (the definition's seeds, the rails' trims) take there: on
+                        // the line to the secant's 1e-12 (1 + |k|), so that they cross it
+                        // at the station and not inside a span beside it, the kink's step
+                        // from it. (A curve on the face merges a crossing with its knots
+                        // within 1e-12 of the face's domain size: a face whose domain lies
+                        // far from 0 next to its size could still split a few 1e-12 off)
                         let after = if xb > xa { 1 } else { -1 };
                         let mut ai_after = [0_i32; 4];
                         let mut ai_before = [0_i32; 4];
@@ -2241,8 +2297,130 @@ impl GnSectionFsg {
                             *x = after;
                             *y = -after;
                         }
-                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                        if !kinks {
+                            // a line the face does not turn across here (a kind smooth by
+                            // type, [`may_kink`]; a knot under its degree's multiplicity,
+                            // or a net G1 across it, [`knot_line_turns`]): the pieces'
+                            // feet are one, and the crossing is placed as before
+                            let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa - dk, xb - dk);
+                            let mut at: Option<GnStation> = None;
+                            for _ in 0..60 {
+                                k.check_cancelled(OP_CERTIFY)?;
+                                let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
+                                let inside = ds > s0 && ds < s1;
+                                if !inside {
+                                    ds = 0.5 * (s0 + s1);
+                                }
+                                let t = (ds - a.s) / (b.s - a.s);
+                                let mut seed = [0.0_f64; 4];
+                                for (q2, sq) in seed.iter_mut().enumerate() {
+                                    *sq = (1.0 - t) * param(a, q2, 0, 0) + t * param(b, q2, 0, 0);
+                                }
+                                // (the seed names the piece: kept on xa's side of the line)
+                                if let Some(sq) = seed.get_mut(q) {
+                                    *sq = if after > 0 {
+                                        smin(*sq, dk)
+                                    } else {
+                                        smax(*sq, dk)
+                                    };
+                                }
+                                let tol_ds = solve_tol(ds)?;
+                                let st = solve_top(
+                                    k,
+                                    faces,
+                                    center,
+                                    ds,
+                                    seed,
+                                    r,
+                                    side,
+                                    tr,
+                                    tol_ds,
+                                    self.order,
+                                    Some(ai_before),
+                                    false,
+                                    law,
+                                )?;
+                                let x = param(&st, q, 0, 0) - dk;
+                                at = Some(st);
+                                if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
+                                    break;
+                                }
+                                if (x < 0.0) == (x0 < 0.0) {
+                                    s0 = ds;
+                                    x0 = x;
+                                } else {
+                                    s1 = ds;
+                                    x1 = x;
+                                }
+                            }
+                            if let Some(st) = at {
+                                // on the knot line the face's derivatives of order n + 1
+                                // differ on its two sides, and with them the jets'
+                                // s-derivatives: the station is solved on the piece after it
+                                // (the foot moves on to xb's side) and on the piece before,
+                                // for the span ending there (3bc54a4)
+                                let on = [0, 1, 2, 3].map(|q2| param(&st, q2, 0, 0));
+                                let tol_on = solve_tol(st.s)?;
+                                let mut st = solve_top(
+                                    k,
+                                    faces,
+                                    center,
+                                    st.s,
+                                    on,
+                                    r,
+                                    side,
+                                    tr,
+                                    tol_on,
+                                    self.order,
+                                    Some(ai_after),
+                                    false,
+                                    law,
+                                )?;
+                                st.before = ai_before;
+                                next.push(st);
+                            }
+                            continue;
+                        }
+                        // (the bracket's start on that piece too: at a.s its foot is
+                        // still on xa's side unless the piece crosses the line before a,
+                        // a kink's step before it, which leaves no bracket. A station an
+                        // earlier coordinate's pass placed keeps the pieces it was solved
+                        // on, the ones after its own line)
+                        let mut start = [0, 1, 2, 3].map(|q2| param(a, q2, 0, 0));
+                        let mut from_sides = a.before.map(|x| -x);
+                        if let (Some(sq), Some(fq)) = (start.get_mut(q), from_sides.get_mut(q)) {
+                            *sq = dk;
+                            *fq = after;
+                        }
+                        let from = solve_top(
+                            k,
+                            faces,
+                            center,
+                            a.s,
+                            start,
+                            r,
+                            side,
+                            tr,
+                            solve_tol(a.s)?,
+                            self.order,
+                            Some(from_sides),
+                            false,
+                            law,
+                        )?;
+                        let xa_after = param(&from, q, 0, 0) - dk;
+                        if (xa_after < 0.0) != (xa < dk) {
+                            return Err(SolidError::blend(
+                                OP_CERTIFY,
+                                BlendFailure::Defect {
+                                    why: "a foot's piece after a knot line crosses it before \
+                                          the station before the crossing: no bracket to place \
+                                          the crossing station in",
+                                },
+                            ));
+                        }
+                        let (mut s0, mut s1, mut x0, mut x1) = (a.s, b.s, xa_after, xb - dk);
                         let mut at: Option<GnStation> = None;
+                        let mut placed = false;
                         for _ in 0..60 {
                             k.check_cancelled(OP_CERTIFY)?;
                             let mut ds = s0 - x0 * (s1 - s0) / (x1 - x0);
@@ -2255,12 +2433,12 @@ impl GnSectionFsg {
                             for (q2, sq) in seed.iter_mut().enumerate() {
                                 *sq = (1.0 - t) * param(a, q2, 0, 0) + t * param(b, q2, 0, 0);
                             }
-                            // (the seed names the piece: kept on xa's side of the line)
+                            // (the seed names the piece: kept on xb's side of the line)
                             if let Some(sq) = seed.get_mut(q) {
                                 *sq = if after > 0 {
-                                    smin(*sq, dk)
-                                } else {
                                     smax(*sq, dk)
+                                } else {
+                                    smin(*sq, dk)
                                 };
                             }
                             let tol_ds = solve_tol(ds)?;
@@ -2275,13 +2453,14 @@ impl GnSectionFsg {
                                 tr,
                                 tol_ds,
                                 self.order,
-                                Some(ai_before),
+                                Some(ai_after),
                                 false,
                                 law,
                             )?;
                             let x = param(&st, q, 0, 0) - dk;
                             at = Some(st);
                             if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
+                                placed = true;
                                 break;
                             }
                             if (x < 0.0) == (x0 < 0.0) {
@@ -2292,29 +2471,21 @@ impl GnSectionFsg {
                                 x1 = x;
                             }
                         }
-                        if let Some(st) = at {
+                        if !placed {
+                            return Err(SolidError::blend(
+                                OP_CERTIFY,
+                                BlendFailure::Defect {
+                                    why: "the secant placing a station where a foot crosses a \
+                                          knot line did not reach the line in its 60 rounds",
+                                },
+                            ));
+                        }
+                        if let Some(mut st) = at {
                             // on the knot line the face's derivatives of order n + 1
                             // differ on its two sides, and with them the jets'
-                            // s-derivatives: the station is solved on the piece after it
-                            // (the foot moves on to xb's side) and on the piece before,
-                            // for the span ending there (3bc54a4)
-                            let on = [0, 1, 2, 3].map(|q2| param(&st, q2, 0, 0));
-                            let tol_on = solve_tol(st.s)?;
-                            let mut st = solve_top(
-                                k,
-                                faces,
-                                center,
-                                st.s,
-                                on,
-                                r,
-                                side,
-                                tr,
-                                tol_on,
-                                self.order,
-                                Some(ai_after),
-                                false,
-                                law,
-                            )?;
+                            // s-derivatives: the station is the piece after's (the foot
+                            // moves on to xb's side), and the span ending there takes the
+                            // piece before's (`solve_before`, 3bc54a4)
                             st.before = ai_before;
                             next.push(st);
                         }
@@ -2635,6 +2806,7 @@ impl GnSectionFsg {
             equal_setback: None,
             top: n,
             sides: None,
+            pin: None,
             before: false,
         };
         let (at, curves) = gn_solve_station_with(
@@ -3009,8 +3181,8 @@ mod tests {
 
     /// The certificate's work budget ([`GN_HALVING_BUDGET`], [`GN_HALVINGS_PER_SPAN`]): the
     /// ball of radius 2 at the root of a cylinder of radius 8 standing on a plane (as in
-    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-3 after halving `h` = 15
-    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 3` beyond the
+    /// `tests/issue_2690_uv_bound_stretched_face.rs`), certified at 1e-4 after halving `h` = 29
+    /// spans of its one first span (measured). With a budget of exactly `h` (`h - 15` beyond the
     /// per-span allowance) it builds the same certificate; with one less the round that would
     /// pass it is refused as not certified ([`BlendFailure::NotCertified`], status `SM_ERR`),
     /// and no fallback may swallow the refusal. On its own thread with a larger stack: the
@@ -3019,14 +3191,14 @@ mod tests {
     fn a_certificate_past_its_work_budget_is_refused_not_certified() {
         std::thread::Builder::new()
             .stack_size(64 << 20)
-            .spawn(|| work_budget_case(1, 1e-3))
+            .spawn(|| work_budget_case(1, 1e-4))
             .unwrap()
             .join()
             .unwrap();
     }
 
     /// A round that halves every first span through two full levels builds on the per-span
-    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], three halvings per first span): the
+    /// part of the budget alone ([`GN_HALVINGS_PER_SPAN`], fifteen halvings per first span): the
     /// same ball with 15 knots inserted in its centre line (16 first spans, the same geometry)
     /// at 1e-6 halves each first span and then both its halves, 48 halvings, and builds with
     /// the fixed part [`GN_HALVING_BUDGET`] set to 0. That is the budget a round on many first
@@ -3042,7 +3214,7 @@ mod tests {
                 built.unwrap();
                 let first = g.certified_spans - g.halvings;
                 assert_eq!((first, g.halvings), (16, 3 * 16));
-                assert_eq!(GN_HALVINGS_PER_SPAN, 3);
+                assert_eq!(GN_HALVINGS_PER_SPAN, 15);
             })
             .unwrap()
             .join()
@@ -3072,14 +3244,44 @@ mod tests {
             .unwrap();
     }
 
-    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
-    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
-    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    /// The fillet foot stays at z = 2 on the cylinder. Its knot at z = 5 is never crossed.
+    #[test]
+    fn a_fillet_foot_skips_the_turn_test_for_a_knot_line_it_never_crosses() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let k = Kernel::default();
+                let tol = 1e-3;
+                let (built, section) =
+                    round_at_cylinder_root(&k, 4, tol, 1.0, GN_HALVING_BUDGET, &[0.0, 0.5, 1.0]);
+                assert!(built.unwrap().procedural_blend().is_some());
+                assert!(section.certified_bound <= 0.1 * tol);
+                assert_eq!(k.work_counters.blend_knot_line_checks(), 0);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     fn budget_round(
         knots: usize,
         tol: f64,
         scale: f64,
         budget: usize,
+    ) -> (Result<Surface>, GnSectionFsg) {
+        round_at_cylinder_root(&Kernel::default(), knots, tol, scale, budget, &[0.0, 1.0])
+    }
+
+    /// The ball of radius 2 on the plane z = 0 and outside a cylinder of radius 8 about the z
+    /// axis, over a quarter turn, its centre line with `knots - 1` knots inserted, the model
+    /// and its tolerance scaled by `scale`, certified with a fixed part `budget`.
+    fn round_at_cylinder_root(
+        k: &Kernel,
+        knots: usize,
+        tol: f64,
+        scale: f64,
+        budget: usize,
+        wall_knots: &[f64],
     ) -> (Result<Surface>, GnSectionFsg) {
         use crate::geom::vector3d::Point3;
         use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
@@ -3102,17 +3304,20 @@ mod tests {
             })
             .unwrap()
         };
-        let surface = |du: usize, dv: usize, cps: &[Point3], weights: Option<&[f64]>| {
+        let surface = |du: usize, v_knots: &[f64], cps: &[Point3], weights: Option<&[f64]>| {
+            let mut v_multiplicities = vec![1; v_knots.len()];
+            v_multiplicities[0] = 2;
+            *v_multiplicities.last_mut().unwrap() = 2;
             Surface::from(
                 BSplineSurface::create_canonical(&CanonicalSurfaceData {
                     u_degree: du,
-                    v_degree: dv,
+                    v_degree: 1,
                     control_points: cps,
                     form: BSplineSurfaceForm::Unspecified,
                     u_multiplicities: &[du + 1, du + 1],
-                    v_multiplicities: &[dv + 1, dv + 1],
+                    v_multiplicities: &v_multiplicities,
                     u_knots: &[0.0, 1.0],
-                    v_knots: &[0.0, 1.0],
+                    v_knots,
                     knot_type: KnotType::Unspecified,
                     weights,
                     uv_domain: None,
@@ -3125,7 +3330,7 @@ mod tests {
         let w = 20.0 * c;
         let plate = surface(
             1,
-            1,
+            &[0.0, 1.0],
             &[
                 Point3::new(-w, -w, 0.0),
                 Point3::new(-w, w, 0.0),
@@ -3140,13 +3345,12 @@ mod tests {
             .into_iter()
             .zip([1.0, h, 1.0])
         {
-            for z in [0.0, 10.0] {
-                cps.push(Point3::new(c * p.0, c * p.1, c * z));
+            for &v in wall_knots {
+                cps.push(Point3::new(c * p.0, c * p.1, c * (10.0 * v)));
                 ws.push(wi);
             }
         }
-        let cylinder = surface(2, 1, &cps, Some(&ws));
-        let k = Kernel::default();
+        let cylinder = surface(2, wall_knots, &cps, Some(&ws));
         let id = [1.0, 0.0];
         let mut center = quarter(3, rc * c, 2.0 * c, id, id);
         let inner: Vec<f64> = (1..knots).map(|i| i as f64 / knots as f64).collect();
@@ -3167,7 +3371,7 @@ mod tests {
         assert_eq!(g.halving_budget, GN_HALVING_BUDGET);
         g.halving_budget = budget;
         let built = g.build_with_radius(
-            &k,
+            k,
             &center,
             [&mut rail1, &mut rail2],
             tol * c,

@@ -24,6 +24,7 @@
 //! Deviations: not upstream (tangency-labs/solidcore#3138). No recursion.
 
 use crate::error::{Result, SolidError};
+use crate::geom::extent3d::Extent3d;
 use crate::mass::integrator::properties::region_material;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -72,6 +73,65 @@ pub fn faces_continue(b: &Brep, f: FaceId, g: FaceId, e: EdgeId) -> Result<Conti
     Ok(
         match (outward_orientation(b, f)?, outward_orientation(b, g)?) {
             (Some(a), Some(c)) if a == c && a != OrientType::Unknown => Continues::Proved,
+            _ => Continues::Undecided,
+        },
+    )
+}
+
+/// [`faces_continue`], or, for two planes whose definitions differ (a part read back from its
+/// record, or a face split by an imprint, can store its pieces' planes from different origins),
+/// one plane within `tol` inside `region` ([`crate::query::same_surface::same_surface`]) with
+/// the outward sides of the two faces the same way round: each plane's natural normal turned by
+/// its face's outward use, the two pointing the same way. Other kinds whose definitions differ
+/// stay [`Continues::Undecided`].
+///
+/// # Errors
+///
+/// Those of [`faces_continue`]; those of
+/// [`crate::query::same_surface::same_surface`] for a `tol` or a `region` it refuses.
+pub fn faces_continue_within(
+    b: &Brep,
+    f: FaceId,
+    g: FaceId,
+    e: EdgeId,
+    tol: f64,
+    region: &Extent3d,
+) -> Result<Continues> {
+    use crate::query::same_surface::{same_surface, Analytic};
+    if faces_continue(b, f, g, e)? == Continues::Proved {
+        return Ok(Continues::Proved);
+    }
+    let (Some(sf), Some(sg)) = (surface(b, f)?, surface(b, g)?) else {
+        return Ok(Continues::Undecided);
+    };
+    let (SurfaceKind::Plane(p), SurfaceKind::Plane(q)) = (sf.kind(), sg.kind()) else {
+        return Ok(Continues::Undecided);
+    };
+    let (pp, qp) = (p.position(), q.position());
+    let (np, nq) = (
+        pp.x_axis().cross(pp.y_axis()),
+        qp.x_axis().cross(qp.y_axis()),
+    );
+    let plane = |point, normal| Analytic::Plane { point, normal };
+    if !same_surface(
+        &plane(pp.origin(), np),
+        &plane(qp.origin(), nq),
+        tol,
+        region,
+    )? {
+        return Ok(Continues::Undecided);
+    }
+    let sign = |o: Option<OrientType>| match o {
+        Some(OrientType::Same) => Some(1.0),
+        Some(OrientType::Opposite) => Some(-1.0),
+        _ => None,
+    };
+    Ok(
+        match (
+            sign(outward_orientation(b, f)?),
+            sign(outward_orientation(b, g)?),
+        ) {
+            (Some(a), Some(c)) if np.dot(nq) * a * c > 0.0 => Continues::Proved,
             _ => Continues::Undecided,
         },
     )

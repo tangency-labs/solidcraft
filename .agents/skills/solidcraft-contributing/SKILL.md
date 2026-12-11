@@ -11,6 +11,28 @@ and the [skills index](../README.md) first. Follow their current rules; use this
 help a first-time contributor apply them. This skill concerns the repository,
 not modelling a part through MCP.
 
+## Review is strict: write every PR as if the strictest reviewer you know will read every line
+
+Maintainers read the whole diff, and the maintainers' review agents flag every one of these straight to
+the owner, who will not be happy to see them. Shortcuts get PRs closed. Big new things (a new mode,
+workspace, panel or way of working) are discussed with the owner first, on Discord or in an issue, before
+any code. The ones below will not be accepted, so do not even try them unless you have talked to the
+owner first and he said yes:
+
+- **Adding anything to the title bar** (the strip with the window controls and Donate), or **adding a
+  new mode** (a workspace, an editing mode, a global switch that changes how tools behave), unless a
+  the owner asked for exactly that first. Not "off by default", not "optional", not "small".
+- **Building your own UI pieces** instead of using the UI kit (`crates/ui-kit`): hand-painted buttons,
+  switches, pills, panels or menus, your own icons or colours, your own spacing. Every control comes
+  from the kit, every icon from the app's icon set, every colour from theme tokens. If the kit lacks
+  what you need, open an issue to add it to the kit first. A PR with bespoke widgets is closed.
+- **Gaming a check**: editing a test, a ledger, a label, an expectation or a PR description only so a
+  gate passes, instead of fixing what the gate found. If a check blocks you, say so in the PR and wait.
+- **Slipping scope**: a PR titled as one thing that also changes UI, defaults, dependencies, CI or
+  agent rules it does not mention in its first lines.
+
+Before you push, ask: would I defend every line of this diff, out loud, to that reviewer? If not, cut it.
+
 ## Rules for every PR
 
 The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing it), `.agents/skills/solidcraft-babysit-pr/SKILL.md` (CI and review), `.agents/skills/solidcraft-full-stop/SKILL.md` (end to end), `.agents/skills/solidcraft-takeover/SKILL.md` and `.agents/skills/solidcraft-modernize/SKILL.md` (other people's and old PRs).
@@ -102,7 +124,7 @@ The PR workflow in detail: `.agents/skills/solidcraft-file-pr/SKILL.md` (writing
   operation protocol in `plan/execution-plan.md` section 6; do not stop to ask unless it lists the decision
   as the owner's. Contributors without `plan/` can ignore this.
 - **Update the roadmap** when a milestone task lands: `docs/roadmap-detail.md` tracks status, milestones and estimates; `ROADMAP.md` is the short user-facing roadmap.
-- **Start here.** What to work on: `ROADMAP.md`, "Where help is wanted most" in CONTRIBUTING.md and the open issues labelled `help wanted`, `good first issue`, `needs-triage`; check what is already open first. Architecture: `docs/architecture.md` and "How the code is laid out" in CONTRIBUTING.md; kernel work goes in `solidcore/` ("Kernel work goes in solidcore/" in CONTRIBUTING.md). Licence rules: `deny.toml` and `cargo xtask licences --check`; only `crates/smlib` may use `solidcore`. When the code, docs and rules settle a question, act; ask on the issue or PR only when the answer changes what users see or what the change covers.
+- **Start here.** What to work on: `ROADMAP.md`, "Where help is wanted most" in CONTRIBUTING.md and the open issues labelled `help wanted`, `good first issue`, `needs-triage`; check what is already open first. Architecture: `docs/architecture.md` and "How the code is laid out" in CONTRIBUTING.md; kernel work goes in `solidcore/` ("Kernel work goes in solidcore/" in CONTRIBUTING.md). Licence rules: `deny.toml` and `cargo xtask licences --check`; only `crates/kernel` may use `solidcore` crates beyond `solidcore-record`. When the code, docs and rules settle a question, act; ask on the issue or PR only when the answer changes what users see or what the change covers.
 - **Do not open a second PR** for an issue a lower-numbered open PR already closes, and keep the `Changes a default:` line filled in: `pr-checks.yml` fails both.
 - **The gate reads the working tree.** Do not switch branches while `cargo xtask fast` or `cargo xtask ci` runs: it compiles the other branch's code and fails on a change not in the PR. Run it in the background and wait for its log.
 

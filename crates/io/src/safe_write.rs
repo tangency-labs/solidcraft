@@ -113,11 +113,28 @@ fn flush(f: &fs::File) -> std::io::Result<()> {
 }
 
 fn flush_with(f: &fs::File, full: impl FnOnce(&fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
-    match full(f) {
+    let flushed = match full(f) {
         #[cfg(target_vendor = "apple")]
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported || e.raw_os_error() == Some(45) => rustix::fs::fsync(f).map_err(std::io::Error::from),
         r => r,
+    };
+    match flushed {
+        Err(e) if flush_refused(&e) => {
+            log::debug!("ignoring flush refused by filesystem: {e}");
+            Ok(())
+        }
+        r => r,
     }
+}
+
+/// Whether `error` says the filesystem has no flush at all, not that this flush failed. A FUSE
+/// bridge to a network share (KDE's kio-fuse) answers `fsync` with "Inappropriate ioctl for device"
+/// (ENOTTY, os error 25), and `fsync` documents EINVAL (22) for a file that cannot be synchronised;
+/// a save there failed before it replaced anything (#25302). The bytes are written by then, and
+/// the file still replaces the old one in one rename, so the save goes on without the flush. A
+/// failed write-back (EIO), a full drive or a refusal of this file still fails it.
+fn flush_refused(error: &std::io::Error) -> bool {
+    (refused_by_the_drive(error) && error.raw_os_error() != Some(1)) || (cfg!(unix) && error.raw_os_error() == Some(22))
 }
 
 /// Flush the directory entry (the rename) to disk where the platform allows it.
@@ -294,30 +311,85 @@ fn is_document_portal(path: &Path) -> bool {
     if tests::SIMULATE_PORTAL.with(std::cell::Cell::get) {
         return true;
     }
-    #[cfg(unix)]
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+    document_portal_subpath(path, runtime.as_deref().map(Path::new)).is_some()
+}
+
+#[cfg(unix)]
+fn document_portal_subpath<'a>(path: &'a Path, runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    if let Some(runtime_dir) = runtime_dir
+        && let Ok(relative) = path.strip_prefix(runtime_dir.join("doc"))
     {
-        if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let doc_portal = Path::new(&runtime_dir).join("doc");
-            if path.starts_with(&doc_portal) {
-                return true;
-            }
-        }
-        if let Ok(rest) = path.strip_prefix("/run/user") {
-            let mut c = rest.components();
-            if c.next().and_then(|u| u.as_os_str().to_str()).is_some_and(|u| !u.is_empty() && u.bytes().all(|b| b.is_ascii_digit()))
-                && c.next().is_some_and(|d| d.as_os_str() == "doc")
-            {
-                return true;
-            }
-        }
-        // Inside the Flatpak sandbox the portal shows up here.
-        if path.starts_with("/run/flatpak/doc") {
-            return true;
+        return Some(relative);
+    }
+    if let Ok(relative) = path.strip_prefix("/run/flatpak/doc") {
+        return Some(relative);
+    }
+    let mut components = path.strip_prefix("/run/user").ok()?.components();
+    let uid = components.next()?.as_os_str().to_str()?;
+    if uid.is_empty() || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    components.as_path().strip_prefix("doc").ok()
+}
+
+#[cfg(not(unix))]
+fn document_portal_subpath<'a>(_path: &'a Path, _runtime_dir: Option<&Path>) -> Option<&'a Path> {
+    None
+}
+
+#[cfg(all(unix, feature = "test-support"))]
+thread_local! {
+    static TEST_PORTAL_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Use `runtime_dir` for grant-parent checks on this thread while `test` runs.
+#[cfg(all(unix, feature = "test-support"))]
+pub fn with_test_document_portal_runtime_dir<T>(runtime_dir: &Path, test: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PathBuf>);
+
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TEST_PORTAL_RUNTIME_DIR.set(self.0.take());
         }
     }
+
+    let _restore = Restore(TEST_PORTAL_RUNTIME_DIR.replace(Some(runtime_dir.to_path_buf())));
+    test()
+}
+
+/// Whether this is a Document Portal grant's synthetic parent (doc/<id>). A directory
+/// grant exposes the real directory one level below that parent. Files created directly
+/// in the synthetic parent can appear under temporary names on the host.
+pub fn is_document_portal_grant_parent(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        #[cfg(feature = "test-support")]
+        if let Some(is_grant) =
+            TEST_PORTAL_RUNTIME_DIR.with(|runtime| runtime.borrow().as_deref().map(|dir| document_portal_grant_parent(path, Some(dir))))
+        {
+            return is_grant;
+        }
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR");
+        document_portal_grant_parent(path, runtime.as_deref().map(Path::new))
+    }
     #[cfg(not(unix))]
-    let _ = path;
-    false
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(unix)]
+fn document_portal_grant_parent(path: &Path, runtime_dir: Option<&Path>) -> bool {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    let is_grant = |path: &Path| {
+        document_portal_subpath(path, runtime_dir).is_some_and(|relative| {
+            let mut components = relative.components();
+            matches!(components.next(), Some(std::path::Component::Normal(_))) && components.next().is_none()
+        })
+    };
+    is_grant(path) || path.canonicalize().is_ok_and(|resolved| is_grant(&resolved))
 }
 
 /// Write `bytes` directly to `path`, for virtual filesystems like the XDG document portal
@@ -336,6 +408,11 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         return write_in_place(path, bytes, true).map(|file| written(&file));
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    // Windows never replaces a read-only file (Unix does). Refused before anything is written, so
+    // the backup is not refreshed (or made read-only) by a save that can't go through.
+    if cfg!(windows) && permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(explain_refusal(std::io::Error::from_raw_os_error(5), true, true));
+    }
     let tmp = temp_beside(path, "new");
     if let Err(e) =
         write_synced(&tmp, bytes, true, permissions.as_ref()).map(|file| written(&file)).and_then(|_| keep_permissions(&permissions, &tmp))
@@ -676,7 +753,15 @@ fn copy_permissions(path: &Path, permissions: &fs::Permissions) -> std::io::Resu
 /// and what it points to is never touched. Anything there that isn't a regular file is refused. For
 /// the app's own small files beside a design, which never live anywhere else.
 pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    write_atomic_no_follow_if(path, bytes, || Ok(()))
+}
+
+/// [`write_atomic_no_follow`] that asks `still` once the new content is written and flushed beside
+/// `path`, just before it takes the name: an error from `still` leaves `path` as it is. For a
+/// change that must find the file as it was read, checked as late as the write allows.
+pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
     if cfg!(target_arch = "wasm32") {
+        still()?;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
     let there = fs::symlink_metadata(path).ok();
@@ -689,9 +774,11 @@ pub fn write_atomic_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    #[cfg(test)]
+    meanwhile::write(path);
     // A rename replaces the name itself, so a link put there since the check above goes, and the
     // file it pointed to stays as it was.
-    if let Err(e) = replace_synced(&tmp, path) {
+    if let Err(e) = still().and_then(|()| replace_synced(&tmp, path)) {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
@@ -735,10 +822,61 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Move the file at `from` to the name `to`, never replacing anything there: a second name for the
+/// file (a hard link, which fails if `to` is taken, as [`link_backup`] makes one), then `from` goes.
+/// Not tempfile's rename: on Windows it resets the file's attributes first, and marks it temporary
+/// when refused. A stop between the two steps leaves both names, never neither. A drive without
+/// links (`refused_by_the_drive`) gets a copy published with [`create_atomic`]. Either way `from`
+/// goes only while it still holds what `to` holds: a file another program put at `from` meanwhile
+/// stays, with both names kept, and the move is refused. If `from` can't go, `to` goes again and
+/// the move is refused.
+pub(crate) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        // The browser's store is one map on one thread: the check, read, write and remove can't interleave.
+        let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+        if crate::vfs::exists(&to) {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
+        }
+        let bytes = crate::vfs::read(&from, usize::MAX)?;
+        crate::vfs::write(&to, &bytes)?;
+        return crate::vfs::remove(&from);
+    }
+    // Windows keeps a read-only file where it is (its other name would be read-only too): refused before any step.
+    if cfg!(windows) && fs::metadata(from).is_ok_and(|m| m.permissions().readonly()) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{}: the file is read-only", from.display())));
+    }
+    match hard_link(from, to) {
+        Err(e) if refused_by_the_drive(&e) => create_atomic(to, &fs::read(from)?)?,
+        linked => linked?,
+    }
+    #[cfg(test)]
+    meanwhile::write(from);
+    if fs::read(from)? != fs::read(to)? {
+        return Err(std::io::Error::other("the file changed while it was moved; both copies were kept"));
+    }
+    // Windows refuses the removal while another program holds the file, as it refuses a save's rename.
+    if let Err(e) = rename_with_retry(|| fs::remove_file(from), cfg!(windows), std::thread::sleep) {
+        let _ = fs::remove_file(to);
+        return Err(e);
+    }
+    sync_dir(to);
+    sync_dir(from);
+    Ok(())
+}
+
+/// [`fs::hard_link`]; tests can make the drive refuse links, as a FAT drive does.
+fn hard_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::LINKS_REFUSED.with(std::cell::Cell::get) {
+        return Err(std::io::ErrorKind::Unsupported.into());
+    }
+    fs::hard_link(from, to)
+}
+
 /// Whether `error` says the drive lacks the step itself (the no-replace rename, or the hard link
 /// tempfile tries where the system lacks the rename's flag), not that it refuses this file now: the
 /// system's "not supported" (`Unsupported`: ENOSYS), EOPNOTSUPP or ENOTSUP, Windows'
-/// ERROR_NOT_SUPPORTED, and os error 1 (EPERM from Linux's `link` on a file system without links,
+/// ERROR_NOT_SUPPORTED, ENOTTY from a FUSE bridge without the call, and os error 1 (EPERM from Linux's `link` on a file system without links,
 /// ERROR_INVALID_FUNCTION from a Windows share without the call). A held file, a missing folder or a
 /// full or read-only drive are not.
 fn refused_by_the_drive(error: &std::io::Error) -> bool {
@@ -750,7 +888,10 @@ fn refused_by_the_drive(error: &std::io::Error) -> bool {
     } else {
         50
     };
-    error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(1 | NOT_SUPPORTED))
+    // ENOTTY ("Inappropriate ioctl for device", 25 on every Unix): a FUSE bridge to a network share
+    // without the call, such as KDE's kio-fuse (#25302). On Windows 25 is a seek error.
+    let not_a_tty = cfg!(unix) && error.raw_os_error() == Some(25);
+    not_a_tty || error.kind() == std::io::ErrorKind::Unsupported || matches!(error.raw_os_error(), Some(1 | NOT_SUPPORTED))
 }
 
 /// Give `tmp` the name `path` in one step that fails if anything has the name: tempfile's
@@ -806,6 +947,28 @@ fn temps_beside(path: &Path) -> Vec<PathBuf> {
         .map(|e| e.path())
         .filter(|p| p.file_name().map(|n| n.to_string_lossy().to_string()).is_some_and(|n| n.starts_with(&prefix) && n.ends_with(".tmp")))
         .collect()
+}
+
+/// Tests: another program's write to a file, just before a write's last step takes or frees the
+/// name (the rename over it, or a move's removal of the old name).
+#[cfg(test)]
+pub(crate) mod meanwhile {
+    use std::path::Path;
+
+    thread_local! {
+        static WRITER: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// The next last step on this thread runs `writer` on its file first, once.
+    pub(crate) fn before_the_last_step(writer: fn(&Path)) {
+        WRITER.with(|w| w.set(Some(writer)));
+    }
+
+    pub(super) fn write(path: &Path) {
+        if let Some(writer) = WRITER.with(std::cell::Cell::take) {
+            writer(path);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1208,6 +1371,71 @@ mod tests {
         fs::remove_dir_all(d).unwrap();
     }
 
+    /// A move never replaces what has the new name, and a refused one leaves the file where it was,
+    /// whether the drive takes links or the file is copied (as on a FAT drive).
+    #[test]
+    fn a_move_never_replaces_the_destination_and_a_refused_one_keeps_the_file() {
+        for refused in [false, true] {
+            LINKS_REFUSED.with(|l| l.set(refused));
+            let d = dir(if refused { "move-copied" } else { "move" });
+            let (from, taken, free) = (d.join("Steel.json"), d.join("bin.json"), d.join("bin (2).json"));
+            fs::write(&from, b"steel").unwrap();
+            fs::write(&taken, b"in the bin").unwrap();
+            assert_eq!(move_no_replace(&from, &taken).unwrap_err().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!((fs::read(&from).unwrap(), fs::read(&taken).unwrap()), (b"steel".to_vec(), b"in the bin".to_vec()));
+            move_no_replace(&from, &free).unwrap();
+            assert!(!from.exists());
+            assert_eq!(fs::read(&free).unwrap(), b"steel");
+            assert!(stale_temps(&free).is_empty());
+            LINKS_REFUSED.with(|l| l.set(false));
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// A file another program puts at the old name while the move runs (after the second name is
+    /// made) stays: the move is refused and both files are kept, whether the drive takes links or
+    /// the file is copied.
+    #[test]
+    fn a_move_never_removes_a_file_put_at_the_old_name_meanwhile() {
+        fn theirs(path: &Path) {
+            let tmp = path.with_extension("theirs");
+            fs::write(&tmp, b"their change").unwrap();
+            fs::rename(&tmp, path).unwrap();
+        }
+        for refused in [false, true] {
+            LINKS_REFUSED.with(|l| l.set(refused));
+            let d = dir(if refused { "move-meanwhile-copied" } else { "move-meanwhile" });
+            let (from, to) = (d.join("Steel.json"), d.join("bin.json"));
+            fs::write(&from, b"steel").unwrap();
+            meanwhile::before_the_last_step(theirs);
+            let err = move_no_replace(&from, &to).unwrap_err();
+            assert!(err.to_string().contains("changed while it was moved"), "{err}");
+            assert_eq!((fs::read(&from).unwrap(), fs::read(&to).unwrap()), (b"their change".to_vec(), b"steel".to_vec()));
+            LINKS_REFUSED.with(|l| l.set(false));
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+
+    /// Windows keeps a read-only file where it is: the move is refused at once, with nothing left at the new name.
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_file_is_not_moved_on_windows() {
+        let d = dir("move-read-only");
+        let (from, to) = (d.join("Steel.json"), d.join("bin.json"));
+        fs::write(&from, b"steel").unwrap();
+        let mut read_only = fs::metadata(&from).unwrap().permissions();
+        read_only.set_readonly(true);
+        fs::set_permissions(&from, read_only.clone()).unwrap();
+        let started = std::time::Instant::now();
+        let err = move_no_replace(&from, &to).unwrap_err();
+        assert!(err.to_string().contains("read-only") && started.elapsed() < std::time::Duration::from_secs(1), "{err}");
+        assert!(from.exists() && !to.exists());
+        #[allow(clippy::permissions_set_readonly_false)]
+        read_only.set_readonly(false);
+        fs::set_permissions(&from, read_only).unwrap();
+        fs::remove_dir_all(d).unwrap();
+    }
+
     /// Two creators at once publish one whole file, the other told it exists, whether the drive
     /// takes a no-replace rename or the file is written in place.
     #[test]
@@ -1253,6 +1481,14 @@ mod tests {
         } else {
             45
         };
+        #[cfg(unix)]
+        let refusals: [fn() -> std::io::Error; 4] = [
+            drive_refuses,
+            || std::io::Error::from_raw_os_error(NOT_SUPPORTED),
+            || std::io::Error::from_raw_os_error(1),
+            || std::io::Error::from_raw_os_error(25),
+        ];
+        #[cfg(not(unix))]
         let refusals: [fn() -> std::io::Error; 3] =
             [drive_refuses, || std::io::Error::from_raw_os_error(NOT_SUPPORTED), || std::io::Error::from_raw_os_error(1)];
         for (i, refusal) in refusals.into_iter().enumerate() {
@@ -1456,12 +1692,40 @@ mod tests {
         #[cfg(not(target_vendor = "apple"))]
         assert!(flush_with(&f, refused).is_err(), "elsewhere sync_all is the plain flush already");
         let unsupported = |_: &fs::File| Err(std::io::Error::from(std::io::ErrorKind::Unsupported));
-        assert_eq!(flush_with(&f, unsupported).is_ok(), cfg!(target_vendor = "apple"));
+        flush_with(&f, unsupported).unwrap();
         let broken = |_: &fs::File| Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
         assert_eq!(flush_with(&f, broken).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
         flush_with(&f, |_| Ok(())).unwrap();
         drop(f);
         let _ = fs::remove_dir_all(&d);
+    }
+
+    /// A FUSE bridge to a network share (KDE's kio-fuse) answers calls it lacks with "Inappropriate
+    /// ioctl for device" (ENOTTY, 25), and `fsync` documents EINVAL (22) for a file it cannot
+    /// synchronise. Those skip the optional step, so the save still succeeds (#25302); a failed
+    /// write-back, a full drive or a refused file still fail it.
+    #[test]
+    fn a_fuse_share_without_a_flush_or_rename_flag_still_saves() {
+        let os = std::io::Error::from_raw_os_error;
+        assert_eq!(flush_refused(&os(25)), cfg!(unix), "ENOTTY");
+        assert_eq!(flush_refused(&os(22)), cfg!(unix), "EINVAL from fsync");
+        assert_eq!(refused_by_the_drive(&os(25)), cfg!(unix), "a rename flag or chmod the bridge lacks");
+        assert!(flush_refused(&std::io::Error::from(std::io::ErrorKind::Unsupported)));
+        for code in [5, 28, 13] {
+            assert!(!flush_refused(&os(code)), "os error {code} still fails the save");
+        }
+        assert!(!flush_refused(&os(1)), "EPERM is a refusal of this file, not a missing flush");
+        #[cfg(unix)]
+        {
+            let d = dir("fuse-flush");
+            let p = d.join("a.solidcraft");
+            fs::write(&p, b"saved").unwrap();
+            let f = fs::File::open(&p).unwrap();
+            flush_with(&f, |_| Err(os(25))).unwrap();
+            assert_eq!(flush_with(&f, |_| Err(os(5))).unwrap_err().raw_os_error(), Some(5));
+            drop(f);
+            let _ = fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
@@ -1729,6 +1993,46 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn document_portal_grants_use_a_synthetic_parent() {
+        for mount in ["/run/user/1000/doc", "/run/flatpak/doc"] {
+            let mount = Path::new(mount);
+            let grant = mount.join("abc123");
+            assert!(is_document_portal_grant_parent(&grant));
+            assert!(!is_document_portal_grant_parent(mount));
+            assert!(!is_document_portal_grant_parent(&grant.join("selected-folder")));
+        }
+        assert!(!is_document_portal_grant_parent(Path::new("/run/user/alice/doc/abc123")));
+        assert!(!is_document_portal_grant_parent(Path::new("/home/user/doc/abc123")));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_relative_destinations() {
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let temp = tempfile::tempdir_in(&cwd).unwrap();
+        let runtime = temp.path().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let relative = grant.strip_prefix(&cwd).unwrap();
+        assert!(document_portal_grant_parent(relative, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&relative.join("picked"), Some(&runtime)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn document_portal_grant_parent_resolves_symlinked_destinations() {
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = temp.path().canonicalize().unwrap().join("runtime");
+        let grant = runtime.join("doc/abc123");
+        fs::create_dir_all(grant.join("picked")).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&grant, &alias).unwrap();
+        assert!(document_portal_grant_parent(&alias, Some(&runtime)));
+        assert!(!document_portal_grant_parent(&alias.join("picked"), Some(&runtime)));
+    }
+
+    #[test]
     fn document_portal_save_writes_in_place_and_preserves_content() {
         let directory = fresh_dir("portal");
         fs::create_dir_all(&directory).unwrap();
@@ -1921,6 +2225,38 @@ mod rename_retry_tests {
         assert!(stale_temps(&path).is_empty());
         fs::set_permissions(&path, writable).unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A save Windows refuses because the design is read-only leaves its backup as it was: still
+    /// the version before, linked or copied, and not made read-only, so the save after the file is
+    /// made writable again goes through.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_save_of_a_read_only_design_keeps_its_backup() {
+        for refused in [false, true] {
+            super::tests::LINKS_REFUSED.with(|r| r.set(refused));
+            let d = std::env::temp_dir().join(format!("solidcraft-read-only-bak-{refused}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir(&d).unwrap();
+            let p = d.join("plate.sc");
+            write_atomic(&p, b"one", true).unwrap();
+            write_atomic(&p, b"two", true).unwrap();
+            let writable = fs::metadata(&p).unwrap().permissions();
+            let mut read_only = writable.clone();
+            read_only.set_readonly(true);
+            fs::set_permissions(&p, read_only).unwrap();
+            let error = write_atomic(&p, b"three", true).unwrap_err();
+            assert!(error.to_string().contains("the file is read-only"), "refused {refused}: {error}");
+            assert_eq!(fs::read(&p).unwrap(), b"two", "refused {refused}");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one", "refused {refused}: the backup is the version before");
+            assert!(stale_temps(&p).is_empty(), "refused {refused}");
+            fs::set_permissions(&p, writable).unwrap();
+            let again = write_atomic(&p, b"four", true);
+            assert!(again.is_ok(), "refused {refused}: {again:?}");
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"four".to_vec(), b"two".to_vec()), "refused {refused}");
+            fs::remove_dir_all(d).unwrap();
+        }
+        super::tests::LINKS_REFUSED.with(|r| r.set(false));
     }
 
     #[cfg(windows)]
