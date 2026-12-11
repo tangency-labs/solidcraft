@@ -4775,6 +4775,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         };
         trial.doc_mut().remove_occurrences(&removed.into_iter().collect());
     }
+    // A Pattern made on the Assemble tab stays one: its copies stay listed under it (#21316).
+    if let (FeatureKind::Pattern { assembly: before, .. }, FeatureKind::Pattern { assembly: after, .. }) = (&old.kind, &mut new.kind) {
+        *after = *before;
+    }
     // A box or wedge moved or pasted into a turned component keeps its turn through an edit of its
     // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.
     if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })

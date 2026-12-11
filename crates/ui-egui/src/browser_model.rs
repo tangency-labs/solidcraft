@@ -39,6 +39,12 @@ pub(super) struct Model {
     pub planes: HashMap<u64, Vec<usize>>,
     pub features: HashMap<u64, Vec<usize>>,
     pub children: HashMap<u64, Vec<u64>>,
+    /// The copies each Pattern or Mirror of components placed, by the feature's id, for the
+    /// features that list them ([`FeatureKind::lists_copies`]): they are listed under the
+    /// feature's row rather than with the other placements (#21316).
+    pub feature_copies: HashMap<u64, Vec<u64>>,
+    /// The feature each of those copies is listed under.
+    pub copy_feature: HashMap<u64, u64>,
     placements: HashMap<Vec<u64>, Option<Arc<OccurrencePlacement>>>,
     /// Each placed body's placement path, by the body's world name (named on first use, on a
     /// worker for a large design).
@@ -117,6 +123,16 @@ impl Model {
         for (parent, ids) in &mut children {
             session.doc.sort_placements(*parent, ids);
         }
+        // A copy is listed under its feature where the feature's Features folder lists it: in the
+        // component the feature belongs to.
+        let parents: HashMap<u64, u64> = session.doc.occurrences.iter().map(|o| (o.id, o.parent)).collect();
+        let (mut feature_copies, mut copy_feature): (HashMap<u64, Vec<u64>>, HashMap<u64, u64>) = Default::default();
+        for copy in session.doc.component_copies() {
+            let owner = session.doc.feature(copy.feature).filter(|f| f.kind.lists_copies()).map(|f| f.component);
+            if owner.is_some() && parents.get(&copy.occurrence).copied() == owner && copy_feature.insert(copy.occurrence, copy.feature).is_none() {
+                feature_copies.entry(copy.feature).or_default().push(copy.occurrence);
+            }
+        }
         Self {
             doc: session.doc.clone(),
             state,
@@ -126,6 +142,8 @@ impl Model {
             planes,
             features,
             children,
+            feature_copies,
+            copy_feature,
             placements: HashMap::new(),
             body_paths: None,
             body_paths_job: None,

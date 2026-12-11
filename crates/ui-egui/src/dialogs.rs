@@ -991,6 +991,9 @@ pub struct Dialog {
     /// A pattern's (or Align's) objects of each Object Type not shown now, by its index in the
     /// Object Type row, restored when it is chosen again.
     pub(crate) other_objects: [Vec<Sel>; 3],
+    /// A pattern or Mirror opened from the Assemble tab: its objects are components, with no
+    /// Object Type row ([`Dialog::for_components`]).
+    pub(crate) components_only: bool,
     /// The placements a pattern's body objects make up whole, for its offer to pattern those
     /// components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
@@ -1425,6 +1428,7 @@ impl Dialog {
             missing_edges: Vec::new(),
             chain_applied,
             other_objects: Default::default(),
+            components_only: false,
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
             skipped_pattern_members: Vec::new(),
@@ -1495,6 +1499,20 @@ impl Dialog {
         }
     }
 
+    /// The Assemble tab's Pattern and Mirror: the Model tab's dialog, its objects locked to
+    /// components. It runs the same command, so the result is the same pattern or mirror.
+    fn for_components(app: &SolveApp, id: &str) -> Option<Dialog> {
+        let model = match id {
+            "component.pattern.rectangular" => "solid.pattern.rectangular",
+            "component.pattern.circular" => "solid.pattern.circular",
+            _ => "solid.mirror",
+        };
+        let mut d = Self::for_command(app, model)?;
+        d.set_pattern_object_type(&app.session, 2);
+        d.components_only = true;
+        Some(d)
+    }
+
     /// The dialog a toolbar click on command `id` opens, filled from the current selection where
     /// its inputs take it; Plane, Axis and Point open as the method their picks call for
     /// (`dialogs_auto`). `None` for a command that has no dialog.
@@ -1502,6 +1520,7 @@ impl Dialog {
         let s = &app.session;
         let has_bodies = !crate::open_meshing::session_world(s).bodies.is_empty();
         let mut d = match id {
+            "component.pattern.rectangular" | "component.pattern.circular" | "component.mirror" => return Self::for_components(app, id),
             crate::brush_3d::EDIT => {
                 let edit = crate::brush_3d::EditStroke::selected(app)?;
                 return Some(Dialog::new(Kind::EditInk(edit), vec![]));
@@ -2550,6 +2569,7 @@ impl Dialog {
     /// so the pick is taken rather than silently ignored (#28549).
     pub(crate) fn switch_pattern_to_features(&mut self, s: &Session, id: u64) -> bool {
         if self.active != 0
+            || self.components_only
             || !is_pattern(&self.kind)
             || !self.inputs.first().is_some_and(|i| i.accept == BODIES || i.accept == selection::OCCURRENCES)
             || !s.doc.feature(id).is_some_and(|f| !matches!(f.kind, FeatureKind::Sketch { .. }) && !f.kind.is_construction())
@@ -4858,6 +4878,9 @@ fn is_pattern(k: &Kind) -> bool {
 /// The Object Type row of a pattern: bodies (picked in the view), features (picked in the
 /// timeline, e.g. a hole), or, for a pattern (not a mirror), components (placed again).
 fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Session) {
+    if d.components_only {
+        return;
+    }
     // Components creates placements directly, while Edit Feature must redefine a timeline feature.
     let components = d.editing.is_none();
     let mirror = matches!(d.kind, Kind::Mirror);
@@ -4939,7 +4962,9 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     };
     if let Some(cur) = current {
         let mut ty = cur;
-        tool_body::render(host, [crate::tool_form::Field::choice("pat_type", "Type", &mut ty, &["Rectangular", "Circular", "Path"])]);
+        // Pattern on Path does not place components.
+        let types: &[&str] = if d.components_only { &["Rectangular", "Circular"] } else { &["Rectangular", "Circular", "Path"] };
+        tool_body::render(host, [crate::tool_form::Field::choice("pat_type", "Type", &mut ty, types)]);
         if ty != cur {
             switch_pattern_type(d, session, cur, ty);
         }
@@ -13999,7 +14024,10 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             }
             d
         }
-        FeatureKind::Mirror { features, plane, bodies, placements, combine } => {
+        // A mirror of components keeps no editable inputs of its own: its copies follow their
+        // mirror relations. Delete it and mirror again to change it.
+        FeatureKind::Mirror { components, .. } if !components.is_empty() => return None,
+        FeatureKind::Mirror { features, plane, bodies, placements, combine, .. } => {
             let mut d = start("solid.mirror")?;
             let ids: Vec<u64> = features.iter().map(|f| f.0).collect();
             // Replay references stay features, including features that created a body.

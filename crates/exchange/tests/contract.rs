@@ -240,6 +240,7 @@ fn materials_carry_density_and_card_properties() {
                 blend_copies_together: false,
                 body_name_template: None,
                 body_name_start: None,
+                assembly: false,
             },
             None,
         )

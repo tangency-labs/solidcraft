@@ -1729,6 +1729,10 @@ pub enum FeatureKind {
         /// nothing stay bodies of their own. Off: every copy is a body of its own, as before.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         join: bool,
+        /// Made with the Assemble tab's Pattern, of components only (#21316): the Browser lists
+        /// its copies under it rather than with the other placements.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        assembly: bool,
         /// Blend the copies of a fillet or chamfer that cannot meet in one call, not one by one
         /// (#27889: 96 copies of a hole's round took 85 s), their rounds named after the edges they
         /// round. Written for every pattern made since. Missing in older designs, whose copies are
@@ -1756,6 +1760,15 @@ pub enum FeatureKind {
         /// designs, which mirror the bodies' own geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         placements: Vec<Vec<u64>>,
+        /// A mirror of components (#21316): the occurrences it mirrors. It builds nothing: each
+        /// copy follows its source through the design's mirror relations
+        /// ([`crate::joints::Assembly::mirrors`]), and the feature owns the copies, which leave
+        /// with it, as a Pattern of components owns its copies.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        components: Vec<u64>,
+        /// The occurrences it placed, one for each of `components`, in order.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        occurrences: Vec<u64>,
     },
     /// A drilled hole (simple, counterbore or countersink) at a point, into the material.
     Hole {
@@ -5489,6 +5502,26 @@ mod opt_point_expr {
 }
 
 impl FeatureKind {
+    /// The occurrences a Pattern or Mirror of components placed: they are the feature's, inactive
+    /// while it is and deleted with it.
+    pub fn placed_occurrences(&self) -> &[u64] {
+        match self {
+            FeatureKind::Pattern { occurrences, .. } | FeatureKind::Mirror { occurrences, .. } => occurrences,
+            _ => &[],
+        }
+    }
+
+    /// Whether the Browser lists the copies it placed under its row (#21316): a Pattern made on the
+    /// Assemble tab, and every Mirror of components. A Pattern of components made on the Model tab
+    /// leaves its copies with the other placements, as it always has.
+    pub fn lists_copies(&self) -> bool {
+        match self {
+            FeatureKind::Pattern { assembly, .. } => *assembly,
+            FeatureKind::Mirror { components, .. } => !components.is_empty(),
+            _ => false,
+        }
+    }
+
     /// A plastic part feature: a boss, lip, snap fit or rest (its result depends on the plastic
     /// rules).
     pub fn is_plastic(&self) -> bool {
@@ -8843,17 +8876,9 @@ impl Document {
         // How many of them come before the rollback marker: it keeps its place among the rest.
         let before_marker = self.marker.map(|m| self.features.iter().take(m).filter(|f| gone.contains(&f.id)).count());
         let gone_params: Vec<String> = self.features.iter().filter(|f| gone.contains(&f.id)).flat_map(|f| f.param_names.clone()).collect();
-        // A Pattern of components takes the occurrences it made with it (#12116).
-        let patterned: std::collections::BTreeSet<u64> = self
-            .features
-            .iter()
-            .filter(|f| gone.contains(&f.id))
-            .filter_map(|f| match &f.kind {
-                FeatureKind::Pattern { occurrences, .. } if !occurrences.is_empty() => Some(occurrences.iter().copied()),
-                _ => None,
-            })
-            .flatten()
-            .collect();
+        // A Pattern or Mirror of components takes the occurrences it made with it (#12116).
+        let patterned: std::collections::BTreeSet<u64> =
+            self.features.iter().filter(|f| gone.contains(&f.id)).flat_map(|f| f.kind.placed_occurrences().iter().copied()).collect();
         if !patterned.is_empty() {
             self.remove_occurrences(&patterned);
         }

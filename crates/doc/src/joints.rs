@@ -5727,6 +5727,7 @@ mod tests {
                     components: vec![parent],
                     occurrences: vec![inactive],
                     join: false,
+                    assembly: false,
                     blend_copies_together: false,
                 },
                 Some("Copies"),

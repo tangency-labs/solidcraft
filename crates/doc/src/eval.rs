@@ -30774,7 +30774,9 @@ fn eval_feature_kind(
             pattern_bodies(doc, f, st, &slots, &excluded, bodies, placements, warning)?;
             if *join { join_pattern_copies(doc, st, f, features, bodies, before) } else { Ok(()) }
         }
-        FeatureKind::Mirror { features, plane, bodies, combine, placements } => {
+        // A mirror of components builds nothing: its copies follow their mirror relations.
+        FeatureKind::Mirror { components, .. } if !components.is_empty() => Ok(()),
+        FeatureKind::Mirror { features, plane, bodies, combine, placements, .. } => {
             let m = mirror_copy(doc, vals, st, f, plane)?;
             if bodies.is_empty() {
                 return replay(doc, vals, f, st, features, &[m], None, history, warning, sources);
@@ -34956,7 +34958,15 @@ mod migrated_placement_digest_tests {
         let plane = PlaneRef::Origin { name: "XY".into() };
         let producer = doc
             .add_feature(
-                FeatureKind::Mirror { features: Vec::new(), plane: plane.clone(), bodies: Vec::new(), combine: false, placements: Vec::new() },
+                FeatureKind::Mirror {
+                    features: Vec::new(),
+                    plane: plane.clone(),
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                },
                 Some("CopySource"),
             )
             .unwrap();
@@ -34969,6 +34979,8 @@ mod migrated_placement_digest_tests {
                     bodies: vec![copy_name.clone()],
                     combine: false,
                     placements: vec![Vec::new()],
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
                 },
                 Some("MirrorConsumer"),
             )

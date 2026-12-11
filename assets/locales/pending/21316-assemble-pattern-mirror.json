@@ -1,0 +1,74 @@
+{
+  "en": {
+    "cmd.component.mirror": "Mirror Components",
+    "cmd.component.pattern.circular": "Circular Component Pattern",
+    "cmd.component.pattern.rectangular": "Rectangular Component Pattern",
+    "help.component.mirror": "Places the selected components again as their mirror image across a plane, as the same part or an opposite-hand part. Use it for left and right brackets, or hinges on both sides of a door.",
+    "help.component.pattern.circular": "Places more of the selected components around an axis, for the count and angle you set. The copies are listed under the pattern in the Browser.",
+    "help.component.pattern.rectangular": "Places more of the selected components in one or two directions, with the count and spacing you set. The copies are listed under the pattern in the Browser."
+  },
+  "ar": {
+    "cmd.component.mirror": "عكس المكونات",
+    "cmd.component.pattern.circular": "نمط دائري للمكونات",
+    "cmd.component.pattern.rectangular": "نمط مستطيل للمكونات",
+    "help.component.mirror": "يضع المكونات المحددة مرة أخرى كصورتها المعكوسة عبر مستوى، كالقطعة نفسها أو كقطعة معاكسة اليد. استخدمه للدعامات اليسرى واليمنى، أو للمفصلات على جانبي الباب.",
+    "help.component.pattern.circular": "يضع المزيد من المكونات المحددة حول محور، بالعدد والزاوية اللذين تحددهما. تظهر النسخ تحت النمط في المستعرض.",
+    "help.component.pattern.rectangular": "يضع المزيد من المكونات المحددة في اتجاه واحد أو اتجاهين، بالعدد والتباعد اللذين تحددهما. تظهر النسخ تحت النمط في المستعرض."
+  },
+  "de": {
+    "cmd.component.mirror": "Komponenten spiegeln",
+    "cmd.component.pattern.circular": "Kreismuster von Komponenten",
+    "cmd.component.pattern.rectangular": "Rechteckmuster von Komponenten",
+    "help.component.mirror": "Platziert die gewählten Komponenten erneut als ihr Spiegelbild an einer Ebene, als dasselbe Teil oder als gegenhändiges Teil. Für linke und rechte Halter oder Scharniere auf beiden Seiten einer Tür.",
+    "help.component.pattern.circular": "Platziert weitere der gewählten Komponenten um eine Achse, mit der Anzahl und dem Winkel, die Sie festlegen. Die Kopien stehen im Browser unter dem Muster.",
+    "help.component.pattern.rectangular": "Platziert weitere der gewählten Komponenten in einer oder zwei Richtungen, mit der Anzahl und dem Abstand, die Sie festlegen. Die Kopien stehen im Browser unter dem Muster."
+  },
+  "he": {
+    "cmd.component.mirror": "שיקוף רכיבים",
+    "cmd.component.pattern.circular": "תבנית מעגלית של רכיבים",
+    "cmd.component.pattern.rectangular": "תבנית מלבנית של רכיבים",
+    "help.component.mirror": "מציב שוב את הרכיבים שנבחרו כתמונת המראה שלהם דרך מישור, כאותו חלק או כחלק הפוך. השתמשו בזה לתושבות שמאליות וימניות, או לצירים משני צידי דלת.",
+    "help.component.pattern.circular": "מציב עוד מהרכיבים שנבחרו סביב ציר, לפי המספר והזווית שתגדירו. העותקים מופיעים בדפדפן מתחת לתבנית.",
+    "help.component.pattern.rectangular": "מציב עוד מהרכיבים שנבחרו בכיוון אחד או בשני כיוונים, לפי המספר והמרווח שתגדירו. העותקים מופיעים בדפדפן מתחת לתבנית."
+  },
+  "ja": {
+    "cmd.component.mirror": "コンポーネントのミラー",
+    "cmd.component.pattern.circular": "コンポーネントの円形パターン",
+    "cmd.component.pattern.rectangular": "コンポーネントの矩形パターン",
+    "help.component.mirror": "選択したコンポーネントを平面に対する鏡像として、同じ部品または反対勝手の部品で再配置します。左右のブラケットや、ドアの両側のヒンジに使います。",
+    "help.component.pattern.circular": "選択したコンポーネントを、指定した数と角度で軸の周りにさらに配置します。コピーはブラウザーでパターンの下に表示されます。",
+    "help.component.pattern.rectangular": "選択したコンポーネントを、指定した数と間隔で1方向または2方向にさらに配置します。コピーはブラウザーでパターンの下に表示されます。"
+  },
+  "ko": {
+    "cmd.component.mirror": "구성요소 대칭",
+    "cmd.component.pattern.circular": "구성요소 원형 패턴",
+    "cmd.component.pattern.rectangular": "구성요소 직사각형 패턴",
+    "help.component.mirror": "선택한 구성요소를 평면 기준 대칭 이미지로 같은 부품 또는 반대쪽 부품으로 다시 배치합니다. 왼쪽과 오른쪽 브래킷, 또는 문 양쪽의 경첩에 사용합니다.",
+    "help.component.pattern.circular": "선택한 구성요소를 설정한 개수와 각도로 축 주위에 더 배치합니다. 복사본은 브라우저에서 패턴 아래에 표시됩니다.",
+    "help.component.pattern.rectangular": "선택한 구성요소를 설정한 개수와 간격으로 한 방향 또는 두 방향에 더 배치합니다. 복사본은 브라우저에서 패턴 아래에 표시됩니다."
+  },
+  "nl": {
+    "cmd.component.mirror": "Componenten spiegelen",
+    "cmd.component.pattern.circular": "Cirkelpatroon van componenten",
+    "cmd.component.pattern.rectangular": "Rechthoekig patroon van componenten",
+    "help.component.mirror": "Plaatst de gekozen componenten opnieuw als hun spiegelbeeld in een vlak, als hetzelfde onderdeel of als een gespiegeld onderdeel. Gebruik het voor linker en rechter beugels, of scharnieren aan beide kanten van een deur.",
+    "help.component.pattern.circular": "Plaatst meer van de gekozen componenten rond een as, met het aantal en de hoek die je instelt. De kopieën staan in de Browser onder het patroon.",
+    "help.component.pattern.rectangular": "Plaatst meer van de gekozen componenten in een of twee richtingen, met het aantal en de afstand die je instelt. De kopieën staan in de Browser onder het patroon."
+  },
+  "vi": {
+    "cmd.component.mirror": "Đối xứng thành phần",
+    "cmd.component.pattern.circular": "Mảng tròn thành phần",
+    "cmd.component.pattern.rectangular": "Mảng chữ nhật thành phần",
+    "help.component.mirror": "Đặt lại các thành phần đã chọn thành ảnh đối xứng của chúng qua một mặt phẳng, dưới dạng cùng chi tiết hoặc chi tiết đối xứng. Dùng cho giá đỡ trái và phải, hoặc bản lề ở hai bên cửa.",
+    "help.component.pattern.circular": "Đặt thêm các thành phần đã chọn quanh một trục, theo số lượng và góc bạn đặt. Các bản sao được liệt kê dưới mảng trong Trình duyệt.",
+    "help.component.pattern.rectangular": "Đặt thêm các thành phần đã chọn theo một hoặc hai hướng, theo số lượng và khoảng cách bạn đặt. Các bản sao được liệt kê dưới mảng trong Trình duyệt."
+  },
+  "zh": {
+    "cmd.component.mirror": "镜像零部件",
+    "cmd.component.pattern.circular": "零部件圆周阵列",
+    "cmd.component.pattern.rectangular": "零部件矩形阵列",
+    "help.component.mirror": "将所选零部件按平面镜像再次放置，可作为同一零件或相反手零件。用于左右支架，或门两侧的铰链。",
+    "help.component.pattern.circular": "按您设置的数量和角度，绕轴放置更多所选零部件。副本在浏览器中列于阵列下方。",
+    "help.component.pattern.rectangular": "按您设置的数量和间距，在一个或两个方向上放置更多所选零部件。副本在浏览器中列于阵列下方。"
+  }
+}

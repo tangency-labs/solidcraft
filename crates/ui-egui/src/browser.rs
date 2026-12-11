@@ -312,6 +312,15 @@ fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
     let placement_start_open = app.preferences.browser_components_open && rows_start_open(app);
     let mut rows = vec![("c0".to_string(), true)];
     rows.extend((1..path.len()).map(|depth| (occurrence_key(&path[..depth]), placement_start_open)));
+    // A pattern's or mirror's copy is under its row, in its component's Features folder (#21316).
+    for depth in 1..=path.len() {
+        let Some(feature) = listing_feature(app, path[depth - 1]) else { continue };
+        let above = &path[..depth - 1];
+        let scope = if above.is_empty() { "c0".to_string() } else { occurrence_key(above) };
+        let compact = app.preferences.history_in_browser;
+        rows.push((format!("{scope}/{}", if compact { "history" } else { "features" }), compact));
+        rows.push((copies_key(&scope, feature), false));
+    }
     open_found_rows(app, rows);
 }
 
@@ -2436,12 +2445,15 @@ fn component_rows_inner(
         folder_rows_at(app, rows, id, None, folder, d, acts, data);
     }
     if !render {
-        features::rows(app, rows, id, &[], d, acts);
+        features::rows(app, rows, id, &[], d, acts, cache);
         if let Some(menu) = crate::model_annotations::browser_rows(app, rows, id, d) {
             acts.menu = Some(menu);
         }
     }
     for path in &root.children {
+        if listed_under_feature(app, path) {
+            continue;
+        }
         occurrence_rows(app, rows, path, d, acts, cache);
     }
 }
@@ -2456,6 +2468,27 @@ fn occurrence_key(path: &[u64]) -> String {
         let _ = write!(key, "{id}");
     }
     key
+}
+
+/// The Pattern or Mirror of components whose row lists the placement `occurrence` (#21316): `None`
+/// for a placement listed with the others, as every one is while the feature rows are not shown
+/// (a search, the Render workspace, the Features folder hidden).
+pub(crate) fn listing_feature(app: &SolveApp, occurrence: u64) -> Option<u64> {
+    let shown = !app.tree.search.on()
+        && !crate::render_workspace::active(app)
+        && (app.preferences.history_in_browser || !app.preferences.browser_hide_features_folder);
+    let model = app.tree.model.as_ref().filter(|model| shown && model.matches(&app.session))?;
+    model.copy_feature.get(&occurrence).copied()
+}
+
+/// The key of the fold of feature `id`'s row, which shows its copies, in the rows of `scope`.
+fn copies_key(scope: &str, id: u64) -> String {
+    format!("{scope}/copies:{id}")
+}
+
+/// Whether the placement at `path` is listed under its feature's row, not with the others.
+fn listed_under_feature(app: &SolveApp, path: &[u64]) -> bool {
+    path.last().is_some_and(|id| listing_feature(app, *id).is_some())
 }
 
 /// Show a placement's row closed: a pasted (or moved) component arrives folded, whatever a row
@@ -2768,10 +2801,13 @@ fn occurrence_rows_inner(
         folder_rows_at(app, rows, placement.component, Some(path), folder, depth + 1, acts, data);
     }
     if !render {
-        features::rows(app, rows, placement.component, path, depth + 1, acts);
+        features::rows(app, rows, placement.component, path, depth + 1, acts, cache);
     }
     if path.len() < 64 {
         for child in &placement.children {
+            if listed_under_feature(app, child) {
+                continue;
+            }
             occurrence_rows(app, rows, child, depth + 1, acts, cache);
         }
     }

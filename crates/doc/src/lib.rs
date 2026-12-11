@@ -206,6 +206,7 @@ pub mod weld_tack;
 pub mod weld_tolerance;
 
 pub use assembly::BomType;
+pub use assembly::ComponentCopy;
 pub use assembly::ExpressedAt;
 pub use assembly::ExpressedMove;
 pub use assembly::ExpressedShift;
