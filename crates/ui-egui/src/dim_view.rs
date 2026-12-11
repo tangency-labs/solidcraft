@@ -1275,14 +1275,22 @@ fn open_editor(app: &mut SolveApp, id: Option<String>) -> bool {
     open_drawn_editor(app, d, false)
 }
 
-fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bool {
-    // A dimension a closed group holds changes only with Edit Group Contents.
-    let holder = app
-        .session
+/// The label of the closed group of the active sketch that holds the dimension `id`, if any.
+fn holding_group(app: &SolveApp, id: &str) -> Option<String> {
+    app.session
         .active_sketch
         .and_then(|s| app.session.doc.sketch(s).ok())
-        .and_then(|sk| sk.groups.iter().find(|b| b.held.contains(&d.id)).map(crate::sketch_group_tree::label));
-    if let Some(name) = holder {
+        .and_then(|sk| sk.groups.iter().find(|b| b.held.iter().any(|h| h == id)).map(crate::sketch_group_tree::label))
+}
+
+/// Whether a closed group holds the dimension `id`: it changes only with Edit Group Contents.
+fn held_by_closed_group(app: &SolveApp, id: &str) -> bool {
+    holding_group(app, id).is_some()
+}
+
+fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bool {
+    // A dimension a closed group holds changes only with Edit Group Contents.
+    if let Some(name) = holding_group(app, &d.id) {
         app.set_status(solidcraft_ui_text::format("ui.group_held_dimension", &[("name", &name)]), false);
         return true;
     }
@@ -1700,17 +1708,24 @@ fn linear_orientation(kind: &ConstraintKind) -> Option<&'static str> {
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
 pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, on_geometry: bool) -> bool {
-    // The values of the view pressed in (`view`), not of whichever view painted last.
+    // The values of the view pressed in (`view`), not of whichever view painted last: a view not
+    // drawn yet (its canvas just moved) has none to drag, rather than another window's.
     let pick = |d: &[Drawn]| {
         d.iter()
             .find(|x| x.text.expand(2.0).contains(press))
             .or_else(|| if on_geometry { None } else { d.iter().find(|x| x.segs.iter().any(|s| seg_dist(press, s[0], s[1]) <= HIT_PX)) })
             .cloned()
     };
-    let in_view = DRAWN_IN.with(|d| d.borrow().iter().find(|(r, _)| *r == view).map(|(_, list)| pick(list)));
-    let Some(d) = in_view.unwrap_or_else(|| DRAWN.with(|d| pick(&d.borrow()))) else {
+    let Some(d) = DRAWN_IN.with(|d| d.borrow().iter().find(|(r, _)| *r == view).and_then(|(_, list)| pick(list))) else {
         return false;
     };
+    // A dimension a closed group holds moves only with Edit Group Contents, as a click on it
+    // refuses to edit it.
+    if held_by_closed_group(app, &d.id) {
+        return false;
+    }
+    // Only the window pressed in moves or ends the drag: each window has its own button state.
+    own_value_drag(view.0);
     begin_drag(app, Dragged::Sketch(d.id), d.at, press_sketch);
     DRAG.with(|g| {
         if let Some(drag) = g.borrow_mut().as_mut() {
@@ -1881,14 +1896,14 @@ thread_local! {
     static VALUE_DRAG_OWNER: std::cell::Cell<Option<egui::ViewportId>> = const { std::cell::Cell::new(None) };
 }
 
-/// The Dimension tool's value drag just started in the window `viewport`: only that window's
-/// pointer moves or ends it, since each window has its own button state.
-pub(crate) fn own_value_drag(viewport: egui::ViewportId) {
+/// A value drag just started in the window `viewport` (with the Dimension tool or none): only
+/// that window's pointer moves or ends it, since each window has its own button state.
+fn own_value_drag(viewport: egui::ViewportId) {
     VALUE_DRAG_OWNER.set(Some(viewport));
 }
 
 /// Whether the window `viewport` may move or end the value drag under way: the one it started
-/// in, or any window for a drag started elsewhere (with no tool on).
+/// in, or any window for a drag that has no window (a scripted one).
 pub(crate) fn value_drag_owned_by(viewport: egui::ViewportId) -> bool {
     VALUE_DRAG_OWNER.get().is_none_or(|owner| owner == viewport)
 }
@@ -2139,7 +2154,8 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // Automatic placement (#29994): the dimension being placed takes the most readable spot
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
-        if is_draft && auto_place(app) {
+        // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
+        if is_draft && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             let others: Vec<([Pos2; 2], bool)> =
                 drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
             let covering = crate::shell::covered_rects(app);
@@ -3237,6 +3253,64 @@ mod tests {
         assert!(drag_start(&h.app, (first, canvas), Pos2::new(100.0, 100.0), Vec2::ZERO, false));
         assert_eq!(dragged(), Some(Dragged::Sketch("c1".into())), "the pressed window's value");
         drag_end();
+    }
+
+    /// #29997 review: a press in a view with nothing drawn yet (its canvas just moved, and the
+    /// drag runs before the new canvas is drawn) drags nothing, rather than a value another window
+    /// drew last; and a drag started with no tool on belongs to its window, as one started with
+    /// the Dimension tool does, so another window's released button does not end it. Before, the
+    /// first press dragged `c2`, the last window's value, and the second drag had no owner.
+    #[test]
+    fn a_value_drag_needs_its_own_views_values_and_belongs_to_its_window() {
+        let h = crate::scenario::Harness::new();
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let moved = Rect::from_min_size(Pos2::new(0.0, 40.0), egui::vec2(800.0, 560.0));
+        let (first, second) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("second window"));
+        let value = |id: &str| Drawn {
+            id: id.into(),
+            param: None,
+            driven: None,
+            text: Rect::from_center_size(Pos2::new(100.0, 100.0), egui::vec2(40.0, 16.0)),
+            segs: Vec::new(),
+            extension_segs: 0,
+            at: Vec2::ZERO,
+        };
+        set_drawn((first, canvas), vec![value("c1")]);
+        set_drawn((second, canvas), vec![value("c2")]);
+        assert!(!drag_start(&h.app, (first, moved), Pos2::new(100.0, 100.0), Vec2::ZERO, false), "a view not drawn yet");
+        assert_eq!(dragged(), None);
+        assert!(drag_start(&h.app, (second, canvas), Pos2::new(100.0, 100.0), Vec2::ZERO, false));
+        assert!(value_drag_owned_by(second) && !value_drag_owned_by(first), "the drag is the second window's");
+        drag_end();
+        assert!(value_drag_owned_by(first), "ended: no owner left");
+    }
+
+    /// #29997 review: a dimension a closed group holds is not dragged, as a click on it does not
+    /// edit it: it changes only with Edit Group Contents. Before, the press moved its value.
+    #[test]
+    fn a_value_held_by_a_closed_group_is_not_dragged() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [0, 20]], "closed": true})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities": ["l1"], "value": 40})).unwrap();
+        h.app.run("sketch.group.make", json!({"curves": ["l1", "l2", "l3", "l4"], "name": "Plate"})).unwrap();
+        let sketch = h.app.session.active_sketch.expect("the sketch is open");
+        let held = h.app.session.doc.sketch(sketch).unwrap().groups[0].held.clone();
+        let id = held.first().cloned().unwrap_or_else(|| panic!("the group holds the dimension: {held:?}"));
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let view = (egui::ViewportId::ROOT, canvas);
+        let drawn = Drawn {
+            id: id.clone(),
+            param: None,
+            driven: None,
+            text: Rect::from_center_size(Pos2::new(100.0, 100.0), egui::vec2(40.0, 16.0)),
+            segs: Vec::new(),
+            extension_segs: 0,
+            at: Vec2::ZERO,
+        };
+        set_drawn(view, vec![drawn]);
+        assert!(!drag_start(&h.app, view, Pos2::new(100.0, 100.0), Vec2::ZERO, false), "{id} is held by Plate");
+        assert_eq!(dragged(), None);
     }
 
     /// A view change mid-drag rebases from where the pointer has already moved a sketch value

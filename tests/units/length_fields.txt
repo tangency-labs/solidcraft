@@ -953,6 +953,7 @@ sketch.dimension .entities<DimensionEntities>[].edge Point3
 sketch.dimension .entities<DimensionEntities>[].face Point3
 sketch.dimension .entities<DimensionEntities>[].vertex Point3
 sketch.dimension .text_at Point2
+sketch.dimension .text_offset Point2
 sketch.dimension .value LengthExpr
 sketch.dimension_text .at Point2
 sketch.drag .from Point2

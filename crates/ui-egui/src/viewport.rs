@@ -12675,7 +12675,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let on_geometry =
             matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
         if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
-            crate::dim_view::own_value_drag(ui.ctx().viewport_id());
             // The release ends the drag: it must not also click (edit the value or start a
             // dimension where the value was let go).
             app.viewport.tool_click = false;

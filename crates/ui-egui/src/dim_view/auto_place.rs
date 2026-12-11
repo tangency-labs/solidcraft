@@ -183,10 +183,14 @@ fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, sc
         }
     }
     // Its extension lines may cross other extension lines, as the standards allow, but no
-    // dimension line.
+    // dimension line and no value (a dimension line stops short of its value, so a value can
+    // sit where no line of it is).
     for line in extensions {
         let pts = screen(line)?;
-        if pts.windows(2).any(|w| scene.lines.iter().any(|(s, extension)| !extension && segs_cross(w[0], w[1], s[0], s[1]))) {
+        if pts.windows(2).any(|w| {
+            scene.lines.iter().any(|(s, extension)| !extension && segs_cross(w[0], w[1], s[0], s[1]))
+                || scene.texts.iter().any(|r| seg_hits_rect(w[0], w[1], r.expand(size.y * 0.25)))
+        }) {
             return None;
         }
     }
@@ -337,6 +341,18 @@ mod tests {
         let crossing = [([Pos2::new(-50.0, 10.0), Pos2::new(150.0, 10.0)], true)];
         let scene = Scene { texts: &[], lines: &crossing, curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
         assert_eq!(pick(&scene, Vec2::new(0.0, 30.0)), Some(Vec2::new(0.0, 25.0)));
+    }
+
+    /// #29994 review: an extension line does not run through another dimension's value. A value
+    /// at (0, 12), over the new dimension's extension at x = 0 but clear of its usual spot and of
+    /// its dimension line, sends the value to the other side. Before, only dimension lines were
+    /// checked, and the usual spot above (0, 25) was taken with its extension through the value.
+    #[test]
+    fn an_extension_line_does_not_run_through_another_value() {
+        let value = [Rect::from_center_size(Pos2::new(0.0, 12.0), egui::vec2(20.0, 10.0))];
+        let scene = Scene { texts: &value, lines: &[], curves: &[], canvas: Rect::EVERYTHING, covered: &[] };
+        let spot = pick(&scene, Vec2::new(0.0, 30.0)).unwrap();
+        assert!(spot.y < 0.0, "an extension through the value: {spot:?}");
     }
 
     /// Inside what it measures only when every spot outside is blocked: a free spot a row out
