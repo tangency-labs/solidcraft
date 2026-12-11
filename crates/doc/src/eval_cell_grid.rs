@@ -4,7 +4,7 @@
 //! set of target bodies they meet, so a cell joins only the bodies it touches.
 
 use super::*;
-use solidcore_record::cell_grid::CellGridSpec;
+use solidcraft_feature_cell_grid::data::CellGridSpec;
 
 /// The most cells one grid cuts. The cut still takes time that grows faster than the cell count
 /// (release, i7-8809G, square cells through a 3 mm plate: 256 cells 6 s, 506 cells 22 s, 992 cells
@@ -14,7 +14,7 @@ use solidcore_record::cell_grid::CellGridSpec;
 /// kernel (#23997), so the time is the reason here; the cap stays under the old limit, so the
 /// refusal still names the count and the cap.
 pub const MAX_CUT_CELLS: usize = 1000;
-const _: () = assert!(MAX_CUT_CELLS < solidcore_record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
+const _: () = assert!(MAX_CUT_CELLS < solidcraft_kernel::api::record::brep::MAX_SHELLS, "one shell per cell, and under the count the refusal names");
 
 /// Past this many cells the cut takes noticeable time, and the feature says so.
 pub const SLOW_CUT_CELLS: usize = 100;
@@ -85,13 +85,9 @@ pub(crate) fn tools(
     if *mode == crate::CellGridMode::Raised && *through_all {
         return Err(DocError::Invalid("a raised cell grid stands `depth` high: give `depth`, not `through_all`".into()));
     }
-    let ss = constructor_profile_in_frame(
-        doc,
-        st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch} (it must come earlier in the timeline)")))?,
-        f,
-    )?;
+    let ss = constructor_profile_in_frame(doc, crate::eval::require_sketch(doc, st, sketch.0, "sketch")?, f)?;
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
-    let defaults = solidcraft_kernel::default_cell_grid();
+    let defaults = solidcraft_feature_cell_grid::route::default_cell_grid();
     let sides = match sides {
         Some(e) => {
             let n = val(vals, e, Kind::Unitless)?;
@@ -161,9 +157,9 @@ pub(crate) fn tools(
             None => 0.0,
         },
     };
-    let loops: Vec<solidcore_record::Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
+    let loops: Vec<cad_values::Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
     let plan = match cell_sketch {
-        None => solidcraft_kernel::plan_cell_grid(&loops, &spec),
+        None => solidcraft_feature_cell_grid::route::plan_cell_grid(&loops, &spec),
         Some(id) => {
             let origin = match (cell_origin_x, cell_origin_y) {
                 (Some(x), Some(y)) => Some(Vec2::new(val(vals, x, Kind::Length)?, val(vals, y, Kind::Length)?)),
@@ -174,10 +170,8 @@ pub(crate) fn tools(
                 Some(e) => val(vals, e, Kind::Length),
                 None => Err(DocError::Invalid(format!("a sketched cell needs `{what}`"))),
             };
-            let cell = solidcore_record::cell_grid::SketchCell {
-                profile: cell_profile(
-                    st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("cell sketch {id} (it must come earlier in the timeline)")))?,
-                )?,
+            let cell = solidcraft_feature_cell_grid::data::SketchCell {
+                profile: cell_profile(crate::eval::require_sketch(doc, st, id.0, "cell sketch")?)?,
                 origin,
                 pitch_x: need(pitch_x, "pitch_x")?,
                 pitch_y: need(pitch_y, "pitch_y")?,
@@ -191,7 +185,7 @@ pub(crate) fn tools(
                 },
                 flip: *flip,
             };
-            solidcraft_kernel::plan_sketch_cell_grid(&loops, &cell, &spec)
+            solidcraft_feature_cell_grid::route::plan_sketch_cell_grid(&loops, &cell, &spec)
         }
     }
     .map_err(refused)?;
@@ -232,7 +226,7 @@ pub(crate) fn tools(
     extrude_within_reach([lo, hi])?;
     let mut tools: Vec<Traced> = Vec::new();
     for cell in &plan.cells {
-        let pieces = solidcraft_kernel::cell_regions(cell).map_err(refused)?;
+        let pieces = solidcraft_feature_cell_grid::route::cell_regions(cell).map_err(refused)?;
         for region in &pieces {
             tools.extend(centered_extrude(&ss.plane, region, lo, hi, None, None, CapRoles::ByHeight, None)?);
         }
@@ -315,7 +309,7 @@ fn exact_reach(st: &ModelState, plane: &Plane, scope: &[String]) -> Result<f64> 
 /// coordinates. A sketch with no closed profile, several, or one with a hole is refused, naming
 /// the sketch. So is one bounded by an ellipse, a spline or a conic: the sketch draws those as
 /// polylines, and a cell is exact.
-pub fn cell_profile(ss: &SolvedSketch) -> Result<solidcore_record::Loop2> {
+pub fn cell_profile(ss: &SolvedSketch) -> Result<cad_values::Loop2> {
     let chosen = select_profiles(ss, &ProfileSel::All)
         .map_err(|e| DocError::Invalid(format!("the cell sketch `{}` holds no closed profile: {e}", ss.name)))?;
     refuse_free_form_cell(ss)?;

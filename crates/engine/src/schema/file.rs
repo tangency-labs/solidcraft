@@ -29,6 +29,17 @@ pub enum MeshQualityParam {
     Finest,
 }
 
+/// How a mesh export meshes the faces that lie on a plane (#24520).
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum FlatFacesParam {
+    /// As every curved face: points a set side apart, shaped to a smallest angle of 25 degrees.
+    Shaped,
+    /// From the face's boundary alone, as few triangles as it allows: a box is 12. Curved faces
+    /// are meshed as with `shaped`, and the mesh stays closed.
+    Compact,
+}
+
 /// What each 3MF object holds.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -99,11 +110,37 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportStepParams {
+    /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
+    #[serde(default)]
+    pub face_names: solidcraft_io::StepFaceNames,
     /// The file to write.
     pub path: String,
     /// The bodies to export, by name. Default: every body.
     #[serde(default)]
     pub bodies: Option<StringList>,
+    /// Add the design's provenance stamp to the header's FILE_DESCRIPTION, for
+    /// `file.verify_export`. Default: false, the header as before.
+    #[serde(default)]
+    pub stamp: Option<bool>,
+    /// Write the model annotations' datums, geometric tolerances and dimensions as AP242 semantic
+    /// PMI on the faces and edges they control (a flat export: an assembly needs `bodies`). What can't be written yet is
+    /// listed in the reply's `pmi.not_written`. Default: false, no PMI.
+    #[serde(default)]
+    pub pmi: Option<bool>,
+}
+
+/// What `file.export_step` with `pmi: true` wrote as semantic PMI.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct PmiWritten {
+    /// Datums written, each with its datum feature.
+    pub datums: usize,
+    /// Geometric tolerances written.
+    pub tolerances: usize,
+    /// Dimensions written, with their ± tolerances.
+    pub dimensions: usize,
+    /// Each datum, frame or dimension not written, with why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_written: Vec<String>,
 }
 
 /// Export bodies as an OBJ mesh file (`file.export_obj`), the colours of the bodies in a material
@@ -125,6 +162,10 @@ pub struct ExportMeshParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
 }
 
 /// Export bodies as a binary STL file (`file.export_stl`), whatever the path's extension.
@@ -145,6 +186,10 @@ pub struct ExportStlParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
     /// True writes each body with a print face (`body.print_face`) laid on it, as a slicer export
     /// lays it: turned so the face points down at Z = 0, its centre of mass over the origin. Each
     /// body is laid on its own, so several land on the origin together. Default: false, every body
@@ -189,6 +234,10 @@ pub struct Export3mfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// How the faces on a plane are meshed: shaped (as every curved face) or compact (from the
+    /// face's boundary alone; a box is 12 triangles). Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
     /// What each object in the file holds. Default: body.
     #[serde(default)]
     pub objects: Option<ObjectsParam>,
@@ -237,11 +286,115 @@ pub struct ExportUrdfParams {
     /// and its image, in one more `<visual>` of its part's link. Default: false.
     #[serde(default)]
     pub images: Option<bool>,
+    /// Read the designs linked components name and put their links, joints, motion links
+    /// (`<mimic>` with `mimic`), joint dynamics and physical overrides into the robot, each element
+    /// named behind its placement path (`Arm/Elbow`, written `Arm_Elbow`). False keeps every linked
+    /// component one welded link, as before. A design that cannot be read, links back to one being
+    /// expanded or is nested more than 8 levels deep stays welded, with its reason in `report`.
+    /// Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// The joint values the file is written at: `current` or `reference` (every joint at its zero,
+    /// moved into its limits). A URDF has no starting pose (its joints are at their zero), so both
+    /// give the same file; MJCF and SDF write their bodies and joints at it. Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
 }
 
-/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, an STL
-/// mesh for each body and, for each shown decal, its image and a textured COLLADA quad, which
-/// `model.sdf` names as the visual's mesh and its albedo map.
+/// The joint values a robot file is written at (`pose`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RobotPose {
+    /// The design as it is now.
+    Current,
+    /// Every joint at its zero, moved into its limits, motion links applied.
+    Reference,
+}
+
+/// What a robot export (URDF, MJCF, SDF with its kinematics) did with the design's joints and
+/// linked designs.
+#[derive(Debug, Default, Serialize, JsonSchema)]
+pub struct RobotExportReport {
+    /// The joints that came out of expanded linked designs (`expand_linked`).
+    pub expanded: Vec<ExpandedJointReport>,
+    /// The joints the file does not hold as joints, and why: one that closes a loop (MJCF holds
+    /// those it can as equality constraints), a relation with no joint of its own, a suppressed
+    /// one, one whose origins do not resolve.
+    pub skipped: Vec<SkippedJointReport>,
+    /// The components held as one welded block: a linked design that was not expanded (with the
+    /// reason), and a placement fixed where it is because no joint reaches it.
+    pub welded: Vec<WeldedComponentReport>,
+}
+
+/// A joint of an expanded linked design.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ExpandedJointReport {
+    /// The element's name in the file.
+    pub name: String,
+    /// The joint's own name in its design.
+    pub joint: String,
+    /// The placement path of the linked design it came from, `A/B` for a design linked in `B`
+    /// inside a design linked as `A`.
+    pub occurrence_path: String,
+    /// The joint's kind in the design: `revolute`, `slider`, `rigid`...
+    pub kind: String,
+}
+
+/// A joint a robot file leaves out or holds fixed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SkippedJointReport {
+    /// The joint's name in its design.
+    pub joint: String,
+    /// The placement path of the linked design it is in; empty for the design itself.
+    pub occurrence_path: String,
+    pub reason: String,
+}
+
+/// A component the file holds as one welded block.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldedComponentReport {
+    /// The component's name, or the link's.
+    pub component: String,
+    /// The placement path of the linked design it is in; empty for the design itself.
+    pub occurrence_path: String,
+    pub reason: String,
+}
+
+impl From<&solidcraft_io::urdf::RobotReport> for RobotExportReport {
+    fn from(r: &solidcraft_io::urdf::RobotReport) -> Self {
+        RobotExportReport {
+            expanded: r
+                .expanded
+                .iter()
+                .map(|j| ExpandedJointReport {
+                    name: j.name.clone(),
+                    joint: j.joint.clone(),
+                    occurrence_path: j.occurrence_path.clone(),
+                    kind: j.kind.clone(),
+                })
+                .collect(),
+            skipped: r
+                .skipped
+                .iter()
+                .map(|j| SkippedJointReport { joint: j.joint.clone(), occurrence_path: j.occurrence_path.clone(), reason: j.reason.clone() })
+                .collect(),
+            welded: r
+                .welded
+                .iter()
+                .map(|w| WeldedComponentReport {
+                    component: w.component.clone(),
+                    occurrence_path: w.occurrence_path.clone(),
+                    reason: w.reason.clone(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Export the design as a Gazebo model folder (docs/sdf.md): `model.config`, `model.sdf`, a
+/// `meshes/` folder with an STL mesh for each body and, for each shown decal, an OBJ quad with
+/// texture coordinates, and a `textures/` folder with each decal's image, which `model.sdf` names
+/// as the visual's mesh and its albedo map.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ExportSdfParams {
@@ -255,8 +408,13 @@ pub struct ExportSdfParams {
     /// Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
-    /// True names each file as `model://<name>/<file>`; false relative to `model.sdf`. Default:
-    /// false.
+    /// False writes `<gravity>false</gravity>` on every link, so Gazebo does not pull them down
+    /// (File > Export SDF Model asks, and leaves gravity off unless told otherwise). Default: true,
+    /// every link under gravity, as before.
+    #[serde(default)]
+    pub gravity: Option<bool>,
+    /// True names each file as `model://<name>/meshes/<file>` (or `textures/`); false relative to
+    /// `model.sdf`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
     /// The bodies to export, by name. Default: every body.
@@ -271,6 +429,23 @@ pub struct ExportSdfParams {
     #[serde(default, deserialize_with = "chord_mm")]
     #[schemars(schema_with = "chord_schema")]
     pub chord: Option<f64>,
+    /// Write every link and joint of the assembly (limits, dynamics) in `model.sdf`, instead of
+    /// the one link the bodies make, as File > Export SDF Model does: a link per placement, each
+    /// copy of a sub-assembly with joints of its own, one STL per component and each mesh or image
+    /// written once, each decal on every link of its component. Refused with `bodies`. With it
+    /// `static` defaults to false. Default: false, the one link, as before.
+    #[serde(default)]
+    pub kinematics: Option<bool>,
+    /// Read the designs linked components name and put their links, joints, joint dynamics and
+    /// physical overrides into the model (motion links are not written: SDFormat 1.9 has none).
+    /// Implies `kinematics`. Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// With `kinematics` or `expand_linked`: the joint values the links are written at, `current`
+    /// or `reference` (every joint at its zero, moved into its limits). A joint's limits are
+    /// written relative to that pose. Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
 }
 
 /// Export the whole assembly as a MuJoCo model (MJCF, docs/mjcf.md), with an STL mesh for each
@@ -280,13 +455,26 @@ pub struct ExportSdfParams {
 pub struct ExportMjcfParams {
     /// The `.xml` file to write; the meshes go in its folder.
     pub path: String,
+    /// Read the designs linked components name and put their bodies, joints, equality constraints
+    /// for motion links, joint dynamics and physical overrides into the model, each element named
+    /// behind its placement path. False keeps every linked component one welded body, as before.
+    /// Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// The joint values the model is written at (its bodies' places and each joint's `ref`):
+    /// `current`, or `reference` (every joint at its zero, moved into its limits, motion links
+    /// applied). Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
 }
 
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
 /// path's extension does. STL, OBJ and 3MF take `quality` or `chord` (and 3MF `objects`); URDF takes
 /// `mesh_prefix`, `effort`, `velocity`, `mimic`, `place_meshes`, `images`, `quality` and `chord` and, as MJCF does, exports the whole
 /// assembly; SDF takes `name`, `static`, `model_uris`, `quality` and `chord` and writes a model folder;
-/// design JSON the complete document.
+/// URDF, MJCF and SDF also take `expand_linked` (the linked designs' own links and joints) and
+/// `pose` (`current` or `reference`), and SDF `kinematics` (every link and joint instead of one
+/// link); with any of them the reply carries `report`; design JSON the complete document.
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = export_required)]
 pub struct ExportParams {
@@ -342,6 +530,11 @@ pub struct ExportParams {
     /// `file.export_stl` has it; refused for the other formats. Default: false. Not read for URDF.
     #[serde(default)]
     pub lay_on_print_faces: Option<bool>,
+    /// STL, 3MF and OBJ only: how the faces on a plane are meshed, shaped (as every curved
+    /// face) or compact (from the face's boundary alone; a box is 12 triangles); refused for the
+    /// other formats. Default: shaped.
+    #[serde(default)]
+    pub flat_faces: Option<FlatFacesParam>,
     /// URDF only: write motion links as `<mimic>`. Default: false, each joint free.
     #[serde(default)]
     pub mimic: Option<bool>,
@@ -389,13 +582,63 @@ pub struct ExportParams {
     /// SDF only: true for scenery Gazebo never moves, false gives the link its mass. Default: true.
     #[serde(default, rename = "static")]
     pub is_static: Option<bool>,
+    /// SDF only: false writes `<gravity>false</gravity>` on every link. Default: true.
+    #[serde(default)]
+    pub gravity: Option<bool>,
     /// SDF only: true names each file as `model://<name>/<file>`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
+    /// SDF only: write every link and joint of the assembly, not the one link the bodies make.
+    /// Default: false.
+    #[serde(default)]
+    pub kinematics: Option<bool>,
+    /// URDF, MJCF and SDF only: read the designs linked components name and put their links,
+    /// joints, motion links, joint dynamics and physical overrides into the robot, in place of one
+    /// welded block each (SDF: implies `kinematics`). Default: false.
+    #[serde(default)]
+    pub expand_linked: Option<bool>,
+    /// URDF, MJCF and SDF only: the joint values the file is written at, `current` or `reference`
+    /// (every joint at its zero, moved into its limits). Default: current.
+    #[serde(default)]
+    pub pose: Option<RobotPose>,
+    /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
+    /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
+    /// for the other formats.
+    #[serde(default)]
+    pub stamp: Option<bool>,
+}
+
+/// `expand_linked` and `pose` as the handler reads them, for the formats that take them: `null` is
+/// left out.
+fn robot_keys<E: serde::de::Error>(m: &Map<String, Value>) -> Result<(Option<bool>, Option<RobotPose>), E> {
+    let pose = match m.get("pose") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(v)) if v == "current" => Some(RobotPose::Current),
+        Some(Value::String(v)) if v == "reference" => Some(RobotPose::Reference),
+        Some(v) => return Err(refuse(format!("`pose` must be current or reference, not {v}"))),
+    };
+    let expand = match m.get("expand_linked") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(b)) => Some(*b),
+        Some(_) => return Err(refuse("`expand_linked` must be true or false")),
+    };
+    Ok((expand, pose))
 }
 
 fn export_required(schema: &mut Schema) {
     super::motion::require(schema, "path");
+}
+
+/// `stamp` as `file.export` reads it: STEP with SolidCraft's own writer only.
+pub(crate) fn step_stamp(value: Option<&Value>, format: Format, writer: Option<ExportWriter>) -> Result<Option<bool>, String> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(false)),
+        Some(Value::Bool(true)) if format == Format::Step && writer != Some(ExportWriter::Cadmpeg) => Ok(Some(true)),
+        Some(Value::Bool(true)) if format == Format::Step => Err("`stamp` is for SolidCraft's own STEP writer, not cadmpeg's".into()),
+        Some(Value::Bool(true)) => Err("`stamp` is for STEP here; a drawing's PDF, SVG and PNG take it in drawing.export".into()),
+        Some(_) => Err("`stamp` must be true or false".into()),
+    }
 }
 
 /// The handler's own message for a key, whole.
@@ -450,11 +693,11 @@ fn chord_value<E: serde::de::Error>(v: &Value) -> Result<Option<f64>, E> {
 }
 
 /// `chord` of a command whose contract derives its reading: `null` is left out.
-fn chord_mm<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+pub(super) fn chord_mm<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
     chord_value(&Value::deserialize(d)?)
 }
 
-fn chord_schema(_: &mut SchemaGenerator) -> Schema {
+pub(super) fn chord_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"type": ["number", "null"], "minimum": solidcraft_io::MIN_CHORD, "maximum": solidcraft_io::MAX_CHORD})
 }
 
@@ -502,6 +745,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             velocity: None,
             images: None,
             lay_on_print_faces: None,
+            flat_faces: None,
             hierarchy: None,
             solids: None,
             physics: None,
@@ -511,9 +755,14 @@ impl<'de> Deserialize<'de> for ExportParams {
             writer: None,
             name: None,
             is_static: None,
+            gravity: None,
             model_uris: None,
             mimic: None,
             place_meshes: None,
+            kinematics: None,
+            expand_linked: None,
+            pose: None,
+            stamp: None,
         };
         // The handler reads `path` first and refuses anything but a name it can write to; the
         // other keys are read only once it has one, and the format is known.
@@ -572,8 +821,10 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(_) => return Err(refuse("`exact_brep` must be true or false")),
         };
         out.writer = export_writer(m.get("writer"), format).map_err(refuse::<D::Error>)?;
+        out.stamp = step_stamp(m.get("stamp"), format, out.writer).map_err(refuse::<D::Error>)?;
         if format == Format::Mjcf {
-            // MJCF has no keys of its own; `quality` and `objects` are not read.
+            // MJCF reads the robot keys alone; `quality` and `objects` are not read.
+            (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
         }
         if format == Format::Urdf {
@@ -606,6 +857,7 @@ impl<'de> Deserialize<'de> for ExportParams {
                 Some(Value::Bool(b)) => Some(*b),
                 Some(_) => return Err(refuse::<D::Error>("`place_meshes` must be true or false")),
             };
+            (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
         }
         (out.quality, out.chord) = quality_or_chord::<D::Error>(&m)?;
@@ -613,7 +865,10 @@ impl<'de> Deserialize<'de> for ExportParams {
             // SDF reads its own keys and `quality`; `objects` and `lay_on_print_faces` are not read.
             out.name = text::<D::Error>(&m, "name")?;
             out.is_static = flag::<D::Error>(&m, "static")?;
+            out.gravity = flag::<D::Error>(&m, "gravity")?;
             out.model_uris = flag::<D::Error>(&m, "model_uris")?;
+            out.kinematics = flag::<D::Error>(&m, "kinematics")?;
+            (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
             return Ok(out);
         }
         // `mesh_prefix`, `effort`, `velocity` and SDF's keys are not read for the other formats.
@@ -638,6 +893,20 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(Value::Bool(true)) if matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged) => Some(true),
             Some(Value::Bool(true)) => return Err(refuse("`lay_on_print_faces` is for STL and 3MF: other formats are not printed")),
             Some(_) => return Err(refuse("`lay_on_print_faces` must be true or false")),
+        };
+        out.flat_faces = match m.get("flat_faces") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if v == "shaped" => Some(FlatFacesParam::Shaped),
+            Some(Value::String(v))
+                if v == "compact"
+                    && matches!(format, Format::StlBinary | Format::StlAscii | Format::ThreeMf | Format::ThreeMfTagged | Format::Obj) =>
+            {
+                Some(FlatFacesParam::Compact)
+            }
+            Some(Value::String(v)) if v == "compact" => {
+                return Err(refuse("`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+            }
+            Some(v) => return Err(refuse(format!("`flat_faces` must be shaped or compact, not {v}"))),
         };
         out.hierarchy = match m.get("hierarchy") {
             _ if format != Format::Glb => None,
@@ -675,6 +944,12 @@ pub struct ExportResult {
     /// as it lies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    /// STEP with `stamp: true`: the provenance stamp its header carries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<super::export_stamp::StampReport>,
+    /// STEP with `pmi: true`: the semantic PMI written and what was not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pmi: Option<PmiWritten>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -695,6 +970,11 @@ pub struct UrdfExportResult {
     pub joints: usize,
     /// What the export could not carry over as it is in the design.
     pub warnings: Vec<String>,
+    /// The joints that came out of expanded linked designs, the joints left out with their
+    /// reasons, and the components held as one welded block. Only when the call gave
+    /// `expand_linked` or `pose`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RobotExportReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -715,6 +995,11 @@ pub struct MjcfExportResult {
     pub equalities: usize,
     /// What the export could not carry over as it is in the design.
     pub warnings: Vec<String>,
+    /// The joints that came out of expanded linked designs, the joints left out with their
+    /// reasons (a loop MJCF holds as a constraint is not one), and the components held as one
+    /// welded block. Only when the call gave `expand_linked` or `pose`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RobotExportReport>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -739,6 +1024,17 @@ pub struct SdfExportResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+    /// With `kinematics` or `expand_linked`: how many links the model has (`bodies` counts those
+    /// with a mesh).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub links: Option<usize>,
+    /// With `kinematics` or `expand_linked`: how many joints the model has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub joints: Option<usize>,
+    /// With `kinematics` or `expand_linked`: the joints that came out of expanded linked designs,
+    /// the joints left out with their reasons, and the components held as one welded block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<RobotExportReport>,
 }
 
 /// A file path as the open command reads it: text that is not blank and shorter than 4096 bytes.
@@ -945,7 +1241,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             ],
             "description": "KiCad board only: the board substrate's colour, \"#rrggbb\" or [r, g, b] with values 0-255",
         },
-        "representation": {"type": "string", "description": "KiCad board only: mesh (the board as a mesh body). A B-rep board is not supported yet and is refused"},
+        "representation": {"type": "string", "description": "KiCad board only: brep (the default: the board as a solid whose faces and edges can be picked) or mesh (the board as a mesh body)"},
     }) else {
         return Map::new();
     };
@@ -1021,6 +1317,12 @@ pub struct OpenParams {
     /// Default: solidcraft.
     #[serde(default)]
     pub reader: Option<ReaderParam>,
+    /// For a STEP file (`.step`, `.stp`) read by SolidCraft's own reader: import only the body
+    /// occurrence with this zero-based index, in the reader's order. A body that cannot be read
+    /// keeps its index, and each placement of a repeated part has an index of its own. An index
+    /// past the last, or a file or reader that cannot select, is refused. Default: every body.
+    #[serde(default)]
+    pub body_index: Option<usize>,
     /// For an OpenUSD file only (refused for any other): what it brings in, `meshes` (its meshes
     /// as mesh bodies) or `exact` (its exact B-rep where it has one as B-rep bodies of an Import
     /// feature, its other meshes as mesh bodies). Default: meshes.
@@ -1031,7 +1333,8 @@ pub struct OpenParams {
     #[serde(default)]
     pub origin: Option<bool>,
     /// For a design: saving to its own file is refused (`file.save_as` keeps the changes
-    /// elsewhere). Default: false.
+    /// elsewhere); `read_only: true` sets a clean already-open tab read-only when reused, or opens
+    /// a separate tab if it has unsaved edits. Default: false.
     #[serde(default)]
     pub read_only: Option<bool>,
     /// For a design saved without the bodies of its linked designs (`file.save`'s
@@ -1052,8 +1355,14 @@ pub struct OpenParams {
     /// With `split_to_files`: replace an existing `.sc` at the same path. Default: false.
     #[serde(default)]
     pub overwrite: Option<bool>,
+    /// With `split_to_files`: keep each linked assembly's components (`structure: true`, the
+    /// default when splitting). False: each linked assembly is one component holding all its
+    /// bodies. Refused without `split_to_files`.
+    #[serde(default)]
+    pub structure: Option<bool>,
     /// For a STEP or IGES file: false recomputes the import without reading or writing the local
-    /// saved-model cache. Default: true.
+    /// saved-model cache. For a design whose file keeps no model this build takes: false rebuilds
+    /// it without reading or writing the model this build kept for it. Default: true.
     #[serde(default)]
     pub reuse_import: Option<bool>,
     /// For a design: verify its signature (if it has one) and report it. Default: false: the
@@ -1148,16 +1457,22 @@ pub struct OpenedDesign {
     /// version can't read is named here and kept by saving.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub newer_file: Option<NewerFileReport>,
-    /// With `newer_file`: its notice, then a line for each part this version didn't read. Also
-    /// what reading a linked design said, and, when a lock file left by an app that is gone
-    /// (its process ended, its process id now belongs to another program, or it was not
-    /// refreshed for three minutes) stood beside the design, a line saying so and whether it
-    /// was removed (it is left in place when the design opens read-only).
+    /// Notices about component link cycles, then with `newer_file` its notice and a line for each
+    /// part this version didn't read. Also what reading a linked design said, and, when a lock
+    /// file left by an app that is gone (its process ended, its process id now belongs to another
+    /// program, or it was not refreshed for three minutes) stood beside the design, a line saying
+    /// so and whether it was removed (it is left in place when the design opens read-only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warnings: Option<Vec<String>>,
+    /// The component dependency check's warning, also included in `warnings`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_warning: Option<String>,
     /// With `verify: true`, when the file carries a signature: what verification found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureReport>,
+    /// Only when a drawing file (`.scdwg`) was opened: the drawing, now open on the design it draws.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing_file: Option<crate::schema::drawing_file::OpenFileResult>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -1359,10 +1674,15 @@ pub struct OpenedFile {
     /// saved-model cache, false when the file was imported afresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub import_reused: Option<bool>,
-    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt; absent
-    /// when its solids came in as one Import feature.
+    /// A FreeCAD file only: `"features"` when its sketches and features were rebuilt;
+    /// `"sketches"` when its sketches came in beside its solids, or alone when it has none;
+    /// absent when its solids came in alone as one Import feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub history: Option<String>,
+    /// A FreeCAD file only, with `history`: the ids of the features the rebuild added (with
+    /// `sketches`, the sketches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features_added: Option<Vec<u64>>,
     /// A KiCad PCB opened from a project file: the board file that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board_path: Option<String>,
@@ -1544,7 +1864,3 @@ pub struct ImportCacheClearResult {
     /// Number of cached imports removed. Open designs and stand-up answers are retained.
     pub removed: usize,
 }
-
-#[cfg(test)]
-#[path = "file_tests.rs"]
-mod tests;

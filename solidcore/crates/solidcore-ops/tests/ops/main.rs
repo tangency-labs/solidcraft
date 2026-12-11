@@ -31,8 +31,12 @@ mod blend_hollow;
 mod blend_overflow_first;
 #[path = "../blend_room.rs"]
 mod blend_room;
+#[path = "../blend_seam_band.rs"]
+mod blend_seam_band;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
+#[path = "../centerline.rs"]
+mod centerline;
 #[path = "../check_cost.rs"]
 mod check_cost;
 #[path = "../classify_point_grazing_ray.rs"]
@@ -87,14 +91,14 @@ mod face_surface_eval;
 mod failure_code;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
-#[path = "../frame_trim.rs"]
-mod frame_trim;
 #[path = "../heal.rs"]
 mod heal;
 #[path = "../issue_22467_far_origin_fillet_boolean.rs"]
 mod issue_22467_far_origin_fillet_boolean;
 #[path = "../issue_22820_dome_boolean_regression.rs"]
 mod issue_22820_dome_boolean_regression;
+#[path = "../issue_27832_round_past_touching_ridge.rs"]
+mod issue_27832_round_past_touching_ridge;
 #[path = "../issue_2843_round_on_tangent_line.rs"]
 mod issue_2843_round_on_tangent_line;
 #[path = "../issue_2844_loft_rim.rs"]
@@ -129,8 +133,6 @@ mod pie_slices_off_centre_arc;
 mod plane_cv_edit;
 #[path = "../plane_match.rs"]
 mod plane_match;
-#[path = "../plate_contact.rs"]
-mod plate_contact;
 #[path = "../prism.rs"]
 mod prism;
 #[path = "../profile_hook.rs"]
@@ -141,6 +143,8 @@ mod proof_reuse;
 mod railed;
 #[path = "../rebuild_within.rs"]
 mod rebuild_within;
+#[path = "../rib_tip_rounds.rs"]
+mod rib_tip_rounds;
 #[path = "../round_ending_at_a_slight_bend.rs"]
 mod round_ending_at_a_slight_bend;
 #[path = "../round_on_noisy_cylinders.rs"]
@@ -159,16 +163,24 @@ mod stretch_cvs;
 mod sweep;
 #[path = "../sweep_upright.rs"]
 mod sweep_upright;
+#[path = "../swept_volume.rs"]
+mod swept_volume;
 #[path = "../tangent_chain.rs"]
 mod tangent_chain;
 #[path = "../tangent_rollover.rs"]
 mod tangent_rollover;
+#[path = "../trigger_matrix.rs"]
+mod trigger_matrix;
 #[path = "../trim.rs"]
 mod trim;
+#[path = "../tube_smb_round_trip.rs"]
+mod tube_smb_round_trip;
 #[path = "../turn_over.rs"]
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../wedge.rs"]
+mod wedge;
 
 /// Every `tests/*.rs` file is a module above or a test target of its own in `Cargo.toml`, and so
 /// is every `tests/<dir>/main.rs`. With `autotests = false` cargo builds no file it is not told

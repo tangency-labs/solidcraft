@@ -36,31 +36,75 @@ dependencies = [
 ]
 
 [[package]]
-name = "cadmpeg-core"
-version = "0.6.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5f5b7d2834b48bd9929f8428bd511ca5e03d331d36e5f4fbcf20e93fde8e3498"
+name = "cad-geom"
+version = "0.1.0"
 dependencies = [
- "flate2",
- "memchr",
- "roxmltree",
- "ruzstd",
+ "cad-mesh",
+ "cad-values",
  "serde",
- "serde_json",
+ "solidcore-numerics",
+]
+
+[[package]]
+name = "cad-mesh"
+version = "0.1.0"
+dependencies = [
+ "cad-values",
+ "serde",
+]
+
+[[package]]
+name = "cad-refusals"
+version = "0.1.0"
+dependencies = [
  "thiserror",
 ]
 
 [[package]]
-name = "cadmpeg-ir"
-version = "0.6.12"
+name = "cad-values"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "cadmpeg-core"
+version = "0.7.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f7ea9d8e4e61ef5a2d607d76eafd58f51813170090f89049d9ce0eedb733691"
+checksum = "6480d5baa4fe2dc7a4260c8f4fc1f7ff40e2a5b80dda3553e320e8cd6289ae18"
+dependencies = [
+ "cadmpeg-derive",
+ "flate2",
+ "memchr",
+ "roxmltree",
+ "ruzstd",
+ "self_cell",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "xmlparser",
+]
+
+[[package]]
+name = "cadmpeg-derive"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eecc62ce97137aee3b4435f3b8000d50f0085be8d9b79b51db339899047e847a"
+
+[[package]]
+name = "cadmpeg-ir"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f40f2953a817fe56ec2a6bf2fcba43343bbd8d8f83db18ce4412182def1706a0"
 dependencies = [
  "base64",
  "cadmpeg-core",
+ "cadmpeg-derive",
  "libm",
+ "memchr",
  "serde",
- "serde-value",
  "serde_json",
  "sha2",
  "thiserror",
@@ -190,9 +234,7 @@ dependencies = [
  "solidcore",
  "solidcore-record",
  "solidcore-ssi",
- "ssi",
- "step-export",
- "toml",
+ "solidcore-step-export",
 ]
 
 [[package]]
@@ -207,28 +249,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "hashbrown"
-version = "0.17.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
-
-[[package]]
 name = "hybrid-array"
 version = "0.4.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "27f864f10dfb56725ce5ce5472bc52252c8f93a4ab86327122cebf62c5f59a17"
 dependencies = [
  "typenum",
-]
-
-[[package]]
-name = "indexmap"
-version = "2.14.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc4e190f5d26ca7051642629da2c52fc03bde85a03197c99408dcd291734c855"
-dependencies = [
- "equivalent",
- "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -272,22 +298,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "nurbs-grid-mesh"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
-name = "ordered-float"
-version = "2.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68f19d67e5a2795c94e73e0bb1cc1a7edeb2e28efd39e2e1c9b7a40c1108b11c"
-dependencies = [
- "num-traits",
 ]
 
 [[package]]
@@ -353,39 +363,35 @@ dependencies = [
 ]
 
 [[package]]
-name = "serde"
-version = "1.0.229"
+name = "self_cell"
+version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
+checksum = "2ab42ca02749e120097e328d91d415325bdf43b1c72c4c8badf37375fe40a813"
+
+[[package]]
+name = "serde"
+version = "1.0.230"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
 ]
 
 [[package]]
-name = "serde-value"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3a1a3341211875ef120e117ea7fd5228530ae7e7036a779fdc9117be6b3282c"
-dependencies = [
- "ordered-float",
- "serde",
-]
-
-[[package]]
 name = "serde_core"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "67dca2c9c51e58a4791a4b1ed58308b39c64224d349a935ab5039aa360942a48"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.229"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7a5d71263a5a7d47b41f6b3f06ba276f10cc18b0931f1799f710578e2309348"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -394,24 +400,15 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "serde_spanned"
-version = "0.6.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bf41e0cfaf7226dca15e8197172c295a782857fcb97fad1808a166870dee75a3"
-dependencies = [
- "serde",
 ]
 
 [[package]]
@@ -443,8 +440,27 @@ version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
- "spade",
- "thiserror",
+ "solidcore-blend",
+ "solidcore-deform",
+ "solidcore-develop",
+ "solidcore-forms",
+ "solidcore-hlr",
+ "solidcore-kernel",
+ "solidcore-local",
+ "solidcore-meshfit",
+ "solidcore-numerics",
+ "solidcore-offset",
+ "solidcore-sweep",
+ "solidcore-threads",
+]
+
+[[package]]
+name = "solidcore-blend"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-kernel",
+ "solidcore-sweep",
 ]
 
 [[package]]
@@ -471,14 +487,105 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-deform"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-develop"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-failure"
+version = "0.1.0"
+
+[[package]]
+name = "solidcore-forms"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "cad-values",
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-hlr"
+version = "1.0.1"
+dependencies = [
+ "serde",
+ "solidcore-kernel",
+ "thiserror",
+]
+
+[[package]]
+name = "solidcore-kernel"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "cad-refusals",
+ "rayon",
+ "serde",
+ "serde_json",
+ "solidcore-failure",
+ "solidcore-nurbs",
+ "spade",
+ "thiserror",
+]
+
+[[package]]
+name = "solidcore-local"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
+name = "solidcore-meshfit"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+ "spade",
+]
+
+[[package]]
+name = "solidcore-numerics"
+version = "0.1.0"
+
+[[package]]
+name = "solidcore-nurbs"
+version = "0.1.0"
+dependencies = [
+ "solidcore-numerics",
+]
+
+[[package]]
+name = "solidcore-offset"
+version = "1.0.1"
+dependencies = [
+ "serde_json",
+ "solidcore-blend",
+ "solidcore-kernel",
+ "solidcore-sweep",
+]
+
+[[package]]
 name = "solidcore-ops"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-refusals",
  "flate2",
  "serde",
  "serde_json",
  "solidcore",
  "solidcore-convert",
+ "solidcore-failure",
+ "solidcore-nurbs",
  "solidcore-record",
 ]
 
@@ -486,6 +593,7 @@ dependencies = [
 name = "solidcore-record"
 version = "0.1.0"
 dependencies = [
+ "cad-values",
  "flate2",
  "serde",
  "serde_json",
@@ -497,7 +605,6 @@ name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
  "solidcore",
- "ssi",
 ]
 
 [[package]]
@@ -511,9 +618,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-step-export"
+version = "0.1.0"
+dependencies = [
+ "solidcore",
+ "solidcore-record",
+]
+
+[[package]]
+name = "solidcore-sweep"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
 name = "solidcore-tess"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-mesh",
  "flate2",
  "rayon",
  "serde",
@@ -527,30 +651,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-threads"
+version = "1.0.1"
+dependencies = [
+ "solidcore-kernel",
+]
+
+[[package]]
 name = "spade"
 version = "2.15.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9699399fd9349b00b184f5635b074f9ec93afffef30c853f8c875b32c0f8c7fa"
 dependencies = [
- "hashbrown 0.16.1",
+ "hashbrown",
  "num-traits",
  "robust",
  "smallvec",
-]
-
-[[package]]
-name = "ssi"
-version = "0.1.0"
-dependencies = [
- "solidcore",
-]
-
-[[package]]
-name = "step-export"
-version = "0.1.0"
-dependencies = [
- "solidcore",
- "solidcore-record",
 ]
 
 [[package]]
@@ -585,47 +701,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "toml"
-version = "0.8.23"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc1beb996b9d83529a9e75c17a1686767d148d70663143c7854d8b4a09ced362"
-dependencies = [
- "serde",
- "serde_spanned",
- "toml_datetime",
- "toml_edit",
-]
-
-[[package]]
-name = "toml_datetime"
-version = "0.6.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22cddaf88f4fbc13c51aebbf5f8eceb5c7c5a9da2ac40a13519eb5b0a0e8f11c"
-dependencies = [
- "serde",
-]
-
-[[package]]
-name = "toml_edit"
-version = "0.22.27"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41fe8c660ae4257887cf66394862d21dbca4a6ddd26f04a3560410406a2f819a"
-dependencies = [
- "indexmap",
- "serde",
- "serde_spanned",
- "toml_datetime",
- "toml_write",
- "winnow",
-]
-
-[[package]]
-name = "toml_write"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d99f8c9a7727884afe522e9bd5edbfc91a3312b36a77b5fb8926e4c31a41801"
-
-[[package]]
 name = "twox-hash"
 version = "2.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -644,17 +719,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
-name = "winnow"
-version = "0.7.15"
+name = "xmlparser"
+version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df79d97927682d2fd8adb29682d1140b343be4ac0f08fd68b7765d9c059d3945"
-dependencies = [
- "memchr",
-]
+checksum = "66fee0b777b0f5ac1c69bb06d361268faafa61cd4682ae064a171c16c433e9e4"
 
 [[package]]
 name = "xtask"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "zlib-rs"

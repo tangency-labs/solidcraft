@@ -3,11 +3,11 @@
 //! record (`solidcraft_kernel::brep_record`, in the body's own face, edge and vertex order) each
 //! edge's corners and the NURBS nets, the naming every name.
 
-use solidcore_record::Vec3;
-use solidcore_record::brep::{Brep, Curve as RecordCurve, Surface as RecordSurface};
+use cad_values::Vec3;
 use solidcraft_doc::{Document, ModelBody};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::FaceSurface;
+use solidcraft_kernel::api::record::brep::{Brep, Curve as RecordCurve, Surface as RecordSurface};
 
 use super::Budget;
 use crate::error::{Error, Result};
@@ -175,10 +175,11 @@ pub(crate) fn body(doc: &Document, b: &ModelBody, tolerance: Tolerance, mass: bo
     })
 }
 
-/// The material assigned to a body (by its definition's name, so every placement of a
-/// component's body has it), as the library or the design spells it.
+/// The material assigned to a body (or inherited from its copy-lineage seed), by its
+/// definition's name so every placement of a component's body has it, as the library or
+/// the design spells it.
 fn assigned_material(doc: &Document, b: &ModelBody) -> Option<String> {
-    let assigned = doc.materials.get(b.definition_name()).or_else(|| doc.materials.get(&b.name))?;
+    let assigned = doc.resolved_body_material(b.definition_name()).or_else(|| doc.resolved_body_material(&b.name))?;
     doc.material_name(assigned)
 }
 

@@ -439,7 +439,7 @@ fn boolean_sources_name_no_smlib_symbol_in_a_string() {
     }
     let mut found = Vec::new();
     visit(
-        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/boolean"),
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../solidcore-kernel/src/boolean"),
         &mut found,
     );
     assert!(found.is_empty(), "{found:#?}");
@@ -1115,6 +1115,66 @@ fn a_circle_passing_near_a_spheres_poles_gets_a_trim_curve_on_the_circle() {
         }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// tangency-labs/solidcraft#30139: a sphere of radius 37999.99998 less the torus about z
+/// with radii 30000 and 8000, both at the origin. The torus's outer equator, at 38000,
+/// comes 2e-5 out through the sphere all round. Dropping the torus's meridian seam onto the
+/// sphere, the drop folds back where the seam runs within 3 degrees of the sphere's normal;
+/// past it `span_proved_off` failed every span under the accuracy test's 1/8000 floor and
+/// the walk crept on 4e-9 of the curve a span: hours, ended only by a cancel (32 s and
+/// still walking at 4e5 polls). A trace now adds at most as many spans under the floor as
+/// the floor's own count, within about 1e5 polls, and gives up with an error no fallback
+/// skips: the difference is refused with the drop's own stop, never built without the
+/// curve. A gap of 5e-5 still builds, to the sphere less the torus (the torus's sliver
+/// outside the sphere, about 14 mm^3, is far under the volume tolerance).
+#[test]
+fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
+    use solidcore::error::SolidError;
+    use solidcore::kernel::CancelToken;
+    const POLLS: u64 = 400_000;
+    for (radius, builds) in [(37_999.999_98, false), (37_999.999_95, true)] {
+        let mut k = Kernel::default();
+        let token = CancelToken::after_polls(POLLS);
+        k.set_cancel_token(token.clone());
+        let a = api::create_sphere(&mut k, Point3::new(0.0, 0.0, 0.0), radius).unwrap();
+        let b = api::create_torus(&mut k, Point3::new(0.0, 0.0, 0.0), 30_000.0, 8_000.0).unwrap();
+        let result = boolean_difference(&mut k, a, b);
+        let polls = token.polls();
+        assert!(
+            !matches!(result, Err(SolidError::Cancelled { .. })),
+            "radius {radius}: still running after {polls:?} polls"
+        );
+        let mut brep = match result {
+            Ok(brep) => brep,
+            Err(e) => {
+                assert!(!builds, "radius {radius}: {e}");
+                assert!(
+                    e.root_cause().is_drop_work_limit(),
+                    "radius {radius}: refused for another cause than the drop's stop: {e}"
+                );
+                continue;
+            }
+        };
+        assert!(
+            solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap(),
+            "radius {radius}: not a closed manifold solid"
+        );
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let v = brep_volume(&k, &mut brep, 1e-7, &attrs).unwrap();
+        let want = 4.0 / 3.0 * PI * det::powi(radius, 3)
+            - 2.0 * PI * PI * 30_000.0 * det::powi(8_000.0_f64, 2);
+        let rel = (v - want).abs() / want;
+        assert!(
+            rel <= VOLUME_REL_TOL,
+            "radius {radius}: volume {v} vs {want} (rel {rel:.2e})"
+        );
+    }
 }
 
 /// `ub175` of the golden unit `boolean.api_brep`: a sphere of radius 6.8e-4 and a box whose
@@ -1995,6 +2055,63 @@ fn unit_sphere_and_box(
     };
     let v = brep_volume(&k, &mut brep, accuracy, &attrs).map_err(|e| e.to_string())?;
     Ok((k, brep, v))
+}
+
+#[test]
+fn a_thin_face_beside_a_spheres_seam_reports_a_near_miss() {
+    use solidcore::topology::{brep::p1, edge, face, vertex};
+
+    let mut k = Kernel::default();
+    let sphere = api::create_sphere(&mut k, Point3::ZERO, 1.0).unwrap();
+    let mut cutter = api::create_box(&mut k, Point3::new(-2.0, -2.0, -0.5), 4.0, 2.0, 1.0).unwrap();
+    // The cutting plane meets the seam at z = -0.5 and moves about 15 nm
+    // away over the height of the 1 mm cutter.
+    let tilt = 1.5e-5;
+    api_rotate(
+        &mut k,
+        Some(TransformObject::Brep(&mut cutter)),
+        Point3::new(0.0, 0.0, -0.5),
+        Vec3::X,
+        tilt * 180.0 / PI,
+    )
+    .unwrap();
+    let mut brep = boolean_difference(&mut k, sphere, cutter).unwrap();
+
+    // The thin strip must still be present: its two edges bound a common
+    // face and share a vertex, but the cut edge's midpoint is off the seam.
+    let edges = p1::edges(&brep, None).unwrap();
+    let (cut, seam_gap) = edges
+        .iter()
+        .copied()
+        .find_map(|id| {
+            let record = brep.edge(id).unwrap();
+            let curve = record.curve.as_ref()?;
+            let mid = curve.evaluate_point(&k, record.interval.mid()).unwrap();
+            (mid.x > 0.5 && (5e-6..1e-5).contains(&-mid.y)).then_some((id, -mid.y))
+        })
+        .expect("a cut edge about half the cutter's tilt away from the seam");
+    let cut_faces = edge::faces(&brep, cut, None).unwrap();
+    let cut_vertices = brep.edge(cut).unwrap().vertices;
+    assert!(edges.into_iter().any(|id| {
+        vertex::is_seam_edge(&brep, id).unwrap()
+            && brep.edge(id).unwrap().vertices.iter().any(|&v| {
+                cut_vertices.contains(&v) && seam_gap <= vertex::tolerance(&brep, v).unwrap()
+            })
+            && edge::faces(&brep, id, None)
+                .unwrap()
+                .iter()
+                .any(|f| cut_faces.contains(f))
+    }));
+
+    let check = check_brep(&mut k, &mut brep, CheckLevel::Level2).unwrap();
+    assert_eq!(check.failure_count(), 1, "{:?}", check.lines());
+    assert!(
+        check
+            .failures()
+            .any(|report| { report.reporting_type == face::p2::TYPE && report.test_index == 36 }),
+        "{:?}",
+        check.lines()
+    );
 }
 
 /// A unit sphere and a box whose face y = -delta runs parallel to the sphere's seam (the
@@ -3305,4 +3422,56 @@ fn solids_touching_along_a_line_boolean_exactly_with_or_without_a_naming_scheme(
         }
     }
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+// ---- a bore recut coaxially at its own radius ------------------------------------------
+
+/// A body written as a binary `.smb` file.
+fn read_smb(k: &mut Kernel, bytes: &[u8]) -> Brep {
+    use solidcore::topology::api_files::read_brep_from_file;
+    use solidcore::topology::brep::p10::TopologyEnv;
+    use solidcore::topology::topology::NotifyRecords;
+    let fresh = Brep::new();
+    let mut store = AttributeStore::new();
+    let mut records = NotifyRecords::new();
+    let key_of = |e| fresh.owner_identity(e);
+    let mut env = TopologyEnv {
+        all_attributes: &[],
+        attributes: &mut store,
+        key_of: &key_of,
+        records: &mut records,
+        next_key: 1 << 50,
+    };
+    let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+    b.refresh_cached_topology();
+    b
+}
+
+/// tangency-labs/solidcore#3655: a 4.5 x 4.5 x 14 block SolidCraft cut from the part of
+/// `CADGenBench` task 224 (imported from STEP; `data/issue_3655_bore_block.smb`) around a bore
+/// of radius 1.678160479919 along z about (8.684480280249, 8.747533987762), cut by a cylinder
+/// of that radius on the bore's own axis, 17 high from z = 0, as SolidCraft hands it to the
+/// boolean (`data/issue_3655_recut_cylinder.smb`, its seam 35 degrees round from the bore's).
+/// The bore ends below on a B-spline face along an imported intersection edge that stands up
+/// to 1.6 micron off the bore's cylinder. The coincident pair of the bore and the tool copied
+/// that edge onto the tool's face, and the B-spline face's curve with the tool ran along it
+/// 1.7 micron away and made a second edge there: "another entity is already related to the
+/// other one". The tool and the bore are one cylinder by their definitions, so that curve is
+/// the edge and is dropped. The part holds no material within the bore's radius over the
+/// tool's height (the bore above, open space below), so the cut removes nothing: the block
+/// keeps its volume.
+#[test]
+fn a_bore_recut_coaxially_at_its_own_radius_keeps_the_block() {
+    let mut k = rig_kernel();
+    let mut block = read_smb(&mut k, include_bytes!("data/issue_3655_bore_block.smb"));
+    let tool = read_smb(&mut k, include_bytes!("data/issue_3655_recut_cylinder.smb"));
+    let want = volume_of(&k, &mut block);
+    let mut cut = boolean_difference(&mut k, block, tool).unwrap();
+    let check = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
+    assert!(check.is_valid(), "Level2 {:?}", check.lines());
+    let got = volume_of(&k, &mut cut);
+    assert!(
+        (got - want).abs() <= VOLUME_REL_TOL * want,
+        "volume {got} vs {want}"
+    );
 }

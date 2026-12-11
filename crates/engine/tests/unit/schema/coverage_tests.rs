@@ -1,0 +1,239 @@
+//! New commands come with schemas: every command has a contract (its input schema) and an
+//! output schema, apart from `planned!` placeholders and the commands listed in
+//! `unconverted.txt`. That list holds the commands that predate the rule; it only shrinks.
+
+use std::collections::BTreeSet;
+
+use serde_json::Value;
+use solidcraft_derive::json;
+
+use crate::cmd::command_specs;
+use crate::schema::ParamCheck;
+use crate::schema::check::MAX_KEYS;
+
+/// Whether a command without schemas fails the test. Off for now: the test warns instead. The
+/// owner will flip this to `true` when the PR backlog is down. `SOLIDCRAFT_SCHEMA_RULE_STRICT=1`
+/// turns it on for one run.
+const SCHEMA_RULE_STRICT: bool = false;
+
+const UNCONVERTED: &str = include_str!("../../../src/schema/unconverted.txt");
+
+/// The ids in `unconverted.txt`, in file order (`#` lines are comments).
+fn unconverted() -> Vec<&'static str> {
+    UNCONVERTED.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')).collect()
+}
+
+#[test]
+fn every_command_has_input_and_output_schemas() {
+    let listed: BTreeSet<&str> = unconverted().into_iter().collect();
+    let mut problems = Vec::new();
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        let has = (c.contract.is_some(), c.output.is_some());
+        let listed = listed.contains(c.id);
+        if c.planned.is_some() {
+            if listed {
+                problems.push(format!("`{}` is a planned! placeholder, which needs no line in unconverted.txt", c.id));
+            }
+            continue;
+        }
+        match (has, listed) {
+            ((true, true), true) => problems.push(format!("`{}` has its schemas now: remove its line from unconverted.txt", c.id)),
+            ((true, true), false) | (_, true) => {}
+            ((input, output), false) => missing.push(format!(
+                "`{}` has no {} schema. Every new command needs a contract (`.contract(…)`, run through `checked!`) \
+                 and an output type (`.output(…)`): see docs/book/src/dev/schemas.md",
+                c.id,
+                match (input, output) {
+                    (true, _) => "output",
+                    (false, true) => "input",
+                    (false, false) => "input or output",
+                }
+            )),
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    if !missing.is_empty() {
+        let strict = SCHEMA_RULE_STRICT || std::env::var_os("SOLIDCRAFT_SCHEMA_RULE_STRICT").is_some_and(|v| v != "0");
+        let report = format!(
+            "{} command(s) lack an input or output schema. This is a warning for now; it will become required:\n{}",
+            missing.len(),
+            missing.join("\n")
+        );
+        assert!(!strict, "{report}");
+        eprintln!("warning: {report}");
+        // A GitHub Actions annotation, so the warning shows on the CI run page too.
+        println!("::warning title=Commands without schemas::{}", missing.len());
+    }
+}
+
+/// A contract that is published but not checked would describe calls nobody refuses: every
+/// command with a contract runs through `checked!` with its own id, which checks the contract
+/// that id publishes. Calls `run` itself (not `Session::execute`, which first asks `enabled`)
+/// in strict with an unknown key, which must be refused under the command's own id before the
+/// handler sees it.
+#[test]
+fn every_contract_is_checked_in_front_of_its_handler() {
+    const PROBE: &str = "not_a_key_of_any_command";
+    for c in command_specs() {
+        let Some(contract) = c.contract else { continue };
+        // The check reads at most `MAX_KEYS` keys of a call, so a contract can't take more.
+        let keys = contract.allowed_keys().len();
+        assert!(keys <= MAX_KEYS, "`{}` takes {keys} keys; a call may have at most {MAX_KEYS}, so no call could use them all", c.id);
+        let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+        let run = c.run;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut s, &json!({PROBE: 1}))));
+        let fix = format!("give its CommandSpec `crate::checked!(\"{}\", <its handler>)`", c.id);
+        let error = match result {
+            Ok(Err(e)) => e.to_string(),
+            Ok(Ok(v)) => panic!("`{}` ran with an unknown key in strict ({v}): {fix}", c.id),
+            Err(_) => panic!("`{}` panicked on an unknown key in strict: {fix}", c.id),
+        };
+        let expected = format!("invalid parameters for `{}`: unknown key `{PROBE}`", c.id);
+        assert!(error.starts_with(&expected), "`{}` should refuse with \"{expected}\", not \"{error}\": {fix}", c.id);
+    }
+}
+
+#[test]
+fn the_unconverted_list_is_sorted_and_names_real_commands() {
+    let ids = unconverted();
+    for pair in ids.windows(2) {
+        assert!(pair[0] < pair[1], "unconverted.txt must be sorted, each id once: `{}` comes before `{}`", pair[0], pair[1]);
+    }
+    let registered: BTreeSet<&str> = command_specs().iter().map(|c| c.id).collect();
+    let stale: Vec<&str> = ids.into_iter().filter(|id| !registered.contains(id)).collect();
+    assert!(stale.is_empty(), "unconverted.txt names commands that don't exist (remove their lines): {stale:?}");
+}
+
+/// Tool clients check calls against the published schemas with JavaScript's regular
+/// expressions (ECMA-262), which have no inline flags such as `(?i)`: a pattern with one fails to
+/// compile there, and a client can reject the whole schema. Case is spelled with classes
+/// (`[Xx]`) instead.
+#[test]
+fn no_published_pattern_uses_an_inline_flag() {
+    fn patterns(v: &serde_json::Value, out: &mut Vec<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, x) in m {
+                    match (k.as_str(), x) {
+                        ("pattern", serde_json::Value::String(p)) => out.push(p.clone()),
+                        _ => patterns(x, out),
+                    }
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| patterns(x, out)),
+            _ => {}
+        }
+    }
+    let mut bad = Vec::new();
+    for c in command_specs() {
+        let Some(contract) = c.contract else { continue };
+        let mut found = Vec::new();
+        patterns(&contract.input_schema().to_value(), &mut found);
+        // `(?:`, `(?=`, `(?!` and `(?<` are JavaScript groups too; a letter after `(?` is a flag.
+        let flagged = |p: &str| p.match_indices("(?").any(|(i, _)| p[i + 2..].starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '-'));
+        bad.extend(found.into_iter().filter(|p| flagged(p)).map(|p| format!("`{}`: {p}", c.id)));
+    }
+    assert!(bad.is_empty(), "patterns JavaScript can't compile:\n{}", bad.join("\n"));
+}
+
+/// The opening of the note `created_doc!()` (crates/engine/src/cmd/mod.rs) adds to a command's
+/// parameter text.
+const CREATED_PROMISE: &str = "Returns created: {points, curves, constraints, dimensions}";
+
+/// A command that documents `created` must describe it in its output schema: `Session::with_created`
+/// puts the key in every sketch command's reply, so a caller that plans its next command from the
+/// published schema would not find the ids the parameter text promises it (#15372). The reply and
+/// its schema come from one type, so the field to add is the one the drawing commands' result types
+/// already have: `created: Option<Created>`, `#[serde(default, skip_serializing_if = "Option::is_none")]`.
+/// A command with no output schema is left to `every_command_has_input_and_output_schemas`.
+#[test]
+fn a_command_that_promises_created_describes_it() {
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        if !c.params.contains(CREATED_PROMISE) {
+            continue;
+        }
+        let Some(output) = c.output else { continue };
+        if !describes_property(&output().to_value(), "created", 0) {
+            missing.push(c.id);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} command(s) document `created` in their parameter text but publish an output schema without it: {}",
+        missing.len(),
+        missing.join(", ")
+    );
+}
+
+/// `Session::with_created` puts `created` in the reply of every `sketch.*` command that works in a
+/// sketch, whether or not its parameter text says so: `sketch.constraint.horizontal` gives the new
+/// constraint's id there, and `sketch.create` the sketch's first ids. So the output schema every
+/// `sketch.*` command publishes (`engine.describe`) describes `created`, and the replies match it.
+#[test]
+fn every_sketch_command_publishes_the_created_its_reply_carries() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    let describe = |s: &mut crate::Session, id: &str| {
+        s.execute("engine.describe", &json!({"command": id})).unwrap_or_else(|e| panic!("{id}: {e}"))["output"].clone()
+    };
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        if c.id.starts_with("sketch.") && c.output.is_some() && !describes_property(&describe(&mut s, c.id), "created", 0) {
+            missing.push(c.id);
+        }
+    }
+    assert!(missing.is_empty(), "{} sketch command(s) publish an output schema without `created`: {}", missing.len(), missing.join(", "));
+
+    let created = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap_or_else(|e| panic!("{e}"));
+    let line = s.execute("sketch.line", &json!({"points": [[0, 0], [10, 1]]})).unwrap_or_else(|e| panic!("{e}"));
+    let id = line["created"]["curves"][0].as_str().unwrap_or_default().to_string();
+    let level = s.execute("sketch.constraint.horizontal", &json!({"line": id})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(level["created"]["constraints"].as_array().map(Vec::len), Some(1), "{level}");
+    for (cmd, reply) in [("sketch.create", &created), ("sketch.constraint.horizontal", &level)] {
+        let schema = describe(&mut s, cmd);
+        assert!(reply["created"].is_object(), "{cmd}: {reply}");
+        assert!(crate::schema::tests::conforms(&schema, &schema["properties"]["created"], &reply["created"]), "{cmd}: {reply}");
+    }
+}
+
+/// A sketch tool whose contract takes `sketch` works on the sketch it names with no sketch open
+/// (`CommandSpec::allowed_for`), while `engine.commands` lists it as not enabled. Its parameter
+/// text is all a program over the control channel reads, so it names `sketch` as a parameter
+/// (`sketch_target_doc!()` in crates/engine/src/cmd/mod.rs).
+#[test]
+fn a_sketch_tool_that_takes_sketch_documents_it() {
+    // `sketch` as a parameter: `sketch?:` or `sketch:`, not part of a longer word or an id.
+    let names_param = |doc: &str| {
+        doc.match_indices("sketch").any(|(i, _)| {
+            let before = doc[..i].chars().next_back();
+            let after = doc[i + "sketch".len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '`')) && matches!(after, Some('?' | ':'))
+        })
+    };
+    let in_sketch = crate::cmd::in_sketch as crate::cmd::Enabled;
+    let mut missing = Vec::new();
+    for c in command_specs() {
+        let takes_sketch = c.contract.is_some_and(|k| k.allowed_keys().contains("sketch"));
+        if takes_sketch && std::ptr::fn_addr_eq(c.enabled, in_sketch) && !names_param(c.params) {
+            missing.push(c.id);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} sketch tool(s) take `sketch` but their parameter text does not name it (add `sketch_target_doc!()`): {}",
+        missing.len(),
+        missing.join(", ")
+    );
+}
+
+/// Whether a schema describes the property `key` at any depth: a reply type that flattens or nests
+/// another result type describes it there.
+fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let Some(object) = schema.as_object() else { return false };
+    object.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key))
+        || object.values().any(|v| describes_property(v, key, depth + 1))
+}

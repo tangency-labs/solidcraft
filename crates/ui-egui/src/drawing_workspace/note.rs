@@ -1,6 +1,6 @@
 //! Placement and editing of plain-text sheet notes.
+use cad_values::Vec2;
 use serde_json::json;
-use solidcore_record::Vec2;
 use solidcraft_engine::{
     doc::ids,
     geom::cell::{HAlign, MAX_TEXT_BYTES, Part},

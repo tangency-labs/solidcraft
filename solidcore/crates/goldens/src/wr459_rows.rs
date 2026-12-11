@@ -39,13 +39,27 @@
 //! rounding of the exact angle), and the result follows by 1e-9 to 1.5e-8 relative in the mass and
 //! the geometry blocks, with one topology hash (`edges6-13`). The values are a Linux run's, as this
 //! unit's last bits differ between machines; the rows' trim-count checks stay.
+//! The two `issue_2176_tabbed_plate` lines carry the polar circle that spans its surface of
+//! revolution's sweep interval (`surface::surf_of_revolution::p1`, #18461): `disc_wall`'s
+//! centroid x and products 10 and 11, zero by the plate's mirror symmetry, move by rounding
+//! (8e-18, 4.7e-14 and 7.9e-13 absolute), and `corner_arc` lists the same edges in another
+//! order: the round's contact arc on the top face (edge 24) comes 19th, its uses from the top
+//! face first, with the same geometry, so only the topology hash and the weighted sum of
+//! geometry block 1 move. Linux values; the trim-count checks stay.
+//! Eight lines carry the step-off trim refit (`topology::edgeuse::p3::evaluate_binormal_in`,
+//! tangency-labs/solidcraft#28605): the stitch no longer raises an edge for a trim fitted
+//! loosely within the edge's tolerance, so the corner3x2 and stubs3 rows keep their round's
+//! edges at 4e-5 where they were raised to between 6e-5 and 8e-5, and their mass and geometry
+//! blocks follow by 1e-8 relative; `issue_2176_tabbed_plate_disc_wall_r0_5`'s near-zero
+//! products move by 1e-12 absolute. The lines are this run's with main's trim counts put back,
+//! and the trim-count checks stay.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
 use crate::case::{repo_root, CaseContext};
-use crate::golden::{diff, encode};
+use crate::golden_format1::{diff, encode};
 use crate::output::Output;
 use crate::rng::fnv1a64;
 use crate::UnitDiff;
@@ -70,7 +84,7 @@ type Row = (&'static str, u64, &'static [(usize, u8, u8)]);
 const ROWS: &[Row] = &[
     (
         "corner3x2-union-inset-side-step-edges1-18-r1",
-        0x8e70_d83e_ed9f_5d45,
+        0xac6a_1276_7c06_fb2f,
         &[
             (17, 2, 0),
             (19, 2, 1),
@@ -109,7 +123,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-inset-side-step-edges14-27-r1",
-        0x5654_23c8_2981_d8b0,
+        0x96c4_6c2d_4770_478e,
         &[
             (5, 2, 1),
             (10, 2, 1),
@@ -124,7 +138,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-inset-side-step-edges15-19-r1",
-        0x5fe2_f945_57cc_4392,
+        0x3b6f_31c5_cc0a_dab2,
         &[
             (17, 2, 1),
             (20, 2, 0),
@@ -150,7 +164,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-overhang-corner-edges6-12-r1",
-        0xa8a9_81ce_86cd_c0d6,
+        0x3d84_e381_2691_4ecb,
         &[
             (10, 2, 1),
             (15, 2, 1),
@@ -167,7 +181,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "corner3x2-union-overhang-corner-edges6-13-r1",
-        0xe1ea_65cc_f72c_db8f,
+        0x09f8_8381_4d6f_8c52,
         &[
             (11, 2, 1),
             (12, 2, 1),
@@ -201,12 +215,12 @@ const ROWS: &[Row] = &[
     ),
     (
         "issue_2176_tabbed_plate_corner_arc_r0_5",
-        0x8709_bb82_003d_7825,
+        0x49e5_eede_bf78_f122,
         &[(0, 2, 1), (2, 2, 1), (8, 2, 1), (9, 2, 1)],
     ),
     (
         "issue_2176_tabbed_plate_disc_wall_r0_5",
-        0x3ced_fb2d_75dd_9353,
+        0xf65d_738f_6117_d190,
         &[
             (1, 2, 1),
             (2, 2, 1),
@@ -704,7 +718,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-inset-side-step-edges16-22-r1",
-        0xb8bd_6604_0528_af37,
+        0x5728_a571_ba3e_2b08,
         &[
             (14, 2, 1),
             (19, 2, 1),
@@ -776,7 +790,7 @@ const ROWS: &[Row] = &[
     ),
     (
         "stubs3-union-overhang-front-edges14-22-r1",
-        0xc4ac_73f5_afb5_5ed1,
+        0x9200_7383_c579_0167,
         &[
             (6, 2, 1),
             (7, 2, 1),
@@ -913,18 +927,4 @@ fn main_lines() -> BTreeMap<String, (String, Value)> {
             (name, (raw.to_string(), line))
         })
         .collect()
-}
-
-/// Prints the hash of each [`ROWS`] row's committed line: run on main's golden file.
-#[test]
-#[ignore = "makes ROWS' hashes from main's golden file"]
-fn record() {
-    let golden = crate::golden::read(&crate::golden::default_dir(), UNIT).unwrap();
-    for &(name, _, _) in ROWS {
-        let line = golden.get(name).unwrap_or_else(|| panic!("no line {name}"));
-        println!(
-            "{name} {:#x}",
-            fnv1a64(&serde_json::to_string(line).unwrap())
-        );
-    }
 }

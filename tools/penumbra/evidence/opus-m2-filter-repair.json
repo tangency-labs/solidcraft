@@ -1,0 +1,46 @@
+{
+  "original_triangles": 50,
+  "original_vertices": 27,
+  "original_signed_volume_not_a_valid_solid_mm3": 3130.634575130776,
+  "copies": {
+    "rewired_original_vertices": {
+      "triangles": 50,
+      "retained_rim_coordinates": true,
+      "world_bounds_unchanged": true,
+      "reversed_rim_gap_mm": 0.5,
+      "changed_vertex_positions": 0,
+      "signed_volume_mm3": 3703.0032147525303
+    },
+    "rewired_flat_cap": {
+      "triangles": 50,
+      "retained_rim_coordinates": true,
+      "world_bounds_unchanged": true,
+      "reversed_rim_gap_mm": 0.5,
+      "changed_vertex_positions": 1,
+      "signed_volume_mm3": 3931.256779226784
+    }
+  },
+  "original_unchanged": true,
+  "both_pass_original_F64_contact_and_retained_F32_topology": true,
+  "installed_or_applied_to_opus": false,
+  "fixture": {
+    "output": [
+      384,
+      248
+    ],
+    "samples": 48,
+    "directional_compatibility_only": true
+  },
+  "radeon": {
+    "alpha_identical": true,
+    "pixels_different_above_1e_4": 48719,
+    "mean_channel_max_linear_difference": 0.0029510899912565947,
+    "invalid_original_refused": true
+  },
+  "software": {
+    "alpha_identical": true,
+    "pixels_different_above_1e_4": 48720,
+    "mean_channel_max_linear_difference": 0.002950995462015271,
+    "invalid_original_refused": true
+  }
+}

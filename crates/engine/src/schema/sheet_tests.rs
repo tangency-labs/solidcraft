@@ -1,13 +1,14 @@
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::Value;
+use solidcraft_derive::json;
 
 use super::CornerJoinParams;
 use super::{
     BendTableFormatParam, BendTableParams, BendTableResult, ConvertParams, DxfCurvesParam, DxfLayersParam, DxfNoteHeight, DxfTextParam,
     DxfUnitsParam, ExportDxfParams, ExportDxfResult, FixedPoint, FlangeEdges, FlangeParams, FlangePosition, FlangeTypeParam, FlatPatternParams,
-    FlatPatternResult, FoldParams, FoldPoints, FoldPosition, FoldStays, HardwareParams, HardwareResult, HeightFromParam, HemParams, MaterialSide,
-    MeasureBodyParams, PathFlangeParams, PerforateParams, PerforationPattern, RecognizeParams, ReliefShapeParam, SheetEdgePoint, SheetPoints,
-    TabParams, ThenSteps, UnfoldParams,
+    FlatPatternResult, FoldParams, FoldPoints, FoldPosition, FoldStays, HardwareParams, HardwareResult, HeightFromParam, HemParams, JogMeasure,
+    JogParams, JogPosition, MaterialSide, MeasureBodyParams, PathFlangeParams, PerforateParams, PerforationPattern, RecognizeParams,
+    ReliefShapeParam, SheetEdgePoint, SheetPoints, TabParams, ThenSteps, UnfoldParams,
 };
 use crate::Session;
 use crate::schema::features::FeatureResult;
@@ -66,6 +67,8 @@ fn schemas_and_the_key_check_agree() {
             "offset",
             "orientation",
             "position",
+            "profile",
+            "profile_sketch",
             "profiles",
             "radius",
             "reverse",
@@ -79,7 +82,7 @@ fn schemas_and_the_key_check_agree() {
             "type",
         ]),
     );
-    assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
+    assert_keys(input_schema_for::<PerforateParams>(), &keys(&["body", "cut", "diameter", "margin", "pattern", "pitch", "profiles", "sketch"]));
     assert_keys(
         input_schema_for::<HardwareParams>(),
         &keys(&["diameter", "direction", "flip", "kind", "length", "points", "position", "single", "sketch", "targets", "thread"]),
@@ -89,12 +92,16 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<FoldParams>(),
         &keys(&["angle", "body", "curve", "fixed", "flip", "points", "position", "radius", "sketch", "stays"]),
     );
+    assert_keys(
+        input_schema_for::<JogParams>(),
+        &keys(&["angle", "body", "curve", "fixed", "flip", "measure", "offset", "points", "position", "radius", "sketch", "stays"]),
+    );
     assert_keys(input_schema_for::<UnfoldParams>(), &keys(&["body", "fixed"]));
-    assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "rule", "skip"]));
+    assert_keys(input_schema_for::<ConvertParams>(), &keys(&["bends", "body", "direction", "engrave", "face", "faces", "keep_body", "rule", "skip"]));
     assert_keys(input_schema_for::<RecognizeParams>(), &keys(&["bends", "body", "face", "new_rule", "rule", "skip"]));
     assert_keys(input_schema_for::<MeasureBodyParams>(), &["body", "face"]);
     assert_keys(input_schema_for::<PathFlangeParams>(), &keys(&["body", "curves", "edge", "radius", "sketch"]));
-    assert_keys(input_schema_for::<FlatPatternParams>(), &["body"]);
+    assert_keys(input_schema_for::<FlatPatternParams>(), &["body", "summary"]);
     assert_keys(input_schema_for::<BendTableParams>(), &["body", "format", "path"]);
     assert_keys(
         input_schema_for::<ExportDxfParams>(),
@@ -505,6 +512,12 @@ fn the_value_types_match_the_readers() {
     );
     words(&["outer", " Inner ", "TANGENT"], &[json!("sharp"), json!(""), json!(5)], &|v| parse::<HeightFromParam>(v).is_some());
     words(&["centerline", "Start", "END", "mould", "Mold"], &[json!("center"), json!("side"), json!(null)], &|v| parse::<FoldPosition>(v).is_some());
+    words(&["outside", "Inside", "FACES"], &[json!("across"), json!(" inside"), json!(""), json!(42), json!(null)], &|v| {
+        parse::<JogMeasure>(v).is_some()
+    });
+    words(&["start", "Middle", "END"], &[json!("centerline"), json!(" end"), json!(""), json!(1), json!(null)], &|v| {
+        parse::<JogPosition>(v).is_some()
+    });
     words(&["left", "Right", "LEFT"], &[json!("up"), json!(" left"), json!(""), json!(5), json!(null)], &|v| parse::<FoldStays>(v).is_some());
     words(&["notch", " Round ", "rectangular", "TEAR"], &[json!("oval"), json!(""), json!(5)], &|v| parse::<ReliefShapeParam>(v).is_some());
     words(&["inside", "Outside", "INSIDE"], &[json!("both"), json!(""), json!(5)], &|v| parse::<MaterialSide>(v).is_some());
@@ -601,6 +614,10 @@ fn strict_keeps_todays_errors() {
         ("sheet.fold", json!({"points": [[0, 0, 0], [10, 0, 0]], "fixed": [1, 2]})),
         ("sheet.fold", json!({"points": [[0, 0, 0], [10, 0, 0]], "fixed": null})),
         ("sheet.fold", json!({"sketch": true, "curve": "l1"})),
+        ("sheet.jog", json!({"points": [[0, 0, 0], [10, 0, 0]], "offset": 10, "measure": "across"})),
+        ("sheet.jog", json!({"points": [[0, 0, 0], [10, 0, 0]], "offset": 10, "measure": 42})),
+        ("sheet.jog", json!({"points": [[0, 0, 0], [10, 0, 0]], "offset": 10, "position": "centerline"})),
+        ("sheet.jog", json!({"points": [[0, 0, 0], [10, 0, 0]], "offset": 10, "position": 1})),
         ("sheet.convert", json!({"body": "Nothing", "face": [0, 0, 0]})),
         ("sheet.path_flange", json!({"edge": [1, 2], "sketch": "Path", "curves": ["p1"]})),
         ("sheet.path_flange", json!({"edge": null, "sketch": "Path", "curves": ["p1"]})),
@@ -740,6 +757,13 @@ fn replies_match_the_output_schema() {
     ] {
         check(ok(&mut s, id, p));
     }
+    let mut s = warn();
+    check(ok(
+        &mut s,
+        "sheet.jog",
+        json!({"points": [[50, 0, 2.5], [50, 60, 2.5]], "offset": 20, "measure": "Inside", "angle": "90 deg", "radius": 2,
+               "position": "Middle", "fixed": [90, 30, 2.5], "flip": false, "name": "Step"}),
+    ));
     let mut s = warn();
     for (id, p) in [
         ("sketch.create", json!({"plane": "XY", "offset": 2.5, "name": "FoldLine"})),
@@ -984,6 +1008,77 @@ fn path_flange_replies_match_the_output_schema() {
     assert!(conforms(schema, schema, &r), "{r}");
 }
 
+/// The keys of `v`, at any depth, that the schema node `node` of `root` does not describe (by
+/// their path), following `$ref`, `anyOf`, `properties` and `items`.
+fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<String>) {
+    if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
+        return undescribed(root, &root["$defs"][name], v, path, out);
+    }
+    if let Some(branches) = node.get("anyOf").and_then(Value::as_array) {
+        // The branch that describes the most of `v`.
+        let mut best: Option<Vec<String>> = None;
+        for b in branches {
+            let mut missing = Vec::new();
+            undescribed(root, b, v, path, &mut missing);
+            if best.as_ref().is_none_or(|m| missing.len() < m.len()) {
+                best = Some(missing);
+            }
+        }
+        out.extend(best.unwrap_or_default());
+        return;
+    }
+    match v {
+        Value::Object(o) => {
+            for (k, x) in o {
+                match node.get("properties").and_then(|p| p.get(k)) {
+                    Some(p) => undescribed(root, p, x, &format!("{path}.{k}"), out),
+                    None => out.push(format!("{path}.{k}")),
+                }
+            }
+        }
+        Value::Array(a) => {
+            if let Some(items) = node.get("items") {
+                a.iter().for_each(|x| undescribed(root, items, x, &format!("{path}[]"), out));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every key of a flat pattern's reply is in its output schema: the rolls of a rolled sheet
+/// and the panel of a bore into a rim included.
+#[test]
+fn a_flat_pattern_reply_has_no_key_its_schema_leaves_out() {
+    let schema = output_schema_for::<FlatPatternResult>();
+    let schema = schema.as_value();
+    // A 90° roll between two flat panels: a contour flange along a line, an arc and a line.
+    let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let mut rolled = Session::default();
+    for (id, p) in [
+        ("sheet.manage_rules", json!({"name": "R", "thickness": 2, "k_factor": 0.5, "bend_radius": 2, "active": true})),
+        ("sketch.create", json!({"plane": "XY", "name": "Arc"})),
+        ("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["l1"]})),
+        ("sketch.arc.three_point", json!({"start": [30, 0], "end": [40, -10], "through": [30.0 + h, -10.0 + h], "id": "a1"})),
+        ("sketch.line", json!({"points": [[40, -10], [40, -30]], "ids": ["l2"]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Arc", "curves": ["l1", "a1", "l2"], "distance": 50, "rule": "R"})),
+    ] {
+        quiet(&mut rolled, id, p);
+    }
+    for (what, mut s) in [("rolled", rolled), ("worked", worked_sheet())] {
+        let f = quiet(&mut s, "sheet.flat_pattern", json!({}));
+        if what == "rolled" {
+            assert_eq!(f["roll_table"].as_array().map(Vec::len), Some(1), "{f}");
+        } else {
+            assert_eq!(f["bores"].as_array().map(Vec::len), Some(1), "{f}");
+        }
+        let mut missing = Vec::new();
+        undescribed(schema, schema, &f, "$", &mut missing);
+        assert_eq!(missing, Vec::<String>::new(), "{what}: {f}");
+        assert!(conforms(schema, schema, &f), "{what}: {f} doesn't match {schema}");
+    }
+}
+
 /// The 100 × 60 sheet with a flange up its edge at y = 0, a 6 mm hole at (30, 30), a 1 mm deep
 /// pocket from below, a perforation field and a 1.5 mm bore into its rim at x = 100; in Warn.
 fn worked_sheet() -> Session {
@@ -1034,6 +1129,20 @@ fn flat_pattern_replies_match_the_output_schema() {
     assert_eq!(f["bores"].as_array().map(Vec::len), Some(1), "{f}");
     assert!((f["bores"][0]["diameter"].as_f64().unwrap_or_default() - 1.5).abs() < 1e-9, "{f}");
     assert_eq!(f["bend_zones"].as_array().map(Vec::len), Some(1), "{f}");
+    // Summary keeps the geometry descriptions and bend data, but no duplicate point lists.
+    let summary = quiet(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    assert!(conforms(schema, schema, &summary), "{summary} doesn't match {schema}");
+    assert!(summary.get("outline").is_none() && summary.get("cutouts").is_none(), "{summary}");
+    assert_eq!(summary["outline_shapes"].as_array().map(Vec::len), f["outline"].as_array().map(Vec::len));
+    for key in ["flat_size_mm", "cutout_shapes", "bends", "bend_zones", "perforations", "bores"] {
+        assert_eq!(summary[key], f[key], "{key}");
+    }
+    let pocket = &summary["pockets"][0];
+    assert!(pocket.get("outline").is_none() && pocket.get("cutouts").is_none());
+    assert!(pocket["outline_shape"].is_object());
+    assert_eq!(pocket["cutout_shapes"], f["pockets"][0]["cutout_shapes"]);
+    assert!(summary.to_string().len() < f.to_string().len());
+    assert_eq!(quiet(&mut s, "sheet.flat_pattern", json!({"summary": false})), f);
     // The same sheet by name, and with a null body.
     assert_eq!(quiet(&mut s, "sheet.flat_pattern", json!({"body": body})), f);
     assert_eq!(quiet(&mut s, "sheet.flat_pattern", json!({"body": null})), f);
@@ -1195,7 +1304,7 @@ fn sheet_with_tab_sketch(param_check: ParamCheck) -> Session {
         panic!("{e}");
     }
     let plane = s.model.state().sketches.last().map(|ss| ss.plane).unwrap_or_else(|| panic!("no sketch"));
-    let (p0, p1) = (plane.to_local(solidcore_record::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(solidcore_record::Vec3::new(70.0, 90.0, 2.5)));
+    let (p0, p1) = (plane.to_local(cad_values::Vec3::new(30.0, 50.0, 2.5)), plane.to_local(cad_values::Vec3::new(70.0, 90.0, 2.5)));
     for (id, p) in [("sketch.rectangle.two_point", json!({"p0": [p0.x, p0.y], "p1": [p1.x, p1.y]})), ("sketch.finish", json!({}))] {
         if let Err(e) = s.execute(id, &p) {
             panic!("{id}: {e}");
@@ -1215,7 +1324,7 @@ fn tab_replies_with_feature_result() {
         use solidcraft_geom::prelude::*;
         let s = sheet_with_tab_sketch(ParamCheck::Warn);
         let plane = s.model.state().sketches.last().map(|ss| ss.plane).unwrap_or_else(|| panic!("no sketch"));
-        let q = plane.to_local(solidcore_record::Vec3::new(50.0, 80.0, 2.5));
+        let q = plane.to_local(cad_values::Vec3::new(50.0, 80.0, 2.5));
         [q.x, q.y]
     };
     for p in [
@@ -1314,4 +1423,26 @@ fn a_bead_reply_matches_the_output_schema() {
     let warned = r["param_warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("colour"))));
     assert!(warned, "{r}");
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+}
+
+#[test]
+fn flat_pattern_blank_fields_match_the_output_schema() {
+    let schema = output_schema_for::<FlatPatternResult>();
+    let schema = schema.as_value();
+    let mut s = sheet();
+    s.param_check = ParamCheck::Warn;
+    let plain = quiet(&mut s, "sheet.flat_pattern", json!({}));
+    assert!(conforms(schema, schema, &plain), "{plain}");
+    assert_eq!(plain["blank_axes"], "min_area");
+    assert!(plain["blank_size_mm"].is_array() && plain["blank_angle_deg"].is_number());
+    let summary = quiet(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+    assert!(conforms(schema, schema, &summary), "{summary}");
+    for key in ["blank_size_mm", "blank_angle_deg", "blank_axes"] {
+        assert_eq!(summary[key], plain[key], "{key}");
+    }
+    let mut bent = worked_sheet();
+    bent.param_check = ParamCheck::Warn;
+    let r = quiet(&mut bent, "sheet.flat_pattern", json!({}));
+    assert!(conforms(schema, schema, &r), "{r}");
+    assert_eq!(r["blank_axes"], "bends");
 }

@@ -1,0 +1,188 @@
+[
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "center": [
+          "$V",
+          0,
+          0
+        ],
+        "radius": "0.1 in"
+      }
+    },
+    "field": ".center",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "center": {
+          "x": "$V",
+          "y": 0,
+          "z": 0
+        },
+        "radius": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.x",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "center": {
+          "x": 0,
+          "y": "$V",
+          "z": 0
+        },
+        "radius": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.y",
+    "read": {
+      "bbox": "y",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "center": {
+          "x": 0,
+          "y": 0,
+          "z": "$V"
+        },
+        "radius": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>.z",
+    "read": {
+      "bbox": "z",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "center": [
+          "$V",
+          0,
+          0
+        ],
+        "radius": "0.1 in"
+      }
+    },
+    "field": ".center<PointExpr3>[]",
+    "read": {
+      "bbox": "x",
+      "stat": "center"
+    },
+    "recorded": {
+      "number": "mm",
+      "reads": {
+        "number": 0.25,
+        "text": 0.25,
+        "unit": 6.35
+      },
+      "text": "mm"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "diameter": "$V"
+      }
+    },
+    "field": ".diameter",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 6.35,
+        "text": 6.35,
+        "unit": 6.35
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  },
+  {
+    "call": {
+      "command": "solid.sphere",
+      "params": {
+        "radius": "$V"
+      }
+    },
+    "field": ".radius",
+    "read": {
+      "bbox": "x",
+      "stat": "size"
+    },
+    "recorded": {
+      "number": "design",
+      "reads": {
+        "number": 12.7,
+        "text": 12.7,
+        "unit": 12.7
+      },
+      "text": "design"
+    },
+    "value": 0.25
+  }
+]

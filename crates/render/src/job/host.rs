@@ -77,10 +77,15 @@ impl ImageExecutor for CpuExecutor {
 
 // Completion notification precedes destruction of the worker's temporary handle.
 // Lease tests join their owned, idle worker before checking exact retained bytes.
-#[cfg(all(test, feature = "raytrace-cpu", not(target_arch = "wasm32")))]
+#[cfg(all(not(target_arch = "wasm32"), any(test, feature = "test-support")))]
 impl ImageHost {
-    pub(super) fn join_worker_for_test(&mut self) -> Result<()> {
-        self.0.shared.stop_worker();
+    /// Stop the worker and wait until it has exited, dropping the work it held. `Drop` leaves the
+    /// worker detached so a closing host never stalls the window; a test that returns while the
+    /// worker still drops a GPU job races the driver's exit handlers (a SIGSEGV with NVIDIA).
+    pub fn join_worker_for_test(&mut self) -> Result<()> {
+        if !self.close(std::time::Duration::from_secs(60)) {
+            return Err(JobError::new(ErrorCode::Internal, "test worker did not stop"));
+        }
         let inner = Arc::get_mut(&mut self.0).ok_or_else(|| JobError::new(ErrorCode::Internal, "test must own its host"))?;
         if let Some(worker) = inner._worker.take() {
             worker.join().map_err(|_| JobError::new(ErrorCode::Internal, "test worker panicked"))?;
@@ -575,6 +580,11 @@ pub struct JobStatus {
     pub preview: Option<PreviewInfo>,
     pub textures: Option<super::textures::TextureSummary>,
     pub options: JobOptions,
+    /// Whether [`JobStatus::options`] are the job's own. A job the host renders itself (a CPU
+    /// ray-traced or raster image) takes no job options, so `options` holds only the defaults
+    /// of a registered executor's options (the GPU path tracer's), which the job never uses.
+    #[serde(skip)]
+    pub options_apply: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub environment: Option<JobEnvironmentInfo>,
     pub job: JobId,
@@ -604,6 +614,8 @@ struct Record {
     presentation: Option<Arc<RetainedPresentation>>,
     textures: Option<super::textures::TextureSummary>,
     options: Option<RetainedOptions>,
+    /// [`JobStatus::options_apply`].
+    options_apply: bool,
     environment: Option<JobEnvironmentInfo>,
     id: JobId,
     scene_generation: u64,
@@ -676,6 +688,7 @@ impl JobHandle {
             preview: data.preview.as_ref().map(|preview| preview.info.clone()),
             textures: self.0.textures.clone(),
             options: self.0.options()?,
+            options_apply: self.0.options_apply,
             environment: self.0.environment.clone(),
             job: self.0.id,
             scene_generation: self.0.scene_generation,
@@ -697,6 +710,25 @@ impl JobHandle {
         }
         self.0.notify();
         self.status()
+    }
+
+    /// Cancel as [`Self::cancel`] does, without waiting for the status lock. The worker running
+    /// this job holds that lock while it releases the job's work, a GPU job's driver calls
+    /// included, and a closing host never waits on those (#26384). While the lock is held, only the
+    /// job's cancel flag is set: the worker reads it under that lock before it publishes anything,
+    /// and ends the job as cancelled at its next step.
+    fn cancel_without_waiting(&self) {
+        match self.0.data.try_lock() {
+            Ok(mut data) => {
+                if !data.progress.phase.terminal() {
+                    self.0.cancel.cancel();
+                    data.preview = None;
+                    data.progress.phase = if data.progress.phase == Phase::Queued { Phase::Cancelled } else { Phase::Cancelling };
+                }
+            }
+            Err(_) => self.0.cancel.cancel(),
+        }
+        self.0.notify();
     }
 
     /// Native application helper; engine status commands remain non-blocking.
@@ -1147,7 +1179,51 @@ fn validate_denoise_mask(bytes: &Vec<u8>, request: &ImageRequest, scale: u32, re
     Ok(())
 }
 
+// Keep the same bounded checkpoint accounting for sparse or dense producer
+// schedules. No skipping is accepted unless an executor declared exact passes.
+fn checkpoint_slots(target: u32, sparse: Option<[u32; 2]>) -> Result<u32> {
+    match sparse {
+        None => Ok(target.saturating_sub(1).min(2)),
+        Some([a, b]) if a > 0 && a < target && (b == 0 || (b > a && b < target)) => Ok(1 + u32::from(b != 0)),
+        Some(_) => Err(JobError::new(ErrorCode::InvalidRequest, "invalid sparse checkpoint schedule")),
+    }
+}
+
+fn checkpoint_encoded_limit(max_pixels: Option<u64>, final_limit: u64) -> u64 {
+    max_pixels.map_or(final_limit, |pixels| final_limit.min(pixels.saturating_mul(8).saturating_add(65_536)))
+}
+
+fn checkpoint_dimensions(png: &[u8], final_size: [u32; 2], max_pixels: u64) -> Result<[u32; 2]> {
+    let Some([137, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', w0, w1, w2, w3, h0, h1, h2, h3]) = png.first_chunk::<24>()
+    else {
+        return Err(JobError::new(ErrorCode::Internal, "invalid registered checkpoint PNG header"));
+    };
+    let dimensions = [u32::from_be_bytes([*w0, *w1, *w2, *w3]), u32::from_be_bytes([*h0, *h1, *h2, *h3])];
+    if dimensions.contains(&0)
+        || dimensions[0] > final_size[0]
+        || dimensions[1] > final_size[1]
+        || u64::from(dimensions[0]) * u64::from(dimensions[1]) > max_pixels
+    {
+        return Err(JobError::new(ErrorCode::LimitExceeded, "registered checkpoint exceeds its admitted raster"));
+    }
+    Ok(dimensions)
+}
+
+#[cfg(test)]
+#[test]
+fn registered_checkpoint_declares_actual_bounded_dimensions() {
+    let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"[..]);
+    png.extend_from_slice(&240_u32.to_be_bytes());
+    png.extend_from_slice(&135_u32.to_be_bytes());
+    assert_eq!(checkpoint_dimensions(&png, [3840, 2160], 32_768).unwrap(), [240, 135]);
+    assert!(checkpoint_dimensions(&png, [239, 2160], 32_768).is_err());
+    assert!(checkpoint_dimensions(&png, [3840, 2160], 32_399).is_err());
+    assert!(checkpoint_dimensions(b"not a PNG", [3840, 2160], 32_768).is_err());
+    assert_eq!(checkpoint_encoded_limit(Some(32_768), 33_243_136), 327_680);
+}
+
 struct Running {
+    preview_max_pixels: Option<u64>,
     source_master: Option<Arc<RenderFrame>>,
     task: Option<WorkTask>,
     pending_png: Option<PendingPng>,
@@ -1156,6 +1232,7 @@ struct Running {
     next_preview_sequence: u32,
     next_checkpoint_pass: u32,
     checkpoint_target: u32,
+    sparse_checkpoint_passes: Option<[u32; 2]>,
     checkpoints: Option<Arc<CheckpointCredits>>,
     // Must remain last: see WorkRelease.
     _work_release: WorkRelease,
@@ -1361,13 +1438,15 @@ impl Running {
         } else {
             0
         };
+        let sparse_checkpoint_passes =
+            if work.regrade.is_none() { work.executor.as_ref().and_then(|executor| executor.sparse_preview_passes(options)) } else { None };
+        let preview_max_pixels = work.executor.as_ref().and_then(|executor| executor.preview_max_pixels());
         let checkpoints = (|| {
-            let slots = checkpoint_target.saturating_sub(1).min(2);
+            let slots = checkpoint_slots(checkpoint_target, sparse_checkpoint_passes)?;
             if slots == 0 {
                 return Ok(None);
             }
-            let slot_bytes = work
-                .encoded_limit
+            let slot_bytes = checkpoint_encoded_limit(preview_max_pixels, work.encoded_limit)
                 .checked_add(FRAME_METADATA_BYTES)
                 .ok_or_else(|| JobError::new(ErrorCode::LimitExceeded, "checkpoint slot overflow"))?;
             CheckpointCredits::new(&mut work.reservation, slot_bytes, slots).map(Some)
@@ -1421,6 +1500,8 @@ impl Running {
                 next_preview_sequence: 1,
                 next_checkpoint_pass: 1,
                 checkpoint_target,
+                sparse_checkpoint_passes,
+                preview_max_pixels,
                 checkpoints,
                 _work_release: work._work_release,
             }),
@@ -1524,13 +1605,18 @@ impl Running {
         }
         let PendingPng { png, png_digest, preview_samples, exr, exr_digest, denoise_mask, denoise_mask_digest, .. } =
             self.pending_png.take().ok_or_else(|| JobError::new(ErrorCode::Internal, "missing completed PNG digest"))?;
+        let final_size = [self.handle.0.request.width, self.handle.0.request.height];
+        let [width, height] = match (preview_samples, self.preview_max_pixels) {
+            (Some(_), Some(max_pixels)) => checkpoint_dimensions(&png, final_size, max_pixels)?,
+            _ => final_size,
+        };
         let info = FrameInfo {
             job: self.handle.0.id,
             scene_generation: self.handle.0.scene_generation,
             backend: self.handle.0.resolved.backend.clone(),
             executor: self.handle.0.resolved.executor.clone(),
-            width: self.handle.0.request.width,
-            height: self.handle.0.request.height,
+            width,
+            height,
             encoding: ColourEncoding::Srgb,
             alpha: AlphaConvention::Straight,
             png_bytes: png.len() as u64,
@@ -1561,7 +1647,11 @@ impl Running {
         if let Some(samples_per_pixel) = preview_samples {
             let target_samples = self.checkpoint_target;
             let frame_sequence = self.next_preview_sequence;
-            let expected = Some(self.next_checkpoint_pass);
+            let expected = if let Some(passes) = self.sparse_checkpoint_passes {
+                passes.get((frame_sequence - 1) as usize).copied().filter(|pass| *pass != 0)
+            } else {
+                Some(self.next_checkpoint_pass)
+            };
             if expected != Some(samples_per_pixel) || samples_per_pixel >= target_samples || self.task.is_none() {
                 return Err(JobError::new(ErrorCode::Internal, "invalid progressive checkpoint sequence"));
             }
@@ -1731,18 +1821,27 @@ struct Owner {
 
 impl Drop for Owner {
     fn drop(&mut self) {
+        self.shut_down();
+        // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
+    }
+}
+
+impl Owner {
+    /// Cancel every job and tell the worker to stop, without waiting for it.
+    fn shut_down(&self) {
         self.shared.stop.store(true, Ordering::Release);
         if let Ok(active) = self.shared.active.lock()
             && let Some(record) = active.as_ref().and_then(Weak::upgrade)
         {
-            let _ = JobHandle(record).cancel();
+            JobHandle(record).cancel_without_waiting();
         }
-        if let Ok(mut queue) = self.shared.queue.lock() {
-            for work in queue.iter() {
-                let _ = work.handle.cancel();
-            }
-            queue.clear();
+        // Taken out under the queue lock and cancelled after it: a job's status lock may be held
+        // for a while, and the worker needs the queue lock to see the stop.
+        let queued = self.shared.queue.lock().map(|mut queue| std::mem::take(&mut *queue)).unwrap_or_default();
+        for work in &queued {
+            let _ = work.handle.cancel();
         }
+        drop(queued);
         if let Ok(mut running) = self.running.lock()
             && let Some(work) = running.take()
         {
@@ -1751,7 +1850,6 @@ impl Drop for Owner {
         }
         #[cfg(not(target_arch = "wasm32"))]
         self.shared.stop_worker();
-        // Detaching cannot stall the UI; the bounded worker observes stop/cancel at its next unit.
     }
 }
 
@@ -1871,6 +1969,83 @@ impl ImageHost {
             .spawn(move || native_worker(worker_shared))
             .map_err(|e| JobError::new(ErrorCode::HostUnavailable, format!("could not start image worker: {e}")))?;
         Ok(Self(Arc::new(Owner { executor: Some(executor), shared, kind: HostKind::NativeWorker, running: Mutex::new(None), _worker: Some(worker) })))
+    }
+
+    /// For a process about to exit: cancel every job, stop the worker and wait up to `within`
+    /// for it to exit. → whether it has exited, with the work it held dropped.
+    ///
+    /// Dropping a host only detaches its worker, so that closing one never stalls the window.
+    /// That is not enough as the process exits: a worker still releasing a GPU job, and maybe
+    /// the device, while the driver's exit handlers run can crash the process (seen on Linux
+    /// with NVIDIA, #26384). A cancelled job stops at its next unit of work, so the wait is
+    /// short; the limit is for a driver call that never returns.
+    ///
+    /// The limit covers the whole close. Cancelling takes each job's status lock, and anyone may
+    /// hold one, so it runs on a thread of its own, and the close waits for that thread as it waits
+    /// for the worker. Should that thread not start, the close only signals what it can without
+    /// waiting for a lock ([`Self::signal_stop_until`]), and queued jobs are left as they are.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn close(&self, within: std::time::Duration) -> bool {
+        self.close_with(within, |cancel| std::thread::Builder::new().name("solidcraft-render-close".into()).spawn(cancel))
+    }
+
+    /// [`Self::close`], starting its cancelling thread with `spawn`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn close_with(
+        &self,
+        within: std::time::Duration,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>>,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + within;
+        let owner = Arc::clone(&self.0);
+        let cancelling = match spawn(Box::new(move || owner.shut_down())) {
+            Ok(thread) => Some(thread),
+            Err(_) => {
+                if !self.signal_stop_until(deadline) {
+                    return false;
+                }
+                None
+            }
+        };
+        let finished = |thread: Option<&std::thread::JoinHandle<()>>| thread.is_none_or(std::thread::JoinHandle::is_finished);
+        while !finished(self.0._worker.as_ref()) || !finished(cancelling.as_ref()) {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+
+    /// Stop the worker without waiting for a lock past `deadline`: the stop flag, the running
+    /// job's cancel ([`JobHandle::cancel_without_waiting`]), and the worker's wake, sent under the
+    /// queue lock as [`Shared::stop_worker`] sends it, tried until `deadline`. → whether the wake
+    /// was sent.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn signal_stop_until(&self, deadline: std::time::Instant) -> bool {
+        let shared = &self.0.shared;
+        shared.stop.store(true, Ordering::Release);
+        if let Ok(active) = shared.active.try_lock()
+            && let Some(record) = active.as_ref().and_then(Weak::upgrade)
+        {
+            JobHandle(record).cancel_without_waiting();
+        }
+        loop {
+            match shared.queue.try_lock() {
+                Ok(_queue) => {
+                    shared.wake.notify_all();
+                    return true;
+                }
+                Err(std::sync::TryLockError::Poisoned(_queue)) => {
+                    shared.wake.notify_all();
+                    return true;
+                }
+                Err(std::sync::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            }
+        }
     }
 
     pub fn kind(&self) -> HostKind {
@@ -2057,10 +2232,9 @@ impl ImageHost {
                 if !(1..=options.preview_target()?).contains(&samples) {
                     return Err(JobError::new(ErrorCode::InvalidRequest, "executor preview target exceeds captured sampling passes"));
                 }
-                let slots = samples.saturating_sub(1).min(2);
+                let slots = checkpoint_slots(samples, executor.sparse_preview_passes(options))?;
                 if slots != 0 {
-                    let previews = admission
-                        .encoded_limit
+                    let previews = checkpoint_encoded_limit(executor.preview_max_pixels(), admission.encoded_limit)
                         .checked_add(FRAME_METADATA_BYTES)
                         .and_then(|bytes| bytes.checked_mul(u64::from(slots)))
                         .and_then(|bytes| bytes.checked_add(FRAME_METADATA_BYTES))
@@ -2325,6 +2499,19 @@ impl ImageHost {
             features.push(crate::RenderFeature::Refraction);
         }
         let mut admission = self.admit_layout(&scene, &request, options)?;
+        if request.integrator == Integrator::Raytrace
+            && let Some(env) = environment.as_ref()
+        {
+            let defaults = super::RaytraceOptions::default();
+            let raytrace = request.raytrace.as_ref().unwrap_or(&defaults);
+            let (trace_w, trace_h) = if raytrace.supersampling == 2 {
+                super::supersampled_dimensions(request.width, request.height, raytrace.supersampling)?
+            } else {
+                (request.width, request.height)
+            };
+            admission.estimated_work_units =
+                Some(raytrace.budget.estimate_work(trace_w, trace_h, admission.triangles, raytrace, env.metadata().samples)?.estimated_work_units);
+        }
         let estimated_total_bytes = admission.estimated_total_bytes;
         let environment_bytes = environment
             .as_ref()
@@ -2499,9 +2686,13 @@ impl ImageHost {
         if self.0.shared.stop.load(Ordering::Acquire) {
             return Err(JobError::new(ErrorCode::HostUnavailable, "image host has stopped"));
         }
-        // Background preparation/worker owns cancelled capture retirement.
-        // A racing cancellation may keep this bounded queue full until drain;
-        // completion must not destroy large request/source backing on the UI.
+        // Cooperative hosts have no background worker to reap cancelled work.
+        // Replacement may cancel queued jobs after preparing the new submission.
+        // Keep native retirement on the preparation caller/worker: completion
+        // must not destroy large request/source backing on the UI.
+        if self.0.kind == HostKind::Cooperative {
+            queue.retain(|work| !work.handle.0.cancel.is_cancelled());
+        }
         if queue.len() >= QUEUE_LIMIT {
             return Err(JobError::new(ErrorCode::QueueFull, "image queue is full"));
         }
@@ -2538,6 +2729,9 @@ impl ImageHost {
             presentation: None,
             textures,
             options: retained_options,
+            // A registered executor runs the job with these options; the host's own CPU path
+            // refuses any but the defaults.
+            options_apply: self.0.executor.is_some(),
             environment: environment_info,
             _request_reservation: request_reservation,
             id,
@@ -2678,6 +2872,8 @@ impl ImageHost {
             presentation: Some(origin),
             textures: None,
             options: if options.is_structural_default() { None } else { Some(RetainedOptions::new(options)?) },
+            // The presentation it regrades with.
+            options_apply: true,
             environment: None,
             _request_reservation: option_reservation,
             id,
@@ -3041,8 +3237,8 @@ mod retained_request_tests {
         request.raytrace.as_mut().unwrap().emissions = Some(values);
         let expected = retained_request_bytes(&request).unwrap() + request.retained_resource_metadata_bytes();
         let mesh = solidcraft_geom::Mesh {
-            positions: vec![solidcore_record::Vec3::ZERO, solidcore_record::Vec3::X, solidcore_record::Vec3::Y],
-            normals: vec![solidcore_record::Vec3::Z; 3],
+            positions: vec![cad_values::Vec3::ZERO, cad_values::Vec3::X, cad_values::Vec3::Y],
+            normals: vec![cad_values::Vec3::Z; 3],
             triangles: vec![[0, 1, 2]],
             tri_face: vec![0],
             ..Default::default()
@@ -3079,8 +3275,8 @@ mod retained_request_tests {
     #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
     fn cpu_map_capture_fixture(mapped: bool, corrupt: bool) -> (ProductScene, ImageRequest, std::sync::Weak<Vec<u8>>) {
         use super::super::textures::{BaseColorMode, PlanarFrame, RuntimeTextures, TextureBinding, TextureMap};
+        use cad_values::Vec3;
         use image::ImageEncoder;
-        use solidcore_record::Vec3;
         use solidcraft_geom::Mesh;
         let mut encoded = Vec::new();
         image::codecs::png::PngEncoder::new(&mut encoded).write_image(&[128, 64, 255, 255], 1, 1, image::ExtendedColorType::Rgba8).unwrap();
@@ -3420,7 +3616,7 @@ mod surface_request_metadata_tests {
                 bump_amplitude_mm: 0.0,
             });
         }
-        let scene = ProductScene { meshes, bounds: Aabb3 { min: solidcore_record::Vec3::ZERO, max: solidcore_record::Vec3::ZERO } };
+        let scene = ProductScene { meshes, bounds: Aabb3 { min: cad_values::Vec3::ZERO, max: cad_values::Vec3::ZERO } };
         let mut request = request();
         request.integrator = Integrator::Raytrace;
         request.raytrace = Some(super::super::RaytraceOptions { surface_effects: Some(effects), ..Default::default() });

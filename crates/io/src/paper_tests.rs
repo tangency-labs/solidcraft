@@ -1,4 +1,4 @@
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::{Clip, Dashes, Group, Item, NoPictures, ObjectKind, Picture, Scene};
 
@@ -35,7 +35,7 @@ fn sheet(mut items: Vec<Item>) -> Scene {
 }
 
 fn picture(source: u64, opacity: f64) -> Item {
-    Item::Picture(Picture { source, rect: Aabb2 { min: p(14.0, 7.0), max: p(16.0, 8.0) }, opacity })
+    Item::Picture(Picture { source, rect: Aabb2 { min: p(14.0, 7.0), max: p(16.0, 8.0) }, opacity, clip: None })
 }
 
 /// [`sheet`] with text in the drawing font, a dashed line, and a picture its object's clip cuts.

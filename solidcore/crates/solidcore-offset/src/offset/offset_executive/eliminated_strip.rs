@@ -1,0 +1,530 @@
+//! Not upstream: a plane strip between two plane faces (a chamfer) whose inset is empty,
+//! taken out of the offset with its two neighbours' offsets mated across it.
+//!
+//! Upstream: none (solidcore-native).
+//!
+//! | Rust | Upstream |
+//! |------|----------|
+//! | [`rails`] | none |
+//! | [`band`] | none |
+//!
+//! **The event.** A plane face P of one loop of four edges, each shared with one other face,
+//! has two opposite edges (its rails) on plane faces N1 and N2, both convex, the three planes
+//! parallel to one direction: a chamfer between N1 and N2. Inset by d, P' is bounded by the lines L1 = P' ∩ N1' and
+//! L2 = P' ∩ N2', parallel to the rails, and holds the points of its plane between them.
+//! Each line moves towards the other at a constant rate, so at one distance they meet and
+//! past it they have changed sides: no point of P' lies between them, whatever the strip's
+//! ends do, and P' is empty. In the section across the strip this is the edge event of the
+//! straight skeleton's wavefront (Aichholzer et al. 1995: "an edge shrinks to zero, making
+//! its neighboring edges adjacent now"), an edge of a polyhedron's wavefront between two
+//! face planes shrinking to nothing (Barequet et al. 2008): past it N1' and N2' meet each
+//! other directly along N1' ∩ N2', as they would had the edge between N1 and N2 never been
+//! chamfered.
+//!
+//! **How it is decided**, from the three planes alone, before anything is built. The planes
+//! are parallel to the rail, so with unit outward normals n = a n1 + b n2, and the strip is
+//! a chamfer of the wedge of N1 and N2 only where a > 0 and b > 0: n between n1 and n2, the
+//! ridge N1 ∩ N2 outside P. (A base between two flanks that lean towards each other has
+//! a < 0 and b < 0: the flanks' ridge is on the far side of the body, the base's inset is
+//! not what closes, and it is no such strip.) Only with a and b positive does the half-space
+//! of P' hold the wedge of N1' and N2' once their ridge is in it. Every point r of
+//! the ridge N1' ∩ N2' then has n · r = a (n1 · o1 - d) + b (n2 · o2 - d) (o1, o2 points of
+//! N1 and N2), and the ridge stands
+//! `h(d) = a n1 · (o1 - o) + b n2 · (o2 - o) - d (a + b - 1)` outside P' (o a point of P):
+//! linear in d, and the same all along the ridge. Where h(d) <= 0 the ridge is on P' or on
+//! its material side, L1 and L2 have met or changed sides, and P' is empty. The strip is
+//! eliminated where h(d) is at most the body's tolerance: left out up to there, the cavity
+//! passes P' by at most the tolerance, at the ridge. (The distance of L1 from N2' does not
+//! bound that: between neighbours nearly parallel to each other the ridge is far from P'
+//! while L1 is still close to N2'.) The rails are convex where each lies inside the other
+//! neighbour's material half-space at d = 0: a point x of P ∩ N1 has `n2 · (x - o2) < 0`,
+//! and the same with N1 and N2 exchanged.
+//!
+//! N1 and N2 must not be parallel within the tangency tolerance: between parallel walls
+//! (a rib's top) N1' ∩ N2' does not exist, and that event is the walls meeting across the
+//! rib, not this one.
+//!
+//! **What is built.** The face joins the executive's collapsed faces: it gets no offset
+//! face, its rails' offsets on N1' and N2' are mated across it and its end edges squeezed
+//! out, as for a round inset by its radius or more.
+//!
+//! **Bands of revolution** (solidcraft#29963). A plane square to an axis, a cylinder and a
+//! cone about it are the revolutions of lines of the half-plane (r, z) through the axis, r
+//! the distance from it and z the height along it, and inset by d each is the revolution of
+//! its line moved d in that half-plane, as long as the line's part in question stays at
+//! r > 0. A face P on such a surface whose edges but its seams lie on two faces N1 and N2 of
+//! such surfaces about the same axis (a cylinder's rim chamfer: a cone between the top and
+//! the side) is a band between two circles, and P' is bounded by the circles P' ∩ N1' and
+//! P' ∩ N2': the points where the moved lines cross. That is the section of the strip above
+//! at every angle round the axis, so the event is the same edge event and it is decided the
+//! same way, on the three meridian lines in place of the three planes ([`band`]): the two
+//! circles convex, and the ridge N1' ∩ N2', now a circle, on P' or on its material side,
+//! h(d) at most the tolerance. The circles of P and the ridge at 0 and at d must stand more
+//! than the tolerance off the axis (the ridge moves on a line of the half-plane, so then it
+//! does all the way). The band's sides are then mated arc by arc
+//! (`OffsetExecutive::eliminate_closed_bands`).
+//!
+//! Deviations: none (no upstream counterpart). No recursion.
+//!
+//! References: O. Aichholzer, F. Aurenhammer, D. Alberts, B. Gärtner, "A novel type of
+//! skeleton for polygons", J. UCS 1(12) (1995) 752–761; G. Barequet, D. Eppstein,
+//! M. T. Goodrich, A. Vaxman, "Straight skeletons of three-dimensional polyhedra",
+//! Proc. ESA 2008, LNCS 5193, 148–160.
+
+use super::consumed::{plane, Plane};
+use crate::error::Result;
+use crate::kernel::Kernel;
+use crate::math::{det, Point3, Vec3};
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::knots::Side;
+use crate::nurbs::math::gamma;
+use crate::surface::implicit::AnalyticSupport;
+use crate::topology::brep::local_operation::Meridian;
+use crate::topology::edge;
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2};
+use crate::topology::face::{p2 as face2, p4 as face4};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+
+/// Where the rail of `p` on `near` stands from `far`: the signed distance of the line
+/// P ∩ `near` from `far`'s plane, negative on its material side. `None` where P and `near`
+/// are parallel or the value is not finite.
+fn rail_from(p: Plane, near: Plane, far: Plane) -> Option<f64> {
+    let c = p.normal.dot(near.normal);
+    let along = near.normal - p.normal * c;
+    let across = 1.0 - c * c;
+    if across.is_nan() || across <= 0.0 {
+        return None;
+    }
+    // a point of P ∩ `near`: P's origin moved within P onto `near`
+    let x = p.origin + along * (near.normal.dot(near.origin - p.origin) / across);
+    let value = far.normal.dot(x - far.origin);
+    value.is_finite().then_some(value)
+}
+
+/// `h(d)` of the module notes: how far the ridge N1' ∩ N2' of the insets by `d` of `n1` and
+/// `n2` stands outside the inset of `p`, negative on its material side. `None` where N1 and
+/// N2 are parallel, where the normal of `p` is not strictly between theirs (a or b not
+/// positive: `p` is no chamfer of their wedge), or the value is not finite.
+fn ridge_outside(p: Plane, n1: Plane, n2: Plane, d: f64) -> Option<f64> {
+    let g = n1.normal.dot(n2.normal);
+    let across = 1.0 - g * g;
+    if across.is_nan() || across <= 0.0 {
+        return None;
+    }
+    let (c1, c2) = (p.normal.dot(n1.normal), p.normal.dot(n2.normal));
+    // n = a n1 + b n2
+    let a = (c1 - g * c2) / across;
+    let b = (c2 - g * c1) / across;
+    if a.is_nan() || b.is_nan() || a <= 0.0 || b <= 0.0 {
+        return None;
+    }
+    let value = a * n1.normal.dot(n1.origin - p.origin) + b * n2.normal.dot(n2.origin - p.origin)
+        - d * (a + b - 1.0);
+    value.is_finite().then_some(value)
+}
+
+/// The face beyond edge use `u` of face `p`, where its edge lies on `p` and that one other
+/// face only.
+fn neighbour(b: &Brep, p: FaceId, u: EdgeuseId) -> Result<Option<(EdgeId, FaceId)>> {
+    let Some(e) = eu::edge(b, u)? else {
+        return Ok(None);
+    };
+    let faces = edge::faces(b, e, None)?;
+    let [f, g] = faces.as_slice() else {
+        return Ok(None);
+    };
+    let n = if *f == p { *g } else { *f };
+    Ok((n != p && (*f == p || *g == p)).then_some((e, n)))
+}
+
+/// The two rails of original face `p` where its inset by `d` is empty between them (the
+/// module notes), `tan_tol_deg` the tangency tolerance and `unmoved` the faces the offset
+/// leaves in place. `None` for any other face.
+///
+/// # Errors
+///
+/// Those of the topology queries and the tangency test.
+pub(super) fn rails(
+    k: &Kernel,
+    b: &mut Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[EdgeId; 2]>> {
+    let Some(strip) = plane(b, p)? else {
+        return Ok(None);
+    };
+    // the face is on the body's outside: `plane` gives its normal out of the material
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    if !outside {
+        return Ok(None);
+    }
+    let loopuses = b.faceuse(fu)?.loopuses.clone();
+    let [lu] = loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(None);
+    };
+    // every edge is shared with one other face: no open edge to leave the offset open at
+    for &u in &uses {
+        if neighbour(b, p, u)?.is_none() {
+            return Ok(None);
+        }
+    }
+    let tolerance = b.tolerance();
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    for (ua, ub) in [(*u0, *u2), (*u1, *u3)] {
+        let (Some((e1, f1)), Some((e2, f2))) = (neighbour(b, p, ua)?, neighbour(b, p, ub)?) else {
+            continue;
+        };
+        if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (plane(b, f1)?, plane(b, f2)?) else {
+            continue;
+        };
+        // the three planes are parallel to one direction, and N1' and N2' meet
+        if strip.normal.dot(n1.normal.cross(n2.normal)).abs() > gamma(64)
+            || n1.normal.cross(n2.normal).length() <= parallel
+        {
+            continue;
+        }
+        if eu2::is_tangent_sector(k, b, ua, tan_tol_deg, false, true)?
+            || eu2::is_tangent_sector(k, b, ub, tan_tol_deg, false, true)?
+        {
+            continue;
+        }
+        let (Some(rail_1), Some(rail_2), Some(ridge)) = (
+            rail_from(strip, n1, n2),
+            rail_from(strip, n2, n1),
+            ridge_outside(strip, n1, n2, d),
+        ) else {
+            continue;
+        };
+        // both rails convex, and the neighbours' ridge on the strip's inset or inside it
+        if rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance {
+            return Ok(Some([e1, e2]));
+        }
+    }
+    Ok(None)
+}
+
+/// The line of face `f`'s meridian about the axis through `origin` along the unit `axis`,
+/// as a [`Plane`] of the half-plane (x the distance from the axis, z the height along it, y
+/// zero) with its normal out of the material; `None` for a face that is no plane, cylinder
+/// or cone about that axis ([`Meridian`]), or whose surface at the middle of its parameters
+/// is not on that line at a positive distance from the axis (a cone's other nappe).
+fn meridian_plane(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Option<Plane>> {
+    let Some(surface) = face2::surface(b, f)? else {
+        return Ok(None);
+    };
+    let Some(line) = Meridian::of(surface, origin, axis, b.tolerance()) else {
+        return Ok(None);
+    };
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let uv = b.face(f)?.uv_domain.evaluate(0.5, 0.5);
+    let at = surface.evaluate_point(k, uv)?;
+    let normal = match surface.evaluate_normal(k, uv, Side::Left, Side::Left) {
+        Ok(n) => n,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let sense = if b.faceuse(fu)?.orientation == OrientType::Same {
+        1.0
+    } else {
+        -1.0
+    };
+    let from = at - origin;
+    let height = from.dot(axis);
+    let radial = from - axis * height;
+    let r = radial.length();
+    // off the line by no more than the tolerance; a plane's point may lie on the axis
+    let off = (line.n.0 * r + line.n.1 * height - line.c).abs();
+    if off.is_nan() || off > b.tolerance() {
+        return Ok(None);
+    }
+    let away = if r > 0.0 { normal.dot(radial) / r } else { 0.0 };
+    let out = (line.n.0 * away + line.n.1 * normal.dot(axis)) * sense;
+    if out.is_nan() || out == 0.0 {
+        return Ok(None);
+    }
+    let sign = out.signum();
+    Ok(Some(Plane {
+        origin: Point3::new(line.n.0 * line.c, 0.0, line.n.1 * line.c),
+        normal: Vec3::new(sign * line.n.0, 0.0, sign * line.n.1),
+    }))
+}
+
+/// The distance from the axis of the point where the insets by `d` of the meridian lines
+/// `a` and `b` ([`meridian_plane`]) cross; `None` where they are parallel or it is not
+/// finite.
+fn crossing_radius(a: Plane, b: Plane, d: f64) -> Option<f64> {
+    let det = a.normal.x * b.normal.z - a.normal.z * b.normal.x;
+    let (ca, cb) = (a.normal.dot(a.origin) - d, b.normal.dot(b.origin) - d);
+    let r = (ca * b.normal.z - cb * a.normal.z) / det;
+    r.is_finite().then_some(r)
+}
+
+/// The two neighbours of original face `p` where it is a band of revolution whose inset by
+/// `d` is empty between them (the module notes, "Bands of revolution"), `tan_tol_deg` the
+/// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
+/// other face.
+///
+/// # Errors
+///
+/// Those of the topology queries and the surface evaluations.
+pub(super) fn band(
+    k: &Kernel,
+    b: &Brep,
+    p: FaceId,
+    d: f64,
+    tan_tol_deg: f64,
+    unmoved: &[FaceId],
+) -> Result<Option<[FaceId; 2]>> {
+    // the face is on the body's outside, as a strip is
+    let Some(fu) = face2::outer_faceuse(b, p)? else {
+        return Ok(None);
+    };
+    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
+        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
+        _ => false,
+    };
+    if !outside {
+        return Ok(None);
+    }
+    // every edge but a seam is shared with one other face, and those are two faces
+    let mut beside: Vec<FaceId> = Vec::new();
+    for e in face4::edges(b, p, None, false, None)? {
+        let across = edge::faces(b, e, None)?;
+        if across.iter().all(|&f| f == p) {
+            continue;
+        }
+        let [f, g] = across.as_slice() else {
+            return Ok(None);
+        };
+        let other = if *f == p { *g } else { *f };
+        if other == p || (*f != p && *g != p) || !edge::is_manifold(b, e)? {
+            return Ok(None);
+        }
+        if !beside.contains(&other) {
+            beside.push(other);
+        }
+    }
+    let &[f1, f2] = beside.as_slice() else {
+        return Ok(None);
+    };
+    if unmoved.contains(&f1) || unmoved.contains(&f2) {
+        return Ok(None);
+    }
+    // the axis: the first cylinder's or cone's of the three
+    let mut axis = None;
+    for f in [p, f1, f2] {
+        if let Some(
+            AnalyticSupport::Cylinder { placement, .. } | AnalyticSupport::Cone { placement, .. },
+        ) = face2::surface(b, f)?.and_then(AnalyticSupport::of)
+        {
+            axis = Some((placement.origin(), placement.z_axis()));
+            break;
+        }
+    }
+    let Some((origin, axis)) = axis else {
+        return Ok(None);
+    };
+    let (Some(strip), Some(n1), Some(n2)) = (
+        meridian_plane(k, b, p, origin, axis)?,
+        meridian_plane(k, b, f1, origin, axis)?,
+        meridian_plane(k, b, f2, origin, axis)?,
+    ) else {
+        return Ok(None);
+    };
+    // N1' and N2' meet, and neither meets the band within the tangency tolerance
+    let parallel = det::sin(tan_tol_deg.to_radians());
+    if [(n1, n2), (strip, n1), (strip, n2)].iter().any(|(a, b)| {
+        let sine = a.normal.cross(b.normal).length();
+        sine.is_nan() || sine <= parallel
+    }) {
+        return Ok(None);
+    }
+    let tolerance = b.tolerance();
+    // the band's two circles, and the neighbours' ridge before and after, lie off the axis:
+    // the ridge moves on a line, so it does all the way
+    let off_axis = [
+        crossing_radius(strip, n1, 0.0),
+        crossing_radius(strip, n2, 0.0),
+        crossing_radius(n1, n2, 0.0),
+        crossing_radius(n1, n2, d),
+    ]
+    .iter()
+    .all(|r| r.is_some_and(|r| r > tolerance));
+    if !off_axis {
+        return Ok(None);
+    }
+    let (Some(rail_1), Some(rail_2), Some(ridge)) = (
+        rail_from(strip, n1, n2),
+        rail_from(strip, n2, n1),
+        ridge_outside(strip, n1, n2, d),
+    ) else {
+        return Ok(None);
+    };
+    // both circles convex, and the neighbours' ridge on the band's inset or inside it
+    Ok((rail_1 < -tolerance && rail_2 < -tolerance && ridge <= tolerance).then_some([f1, f2]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{crossing_radius, rail_from, ridge_outside, Plane};
+    use crate::math::{Point3, Vec3};
+
+    /// A 0.5 chamfer between the wall x = 0 (material at x > 0) and the top z = 0
+    /// (material below): its plane through (0, 0, -0.5) and (0.5, 0, 0). Each rail is 0.5
+    /// inside the other face. The faces meet in the line x = z = 0, 0.5 / √2 outside the
+    /// chamfer; inset by d that ridge is at (d, -d) and the chamfer's plane has moved d, so
+    /// the ridge stands 0.5 / √2 - d (√2 - 1) outside it: on it at d = 0.5 / (2 - √2), the
+    /// distance at which the chamfer, 0.5 √2 wide and narrowing by 2 d tan 22.5°, closes.
+    #[test]
+    fn a_chamfers_ridge_reaches_its_inset_where_the_strip_closes() {
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let strip = Plane {
+            origin: Point3::new(0.25, 3.0, -0.25),
+            normal: Vec3::new(-s, 0.0, s),
+        };
+        let wall = Plane {
+            origin: Point3::new(0.0, 1.0, -4.0),
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+        };
+        let top = Plane {
+            origin: Point3::new(7.0, -2.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        };
+        for (near, far) in [(wall, top), (top, wall)] {
+            let got = rail_from(strip, near, far).unwrap();
+            assert!((got + 0.5).abs() < 1e-14, "{got}");
+        }
+        let closes = 0.5 / (2.0 - std::f64::consts::SQRT_2);
+        for d in [0.0, 0.5, closes, 1.0, 2.0] {
+            let want = 0.5 * s - d * (std::f64::consts::SQRT_2 - 1.0);
+            for (n1, n2) in [(wall, top), (top, wall)] {
+                let got = ridge_outside(strip, n1, n2, d).unwrap();
+                assert!((got - want).abs() < 1e-14, "{d}: {got} {want}");
+            }
+        }
+    }
+
+    /// Between neighbours nearly parallel to each other the ridge is far outside the
+    /// strip's inset while the rails' insets are still close: the strip z = 0 between the
+    /// planes through (-1, 0, 0) and (1, 0, 0) with normals (-c, 0, s) and (c, 0, s),
+    /// c = 9999 / 10001, s = 200 / 10001 (c² + s² = 1). Inset by d the neighbours are
+    /// ∓c x + s z = c - d and meet at x = 0, z = (c - d) / s, which is
+    /// (c - d (1 - s)) / s outside the strip's inset z = -d. At d = (c - τ / 4) / (1 - s)
+    /// that is τ / (4 s) = 12.5025 τ, though each rail's inset is only τ / 2 from the other
+    /// neighbour's: the strip is not eliminated there.
+    #[test]
+    fn a_ridge_far_outside_a_strip_between_nearly_parallel_faces_is_measured_as_such() {
+        let (c, s) = (9999.0 / 10001.0, 200.0 / 10001.0);
+        let strip = Plane {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let left = Plane {
+            origin: Point3::new(-1.0, 0.0, 0.0),
+            normal: Vec3::new(-c, 0.0, s),
+        };
+        let right = Plane {
+            origin: Point3::new(1.0, 0.0, 0.0),
+            normal: Vec3::new(c, 0.0, s),
+        };
+        let tau = 1e-6;
+        let d = (c - tau / 4.0) / (1.0 - s);
+        let got = ridge_outside(strip, left, right, d).unwrap();
+        let want = tau / (4.0 * s);
+        assert!((got - want).abs() < 1e-12, "{got} {want}");
+        assert!(got > 12.0 * tau);
+        // and it reaches the inset at d = c / (1 - s)
+        let closed = ridge_outside(strip, left, right, c / (1.0 - s)).unwrap();
+        assert!(closed.abs() < 1e-12, "{closed}");
+    }
+
+    /// A base between two flanks that lean towards each other is no chamfer of their wedge:
+    /// the base y = 0 (material above, normal (0, -1, 0)) of a section 20 wide whose flanks
+    /// rise through (∓10, 0) to (∓1, 10), normals (∓10, 9, 0) / √181. Then
+    /// n = a n1 + b n2 needs 9 (a + b) / √181 = -1 with a = b: a = b = -√181 / 18, both
+    /// negative, at every distance.
+    #[test]
+    fn a_base_between_flanks_leaning_together_is_no_strip_of_their_wedge() {
+        let r = 181f64.sqrt();
+        let base = Plane {
+            origin: Point3::new(0.0, 0.0, 15.0),
+            normal: Vec3::new(0.0, -1.0, 0.0),
+        };
+        let left = Plane {
+            origin: Point3::new(-10.0, 0.0, 0.0),
+            normal: Vec3::new(-10.0 / r, 9.0 / r, 0.0),
+        };
+        let right = Plane {
+            origin: Point3::new(10.0, 0.0, 0.0),
+            normal: Vec3::new(10.0 / r, 9.0 / r, 0.0),
+        };
+        for d in [0.0, 1.5, 3.0, 50.0] {
+            assert!(ridge_outside(base, left, right, d).is_none(), "{d}");
+            assert!(ridge_outside(base, right, left, d).is_none(), "{d}");
+        }
+        // each rail is 200 / √181 inside the other flank: both convex
+        let inside = rail_from(base, left, right).unwrap();
+        assert!((inside + 200.0 / r).abs() < 1e-12, "{inside}");
+    }
+
+    /// A cylinder's rim chamfer in its meridian: the top z = 30, the side r = 20 and the
+    /// cone through (17, 30) and (20, 26), 4 r + 3 z = 158. Its normal is 3/5 of the top's
+    /// and 4/5 of the side's, the side is 3 beyond the cone's point (17, 30) and the top on
+    /// it, so the ridge stands 12/5 - 2 d / 5 outside the cone's inset: on it at d = 6, where
+    /// the circles at r = 17 - d / 2 (on the top's inset) and r = 20 - d (on the side's)
+    /// are one, of radius 14.
+    #[test]
+    fn a_rim_chamfers_ridge_reaches_its_inset_where_its_circles_are_one() {
+        let cone = Plane {
+            origin: Point3::new(17.0, 0.0, 30.0),
+            normal: Vec3::new(0.8, 0.0, 0.6),
+        };
+        let top = Plane {
+            origin: Point3::new(0.0, 0.0, 30.0),
+            normal: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let side = Plane {
+            origin: Point3::new(20.0, 0.0, 0.0),
+            normal: Vec3::new(1.0, 0.0, 0.0),
+        };
+        for d in [0.0, 5.9, 6.0, 6.5, 10.0] {
+            for (n1, n2) in [(top, side), (side, top)] {
+                let got = ridge_outside(cone, n1, n2, d).unwrap();
+                assert!((got - (2.4 - 0.4 * d)).abs() < 1e-13, "{d}: {got}");
+            }
+            let on_top = crossing_radius(cone, top, d).unwrap();
+            let on_side = crossing_radius(cone, side, d).unwrap();
+            let ridge = crossing_radius(top, side, d).unwrap();
+            assert!((on_top - (17.0 - d / 2.0)).abs() < 1e-13, "{d}: {on_top}");
+            assert!((on_side - (20.0 - d)).abs() < 1e-13, "{d}: {on_side}");
+            assert!((ridge - (20.0 - d)).abs() < 1e-13, "{d}: {ridge}");
+        }
+        assert!((rail_from(cone, top, side).unwrap() + 3.0).abs() < 1e-13);
+        assert!((rail_from(cone, side, top).unwrap() + 4.0).abs() < 1e-13);
+        // parallel lines do not cross
+        assert!(crossing_radius(top, top, 1.0).is_none());
+    }
+}

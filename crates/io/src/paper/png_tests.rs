@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::f64::consts::{FRAC_PI_2, TAU};
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::paper::text::{Cluster, Embed, Font, FontFlags, FontGlyph, FontMetrics, PlacedGlyph, TextRun};
 use solidcraft_geom::paper::{Dashes, Group, Item, NoPictures, ObjectKind, Scene};
@@ -376,7 +376,7 @@ impl Pictures for Provider {
 }
 
 fn picture(source: u64, min: Vec2, max: Vec2, opacity: f64) -> Item {
-    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity })
+    Item::Picture(Picture { source, rect: Aabb2 { min, max }, opacity, clip: None })
 }
 
 fn pictured(scene: &Scene, options: PngOptions, pictures: &Provider) -> Image {
@@ -577,7 +577,7 @@ fn a_closed_strokes_dashes_run_round_its_corners() {
 
 #[test]
 fn weld_identification_renders_end_dashes_and_a_real_gap_in_png() {
-    use solidcraft_geom::weld::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
+    use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
     let weld = Weld {
         arrow_side: Some(WeldSide { kind: Kind::Fillet, size: None, length_mm: None, intermittent: None, contour: None }),
         other_side: None,
