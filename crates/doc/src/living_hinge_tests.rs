@@ -220,3 +220,36 @@ fn a_living_hinge_over_two_stacked_plates_cuts_their_shared_footprint() {
     assert!(one > 0);
     assert_eq!(slots(true), one);
 }
+
+/// Two plates apart (the second 200 mm along X, clear of the area) are both in scope: the union
+/// of disjoint outlines keeps both, the area lies over the first alone, and it is cut as when it
+/// is the only plate (review of #17485).
+#[test]
+fn a_living_hinge_with_a_second_plate_apart_cuts_the_plate_under_the_area() {
+    use cad_values::{Vec2, Vec3};
+    let slots = |apart: bool| {
+        let mut doc = plate();
+        if apart {
+            let far = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::new(200.0, 0.0, 0.0)),
+                length: "100 mm".into(),
+                width: "60 mm".into(),
+                height: "3 mm".into(),
+                operation: crate::Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(far, Some("Far")).unwrap();
+        }
+        let id = hinge_over(&mut doc, Vec2::new(30.0, 20.0), Vec2::new(70.0, 40.0), json!({}));
+        let mut model = crate::Model::default();
+        model.evaluate(&doc);
+        let r = model.results.iter().find(|r| r.id == id).unwrap();
+        assert!(r.error.is_none(), "apart {apart}: {:?}", r.error);
+        assert_eq!(model.state().bodies.len(), if apart { 2 } else { 1 });
+        r.state.living_hinge_report(id).expect("the hinge's report").slots
+    };
+    let one = slots(false);
+    assert!(one > 0);
+    assert_eq!(slots(true), one);
+}
