@@ -2755,33 +2755,11 @@ fn copy_number(stored: &str, derived: &str) -> Option<String> {
     (!number.is_empty() && number.bytes().all(|c| c.is_ascii_digit())).then(|| number.to_string())
 }
 
-/// The pieces join `fid` split off its bodies (`Touching::Separate`), in the order it names them
-/// from its `body_names` (#30840): the bodies its result has as pieces split off a body that its
-/// input did not have. `None` for any other feature, and for a body Pattern, which keeps its
-/// copies' names there.
-fn join_pieces(s: &Session, fid: u64) -> Option<Vec<String>> {
-    let at = s.doc.features.iter().position(|f| f.id == fid)?;
-    let f = s.doc.features.get(at)?;
-    if matches!(f.kind, FeatureKind::Pattern { .. }) {
-        return None;
-    }
-    let after = &s.model.result(fid)?.state;
-    after.kept_separate(fid)?;
-    // What the join started from: the last result before it.
-    let before = s.doc.features.iter().take(at).rev().find_map(|g| s.model.result(g.id)).map(|r| &r.state);
-    let had = |n: &str| before.is_some_and(|b| b.body(n).is_some());
-    let pieces: Vec<String> = after.bodies.iter().filter(|b| b.split_from.is_some() && !had(&b.name)).map(|b| b.name.clone()).collect();
-    (!pieces.is_empty()).then_some(pieces)
-}
-
-/// The join that split body `name` off a body of feature `maker`'s, where its name is kept
-/// (#30840). `None` when `maker` built it, or no join split it off.
-fn join_piece_owner(s: &Session, name: &str, maker: u64) -> Option<u64> {
-    if s.model.result(maker).is_some_and(|r| r.state.bodies.iter().any(|b| b.name == name && b.feature == maker)) {
-        return None;
-    }
-    let at = s.doc.features.iter().position(|f| f.id == maker)?;
-    s.doc.features.iter().skip(at + 1).map(|f| f.id).find(|&id| join_pieces(s, id).is_some_and(|pieces| pieces.iter().any(|p| p == name)))
+/// The join that split body `name` off one of its targets, where its name is kept (#30840): the
+/// last one whose pieces include it. `None` for a body that is no such piece.
+fn join_piece_owner(s: &Session, st: &solidcraft_doc::ModelState, name: &str) -> Option<u64> {
+    st.body(name).filter(|b| b.split_from.is_some())?;
+    s.doc.features.iter().rev().map(|f| f.id).find(|&id| s.model.result(id).is_some_and(|r| r.state.split_off(id).iter().any(|p| p == name)))
 }
 
 /// Apply one or more validated `(old, target)` body renames on producer feature `fid` in a
@@ -2805,10 +2783,12 @@ fn apply_feature_body_renames(
     // names too.
     let made = s.model.result(fid).map_or(&st.bodies, |r| &r.state.bodies);
     // The material a cut kept (#29393) has its names in the feature's `kept_names`, in the order
-    // it makes them, apart from the names of its other bodies. A join makes no body of its own:
-    // its names are those of the pieces it split off (#30840).
-    let siblings: Vec<String> =
-        join_pieces(s, fid).unwrap_or_else(|| made.iter().filter(|x| x.feature == fid && !x.kept_removed).map(|x| x.name.clone()).collect());
+    // it makes them, apart from the names of its other bodies.
+    let siblings: Vec<String> = made.iter().filter(|x| x.feature == fid && !x.kept_removed).map(|x| x.name.clone()).collect();
+    // So do the pieces a join split off in its `split_names` (#30840), in the order it lists them.
+    let split: Vec<String> = s.model.result(fid).map(|r| r.state.split_off(fid).to_vec()).unwrap_or_default();
+    let split_renames: Vec<(usize, &str)> =
+        pairs.iter().filter_map(|(old, target)| split.iter().position(|n| n == old).map(|k| (k, target.as_str()))).collect();
     let kept_siblings: Vec<String> = made.iter().filter(|x| x.feature == fid && x.kept_removed).map(|x| x.name.clone()).collect();
     let kept_index: std::collections::HashMap<&str, usize> = kept_siblings.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let kept_renames: Vec<(usize, &str)> =
@@ -2816,7 +2796,7 @@ fn apply_feature_body_renames(
     let sibling_index: std::collections::HashMap<&str, usize> = siblings.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
     let indexed: Vec<(&str, usize, &str)> = pairs
         .iter()
-        .filter(|(old, _)| !kept_index.contains_key(old.as_str()))
+        .filter(|(old, _)| !kept_index.contains_key(old.as_str()) && !split.contains(old))
         .map(|(old, target)| (old.as_str(), sibling_index.get(old.as_str()).copied().unwrap_or(0), target.as_str()))
         .collect();
     // A kept body with no name stored for it is numbered by the counter.
@@ -2934,8 +2914,18 @@ fn apply_feature_body_renames(
             f.set_requested_kept_name(k, target);
         }
     }
-    if indexed.is_empty() && !kept_renames.is_empty() {
-        // Only kept bodies were renamed: the feature's other names stay as they are.
+    // Only the renamed pieces take a name of their own: the others stay named after their
+    // targets, and follow a rename of one.
+    for &(k, target) in &split_renames {
+        if f.split_names.len() <= k {
+            f.split_names.resize(k + 1, String::new());
+        }
+        if let Some(stored) = f.split_names.get_mut(k) {
+            *stored = target.to_string();
+        }
+    }
+    if indexed.is_empty() && (!kept_renames.is_empty() || !split_renames.is_empty()) {
+        // Only kept bodies or split-off pieces were renamed: the feature's other names stay.
     } else if let (Some(pins), FeatureKind::FrameMember { names, .. }) = (own_pins, &mut f.kind) {
         *names = pins;
         f.body_names.clear();
@@ -3039,7 +3029,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     let maker = st.body(&old).ok_or_else(|| bad(cmd, format!("no body `{old}`")))?.feature;
     // A piece a join split off is still its first piece's feature's body, but its name is kept on
     // the join (#30840).
-    let fid = join_piece_owner(s, &old, maker).unwrap_or(maker);
+    let fid = join_piece_owner(s, &st, &old).unwrap_or(maker);
     let pairs = vec![(old.clone(), name.to_string())];
     let renames = BTreeMap::from([(old.clone(), name.to_string())]);
     apply_feature_body_renames(s, cmd, fid, &pairs, &renames, &st)?;
@@ -4704,6 +4694,56 @@ mod tests {
             run(&mut s, "edit.undo", json!({}));
             assert_eq!(names(&s), ["A", "A (1)"], "{how}: undone");
         }
+    }
+
+    /// #30840: a piece's new name is the join's own, apart from the names a feature keeps for its
+    /// own bodies: a primitive that made a body named `Tool` before it became a join keeps that
+    /// name for when it makes one again, and its pieces are still named after their targets. A
+    /// design opened with its saved model renames a piece as one evaluated afresh does, and a
+    /// piece renamed to the name of a target the join used up is renamed again on the join.
+    #[test]
+    fn a_piece_a_join_split_off_keeps_its_name_on_the_join() {
+        let ok = |s: &Session| s.model.results.iter().all(|r| r.error.is_none());
+        let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [10, 10, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["A"]}));
+        assert_eq!(names(&s), ["A", "A (1)"]);
+
+        // A name the feature keeps for a body of its own is not a piece's.
+        let mut doc = (*s.doc).clone();
+        doc.features[1].body_names = vec!["Tool".to_string()];
+        let mut kept = Session::new(doc);
+        kept.refresh();
+        assert!(ok(&kept), "{:?}", errors(&kept));
+        assert_eq!(names(&kept), ["A", "A (1)"]);
+
+        // Opened with its saved model, without evaluating the timeline again.
+        let doc = (*s.doc).clone();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let mut opened = Session::new(doc);
+        opened.model = solidcraft_doc::Model::adopt(&opened.doc, &saved).unwrap();
+        run(&mut opened, "body.rename", json!({"body": "A (1)", "name": "Stopper"}));
+        assert!(ok(&opened), "{:?}", errors(&opened));
+        assert_eq!(names(&opened), ["A", "Stopper"]);
+        assert_eq!(opened.doc.features[1].split_names, ["Stopper"]);
+        assert!(opened.doc.features[0].body_names.iter().all(|n| n != "Stopper"), "{:?}", opened.doc.features[0].body_names);
+
+        // A Combine's piece is the Combine's whatever name it has: renamed twice, it takes the
+        // second name on the Combine too, and no body of the features before it is renamed.
+        let mut t = Session::default();
+        run(&mut t, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "A"}));
+        run(&mut t, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B"}));
+        run(&mut t, "solid.box", json!({"corner": [15, 10, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "C"}));
+        // B overlaps A; C touches B along an edge alone, so it is split off again.
+        run(&mut t, "solid.combine", json!({"target": "A", "tools": ["B", "C"], "operation": "join"}));
+        assert_eq!(names(&t), ["A", "A (1)"]);
+        run(&mut t, "body.rename", json!({"body": "A (1)", "name": "Lug"}));
+        run(&mut t, "body.rename", json!({"body": "Lug", "name": "Stopper"}));
+        assert!(ok(&t), "{:?}", errors(&t));
+        assert_eq!(names(&t), ["A", "Stopper"]);
+        assert_eq!(t.doc.features[3].split_names, ["Stopper"]);
+        assert_eq!(t.doc.features.iter().take(3).map(|f| f.body_names.clone()).collect::<Vec<_>>(), [["A"], ["B"], ["C"]]);
     }
 
     /// #1108: a primitive's `targets` are its participants, kept beside its kind; a rename

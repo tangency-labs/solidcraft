@@ -305,6 +305,7 @@ fn a_rebuilt_history_that_cannot_be_inserted_falls_back_to_solids() {
         keep_removed: false,
         kept_names: Vec::new(),
         requested_kept_names: Vec::new(),
+        split_names: Vec::new(),
         profile_frame: None,
         kind: solidcraft_doc::FeatureKind::Sketch {
             plane: solidcraft_doc::PlaneRef::Origin { name: "XY".into() },
