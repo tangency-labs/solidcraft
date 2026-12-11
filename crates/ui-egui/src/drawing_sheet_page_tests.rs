@@ -2681,6 +2681,55 @@ fn esc_during_a_placed_drag_moves_nothing() {
     assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
 }
 
+/// A drag that rests, moves on and is let go is still one undo step, and ends where one move by the
+/// whole way puts the table: the rest moved part of the way, the release the rest. One undo puts the
+/// table back exactly where it was.
+#[test]
+fn a_rested_drag_then_moved_on_and_let_go_is_one_undo_step_and_one_way() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let (first, second) = (egui::vec2(30.0, 20.0), egui::vec2(25.0, -35.0));
+    drag_in_frames(&mut h, from, first, 20);
+    h.frames(3);
+    let rested = h.app.session.doc.to_json();
+    assert_ne!(rested, original, "the rest moved the table");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the rest is the drag's one undo step");
+    for k in 1..=20 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + first + second * (k as f32 / 20.0))]);
+    }
+    assert_eq!(h.app.session.doc.to_json(), rested, "moving on runs nothing");
+    release(&mut h, from + first + second);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the rest and the release are one undo step");
+    let moved = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back exactly");
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let way = at.paper(from + first + second) - at.paper(from);
+    h.app.run("drawing.object.move", json!({"objects": [solidcraft_engine::doc::ids::encode(table)], "by_mm": [way.x, way.y]})).unwrap();
+    assert!(same_places(&moved, &h.app.session.doc.to_json()), "the drag ends where one move by its way puts the table");
+}
+
+/// Whether two JSON texts hold the same numbers to a micrometre: a way moved in two parts adds the
+/// same floating point numbers in another order.
+fn same_places(a: &str, b: &str) -> bool {
+    fn walk(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => (x.as_f64().unwrap_or(f64::NAN) - y.as_f64().unwrap_or(f64::NAN)).abs() < 1e-6,
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| walk(x, y)),
+            (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| walk(v, w))),
+            _ => a == b,
+        }
+    }
+    match (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)) {
+        (Ok(a), Ok(b)) => walk(&a, &b),
+        _ => false,
+    }
+}
+
 /// A balloon's arrow tip drags as a view does too: nothing until the pointer lets go, then one
 /// `drawing.balloon.edit` puts the tip where it went, one undo step.
 #[test]
