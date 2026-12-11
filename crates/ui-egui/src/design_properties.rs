@@ -413,7 +413,8 @@ pub fn open_selected(app: &mut SolveApp) {
         [solidcraft_engine::Sel::Occurrence { path }] if !path.is_empty() => {
             ("occurrence.properties", json!({"occurrence": path.last(), "path": path}))
         }
-        _ => ("component.properties", json!({})),
+        // Named, so the card stays this component's when another one is activated.
+        _ => ("component.properties", json!({"component": app.session.active_component})),
     };
     open_object(app, command, &params, String::new());
 }
@@ -1085,6 +1086,21 @@ mod tests {
         h.app.run("parameters.change", json!({"name":"len","expression":"20 mm"})).unwrap();
         h.frames(3);
         assert!(volume(&h).is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the body as it is now: {:?}", volume(&h));
+    }
+
+    /// With nothing selected the window is of the active component. It stays that component's
+    /// when another one is activated, as the design changing measures it again.
+    #[test]
+    fn the_open_window_keeps_its_component_when_another_is_activated() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "X", "activate": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.run("component.create", json!({"name": "Y", "parent": 0, "activate": false})).unwrap();
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        h.app.run("component.activate", json!({"component": "Y"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), Some("X"));
     }
 
     /// #5203: Properties on a large assembly took seconds on the window thread, which froze it.
