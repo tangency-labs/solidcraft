@@ -6597,6 +6597,36 @@ fn a_draft_past_where_a_short_walls_sides_meet_ends_the_wall_in_a_point() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #30176: a block's four sides drafted in about the bottom at atan 0.8 (38.6598... deg) lean in
+/// 0.8 per unit of height. On a 40 × 40 × 25 block they meet in one point at the top, so the
+/// top closes to nothing and the block becomes a pyramid, 40² × 25 / 3 = 13333.333333333 with
+/// 5 faces, 8 edges and 5 vertices. Each edge of the top is cut by both its neighbours only at
+/// the apex, so none was mated: the top kept its old loop, and the sides' edges that closed
+/// at the apex were refused as edges that vanish. On a 60 × 40 block the sides meet in a ridge
+/// 20 long instead (the top's long edges mate, its short ones close): 40 × 20 × 25 / 2
+/// (the prism under the ridge) + 40² × 25 / 3 (the two half pyramids) = 23333.333333333,
+/// which built before.
+#[test]
+fn a_draft_whose_sides_meet_in_a_point_at_the_top_makes_a_pyramid() {
+    let angle = format!("{} deg", cad_geom::det::atan(0.8).to_degrees());
+    for (length, want, counts) in
+        [(40.0, 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 8, 5]), (60.0, 40.0 * 20.0 * 25.0 / 2.0 + 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 9, 6])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+        let sides = [[0.0, 20.0, 12.5], [length, 20.0, 12.5], [length / 2.0, 0.0, 12.5], [length / 2.0, 40.0, 12.5]];
+        let draft =
+            json!({"body": "Block", "faces": sides, "angle": angle, "neutral": {"origin": [0, 0, 0], "normal": [0, 0, 1]}, "pull": [0, 0, 1]});
+        s.execute("solid.draft", &draft).unwrap_or_else(|e| panic!("{length} long: {e}"));
+        let v = body_volume(&s, "Block");
+        assert!((v - want).abs() < 1e-9 * want, "{length} long: {v} against {want}");
+        let state = s.model.state();
+        let b = &state.body("Block").unwrap().body;
+        assert_eq!([b.shell_count(), b.face_count(), b.edge_count(), b.vertex_count()], counts, "{length} long");
+        assert!(b.validity().is_empty(), "{length} long: {:?}", b.validity());
+    }
+}
+
 /// #25712: drafting walls extruded from a slot sketch whose semicircular arc ends sit ~1e-11 mm
 /// off their circles (ordinary sketch-solver rounding) must succeed instead of failing
 /// `AnalyticSupport::build`.
@@ -7972,4 +8002,43 @@ fn bench_edge_mid_sampled_bodies() {
     for r in &rows {
         println!("{r}");
     }
+}
+
+// Refs #8842: the annular end of a revolved tube must accept a sketch.
+#[test]
+fn revolved_tube_end_accepts_an_exact_face_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,-20],"p1":[15,0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":1,"axis":"Z"}));
+    let attached = run(&mut s, "sketch.create", json!({"plane":{"face":[12,0,20]}}));
+    assert_eq!(attached["attachment"], "exact_face");
+    run(&mut s, "sketch.finish", json!({}));
+    // Annulus radii 15 and 10, height 20: pi * (225 - 100) * 20.
+    let expected = 2500.0 * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5);
+}
+
+// Refs #8890: reference distances can put a larger shallow hole over a bore.
+#[test]
+fn referenced_shallow_hole_can_enlarge_an_existing_bore() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-25,-35],"p1":[25,35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":1,"distance":"15"}));
+    run(&mut s, "solid.hole", json!({"position":[0,0,15],"diameter":"10","depth":"15"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "depth":"5", "diameter":"22", "position":[23,0,15], "type":"simple",
+            "references":[{"distance":"25","edge":[25,0,15]},
+                          {"distance":"35","edge":[0,-35,15]}]
+        }),
+    );
+    // Stock 50*70*15, radius 5 for the lower 10, radius 11 for the upper 5.
+    let expected = 52500.0 - (25.0 * 10.0 + 121.0 * 5.0) * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5);
 }

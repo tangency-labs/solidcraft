@@ -453,6 +453,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "from?: [x,y,z] near the end of the face the thread starts at (default: the face's only free end, the one with no material past it; else the end the `face` point lies within a third of the face of; a pick in the middle of a face whose ends are alike is refused); ",
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
+            "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
             "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
@@ -697,7 +698,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // The participants only pick the scope here; the feature itself refuses a list of the
     // wrong type (`add_feature`), so a wrong type cannot make this cut anything. This preview
     // cannot fail, so it reads the list leniently.
-    let parts = string_list_or_default(p, "participants");
+    let mut parts = string_list_or_default(p, "participants");
+    // "*" is what a cut that takes every body saves, which Edit Feature gives back (#1234): it is
+    // no body's name, and `auto` reads it as the command did when it made the cut.
+    if parts == ["*"] {
+        parts.clear();
+    }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
@@ -8637,6 +8643,21 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
+    // A value that is no length is refused, as the strict schema check refuses it; left out or
+    // null, there is no clearance.
+    let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
+    if let Some(c) = &clearance {
+        check_expr(s, c, Kind::Length, cmd, "clearance")?;
+        // as the thread evaluates it: a bare number beside a parameter in the design's unit
+        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
+            .map_err(|err| bad(cmd, format!("clearance: {err}")))?;
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
+        }
+        if value > 0.0 && !modeled {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_COSMETIC));
+        }
+    }
     let designation_is_none = designation.is_none();
     let continuous_flanks = match p.get("continuous_flanks") {
         None => true,
@@ -8664,6 +8685,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,

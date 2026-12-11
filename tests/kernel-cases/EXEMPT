@@ -788,7 +788,7 @@ view.bottom                       the view: camera, layout, display
 view.browser                      the view: camera, layout, display
 view.delete                       the view: camera, layout, display
 view.fit                          the view: camera, layout, display
-view.frame                        the view: camera, layout, display
+view.frame                        the view: the design's own FRONT and TOP, no geometry (crates/engine/src/cmd/browser.rs tests)
 view.front                        the view: camera, layout, display
 view.graphics_preset              the view: camera, layout, display
 view.grid                         the view: camera, layout, display
@@ -799,6 +799,7 @@ view.isolate_others               display-only preference: crates/engine/src/cmd
 view.isometric                    the view: camera, layout, display
 view.layout                       the view: camera, layout, display
 view.left                         the view: camera, layout, display
+view.level                        the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.list                         the view: camera, layout, display
 view.navigate                     the view: camera, layout, display
 view.navigation_bar               the view: camera, layout, display

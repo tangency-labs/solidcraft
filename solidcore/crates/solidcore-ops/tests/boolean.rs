@@ -10963,3 +10963,380 @@ fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
         assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
     }
 }
+
+/// tangency-labs/solidcraft#29959: a cylinder of radius `R/2` centred at `(R/2 + g, 0, 0)`
+/// cutting or intersecting a sphere of radius `R` at the origin (Viviani's curve at `g = 0`)
+/// must build as a valid manifold solid across the near-tangent tolerance band on both sides
+/// of `g = 0`, at both `R = 10` and `R = 10_000` (and across cylinder seam orientations and
+/// rigid rotations).
+///
+/// Exact Viviani volumes and first-order slope at `g = 0` (by Reynolds transport theorem on
+/// the circle `x = (R/2)(1 + cos θ), y = (R/2) sin θ`, where `√(R² - x² - y²) = R|sin(θ/2)|`):
+/// - `V(ball) = (4/3) π R³`
+/// - `V(ball ∩ cyl) = R³ (2π/3 − 8/9) − (4/3) R² g + O(R g²)` (`1205.506213504` at `R = 10, g = 0`)
+/// - `V(ball \ cyl) = R³ (2π/3 + 8/9) + (4/3) R² g + O(R g²)` (`2983.283991282` at `R = 10, g = 0`)
+#[test]
+fn near_tangent_cylinder_through_sphere_builds_across_tolerance_band() {
+    all_fixes();
+
+    // 1. R = 10 full sweep (both default seam 0 and SolidCraft's odd seam angle 0.6131 rad),
+    // verifying exact g = 0 Viviani volumes, first-order linear expansion in g, and
+    // V(sub) + V(int) = V(ball).
+    let r = 10.0_f64;
+    let v_ball = (4.0 / 3.0) * PI * r * r * r;
+    let v_sub_0 = r * r * r * (2.0 * PI / 3.0 + 8.0 / 9.0);
+    let v_int_0 = r * r * r * (2.0 * PI / 3.0 - 8.0 / 9.0);
+    let dv_dg = (4.0 / 3.0) * r * r;
+    let offsets = [
+        -1e-3, -1e-4, -2e-5, -1e-5, 0.0, 1e-6, 1e-5, 2e-5, 5e-5, 1e-4, 1e-3,
+    ];
+    for seam_rad in [0.0_f64, 0.6131_f64] {
+        for &g in &offsets {
+            let make_pair = || {
+                let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+                let cyl =
+                    solidcore_ops::make_cylinder([0.5 * r + g, 0.0, -1.5 * r], 0.5 * r, 3.0 * r)
+                        .unwrap();
+                if seam_rad != 0.0 {
+                    let xfm = solidcore_ops::affine::rotation(
+                        [0.5 * r + g, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        seam_rad,
+                    )
+                    .unwrap();
+                    cyl.transform(&xfm).unwrap();
+                }
+                (ball, cyl)
+            };
+
+            let (b_sub, c_sub) = make_pair();
+            let sub = boolean(b_sub, c_sub, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("R=10 seam={seam_rad} g={g:+.1e} sub err: {e:?}"))
+                .expect("non-empty subtract");
+            let chk_sub = sub.check(CheckLevel::All).unwrap();
+            assert_eq!(
+                chk_sub.failures, 0,
+                "R=10 seam={seam_rad} g={g:+.1e} sub failed check:\n{}",
+                chk_sub.text
+            );
+            assert!(
+                sub.is_manifold_solid().unwrap(),
+                "R=10 seam={seam_rad} g={g:+.1e} sub not manifold"
+            );
+            let v_sub = sub.volume(1e-6).unwrap();
+
+            let (b_int, c_int) = make_pair();
+            let inter = boolean(b_int, c_int, BooleanOp::Intersect)
+                .unwrap_or_else(|e| panic!("R=10 seam={seam_rad} g={g:+.1e} int err: {e:?}"))
+                .expect("non-empty intersect");
+            let chk_int = inter.check(CheckLevel::All).unwrap();
+            assert_eq!(
+                chk_int.failures, 0,
+                "R=10 seam={seam_rad} g={g:+.1e} int failed check:\n{}",
+                chk_int.text
+            );
+            assert!(
+                inter.is_manifold_solid().unwrap(),
+                "R=10 seam={seam_rad} g={g:+.1e} int not manifold"
+            );
+            let v_int = inter.volume(1e-6).unwrap();
+
+            assert!(
+                (v_sub + v_int - v_ball).abs() < 1e-2,
+                "R=10 seam={seam_rad} g={g:+.1e}: V(sub)+V(int)={} != V(ball)={v_ball}",
+                v_sub + v_int
+            );
+            let exp_sub = v_sub_0 + dv_dg * g;
+            let exp_int = v_int_0 - dv_dg * g;
+            let tol = if g == 0.0 { 1e-4 } else { 5e-3 };
+            assert!(
+                (v_sub - exp_sub).abs() < tol,
+                "R=10 seam={seam_rad} g={g:+.1e} sub vol {v_sub} != {exp_sub} (tol {tol})"
+            );
+            assert!(
+                (v_int - exp_int).abs() < tol,
+                "R=10 seam={seam_rad} g={g:+.1e} int vol {v_int} != {exp_int} (tol {tol})"
+            );
+        }
+    }
+
+    // 2. Rigid rotation control at R = 10 across the near-tangent band.
+    let rot = solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 37.0 * PI / 180.0)
+        .unwrap();
+    for g in [-1e-5, 1e-6, 1e-5, 2e-5] {
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+            let cyl = solidcore_ops::make_cylinder([0.5 * r + g, 0.0, -1.5 * r], 0.5 * r, 3.0 * r)
+                .unwrap();
+            ball.transform(&rot).unwrap();
+            cyl.transform(&rot).unwrap();
+            let res = boolean(ball, cyl, op).unwrap().unwrap();
+            let chk = res.check(CheckLevel::All).unwrap();
+            assert_eq!(
+                chk.failures, 0,
+                "R=10 rot37 g={g:+.1e} {op:?} failed:\n{}",
+                chk.text
+            );
+            assert!(res.is_manifold_solid().unwrap());
+        }
+    }
+
+    // 3. Large scale R = 10_000 (SolidCraft's odd cylinder seam 0.6131 rad) across the
+    // near-tangent band [-2e-5, +2e-5].
+    let r_big = 10_000.0_f64;
+    let v_big_ball = (4.0 / 3.0) * PI * r_big * r_big * r_big;
+    for g in [-2e-5, -1e-5, 0.0, 1e-6, 1e-5, 2e-5] {
+        let make_big = || {
+            let ball = make_sphere([0.0, 0.0, 0.0], r_big).unwrap();
+            let cyl = solidcore_ops::make_cylinder(
+                [0.5 * r_big + g, 0.0, -1.5 * r_big],
+                0.5 * r_big,
+                3.0 * r_big,
+            )
+            .unwrap();
+            let xfm = solidcore_ops::affine::rotation(
+                [0.5 * r_big + g, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                0.6131_f64,
+            )
+            .unwrap();
+            cyl.transform(&xfm).unwrap();
+            (ball, cyl)
+        };
+        let (b_sub, c_sub) = make_big();
+        let sub = boolean(b_sub, c_sub, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("R=10000 g={g:+.1e} sub err: {e:?}"))
+            .expect("non-empty subtract");
+        let chk_sub = sub.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_sub.failures, 0,
+            "R=10000 g={g:+.1e} sub failed check:\n{}",
+            chk_sub.text
+        );
+        assert!(sub.is_manifold_solid().unwrap());
+        let v_sub = sub.volume(1e-6).unwrap();
+
+        let (b_int, c_int) = make_big();
+        let inter = boolean(b_int, c_int, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("R=10000 g={g:+.1e} int err: {e:?}"))
+            .expect("non-empty intersect");
+        let chk_int = inter.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_int.failures, 0,
+            "R=10000 g={g:+.1e} int failed check:\n{}",
+            chk_int.text
+        );
+        assert!(inter.is_manifold_solid().unwrap());
+        let v_int = inter.volume(1e-6).unwrap();
+
+        assert!(
+            ((v_sub + v_int - v_big_ball) / v_big_ball).abs() < 1e-4,
+            "R=10000 g={g:+.1e}: V(sub)+V(int)={} vs V(ball)={v_big_ball}",
+            v_sub + v_int
+        );
+    }
+}
+
+/// Regression for #30533: subtracting a box from a body reloaded via `.smb` (`to_smb` /
+/// `from_smb`) must produce the same valid, copyable, measurable solid as subtracting from
+/// the original body, never returning `Ok` with a dangling edge reference.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's section arc angles
+fn cut_after_smb_roundtrip_preserves_valid_topology() {
+    use solidcore::kernel::UpstreamFixes;
+    use solidcore_ops::sweep::loft;
+
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let side_profile = {
+        let (x, l, t, r) = (-12.0, 7.6, 1.5, 1.1);
+        let arc = |y: f64, start: f64| Curve::Arc {
+            center: [x, y, 0.0],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start,
+            end: start + PI,
+        };
+        vec![
+            line([x, 0.0, -t], [x, l, -t]),
+            line([x, l, -t], [x, l, -r]),
+            arc(l, -PI / 2.0),
+            line([x, l, r], [x, l, t]),
+            line([x, l, t], [x, 0.0, t]),
+            line([x, 0.0, t], [x, 0.0, r]),
+            arc(0.0, PI / 2.0),
+            line([x, 0.0, -r], [x, 0.0, -t]),
+        ]
+    };
+    let section = |xa: f64, xb: f64, y: f64| {
+        let (apex, shoulder, bottom, bev) = (1.48, 1.18, -1.48, 0.15);
+        let (ax, bx) = (xa + bev, xb - bev);
+        let half = (bx - ax) / 2.0;
+        let sag = apex - shoulder;
+        let radius = (half * half + sag * sag) / (2.0 * sag);
+        let cz = apex - radius;
+        let a0 = det::atan2(shoulder - cz, half);
+        vec![
+            Curve::Arc {
+                center: [(ax + bx) / 2.0, y, cz],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: a0,
+                end: PI - a0,
+            },
+            line([ax, y, shoulder], [xa, y, shoulder - bev]),
+            line([xa, y, shoulder - bev], [xa, y, bottom]),
+            line([xa, y, bottom], [xb, y, bottom]),
+            line([xb, y, bottom], [xb, y, shoulder - bev]),
+            line([xb, y, shoulder - bev], [bx, y, shoulder]),
+        ]
+    };
+
+    // Build slab with swept B-spline round ends (without `linear_sweep_arc_is_cylinder`).
+    session::set_thread_fixes(
+        UpstreamFixes::NAMES
+            .iter()
+            .copied()
+            .filter(|&n| n != "linear_sweep_arc_is_cylinder"),
+    )
+    .unwrap();
+    let slab = extrude(
+        &side_profile,
+        [1.0, 0.0, 0.0],
+        24.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let taper = loft(
+        &[section(3.55, 10.07, -1.4), section(3.36, 9.53, 9.0)],
+        1,
+        true,
+    )
+    .unwrap();
+    let body = boolean(slab, taper, BooleanOp::Intersect).unwrap().unwrap();
+
+    all_fixes();
+    let top = || make_box([-13.0, -15.0, 1.02], [26.0, 30.0, 6.0]).unwrap();
+    let orig_cut = boolean(body.copy().unwrap(), top(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let orig_vol = volume(&orig_cut);
+    assert!(orig_cut.check(CheckLevel::All).unwrap().is_valid());
+
+    for ascii in [false, true] {
+        let reloaded = Body::from_smb(body.to_smb(ascii).unwrap(), ascii).unwrap();
+        let cut = boolean(reloaded, top(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let vol = cut
+            .volume(1e-9)
+            .unwrap_or_else(|e| panic!("ascii={ascii}: volume failed: {e:?}"));
+        assert!(
+            near(vol, orig_vol),
+            "ascii={ascii}: volume {vol} != orig {orig_vol}"
+        );
+        let _ = cut
+            .copy()
+            .unwrap_or_else(|e| panic!("ascii={ascii}: copy failed: {e:?}"));
+        let chk = cut
+            .check(CheckLevel::All)
+            .unwrap_or_else(|e| panic!("ascii={ascii}: check failed: {e:?}"));
+        assert!(chk.is_valid(), "ascii={ascii}: {}", chk.text);
+        let _ = cut
+            .to_record()
+            .unwrap_or_else(|e| panic!("ascii={ascii}: to_record failed: {e:?}"));
+    }
+}
+
+/// Regression for #30534: subtracting a straight prism whose sloping bottom crosses a twisted
+/// ruled loft face and meets it at the wedge's top corner line must produce a valid solid
+/// without `SmBSplineCurve::Test #15 Bad Repeated CPts`.
+#[test]
+fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
+    use solidcore_ops::sweep::loft;
+
+    all_fixes();
+    let section = |x: f64, yz: &[[f64; 2]]| -> Vec<Curve> {
+        let n = yz.len();
+        (0..n)
+            .map(|i| Curve::Line {
+                start: [x, yz[i][0], yz[i][1]],
+                end: [x, yz[(i + 1) % n][0], yz[(i + 1) % n][1]],
+            })
+            .collect()
+    };
+    let ruled = |a: &[[f64; 2]], b: &[[f64; 2]], x0: f64, x1: f64| -> Body {
+        loft(&[section(x0, a), section(x1, b)], 1, true).unwrap()
+    };
+
+    let block = make_box([-100.0, -125.0, -15.0], [200.0, 250.0, 30.0]).unwrap();
+    let wedge = ruled(
+        &[[-125.0, 15.0], [-125.0, -10.0], [-31.25, 15.0]],
+        &[[-125.0, 15.0], [-125.0, 10.0], [-31.25, 15.0]],
+        -125.0,
+        -12.5,
+    );
+    let cut = boolean(block, wedge, BooleanOp::Subtract).unwrap().unwrap();
+    let ramp_section = [
+        [-125.0, 30.0],
+        [-125.0, 5.0],
+        [-31.25, 15.0],
+        [-31.25, 30.0],
+    ];
+    let ramp = ruled(&ramp_section, &ramp_section, -250.0, 250.0);
+    let result = boolean(cut, ramp, BooleanOp::Subtract).unwrap().unwrap();
+
+    let vol = result.volume(1e-9).unwrap();
+    let want = 1_391_560.872_4;
+    assert!(
+        (vol - want).abs() <= 1e-3,
+        "volume {vol:.6} != expected {want:.6}"
+    );
+    let chk = result.check(CheckLevel::All).unwrap();
+    assert!(chk.is_valid(), "single-wedge check failed:\n{}", chk.text);
+    assert!(result.is_manifold_solid().unwrap());
+
+    // Second symmetric wedge from the opposite end (x from 125 to 12.5) before the ramp.
+    let block2 = make_box([-100.0, -125.0, -15.0], [200.0, 250.0, 30.0]).unwrap();
+    let wedge_l = ruled(
+        &[[-125.0, 15.0], [-125.0, -10.0], [-31.25, 15.0]],
+        &[[-125.0, 15.0], [-125.0, 10.0], [-31.25, 15.0]],
+        -125.0,
+        -12.5,
+    );
+    let wedge_r = ruled(
+        &[[-125.0, 15.0], [-125.0, 10.0], [-31.25, 15.0]],
+        &[[-125.0, 15.0], [-125.0, -10.0], [-31.25, 15.0]],
+        12.5,
+        125.0,
+    );
+    let cut_both = boolean(
+        boolean(block2, wedge_l, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap(),
+        wedge_r,
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let ramp2 = ruled(&ramp_section, &ramp_section, -250.0, 250.0);
+    let result_both = boolean(cut_both, ramp2, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let vol_both = result_both.volume(1e-9).unwrap();
+    let want_both = 1_376_871.744_8;
+    assert!(
+        (vol_both - want_both).abs() <= 1e-2,
+        "double-wedge volume {vol_both:.6} != expected {want_both:.6}"
+    );
+    let chk_both = result_both.check(CheckLevel::All).unwrap();
+    assert!(
+        chk_both.is_valid(),
+        "double-wedge check failed:\n{}",
+        chk_both.text
+    );
+    assert!(result_both.is_manifold_solid().unwrap());
+}
