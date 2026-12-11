@@ -97,6 +97,7 @@ impl SolveApp {
         self.file_picker.is_some()
             || self.saving.is_some()
             || self.disk_prompt
+            || self.insert_design_options.is_some()
             || (crate::documents::saving_to_close(self) && crate::save_job::host_pending(self, self.session.uid))
     }
 
@@ -120,6 +121,25 @@ impl SolveApp {
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
         self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(filters)), Box::new(complete));
+    }
+
+    /// Open one or more files of this type. A host with [`crate::Services::pick_open_many`] shows
+    /// a dialog that allows several files. Without one, the ordinary open dialog answers one path.
+    pub(crate) fn pick_open_many_for(&mut self, extensions: &[&str], complete: impl FnOnce(&mut SolveApp, Vec<String>) + 'static) {
+        let filters: Vec<OpenFilter> = (!extensions.is_empty()).then(|| OpenFilter::unnamed(extensions)).into_iter().collect();
+        if self.services.pick_open_many.is_none() {
+            self.pick_open_for(extensions, move |app, path| complete(app, path.into_iter().collect()));
+            return;
+        }
+        if self.file_picker_busy() {
+            return;
+        }
+        solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
+        let Some(future) = self.services.pick_open_many.as_ref().map(|pick| pick(&filters)) else {
+            complete(self, Vec::new());
+            return;
+        };
+        self.begin_file_task(future, complete);
     }
 
     /// Ask for one file of a kind (`label`, `extensions`), with the host's dialog for it, or the
@@ -147,11 +167,11 @@ impl SolveApp {
     }
 
     /// Ask for a program (a slicer). Without a host dialog, the answer is a cancel.
-    pub(crate) fn pick_program(&mut self, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
+    pub(crate) fn pick_program(&mut self, title: &str, complete: impl FnOnce(&mut SolveApp, Option<String>) + 'static) {
         if self.file_picker_busy() {
             return;
         }
-        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick()), Box::new(complete));
+        self.begin_picker(|services| services.pick_program.as_ref().map(|pick| pick(title)), Box::new(complete));
     }
 
     /// Ask for files, several at once (the agent chat's files): the types `extensions` names listed
@@ -834,6 +854,17 @@ mod tests {
             assert!(h.app.tool.is_none());
             assert!(!placement_hint_painted(&mut h, hint));
         }
+    }
+
+    #[test]
+    fn a_many_picker_returns_every_chosen_file() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.services.pick_open_many = Some(Box::new(|_| Box::pin(std::future::ready(vec!["a.stl".into(), "b.stl".into()]))));
+        let got = Rc::new(RefCell::new(Vec::new()));
+        let slot = got.clone();
+        app.pick_open_many_for(&["stl"], move |_, paths| *slot.borrow_mut() = paths);
+        tick(&mut app, &crate::fonts::test_context());
+        assert_eq!(got.borrow().as_slice(), ["a.stl", "b.stl"]);
     }
 
     #[test]

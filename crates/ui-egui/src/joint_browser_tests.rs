@@ -9,6 +9,8 @@ use serde_json::json;
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
+use solidcraft_engine::kernel::Body;
 
 /// What `joint_glyphs` paints for the design as it stands.
 fn joint_shapes(h: &Harness) -> Vec<egui::Shape> {
@@ -270,6 +272,26 @@ fn drivable_updates_when_rigid_group_or_joint_locks_pair() {
     assert_eq!(drivable(&h), [axis], "rigid group locks B and C together");
 }
 
+/// A joint's mark is sized to the parts it joins after each click, while the frame is drawn, and
+/// makes no mesh of a placed part for it: a moved copy of the part's every triangle.
+#[test]
+fn sizing_the_joints_marks_makes_no_mesh_of_the_placed_parts() {
+    let mut h = Harness::new();
+    crate::test_support::grounded_boxes(&[("A", 0), ("B", 30)], |id, p| h.app.run(id, p).unwrap());
+    h.app.run("joint.as_built", json!({"type": "rigid", "name": "Glue", "a": "A:1", "b": "B:1"})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"component": "B", "translate": [0, 100, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    assert_eq!(drawn(&h), [(id(&h, "Glue"), false)]);
+    let world = h.app.session.world_state().unwrap();
+    let placed: Vec<_> = world.bodies.iter().filter(|b| b.placed_definition().is_some() && b.cached_mesh().is_none()).collect();
+    assert!(!placed.is_empty(), "the copy is drawn from its part's own triangles");
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let _ = crate::dialogs_assembly::joint_glyph_plan(&h.app, &crate::viewport::projection(&h.app, rect));
+    assert!(placed.iter().all(|b| b.cached_mesh().is_none()), "no moved copy is made");
+    // The same box as the meshes': the copy stands 100 mm along Y from its part.
+    let bounds = crate::dialogs_assembly::occurrence_bounds(&h.app.session, &[copy]);
+    assert!((bounds.min.y - 100.0).abs() < 1e-6 && (bounds.size().x - 20.0).abs() < 1e-6, "{bounds:?}");
+}
+
 /// Components A (grounded) and B joined by a revolute "Hinge", and C held by a rigid "Glue".
 fn harness() -> Harness {
     let mut h = Harness::new();
@@ -466,6 +488,87 @@ fn each_placement_lists_the_joints_that_attach_it() {
     assert!(h.app.session.doc.assembly.joints.iter().all(|j| j.id != hinge));
     assert!(listed(&h, b).is_empty());
     assert_eq!(rows("Joints").len(), 3, "the root's, A's and C's");
+}
+
+/// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
+/// body, found by the name the joint stores. Picking the joint adds them to what the view shows
+/// as selected; hovering its row or its symbol lights the same faces.
+#[test]
+fn a_joint_lights_the_faces_it_was_picked_on() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let joint = h.app.session.doc.assembly.joints.iter().find(|j| j.id == hinge).cloned().unwrap();
+    let face_of = |side: &solidcraft_engine::doc::joints::JointOrigin| match &side.snap {
+        solidcraft_engine::doc::joints::Snap::FaceCenter { face: Some(f), .. } => f.clone(),
+        other => panic!("Hinge was picked on faces: {other:?}"),
+    };
+    let (face_a, face_b) = (face_of(&joint.a), face_of(&joint.b));
+
+    let lit = crate::joint_references::references(&h.app, hinge);
+    assert_eq!(lit.len(), 2, "one face for each side: {lit:?}");
+    let st = crate::open_meshing::shown_world(&h.app);
+    let named = |sel: &solidcraft_engine::Sel| match sel {
+        solidcraft_engine::Sel::Face { body, index, .. } => {
+            let b = st.bodies.iter().find(|b| b.name == *body).unwrap();
+            solidcraft_engine::doc::naming::face_names(b)[*index].clone()
+        }
+        other => panic!("a face, not {other:?}"),
+    };
+    assert_eq!((named(&lit[0]), named(&lit[1])), (face_a, face_b), "each face is the one the joint stores");
+    let a_bodies = h.app.session.occurrence_bodies(&[occurrence(&h, "A:1")], false).unwrap();
+    let b_bodies = h.app.session.occurrence_bodies(&[occurrence(&h, "B:1")], false).unwrap();
+    let body = |sel: &solidcraft_engine::Sel| match sel {
+        solidcraft_engine::Sel::Face { body, .. } => body.clone(),
+        _ => String::new(),
+    };
+    assert!(a_bodies.contains(&body(&lit[0])) && b_bodies.contains(&body(&lit[1])), "on A's body and B's body");
+
+    // Picked: the faces are shown as selected, and no longer once the pick goes.
+    let shown = |h: &Harness| h.app.highlighted();
+    assert!(lit.iter().all(|f| !shown(&h).contains(f)));
+    h.app.tree.picked_joints = vec![hinge];
+    assert!(lit.iter().all(|f| shown(&h).contains(f)), "a picked joint lights its faces");
+    h.app.tree.picked_joints.clear();
+    assert!(lit.iter().all(|f| !shown(&h).contains(f)));
+
+    // Hovered: its Browser row or its symbol in the view.
+    assert_eq!(crate::joint_references::hovered_joint(&h.app), None);
+    h.app.viewport.hover_glyph = Some(hinge);
+    assert_eq!(crate::joint_references::hovered_joint(&h.app), Some(hinge), "the symbol under the pointer");
+    h.app.viewport.hover_glyph = None;
+    h.app.viewport.hover_joint = Some(hinge);
+    assert_eq!(crate::joint_references::hovered_joint(&h.app), Some(hinge), "the Browser row under the pointer");
+
+    // A joint that is gone lights nothing.
+    assert!(crate::joint_references::references(&h.app, u64::MAX).is_empty());
+}
+
+/// A joint picked on edges lights those edges while its row is hovered, not only its faces.
+#[test]
+fn a_hovered_joint_lights_the_edges_it_was_picked_on() {
+    use solidcraft_engine::doc::joints::Snap;
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    let st = crate::open_meshing::shown_world(&h.app);
+    let edge_on = |occ: &str| {
+        let bodies = h.app.session.occurrence_bodies(&[occurrence(&h, occ)], false).unwrap();
+        let b = st.bodies.iter().find(|b| bodies.contains(&b.name)).unwrap();
+        solidcraft_engine::doc::naming::edge_names(b)[0].clone()
+    };
+    let (edge_a, edge_b) = (edge_on("A:1"), edge_on("B:1"));
+    drop(st);
+    let doc = std::sync::Arc::make_mut(&mut h.app.session.doc);
+    let joint = doc.assembly.joints.iter_mut().find(|j| j.id == hinge).unwrap();
+    for (side, edge) in [(&mut joint.a, edge_a), (&mut joint.b, edge_b)] {
+        side.snap = Snap::Edge { pick: cad_values::Vec3::new(0.0, 0.0, 0.0), edge: Some(edge), face: None, corner: None, axis: None };
+    }
+    let lit = crate::joint_references::references(&h.app, hinge);
+    assert!(lit.len() == 2 && lit.iter().all(|x| matches!(x, solidcraft_engine::Sel::Edge { .. })), "one edge for each side: {lit:?}");
+
+    let lines = |h: &Harness| crate::viewport::build_highlight(&h.app).merged().lines.len();
+    let dark = lines(&h);
+    h.app.viewport.hover_joint = Some(hinge);
+    assert!(lines(&h) > dark, "hovering the joint's row lights its edges");
 }
 
 mod delete {
@@ -1056,12 +1159,78 @@ fn the_annotations_folder_menu_hides_one_kind_at_a_time() {
     let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
     let shown: Vec<_> = crate::model_annotations::placed(&h.app)
         .iter()
-        .filter(|p| crate::model_annotations::hit(&h.app, &proj, crate::model_annotations::screen_rect(p, &proj).unwrap().center()).is_some())
+        .filter(|p| crate::model_annotations::hit(&h.app, &proj, crate::model_annotations::screen_rect(&h.app, p, &proj).unwrap().center()).is_some())
         .map(|p| p.kind)
         .collect();
     assert_eq!(shown, [crate::model_annotations::Kind::Datum], "the frame is left out, the datum stays");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(!h.app.session.folder_hidden("c0/annotations/frames"));
+}
+
+/// A frame's and datum's box is sized on screen, never in model space: zooming out on a small part
+/// leaves it as big as it was, it never shrinks below the readable size, it grows with a big view
+/// and with the UI scale, and a click finds it where it is drawn.
+#[test]
+fn model_annotations_keep_a_readable_size_on_screen_at_any_zoom() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Small"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [-60, -40]})).unwrap();
+    h.app
+        .run(
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": [20, 0, 5]}, "at": [80, 40], "characteristic": "flatness", "tolerance_mm": 0.02}),
+        )
+        .unwrap();
+    h.frames(3);
+    let view = |w: f32, ht: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(w, ht));
+    let rects = |h: &Harness, proj: &crate::viewport::Proj| {
+        crate::model_annotations::placed(&h.app)
+            .iter()
+            .map(|p| (p.id, crate::model_annotations::screen_rect(&h.app, p, proj).expect("in front of the camera")))
+            .collect::<Vec<_>>()
+    };
+    let sizes =
+        |h: &Harness, rect: egui::Rect| rects(h, &crate::viewport::projection(&h.app, rect)).iter().map(|(_, r)| r.size()).collect::<Vec<_>>();
+    let small = view(1280.0, 720.0);
+    // A click finds each where it is drawn, its panel margin included.
+    let proj = crate::viewport::projection(&h.app, small);
+    for (id, r) in rects(&h, &proj) {
+        for at in [r.center(), r.left_top() + egui::vec2(-2.0, -2.0)] {
+            assert_eq!(crate::model_annotations::hit(&h.app, &proj, at).map(|(hit, _)| hit), Some(id), "a click at {at:?} on {r:?}");
+        }
+    }
+    let near = sizes(&h, small);
+    assert_eq!(near.len(), 2);
+    // The text is at least 16 points high: the datum box (about twice the text) is well over it.
+    assert!(near.iter().all(|s| s.y >= 24.0), "readable in a small window: {near:?}");
+    h.app.cam.distance *= 20.0;
+    h.app.cam_anim = None;
+    let far = sizes(&h, small);
+    assert_eq!(near, far, "zooming out leaves the boxes as big on screen");
+    let big = sizes(&h, view(4000.0, 2340.0));
+    assert!(big.iter().zip(&near).all(|(b, n)| b.y > n.y * 3.0), "a big view draws them bigger: {big:?} vs {near:?}");
+    h.app.preferences.ui_scale = 2.0;
+    let scaled = sizes(&h, view(4000.0, 2340.0));
+    assert!(scaled.iter().zip(&big).all(|(s, b)| s.y > b.y * 1.5), "they follow the UI scale: {scaled:?} vs {big:?}");
+}
+
+/// The size of a model annotation's paper mm on screen: a floor that follows the UI scale (it is in
+/// points), the view's share above it, and nothing silly from a bad scale or an empty view.
+#[test]
+fn model_annotation_scale_has_a_floor_and_grows_with_the_view() {
+    use crate::model_annotations::pixels_per_mm;
+    let view = |ht: f32| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, ht));
+    let floor = pixels_per_mm(view(400.0), 1.0);
+    // 16 points of text on a 3.5 mm paper layout.
+    assert!((floor - 16.0 / 3.5).abs() < 1e-4, "{floor}");
+    assert_eq!(pixels_per_mm(view(0.0), 1.0), floor);
+    assert_eq!(pixels_per_mm(view(400.0), f32::NAN), floor);
+    // 2.5 % of a 2000-point view: 50 points of text.
+    assert!((pixels_per_mm(view(2000.0), 1.0) - 50.0 / 3.5).abs() < 1e-3);
+    assert!((pixels_per_mm(view(1000.0), 2.0) - 50.0 / 3.5).abs() < 1e-3, "the UI scale counts as a bigger view");
+    assert!(pixels_per_mm(view(f32::INFINITY), 1.0).is_finite());
 }
 
 /// RFC 0025 §5.2: notes sit in the root's Annotations folder, after the planes. A hidden note keeps
@@ -1085,6 +1254,61 @@ fn notes_sit_in_the_annotations_folder_and_a_hidden_note_comes_back_from_its_row
     click(&mut h, "eye:Notes");
     assert!(!crate::model_annotations::note_shown(&h.app, &h.app.session.doc.notes[0]), "the Notes eye hides them all");
     assert!(!h.app.session.doc.notes[0].hidden, "each note keeps its own");
+}
+
+/// #29110: an annotation is deleted from its own menu. A right-click on a datum's or note's row in
+/// the Annotations folder, on a plane dimension's text in the view, or on a plane's row opens that
+/// one's menu, and its Delete removes it, one undo step each.
+#[test]
+fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
+    fn right_click(h: &mut Harness, at: egui::Pos2) {
+        h.step(&json!({"click": [at.x, at.y], "button": "right"})).unwrap();
+        h.frames(2);
+    }
+    fn delete(h: &mut Harness, id: &str) {
+        let steps = h.app.session.undo.len();
+        let r = crate::scenario::rect_of(&format!("menu:{id}")).unwrap_or_else(|| panic!("no {id} in {:?}", h.app.menu.target));
+        h.step(&json!({"click": [r.center().x, r.center().y]})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), steps + 1, "{id}: one undo step");
+    }
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let datum = h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]})).unwrap()["id"]
+        .as_u64()
+        .unwrap();
+    let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
+    h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
+    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+    h.frames(3);
+
+    let row = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).unwrap_or_else(|| panic!("no row {name}"));
+    right_click(&mut h, row("[A]"));
+    assert_eq!(h.app.menu.target, Target::Annotation { id: datum });
+    delete(&mut h, "ui.deleteAnnotation");
+    assert!(h.app.session.doc.annotations.planes[0].datums.is_empty(), "the datum is gone");
+
+    right_click(&mut h, row("Deburr"));
+    assert_eq!(h.app.menu.target, Target::Note { id: note });
+    delete(&mut h, "ui.deleteNote");
+    assert!(h.app.session.doc.notes.is_empty(), "the note is gone");
+
+    let (dim_plane, id, text) = crate::dim_view::model_drawn().into_iter().next().expect("the plane dimension is drawn");
+    assert_eq!(dim_plane, plane);
+    right_click(&mut h, text);
+    assert_eq!(h.app.menu.target, Target::PlaneDimension { plane, id });
+    delete(&mut h, "ui.deletePlaneDimension");
+    assert!(h.app.session.doc.annotations.planes[0].sketch.constraints.iter().all(|c| !c.kind.is_dimension()), "the dimension is gone");
+
+    right_click(&mut h, row("Front"));
+    assert_eq!(h.app.menu.target, Target::AnnotationPlane { id: plane });
+    delete(&mut h, "ui.deleteAnnotationPlane");
+    assert!(h.app.session.doc.annotations.planes.is_empty(), "the plane is gone");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.annotations.planes.len(), 1, "undo brings the plane back");
 }
 
 /// RFC 0025 §4.1: a note written in Annotate mode lies on the mode's plane: it is listed under the
@@ -1173,6 +1397,201 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert!(!crate::model_weld_symbols::shown(&h.app), "the group's eye hides them");
     assert!(crate::model_weld_symbols::drawn_rect(id).is_none());
     assert_eq!(h.app.session.undo.len(), steps + 1);
+}
+
+/// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also
+/// drilled in the gaps): the weld ids, in the plates' order.
+fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
+    h.app.home.open = false;
+    let at = |i: usize| pitch * i as f64;
+    h.app
+        .run("solid.box", json!({"length": at(n) + 10.0, "width": 40, "height": 8, "corner": [-10, -20, 0], "operation": "new", "body_name": "Base"}))
+        .unwrap();
+    if holes {
+        for i in 0..n {
+            h.app.run("solid.hole", json!({"position": [at(i) + 14.0, 10, 8], "direction": [0, 0, -1], "diameter": 4, "targets": ["Base"]})).unwrap();
+        }
+    }
+    for i in 0..n {
+        h.app
+            .run(
+                "solid.box",
+                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}")}),
+            )
+            .unwrap();
+    }
+    let state = h.app.session.model.state();
+    let base = &state.body("Base").unwrap().body;
+    let picks: Vec<_> = (0..n)
+        .map(|i| {
+            let plate = &state.body(&format!("P{i}")).unwrap().body;
+            let side = plate
+                .face_hits_by_ray([at(i) + 14.0, 0.0, 20.0], [-1.0, 0.0, 0.0])
+                .unwrap()
+                .into_iter()
+                .find(|hit| (hit.point[0] - at(i) - 8.0).abs() < 1e-6)
+                .unwrap();
+            let top = base
+                .face_hits_by_ray([at(i) + 14.0, 0.0, 50.0], [0.0, 0.0, -1.0])
+                .unwrap()
+                .into_iter()
+                .find(|hit| (hit.point[2] - 8.0).abs() < 1e-6)
+                .unwrap();
+            json!({"weld_type": "fillet", "size": {"a": 4}, "process": "135", "picks": {"line": [
+                {"face": side.point, "body": format!("P{i}"), "index": side.face},
+                {"face": top.point, "body": "Base", "index": top.face}
+            ]}})
+        })
+        .collect();
+    picks.into_iter().map(|p| h.app.run("weld.create", p).unwrap()["id"].as_u64().unwrap()).collect()
+}
+
+/// Each weld's id and where its symbol stands, as the view works them out now.
+fn places(h: &Harness) -> Vec<(u64, Option<Resolved>)> {
+    crate::model_weld_symbols::worked(&h.app).iter().map(|w| (w.id, w.place())).collect()
+}
+
+/// Weld `id`'s place with the kernel asked directly, as the view did before it kept ties.
+fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
+    let state = h.app.session.model.state();
+    let record = h.app.session.doc.welds.iter().find(|w| w.id == id).unwrap();
+    let parts: Vec<(&str, &Body)> = record
+        .settings
+        .picks
+        .values()
+        .flatten()
+        .filter_map(|p| p.body.as_deref())
+        .filter_map(|name| state.body(name).map(|b| (name, &b.body)))
+        .collect();
+    weld_tie(&record.settings, &parts).ok().flatten().map(|tie| tie.resolve(&record.symbol_place.unwrap_or_default()))
+}
+
+/// A change that touches no weld, or one only of them, finds again only the joints it touches:
+/// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
+/// directly, and undoing the move finds it once more.
+#[test]
+fn weld_symbols_find_again_only_the_joints_a_change_touches() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    assert!(first.iter().all(|p| p.1.is_some()), "{first:?}");
+    let calls = crate::model_weld_symbols::tie_calls();
+    assert!(calls >= 2, "each weld was found once: {calls}");
+
+    h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
+    assert_eq!(places(&h), first, "the same places");
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no weld found again");
+
+    h.app.run("solid.move", json!({"bodies": ["P1"], "translate": [3, 0, 0]})).unwrap();
+    let moved = places(&h);
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls + 1, "only the moved part's weld");
+    assert_eq!(moved[0], first[0]);
+    assert_ne!(moved[1], first[1], "its symbol follows the part");
+    assert_eq!(moved[1].1, place_direct(&h, ids[1]));
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(places(&h), first, "back where it was");
+    assert!(crate::model_weld_symbols::tie_calls() <= calls + 2, "the undone weld alone is found again");
+}
+
+/// Moving a symbol by `weld.symbol.place` asks the kernel for nothing: the joint is where it was.
+#[test]
+fn moving_a_weld_symbol_finds_no_joint_again() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    let first = places(&h);
+    let calls = crate::model_weld_symbols::tie_calls();
+    h.app.run("weld.symbol.place", json!({"id": ids[0], "along": 0.25, "offset": [2, 30, -4]})).unwrap();
+    let placed = places(&h);
+    assert_ne!(placed[0], first[0], "the symbol moved");
+    assert_eq!(placed[1], first[1]);
+    assert_eq!(placed[0].1, place_direct(&h, ids[0]));
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint found again");
+}
+
+/// Two designs may hold a weld of the same id on other parts: what one found is never given to the
+/// other.
+#[test]
+fn two_designs_with_the_same_weld_id_do_not_share_a_tie() {
+    let (mut a, mut b) = (Harness::new(), Harness::new());
+    assert_eq!(plated_base(&mut a, 2, 20.0, false), plated_base(&mut b, 2, 30.0, false), "the same ids");
+    let (pa, pb) = (places(&a), places(&b));
+    assert_ne!(pa, pb, "other parts, other places");
+    for _ in 0..2 {
+        assert_eq!(places(&a), pa);
+        assert_eq!(places(&b), pb);
+    }
+    assert_eq!(pa[1].1, place_direct(&a, pa[1].0));
+    assert_eq!(pb[1].1, place_direct(&b, pb[1].0));
+}
+
+/// A deleted weld's tie goes with it, and a design with no weld keeps none.
+#[test]
+fn a_deleted_welds_tie_is_forgotten() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    places(&h);
+    assert_eq!(crate::model_weld_symbols::kept_ties(), ids);
+    h.app.run("weld.delete", json!({"id": ids[0]})).unwrap();
+    places(&h);
+    assert_eq!(crate::model_weld_symbols::kept_ties(), [ids[1]]);
+    h.app.run("weld.delete", json!({"id": ids[1]})).unwrap();
+    places(&h);
+    assert!(crate::model_weld_symbols::kept_ties().is_empty());
+}
+
+/// A weld left with no symbol to draw keeps no tie, so its parts are not held for nothing.
+#[test]
+fn a_weld_with_no_symbol_keeps_no_tie() {
+    let mut h = Harness::new();
+    let ids = plated_base(&mut h, 2, 20.0, false);
+    places(&h);
+    assert_eq!(crate::model_weld_symbols::kept_ties(), ids);
+    // A fillet with no size has no symbol.
+    let weld = h.app.session.doc_mut().welds.iter_mut().find(|w| w.id == ids[0]).unwrap();
+    weld.symbol = None;
+    weld.settings.size.clear();
+    h.app.run("parameters.add", json!({"name": "k", "expression": "4", "unit": ""})).unwrap();
+    assert_eq!(places(&h).len(), 1, "one weld still has a symbol");
+    assert_eq!(crate::model_weld_symbols::kept_ties(), [ids[1]]);
+}
+
+/// Prints the time `worked` takes after a change that touches no weld, with the ties kept and with
+/// them forgotten each time: `cargo test -p solidcraft-ui-egui --lib weld_symbols_bench -- --ignored
+/// --nocapture`. Run it in a `profiling` build for times that mean something.
+#[test]
+#[ignore = "a measure, not a check"]
+fn weld_symbols_bench() {
+    const WELDS: usize = 100;
+    const ROUNDS: usize = 5;
+    println!("| Base | Ties | ms per pass | ms per weld |");
+    println!("|---|---|---|---|");
+    for holes in [false, true] {
+        let mut h = Harness::new();
+        plated_base(&mut h, WELDS, 20.0, holes);
+        // Every weld found once, so that a kept pass measures only what a change costs.
+        crate::model_weld_symbols::worked(&h.app);
+        for kept in [true, false] {
+            let mut spent = std::time::Duration::ZERO;
+            for round in 0..ROUNDS {
+                h.app.run("parameters.add", json!({"name": format!("k{}{round}", u8::from(kept)), "expression": "4", "unit": ""})).unwrap();
+                if !kept {
+                    crate::model_weld_symbols::forget_ties();
+                }
+                let began = std::time::Instant::now();
+                let shown = crate::model_weld_symbols::worked(&h.app);
+                spent += began.elapsed();
+                assert_eq!(shown.iter().filter(|w| w.place().is_some()).count(), WELDS, "every weld is found");
+            }
+            let pass = spent.as_secs_f64() * 1e3 / ROUNDS as f64;
+            println!(
+                "| {} | {} | {pass:.3} | {:.4} |",
+                if holes { "100 holes" } else { "plain" },
+                if kept { "kept" } else { "forgotten" },
+                pass / WELDS as f64
+            );
+        }
+    }
 }
 
 /// RFC 0025: what is lost reads lost, never vanishes. A plane whose construction plane is deleted

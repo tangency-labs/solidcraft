@@ -305,9 +305,8 @@ pub fn radial_order(
 /// rounding of this function's own arithmetic (S0332: 8.7e-17), far below any geometric gap.
 const RAY_ROUNDING: f64 = 64.0 * f64::EPSILON;
 
-/// How fast a face turns about the edge tangent, counter-clockwise, as it leaves the edge along
-/// `ray`: `t̂ · (r̂ × κ)`, with `κ` the surface's second derivative along the unit ray. A face
-/// leaving at angle θ is at θ + bend·s/2 a distance s out, so faces sharing a ray are ordered by it.
+/// How fast a face turns about the edge tangent as it leaves the edge along `ray`
+/// ([`super::radial::bend`], from the surface's derivatives at `(u, v)`).
 fn bend(
     surface: &SurfaceEval,
     u: f64,
@@ -318,14 +317,7 @@ fn bend(
     tangent: Vec3,
 ) -> Option<f64> {
     let (uu, uv, vv) = surface.second(u, v)?;
-    let (g11, g12, g22) = (du.dot(du), du.dot(dv), dv.dot(dv));
-    let det = g11 * g22 - g12 * g12;
-    let (p, q) = (du.dot(ray), dv.dot(ray));
-    let (a, b) = ((g22 * p - g12 * q) / det, (g11 * q - g12 * p) / det);
-    let curl = uu * (a * a) + uv * (2.0 * a * b) + vv * (b * b);
-    let scale = ray.len2() * ray.len2().sqrt() * tangent.len2().sqrt();
-    let bend = tangent.dot(ray.cross(curl)) / scale;
-    (det != 0.0 && bend.is_finite()).then_some(bend)
+    super::radial::bend(du, dv, uu, uv, vv, ray, tangent)
 }
 
 /// Knot spans a fitted pcurve may have (the schema takes 4096 control points).
@@ -2207,22 +2199,22 @@ fn basis(knots: &[f64], p: usize, span: usize, t: f64) -> Option<Vec<f64>> {
     Some(n)
 }
 
-/// Most knots a cut takes (the neutral `cad-nurbs`' bound, which its cut checks).
-use cad_nurbs::knot_cut::MAX_KNOTS;
+/// Most knots a cut takes (the neutral `solidcore-nurbs`' bound, which its cut checks).
+use solidcore_nurbs::knot_cut::MAX_KNOTS;
 
-/// The knot span of a parameter (moved to the neutral `cad-nurbs`, re-exported here).
-pub(crate) use cad_nurbs::find_span;
+/// The knot span of a parameter (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::find_span;
 
-/// Boehm insertion and the exact cut (moved to the neutral `cad-nurbs`, re-exported here).
-pub(crate) use cad_nurbs::knot_cut::insert_guide_knot;
+/// Boehm insertion and the exact cut (moved to the neutral `solidcore-nurbs`, re-exported here).
+pub(crate) use solidcore_nurbs::knot_cut::insert_guide_knot;
 #[cfg(test)]
-use cad_nurbs::knot_cut::insert_knot;
-pub use cad_nurbs::knot_cut::segment;
-use cad_nurbs::knot_cut::{segment_data, SegmentError};
+use solidcore_nurbs::knot_cut::insert_knot;
+pub use solidcore_nurbs::knot_cut::{drop_unsupported_knots, segment};
+use solidcore_nurbs::knot_cut::{segment_data, SegmentError};
 
 /// The kernel's error for a cut refusal of `operation`.
 fn into_solid(error: SegmentError, operation: &'static str) -> SolidError {
-    use cad_nurbs::knot_cut::Kind;
+    use solidcore_nurbs::knot_cut::Kind;
     match error.kernel_reason() {
         (Kind::InvalidInput, reason) => SolidError::invalid_input(operation, reason),
         (Kind::PortInvariant, reason) => SolidError::port_invariant(operation, reason),
@@ -2239,7 +2231,7 @@ pub(crate) fn segment_guide(
     a: f64,
     b: f64,
 ) -> crate::Result<(Vec<f64>, Vec<[f64; 4]>)> {
-    cad_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
+    solidcore_nurbs::knot_cut::segment_guide_data(p, knots, ctrl, a, b)
         .map_err(|error| into_solid(error, "eval::pcurve::segment_guide"))
 }
 
@@ -2375,9 +2367,17 @@ mod tests;
 /// Moves the end knots of a clamped knot vector onto `interval`'s ends when both lie within
 /// `rounding` of them and are not already there: a trim built over an edge whose parameter
 /// range starts a rounding error off the record's (`5.6e-17` where the record says `0`) then
-/// covers the interval exactly. Every knot equal to the first (last) moves with it. Returns
-/// whether a knot moved; a vector or interval that is not ascending is left alone.
-pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> bool {
+/// covers the interval exactly. Every knot equal to the first (last) moves with it, and so does
+/// one the move would leave outside the interval. Where that joins an end's run to an interior
+/// knot already on the interval's end, the run passes `degree + 1`: the basis functions left
+/// without support go with their control points ([`drop_unsupported_knots`]). Returns whether a
+/// knot moved; a vector or interval that is not ascending is left alone.
+pub fn snap_end_knots<T>(
+    knots: &mut Vec<f64>,
+    points: &mut Vec<T>,
+    interval: [f64; 2],
+    rounding: f64,
+) -> bool {
     let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
         return false;
     };
@@ -2389,12 +2389,16 @@ pub fn snap_end_knots(knots: &mut [f64], interval: [f64; 2], rounding: f64) -> b
     if !(near(first, lo) && near(last, hi)) || (first == lo && last == hi) {
         return false;
     }
+    let Some(degree) = knots.len().checked_sub(points.len() + 1) else {
+        return false;
+    };
     for knot in knots.iter_mut() {
-        if *knot == first {
+        if *knot == first || *knot < lo {
             *knot = lo;
-        } else if *knot == last {
+        } else if *knot == last || *knot > hi {
             *knot = hi;
         }
     }
+    drop_unsupported_knots(degree, knots, points);
     true
 }

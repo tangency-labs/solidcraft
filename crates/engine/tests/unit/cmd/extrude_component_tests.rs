@@ -11,7 +11,7 @@ fn run(s: &mut Session, id: &str, params: Value) -> Value {
 
 /// Two separate rectangles on XY, 20 × 10 and 10 × 10, and a parameter `h` of 5 mm.
 fn two_profiles() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "h", "expression": "5 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
@@ -22,7 +22,7 @@ fn two_profiles() -> Session {
 
 /// One 20 × 10 rectangle on XY.
 fn one_profile() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -75,7 +75,7 @@ fn new_component_holds_every_new_body_follows_parameters_and_reopens() {
     assert!(close(volume(&s, "Body1"), 1800.0) && close(volume(&s, "Body2"), 900.0));
     assert_eq!(component_of(&s, "Body2"), component);
 
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(component_of(&reopened, "Body1"), component);
     assert!(close(volume(&reopened, "Body1"), 1800.0));
     assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature("E").unwrap().id), Some(component));
@@ -187,7 +187,7 @@ fn leaving_a_moved_component_is_refused() {
 
 #[test]
 fn editing_new_component_to_join_joins_in_the_parent() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [-10, 0, 0], "body_name": "Base"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
@@ -250,7 +250,7 @@ fn leaving_keeps_a_component_that_a_joint_origin_is_on() {
 
 #[test]
 fn a_later_step_that_changes_only_until_a_removal_still_refuses_the_move() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [100, 0, 0], "body_name": "Base"}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
@@ -266,7 +266,7 @@ fn a_later_step_that_changes_only_until_a_removal_still_refuses_the_move() {
 
 #[test]
 fn leaving_a_turned_component_is_refused_when_only_the_turn_differs() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 5], [5, 5], [5, 10], [0, 10]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
@@ -291,7 +291,7 @@ fn leaving_a_turned_component_is_refused_when_only_the_turn_differs() {
 
 #[test]
 fn leaving_a_turned_round_part_is_refused_though_it_measures_the_same() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.finish", json!({}));
@@ -307,7 +307,7 @@ fn leaving_a_turned_round_part_is_refused_though_it_measures_the_same() {
 
 #[test]
 fn leaving_a_component_that_a_history_step_turned_and_turned_back_is_refused() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     // A round part measures the same after any quarter turn, so only the history shows it.
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
@@ -330,7 +330,7 @@ fn leaving_a_component_that_a_history_step_turned_and_turned_back_is_refused() {
 
 #[test]
 fn a_moved_part_inside_the_component_does_not_keep_the_extrude_in_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
     run(&mut s, "sketch.finish", json!({}));
@@ -363,7 +363,7 @@ fn a_moved_part_inside_the_component_does_not_keep_the_extrude_in_it() {
 /// A 10 × 10 square on XY from x = 10 to 20, turned about the sketch's y axis: a ring of volume
 /// π × (20² − 10²) × 10.
 fn ring_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -390,7 +390,7 @@ fn a_revolve_in_a_new_component_follows_the_component_save_and_undo() {
     assert_eq!(component_of(&s, "Body1"), component);
     assert!((volume(&s, "Body1") - RING).abs() < 1.0, "{}", volume(&s, "Body1"));
 
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(component_of(&reopened, "Body1"), component);
     assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature("R").unwrap().id), Some(component));
 
@@ -474,7 +474,7 @@ fn a_new_component_made_behind_the_history_marker_still_reopens_as_new_component
 
 /// A 4 × 4 square on XY and a 3D path straight up from its middle: a sweep of it is 4 × 4 × 20.
 fn sweep_setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -501,7 +501,7 @@ const SWEPT: f64 = 4.0 * 4.0 * 20.0;
 const LOFTED: f64 = 4.0 * 4.0 * 10.0;
 
 fn loft_setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, z) in [("Start", 0), ("End", 10)] {
         run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [4, 4]}));
@@ -537,7 +537,7 @@ fn new_component_round_trip(mut s: Session, command: &str, params: &dyn Fn(Value
     assert_eq!(component_of(&s, body), component);
     assert!((volume(&s, body) - volume_of_body).abs() < 1.0, "{}", volume(&s, body));
 
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(component_of(&reopened, body), component);
     assert_eq!(reopened.doc.component_started_by(reopened.doc.find_feature(feature).unwrap().id), Some(component));
 
@@ -583,7 +583,7 @@ fn a_sweep_or_loft_that_joins_or_cuts_refuses_new_component_true() {
 
 /// The volume of the body a plain (New Body) `command` makes from `shape`.
 fn plain_volume(command: &str, shape: &Value) -> f64 {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let mut params = shape.clone();
     if let Some(map) = params.as_object_mut() {
         map.insert("body_name".into(), json!("Part"));
@@ -623,13 +623,13 @@ fn each_primitive_in_a_new_component_follows_the_component_and_goes_between_the_
             map.insert("body_name".into(), json!("Part"));
         }
         let params = primitive(shape);
-        new_component_round_trip(Session::default(), command, &params, "P", "Part", volume);
+        new_component_round_trip(crate::session(), command, &params, "P", "Part", volume);
     }
 }
 
 #[test]
 fn a_primitive_that_joins_refuses_new_component_true() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let err = s.execute("solid.box", &json!({"length": 1, "width": 1, "height": 1, "operation": "join", "new_component": true})).unwrap_err();
     assert!(err.to_string().contains("new_component"), "{err}");
     assert!(s.doc.features.is_empty());
@@ -649,7 +649,7 @@ fn a_pipe_in_a_new_component_follows_the_component_and_goes_between_the_operatio
 
 /// A surface 20 by 10 that Thicken makes 2 thick.
 fn sheet_setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["l1"]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -672,7 +672,7 @@ fn a_thicken_in_a_new_component_follows_the_component_and_goes_between_the_opera
 
 /// Two boxes 20 mm across that overlap by 10 mm: their lens is 10 by 20 by 20.
 fn lens_setup() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "A"}));
     run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B"}));
     s
@@ -709,7 +709,7 @@ fn finish_form(s: &mut Session, params: Value) -> Value {
 
 #[test]
 fn finish_form_can_start_a_new_component_and_an_edit_can_leave_and_return() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let made = finish_form(&mut s, json!({"tolerance": 0.05, "operation": "new_component", "component_name": "Grip", "name": "F"}));
     let component = made["component"].as_u64().unwrap();
     assert_eq!(component_name(&s, component), "Grip");
@@ -720,7 +720,7 @@ fn finish_form_can_start_a_new_component_and_an_edit_can_leave_and_return() {
     let body = s.model.state().bodies[0].name.clone();
     assert_eq!(component_of(&s, &body), component);
 
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(reopened.doc.component_started_by(feature), Some(component));
 
     // Saying nothing about the component keeps it.
@@ -742,7 +742,7 @@ fn finish_form_can_start_a_new_component_and_an_edit_can_leave_and_return() {
 
 #[test]
 fn a_refused_new_component_finish_keeps_the_form_open_and_the_design_unchanged() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "form.prototype.create", json!({"size": 10, "segments": [1, 1, 1]}));
     let before = s.doc.clone();
     for params in [json!({"operation": "join", "new_component": true}), json!({"component_name": "X"})] {
@@ -755,7 +755,7 @@ fn a_refused_new_component_finish_keeps_the_form_open_and_the_design_unchanged()
 
 #[test]
 fn editing_a_new_component_form_to_join_joins_in_the_parent() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "body_name": "Base"}));
     let made = finish_form(&mut s, json!({"tolerance": 0.05, "new_component": true, "name": "F"}));
     let component = made["component"].as_u64().unwrap();

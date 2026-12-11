@@ -20,7 +20,8 @@
 //! - **Baseline** (W41, #13052): from one origin to each of its targets along one line, as the view
 //!   shows them, each dimension stacked above the last on paper, nearest first.
 //! - **Ordinate** (W41, #13052): the same distances, each shown as a number at the end of a leader
-//!   from its target, the origin's as 0, with no dimension lines.
+//!   from its target, the origin's as 0, with no dimension lines. A target before the origin reads
+//!   negative (#15539): the line runs right, or up when it is upright, as its layout runs it.
 //! - **Cylinder** (W20b): a whole cylinder's diameter between its two silhouettes, on a view that
 //!   doesn't look along its axis (a face, [`ModelFace`]).
 //! - **Sphere** (R2b): a sphere's size on any view (a face, [`ModelFace`]): SØ, its diameter, when
@@ -68,6 +69,7 @@
 //! turn what a command picks (a point, or an edge's or a face's index) into those names, and
 //! refuse a pick that doesn't name one thing.
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
@@ -85,7 +87,7 @@ use super::length_format::{LengthFormat, fractional_inches};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
-use crate::display_units::{NumberFormat, unit_scale};
+use crate::display_units::{NumberFormat, format_value, unit_scale};
 use crate::expr;
 use crate::format::MAX_REAL;
 use crate::tolerance::{
@@ -96,7 +98,7 @@ use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
 
-use crate::appearance::face_index_at;
+use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
     BodyPoint, Candidate, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine, ModelPoint, Reference, Status,
 };
@@ -125,7 +127,21 @@ pub enum LabelKind {
 /// A dimension asks for the places it shows, in inches as in any other unit. The shared length
 /// helper keeps extra inch digits for labels that did not ask; a dimension did (#25623).
 fn length_as_asked(mm: f64, units: &str, decimals: u8) -> String {
-    format!("{:.*}", usize::from(decimals), mm * unit_scale(units).0)
+    let (scale, unit) = unit_scale(units);
+    rounded_as_asked(mm, expr::Kind::Length, unit, decimals, mm * scale)
+}
+
+/// `value` (millimetres or radians) in `unit` with exactly `decimals` places, rounded on its
+/// decimal digits as the tolerance beside it is ([`format_value`]): a half-way value rounds to
+/// even whichever way the unit's conversion left its last binary digit, so 3/8 in (9.525 mm,
+/// 0.37499999999999994 in) reads 0.38 as 2 3/8 in reads 2.38. What that formatter can't show
+/// (not finite, too large) is `converted`, written as it always was. A minus is a hyphen-minus,
+/// as the drawing's other numbers write it (#15539).
+fn rounded_as_asked(value: f64, kind: expr::Kind, unit: &str, decimals: u8, converted: f64) -> String {
+    match format_value(value, kind, unit, decimals, &NumberFormat::default()) {
+        Ok(shown) => shown.text.replace('\u{2212}', "-"),
+        Err(_) => format!("{:.*}", usize::from(decimals), converted),
+    }
 }
 
 /// [`length_as_asked`], or fractional inches when `format` asks for them and `units` is the inch.
@@ -141,17 +157,26 @@ fn length_in_format(mm: f64, units: &str, decimals: u8, format: LengthFormat) ->
 }
 
 /// What a reading says: `value`, in model millimetres or radians for an angle, in `units` with
-/// `decimals`. The one rule for a dimension's text and a view's measurements.
+/// `decimals`. The one rule for a dimension's text and a view's measurements. A length that reads
+/// zero at those decimals reads `0`, never `-0`: an ordinate a hair before its origin is at it.
 pub fn reading_label(kind: LabelKind, value: f64, units: &str, decimals: u8) -> String {
     reading_label_in(kind, value, units, decimals, LengthFormat::Decimal)
 }
 
 /// [`reading_label`] with the drawing's [`LengthFormat`]. An angle is always a decimal.
 pub fn reading_label_in(kind: LabelKind, value: f64, units: &str, decimals: u8, format: LengthFormat) -> String {
-    let length = || length_in_format(value, units, decimals, format);
+    let length = || {
+        let zero = length_in_format(0.0, units, decimals, format);
+        // A length before its origin that reads as zero is at it: `0`, never `-0`.
+        if value <= 0.0 && length_in_format(-value, units, decimals, format) == zero {
+            zero
+        } else {
+            length_in_format(value, units, decimals, format)
+        }
+    };
     match kind {
         LabelKind::Length => length(),
-        LabelKind::Angle => format!("{:.*}°", usize::from(decimals), value.to_degrees()),
+        LabelKind::Angle => format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees())),
         LabelKind::Radius => format!("R{}", length()),
         LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
         LabelKind::SphericalRadius => format!("SR{}", length()),
@@ -672,8 +697,9 @@ pub struct Resolved {
     /// Warnings about how the dimension reads (such as rounding moving the nominal outside tolerance).
     pub warnings: Vec<String>,
     /// A chain's members, from its first point to its last, or a set's, one for each target in its
-    /// order, each as it reads and its text: empty unless measured, and for other kinds. `measured`
-    /// is then the chain's overall, or the set's farthest target.
+    /// order, each as it reads and its text (an ordinate set's with a sign): empty unless measured,
+    /// and for other kinds. `measured` is then the chain's overall, or how far the set's farthest
+    /// target is.
     pub members: Vec<Member>,
     /// Every name it measures was found by exact history, each as one edge.
     pub exact: bool,
@@ -828,6 +854,46 @@ impl Document {
     pub fn edge_is_round(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> bool {
         let mut picker = Picker::new(self, model, path);
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
+    }
+
+    /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
+    /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
+    /// a rounded corner's two end arcs. The length that face's outline shows runs between their
+    /// centres. None unless the face has exactly two.
+    pub fn face_round_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[usize; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, face) = picker.face(pick).ok()?;
+        let edges = solidcraft_kernel::face_edge_indices(&picker.state.bodies.get(body)?.body, face);
+        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
+        round.sort_unstable();
+        round.dedup();
+        match round.as_slice() {
+            [a, b] => Some([*a, *b]),
+            _ => None,
+        }
+    }
+
+    /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
+    /// exactly off the body's face (never its mesh): a cylinder, a cone or a sphere, which a
+    /// dimension measures off its outline, or another surface (a torus, a spline, a flat face).
+    /// None when the face isn't found on one surface (a lost or mesh body, a name that finds faces
+    /// on different surfaces).
+    pub fn face_round(&self, model: &Model, face: &ModelFace) -> Option<RoundFace> {
+        let lookup = Lookup::new(self, model);
+        let (i, _) = lookup.body(&face.body, face.origin_feature, &face.path).ok()?;
+        let b = lookup.state.bodies.get(i)?;
+        let (found, _) = faces_named(b, &face.name);
+        let kinds: Vec<RoundFace> = found
+            .iter()
+            .map(|&f| match face_surface(&b.body, f) {
+                Some(FaceSurface::Cylinder { .. }) => RoundFace::Cylinder,
+                Some(FaceSurface::Cone { .. }) => RoundFace::Cone,
+                Some(FaceSurface::Sphere { .. }) => RoundFace::Sphere,
+                _ => RoundFace::Other,
+            })
+            .collect();
+        let first = *kinds.first()?;
+        kinds.iter().all(|k| *k == first).then_some(first)
     }
 
     /// The flat face `pick` names, found as [`Document::face_reference`] finds it: a point of its
@@ -1312,7 +1378,7 @@ impl Curved {
             (Curved::Cylinder(a), Curved::Cylinder(b)) => same_cylinder(a, b, tol),
             (Curved::Sphere(a), Curved::Sphere(b)) => a.center.dist(b.center) < tol && (a.radius - b.radius).abs() < tol,
             (Curved::Cone(a), Curved::Cone(b)) => {
-                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).cos() > SAME_WAY
+                a.apex.dist(b.apex) < tol && a.axis.dot(b.axis) > SAME_WAY && (a.half_angle - b.half_angle).det_cos() > SAME_WAY
             }
             _ => false,
         }
@@ -1330,6 +1396,17 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+/// The surface a face lies on, as a dimension reads its outline in a view: a cylinder's Ø, a cone's
+/// included angle, a sphere's SØ or SR, or none of them ([`Document::face_round`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundFace {
+    Cylinder,
+    Cone,
+    Sphere,
+    /// Any other surface: a torus, a spline, a flat face. No dimension reads a size off its outline.
+    Other,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.
@@ -1363,7 +1440,7 @@ impl OnCylinder {
     /// a triangle of them lies across it.
     fn covers(&self, way: Vec3) -> bool {
         let Cylinder { origin, axis, radius } = self.cylinder;
-        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).atan2((p - origin).dot(way));
+        let round = |p: Vec3| (p - origin).dot(axis.cross(way)).det_atan2((p - origin).dot(way));
         self.corners.iter().any(|t| straddles(t.map(round), self.tol / radius.max(self.tol)))
     }
 
@@ -1599,7 +1676,7 @@ impl<'a> Lookup<'a> {
         };
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
-        let length = |m: Measured| length_in_format(m.value, units, d.decimals, format);
+        let length = |m: Measured| reading_label_in(LabelKind::Length, m.value, units, d.decimals, format);
         let number = measured.zip(label).map(|(m, kind)| reading_label_in(kind, m.value, units, d.decimals, format));
         let (members, points, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.exact));
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units);
@@ -1682,7 +1759,10 @@ impl<'a> Lookup<'a> {
                 let in_3d: Vec<bool> = found.iter().map(|p| p.in_3d).collect();
                 let points: Vec<Vec3> = found.into_iter().map(|p| p.at).collect();
                 let (origin, targets) = points.split_first().ok_or_else(|| Status::Unmeasurable("a set has no origin".into()))?;
-                let mut set = measure::from_origin(basis, *origin, targets, *direction).map_err(unmeasurable)?;
+                let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
+                // An ordinate set reads a target before its origin as negative, a baseline set refuses it.
+                let kind = if baseline { SetKind::Baseline } else { SetKind::Ordinate };
+                let mut set = measure::from_origin(basis, *origin, targets, *direction, kind).map_err(unmeasurable)?;
                 let origin_3d = in_3d.first().copied().unwrap_or(true);
                 for (member, target_3d) in set.members.iter_mut().zip(in_3d.iter().skip(1)) {
                     if !origin_3d || !*target_3d {
@@ -1693,7 +1773,6 @@ impl<'a> Lookup<'a> {
                     set.farthest.foreshortened = true;
                 }
                 // A zero-distance ordinate is implied by the origin's 0 on paper. A baseline needs a span for each member.
-                let baseline = matches!(d.kind, DimensionKind::Baseline { .. });
                 if baseline && set.members.iter().any(|m| m.value <= solidcraft_geom::EPS) {
                     return Err(Status::Unmeasurable("a target in line with its origin has no distance to dimension".into()));
                 }
@@ -1913,7 +1992,7 @@ impl<'a> Lookup<'a> {
             let c_axis = Vec3::from(c.axis);
             let from = c.start - c.center;
             let whole = c.angle >= TAU - SAME_ANGLE;
-            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
+            let on_arc = |u: Vec3| whole || c_axis.dot(from.cross(u)).det_atan2(from.dot(u)).rem_euclid(TAU) <= c.angle + SAME_ANGLE;
             for p in [c.start, c.end]
                 .into_iter()
                 .chain([along, -along].into_iter().map(|side| side * c.radius).filter(|u| on_arc(*u)).map(|u| c.center + u))
@@ -2507,7 +2586,7 @@ fn needed_decimals(display_val: f64) -> u8 {
     let abs = display_val.abs();
     let tol = 1e-9 * abs.max(1.0);
     for p in 0..=MAX_DECIMALS {
-        let factor = 10_f64.powi(i32::from(p));
+        let factor = 10_f64.det_powi(i32::from(p));
         let rounded = (abs * factor).round() / factor;
         if (abs - rounded).abs() <= tol {
             return p;
@@ -2799,8 +2878,10 @@ impl<'a> Picker<'a> {
         }
     }
 
-    /// The face `pick` names: its body's index and its own. A point picks the face it lies on, to
-    /// its body's pick tolerance ([`face_index_at`]), on whichever placed body has one there.
+    /// The face `pick` names: its body's index and its own. A point prefers faces it actually lies
+    /// on (exact B-rep geometry, tightest tolerance first) over another body that is merely within
+    /// its 5 % pick reach, keeping the 5 % fallback ([`face_index_at`]) only when the point is off
+    /// every face (#28793).
     fn face(&mut self, pick: &EdgePick) -> Result<(usize, usize)> {
         let on: Vec<(usize, usize)> = match pick {
             EdgePick::Index { body, index } => {
@@ -2810,12 +2891,33 @@ impl<'a> Picker<'a> {
                 vec![(b, *index)]
             }
             EdgePick::Point(p) => {
-                let mut on = Vec::new();
-                for (i, b) in self.state.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
-                    let back = self.doc.body_frame_at(b, self.path).ok().and_then(|frame| mat_inverse(&frame));
-                    on.extend(back.and_then(|back| face_index_at(b, apply_point(&back, *p))).map(|f| (i, f)));
+                let bodies: Vec<_> = self
+                    .state
+                    .bodies
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, b)| !b.body.is_mesh())
+                    .filter_map(|(i, b)| {
+                        let frame = self.doc.body_frame_at(b, self.path).ok()?;
+                        let back = mat_inverse(&frame)?;
+                        Some((i, b, apply_point(&back, *p)))
+                    })
+                    .collect();
+                let exact_tol = point_tolerance(*p);
+                let ref_size = bodies.iter().map(|(_, b, _)| b.body.size()).fold(0.0_f64, f64::max);
+                let reach = (ref_size * 1e-4 + 1e-9).max(exact_tol);
+                let mut hits: Vec<(usize, usize, f64)> = Vec::new();
+                for &(i, b, local) in &bodies {
+                    if let Ok(near) = b.body.faces_within(local, reach.min(pick_tolerance(b))) {
+                        hits.extend(near.into_iter().map(|(f, d)| (i, f, d)));
+                    }
                 }
-                on
+                if !hits.is_empty() {
+                    let best = hits.iter().map(|(_, _, d)| *d).fold(f64::INFINITY, f64::min);
+                    hits.into_iter().filter(|(_, _, d)| *d <= best + exact_tol).map(|(i, f, _)| (i, f)).collect()
+                } else {
+                    bodies.into_iter().filter_map(|(i, b, local)| face_index_at(b, local).map(|f| (i, f))).collect()
+                }
             }
         };
         match on.as_slice() {

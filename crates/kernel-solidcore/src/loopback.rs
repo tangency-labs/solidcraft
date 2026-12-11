@@ -139,6 +139,11 @@ impl LoopbackKernel {
         Some(made.map(|bodies| bodies.into_iter().map(Self::hold_made).collect()).map_err(BackendError::from))
     }
 
+    /// [`LoopbackKernel::held`] for a body from profiles, the refusal in solidcore's words.
+    fn held_profile(made: Result<Body, solidcraft_kernel_api::ProfileRefused>) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Some(made.map(Self::hold_made).map_err(|e| BackendError::Failed(e.0)))
+    }
+
     /// The loopback's face ids as record indices (its ids are its record's indices).
     fn indices(ids: &[u64]) -> Option<Vec<usize>> {
         ids.iter().map(|&id| usize::try_from(id).ok()).collect()
@@ -260,6 +265,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         flip: bool,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::chamfer_sides(Self::own(body)?, edges, d1, side, flip))
+    }
+
+    fn chamfer_end(&self, body: &dyn HeldBody, end: &solidcraft_kernel_api::EndChamfer) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::chamfer_end(Self::own(body)?, end))
     }
 
     fn fillet_setback(
@@ -613,6 +622,45 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         keep: solidcraft_kernel_api::TrimKeep<'_>,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::trim_keep(Self::own(body)?, &Self::tool(tool)?, keep))
+    }
+
+    fn revolve_curves(
+        &self,
+        profile: &[solidcraft_kernel_api::ProfileCurve],
+        origin: [f64; 3],
+        axis: [f64; 3],
+        angle: f64,
+        cap: bool,
+        place: Option<&solidcraft_kernel_api::affine::Matrix>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Profiles as _;
+        Self::held_profile(crate::backend::Solidcore.revolve_curves(profile, origin, axis, angle, cap, place))
+    }
+
+    fn extrude_curves(
+        &self,
+        profile: &[solidcraft_kernel_api::ProfileCurve],
+        direction: [f64; 3],
+        distance: f64,
+        cap: bool,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Profiles as _;
+        Self::held_profile(crate::backend::Solidcore.extrude_curves(profile, direction, distance, cap))
+    }
+
+    fn planar_faces(&self, loops: &[solidcraft_kernel_api::ProfileCurve]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Profiles as _;
+        Self::held_profile(crate::backend::Solidcore.planar_faces(loops))
+    }
+
+    fn ball(
+        &self,
+        center: [f64; 3],
+        radius: f64,
+        place: Option<&solidcraft_kernel_api::affine::Matrix>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        use solidcraft_kernel_api::Profiles as _;
+        Self::held_profile(crate::backend::Solidcore.ball(center, radius, place))
     }
 
     fn sweep(

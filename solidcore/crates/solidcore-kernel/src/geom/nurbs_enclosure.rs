@@ -715,6 +715,27 @@ pub fn nurbs_partials_over_box_about(
     over_box(cn, ua, ub, va, vb, lk, continuity, Shift::About(about))
 }
 
+/// [`nurbs_partials_over_box`], each piece's rational quotient taken about the surface's
+/// point at that piece's middle ([`Shift::Middle`]): far narrower than from the origin where
+/// a rational surface stands far from it and its weights vary, with the same contract on knot
+/// lines. Not upstream.
+///
+/// # Errors
+///
+/// As [`nurbs_partials_over_box`].
+#[allow(clippy::too_many_arguments)]
+pub fn nurbs_partials_over_box_centred(
+    cn: &Nurbs,
+    ua: f64,
+    ub: f64,
+    va: f64,
+    vb: f64,
+    lk: usize,
+    continuity: usize,
+) -> Result<Partials<Ivl>> {
+    over_box(cn, ua, ub, va, vb, lk, continuity, Shift::Middle)
+}
+
 /// [`nurbs_partials_over_box_about`] with each piece's middle taken from `memo`: the same
 /// enclosure bit for bit ([`MiddleMemo`]). Not upstream.
 ///

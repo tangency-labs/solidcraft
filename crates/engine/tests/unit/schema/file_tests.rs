@@ -16,16 +16,19 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 #[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "path", "quality"]);
-    assert_keys(input_schema_for::<ExportStlParams>(), &["ascii", "bodies", "chord", "lay_on_print_faces", "path", "quality", "solids"]);
-    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "lay_on_print_faces", "objects", "path", "quality"]);
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStlParams>(),
+        &["ascii", "bodies", "chord", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+    );
+    assert_keys(input_schema_for::<Export3mfParams>(), &["bodies", "chord", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"]);
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
         &["chord", "effort", "expand_linked", "images", "mesh_prefix", "mimic", "path", "place_meshes", "pose", "quality", "velocity"],
     );
     assert_keys(
         input_schema_for::<ExportSdfParams>(),
-        &["bodies", "chord", "expand_linked", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
+        &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
     );
     assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
     assert_keys(
@@ -36,7 +39,9 @@ fn schemas_and_the_key_check_agree() {
             "effort",
             "exact_brep",
             "expand_linked",
+            "flat_faces",
             "format",
+            "gravity",
             "hierarchy",
             "images",
             "kinematics",
@@ -120,7 +125,7 @@ fn open_values_are_read_as_the_handler_reads_them() {
     let schema = input_schema_for::<OpenParams>();
     assert_eq!(schema.as_value()["$defs"]["CloudUnits"]["enum"], json!(units));
     // The same words as pointcloud.insert says them.
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (key, bad) in [("units", json!("yd")), ("max_points", json!(0))] {
         let said = s.execute("pointcloud.insert", &json!({"path": "a.ply", key: bad})).unwrap_err().to_string();
         let mine = serde_json::from_value::<OpenParams>(json!({"path": "a.ply", key: bad})).unwrap_err().to_string();
@@ -260,7 +265,7 @@ fn replies_match_the_output_schema() {
     let rec = at("recovery");
     let mut ids = Vec::new();
     for _ in 0..2 {
-        let mut made = Session::default();
+        let mut made = crate::session();
         made.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
         let mut saver = Autosaver::new(std::path::Path::new(&rec), Duration::from_secs(3600)).unwrap_or_else(|e| panic!("{e}"));
         assert!(saver.save(&made).unwrap_or(false));
@@ -296,7 +301,7 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
     let dir = std::env::temp_dir().join(format!("solidcraft-export-schemas-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
-    let mut s = Session::default();
+    let mut s = crate::session();
     s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap_or_else(|e| panic!("{e}"));
     for cmd in
         ["file.export_step", "file.export_stl", "file.export_3mf", "file.export_obj", "file.export_urdf", "file.export_sdf", "file.export_mjcf"]
@@ -354,7 +359,7 @@ fn mark_a_print_face(s: &mut Session) {
 
 /// 10 mm cubes in components A (grounded) and B, so a URDF and a 3MF with parts can be written.
 fn two_cubes() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     for (name, x) in [("A", 0), ("B", 20)] {
         run(&mut s, "component.activate", json!({"component": "root"}));
         run(&mut s, "component.create", json!({"name": name}));
@@ -482,7 +487,7 @@ fn the_export_type_reads_each_key_only_for_its_format() {
 /// prints included, by the type and by the handler alike.
 #[test]
 fn openusd_only_options_are_refused_for_every_other_format() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
     let calls = [
         (json!({"path": "robot.urdf", "purpose": "distribution"}), "`purpose` is for OpenUSD"),
