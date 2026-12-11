@@ -3849,6 +3849,32 @@ fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> 
 
 /// Round one corner (`point` or `a`, `b`) with an arc of radius `r` tangent to both curves:
 /// the arc, the tangent constraints and what became of the corner point.
+/// Open a closed side at the chosen crossing, retaining its id and centre.
+/// Separate end points let the rounder move just the end at the corner.
+fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<()> {
+    let (Some(a), Some(b)) = (str_(p, "a").and_then(|id| sk.curve_index(id)), str_(p, "b").and_then(|id| sk.curve_index(id))) else { return Ok(()) };
+    let pair = [(a, b), (b, a)].into_iter().find(|(c, other)| {
+        sk.curves.get(*c).is_some_and(|cv| matches!(cv.kind, CurveKind::Circle { .. })) && editable_line_or_arc(sk, *other).is_some()
+    });
+    let Some((circle, other)) = pair else { return Ok(()) };
+    if sk.is_linked_curve(circle) {
+        return Err(bad(cmd, "the circle is projected: use Break Link before Fillet"));
+    }
+    let (Some(sa), Some(sb)) = (sk.shape(circle), sk.shape(other)) else { return Ok(()) };
+    let hits = intersections_within(&sa, &sb, TOL * 10.0);
+    let hit = if far_end { hits.last() } else { hits.first() };
+    let Some(hit) = hit.copied() else {
+        return Err(bad(cmd, "the circle and the other curve do not meet: there is no corner to round"));
+    };
+    let Some(CurveKind::Circle { c, .. }) = sk.curves.get(circle).map(|cv| cv.kind.clone()) else { return Ok(()) };
+    let start = sk.add_point(hit, None)?;
+    let end = sk.add_point(hit, None)?;
+    if let Some(cv) = sk.curves.get_mut(circle) {
+        cv.kind = CurveKind::Arc { c, a: start, b: end };
+    }
+    Ok(())
+}
+
 fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
     // Nested so this direction test stays on `fillet_corner`'s existing geometry site.
     fn end_direction(sk: &Sketch, curve: usize, at: usize) -> Option<Vec2> {
@@ -3889,6 +3915,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
+    open_circle_corner(sk, p, far_end, cmd)?;
     weld_corner(sk, p);
     let mut split_moved = Vec::new();
     let resolved = meet_touching_or_crossing(sk, p, far_end, cmd)?.map(|(a, b, moved)| {

@@ -9802,3 +9802,38 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+#[test]
+fn fillet_circle_and_radial_line() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[5,0],[20,0]]}))["curves"])[0].clone();
+    let f = run(&mut s, "sketch.fillet", json!({"a":circle,"b":line,"radius":2}));
+    let sk = sketch(&s);
+    let ci = sk.curve_index(&circle).unwrap();
+    let li = sk.curve_index(&line).unwrap();
+    let fi = sk.curve_index(f["curves"][0].as_str().unwrap()).unwrap();
+    // External tangency: |C| = 10 + 2, Cy = 2, hence Cx² = 140.
+    let x = 140.0_f64.det_sqrt();
+    let center = sk.center(fi).unwrap();
+    assert!(center.dist(Vec2::new(x, 2.0)) < 1e-6, "{center:?}");
+    assert!((sk.radius(fi).unwrap() - 2.0).abs() < 1e-7);
+    assert!(matches!(sk.curves[ci].kind, CurveKind::Arc { .. }));
+    let on_circle = Vec2::new(x * 10.0 / 12.0, 20.0 / 12.0);
+    let on_line = Vec2::new(x, 0.0);
+    for (curve, point) in [(ci, on_circle), (li, on_line), (fi, on_circle), (fi, on_line)] {
+        let (a, b) = sk.curves[curve].kind.ends().unwrap();
+        assert!(sk.point(a).unwrap().dist(point).min(sk.point(b).unwrap().dist(point)) < 1e-6);
+    }
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(sketch(&s).curves[sketch(&s).curve_index(&circle).unwrap()].kind, CurveKind::Circle { .. }));
+}
+
+#[test]
+fn fillet_circle_and_non_meeting_line_is_refused() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[15,0],[20,0]]}))["curves"])[0].clone();
+    let error = s.execute("sketch.fillet", &json!({"a":circle,"b":line,"radius":2})).unwrap_err().to_string();
+    assert!(error.contains("do not meet"), "{error}");
+}
