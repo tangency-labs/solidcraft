@@ -768,6 +768,19 @@ fn a_pasted_block_of_revision_rows_is_one_undo_step() {
     let descriptions: Vec<String> = revision_rows(&h).0.into_iter().map(|r| r.0).collect();
     assert_eq!(descriptions, ["First", "Second"], "one Undo takes both back");
 
+    // Pasted from the last row down, the lines past it add rows with their texts, in the same step.
+    crate::ui_kit::Grid::select(&h.ctx, state, &keys[1], 1, 2);
+    h.frames(3);
+    h.app.synthetic.push(egui::Event::Paste("Rework\tAna\r\nAdded\tCy\r\n".into()));
+    h.frames(3);
+    let rows = revision_rows(&h).0;
+    assert_eq!(rows.len(), 3, "the second line adds a row");
+    assert_eq!((rows[1].0.as_str(), rows[2].0.as_str(), rows[2].1.as_str()), ("Rework", "Added", "Cy"));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one paste, one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(2);
+    assert_eq!(revision_rows(&h).0.len(), 2, "one Undo takes the added row away too");
+
     // Revision is column 1: a two-line revision breaks the record's rule.
     crate::ui_kit::Grid::select(&h.ctx, state, &keys[0], 0, 1);
     h.frames(3);
