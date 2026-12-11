@@ -682,9 +682,8 @@ const CONFIGURE: &[&str] = &["parameters.change", "config.table", "config.config
 /// itself after every edit, so a Solve button (and the search hit for it) only confuses; drawn 3D
 /// points are moved with the triad that appears when one is clicked, not a Move button. People
 /// reset every toolbar tab from Customize Toolbar, which asks first; the command never asks.
-/// Offset Curve has no dialog yet to pick its face, source and distance, so a ribbon button could
-/// only fail; it goes on the ribbon with its dialog. [`destination`] gives none of these a place.
-pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "surface.offset_curve", "view.toolbar_reset_all"];
+/// [`destination`] gives none of these a place.
+pub const AGENT_ONLY: &[&str] = &["sketch.solve", "sketch.move3d", "view.toolbar_reset_all"];
 
 pub const SECTIONS: &[Section] = &[
     Section {
@@ -3300,13 +3299,11 @@ mod tests {
         }
     }
 
-    /// No ribbon panel offers an agent-only command, even one whose spec names a ribbon place:
-    /// Offset Curve is placed under SURFACE/CREATE but has no dialog yet, so a button could only
-    /// fail. Agents, scripts and MCP still run it.
+    /// No ribbon panel offers an agent-only command, even one whose spec names a ribbon place.
+    /// Agents, scripts and MCP still run them.
     #[test]
     fn agent_only_commands_are_on_no_ribbon_panel() {
         let specs = solidcraft_engine_app::command_specs();
-        assert!(AGENT_ONLY.contains(&"surface.offset_curve"));
         for id in AGENT_ONLY {
             let spec = solidcraft_engine_app::find_command(id).unwrap_or_else(|| panic!("{id} must stay a command for agents"));
             assert_eq!(destination(spec), None, "{id}");
@@ -3315,6 +3312,21 @@ mod tests {
                 assert!(!commands.iter().any(|c| c.id == *id), "{}/{} must not offer {id}", section.tab, section.panel);
             }
         }
+    }
+
+    /// Offset Curve has its dialog (#22414), so people find it in SURFACE/CREATE's menu, with its
+    /// icon, after the promoted buttons (the buttons people already have stay as they were).
+    #[test]
+    fn offset_curve_is_in_the_surface_create_menu() {
+        let specs = solidcraft_engine_app::command_specs();
+        let command = solidcraft_engine_app::find_command("surface.offset_curve").unwrap();
+        assert!(!AGENT_ONLY.contains(&"surface.offset_curve"));
+        assert_eq!(destination(command), Some(("SURFACE", "CREATE")));
+        assert_eq!(command.icon, "surface_offset_curve");
+        let (commands, promoted) = layout("SURFACE", "CREATE", &specs).unwrap();
+        let ids: Vec<&str> = commands.iter().map(|c| c.id).collect();
+        assert_eq!(ids.get(..promoted), Some(&["surface.extrude", "surface.revolve", "surface.sweep", "surface.loft"][..]), "{ids:?}");
+        assert!(ids.iter().skip(promoted).any(|id| *id == "surface.offset_curve"), "{ids:?}");
     }
 
     /// Every view icon colour reads as a 3:1 graphic on its theme's panel, and view kinds map to

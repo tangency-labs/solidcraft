@@ -89,6 +89,16 @@ fn wire_points(h: &Harness, wire: &str) -> Vec<Vec3> {
     sk.wires[sk.wire_index(wire).unwrap()].pts.clone()
 }
 
+/// The world points of the 3D curves the live preview draws.
+fn previewed(h: &Harness) -> Vec<Vec3> {
+    h.app
+        .preview
+        .sketches
+        .iter()
+        .flat_map(|s| s.wires.iter().filter_map(|i| s.sketch.sketch.wires.get(*i)).flat_map(|w| w.pts.iter().copied()))
+        .collect()
+}
+
 /// The dialog's rows and picks, its parameters, and OK: the same link `surface.offset_curve`
 /// makes from the same parameters, and the deviation it reports on the status line.
 #[test]
@@ -121,6 +131,10 @@ fn the_dialog_makes_the_link_the_command_makes() {
     // The live preview builds it, with no refusal, and draws the new linked 3D curve.
     assert_eq!(h.app.preview.error, None);
     assert!(h.app.preview.sketches.iter().any(|s| s.wires.len() == 1), "the preview shows the curve");
+    // ...and the view draws it (it was computed but never painted), on the line y = 7 OK makes.
+    h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 1}}})).unwrap();
+    let shown = previewed(&h);
+    assert!(shown.len() >= 2 && shown.iter().all(|q| (q.y - 7.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{shown:?}");
     // The command run by hand with those parameters, in a copy of the design.
     let mut twin = h.app.session.scratch();
     let reply = twin.execute(cmd, p).unwrap();
@@ -223,6 +237,10 @@ fn edit_reopens_the_offset_curve_and_ok_changes_it_in_place() {
     // The changed curve is previewed (its link now reads 8 mm).
     assert_eq!(h.app.preview.error, None);
     assert!(h.app.preview.sketches.iter().any(|s| s.wires.len() == 1), "the preview shows the changed curve");
+    // The view draws it where 8 mm puts it, x = 28, not the stored x = 25.
+    h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 1}}})).unwrap();
+    let shown = previewed(&h);
+    assert!(shown.len() >= 2 && shown.iter().all(|q| (q.x - 28.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{shown:?}");
     h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.status);

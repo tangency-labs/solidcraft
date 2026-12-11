@@ -2423,9 +2423,16 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
     if app.preview.rolled_back {
         return;
     }
+    // Offset Curve's result is a linked 3D curve of the sketch being edited, which only this
+    // sketch preview draws (#22414).
     if !app.dialog.as_ref().is_some_and(|d| {
-        matches!(d.kind, crate::dialogs::Kind::SketchModify(_) | crate::dialogs::Kind::InsertDrawing(_) | crate::dialogs::Kind::InsertAirfoil(_))
-            && d.previews()
+        matches!(
+            d.kind,
+            crate::dialogs::Kind::SketchModify(_)
+                | crate::dialogs::Kind::InsertDrawing(_)
+                | crate::dialogs::Kind::InsertAirfoil(_)
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+        ) && d.previews()
     }) {
         return;
     }
