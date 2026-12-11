@@ -498,17 +498,19 @@ fn aim_nearest_first(
     // the failure upstream meets first: the lowest round up to the one aimed in, then edge order;
     // an edge it cannot rank fails in its first pass, where it ranks every edge
     let mut first: Option<(usize, usize, SolidError)> = None;
-    for (index, edge_id, e) in failed {
+    for (index, edge_id, e) in &failed {
         k.check_cancelled(OP)?;
-        let (round, e) = match ray_target_round(k, b, edge_id) {
-            Ok(round) => (round, e),
-            Err(rank) => (0, rank),
+        let round = match ray_target_round(k, b, *edge_id) {
+            Ok(round) => round,
+            // an edge upstream cannot rank stops its first pass, which may meet an earlier
+            // edge's failure first (#28923 review)
+            Err(rank) => return Err(first_pass_failure(k, b, edges, &failed)?.unwrap_or(rank)),
         };
         let earlier = first
             .as_ref()
-            .is_none_or(|&(r, i, _)| (round, index) < (r, i));
+            .is_none_or(|&(r, i, _)| (round, *index) < (r, i));
         if round <= aimed.0 && earlier {
-            first = Some((round, index, e));
+            first = Some((round, *index, e.clone()));
         }
     }
     match first {
