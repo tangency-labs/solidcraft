@@ -2477,3 +2477,32 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+/// A former half of a shelled cylinder still defines the same supporting axis (#5553).
+#[test]
+fn saved_numbered_shell_wall_axis_reopens() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cylinder"}));
+    run(&mut s, "solid.shell", json!({"faces": [[0, 0, 20]], "thickness": 2, "direction": "inside", "name": "Shell"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [8, 0, 10]}, "name": "Axis"}));
+    let expected_axis = crate::view::construction_axes(&s);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let axis = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Axis").unwrap();
+    axis["def"]["face"]["name"] = json!("F2:inner:F1:side#1");
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    reopened.refresh();
+    assert_eq!(error(&reopened, "Axis"), None);
+    assert_eq!(crate::view::construction_axes(&reopened), expected_axis);
+    let hit =
+        solidcraft_doc::name_lookup::locate_thread_face_on_body(reopened.model.state(), None, "F2:inner(F1:side)", Vec3::new(8., 0., 10.)).unwrap();
+    let body = &reopened.model.state().bodies[hit.body];
+    assert_eq!(solidcraft_doc::naming::face_names(body)[hit.face], "F2:inner(F1:side)");
+    // Outer cylinder minus the open cavity: pi * (10² * 20 - 8² * 18).
+    let expected = std::f64::consts::PI * (100. * 20. - 64. * 18.);
+    assert!((solidcraft_kernel::measure(&body.body).unwrap().volume - expected).abs() < 1e-6);
+    // Moving the saved pick away from the cylinder must not attach by name alone.
+    saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Axis").unwrap()["def"]["face"]["at"] = json!([7, 0, 10]);
+    let mut moved = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    moved.refresh();
+    assert_eq!(reselect(&moved, "Axis").as_deref(), Some("F2:inner:F1:side#1"));
+}
