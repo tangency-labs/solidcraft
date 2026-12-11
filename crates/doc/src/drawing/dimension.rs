@@ -891,6 +891,33 @@ impl Document {
         Ok((apply_point(&frame, plane.origin), apply_vector(&frame, plane.normal())))
     }
 
+    /// Why no exact body called `body` is among `bodies` (#30345): a mesh body of that name has no
+    /// exact faces; otherwise there is no body of that name, and the message names the bodies there
+    /// are, and says so when `body` is the name of a feature rather than of a body.
+    fn no_exact_body(&self, bodies: &[ModelBody], body: &str) -> DocError {
+        if bodies.iter().any(|b| b.name == body) {
+            return DocError::Invalid(format!("body `{body}` is a mesh body, which has no exact faces to measure"));
+        }
+        const SHOWN: usize = 8;
+        let mut names: Vec<String> = bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| format!("`{}`", b.name)).collect();
+        names.dedup();
+        let more = names.len().saturating_sub(SHOWN);
+        names.truncate(SHOWN);
+        let mut there = match names.len() {
+            0 => "the design has no exact body".to_string(),
+            _ => format!("the bodies are {}", names.join(", ")),
+        };
+        if more > 0 {
+            there.push_str(&format!(" and {more} more"));
+        }
+        let feature = if self.features.iter().any(|f| crate::same_feature_name(&f.name, body)) {
+            format!("`{body}` is a feature, not a body; ")
+        } else {
+            String::new()
+        };
+        DocError::Invalid(format!("no body `{body}`: {feature}{there}"))
+    }
+
     /// The dimension for the overall width (`vertical` false: along the view's horizontal) or height
     /// of body `body`, placed through `path`, on the view through `basis`, rounded corners included:
     /// a dimension between the two flat faces that bound it, each found by name, so it is the
@@ -901,11 +928,7 @@ impl Document {
     /// ([`Document::overall_round`], #25951).
     pub fn overall_kind(&self, model: &Model, body: &str, path: &[u64], basis: &Plane, vertical: bool) -> Result<DimensionKind> {
         let state = model.state();
-        let b = state
-            .bodies
-            .iter()
-            .find(|b| b.name == body && !b.body.is_mesh())
-            .ok_or_else(|| DocError::Invalid(format!("no body `{body}` to measure (a mesh body has no exact faces)")))?;
+        let b = state.bodies.iter().find(|b| b.name == body && !b.body.is_mesh()).ok_or_else(|| self.no_exact_body(&state.bodies, body))?;
         let frame = self.body_frame_at(b, path)?;
         let axis: [f64; 3] = (if vertical { basis.y } else { basis.x }).into();
         let tol = surface_tolerance(b);

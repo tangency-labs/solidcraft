@@ -1950,6 +1950,36 @@ fn an_overall_size_reads_the_width_of_a_plate_with_rounded_corners() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// An overall size for a body name that doesn't exist says so and names the bodies there are; for
+/// the name of a feature, it says that is a feature; only a mesh body is refused as a mesh (#30345).
+#[test]
+fn an_overall_size_for_a_missing_body_names_the_bodies_there_are() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "name": "Part1", "body_name": "Box"}));
+    let dir = std::env::temp_dir().join(format!("solidcraft-overall-mesh-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("cube.stl");
+    let mut cube = Session::default();
+    run(&mut cube, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [150, 0, 0], "body_name": "Cube"}));
+    run(&mut cube, "file.export", json!({"path": stl.to_string_lossy()}));
+    run(&mut s, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    let state = s.model.state();
+    let mesh = state.bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+    let (mut s, view) = drawn_from_the_front(s);
+    let v = ids::encode(view);
+    let mut refusal = |body: &str| refused(&mut s, json!({"view": v, "kind": {"overall": {"body": body}}}));
+    let missing = refusal("Missing1");
+    assert!(missing.contains("no body `Missing1`: the bodies are `Box`"), "{missing}");
+    assert!(!missing.contains("mesh") && !missing.contains("feature"), "{missing}");
+    let feature = refusal("Part1");
+    assert!(feature.contains("no body `Part1`: `Part1` is a feature, not a body; the bodies are `Box`"), "{feature}");
+    let meshed = refusal(&mesh);
+    assert!(meshed.contains(&format!("body `{mesh}` is a mesh body, which has no exact faces to measure")), "{meshed}");
+    reads(&add(&mut s, view, json!({"overall": {"body": "Box"}})), 80.0, "80.00");
+}
+
 /// A 40 x 30 x 1.5 mm plate, called Box, centred on the origin and turned 45° about Y in the model,
 /// with `lobe` (when given) a disc of that radius joined to its +X end first; and a drawing of it,
 /// open, with a view along the plate's face normal at 1:1: the session and the view's id.
