@@ -1169,6 +1169,65 @@ fn two_small_crossing_cylinders_with_close_seams_close_their_loop() {
     }
 }
 
+/// tangency-labs/solidcraft#30000: two equal cylinders 12 r long crossing at their middles,
+/// one along x and one along `axis` in the xy plane, their seams where SolidCraft puts a
+/// cylinder's (0.6131 rad from the frame's x axis, the frame's x being z × the axis). Where
+/// the intersection crosses a seam the intersector solves the vertex onto it to its
+/// rounding at the vertex's size, and at r 2000 the vertex lies 3.65e-9 across the seam:
+/// read as an edge near the seam, a near miss of 1e-9, the check refused what they share
+/// (`SmFace` test 36). It is the Steinmetz solid, 16 r³ / (3 sin) for the axes' sine, at
+/// every size: r 1500 built and r 2000, 3000 and 5000 were refused at a sine of 0.8, and
+/// at 0.6 and 12/13; at right angles and at 45° they built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands (the app's seam angle) and checks, not ops computing geometry
+fn two_large_crossing_cylinders_keep_what_they_share() {
+    all_fixes();
+    let (s, c) = det::sin_cos(0.6131_f64);
+    let cylinder = |axis: [f64; 3], r: f64| {
+        let x = [-axis[1], axis[0], 0.0];
+        let seam = [c * x[0], c * x[1], s];
+        let base = [-6.0 * r * axis[0], -6.0 * r * axis[1], 0.0];
+        let circle = [Curve::Arc {
+            center: base,
+            axis,
+            reference: seam,
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        }];
+        let body = extrude(&circle, axis, 12.0 * r, 0.0, DraftCorner::Curvature, true).unwrap();
+        round_tripped(&body)
+    };
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let rows = [
+        (1500.0, [0.6, 0.8, 0.0]),
+        (2000.0, [0.6, 0.8, 0.0]),
+        (3000.0, [0.6, 0.8, 0.0]),
+        (5000.0, [0.6, 0.8, 0.0]),
+        (5000.0, [0.8, 0.6, 0.0]),
+        (5000.0, [5.0 / 13.0, 12.0 / 13.0, 0.0]),
+        (5000.0, [0.0, 1.0, 0.0]),
+        (5000.0, [half, half, 0.0]),
+    ];
+    for (r, axis) in rows {
+        let out = boolean(
+            cylinder([1.0, 0.0, 0.0], r),
+            cylinder(axis, r),
+            BooleanOp::Intersect,
+        )
+        .unwrap_or_else(|e| panic!("{r} {axis:?}: {e}"))
+        .unwrap();
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{r} {axis:?}: {}", report.text);
+        let hand = 16.0 * r * r * r / (3.0 * axis[1]);
+        let got = out.volume(1e-12).unwrap();
+        assert!(
+            (got - hand).abs() <= 1e-9 * hand,
+            "{r} {axis:?}: {got} against {hand}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#18235: two equal cylinders of radius 5 along z from −30 to 30, at
 /// x = 26 and x = 36 − ε, so that they overlap by ε, united, with the seam where solidcore puts
 /// a cylinder's (on the touching line) and where SolidCraft does (`rod`). Up to the contact
@@ -10702,6 +10761,129 @@ fn near_face_plane_partitions_small_and_large_blocks() {
             }
             assert!((volumes.iter().sum::<f64>() - l * w * h).abs() <= l * w * h * 1e-9);
         }
+    }
+}
+
+/// Regression for #30084: cutting a small torus (R=0.2, r=0.056) in half by a plane through
+/// its centre that touches it at two points (normal (0.28, 0, 0.96), intersection = two
+/// crossing Villarceau circles) must build a valid closed solid of volume pi^2 * R * r^2,
+/// matching the same cut at larger scales and non-touching angles.
+#[test]
+#[allow(clippy::disallowed_methods)] // unit normalization of the test's cutter frame
+fn small_torus_cut_by_bitangent_villarceau_plane_builds() {
+    all_fixes();
+    let cases = [
+        (
+            "1x touching",
+            0.2,
+            0.056,
+            [0.27999999999999997, 0.0, 0.96],
+            0.4,
+        ),
+        (
+            "1x touching reversed normal",
+            0.2,
+            0.056,
+            [-0.27999999999999997, 0.0, -0.96],
+            0.4,
+        ),
+        (
+            "1x touching rotated 90 deg",
+            0.2,
+            0.056,
+            [0.0, 0.27999999999999997, 0.96],
+            0.4,
+        ),
+        (
+            "0.5x touching",
+            0.1,
+            0.028,
+            [0.27999999999999997, 0.0, 0.96],
+            0.2,
+        ),
+        (
+            "1x 0.27",
+            0.2,
+            0.056,
+            [0.27, 0.0, (1.0_f64 - 0.27 * 0.27).sqrt()],
+            0.4,
+        ),
+        (
+            "1x 0.29",
+            0.2,
+            0.056,
+            [0.29, 0.0, (1.0_f64 - 0.29 * 0.29).sqrt()],
+            0.4,
+        ),
+        (
+            "3x touching",
+            0.6,
+            0.168,
+            [0.27999999999999997, 0.0, 0.96],
+            1.2,
+        ),
+        (
+            "10x touching",
+            2.0,
+            0.56,
+            [0.27999999999999997, 0.0, 0.96],
+            4.0,
+        ),
+        (
+            "100x touching",
+            20.0,
+            5.6,
+            [0.27999999999999997, 0.0, 0.96],
+            40.0,
+        ),
+        ("1x thick touching", 0.2, 0.12, [0.6, 0.0, 0.8], 0.4),
+    ];
+    for (label, major, minor, axis, cyl_r) in cases {
+        let torus = round_tripped(&solidcore_ops::make_torus([0.0; 3], major, minor).unwrap());
+        let ax_len = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+        let n = [axis[0] / ax_len, axis[1] / ax_len, axis[2] / ax_len];
+        let reference = if n[0].abs() <= n[1].abs() {
+            [0.0, n[2], -n[1]]
+        } else {
+            [n[2], 0.0, -n[0]]
+        };
+        let ref_len = (reference[0] * reference[0]
+            + reference[1] * reference[1]
+            + reference[2] * reference[2])
+            .sqrt();
+        let reference = [
+            reference[0] / ref_len,
+            reference[1] / ref_len,
+            reference[2] / ref_len,
+        ];
+        let circle = [Curve::Arc {
+            center: [0.0; 3],
+            axis: n,
+            reference,
+            radius: cyl_r,
+            start: 0.6131,
+            end: 0.6131 + TAU,
+        }];
+        let cutter =
+            round_tripped(&extrude(&circle, n, cyl_r, 0.0, DraftCorner::Curvature, true).unwrap());
+        let body = boolean(torus, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{label}: boolean failed: {e:?}; detail={:?}",
+                    session::take_failure_detail()
+                )
+            })
+            .unwrap_or_else(|| panic!("{label}: boolean returned empty"));
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {}", check.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "{label}: solid_count");
+        let vol = volume(&body);
+        let want = PI * PI * major * minor * minor;
+        assert!(
+            (vol - want).abs() <= 1e-7 * want,
+            "{label}: vol {vol:.12} != expected {want:.12} (diff={:.3e})",
+            (vol - want).abs()
+        );
     }
 }
 

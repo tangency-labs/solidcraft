@@ -4335,8 +4335,11 @@ fn build<'a>(
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
     dof.insert(0, 0);
+    // Looked up once: a search of the design for each grounded or held occurrence made a solve
+    // of a large design take seconds.
+    let worlds = LazyCell::new(|| placed::Worlds::of(doc));
     for o in doc.occurrences.iter().filter(|o| o.grounded) {
-        placed.insert(o.id, occurrence_world(doc, o.id));
+        placed.insert(o.id, worlds.world(o.id));
         dof.insert(o.id, 0);
     }
     // The joints group the occurrences they join. A group no fixed occurrence (the root, a
@@ -4382,14 +4385,19 @@ fn build<'a>(
         if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
             continue;
         }
+        // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
+        // this one, so the search starts at `from`: starting at the first joint made the groups of
+        // a large design quadratic.
         let hold = group.iter().copied().find(|&occ| Some(occ) == start.anchor).or_else(|| {
             joints
                 .iter()
+                .skip(nth / 2)
                 .flat_map(|j| [j.a.occurrence, j.b.occurrence])
-                .find(|occ| group.contains(occ) && doc.occurrences.iter().any(|o| o.id == *occ))
+                .skip(nth % 2)
+                .find(|occ| group.contains(occ) && worlds.has(*occ))
         });
         if let Some(hold) = hold {
-            placed.insert(hold, occurrence_world(doc, hold));
+            placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
             if !(keep_first && nth == 0) {
                 afloat.insert(hold);
@@ -5617,6 +5625,7 @@ mod tests {
                     components: vec![parent],
                     occurrences: vec![inactive],
                     join: false,
+                    blend_copies_together: false,
                 },
                 Some("Copies"),
             )

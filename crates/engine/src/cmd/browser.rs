@@ -2359,7 +2359,14 @@ fn repair_body(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The longest body name `body.rename` gives.
-const MAX_BODY_NAME: usize = 128;
+pub(super) const MAX_BODY_NAME: usize = 128;
+
+/// Whether `name` holds a control character (a line break, a tab): an Emboss on a face of a body
+/// keeps the body's name, and a design file refuses such a name there, so the design would no
+/// longer save.
+pub(super) fn body_name_has_control(name: &str) -> bool {
+    name.chars().any(char::is_control)
+}
 
 /// Rename a body and update the later references that identify it, including exact gusset faces.
 fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2370,7 +2377,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|n| !n.is_empty() && n.chars().count() <= MAX_BODY_NAME)
             .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
         // A drawing's references and saved selections keep the name, and refuse a line break.
-        if name.chars().any(char::is_control) {
+        if body_name_has_control(name) {
             return Err(bad(cmd, "`name` must not contain line breaks or other control characters"));
         }
         Ok(name)

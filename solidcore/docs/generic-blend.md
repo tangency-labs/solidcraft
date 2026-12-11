@@ -742,6 +742,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
+- **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
+  three edges are of one convexity and the odd one of the other (an L block's inner top corner,
+  or a pillar's foot); the odd edge is chamfered with one of the pair. The two chamfers meet in
+  one point, X, where their rails cross on the face they share. The corner is the plane through
+  X and the sharp edge's line: a triangle between X, the point where one chamfer's rail meets
+  the sharp edge, and the point where the other's meets its continuation past the vertex. These
+  are the rails' crossings of three chamfers as the third's size goes to 0, so it is the Facet's
+  limit. Neither chamfer runs on over the other, so the order of the picks does not matter and
+  two such corners on one short edge do not meet before its chamfers do. The topology is the 3x2
+  mixed corner's, which rounds have there too (`fillet_corner/topology/mixed_3x2.rs`); faces
+  that are not planes are not built (SolidCraft #23136).
 - **A seam that cuts a short piece off the chain.** A seam is the surface's parameterisation,
   not a feature, and two pieces of a chain joined at a seam's vertex are blended as two
   solvers joined there. Where the seam of a closed face (a closed B-spline face or an
