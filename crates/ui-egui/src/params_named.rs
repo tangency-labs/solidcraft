@@ -240,7 +240,7 @@ fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
 
 /// Holds the bar's height, and how much of the top of the body it covers.
 fn bar_id() -> egui::Id {
-    egui::Id::new("params_pinned_bar")
+    egui::Id::unique("params_pinned_bar")
 }
 
 /// `rect` with the room the pinned bar covers added above it, so that scrolling to a row does not
