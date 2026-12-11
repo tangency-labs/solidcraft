@@ -54,7 +54,7 @@ impl Probes for Solidcore {
     fn probe<T>(&self, body: &Body, call: &'static str, f: impl FnOnce(&mut dyn BodyProbe) -> T) -> Result<T> {
         let form = body.ops_body().ok_or_else(|| KernelError::Invalid(format!("{call}: the body has no exact form to probe")))?;
         let (ops, order) = &*form;
-        ops.probe(order, call, |p| f(&mut Session(p))).map_err(|e| KernelError::Failed(format!("{call}: {e}")))
+        ops.probe(order, call, |p| f(&mut Session(p))).map_err(|e| crate::body::ops_failure(call, e))
     }
 
     fn surface_eval(&self, surface: &Surface) -> Option<SurfaceEvaluator> {
@@ -113,6 +113,17 @@ mod tests {
         assert_eq!(outside, Some(false));
         assert!(tol > 0.0 && tol < 1e-3);
         assert!(k.probe(&b, "probe test", |p| p.ray_hits([0.0; 3], [0.0; 3])).unwrap().is_none(), "a ray of no direction is refused");
+    }
+
+    /// A probe that panics inside the kernel's session comes back as the kernel's internal
+    /// failure, not as a plain one, and the body stays usable for the next probe.
+    #[test]
+    fn a_panicking_probe_is_an_internal_failure() {
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(2.0, 2.0, 2.0)).unwrap();
+        let k = Solidcore;
+        let made = k.probe::<u8>(&b, "probe test", |_| panic!("probe test panic"));
+        assert!(matches!(&made, Err(crate::KernelError::Internal(m)) if m.contains("probe test")), "{made:?}");
+        assert!(k.probe(&b, "probe test", |p| p.zone_tolerance()).unwrap() > 0.0);
     }
 
     /// The zone tolerance of a 100 mm model is 1e-5 mm, a plane evaluates to its point and axes

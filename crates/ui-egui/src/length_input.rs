@@ -1,6 +1,7 @@
 //! Lengths at the UI boundary. Bare values use the current design unit; explicit units and
 //! parameter expressions keep their meaning. The engine and saved geometry remain in mm.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::doc::{
     Document,
     expr::{Kind, unit_info},
@@ -59,6 +60,33 @@ pub(crate) fn eval(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine:
     doc.eval(&expression(doc, text, kind), kind)
 }
 
+/// Evaluate a value field where blank text means "not typed" (`None`), never handing `""` to
+/// the expression parser (#28157).
+pub(crate) fn eval_optional(doc: &Document, text: &str, kind: Kind) -> Option<solidcraft_engine::doc::Result<f64>> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| eval(doc, trimmed, kind))
+}
+
+/// Evaluate a zero-defaulted value field: blank text evaluates to `0.0` instead of an empty
+/// expression error (#28157).
+pub(crate) fn eval_or_zero(doc: &Document, text: &str, kind: Kind) -> solidcraft_engine::doc::Result<f64> {
+    eval_optional(doc, text, kind).unwrap_or(Ok(0.0))
+}
+
+/// Text to send to a command for a zero-defaulted value field: blank text becomes `0` in the
+/// field's unit so an emptied field never sends `""` to the expression parser (#28157).
+pub(crate) fn or_zero(doc: &Document, text: &str, kind: Kind) -> String {
+    if text.trim().is_empty() {
+        match kind {
+            Kind::Length => default(doc, "0"),
+            Kind::Angle => "0 deg".to_string(),
+            _ => "0".to_string(),
+        }
+    } else {
+        text.to_string()
+    }
+}
+
 /// Legacy bare literals are millimetres, including decimal-comma literals. An unchanged
 /// edit must identify that unit before the UI applies its current design-unit default.
 pub(crate) fn stored(doc: &Document, text: &str) -> String {
@@ -80,7 +108,7 @@ pub(crate) fn model(doc: &Document, mm: f64) -> String {
     if !v.is_finite() || v == 0.0 {
         return format!("{} {unit}", if v == 0.0 { 0.0 } else { v });
     }
-    let places = (11 - v.abs().log10().floor() as i32).clamp(0, 17) as usize;
+    let places = (11 - v.abs().det_log10().floor() as i32).clamp(0, 17) as usize;
     let text = format!("{v:.places$}");
     let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
     format!("{} {unit}", if text == "-0" { "0" } else { text })
@@ -96,7 +124,7 @@ pub(crate) fn model_drag(doc: &Document, mm: f64, step_mm: f64, decimals: u8) ->
         return format!("{mm} {u}");
     }
     let step_u = if step_mm.is_finite() && step_mm > 0.0 { step_mm / scale } else { 0.0 };
-    let step_places = if step_u > 0.0 { (-step_u.log10()).ceil().max(0.0) as u8 } else { 0 };
+    let step_places = if step_u > 0.0 { (-step_u.det_log10()).ceil().max(0.0) as u8 } else { 0 };
     let places = decimals.max(step_places).min(8);
     solidcraft_engine::doc::display_units::format_length(mm, u, places)
 }
@@ -221,10 +249,13 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         D::MeshConvert { tolerance, .. } => vec![tolerance],
         D::MeshSectionStack { from, to, spacing, .. } => vec![spacing, from, to],
         D::Thread { length, options, .. } => {
-            // An offset not typed (or emptied) stays so: the command leaves it out.
+            // An offset or a clearance not typed (or emptied) stays so: the command leaves it out.
             let mut lengths = vec![length];
             if !options.offset.trim().is_empty() {
                 lengths.push(&mut options.offset);
+            }
+            if !options.clearance.trim().is_empty() {
+                lengths.push(&mut options.clearance);
             }
             lengths
         }
@@ -375,6 +406,14 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
             }
         }
     }
+    // The field's text an edited feature's kept values go with, reworded as the field is.
+    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
+        if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
+            && let Some(text) = value.as_str()
+        {
+            *value = json!(convert(text));
+        }
+    }
     if let Some(Value::Array(radii)) = extra.get_mut("radii") {
         for value in radii {
             if let Some(text) = value.as_str() {
@@ -405,5 +444,20 @@ mod tests {
             let mm = eval(&doc, text, Kind::Length).unwrap();
             assert!((mm - inches * 25.4).abs() < 1e-9, "{text}: {mm}");
         }
+    }
+
+    #[test]
+    fn empty_value_helpers_never_send_blank_text_to_parser() {
+        let mm = Document::default();
+        let inches = Document { units: "in".into(), ..Document::default() };
+        assert!(eval_optional(&mm, "", Kind::Length).is_none());
+        assert!(eval_optional(&mm, "   ", Kind::Angle).is_none());
+        assert_eq!(eval_optional(&mm, "12", Kind::Length).unwrap().unwrap(), 12.0);
+        assert_eq!(eval_or_zero(&mm, "", Kind::Length).unwrap(), 0.0);
+        assert_eq!(eval_or_zero(&mm, "  ", Kind::Angle).unwrap(), 0.0);
+        assert_eq!(or_zero(&mm, "", Kind::Length), "0 mm");
+        assert_eq!(or_zero(&inches, "  ", Kind::Length), "0 in");
+        assert_eq!(or_zero(&mm, "", Kind::Angle), "0 deg");
+        assert_eq!(or_zero(&mm, "15 mm", Kind::Length), "15 mm");
     }
 }

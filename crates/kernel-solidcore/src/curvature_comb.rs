@@ -3,15 +3,16 @@
 //! curvature vector there, worked out from the record's derivatives (never from the display
 //! mesh), so a comb does not depend on the tessellation and has as many teeth as asked for.
 //!
-//! An edge's tooth is its curve's curvature vector `κ N` ([`CurveEval::jet`]: lines, conics,
+//! An edge's tooth is its curve's curvature vector `κ N` ([`ExactCurve::jet`]: lines, conics,
 //! polylines, B-splines and NURBS from their first two derivatives, a traced intersection from
 //! both surfaces' normal curvatures). A face's tooth along an iso line is the surface's normal
 //! curvature in the line's direction times the surface normal, `κₙ n` with
 //! `κₙ = n · S_tt / |S_t|²` (the second fundamental form over the first, in that direction).
 
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel_services::brep::eval::{CurveEval, SurfaceEval};
 
 use crate::body::Body;
 use crate::iso::IsoLine;
@@ -79,6 +80,25 @@ pub fn comb_edge_near(body: &Body, at: Vec3) -> Result<Option<(f64, usize)>> {
             Ok(best)
         })
     })
+}
+
+/// The point of edge `edge` of `body` closest to `at`, exactly; `None` when the body or the edge
+/// cannot be measured.
+pub fn edge_closest_point(body: &Body, edge: usize, at: Vec3) -> Result<Option<Vec3>> {
+    body.require_brep("an edge point")?;
+    if !at.is_finite() {
+        return Err(KernelError::Invalid("the point must be finite".into()));
+    }
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    if edge >= body.record().edges.len() {
+        return Ok(None);
+    }
+    match ops.edge_closest_point(order, edge, [at.x, at.y, at.z]) {
+        Ok(found) => Ok(found.map(|c| Vec3::new(c.point[0], c.point[1], c.point[2])).filter(|p| p.is_finite())),
+        Err(solidcore_ops::Error::Argument) => Ok(None),
+        Err(e) => Err(KernelError::Failed(format!("edge point: {e}"))),
+    }
 }
 
 /// The exact distance from `at` to edge `edge` of `body` (its index in the body's edge order):
@@ -178,7 +198,7 @@ pub fn edge_comb(body: &Body, edge: usize, density: usize) -> Result<Vec<CombToo
     check_density(density)?;
     crate::guard("curvature comb", || {
         let e = body.record().edges.get(edge).ok_or_else(|| KernelError::Invalid(format!("the body has no edge {edge}")))?;
-        let curve = CurveEval::new(e.parameters()).map_err(|err| KernelError::Failed(format!("curvature comb: {err}")))?;
+        let curve = ExactCurve::read(e.parameters()).map_err(|err| KernelError::Failed(format!("curvature comb: {err}")))?;
         let [t0, t1] = e.interval;
         let closed = e.vertices[0] == e.vertices[1];
         Ok(fractions(density, closed)
@@ -197,7 +217,7 @@ pub fn iso_comb(body: &Body, face: usize, line: &IsoLine, density: usize) -> Res
     check_density(density)?;
     crate::guard("curvature comb", || {
         let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
-        let surface = SurfaceEval::new(f.parameters()).map_err(|err| KernelError::Failed(format!("curvature comb: {err}")))?;
+        let surface = ExactSurface::new(f.parameters()).map_err(|err| KernelError::Failed(format!("curvature comb: {err}")))?;
         let [s0, s1] = line.span;
         let mut out = Vec::with_capacity(density);
         for frac in fractions(density, false) {

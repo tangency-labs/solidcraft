@@ -44,13 +44,13 @@
 //! with the shared types and a checklist: docs/book/src/dev/schemas.md.
 
 pub mod assembly_stability;
-mod check;
+#[doc(hidden)]
+pub mod check;
 #[cfg_attr(target_arch = "wasm32", path = "record_wasm.rs")]
 mod record;
-mod types;
+#[doc(hidden)]
+pub mod types;
 
-#[cfg(test)]
-mod coverage_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -58,6 +58,9 @@ pub(crate) mod tests;
 pub mod align;
 pub mod annotation;
 pub mod appearance;
+pub mod apps;
+pub mod assemble_mode;
+pub mod bend_notes;
 pub mod board_import;
 pub mod bom;
 pub mod browser;
@@ -98,6 +101,7 @@ pub mod drawing_sheet;
 pub mod drawing_sketch;
 pub mod drawing_symbol;
 pub mod drawing_table;
+pub mod drawing_template_import;
 pub mod drawing_view;
 pub mod edit;
 pub mod end_cap;
@@ -129,6 +133,7 @@ pub mod joints;
 pub mod libraries;
 pub mod loft_handles;
 pub mod machinability;
+pub mod markups;
 pub mod mass_properties;
 pub mod material_properties;
 pub mod materials;
@@ -231,6 +236,7 @@ pub mod vertex_chamfer;
 pub mod view_navigation;
 pub mod view_pick;
 pub mod weld;
+pub mod weld_import;
 pub mod where_used;
 
 pub use check::Contract;
@@ -240,11 +246,14 @@ pub use check::TypedContract;
 pub use check::input_schema_for;
 pub use check::issues;
 pub use check::output_schema_for;
+pub use check::published_output_schema;
 pub(crate) use check::read;
 pub use check::run_checked;
 pub use check::run_checked_as;
 pub(crate) use check::run_detached_checked;
 pub use check::run_read_query_checked;
+#[doc(hidden)]
+pub use check::schema_keys;
 pub use types::*;
 
 /// A command's `run` that checks the call against the contract command `$id` publishes

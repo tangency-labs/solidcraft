@@ -621,9 +621,13 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
                 // multiplicity) fail before it writes, so the children keep their
                 // zero-filled block memory (sized like the parent by
                 // `sm_InitNurbSurfaceMemory`)
-                match ignore(split_srf(&parent_bezier, split_param, dir))? {
-                    Some(children) => children,
-                    None => (zeroed_like(&parent_bezier)?, zeroed_like(&parent_bezier)?),
+                if let Some(children) = ignore(split_srf(&parent_bezier, split_param, dir))? {
+                    children
+                } else {
+                    // (not upstream, #27545) zero-filled children's boxes hold nothing of the
+                    // surface
+                    self.tree_mut_or(OP_NODE)?.set_boxes_hold_pieces(false);
+                    (zeroed_like(&parent_bezier)?, zeroed_like(&parent_bezier)?)
                 }
             } else {
                 // let child Bezier patches = Bezier approximations to the parent surface
@@ -1031,6 +1035,18 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             | SurfaceKind::OffsetSurface(_)
             | SurfaceKind::SrfInVolume(_) => None,
         };
+        // (not upstream, #27545) the boxes of patches cut from the surface's own NURB hold the
+        // surface, unless the NURB is the net of a definition a local solve may evaluate off
+        // it (a procedural blend or ball patch, a kept definition, a fitted net); those of the
+        // bicubic fits of the other kinds hold the fit
+        let surface = self.surface();
+        let patches_exact = bspline.is_some()
+            && !matches!(
+                surface.kind(),
+                SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+            )
+            && surface.procedural_definition().is_none()
+            && !surface.net_is_fitted();
         let (u_count, v_count, beziers) = if let Some(b) = bspline {
             let nurb = b
                 .gw_nurb()
@@ -1041,6 +1057,9 @@ impl<O: Copy + PartialEq> SurfaceCache<O> {
             let block = create_approximate_bezier_patch_block(k, self.surface())?;
             (block.num_u_spans, block.num_v_spans, block.beziers)
         };
+        if let Some(tree) = self.tree_mut() {
+            tree.set_boxes_hold_pieces(patches_exact);
+        }
         // the patch memory manager is initialised with the block
         *self.patches_mut() = beziers
             .into_iter()
@@ -1326,7 +1345,7 @@ fn ignore<T>(r: Result<T>) -> Result<Option<T>> {
 
 /// `sm_DefinitionBound` (the fork's 729f893): how far a surface may be off its net, a blend
 /// by its definition's certified bound, 0 for any other surface (its net is it).
-pub(crate) fn definition_bound(surface: &Surface) -> f64 {
+pub fn definition_bound(surface: &Surface) -> f64 {
     match surface.kind() {
         SurfaceKind::ProceduralBlend(p) => p.bound(),
         _ => 0.0,

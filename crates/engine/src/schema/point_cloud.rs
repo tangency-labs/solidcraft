@@ -499,7 +499,3 @@ pub enum PointCloudFilterKeeps {
     /// Which are one of these whole numbers, for a property with named values.
     Values { values: Vec<i32> },
 }
-
-#[cfg(test)]
-#[path = "point_cloud_tests.rs"]
-mod tests;

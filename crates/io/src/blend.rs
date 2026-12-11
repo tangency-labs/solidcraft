@@ -2,7 +2,7 @@
 //! the file's own layouts; no Blender implementation is linked or required.
 //! Format reference: <https://developer.blender.org/docs/features/core/dna/>.
 use crate::{IoError, Result};
-use solidcraft_geom::subdivision::Cage;
+use solidcraft_feature_forms::Cage;
 use std::io::Read;
 
 mod dna;

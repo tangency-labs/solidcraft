@@ -1,6 +1,7 @@
 //! URDF export (#719, docs/urdf.md): files, names, limits, mass and forward kinematics against
 //! the joint solver.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::path::PathBuf;
 
@@ -11,91 +12,7 @@ use solidcraft_io::urdf::{CollisionGeom, Step, UrdfModel, UrdfOptions, UrdfPacka
 
 use crate::Session;
 
-pub(super) fn run(s: &mut Session, id: &str, p: Value) -> Value {
-    match s.execute(id, &p) {
-        Ok(v) => v,
-        Err(e) => panic!("{id} {p}: {e}"),
-    }
-}
-
-pub(super) fn occ(s: &Session, component: &str) -> u64 {
-    let c = s.doc.find_component(component).unwrap_or(0);
-    s.doc.occurrence_of(c).map(|o| o.id).unwrap_or(0)
-}
-
-pub(super) fn ground(s: &mut Session, component: &str, grounded: bool) {
-    let o = occ(s, component);
-    run(s, "occurrence.ground", json!({"occurrence": o, "grounded": grounded}));
-}
-
-/// A hinge leaf: a 40 x 30 x 3 plate and an r4 knuckle along X at y = 33, z = 4.
-pub(super) fn leaf(s: &mut Session, name: &str) {
-    run(s, "component.activate", json!({"component": "root"}));
-    run(s, "component.create", json!({"name": name}));
-    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 3, "corner": [0, 0, 0]}));
-    run(s, "solid.cylinder", json!({"base": [0, 33, 4], "axis": [1, 0, 0], "radius": 4, "height": 40, "operation": "new"}));
-}
-
-/// LeafA (grounded) and LeafB on a revolute joint "Hinge" without limits.
-pub(super) fn hinge() -> Session {
-    let mut s = Session::default();
-    leaf(&mut s, "LeafA");
-    leaf(&mut s, "LeafB");
-    ground(&mut s, "LeafA", true);
-    run(
-        &mut s,
-        "joint.create",
-        json!({"type": "revolute", "a": {"occurrence": "LeafA", "circle": [1, 37, 4]}, "b": {"occurrence": "LeafB", "circle": [1, 37, 4]}, "flip": true, "name": "Hinge"}),
-    );
-    s
-}
-
-/// 10 mm cubes in components A (grounded, at the origin) and B (at x = 20).
-pub(super) fn two_cubes() -> Session {
-    let mut s = Session::default();
-    for (name, x) in [("A", 0), ("B", 20)] {
-        run(&mut s, "component.activate", json!({"component": "root"}));
-        run(&mut s, "component.create", json!({"name": name}));
-        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
-    }
-    ground(&mut s, "A", true);
-    s
-}
-
-/// B's bottom face on A's top face.
-pub(super) fn joint(s: &mut Session, kind: &str, name: &str, limits: Value) {
-    run(s, "joint.create", json!({"type": kind, "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}, "limits": limits, "name": name}));
-}
-
-fn package(s: &Session) -> UrdfPackage {
-    match solidcraft_io::urdf(&s.doc, &s.doc.painted(&s.model.state()), "t", &UrdfOptions::default()) {
-        Ok(p) => p,
-        Err(e) => panic!("urdf: {e}"),
-    }
-}
-
-fn close(a: &Mat, b: &Mat) -> bool {
-    a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9)
-}
-
-/// Every placement's link, composed at the design's current joint values, sits where SolidCraft
-/// places it.
-fn assert_fk(m: &UrdfModel, s: &Session, what: &str) {
-    let vals = joints::joint_values(&s.doc.assembly);
-    let frames = m.link_frames(|j| j.source.and_then(|(id, k)| vals.get(&id)?.get(k).copied()).unwrap_or(0.0));
-    let placements = s.doc.placements();
-    let mut seen = 0;
-    for (l, f) in m.links.iter().zip(&frames) {
-        if l.path.is_empty() {
-            continue;
-        }
-        let Some((_, _, want)) = placements.iter().find(|p| p.1 == l.path) else { panic!("{what}: {} has no placement", l.name) };
-        let got = mat_mul(f, &l.mesh_origin);
-        assert!(close(&got, want), "{what}: {} at {got:?}, SolidCraft has {want:?}", l.name);
-        seen += 1;
-    }
-    assert_eq!(seen, placements.len() - 1, "{what}: a link per placement");
-}
+include!("urdf_test_helpers.rs");
 
 pub(super) fn temp(tag: &str) -> PathBuf {
     let d = solidcraft_io::vfs::temp_dir().join(format!("solidcraft-urdf-{tag}-{}", std::process::id()));
@@ -176,6 +93,91 @@ fn urdf_writes_decals_as_textured_visuals() {
     back.sort();
     assert_eq!(back, front, "the back quad has the front's corners");
     assert!(corners[..4].iter().all(|p| (p[2] - 10.2).abs() < 1e-9) && corners[4..].iter().all(|p| (p[2] - 9.8).abs() < 1e-9), "{corners:?}");
+}
+
+/// A photo stored on its side with an EXIF orientation is exported as SolidCraft shows it
+/// (#19112): its picture is written upright, as a PNG, on a quad of the upright shape, so a reader
+/// that ignores the tag shows it as SolidCraft does.
+#[test]
+fn urdf_writes_a_turned_photo_decal_upright() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    // 32 x 16 as stored with orientation 6: it shows 16 x 32, 8 mm wide and 16 high.
+    let photo = crate::tests::image_file(&crate::drawing_pictures::tests::photo(6, true));
+    run(&mut s, "canvas.insert", json!({"path": photo, "plane": "XY", "width": 8, "name": "Tag"}));
+    let d = temp("turned-decal");
+    let r = run(&mut s, "file.export", json!({"path": d.join("t.urdf").to_string_lossy(), "images": true}));
+    let written = image::open(d.join("t-B-Tag.png")).unwrap_or_else(|e| panic!("{e}: {r}")).to_rgb8();
+    assert_eq!(written.dimensions(), (16, 32), "upright");
+    // The stored quarters as orientation 6 shows them: top-left, top-right, bottom-left, bottom-right.
+    use crate::drawing_pictures::tests::QUARTERS;
+    let corners = [(0, 0), (15, 0), (0, 31), (15, 31)].map(|(x, y)| written.get_pixel(x, y).0);
+    assert_eq!(corners, [QUARTERS[2], QUARTERS[0], QUARTERS[3], QUARTERS[1]]);
+    let dae = std::fs::read_to_string(d.join("t-B-Tag.dae")).unwrap();
+    let positions: Vec<f64> = dae
+        .split(r#"<float_array id="decal-positions-array" count="24">"#)
+        .nth(1)
+        .and_then(|x| x.split('<').next())
+        .map(|x| x.split_whitespace().filter_map(|v| v.parse().ok()).collect())
+        .unwrap_or_default();
+    let span = |axis: usize| {
+        let values: Vec<f64> = positions.chunks(3).take(4).map(|p| p[axis] * 1e3).collect();
+        values.iter().copied().fold(f64::NEG_INFINITY, f64::max) - values.iter().copied().fold(f64::INFINITY, f64::min)
+    };
+    assert!((span(0) - 8.0).abs() < 1e-6 && (span(1) - 16.0).abs() < 1e-6, "8 mm wide, 16 high: {positions:?}");
+}
+
+/// A turned photo larger than tracing reads is still exported upright (#19112): 6400 x 6300 as stored with
+/// orientation 6 is 161 MB decoded, over tracing's 40 megapixels but within what the view reads.
+#[test]
+fn urdf_writes_a_large_turned_photo_upright() {
+    use std::io::Write;
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    let (w, h) = (6400u32, 6300u32);
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    // A big-endian TIFF block whose IFD0 has one entry: Orientation (0x0112) = 6.
+    let exif = [b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06".as_slice(), &[0; 6]].concat();
+    writer.write_chunk(png::chunk::ChunkType(*b"eXIf"), &exif).unwrap();
+    // One colour, row by row: a small file, and no whole picture held here.
+    let row = [90u8, 120, 200, 255].repeat(w as usize);
+    let mut stream = writer.stream_writer().unwrap();
+    for _ in 0..h {
+        stream.write_all(&row).unwrap();
+    }
+    stream.finish().unwrap();
+    writer.finish().unwrap();
+    run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&file), "plane": "XY", "width": 63, "name": "Big"}));
+    let d = temp("large-turned-decal");
+    let r = run(&mut s, "file.export", json!({"path": d.join("t.urdf").to_string_lossy(), "images": true}));
+    // The canvas's opacity warning is expected; the picture itself is neither left out nor written as stored.
+    let failed = |w: &str| w.contains("`Big`") && (w.contains("left out") || w.contains("written as stored"));
+    assert!(r["warnings"].as_array().unwrap().iter().all(|w| !w.as_str().is_some_and(failed)), "{r}");
+    let written = image::ImageReader::open(d.join("t-B-Big.png")).unwrap().into_dimensions().unwrap_or_else(|e| panic!("{e}: {r}"));
+    assert_eq!(written, (h, w), "upright");
+}
+
+/// A turned photo whose pixels can't be decoded is written as it is stored, with a warning, as before
+/// orientations were read (#19112): never left out.
+#[test]
+fn urdf_writes_an_undecodable_turned_photo_as_stored() {
+    let mut s = two_cubes();
+    run(&mut s, "component.activate", json!({"component": "B"}));
+    // The 32 x 16 PNG with orientation 6, cut off halfway through its pixel data.
+    let whole = crate::drawing_pictures::tests::photo(6, true);
+    let idat = whole.windows(4).position(|w| w == b"IDAT").unwrap();
+    let length = u32::from_be_bytes(whole[idat - 4..idat].try_into().unwrap()) as usize;
+    let cut = whole[..idat + 4 + length / 2].to_vec();
+    run(&mut s, "canvas.insert", json!({"path": crate::tests::image_file(&cut), "plane": "XY", "width": 8, "name": "Cut"}));
+    let d = temp("undecodable-turned-decal");
+    let r = run(&mut s, "file.export", json!({"path": d.join("t.urdf").to_string_lossy(), "images": true}));
+    let warned = r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().is_some_and(|w| w.contains("`Cut`") && w.contains("written as stored")));
+    assert!(warned, "{r}");
+    assert_eq!(std::fs::read(d.join("t-B-Cut.png")).unwrap_or_else(|e| panic!("{e}: {r}")), cut, "its own bytes");
 }
 
 fn names(m: &UrdfModel) -> (Vec<&str>, Vec<&str>) {
@@ -464,7 +466,7 @@ fn urdf_inertial_is_mass_weighted() {
     let Some(i) = l.inertial else { panic!("no inertial") };
     let m = 0.0027;
     assert!((i.mass - m).abs() < 1e-12, "{}", i.mass);
-    let ixx = m * (0.01f64.powi(2) * 2.0) / 12.0;
+    let ixx = m * (0.01f64.det_powi(2) * 2.0) / 12.0;
     for k in 0..3 {
         assert!((i.inertia[k][k] - ixx).abs() < 1e-12 * ixx.max(1.0) + 1e-15, "{:?}", i.inertia);
     }
@@ -1176,6 +1178,26 @@ fn curved_body_mass_is_independent_of_export_quality() {
 }
 
 #[test]
+fn a_cylinders_urdf_inertia_matches_its_solid_at_either_location() {
+    let (radius, height) = (10.0_f64, 30.0);
+    for base in [[0.0; 3], [100_000.0, -200_000.0, 50_000.0]] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": base, "axis": [0, 0, 1], "body_name": "Shaft"}));
+        let link = inertial_of(&package(&s), "base_link");
+        let mass = std::f64::consts::PI * radius.det_powi(2) * height * s.doc.density("Shaft") * 1e-6;
+        // For a solid cylinder about its centre, in kg m².
+        let axial = mass * radius.det_powi(2) / 2.0 * 1e-6;
+        let transverse = mass * (3.0 * radius.det_powi(2) + height.det_powi(2)) / 12.0 * 1e-6;
+        let expected = [[transverse, 0.0, 0.0], [0.0, transverse, 0.0], [0.0, 0.0, axial]];
+        for (row, want) in link.inertia.iter().zip(expected) {
+            for (actual, want) in row.iter().zip(want) {
+                assert!((actual - want).abs() < axial * 1e-6, "base {base:?}: {actual} versus {want}");
+            }
+        }
+    }
+}
+
+#[test]
 fn a_mass_override_scales_inertia_and_keeps_the_centre() {
     let mut s = two_cubes();
     let before = inertial_of(&package(&s), "B");
@@ -1756,7 +1778,7 @@ fn file_export_urdf_takes_the_mesh_chord() {
     run(&mut s, "solid.cylinder", json!({"diameter": 3, "height": 14, "body_name": "Screw"}));
     run(&mut s, "solid.cylinder", json!({"diameter": 5.5, "height": 1.65, "base": [0, 0, 14], "operation": "join", "targets": ["Screw"]}));
     s.param_check = crate::schema::ParamCheck::Strict;
-    let exact = std::f64::consts::PI * (1.5f64.powi(2) * 14.0 + 2.75f64.powi(2) * 1.65);
+    let exact = std::f64::consts::PI * (1.5f64.det_powi(2) * 14.0 + 2.75f64.det_powi(2) * 1.65);
     let export = |s: &mut Session, tag: &str, extra: Value| {
         let dir = temp(tag);
         let mut p = json!({"path": dir.join("screw.urdf").to_string_lossy()});
@@ -1776,7 +1798,7 @@ fn file_export_urdf_takes_the_mesh_chord() {
     assert!(fine > standard, "fine: {fine} triangles, standard {standard}");
     // Facets stand at most 0.05 mm inside the round faces: the volume lost is under that much
     // all over the area of the round faces (and the head's ring).
-    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.powi(2) - 1.5f64.powi(2));
+    let round = std::f64::consts::PI * (3.0 * 14.0 + 5.5 * 1.65 + 2.75f64.det_powi(2) - 1.5f64.det_powi(2));
     for (what, v) in [("standard", standard_volume), ("chord 0.05", coarse_volume)] {
         assert!(v <= exact * (1.0 + 1e-6) && v > exact - 0.05 * round, "{what}: {v} mm³, exact {exact}");
     }
@@ -1832,7 +1854,7 @@ pub(super) fn m4_shift(v: [f64; 3]) -> M4 {
 /// Rotation by `angle` about the unit `axis` (Rodrigues).
 pub(super) fn m4_rot(axis: [f64; 3], angle: f64) -> M4 {
     let [x, y, z] = axis;
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let t = 1.0 - c;
     [
         [t * x * x + c, t * x * y - s * z, t * x * z + s * y, 0.0],
@@ -2135,7 +2157,7 @@ fn cubes_with(kind: &str, name: &str) -> Vec<(&'static str, Value)> {
 
 /// The angle a rotation turns by.
 fn turn_of(r: &M4) -> f64 {
-    ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).acos()
+    ((r[0][0] + r[1][1] + r[2][2] - 1.0) / 2.0).clamp(-1.0, 1.0).det_acos()
 }
 
 /// The rotation from the link's rest pose to its pose at `q`.
@@ -2330,7 +2352,7 @@ fn drop_height(robot: &XRobot, dir: &std::path::Path, xy: [f64; 2], r: f64) -> O
                 Some(XGeom::Sphere(radius)) => {
                     let h = norm(sub([xy[0], xy[1], 0.0], [centre[0], centre[1], 0.0]));
                     if h <= radius + r {
-                        keep(centre[2] + ((radius + r).powi(2) - h * h).sqrt());
+                        keep(centre[2] + ((radius + r).det_powi(2) - h * h).sqrt());
                     }
                 }
                 Some(XGeom::Box(size)) => {
@@ -2349,7 +2371,7 @@ fn drop_height(robot: &XRobot, dir: &std::path::Path, xy: [f64; 2], r: f64) -> O
                         for k in 0..64 {
                             let p = |k: usize| {
                                 let t = k as f64 * std::f64::consts::TAU / 64.0;
-                                [radius * t.cos(), radius * t.sin(), z]
+                                [radius * t.det_cos(), radius * t.det_sin(), z]
                             };
                             tris.push([[0.0, 0.0, z], p(k), p(k + 1)].map(|p| m4_apply(&frame, p)));
                         }
