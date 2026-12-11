@@ -940,8 +940,8 @@ pub fn ellipse_length_in_plane(
     normal: [f64; 3],
     minor_radius: f64,
 ) -> Result<f64> {
-    let (x_axis, y_axis, major) = cad_geom::frame::ellipse_axes(center, major_end, normal)
-        .ok_or(Error::Argument)?;
+    let (x_axis, y_axis, major) =
+        cad_geom::frame::ellipse_axes(center, major_end, normal).ok_or(Error::Argument)?;
     let ellipse = Curve::Ellipse {
         frame: solidcore_record::brep::Frame {
             origin: center,
