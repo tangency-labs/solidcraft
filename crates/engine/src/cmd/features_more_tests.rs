@@ -1390,20 +1390,24 @@ fn emboss_on_a_picked_round_with_the_profile_on_the_flat_top_beside_it_takes_the
 }
 
 #[test]
-fn emboss_with_no_face_on_a_tangent_plane_beside_a_drilled_wall_is_refused_not_raised_flat() {
-    // #21195: a wall the wrap cannot take (a hole through it, so not two arcs and two lines) is
-    // still the wall the sketch touches. With no flat face under the profile, the emboss is
-    // refused; it must not become a flat block standing off the cylinder on the sketch's plane.
+fn emboss_on_a_tangent_plane_beside_a_drilled_wall_wraps_round_it_not_raised_flat() {
+    // #21195: a wall with a hole through it is still the wall the sketch touches; the emboss
+    // must not become a flat block standing off the cylinder on the sketch's plane. #29571: the
+    // hole's rims are a quarter turn from the profile, so they do not stop the wrap either.
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "operation": "new", "body_name": "Can"}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 60, "base": [-30, 0, 20], "axis": "X", "operation": "cut", "targets": ["Can"]}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, 15], "p1": [5, 25]}));
     run(&mut s, "sketch.finish", json!({}));
-    let saved = s.doc.to_json();
-    let e = s.execute("solid.emboss", &json!({"sketch": "Label", "depth": 1})).unwrap_err().to_string();
-    assert!(e.contains("cylinder"), "{e}");
-    assert_eq!(s.doc.to_json(), saved);
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1}));
+    let after = volume(&mut s);
+    // The 10 x 10 mm profile wrapped 1 mm out from radius 20: 100 * (21^2 - 20^2) / (2 * 20).
+    assert!(rel(after - before, 102.5) < 1e-6, "{before} -> {after}");
+    // Inside the wrapped band, and outside it where a flat block's corner would stand.
+    assert!(in_body(&s, "Can", round_z(20.5, 0.2, 20.0)));
+    assert!(!in_body(&s, "Can", [-4.9, 20.9, 24.9]));
 }
 
 #[test]
