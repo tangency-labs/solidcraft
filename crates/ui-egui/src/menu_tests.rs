@@ -1723,6 +1723,29 @@ fn construction_picked_as_a_feature_shows_and_hides() {
     assert!(!context_menu::items(&app, &Target::Feature { id: other }).iter().any(|i| i.label == "Show/Hide"));
 }
 
+/// A selected curve or point of a sketch that is not being edited stands for its sketch on V,
+/// as a picked profile does.
+#[test]
+fn v_on_a_selected_sketch_curve_or_point_toggles_its_sketch() {
+    let mut app = sample_app();
+    let (sketch, curve, point) = {
+        let st = app.session.world_state().unwrap();
+        let ss = st.sketches.first().expect("the sample design has sketches");
+        let curve = ss.sketch.curves.first().expect("the sketch has curves").id.clone();
+        let point = ss.sketch.points.first().expect("the sketch has points").id.clone();
+        (ss.feature, curve, point)
+    };
+    for sel in [solidcraft_engine::Sel::ExternalSketchCurve { sketch, id: curve }, solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: point }]
+    {
+        crate::browser::set_sketch_visible(&mut app, sketch, true);
+        app.session.selection = vec![sel.clone()];
+        context_menu::toggle_visibility(&mut app);
+        assert!(!crate::browser::sketch_visible(&app, sketch), "V on {sel:?} hides its sketch");
+        context_menu::toggle_visibility(&mut app);
+        assert!(crate::browser::sketch_visible(&app, sketch), "and shows it again");
+    }
+}
+
 #[test]
 fn v_toggles_what_is_selected() {
     let mut app = sample_app();
