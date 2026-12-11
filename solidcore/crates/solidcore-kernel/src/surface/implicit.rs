@@ -170,6 +170,24 @@ impl BPoly {
     fn max_abs(&self) -> f64 {
         self.c.iter().fold(0.0_f64, |m, x| m.max(x.abs()))
     }
+
+    /// Each coefficient's absolute value.
+    fn abs(&self) -> Self {
+        Self {
+            p: self.p,
+            q: self.q,
+            c: self.c.iter().map(|x| x.abs()).collect(),
+        }
+    }
+
+    /// Each coefficient times `s`.
+    fn scaled(&self, s: f64) -> Self {
+        Self {
+            p: self.p,
+            q: self.q,
+            c: self.c.iter().map(|x| x * s).collect(),
+        }
+    }
 }
 
 /// Whether `form` lies on `a`: on every Bézier patch, every Bernstein coefficient of the
@@ -339,9 +357,11 @@ fn first_order(t: [f64; 3], g: [Vec3; 3], weight: f64) -> f64 {
 }
 
 impl PatchEquation for ConicSection {
-    /// The section's equation on the patch, its terms' sizes as the cone's and the torus's in
-    /// [`bezier_residual`]: each factor bounded by the patch's coordinates (`size`), one of each
-    /// product by their absolute size (`absolute`), a form's length taken as its components' sum.
+    /// The section's equation on the patch, each Bernstein coefficient with a bound on its error
+    /// worked out alongside it ([`Bounded`]): from the stored points, the forms and the weight,
+    /// each known to a few ulps, through every product and sum, so no size of the terms is
+    /// derived by hand. Coordinates and forms are first scaled by powers of two, exactly, so no
+    /// product overflows (#30689 review).
     fn residual<'a>(
         &self,
         p: usize,
@@ -356,101 +376,245 @@ impl PatchEquation for ConicSection {
             ws,
             size,
             absolute,
-            sizes,
             absolutes,
             wmax,
+            ..
         } = moved(p, q, points, origin);
-        let dot = |v: Vec3| xs[0].combine(v.x, &xs[1], v.y).combine(1.0, &xs[2], v.z);
-        let (f, scale, degree, slack) = match *self {
-            Self::Sweep {
-                forms,
-                offsets,
-                weight,
-                ..
-            } => {
-                let k = 4.0 * weight * weight;
-                let ([f0, f1, f2], [o0, o1, o2]) = (forms, offsets);
-                let t = |v: Vec3, o: f64| dot(v).combine(1.0, &ws, o);
-                let (t0, t1, t2) = (t(f0, o0), t(f1, o1), t(f2, o2));
-                let f = t1.mul(&t1).combine(1.0, &t0.mul(&t2), -k);
-                // each coordinate's term bounded by that coordinate's extent, so a coordinate
-                // the form does not use adds nothing (#30689 review)
-                let m = |v: Vec3, o: f64, at: [f64; 3]| {
-                    v.x.abs() * at[0] + v.y.abs() * at[1] + v.z.abs() * at[2] + o.abs() * wmax
+        // the homogeneous coordinates scaled by one power of two: the equation is homogeneous
+        // in them, so its zero set is the same
+        let s = power_of_two_near(1.0 / size.max(wmax));
+        let xb: [Bounded; 3] = [0, 1, 2].map(|c| {
+            let x = xs.get(c).map_or_else(|| ws.scaled(0.0), |x| x.scaled(s));
+            // each stored coordinate a few ulps off at its absolute size, then moved to `O`
+            let r = gamma(8) * s * absolutes.get(c).copied().unwrap_or(absolute);
+            Bounded::with_radius(x, r)
+        });
+        let wb = {
+            let w = ws.scaled(s);
+            let r: Vec<f64> = w.c.iter().map(|v| gamma(4) * v.abs()).collect();
+            Bounded { v: w, r }
+        };
+        let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
+        let k = {
+            let w = Scalar::near(match *self {
+                Self::Sweep { weight, .. } | Self::Turn { weight, .. } => weight,
+            });
+            w.mul(w).mul(Scalar::exact(4.0))
+        };
+        let (f, slack, degree) = match *self {
+            Self::Sweep { forms, offsets, .. } => {
+                let m = power_of_two_near(
+                    1.0 / forms
+                        .iter()
+                        .flat_map(|v| [v.x, v.y, v.z])
+                        .chain(offsets)
+                        .fold(0.0_f64, |a, v| a.max(v.abs())),
+                );
+                let t = |v: Vec3, o: f64| {
+                    let [x, y, z] = &xb;
+                    x.combine(Scalar::near(m * v.x), y, Scalar::near(m * v.y))
+                        .combine(Scalar::exact(1.0), z, Scalar::near(m * v.z))
+                        .combine(Scalar::exact(1.0), &wb, Scalar::near(m * o))
                 };
-                let scale = m(f1, o1, sizes) * m(f1, o1, absolutes)
-                    + k * (m(f0, o0, sizes) * m(f2, o2, absolutes)
-                        + m(f0, o0, absolutes) * m(f2, o2, sizes));
-                (f, scale, 2, 0.0)
+                let [f0, f1, f2] = forms;
+                let [o0, o1, o2] = offsets;
+                let (t0, t1, t2) = (t(f0, o0), t(f1, o1), t(f2, o2));
+                (t1.mul(&t1).combine(Scalar::exact(1.0), &t0.mul(&t2), k.neg()), 0.0, 2)
             }
-            Self::Turn {
-                axis,
-                forms,
-                weight,
-                ..
-            } => {
-                let k = 4.0 * weight * weight;
-                let along = dot(axis);
-                let norm2 = xs[0]
-                    .mul(&xs[0])
-                    .combine(1.0, &xs[1].mul(&xs[1]), 1.0)
-                    .combine(1.0, &xs[2].mul(&xs[2]), 1.0);
-                let rho2 = norm2.combine(1.0, &along.mul(&along), -1.0);
-                let [[a0, b0, c0], [a1, b1, c1], [a2, b2, c2]] = forms;
+            Self::Turn { axis, forms, .. } => {
+                let m = power_of_two_near(
+                    1.0 / forms.iter().flatten().fold(0.0_f64, |a, v| a.max(v.abs())),
+                );
+                let [x, y, z] = &xb;
+                let along = x
+                    .combine(Scalar::near(axis.x), y, Scalar::near(axis.y))
+                    .combine(Scalar::exact(1.0), z, Scalar::near(axis.z));
+                let one = Scalar::exact(1.0);
+                let rho2 = x
+                    .mul(x)
+                    .combine(one, &y.mul(y), one)
+                    .combine(one, &z.mul(z), one)
+                    .combine(one, &along.mul(&along), one.neg());
+                let [[a0, b0, c0], [a1, b1, c1], [a2, b2, c2]] =
+                    forms.map(|f| f.map(|v| Scalar::near(m * v)));
                 // t_i = a_i rho + M_i, M_i = b_i z + c_i W
-                let (m0, m1, m2) = (
-                    along.combine(b0, &ws, c0),
-                    along.combine(b1, &ws, c1),
-                    along.combine(b2, &ws, c2),
-                );
+                let mi = |b: Scalar, c: Scalar| along.combine(b, &wb, c);
+                let (m0, m1, m2) = (mi(b0, c0), mi(b1, c1), mi(b2, c2));
                 let g = rho2
-                    .combine(a1 * a1 - k * a0 * a2, &m1.mul(&m1), 1.0)
-                    .combine(1.0, &m0.mul(&m2), -k);
+                    .combine(a1.mul(a1).sub(k.mul(a0).mul(a2)), &m1.mul(&m1), one)
+                    .combine(one, &m0.mul(&m2), k.neg());
                 let h = m1
-                    .combine(2.0 * a1, &m2, -k * a0)
-                    .combine(1.0, &m0, -k * a2);
-                // rho^2 <= |X|^2 <= 3 size^2
-                let (r2, r2a) = (3.0 * size * size, 3.0 * size * absolute);
-                let mm = |b: f64, c: f64, at: f64| b.abs() * at + c.abs() * wmax;
-                let (n0, n1, n2) = (mm(b0, c0, size), mm(b1, c1, size), mm(b2, c2, size));
-                let (x0, x1, x2) = (
-                    mm(b0, c0, absolute),
-                    mm(b1, c1, absolute),
-                    mm(b2, c2, absolute),
-                );
-                let ka = a1 * a1 + k * (a0 * a2).abs();
-                let gm = ka * r2 + n1 * n1 + k * n0 * n2;
-                let gma = ka * r2a + n1 * x1 + k * (n0 * x2 + x0 * n2);
-                let hm = 2.0 * a1.abs() * n1 + k * (a0.abs() * n2 + a2.abs() * n0);
-                let hma = 2.0 * a1.abs() * x1 + k * (a0.abs() * x2 + a2.abs() * x0);
-                // H = hz z + hw W. Where both vanish to their rounding (a section whose turn is
-                // even in rho, as a circle about a centre on the axis: a sphere), the section is
-                // G + rho H = 0 with rho H within `slack`, so G itself is checked: squared, a
+                    .combine(a1.mul(Scalar::exact(2.0)), &m2, k.mul(a0).neg())
+                    .combine(one, &m0, k.mul(a2).neg());
+                // H = hz z + hw W. Where both vanish within their bounds (a section whose turn
+                // is even in rho, as a circle about a centre on the axis: a sphere), the section
+                // is G + rho H = 0 with rho H within `slack`, so G itself is checked: squared, a
                 // patch 1e-7 off would pass (G^2 ~ 1e-14 under the quartic's rounding).
-                let hz = 2.0 * a1 * b1 - k * (a0 * b2 + a2 * b0);
-                let hw = 2.0 * a1 * c1 - k * (a0 * c2 + a2 * c0);
-                let hz_size = 2.0 * (a1 * b1).abs() + k * ((a0 * b2).abs() + (a2 * b0).abs());
-                let hw_size = 2.0 * (a1 * c1).abs() + k * ((a0 * c2).abs() + (a2 * c0).abs());
-                if hz.abs() <= gamma(4) * hz_size && hw.abs() <= gamma(4) * hw_size {
-                    // |rho| <= √3 size and |z| <= √3 size, both under 2 size
-                    let slack = 2.0 * size * (2.0 * size * hz.abs() + wmax * hw.abs());
-                    (g, gma, 2, slack)
+                let hz = a1
+                    .mul(b1)
+                    .mul(Scalar::exact(2.0))
+                    .sub(k.mul(a0.mul(b2).add(a2.mul(b0))));
+                let hw = a1
+                    .mul(c1)
+                    .mul(Scalar::exact(2.0))
+                    .sub(k.mul(a0.mul(c2).add(a2.mul(c0))));
+                if hz.vanishes() && hw.vanishes() {
+                    // |rho| <= √3 size and |z| <= √3 size, both under 2 size (scaled by `s`)
+                    let ss = s * size;
+                    let slack = 2.0 * ss * (2.0 * ss * hz.magnitude() + s * wmax * hw.magnitude());
+                    (g, slack * (1.0 + gamma(8)), 2)
                 } else {
-                    let f = g.mul(&g).combine(1.0, &rho2.mul(&h.mul(&h)), -1.0);
-                    (f, gm * gma + r2 * hm * hma, 4, 0.0)
+                    (g.mul(&g).combine(one, &rho2.mul(&h.mul(&h)), one.neg()), 0.0, 4)
                 }
             }
         };
-        let tol = gamma(4 * degree * (p + 1) * (q + 1) + 16) * scale + slack;
-        let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
+        let radii: Vec<f64> = f.r.iter().map(|r| r + slack).collect();
+        let tol = radii.iter().copied().fold(0.0_f64, f64::max);
         Residual {
-            coefficients: f.c,
-            tol,
             degree,
+            coefficients: f.v.c,
+            radii,
+            tol,
             absolute,
             wmax,
             least_weight,
         }
+    }
+}
+
+/// `2^e` nearest `x` from below for a positive finite `x`, else 1: a scale that rounds nothing.
+fn power_of_two_near(x: f64) -> f64 {
+    if !(x.is_finite() && x > 0.0) {
+        return 1.0;
+    }
+    let mut s = 1.0_f64;
+    // at most about 1074 halvings or doublings: the exponent range of a double
+    while s * 2.0 <= x && s < f64::MAX / 2.0 {
+        s *= 2.0;
+    }
+    while s > x && s > f64::MIN_POSITIVE {
+        s *= 0.5;
+    }
+    s
+}
+
+/// A number and a bound on its error (midpoint and radius), for the constants of a section's
+/// equation: each operation adds the error its operands carry into it and its own rounding.
+#[derive(Debug, Clone, Copy)]
+struct Scalar {
+    v: f64,
+    r: f64,
+}
+
+impl Scalar {
+    /// A value known exactly.
+    fn exact(v: f64) -> Self {
+        Self { v, r: 0.0 }
+    }
+
+    /// A value computed elsewhere, known to a few ulps.
+    fn near(v: f64) -> Self {
+        Self {
+            v,
+            r: gamma(4) * v.abs(),
+        }
+    }
+
+    fn neg(self) -> Self {
+        Self { v: -self.v, r: self.r }
+    }
+
+    fn mul(self, o: Self) -> Self {
+        let v = self.v * o.v;
+        let r = (self.v.abs() * o.r + self.r * o.v.abs() + self.r * o.r + gamma(1) * v.abs())
+            * (1.0 + gamma(4));
+        Self { v, r }
+    }
+
+    fn add(self, o: Self) -> Self {
+        let v = self.v + o.v;
+        Self {
+            v,
+            r: (self.r + o.r + gamma(1) * v.abs()) * (1.0 + gamma(4)),
+        }
+    }
+
+    fn sub(self, o: Self) -> Self {
+        self.add(o.neg())
+    }
+
+    /// Zero within its bound.
+    fn vanishes(self) -> bool {
+        self.v.abs() <= self.r
+    }
+
+    /// Its largest possible size.
+    fn magnitude(self) -> f64 {
+        (self.v.abs() + self.r) * (1.0 + gamma(2))
+    }
+}
+
+/// A Bernstein polynomial with a bound on each coefficient's error (running error analysis:
+/// Higham, Accuracy and Stability of Numerical Algorithms, 2002, ch. 3; Jeannerod and Rump,
+/// "Improved error bounds for inner products in floating-point arithmetic", 2013): every
+/// operation carries its operands' bounds into the result and adds its own rounding,
+/// `gamma_n` times the sum of the absolute terms it adds, so the bound of each coefficient is
+/// worked out with it, not derived by hand.
+#[derive(Debug, Clone)]
+struct Bounded {
+    v: BPoly,
+    r: Vec<f64>,
+}
+
+impl Bounded {
+    fn with_radius(v: BPoly, r: f64) -> Self {
+        let r = vec![r; v.c.len()];
+        Self { v, r }
+    }
+
+    fn radii(&self) -> BPoly {
+        BPoly {
+            p: self.v.p,
+            q: self.v.q,
+            c: self.r.clone(),
+        }
+    }
+
+    /// The product: `|a| r_b + r_a |b| + r_a r_b` carried, plus the product's own rounding (a
+    /// binomial weight of up to some 60 operations, two products and the sum of the terms).
+    fn mul(&self, o: &Self) -> Self {
+        let v = self.v.mul(&o.v);
+        let (a, b) = (self.v.abs(), o.v.abs());
+        let (ra, rb) = (self.radii(), o.radii());
+        let carried = a.mul(&rb).combine(1.0, &ra.mul(&b), 1.0).combine(1.0, &ra.mul(&rb), 1.0);
+        let size = a.mul(&b);
+        let n = (self.v.p + 1) * (self.v.q + 1) * (o.v.p + 1) * (o.v.q + 1) + 64;
+        let g = gamma(n);
+        let r = carried
+            .c
+            .iter()
+            .zip(&size.c)
+            .map(|(c, m)| (c + g * m) * (1.0 + g))
+            .collect();
+        Self { v, r }
+    }
+
+    /// `a self + b o`, of the same degrees.
+    fn combine(&self, a: Scalar, o: &Self, b: Scalar) -> Self {
+        let v = self.v.combine(a.v, &o.v, b.v);
+        let r = self
+            .v
+            .c
+            .iter()
+            .zip(&self.r)
+            .zip(o.v.c.iter().zip(&o.r))
+            .map(|((x, rx), (y, ry))| {
+                let size = (a.v * x).abs() + (b.v * y).abs();
+                let carried = a.v.abs() * rx + a.r * (x.abs() + rx) + b.v.abs() * ry + b.r * (y.abs() + ry);
+                (carried + gamma(3) * size) * (1.0 + gamma(4))
+            })
+            .collect();
+        Self { v, r }
     }
 }
 
@@ -525,9 +689,8 @@ struct Moved {
     ws: BPoly,
     size: f64,
     absolute: f64,
-    /// `size` and `absolute` of each coordinate: a form that does not use a coordinate takes
-    /// none of its extent into its rounding (#30689 review)
-    sizes: [f64; 3],
+    /// `absolute` of each coordinate: a coordinate's stored points are known to the rounding at
+    /// its own size, so a coordinate no form uses adds nothing (#30689 review)
     absolutes: [f64; 3],
     wmax: f64,
 }
@@ -580,7 +743,6 @@ fn moved<'a>(
         ws,
         size,
         absolute,
-        sizes,
         absolutes,
         wmax,
     }
@@ -654,6 +816,7 @@ fn bezier_residual<'a>(
     let least_weight = ws.c.iter().copied().fold(f64::INFINITY, f64::min);
     Residual {
         coefficients: f.c,
+        radii: Vec::new(),
         tol,
         degree,
         absolute,
@@ -1632,7 +1795,10 @@ fn clear_of_apex<'a>(
 struct Residual {
     /// Its Bernstein coefficients.
     coefficients: Vec<f64>,
-    /// The rounding each is computed within.
+    /// Each coefficient's own bound, where it was worked out with it ([`Bounded`]); empty
+    /// where `tol` bounds them all.
+    radii: Vec<f64>,
+    /// The rounding each is computed within (the largest of `radii` where those are given).
     tol: f64,
     /// The equation's degree.
     degree: usize,
@@ -1648,13 +1814,23 @@ impl Residual {
     /// Every coefficient within its rounding (not a number is not). A rounding that overflowed
     /// bounds nothing, so an infinite one, or an infinite coefficient, is not within.
     fn within(&self) -> bool {
-        self.tol.is_finite()
-            && self.coefficients.iter().all(|v| {
-                matches!(
-                    v.abs().partial_cmp(&self.tol),
+        let within = |v: f64, tol: f64| {
+            tol.is_finite()
+                && matches!(
+                    v.abs().partial_cmp(&tol),
                     Some(core::cmp::Ordering::Less | core::cmp::Ordering::Equal)
                 )
-            })
+        };
+        if self.radii.is_empty() {
+            self.coefficients.iter().all(|v| within(*v, self.tol))
+        } else {
+            self.radii.len() == self.coefficients.len()
+                && self
+                    .coefficients
+                    .iter()
+                    .zip(&self.radii)
+                    .all(|(v, r)| within(*v, *r))
+        }
     }
 }
 
