@@ -21,6 +21,9 @@ pub(super) struct DesktopState {
     frame: u64,
     /// Frame number and document session that produced the snapshot.
     painted: Option<(u64, u64)>,
+    navigation_painted: Option<(u64, u64)>,
+    navigation: Option<Arc<Described>>,
+    navigation_menu: Option<String>,
     search_painted: Option<(u64, u64)>,
     search: Option<Described>,
     closed_search_revision: Option<u64>,
@@ -91,6 +94,15 @@ impl Host for DesktopHost<'_> {
 
     fn apply_effects(&mut self, effects: &[(ModuleId, Effect)]) {
         for (module, effect) in effects {
+            if module.as_str() == "navigation"
+                && let Effect::OpenMenu { target, .. } = effect
+                && let Some(slot) = target.as_str().strip_prefix("navigation/")
+                && !slot.contains('/')
+                && slot != "context"
+            {
+                self.state.navigation_menu = Some(slot.to_owned());
+                self.ctx.request_repaint();
+            }
             if module.as_str() == "catalog"
                 && let Effect::OpenMenu { target, context } = effect
                 && let Some(children) = context.get("children")
@@ -142,14 +154,42 @@ impl SolveApp {
         use crate::ui_intent::{Act, Intent, Phase};
         let Some(module) = self.ribbon_catalog(ctx) else { return };
         let intent = Intent { node: node.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit };
+        self.dispatch_placed_intent(ctx, &module, intent, rect);
+    }
+
+    pub(crate) fn navigation_placement(&mut self, ctx: &egui::Context) -> Option<Arc<Described>> {
+        let module = self.ui_runtime.placement(self, "navigation", self.module_presentation.navigation.as_ref())?;
+        self.module_presentation.navigation = Some(module.clone());
+        self.module_presentation.navigation_painted = Some((ctx.cumulative_frame_nr(), self.session.uid));
+        Some(module)
+    }
+
+    pub(crate) fn take_navigation_menu(&mut self) -> Option<String> {
+        self.module_presentation.navigation_menu.take()
+    }
+
+    pub(crate) fn navigation_menu_opened(&mut self, slot: &str) {
+        // This viewport already painted the popup in the click frame. Another
+        // viewport painting later must not replay its open effect.
+        self.module_presentation.navigation_menu.take_if(|pending| pending == slot);
+    }
+
+    pub(crate) fn dispatch_placed_intent(
+        &mut self,
+        ctx: &egui::Context,
+        module: &Described,
+        intent: crate::ui_intent::Intent,
+        rect: Option<egui::Rect>,
+    ) {
+        let node = intent.node.clone();
         if let Err(error) = self.ui_runtime.post().post(intent) {
-            log::warn!("Ribbon input for {node}: {error}");
+            log::warn!("Desktop input for {node}: {error}");
             return;
         }
         let mut rt = std::mem::take(&mut self.ui_runtime);
         let mut host = DesktopHost { ui: None, ctx, state: std::mem::take(&mut self.module_presentation), presented: false, status_rect: None };
         self.module_presentation.catalog_opener = rect.map(|r| (node.clone(), r));
-        let mut report = rt.dispatch_placement(self, &module, &mut host);
+        let mut report = rt.dispatch_placement(self, module, &mut host);
         self.ui_runtime = rt;
         self.module_presentation = host.state;
         self.module_presentation.agent.applied(self.module_presentation.frame, &mut report);
@@ -177,12 +217,18 @@ impl SolveApp {
         let cached = |id: &ModuleId| painted(state.painted) && self.ui_runtime.visible.contains(id) && self.module_wanted(id.as_str());
         // The search editor paints at its ribbon anchor, after the module host lays out the status bar.
         let search_shown = |id: &ModuleId| id.as_str() == "search" && !self.home.open && painted(state.search_painted);
+        let navigation_shown =
+            |id: &ModuleId| id.as_str() == "navigation" && self.ui.show_navigation_bar && !self.home.open && painted(state.navigation_painted);
         let search = state.search.iter().filter(|m| selected(&m.module) && search_shown(&m.module));
         let other = self.ui_runtime.describe_matching(self, |id| {
-            selected(id) && !cached(id) && !(search_shown(id) && state.search.is_some()) && (query.all || query.module.is_some() || search_shown(id))
+            selected(id)
+                && !cached(id)
+                && !(search_shown(id) && state.search.is_some())
+                && (query.all || query.module.is_some() || search_shown(id) || navigation_shown(id))
         });
         let visible = self.ui_runtime.last_frame().modules.iter().filter(|m| cached(&m.module) && selected(&m.module));
-        let modules = visible.chain(search).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, search_shown(&m.module))));
+        let modules =
+            visible.chain(search).map(|m| (m, true)).chain(other.modules.iter().map(|m| (m, search_shown(&m.module) || navigation_shown(&m.module))));
         agent::AgentView::describe(state.frame, modules)
     }
 

@@ -1,0 +1,197 @@
+use super::*;
+
+/// A menu's semantic rows. Separators have distinct paths even when a group is conditional.
+struct Rows {
+    id: NodeId,
+    children: Vec<Node>,
+}
+
+impl Rows {
+    fn new(id: NodeId) -> Self {
+        Self { id, children: Vec::new() }
+    }
+
+    fn push(&mut self, key: &str, kind: NodeKind) -> Result<(), IdError> {
+        self.children.push(node(self.id.child(key)?, kind));
+        Ok(())
+    }
+
+    fn heading(&mut self, label: &str) -> Result<(), IdError> {
+        self.push(label, NodeKind::Text { role: TextRole::Heading, text: message(label) })
+    }
+
+    fn separator(&mut self) -> Result<(), IdError> {
+        self.push(&format!("separator:{}", self.children.len()), NodeKind::Separator)
+    }
+
+    fn row(&mut self, key: &str, a: Action) -> Result<(), IdError> {
+        self.push(key, NodeKind::Action(a))
+    }
+
+    fn checkbox(&mut self, key: &str, label: &str, on: bool) -> Result<(), IdError> {
+        self.push(
+            key,
+            NodeKind::Value(ValueNode {
+                label: Some(message(label)),
+                ty: ValueType::Bool,
+                value: ValueData::Bool(on),
+                revision: u64::from(on),
+                availability: Availability::Enabled,
+                commit: CommitPolicy::OnChange,
+                help: None,
+            }),
+        )
+    }
+
+    fn finish(self, label: &str, icon: &str) -> NodeKind {
+        NodeKind::Menu { label: message(label), icon: (!icon.is_empty()).then(|| IconRef(icon.into())), children: self.children }
+    }
+}
+
+fn choice(label: &str, icon: &str, target: ActionRef, on: bool) -> Action {
+    Action { checked: Some(on), pressed: on, ..action(label, icon, target) }
+}
+
+pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &NodeId) -> Result<NodeKind, IdError> {
+    let mut rows = Rows::new(id.clone());
+    match slot.id {
+        SELECTION_MODE => {
+            rows.heading("navbar.selection.heading")?;
+            for (mode, icon) in crate::navigation_slots::selection_mode_icons() {
+                if mode == solidcraft_engine::PickMode::Sketch {
+                    rows.separator()?;
+                }
+                let key = crate::selection_mode::id(mode);
+                rows.row(
+                    &key,
+                    choice(crate::selection_mode::label_id(mode), icon, command("select.mode", json!({"mode":key})), state.pick_mode == mode),
+                )?;
+            }
+            // The desktop appends its existing selection-filter flyout here.
+        }
+        "visual_style" => {
+            for (index, (style, _)) in crate::navigation_slots::VISUAL_STYLES.iter().enumerate() {
+                rows.row(
+                    style,
+                    choice(
+                        &format!("navbar.style.{style}"),
+                        crate::navigation_slots::visual_style_icon(index as u8),
+                        command("view.visual_style", json!({"style":style})),
+                        state.visual_style == index as u8,
+                    ),
+                )?;
+            }
+            rows.separator()?;
+            let mut later = action("navbar.translucent", "style_translucent", command("view.visual_style", json!({"style":"translucent"})));
+            later.availability = Availability::Disabled(message("navbar.later"));
+            rows.row("translucent", later)?;
+        }
+        "display" => display(app, state, &mut rows)?,
+        SHEET_ZOOM => {
+            let percent = f64::from(state.sheet_percent.unwrap_or(100.0));
+            rows.push(
+                "percent",
+                NodeKind::Value(ValueNode {
+                    label: Some(message("ui.sheet_page.zoom")),
+                    ty: ValueType::Number { unit: Some("%".into()), min: Some(5.0), max: Some(3200.0), step: None },
+                    value: ValueData::Number(percent),
+                    revision: percent.to_bits(),
+                    availability: Availability::Enabled,
+                    commit: CommitPolicy::OnChange,
+                    help: None,
+                }),
+            )?;
+            rows.row("actual", action("ui.sheet_page.actual_size", "zoom", navigation(NavigationAction::SheetActualSize)))?;
+            rows.row("fit", action("ui.sheet_page.fit", "fit", navigation(NavigationAction::SheetFit)))?;
+        }
+        _ => {}
+    }
+    Ok(rows.finish(slot.label, slot_icon(app, slot)))
+}
+
+fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdError> {
+    rows.heading("navbar.graphics")?;
+    let current = state.preset;
+    let mut preset = Rows::new(rows.id.child("preset")?);
+    for id in ["performance", "quality"] {
+        preset.row(id, choice(&format!("ui.graphics_{id}"), "", command("view.graphics_preset", json!({"preset":id})), current == id))?;
+    }
+    rows.push("preset", preset.finish("navbar.preset", ""))?;
+    rows.separator()?;
+    rows.heading("navbar.show")?;
+    for id in ["grid", "ground_shadow", "ambient_occlusion"] {
+        if let Some(slot) = navigation_bar::find(id)
+            && let Some(mut a) = slot_action(app, state, slot)
+        {
+            a.checked = Some(a.pressed);
+            a.shortcut = None;
+            a.help = None;
+            rows.row(id, a)?;
+        }
+    }
+    let mode = state.shadow;
+    let mut style = Rows::new(rows.id.child("ground_shadow_style")?);
+    for id in ["off", "ellipse", "projected"] {
+        style.row(id, choice(&format!("ui.ground_shadow_{id}"), "", command("view.ground_shadow", json!({"mode":id})), mode == id))?;
+    }
+    rows.push("ground_shadow_style", style.finish("ui.ground_shadow_style", ""))?;
+    for (id, label, icon, cmd, params, on, help) in [
+        (
+            "origin_axes_across_view",
+            "prefs.origin_axes_across_view",
+            "origin",
+            "view.origin_axes_across_view",
+            json!({"enabled":!state.axes}),
+            state.axes,
+            "prefs.origin_axes_across_view_help",
+        ),
+        ("scale_bar", "view.scale_bar", "measure", "view.scale_bar", json!({"enabled":!state.scale_bar}), state.scale_bar, "view.scale_bar_help"),
+        ("browser_tree", "cmd.view_browser", "list", "view.browser", json!({}), state.browser, "help.view.browser"),
+        ("timeline", "cmd.view_timeline", "list", "view.timeline", json!({}), state.timeline, "help.view.timeline"),
+    ] {
+        let mut a = choice(label, icon, command(cmd, params), on);
+        a.help = Some(message(help));
+        rows.row(id, a)?;
+    }
+    rows.separator()?;
+    rows.heading("navbar.projection_heading")?;
+    for (perspective, key) in [(false, "navbar.orthographic"), (true, "navbar.perspective")] {
+        let mut a = choice(
+            key,
+            "perspective",
+            navigation(NavigationAction::SetProjection { perspective }),
+            !state.auto_ortho && state.perspective_setting == perspective,
+        );
+        if state.projection_locked {
+            a.help = Some(message("nav.perspective.sketch"));
+            a.availability = Availability::Disabled(message("nav.perspective.sketch"));
+        }
+        rows.row(key, a)?;
+    }
+    rows.separator()?;
+    rows.checkbox("auto_ortho_faces", "view.auto_ortho_faces", state.auto_ortho)?;
+    rows.checkbox("tool_cursor", "Show tool at cursor", state.tool_cursor)?;
+    let mut angles = choice("ui.view_angles", "select", command("view.angle_readout", json!({"enabled":!state.view_angles})), state.view_angles);
+    angles.help = Some(message("ui.view_angles_help"));
+    rows.row("view_angles", angles)?;
+    rows.separator()?;
+    rows.heading("navbar.assistant")?;
+    rows.checkbox("agent_cursor", "navbar.agent_cursor", state.agent_cursor)?;
+    if let Some(open) = state.chat {
+        rows.checkbox("agent_chat", "navbar.agent_chat", open)?;
+    }
+    Ok(())
+}
+
+pub(super) fn isolate(state: &ViewState, id: NodeId) -> Result<Node, IdError> {
+    let mut rows = Rows::new(id.clone());
+    for (show, key, label) in crate::viewport::ISOLATE_SHOWS {
+        rows.row(key, choice(label, "", command("view.isolate_others", json!({"show":key})), state.isolate_others == show))?;
+    }
+    if state.isolate_others != solidcraft_engine::schema::view_navigation::IsolateShow::Hidden {
+        for (pick, key, label) in [(true, "pick:select", "ui.isolate_pick_select_row"), (false, "pick:through", "ui.isolate_pick_through_row")] {
+            rows.row(key, choice(label, "", command("view.isolate_others", json!({"pick":pick})), state.isolate_pick == pick))?;
+        }
+    }
+    Ok(node(id, rows.finish("navbar.isolate", "isolate")))
+}

@@ -1,0 +1,142 @@
+//! Classic navigation presentation, including the registry names of its desktop menus.
+use super::super::text::resolve;
+use crate::nav_bar::{Menu, SlotView};
+use crate::{Item, MenuNumber};
+use solidcraft_ui_intent::*;
+
+pub fn key(node: &Node) -> &str {
+    node.id.as_str().rsplit('/').next().unwrap_or_default()
+}
+
+pub fn children(node: &Node) -> &[Node] {
+    match &node.kind {
+        NodeKind::Menu { children, .. } | NodeKind::Group { children, .. } => children,
+        _ => &[],
+    }
+}
+
+pub fn child<'a>(node: &'a Node, name: &str) -> Option<&'a Node> {
+    children(node).iter().find(|row| key(row) == name)
+}
+
+pub fn choice<'a>(menu: &'a Node, id: &str) -> Option<&'a Node> {
+    children(menu).iter().find_map(|row| if key(row) == id { Some(row) } else { choice(row, id) })
+}
+
+fn checked_label(menu: &Node) -> Option<String> {
+    children(menu).iter().find_map(|n| match &n.kind {
+        NodeKind::Action(a) if a.checked == Some(true) => Some(resolve(&a.label)),
+        _ => None,
+    })
+}
+
+/// Fill the measured slot with the content of this module instance.
+pub fn slot<'a>(view: &mut SlotView<'a>, node: &'a Node) {
+    match &node.kind {
+        NodeKind::Action(a) => {
+            view.name = resolve(&a.label);
+            view.text.clone_from(&view.name);
+            view.tip = a.help.as_ref().map(resolve).unwrap_or_else(|| view.name.clone());
+            view.icon = a.icon.as_ref().map_or("", |i| &i.0);
+            view.key.clone_from(&a.shortcut);
+            view.selected = a.pressed;
+            view.enabled = a.availability == Availability::Enabled;
+        }
+        NodeKind::Menu { label, icon, .. } => {
+            view.name = resolve(label);
+            view.text.clone_from(&view.name);
+            view.icon = icon.as_ref().map_or("", |i| &i.0);
+            view.tip.clone_from(&view.name);
+            if matches!(key(node), "selection_mode" | "visual_style")
+                && let Some(value) = checked_label(node)
+            {
+                view.tip = solidcraft_ui_text::format("navbar.value_tip", &[("name", &view.name), ("value", &value)]);
+                view.text = value;
+            }
+            if let Some(Node { kind: NodeKind::Value(ValueNode { value: ValueData::Number(percent), .. }), .. }) = child(node, "percent") {
+                view.text = format!("{percent} %");
+                view.name = format!("{} ({percent} %)", view.name);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn item(parent: &Node, node: &Node) -> Option<Item> {
+    let id = key(node);
+    let menu = key(parent);
+    let mut row = match &node.kind {
+        NodeKind::Text { text, .. } => return Some(Item::heading(&resolve(text))),
+        NodeKind::Separator => return Some(Item::sep()),
+        NodeKind::Action(a) => {
+            let mut item = Item::action(id, &resolve(&a.label), a.icon.as_ref().map_or("", |i| &i.0));
+            item.selected = a.pressed && menu != "isolate";
+            item.checked = a.checked;
+            item.radio = a.checked.is_some() && matches!(menu, "visual_style" | "selection_mode" | "preset" | "ground_shadow_style" | "isolate");
+            item.tip = a.help.as_ref().map(resolve);
+            item.enabled = a.availability == Availability::Enabled;
+            if id == "translucent"
+                && let Availability::Disabled(reason) = &a.availability
+            {
+                item.shortcut = resolve(reason);
+            }
+            item
+        }
+        NodeKind::Menu { label, icon, .. } => {
+            let mut item = Item::action(id, &resolve(label), icon.as_ref().map_or("", |i| &i.0));
+            item.children = entries(node);
+            item.shortcut = checked_label(node)
+                .unwrap_or_else(|| if id == "preset" { solidcraft_ui_text::tr_by_id("ui.graphics_custom").to_owned() } else { String::new() });
+            item
+        }
+        NodeKind::Value(ValueNode { label: Some(label), value: ValueData::Bool(on), availability, .. }) => {
+            let mut item = Item::action(id, &resolve(label), if id == "agent_chat" { "agent_chat" } else { "select" });
+            item.checked = Some(*on);
+            item.selected = *on;
+            item.enabled = *availability == Availability::Enabled;
+            item
+        }
+        NodeKind::Value(ValueNode {
+            label: Some(label),
+            value: ValueData::Number(value),
+            ty: ValueType::Number { min: Some(min), max: Some(max), .. },
+            ..
+        }) => {
+            let mut item = Item::action(id, &resolve(label), "");
+            item.number = Some(MenuNumber { value: *value, min: *min, max: *max, speed: 1.0, suffix: " %".into() });
+            item.keep_open = true;
+            item
+        }
+        _ => return None,
+    };
+    let alias = match (menu, id) {
+        ("selection_mode", _) => format!("nav:selection:{id}"),
+        ("visual_style", "translucent") | ("isolate", _) => return Some(row),
+        ("visual_style", _) => format!("nav:style:{id}"),
+        ("preset", _) => format!("view:graphics_preset:{id}"),
+        ("ground_shadow_style", _) => format!("view:ground_shadow:{id}"),
+        ("display", "preset") => "view:graphics_preset".into(),
+        ("display", "scale_bar") => "view:scale_bar_toggle".into(),
+        ("display", "navbar.orthographic") => "view:orthographic".into(),
+        ("display", "navbar.perspective") => "view:projection".into(),
+        ("display", _) => format!("view:{id}"),
+        ("sheet_zoom", "actual") => "sheet:actual_size".into(),
+        ("sheet_zoom", "percent") => "sheet:zoom".into(),
+        ("sheet_zoom", _) => format!("sheet:{id}"),
+        _ => return Some(row),
+    };
+    row.aliases.push(alias);
+    Some(row)
+}
+
+pub fn entries(menu: &Node) -> Vec<Item> {
+    children(menu).iter().filter_map(|n| item(menu, n)).collect()
+}
+
+pub fn menu(node: &Node, filters: impl FnOnce() -> Item) -> Menu {
+    let mut entries = entries(node);
+    if key(node) == "selection_mode" {
+        entries.extend([Item::sep(), filters()]);
+    }
+    Menu { entries, close_on_pick: key(node) != "display" }
+}

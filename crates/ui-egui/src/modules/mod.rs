@@ -1,6 +1,7 @@
 mod command_catalog;
 pub(crate) mod command_search;
 mod status_line;
+pub(crate) mod view_navigation;
 
 use crate::SolveApp;
 use crate::ui_intent::Runtime;
@@ -24,6 +25,12 @@ pub(super) fn runtime() -> Runtime<SolveApp> {
             runtime.register(Box::new(status));
         }
         Err(error) => log::error!("Invalid status module ID: {error}"),
+    }
+    match view_navigation::ViewNavigation::new() {
+        Ok(navigation) => {
+            runtime.register(Box::new(navigation));
+        }
+        Err(error) => log::error!("Invalid navigation module ID: {error}"),
     }
     runtime
 }
