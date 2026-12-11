@@ -1912,6 +1912,24 @@ mod tests {
     }
 
     #[test]
+    fn the_stretch_rests_node_by_node_not_two_touches_spanned() {
+        // The stretch the reply names is one the cable rests on, every node between its ends
+        // on the wall's surface — not two touches with a hovering middle spanned as one
+        // stretch. (A single plane's dip is one contiguous stretch by geometry; the probe
+        // that became this test checked the deep dip's solved interior and found it resting
+        // to the last node.)
+        let (anchors, lengths) = r20();
+        let wall = chord_wall(3.0);
+        let leaned = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
+        let touch = leaned.contact.unwrap();
+        for k in touch.first..=touch.last {
+            let at = leaned.shape.spans[touch.span].points[k];
+            let height = (at - wall.point).dot(wall.normal);
+            assert!(height.abs() < 0.05, "node {k} off the wall by {height}");
+        }
+    }
+
+    #[test]
     fn a_deep_parallel_dip_lies_along_the_wall() {
         let (anchors, lengths) = r20();
         // The wall 1 mm past the chord: the arc's bulge dips 4.86 mm under along a stretch —
