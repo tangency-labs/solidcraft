@@ -3268,6 +3268,10 @@ fn occurrences_keep_their_usage_names_and_skip_placeholders() {
         ("'U3','=>[0:1:1:9]'", "'J2',''", [Some("U3"), Some("J2")]),
         // Neither says anything: no name.
         ("'1','=>[0:1:1:2]'", "'2','=>[0:1:1:3]'", [None, None]),
+        // Generated usage IDs give way to the product name. An explicit placement name wins.
+        ("'NAUO1',' '", "'NAUO2','NAUO7'", [None, Some("NAUO7")]),
+        // Only a nonempty run of digits after NAUO is a generated serial.
+        ("'NAUO',''", "'NAUO2A',''", [Some("NAUO"), Some("NAUO2A")]),
     ] {
         let text = with(first, second);
         let imp = step_import(&text).unwrap();
