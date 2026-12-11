@@ -20,6 +20,7 @@
 //!
 //! Deviations: no upstream counterpart.
 
+use crate::error::ErrorClass;
 use crate::geom::tol::{brep_zone_tol_3d, xsect_tol_3d_from_zones, zone_tol3d, SmallTopoType};
 use crate::query::api_queries::{
     closest_to_members, face_normal_at_uv, face_parameters_at_point, Probe,
@@ -396,15 +397,30 @@ pub fn full_round(surfaces: &[Option<Analytic>], k: usize) -> bool {
     })
 }
 
-/// `r`'s value, `None` where the kernel gave no answer for its own reasons (no closest point,
-/// a point off the face, a pole), and the error itself when the call was cancelled: a cancel
-/// stops the query, never reads as "no answer".
+/// `r`'s value, `None` where the kernel found no answer about the geometry ([`no_answer`]: no
+/// closest point, a point off the face, a pole), and the error itself otherwise: a cancel, the
+/// kernel's own fault and a call it doesn't support stop the query, never read as "no answer".
 fn answer<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
         Ok(v) => Ok(Some(v)),
-        Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(None),
+        Err(e) if no_answer(&e) => Ok(None),
+        Err(e) => Err(e),
     }
+}
+
+/// Whether `e` says the kernel found no answer about the geometry it was asked of (no closest
+/// point, a point off the face, a zero normal at a pole, a region it can't classify), as a fact
+/// of the face, rather than: a stop (a cancel or a spent budget); the kernel's own fault or a
+/// part of the port not there yet ([`ErrorClass::Defect`], [`ErrorClass::PortFailure`]); a call
+/// it doesn't support ([`SolidError::Unsupported`], such as a face use of unknown
+/// orientation); or a dangling id ([`SolidError::NotFound`]).
+fn no_answer(e: &SolidError) -> bool {
+    !(e.is_cancelled()
+        || matches!(e.class(), ErrorClass::Defect | ErrorClass::PortFailure)
+        || matches!(
+            e,
+            SolidError::Unsupported { .. } | SolidError::NotFound { .. }
+        ))
 }
 
 /// The outward unit normal of face `f` of `b` at `p`, a point of it (within the body's zone
@@ -741,5 +757,25 @@ mod tests {
             Vec3::new(0.0, 0.0, 1.0),
             Vec3::new(0.0, 0.0, 5.0)
         ));
+    }
+
+    /// A missing answer about the geometry reads as none; a cancel, a call the kernel doesn't
+    /// support (an unknown face-use orientation) and a dangling id are passed on as errors.
+    #[test]
+    fn only_a_missing_answer_reads_as_none() {
+        let off_face: Result<()> = Err(SolidError::invalid_input("test", "a point off the face"));
+        assert!(matches!(answer(off_face), Ok(None)));
+        let fine: Result<u8> = Ok(3);
+        assert!(matches!(answer(fine), Ok(Some(3))));
+        for e in [
+            SolidError::cancelled("test"),
+            SolidError::Unsupported {
+                operation: "test",
+                reason: "an unknown face-use orientation",
+            },
+        ] {
+            let r: Result<()> = Err(e);
+            assert!(answer(r).is_err());
+        }
     }
 }

@@ -2069,7 +2069,8 @@ fn analytic_surfaces(
 /// nothing catches. A Ø6 hole along z at x = 5 lies across the pull, off the plane, and is a
 /// hole; through the plane (x = 0) the same hole is cut through its axis. A slot through the
 /// block between x = 3 and 7 leaves its far face (x = 7, facing back at the plane) over
-/// material: an overhang. A pull with no direction is refused.
+/// material: an overhang. A groove across the top splits its plane in two pieces that share the
+/// plane's id. A pull with no direction is refused.
 #[test]
 fn pull_side_finds_each_face_s_facts_on_a_block() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
@@ -2154,6 +2155,29 @@ fn pull_side_finds_each_face_s_facts_on_a_block() {
     assert!(
         far.is_some_and(|f| faces.get(f).is_some_and(|x| x.catch == Catch::Overhang)),
         "{far:?} {faces:?}"
+    );
+
+    // A groove across the top (x = 3 to 7, 5 deep) splits the top plane in two: both pieces
+    // are one plane, so they share its id.
+    let groove = make_box([3.0, -20.0, 5.0], [4.0, 40.0, 10.0]).unwrap();
+    let b = boolean(block(), groove, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = analytic_surfaces(&b, &record, &order);
+    let faces = facts(&b);
+    let tops: Vec<usize> = (0..surfaces.len())
+        .filter(|&i| {
+            matches!(surfaces.get(i), Some(Some(solidcore_ops::face_surface::Analytic::Plane { normal, point })) if normal[2] > 0.99 && (point[2] - 10.0).abs() < 1e-9)
+        })
+        .collect();
+    let ids: Vec<Option<usize>> = tops
+        .iter()
+        .map(|&i| faces.get(i).and_then(|f| f.plane))
+        .collect();
+    assert!(
+        tops.len() == 2 && ids.iter().all(|id| id.is_some() && *id == ids[0]),
+        "{tops:?} {ids:?}"
     );
 
     let b = block();
