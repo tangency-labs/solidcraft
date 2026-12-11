@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.palette_picks_inside_sketch": "Pick only in this sketch",
+    "ui.palette_picks_inside_sketch_tip": "Clicks, snaps and Select Other find only this sketch's own curves, points and axes, not the model or other sketches. Project, Intersect and Include 3D Geometry still pick in the model."
+  },
+  "ar": {
+    "ui.palette_picks_inside_sketch": "التحديد داخل هذا الرسم فقط",
+    "ui.palette_picks_inside_sketch_tip": "النقرات والالتقاط و«تحديد آخر» تجد منحنيات هذا الرسم ونقاطه ومحاوره فقط، لا النموذج ولا الرسومات الأخرى. لا تزال أدوات «إسقاط» و«تقاطع» و«تضمين هندسة ثلاثية الأبعاد» تحدد في النموذج."
+  },
+  "de": {
+    "ui.palette_picks_inside_sketch": "Nur in dieser Skizze auswählen",
+    "ui.palette_picks_inside_sketch_tip": "Klicks, Einrasten und „Andere auswählen“ finden nur die eigenen Kurven, Punkte und Achsen dieser Skizze, nicht das Modell oder andere Skizzen. Projizieren, Schnitt und 3D-Geometrie einbeziehen wählen weiterhin im Modell aus."
+  },
+  "he": {
+    "ui.palette_picks_inside_sketch": "בחירה רק בסקיצה זו",
+    "ui.palette_picks_inside_sketch_tip": "לחיצות, הצמדה ו\"בחירת אחר\" מוצאות רק את העקומות, הנקודות והצירים של סקיצה זו, לא את המודל או סקיצות אחרות. הטלה, חיתוך משותף והכללת גאומטריה תלת־ממדית עדיין בוחרות במודל."
+  },
+  "ja": {
+    "ui.palette_picks_inside_sketch": "このスケッチ内のみ選択",
+    "ui.palette_picks_inside_sketch_tip": "クリック、スナップ、[その他を選択] は、このスケッチ自身の曲線、点、軸のみを見つけ、モデルや他のスケッチは対象外です。投影、交差、3D ジオメトリを含める は引き続きモデルから選択します。"
+  },
+  "ko": {
+    "ui.palette_picks_inside_sketch": "이 스케치에서만 선택",
+    "ui.palette_picks_inside_sketch_tip": "클릭, 스냅, 다른 항목 선택은 이 스케치 자체의 곡선, 점, 축만 찾으며 모델이나 다른 스케치는 찾지 않습니다. 투영, 교차, 3D 기하 포함은 계속 모델에서 선택합니다."
+  },
+  "vi": {
+    "ui.palette_picks_inside_sketch": "Chỉ chọn trong phác thảo này",
+    "ui.palette_picks_inside_sketch_tip": "Nhấp chuột, bắt điểm và Chọn đối tượng khác chỉ tìm đường cong, điểm và trục của chính phác thảo này, không tìm mô hình hay phác thảo khác. Chiếu hình học, Giao nhau và Bao gồm hình học 3D vẫn chọn trong mô hình."
+  },
+  "zh": {
+    "ui.palette_picks_inside_sketch": "仅在此草图中选择",
+    "ui.palette_picks_inside_sketch_tip": "单击、捕捉和“选择其他”只查找此草图自身的曲线、点和轴，不查找模型或其他草图。投影、相交和包含三维几何仍在模型中选择。"
+  }
+}

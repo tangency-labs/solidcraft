@@ -124,7 +124,7 @@ pub mod teeth;
 pub mod threads;
 pub mod topology;
 
-pub use solidcore_failure::{Bound, ErrorKind, FitMeasure, Response};
+pub use solidcore_failure::{Bound, ErrorClass, ErrorKind, FailureCode, FitMeasure, Response};
 
 use crate::math::Point3;
 use crate::topology::{
@@ -798,8 +798,8 @@ impl core::fmt::Debug for Origin {
 ///
 /// Build one with [`Failure::new`] and its `at` and `caused_by` methods, then make it a
 /// [`SolidError`] with [`Failure::into_error`]. Its message is
-/// `"{operation}: {reason}"`, followed by the site and the fit when known and
-/// `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
+/// `"{operation}: {reason}"`, followed by the site and the fit (or that no size builds) when
+/// known and `"; caused by {cause}"` when it keeps the error of the stage it comes from, then
 /// `"; {what}: {retry}"` when a retry that ran after it was refused too ([`Failure::retry`]).
 /// The cause is also its [`std::error::Error::source`].
 ///
@@ -818,8 +818,15 @@ pub struct Failure {
     pub reason: Reason,
     /// Where it failed, on the caller's body ([`Site`]).
     pub site: Site,
-    /// The size that builds, where the check computed one.
+    /// The size that builds, where the check computed one: finite and positive
+    /// ([`Fit::names_a_size`]). Set it with [`Failure::with_fit`] or [`Failure::set_fit`].
     pub fit: Option<Fit>,
+    /// What the check sizes, where it found that no size builds (then `fit` is `None`): a
+    /// weld bead's leg on a face narrower than the smallest leg the body builds, a sagitta
+    /// whose bound is not above 0, a fillet corner's radius whose join rail's margin leaves
+    /// none. Set by [`Failure::with_fit`] and [`Failure::set_fit`] from
+    /// a fit that names no size.
+    pub none_builds: Option<FitMeasure>,
     /// The error of the stage this failure comes from, kept where a caller reports a
     /// stage's failure as its own, generic one (#2511).
     pub cause: Option<SolidError>,
@@ -857,6 +864,7 @@ impl Failure {
             reason,
             site: Site::default(),
             fit: None,
+            none_builds: None,
             cause: None,
             retry: None,
             origin: Origin(core::panic::Location::caller()),
@@ -879,11 +887,25 @@ impl Failure {
         self
     }
 
-    /// The same failure with `fit`, the size that builds.
+    /// The same failure with `fit`, the size that builds ([`Failure::set_fit`]).
     #[must_use]
     pub fn with_fit(mut self, fit: Fit) -> Self {
-        self.fit = Some(fit);
+        self.set_fit(fit);
         self
+    }
+
+    /// Sets `fit` as the size that builds where it names a size ([`Fit::names_a_size`]).
+    /// Where it names none (0, as a check that finds no size builds bounds the sizes, or a
+    /// size not finite), the failure has no fit and says that no size of `fit`'s measure
+    /// builds ([`Failure::none_builds`]).
+    pub fn set_fit(&mut self, fit: Fit) {
+        if fit.names_a_size() {
+            self.fit = Some(fit);
+            self.none_builds = None;
+        } else {
+            self.fit = None;
+            self.none_builds = Some(fit.measure);
+        }
     }
 
     /// The same failure, with `status` as the one the pinned C++ reports for it (a
@@ -909,9 +931,13 @@ impl Failure {
     /// failure's own kind and fit.
     #[must_use]
     pub fn remedy(&self) -> Option<Remedy> {
-        match self.cause.as_ref().and_then(SolidError::deciding) {
-            Some(cause) => cause.kind().remedy(cause.fit()),
-            None => self.kind().remedy(self.fit),
+        let (kind, fit, none_builds) = match self.cause.as_ref().and_then(SolidError::deciding) {
+            Some(cause) => (cause.kind(), cause.fit(), cause.none_builds()),
+            None => (self.kind(), self.fit, self.none_builds),
+        };
+        match none_builds {
+            Some(_) => kind.remedy_where_none_builds(),
+            None => kind.remedy(fit),
         }
     }
 
@@ -965,6 +991,9 @@ impl core::fmt::Display for Failure {
                 fit.measure.name(),
                 fit.size
             )?;
+        } else if let Some(measure) = self.none_builds {
+            // worded as when a fit of 0 said it
+            write!(f, "; the {} that builds is 0", measure.name())?;
         }
         if let Some(cause) = &self.cause {
             write!(f, "; caused by {cause}")?;
@@ -1338,45 +1367,6 @@ pub const fn kind_of_status(status: i32) -> ErrorKind {
         SM_ERR_OFFSET_WALLS_TOUCH => ErrorKind::OffsetWallsTouch,
         SM_ERR_OFFSET_EDGE_VANISHES => ErrorKind::OffsetEdgeVanishes,
         _ => ErrorKind::Failed,
-    }
-}
-
-/// What an error says about its way out, from [`SolidError::class`]: a refusal (change the
-/// input), a defect (the kernel's fault: report it), a port failure (a solidcore-side failure:
-/// a part not ported, a preparation the caller skipped), or none of them. A caller that acts on
-/// the class reads this instead of keeping its own table of the kinds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[non_exhaustive]
-pub enum ErrorClass {
-    /// [`SolidError::is_refusal`]: a fact of the geometry, so the way out is a different input.
-    Refusal,
-    /// [`SolidError::is_defect`]: the kernel's fault.
-    Defect,
-    /// [`SolidError::is_port_failure`]: a solidcore-side failure, not a failure of the operation
-    /// on its input.
-    PortFailure,
-    /// None of the classes: a kind solidcore has not classed (a bare status, a generic failure,
-    /// an invalid argument, a cancellation, a spent work budget).
-    Unclassed,
-}
-
-impl ErrorClass {
-    /// The class's stable name (`snake_case`): `refusal`, `defect`, `port_failure` or
-    /// `unclassed`.
-    #[must_use]
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Refusal => "refusal",
-            Self::Defect => "defect",
-            Self::PortFailure => "port_failure",
-            Self::Unclassed => "unclassed",
-        }
-    }
-}
-
-impl core::fmt::Display for ErrorClass {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str(self.name())
     }
 }
 
@@ -1793,6 +1783,18 @@ impl SolidError {
         }
     }
 
+    /// The code of the ops call `call` failing with this error: its kind's
+    /// [`ErrorKind::code`], its [`SolidError::operation`] and its [`SolidError::class`].
+    #[must_use]
+    pub fn failure_code(&self, call: &'static str) -> FailureCode {
+        FailureCode {
+            call,
+            kind: self.kind().code(),
+            operation: self.operation(),
+            class: self.class(),
+        }
+    }
+
     /// True when this error is a refusal a size that builds is the way out of
     /// ([`ErrorKind::sized`]), decided as [`SolidError::is_refusal`] is.
     #[must_use]
@@ -1810,6 +1812,13 @@ impl SolidError {
     #[must_use]
     pub fn fit(&self) -> Option<Fit> {
         self.failure().and_then(|f| f.fit)
+    }
+
+    /// What the check sizes, for a [`SolidError::Failed`] whose check found that no size
+    /// builds ([`Failure::none_builds`]).
+    #[must_use]
+    pub fn none_builds(&self) -> Option<FitMeasure> {
+        self.failure().and_then(|f| f.none_builds)
     }
 
     /// This error followed by the refusal of a retry that ran after it, which `what` names
@@ -2440,6 +2449,17 @@ mod tests {
             assert_eq!(e.class(), class, "{e:?}");
             assert_eq!(class.name(), name);
             assert_eq!(class.to_string(), name);
+            // the code of a call failing with it carries the same class, its kind and routine
+            assert_eq!(
+                e.failure_code("call"),
+                FailureCode {
+                    call: "call",
+                    kind: e.kind().code(),
+                    operation: e.operation(),
+                    class,
+                },
+                "{e:?}"
+            );
             assert_eq!(
                 e.class() == ErrorClass::PortFailure,
                 e.is_port_failure(),
