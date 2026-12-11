@@ -1,15 +1,4 @@
-//// The construction plane a plane is, or is derived from by moving or turning it.
-fn construction_under(plane: &PlaneRef) -> Option<u64> {
-    match plane {
-        PlaneRef::Construction { feature, .. } => Some(*feature),
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            construction_under(base)
-        }
-        _ => None,
-    }
-}
-
-/! Extract: a component's history becomes a design file of its own, and the component a link to
+//! Extract: a component's history becomes a design file of its own, and the component a link to
 //! that file, as Insert Design would have made it. Replace with Link: a component that builds the
 //! same bodies as a linked one becomes more placements of it.
 //!
@@ -544,6 +533,17 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
         _ => {}
     }
     out
+}
+
+/// The construction plane a plane is, or is derived from by moving or turning it.
+fn construction_under(plane: &PlaneRef) -> Option<u64> {
+    match plane {
+        PlaneRef::Construction { feature, .. } => Some(*feature),
+        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
+            construction_under(base)
+        }
+        _ => None,
+    }
 }
 
 /// What goes with component `comp`, or why it can't go on its own.
