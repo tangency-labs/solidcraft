@@ -1577,35 +1577,47 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         if !self.constrain_mated_regions {
             let found = self.find_region_of_other_face(k, primary, other, faceuse)?;
             // A region none of the face's mated edges share was read wrong at one edge, and
-            // the merge cannot get past it (SolidCraft#19326).
+            // the merge cannot get past it (SolidCraft#19326). When a face is placed on the
+            // wrong void/solid side of the operation, recheck with clear-angle mated edges
+            // and point classification before moving it, so genuine void-space partition faces
+            // stay in void (#30927).
             let Some(region) = found else {
                 return Ok(None);
             };
-            let wrong_void = match required_void {
-                Some(want) => (primary.region(region)?.is_void() != 0) != want,
-                None => false,
-            };
-            if !self.recheck_mated_regions
-                || (!wrong_void
-                    && !p1::region_cannot_take_face(
-                        primary,
-                        other,
-                        faceuse,
-                        &self.merge.intersector,
-                        region,
-                    )?)
-            {
+            if !self.recheck_mated_regions {
                 return Ok(found);
             }
-            let shared = p1::find_brep_region_of_other_face_with_void(
-                k,
+            if p1::region_cannot_take_face(
                 primary,
                 other,
                 faceuse,
-                self.merge.intersector.edges.other_to_primary(),
-                required_void,
-            )?;
-            return Ok(shared.or(found));
+                &self.merge.intersector,
+                region,
+            )? {
+                let shared = p1::find_brep_region_of_other_face_with_void(
+                    k,
+                    primary,
+                    other,
+                    faceuse,
+                    self.merge.intersector.edges.other_to_primary(),
+                    required_void,
+                )?;
+                return Ok(shared.or(found));
+            }
+            if let Some(want) = required_void {
+                if let Some(confirmed) = p1::recheck_wrong_void_region(
+                    k,
+                    primary,
+                    other,
+                    faceuse,
+                    &self.merge.intersector,
+                    region,
+                    want,
+                )? {
+                    return Ok(Some(confirmed));
+                }
+            }
+            return Ok(found);
         }
         p1::find_brep_region_of_other_face_with_void(
             k,

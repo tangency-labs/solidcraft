@@ -192,6 +192,7 @@ impl PoleCorner {
 }
 
 /// The outputs of [`SurfaceIntersector::compute_next_point`].
+#[allow(clippy::struct_excessive_bools)] // step flags propagated directly to the tracer
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NextPoint {
     /// `rbFoundGoodPoint`: the next point passed the direction, angle and deviation
@@ -208,6 +209,9 @@ pub struct NextPoint {
     /// `rbBoundaryHit`: the step leaves a domain (or the next point could not be
     /// evaluated); the trace ends.
     pub boundary_hit: bool,
+    /// The previous point already reached a terminal singular contact (such as a
+    /// torus-cylinder tacnode); end the trace without step-halving retries.
+    pub terminal_contact: bool,
 }
 
 impl TsectPnt {
@@ -1395,6 +1399,7 @@ impl SurfaceIntersector<'_> {
             angle_found_rad: None,
             clipped: false,
             boundary_hit: false,
+            terminal_contact: false,
         };
 
         // check state - both surfaces contain rPrevTSP
@@ -1462,7 +1467,10 @@ impl SurfaceIntersector<'_> {
             tacnode = self.step_on_torus_cylinder_tacnode(k, &prev_tsp, guess, step_size)?;
         }
         match tacnode {
-            Some(TacnodeStep::StopAtContact) => return Ok(res),
+            Some(TacnodeStep::StopAtContact) => {
+                res.terminal_contact = true;
+                return Ok(res);
+            }
             Some(TacnodeStep::Point(point)) => {
                 return self.check_next_span(k, prev, next, &prev_tsp, *point, res);
             }
@@ -4041,13 +4049,39 @@ mod tests {
                 .global_surface_intersect(k, &tdom, &cyl, &cdom, [true, true], Some(1e-5), None)
                 .expect("ssi");
             let mut endpoints = Vec::new();
+            let mut contact_branches = std::collections::BTreeSet::new();
             for (c, &ty) in sols.curves_3d.iter().zip(&sols.curve_types) {
                 if ty != TsectCurveType::Crossing {
                     continue;
                 }
                 let ivl = c.natural_interval();
-                endpoints.push(c.evaluate_point(k, ivl.min()).expect("start"));
-                endpoints.push(c.evaluate_point(k, ivl.max()).expect("end"));
+                let p_start = c.evaluate_point(k, ivl.min()).expect("start");
+                let p_end = c.evaluate_point(k, ivl.max()).expect("end");
+                endpoints.push(p_start);
+                endpoints.push(p_end);
+                // Classify which of the four distinct half-branches meets `contact` using an
+                // interior sample near the contact end (axial sign + radial/lateral sign).
+                let sample_t = if p_start.distance(contact) <= 1e-5 {
+                    Some(ivl.min() + 0.1 * (ivl.max() - ivl.min()))
+                } else if p_end.distance(contact) <= 1e-5 {
+                    Some(ivl.max() - 0.1 * (ivl.max() - ivl.min()))
+                } else {
+                    None
+                };
+                if let Some(t) = sample_t {
+                    let pt = c.evaluate_point(k, t).expect("branch sample");
+                    let ax_sign = pt.x >= contact.x;
+                    // For r_c > r_t, the two crossing branches differ in rho vs major;
+                    // for r_c < r_t, they differ in y vs contact.y.
+                    let branch_sign = if r_c > r_t {
+                        let dx = pt.x - t_center.x;
+                        let dy = pt.y - t_center.y;
+                        (dx * dx + dy * dy) >= major * major
+                    } else {
+                        pt.y >= contact.y
+                    };
+                    contact_branches.insert((ax_sign, branch_sign));
+                }
             }
             let at_contact = endpoints
                 .iter()
@@ -4056,6 +4090,11 @@ mod tests {
             assert_eq!(
                 at_contact, 4,
                 "{label}: expected 4 branch ends meeting at tacnode {contact:?}, got {at_contact}; endpoints: {endpoints:?}"
+            );
+            assert_eq!(
+                contact_branches.len(),
+                4,
+                "{label}: expected all 4 distinct half-branches meeting at {contact:?}, got {contact_branches:?}"
             );
             // Every remaining interior endpoint (away from the cylinder's axial end caps)
             // must pair up (seam splits) with zero dangling truncated branch ends.

@@ -439,17 +439,19 @@ Port (`intersect/surface_intersector/p3.rs`, `compute_next_point`; `p4.rs`, `tra
   the branches drops well below the approximation tolerance while the branches are still
   separated, causing a generic local solve to drift across branches or stall short of `P*`.
   In local coordinates centred at `P*` with `z = s²`, `step_on_torus_cylinder_tacnode` (`p3.rs`)
-  solves the monotone 1D branch equation `(a_t + a_c)(2R + a_t - a_c) = x²` for `s`, computes
-  the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface separately, and
-  stops the half-branch cleanly once `P*` is reached.
+  checks the bracket `[0, s_max]` for the branch equation `(a_t + a_c)(2R + a_t - a_c) = x²`
+  (locally increasing in `s` near `s = 0`), solves for `s` with safeguarded Newton-bisection,
+  computes the exact 3D tangent all the way to `x = 0` (`P*`), inverts onto each surface
+  separately, and ends the half-branch cleanly once `P*` is reached (`terminal_contact`).
 - **Grazing a domain boundary.** When a curve approaches a domain edge at a higher-order
   tangency (for example, a plane cutting a torus along a boundary tangent to its top circle,
   approaching the edge quartically), `Extent2d::clip_line` can clip the step to zero as soon as
   the current point enters `are_same` of the edge while its UV derivative still has a tiny
   outward component. When `clip_line` returns zero only because the UV derivative is within
   `EFF_ZERO_SQRT` of parallel to that side and the predicted endpoint still lies inside the
-  domain's boundary slack, `tangent_boundary_step` (`p3.rs`) lets the step run without boundary
-  clamping during refinement so `check_in_domains` decides whether the curve remains inside.
+  domain's boundary slack, `tangent_boundary_step` (`p3.rs`) runs `refine_point` with boundary
+  testing disabled (leaving `refine_point`'s domain clamping and the subsequent
+  `check_in_domains` check on the refined endpoint in place).
 - **Output.** `flush_curve` (`p2.rs`) writes the points as a piecewise cubic C0 B-spline in 3D and
   in each UV domain, one knot vector for all three, with the curve type and the largest deviation
   seen.
