@@ -304,6 +304,8 @@ pub struct BalloonState {
     pub row: RowRead,
     /// Whether it is in the scene. A lost balloon keeps its circle and number, without a leader.
     pub drawn: bool,
+    /// Where its arrow tip sits on paper (sheet millimetres), when its view is drawn and it has a tip.
+    pub tip_mm: Option<Vec2>,
     /// Why not, or why its number or leader is left out.
     pub why: Option<String>,
 }
@@ -1287,9 +1289,6 @@ struct Drawn {
     plane_box: Option<Aabb2>,
     /// Original solid strokes kept only for broken views, bounded by cut_to_breaks.
     unbroken: Option<Arc<Group>>,
-    /// Whether the original projection had only exact straight strokes, before paper groups
-    /// discard curve accuracy and may simplify a sampled curve into one or more chords.
-    exact_break_strokes: bool,
     /// The frame its lines were drawn through, for its dimensions.
     frame: Option<ViewFrame>,
     /// What drew each item of `group`, for [`line_at`].
@@ -1358,6 +1357,8 @@ struct DrawnDimension {
     why: Option<String>,
     /// Whether its text waits for a font to fall back to: [`extract`] reads it again until it doesn't.
     pending: bool,
+    /// A balloon's arrow tip in millimetres from its view's centre; none for dimensions and notes.
+    tip_mm: Option<Vec2>,
     layout: crate::drawing_dimension_paper::Layout,
     /// The other views' boxes an ordinate set was laid out to keep off ([`ViewShape::neighbours`]): when
     /// they move or change, it is laid out again. None for anything else.
@@ -1528,7 +1529,6 @@ fn draw(
         boundary,
         plane_box: None,
         unbroken: None,
-        exact_break_strokes: false,
         frame: None,
         owners: None,
         why: why.clone(),
@@ -1595,10 +1595,6 @@ fn draw(
     });
     match lines {
         Ok((lines, rect, hatched, phantom, outlines)) => {
-            let exact_break_strokes = lines.exact_break_strokes();
-            if view.breaks.is_some() && !exact_break_strokes {
-                return none(Status::Failed(BREAK_REQUIRES_EXACT_LINES.into()));
-            }
             let (mut group, mut drew) = paper_lines(&lines, id, view.line_group.value);
             // These edges bound the hatched material but have no surviving model edge to pick.
             drew.extend(std::iter::repeat_n(None, outlines.len()));
@@ -1630,7 +1626,7 @@ fn draw(
                     Ok(map) => map,
                     Err(e) => return none(Status::Failed(e.to_string())),
                 };
-                let (shortened, drew) = match cut_to_breaks(&group, &drew, &frame, &map, view.line_group.value) {
+                let (shortened, drew) = match cut_to_breaks(&group, &drew, &frame, &map, view.line_group.value, request.chord_mm) {
                     Ok(cut) => cut,
                     Err(why) => return none(Status::Failed(why)),
                 };
@@ -1686,7 +1682,6 @@ fn draw(
                 boundary,
                 plane_box: Some(around),
                 unbroken,
-                exact_break_strokes,
                 frame: Some(frame),
                 owners,
                 why: says,
@@ -1852,56 +1847,44 @@ fn cut_to_window(group: &Group, drew: &[Option<usize>], window: &Shape) -> std::
     Ok((Group { items, ..group.clone() }, owners))
 }
 
-const BREAK_REQUIRES_EXACT_LINES: &str = "not supported yet: a broken view contains a stroke without exact line or circular-arc geometry";
-
-/// Shorten straight strokes, solid or dashed, and translate wholly retained arcs, preserving source
-/// indices. The break marks span the solid outline only.
+/// Cut every stroke, solid or dashed, at the break lines and move each retained run with its side
+/// of the breaks, preserving source indices: straight lines and circular arcs exactly, other curves
+/// as chords within `chord_mm` on paper ([`solidcraft_feature_drawing::view_break::stroke`]). Each
+/// retained run stays one stroke, so a dashed line keeps its dashes. The break marks span the solid
+/// outline only.
 fn cut_to_breaks(
     group: &Group,
     drew: &[Option<usize>],
     frame: &ViewFrame,
     map: &solidcraft_geom::drawing_break::BreakMap,
     line_group: LineGroup,
+    chord_mm: f64,
 ) -> std::result::Result<(Group, Vec<Option<usize>>), String> {
     use solidcraft_feature_drawing::view_break;
-    const MAX_SEGMENTS: usize = 20_000;
     let mut items = Vec::new();
     let mut owners = Vec::new();
     let mut retained = Vec::new();
-    let mut source_segments = 0usize;
+    // Bounds the work, and what is kept, before anything is kept past a paper scene's records.
+    let mut left = view_break::MAX_CUT_WORK;
+    let mut kept_segments = 0usize;
     for (at, item) in group.items.iter().enumerate() {
         let Item::Stroke { path, closed, width_mm, pattern } = item else {
-            return Err("not supported yet: a broken view must contain only line or circular-arc strokes".into());
+            return Err("not supported yet: a broken view must contain only strokes".into());
         };
+        let cut = view_break::stroke(frame, map, path, chord_mm, &mut left).map_err(|e| e.to_string())?;
         // A hidden (dashed) line is cut like any other, but only the outline's solid strokes say
         // where the break lines cross it.
-        let solid = pattern.is_none();
-        source_segments = source_segments.saturating_add(path.len());
-        if source_segments > MAX_SEGMENTS {
-            return Err("a broken view has more than 20,000 source segments".into());
+        if pattern.is_none() {
+            retained.extend(cut.outline);
         }
-        for seg in path {
-            let parts = match seg {
-                Seg2::Line { a, b } => view_break::line(frame, map, *a, *b)
-                    .map_err(|e| e.to_string())?
-                    .into_iter()
-                    .map(|[a, b]| {
-                        if solid {
-                            retained.push([a, b]);
-                        }
-                        Seg2::Line { a, b }
-                    })
-                    .collect(),
-                _ => view_break::arc(frame, map, seg).map_err(|e| e.to_string())?.into_iter().collect::<Vec<_>>(),
-            };
-            for part in parts {
-                if items.len() == MAX_SEGMENTS {
-                    return Err("a broken view has more than 20,000 retained segments".into());
-                }
-                let closed = *closed && path.len() == 1 && matches!(part, Seg2::Arc { .. });
-                items.push(Item::Stroke { path: vec![part], closed, width_mm: *width_mm, pattern: pattern.clone() });
-                owners.push(drew.get(at).copied().flatten());
+        let closed = *closed && cut.ends_at_start;
+        for run in cut.runs {
+            kept_segments = kept_segments.saturating_add(run.len());
+            if kept_segments > MAX_RECORDS {
+                return Err(format!("a broken view has more than {MAX_RECORDS} retained segments"));
             }
+            items.push(Item::Stroke { path: run, closed, width_mm: *width_mm, pattern: pattern.clone() });
+            owners.push(drew.get(at).copied().flatten());
         }
     }
     if retained.is_empty() {
@@ -1941,10 +1924,8 @@ pub fn validate_broken_view(s: &Session, candidate: &Drawing, id: u64) -> Result
             && entry.drawn.status == Status::Drawn
             && let (Some(original), Some(frame)) = (original, entry.drawn.frame.as_ref())
         {
-            if !entry.drawn.exact_break_strokes {
-                return Err(bad(COMMAND, BREAK_REQUIRES_EXACT_LINES));
-            }
-            return cut_to_breaks(original, &[], frame, &map, view.line_group.value).map(|_| ()).map_err(|why| bad(COMMAND, why));
+            let chord_mm = entry.drawn.chord_mm.unwrap_or(CHORD_MM);
+            return cut_to_breaks(original, &[], frame, &map, view.line_group.value, chord_mm).map(|_| ()).map_err(|why| bad(COMMAND, why));
         }
     }
     // Programmatic calls need no open sheet. With no current provider entry, project once; the
@@ -1980,7 +1961,6 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: None,
-        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -2018,7 +1998,6 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -2107,6 +2086,7 @@ fn draw_dimensions<'a>(
                 fonts,
                 why,
                 pending,
+                tip_mm: None,
                 layout,
                 neighbours: neighbours.clone(),
             };
@@ -2131,6 +2111,7 @@ fn draw_dimensions<'a>(
                 fonts: Vec::new(),
                 why: None,
                 pending: false,
+                tip_mm: None,
                 layout: Default::default(),
                 neighbours: Vec::new(),
             }
@@ -2199,6 +2180,7 @@ fn drawn_notes(
             fonts: Vec::new(),
             why: None,
             pending: false,
+            tip_mm: None,
             layout: Default::default(),
             neighbours: Vec::new(),
         };
@@ -2260,6 +2242,7 @@ fn drawn_balloons(
             fonts: Vec::new(),
             why,
             pending: false,
+            tip_mm: None,
             layout: Default::default(),
             neighbours: Vec::new(),
         };
@@ -2268,11 +2251,20 @@ fn drawn_balloons(
             return DrawnDimension { row: Some(row), why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
-        let tip = resolved.point.map(|p| frame.to_paper(p));
+        let tip = balloon.tip.map(Vec2::from).or_else(|| resolved.point.map(|p| frame.to_paper(p)));
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_balloon_paper::balloon_group(balloon, row.item(), tip, LineKind::Thin.width_mm(group), lettering);
         let why = base.why.clone().or(paper.why);
-        DrawnDimension { row: Some(row), group: Some(Arc::new(paper.group)), fonts: paper.fonts, why, pending: paper.pending, ..base }
+        DrawnDimension {
+            row: Some(row),
+            group: Some(Arc::new(paper.group)),
+            fonts: paper.fonts,
+            why,
+            pending: paper.pending,
+            tip_mm: tip,
+            layout: paper.layout,
+            ..base
+        }
     };
     records.into_iter().zip(rows).enumerate().map(one).collect()
 }
@@ -2695,7 +2687,8 @@ impl Assembly {
         for one in dimensions {
             let mut why = one.why.clone();
             let mut drawn = false;
-            match (self.placed.get(&one.view).map(|(_, centre)| *centre), &one.group) {
+            let placed_centre = self.placed.get(&one.view).map(|(_, centre)| *centre);
+            match (placed_centre, &one.group) {
                 (None, _) => why = Some(NOT_DRAWN.into()),
                 // Nothing of it can be drawn, and it says why: it isn't in the scene.
                 (Some(_), Some(group)) if left_blank(group, why.as_deref()) => {}
@@ -2726,7 +2719,8 @@ impl Assembly {
                 ObjectKind::Note => self.notes.push(NoteState { note: one.dimension, view: Some(one.view), status, drawn, why }),
                 ObjectKind::Balloon => {
                     let row = one.row.clone().unwrap_or(RowRead::NoList(Vec::new()));
-                    self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, why })
+                    let tip_mm = placed_centre.zip(one.tip_mm).map(|(centre, tip)| centre + tip);
+                    self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, tip_mm, why })
                 }
                 _ => self.dimensions.push(DimensionState { dimension: one.dimension, view: one.view, status, drawn, why }),
             }

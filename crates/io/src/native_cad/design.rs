@@ -561,6 +561,8 @@ impl Builder {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
+                    blend_copies_together: true,
                 }
             }
             Some("circular") => {
@@ -593,6 +595,8 @@ impl Builder {
                     components: Vec::new(),
                     occurrences: Vec::new(),
                     join: false,
+                    // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
+                    blend_copies_together: true,
                 }
             }
             other => return Err(format!("{name}: a {} pattern is not rebuilt yet", other.unwrap_or("unknown").replace('_', " "))),
@@ -647,6 +651,7 @@ impl Builder {
             join_profile_arcs: false,
             join_profile_curves: false,
             to: None,
+            to_ref: None,
         };
         let id = self.add(kind, name)?;
         self.named(id, made);
@@ -690,6 +695,8 @@ impl Builder {
                     turn: Default::default(),
                     // As the commands pick an edge: round its whole tangent chain.
                     tangent_chain: true,
+                    // As a new fillet: keep the edges past a face the round is bigger than.
+                    overflow: solidcraft_doc::FilletOverflow::NEW,
                 }
             } else {
                 let spec = g.get("spec").ok_or_else(|| format!("{name}: no size"))?;

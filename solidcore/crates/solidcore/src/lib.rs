@@ -8,7 +8,10 @@
 pub use solidcore_blend::blend;
 pub use solidcore_deform::deform;
 pub use solidcore_develop::develop;
-pub use solidcore_forms::{form_cage, form_curves, form_match, form_pipe, form_subdivision};
+pub use solidcore_forms::{
+    form_cage, form_curves, form_match, form_pipe, form_subdivision, form_symmetry,
+};
+pub use solidcore_hlr::hlr;
 pub use solidcore_kernel::*;
 pub use solidcore_local::{gap_wedge, line_split, vertex_chamfer};
 pub use solidcore_meshfit::mesh_reconstruction;

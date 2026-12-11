@@ -303,11 +303,14 @@ pub fn library(name: &str) -> Option<Look> {
         .or_else(|| crate::appearance_pack::find(name)?.opaque_look().ok())
 }
 
-/// The look a physical material gives a body that has no appearance of its own.
+/// The look a built-in physical material gives a body that has no appearance of its own. The
+/// name is found as the material's density is (case-insensitive, spaces trimmed), so a body
+/// stored as `steel` looks like the Steel it weighs as.
 pub fn material_look(material: &str) -> Option<Look> {
-    let color = crate::material_color(material)?;
-    let opacity = if material == "Glass" { 0.25 } else { 1.0 };
-    Some(Look { name: material.to_string(), color, opacity, pbr: None })
+    let (name, _) = crate::MATERIALS.iter().find(|(n, _)| n.eq_ignore_ascii_case(material.trim()))?;
+    let color = crate::material_color(name)?;
+    let opacity = if *name == "Glass" { 0.25 } else { 1.0 };
+    Some(Look { name: name.to_string(), color, opacity, pbr: None })
 }
 
 impl Document {
@@ -1108,6 +1111,23 @@ mod tests {
         assert_eq!(Look::custom([255, 0, 16], 1.0).hex(), "#ff0010");
     }
 
+    /// A body's built-in material is found whatever its case, as its mass finds it (#4783): a
+    /// body stored as `steel` shows the Steel look it weighs as, and ` GLASS ` is see-through.
+    #[test]
+    fn a_miscased_material_shows_the_look_of_the_material_it_weighs_as() {
+        let (mut doc, state) = chain_fixture();
+        let body = &state.bodies[0];
+        for (stored, material) in [("steel", "Steel"), (" GLASS ", "Glass"), ("Brass", "Brass")] {
+            doc.materials.insert("B".into(), stored.into());
+            assert_eq!(doc.body_material("B"), material, "{stored}");
+            let want = material_look(material).unwrap();
+            let chain = doc.appearance_chain(&state, AppearanceTarget::Body("B")).unwrap();
+            assert_eq!(chain.material.as_ref(), Some(&want), "{stored}");
+            assert_eq!(doc.body_color(body), Some(want.rgb()), "{stored}");
+            assert_eq!(doc.model_body_opacity(body), want.opacity, "{stored}");
+        }
+    }
+
     fn prism_solid(sides: usize, radius: f64, height: f64) -> solidcraft_kernel::Body {
         use solidcraft_kernel::api::{Loop2, Plane, Region2, Vec2};
         let pts: Vec<Vec2> = (0..sides)
@@ -1267,7 +1287,7 @@ mod tests {
         ];
         let painted_solid = solid.with_paint(Some(solidcraft_kernel::Paint { opacity: 1.0, faces: imported_faces, name: None, layer: None }));
         let mut body = crate::ModelBody::new("TestBody".into(), painted_solid, 1);
-        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+        body.names = crate::naming::NameCell::saved(Arc::new(Names::new(face_names, info)), Some(1));
 
         let mut doc = Document::default();
         let make = |name: Option<&str>, point: Vec3, rgb: [u8; 3]| FaceLook {
@@ -1402,7 +1422,7 @@ mod tests {
             info.push(fi);
         }
         let mut body = crate::ModelBody::new("BenchBody".into(), solid, 1);
-        body.names = crate::naming::NameCell::saved(Arc::new(Names { faces: Arc::new(face_names), info }), Some(1));
+        body.names = crate::naming::NameCell::saved(Arc::new(Names::new(face_names, info)), Some(1));
 
         let mut doc = Document::default();
         for k in 0..500usize {

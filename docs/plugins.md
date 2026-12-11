@@ -453,6 +453,30 @@ pinned to the ribbon keeps its button.
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
 ### Grouping ribbon buttons
 
 By default, every entry has its own button in the Model tab's **Plugins** group, including a
@@ -511,7 +535,10 @@ The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The di
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
 existing `plugin.run` transaction. By default, importer menu entries show options before choosing
-a file, and File › Open and drag-and-drop import their paths directly.
+a file, and File › Open and drag-and-drop import their paths directly. So does a file named on the
+command line (`solidcraft part.smp`, also with `--read-only`), handed to a running SolidCraft by a
+second launch, or opened by the system: it goes to the importer that claims its extension, or, when
+none does, says that an importer plugin could open it.
 An importer entry may set `"file_first": true` in its manifest to choose the file before its
 options appear, so they can match the file. Its menu entry asks for the file first, and File › Open
 and drag-and-drop already have a path and go straight to the same form. Open file opens it as a
@@ -792,6 +819,11 @@ The annotation must be `true` on a string property. It is a dialog hint: over MC
 value is still an ordinary string, and input checking accepts unknown names. The operation that
 uses the font reports an unknown font as usual. Other declared string constraints still apply.
 Use an ordinary `enum` or `oneOf` dropdown for a fixed list of names.
+
+With **Preview** on, the viewport uses the font highlighted with Up/Down
+while the picker stays open. Enter or a click accepts the font into the
+form. Escape dismisses the picker and restores the previous preview.
+The final button runs the command with the accepted font.
 
 ### Edit a stored operation through its normal form
 
@@ -1078,7 +1110,7 @@ A reply maps existing property names to patches, for example:
 
 Only `visible`, `enabled`, `choices`, `default`, `value` and `hint` are accepted. Choices must be
 an ordered subset of that property's own `oneOf` constants, satisfying declarative option
-conditions. The hook cannot add properties, change types, enable or reveal a declaratively
+conditions, except on a listed string (below). The hook cannot add properties, change types, enable or reveal a declaratively
 unavailable field, or bypass the input schema. A malformed reply is ignored **whole** with a
 warning. Defaults and values must satisfy the field schema and the narrowed choices. Hints are
 at most 1024 bytes of printable text; input and reply are at most 1 MiB each. A hint is drawn as
@@ -1103,6 +1135,39 @@ the entry. Tool schemas accept omitted keys for hook defaults; the original requ
 checked after the hook. Defaults fill omitted keys; supplied values are preserved. A value outside narrowed
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
+
+#### Choices the hook lists
+
+Some choices come from the user's own data: the tools of a tool library, saved presets, the parts
+of a catalogue. Mark a string property with `"x-solidcraft-choices": "hook"` and the entry's hook
+lists them, each with the title the dropdown shows:
+
+```json
+"tool": {"type": "string", "title": "Tool", "x-solidcraft-choices": "hook"}
+```
+
+```json
+{"tool": {"choices": [{"const": "T2", "title": "T2 1/4 in end mill"},
+                      {"const": "T8", "title": "T8 60° V-bit"}], "default": "T2"}}
+```
+
+- **What it is.** The annotation is `"hook"` on a plain `string` property: one that declares no
+  `enum`, `oneOf` or `format`, no `x-solidcraft-font` and no `x-solidcraft-grant`, since a dropdown
+  of titles must not hide a folder the user grants or replace the font picker. Anything else is
+  refused at install. The value stays a plain string, so scripts, MCP
+  tools and `plugin.run` send it as before, and the tool schema doesn't change.
+- **What the hook lists.** Up to 256 choices, each `{"const": value, "title": shown}` or a bare
+  string (shown as it is). Each value must fit the property (`minLength`, `maxLength`) and appear
+  once; a title is printable text of at most 256 characters. A list that breaks these is ignored
+  whole, as any malformed reply is.
+- **What the dialog shows.** While the hook's reply lists choices, the field is a dropdown of their
+  titles, and choosing one sets the value to its `const`. A value the list doesn't offer (typed
+  before the reply, or remembered) stays shown first until another is chosen, and Run checks it
+  as below. A listed empty value (`{"const": "", "title": "None"}`) is sent as `""` when chosen.
+  Until the hook replies, or when it lists none, the field is a text box, and the hook's `default`
+  or `value` for it may be any string.
+- **What Run checks.** As with narrowed choices: a value outside the list fails with
+  `invalid_input` naming `params.<field>`. With no list, the field takes any string.
 
 ### Selection fields
 

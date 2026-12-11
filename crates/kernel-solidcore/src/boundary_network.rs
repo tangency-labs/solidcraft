@@ -452,9 +452,9 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
             // from `a`, `angle` about `axis`: a turn the other way is a turn about the axis reversed
             PathSeg::Arc { a, center, axis, angle } => {
                 let (normal, sweep) = if angle < 0.0 { (-axis, -angle) } else { (axis, angle) };
-                crate::datum::arc_curve(center, normal, a.dist(center), a, sweep)?
+                crate::backend::datum::arc_curve(center, normal, a.dist(center), a, sweep)?
             }
-            seg => crate::datum::record_curve(&seg)?,
+            seg => crate::point_path::record_curve(&seg)?,
         });
     }
     Ok(out)

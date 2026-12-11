@@ -232,6 +232,87 @@ fn an_import_of_nested_repeated_and_empty_components_places_alike() {
     assert_eq!(names, ["Bolt:1", "Bolt:3", "Import:1", "left", "Bolt:2", "front", "Bolt:4", "Washer:1", "Bolt:1", "right", "Empty:1", "Washer:3"]);
 }
 
+/// A design of `comps` components in the root and a Pattern placing each `count` times along X.
+fn component_pattern(comps: usize, count: usize) -> Document {
+    let mut doc = Document::new("pattern");
+    let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern: PatternKind::Rectangular {
+            dir1: Dir(cad_values::Vec3::X),
+            count1: count.to_string().as_str().into(),
+            spacing1: "10".into(),
+            dir2: None,
+            count2: None,
+            spacing2: None,
+            reference1: None,
+            reference2: None,
+            skip: Vec::new(),
+            skip_members: Vec::new(),
+            alignment: solidcraft_sketch::PatternAlignment::Right,
+            alignment2: Default::default(),
+            reversed: false,
+            reversed2: false,
+            distance1: Default::default(),
+            distance2: Default::default(),
+            extent1: None,
+            extent2: None,
+            copy_at_end1: false,
+            copy_at_end2: false,
+            spacing_list1: Vec::new(),
+            spacing_list2: Vec::new(),
+        },
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: ids,
+        occurrences: Vec::new(),
+        join: false,
+        blend_copies_together: false,
+    };
+    doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+    doc
+}
+
+/// A pattern of eleven components, each placed 10,000 times, asks for more placements than a
+/// design holds (110,000 against [`MAX_OCCURRENCES`]): it is refused before any is placed, not
+/// after placing a hundred thousand, each a look through the whole design.
+#[test]
+fn a_pattern_of_components_past_the_most_placements_is_refused_before_placing() {
+    let (mut doc, st) = (component_pattern(11, 10_000), ModelState::default());
+    VISITED.with(|v| v.set(0));
+    let r = crate::reconcile_component_patterns(&mut doc, &st);
+    assert!(matches!(&r, Err(DocError::Invalid(why)) if why == "too many occurrences"), "{r:?}");
+    assert_eq!(VISITED.with(std::cell::Cell::get), 0, "no placement was made");
+    assert_eq!(doc.occurrences.len(), 11);
+    // A pattern within the most is placed.
+    let mut doc = component_pattern(2, 3);
+    assert!(crate::reconcile_component_patterns(&mut doc, &st).is_ok());
+    assert_eq!(doc.occurrences.len(), 2 * 3);
+}
+
+/// The first placing of a pattern of nine components, each 10,000 times, looks through the design
+/// once, not once for each of its 89,991 new copies (60 s on the code before, on an M-series Mac).
+/// The copies get the ids, names and places that placing them one by one gave.
+#[test]
+fn the_first_placing_of_a_large_pattern_of_components_looks_through_the_design_once() {
+    let (mut doc, st) = (component_pattern(9, 10_000), ModelState::default());
+    let first_id = doc.next_id;
+    VISITED.with(|v| v.set(0));
+    crate::reconcile_component_patterns(&mut doc, &st).unwrap_or_else(|e| panic!("{e}"));
+    let visited = VISITED.with(std::cell::Cell::get);
+    assert_eq!(doc.occurrences.len(), 90_000);
+    for (k, o) in doc.occurrences.iter().skip(9).enumerate() {
+        let (component, n) = (k / 9_999, k % 9_999 + 2);
+        assert_eq!(o.id, first_id + k as u64);
+        assert_eq!(o.name, format!("C{component}:{n}"));
+        assert!((o.transform[3][0] - 10.0 * (n - 1) as f64).abs() < 1e-9, "{}: {:?}", o.name, o.transform[3]);
+    }
+    // Each new copy was a look through every occurrence placed before it: about four billion.
+    assert!(visited < 1_000_000, "{visited} occurrences looked at");
+}
+
 /// An occurrence of a suppressed pattern of components places nothing: A placed in B by one keeps
 /// B out of A only while the pattern is active.
 #[test]
@@ -276,6 +357,7 @@ fn an_inactive_pattern_placement_does_not_count() {
             components: vec![a],
             occurrences: vec![copy],
             join: false,
+            blend_copies_together: false,
         };
         let pattern = doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
         if let Some(f) = doc.feature_mut(pattern) {
@@ -337,4 +419,86 @@ fn bench_occurrences_visited() {
         let (before, after) = visits(100, p, p <= 20_000);
         println!("| {p} placements, 100 components | {before} | {after} | x{} |", before / after.max(1));
     }
+}
+
+/// A design of `comps` components in the root, each with a Pattern placing it `count` times along
+/// X whose copies are already placed (at the origin, to be moved), as a design saved with them is.
+fn placed_pattern(comps: usize, count: usize) -> Document {
+    let mut doc = Document::new("pattern");
+    let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
+    let mut made = Vec::new();
+    let mut next = doc.next_id.max(1);
+    for (k, c) in ids.iter().enumerate() {
+        for n in 2..=count {
+            doc.occurrences.push(occurrence(next, *c, 0, &format!("C{k}:{n}")));
+            made.push(next);
+            next += 1;
+        }
+    }
+    doc.next_id = next;
+    let pattern = PatternKind::Rectangular {
+        dir1: Dir(cad_values::Vec3::X),
+        count1: count.to_string().as_str().into(),
+        spacing1: "10".into(),
+        dir2: None,
+        count2: None,
+        spacing2: None,
+        reference1: None,
+        reference2: None,
+        skip: Vec::new(),
+        skip_members: Vec::new(),
+        alignment: solidcraft_sketch::PatternAlignment::Right,
+        alignment2: Default::default(),
+        reversed: false,
+        reversed2: false,
+        distance1: Default::default(),
+        distance2: Default::default(),
+        extent1: None,
+        extent2: None,
+        copy_at_end1: false,
+        copy_at_end2: false,
+        spacing_list1: Vec::new(),
+        spacing_list2: Vec::new(),
+    };
+    let kind = FeatureKind::Pattern {
+        body_name_template: None,
+        body_name_start: None,
+        features: Vec::new(),
+        pattern,
+        bodies: Vec::new(),
+        placements: Vec::new(),
+        components: ids,
+        occurrences: made,
+        join: false,
+        blend_copies_together: false,
+    };
+    doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
+    doc
+}
+
+/// Ten patterns of components, 10,000 placements each, already placed: every refresh places them
+/// again, and finds each placement kept from before by its id instead of searching the 100,000
+/// placements for it (13.8 s a refresh on the code before, on an M-series Mac). The placements
+/// keep their ids and names and go where the pattern puts them.
+#[test]
+fn placements_a_component_pattern_keeps_are_found_by_id_on_every_refresh() {
+    let mut doc = placed_pattern(10, 10_000);
+    let before: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    let started = std::time::Instant::now();
+    for _ in 0..2 {
+        crate::reconcile_component_patterns(&mut doc, &ModelState::default()).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let took = started.elapsed();
+    let after: Vec<(u64, String)> = doc.occurrences.iter().map(|o| (o.id, o.name.clone())).collect();
+    assert_eq!(after, before, "the same placements");
+    for (k, o) in doc.occurrences.iter().filter(|o| o.component == doc.occurrences[0].component).enumerate() {
+        assert!((o.transform[3][0] - 10.0 * k as f64).abs() < 1e-9, "{}: {:?}", o.name, o.transform[3]);
+    }
+    let made = match doc.features.iter().map(|f| &f.kind).find(|k| matches!(k, FeatureKind::Pattern { .. })) {
+        Some(FeatureKind::Pattern { occurrences, .. }) => occurrences.len(),
+        _ => 0,
+    };
+    assert_eq!(made, 10 * 9_999);
+    // Seconds before; a small part of one now. The bound leaves room for a slow machine.
+    assert!(took < std::time::Duration::from_secs(10), "{took:?}");
 }

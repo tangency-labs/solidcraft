@@ -1375,6 +1375,21 @@ fn dimension_tool_dimensions_a_cones_angle_from_its_outlines() {
     }
 }
 
+/// One outline line of a cone with the dimension placed beside it, not past its end, still gives
+/// the cone's included angle: the length a cylinder's line gives there (#23177) is not a cone's.
+/// The tapered cone's upper outline runs from x = 115 to 165 at y = 182.25 on paper.
+#[test]
+fn dimension_tool_gives_a_cones_angle_beside_its_outline() {
+    let tapered = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    let mut h = side_on_dimensioning(&[("solid.cone", tapered)], &[(140.0, 182.25)]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 140.0, 182.25);
+    click_paper(&mut h, 140.0, 195.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["cone"].is_object(), "{read}");
+    assert_eq!(read["text"], "3.44°", "{read}");
+}
+
 /// The first point along `from` + k·`step` (k = 0..`steps`) where the sheet draws a line `is`
 /// accepts, in paper mm.
 fn first_line(h: &mut Harness, from: (f64, f64), step: (f64, f64), steps: usize, is: impl Fn(&Value) -> bool) -> (f32, f32) {
@@ -1547,15 +1562,17 @@ fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its Ø");
 }
 
-/// A Ø between a cylinder's outline lines goes past one of its ends: with the pointer inside the
-/// rod's length, the tool says so before the click, in the engine's words without the command's
-/// name, rather than showing nothing (#20181).
+/// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the
+/// pointer inside the rod's length, the tool says so before the click, in the engine's words
+/// without the command's name, rather than showing nothing (#20181). One line alone gives its
+/// length there (#23177).
 #[test]
 fn dimension_tool_says_why_it_cannot_place_before_the_click() {
     use crate::drawing_workspace::dimension::refusal;
     let mut h = rod_dimensioning();
     let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
     h.frames(2);
@@ -1613,14 +1630,15 @@ fn dimension_tool_enter_places_the_dimension_where_its_preview_is() {
 }
 
 /// Where the engine won't place the dimension, Enter does what a click does: it adds nothing, keeps
-/// the pick and says why in the engine's words (#20181). The rod's outline, with the pointer inside
-/// the rod's length.
+/// the picks and says why in the engine's words (#20181). The rod's two outlines, with the pointer
+/// inside the rod's length.
 #[test]
 fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     use crate::drawing_workspace::dimension::{picked_shapes, refusal};
     let mut h = rod_dimensioning();
     let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
     h.step(&json!({"move": on_screen(140.0, 190.0)})).unwrap();
     h.frames(2);
     assert!(refusal(&h.app).is_some(), "the panel already says why");
@@ -1629,7 +1647,7 @@ fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
-    assert_eq!(picked_shapes(&h.app).len(), 1, "the pick stays");
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
     assert!(status.contains("past one of them"), "{status}");
     // The message log holds the reason once: `run` reports it, and nothing writes it again.
@@ -3450,6 +3468,311 @@ fn no_drawing_open_shows_the_note() {
     assert_eq!(page(&mut h), Value::Null);
 }
 
+/// A plate and a bolt as components, the bolt placed twice, on a drawing in the Drawing workspace,
+/// drawn.
+fn assembly_sheet() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, part) in [("Plate", "P-100"), ("Bolt", "B-200")] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("component.metadata.set", json!({"component": name, "part_number": part})).unwrap();
+    }
+    h.app.run("occurrence.copy", json!({"component": "Bolt", "translate": [0, 50, 0]})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    h
+}
+
+/// Where the open sheet's paper point `mm` is on screen, and one screen point in millimetres.
+fn paper_point(h: &mut Harness, mm: Vec2) -> ([f32; 2], f64) {
+    let shown = page(h);
+    let size = Vec2::new(number(&shown["size_mm"][0]), number(&shown["size_mm"][1]));
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    let x = paper.left() + paper.width() * (mm.x / size.x) as f32;
+    let y = paper.bottom() - paper.height() * (mm.y / size.y) as f32;
+    ([x, y], size.x / f64::from(paper.width()))
+}
+
+/// The open drawing's table `id`.
+fn table_of(h: &Harness, id: u64) -> solidcraft_engine::doc::drawing::table::SheetTable {
+    h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(id).unwrap().clone()
+}
+
+/// A parts list added by command on the active sheet, its panel open: its id.
+fn list_with_panel(h: &mut Harness) -> u64 {
+    let sheet = solidcraft_engine::doc::ids::encode(active_sheet(&h.app).unwrap());
+    let added = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["table"].as_str().unwrap()).unwrap();
+    settle(h);
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", id);
+    h.frames(4);
+    id
+}
+
+/// Replaces the text of the panel field published as `handle` with `text`.
+fn retype(h: &mut Harness, handle: &str, text: &str) {
+    h.step(&json!({"click": {"handle": handle}})).unwrap();
+    h.step(&json!({"key": "A", "cmd": true})).unwrap();
+    h.step(&json!({"text": text})).unwrap();
+    h.frames(2);
+}
+
+/// Parts List places a list for the sheet's design where the sheet is clicked: its outline's top
+/// left at the point, one undo step, and the panel then edits it.
+#[test]
+fn parts_list_tool_places_a_list_where_the_sheet_is_clicked() {
+    use solidcraft_engine::doc::drawing::table::{Kind, Place};
+
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    let size = Vec2::new(number(&page(&mut h)["size_mm"][0]), number(&page(&mut h)["size_mm"][1]));
+    let (point, per_point) = paper_point(&mut h, Vec2::new(size.x * 0.3, size.y * 0.6));
+    assert!(!crate::shell::covered(&h.app, pos2(point[0], point[1])), "the point is on the free sheet");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(4);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    assert_eq!(drawing.tables.len(), 1, "one list placed");
+    let table = &drawing.tables[0];
+    assert!(matches!(table.kind, Kind::PartsList(_)), "{table:?}");
+    let Place::At([x, y]) = table.place else { panic!("a free place: {:?}", table.place) };
+    assert!((x - size.x * 0.3).abs() <= per_point && (y - size.y * 0.6).abs() <= per_point, "at {x}, {y}");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "its panel edits it");
+}
+
+/// A right-click with the Parts List tool in hand puts the tool down and opens no menu, as it does
+/// with the Note tool: the tool takes the sheet's clicks while it is in hand.
+#[test]
+fn parts_list_tool_is_put_down_by_a_right_click() {
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    let size = Vec2::new(number(&page(&mut h)["size_mm"][0]), number(&page(&mut h)["size_mm"][1]));
+    let (point, _) = paper_point(&mut h, Vec2::new(size.x * 0.3, size.y * 0.6));
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point, "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_parts_list(&h.app), "the tool is put down");
+    assert_eq!(crate::context_menu::describe(&h.app)["open"], false, "and opens no menu");
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().tables.is_empty(), "and places no list");
+}
+
+/// A click near a corner of the drawing border anchors the list to that corner, so a change of
+/// paper takes it along; its outline's corner is the border's.
+#[test]
+fn parts_list_tool_snaps_to_the_border_corner() {
+    use solidcraft_engine::doc::drawing::table::{Corner, Place};
+
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let sheet = drawing.sheets.iter().find(|sheet| Some(sheet.id) == active_sheet(&h.app)).unwrap().clone();
+    let border = sheet.border.as_ref().unwrap().layout(&sheet.sheet).unwrap().drawing_border;
+    let corners = [
+        (Corner::TopLeft, Vec2::new(border.min.x, border.max.y), Vec2::new(1.0, -1.0)),
+        (Corner::TopRight, border.max, Vec2::new(-1.0, -1.0)),
+        (Corner::BottomLeft, border.min, Vec2::new(1.0, 1.0)),
+        (Corner::BottomRight, Vec2::new(border.max.x, border.min.y), Vec2::new(-1.0, 1.0)),
+    ];
+    // A point two screen points inside a corner the panels and cards leave free.
+    let (corner, at, point) = corners
+        .into_iter()
+        .find_map(|(corner, at, inward)| {
+            let (_, per_point) = paper_point(&mut h, at);
+            let (point, _) = paper_point(&mut h, at + inward * (2.0 * per_point));
+            (!crate::shell::covered(&h.app, pos2(point[0], point[1]))).then_some((corner, at, point))
+        })
+        .unwrap();
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(4);
+    let table = h.app.session.drawing("drawing.inspect").unwrap().tables[0].clone();
+    assert_eq!(table.place, Place::Anchor { corner, offset_mm: [0.0, 0.0] });
+    let inspected = h.app.run("drawing.table.inspect", json!({"table": solidcraft_engine::doc::ids::encode(table.id)})).unwrap();
+    let outline: Vec<f64> = inspected["outline_mm"].as_array().unwrap().iter().map(number).collect();
+    let (x, y) = match corner {
+        Corner::TopLeft => (outline[0], outline[3]),
+        Corner::TopRight => (outline[2], outline[3]),
+        Corner::BottomLeft => (outline[0], outline[1]),
+        Corner::BottomRight => (outline[2], outline[1]),
+    };
+    assert!((x - at.x).abs() < 1e-9 && (y - at.y).abs() < 1e-9, "{corner:?}: {outline:?} against {at:?}");
+}
+
+/// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
+/// the column only its editor reads stays. OK with nothing changed and Cancel add no step. An undo
+/// while the panel is open is what the panel then shows.
+#[test]
+fn parts_list_panel_applies_its_fields_in_one_step() {
+    use solidcraft_engine::geom::table::{BALLOONED, Heading};
+
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    let before = table_of(&h, id);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:heading:bottom"}})).unwrap();
+    retype(&mut h, "drawing:parts_list:row_height", "9");
+    h.step(&json!({"click": {"handle": "drawing:parts_list:column:mass:shown"}})).unwrap();
+    retype(&mut h, "drawing:parts_list:column:name:width", "40");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
+    let after = table_of(&h, id);
+    assert_eq!((after.table.heading, after.table.row_height_mm), (Heading::Bottom, 9.0));
+    let column = |name: &str| after.table.columns.iter().find(|c| c.name == name).unwrap().clone();
+    assert!(!column("mass").printed && column("name").width_mm == Some(40.0));
+    assert_eq!(after.table.columns.len(), before.table.columns.len());
+    assert!(!column(BALLOONED).printed, "the editor's column stays, unprinted");
+    assert_eq!((&after.place, &after.kind), (&before.place, &before.kind), "the rest stays");
+
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "nothing new, no step");
+    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_none(), "OK closes the panel");
+
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", id);
+    h.frames(4);
+    retype(&mut h, "drawing:parts_list:row_height", "12");
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id).table.row_height_mm, 9.0, "Cancel keeps the list as it was");
+
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", id);
+    h.frames(4);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id), before, "the undo puts the list back");
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id), before, "the panel shows the list as the undo left it");
+}
+
+/// An undo that takes the list away forgets the fields typed for it: a redo brings the list back
+/// as saved, and Apply then changes nothing.
+#[test]
+fn parts_list_panel_forgets_its_fields_when_an_undo_takes_the_list_away() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    let before = table_of(&h, id);
+    retype(&mut h, "drawing:parts_list:row_height", "12");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.drawing("drawing.inspect").unwrap().tables.by_id(id).is_none(), "the undo takes the list away");
+    h.app.run("edit.redo", json!({})).unwrap();
+    h.frames(3);
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id), before, "the redone list keeps its saved row height");
+}
+
+/// The panel's Press-in hardware box changes the list at once, as its own undo step, as it did
+/// before the panel had fields: a new list has the hardware rows, and unticking the box takes
+/// them out. Cancel doesn't bring them back, and a typed field waiting for Apply is kept.
+#[test]
+fn parts_list_panel_press_in_hardware_box_changes_the_list_at_once() {
+    use solidcraft_engine::doc::drawing::table::Kind;
+
+    let hardware = |h: &Harness, id| matches!(table_of(h, id).kind, Kind::PartsList(list) if list.hardware);
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    assert!(hardware(&h, id), "a new list has the hardware rows");
+    retype(&mut h, "drawing:parts_list:row_height", "9");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:press_in_hardware"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
+    assert!(!hardware(&h, id), "the tick takes the rows out");
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, id).table.row_height_mm, 9.0, "the typed row height waited for Apply");
+    h.step(&json!({"click": {"handle": "drawing:parts_list:press_in_hardware"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"widget": "Cancel"})).unwrap();
+    h.frames(3);
+    assert!(hardware(&h, id), "Cancel keeps the tick");
+}
+
+/// A row height or width that isn't a size the list can have, or no column shown, is refused
+/// before anything is sent: the list and the undo steps stay as they were.
+#[test]
+fn parts_list_panel_refuses_hostile_values_without_a_step() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    let before = table_of(&h, id);
+    let steps = h.app.session.undo.len();
+    let unchanged = |h: &mut Harness, what: &str| {
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(2);
+        assert_eq!((table_of(h, id), h.app.session.undo.len()), (before.clone(), steps), "{what}");
+    };
+    for bad in ["0", "-7", "NaN", "inf", "1e400", "abc", "1001", "9".repeat(400).as_str()] {
+        retype(&mut h, "drawing:parts_list:row_height", bad);
+        unchanged(&mut h, bad);
+    }
+    retype(&mut h, "drawing:parts_list:row_height", "7");
+    for bad in ["1", "-40", "NaN", "6000"] {
+        retype(&mut h, "drawing:parts_list:column:name:width", bad);
+        unchanged(&mut h, bad);
+    }
+    retype(&mut h, "drawing:parts_list:column:name:width", "");
+    for column in before.table.columns.iter().filter(|c| c.printed) {
+        h.step(&json!({"click": {"handle": format!("drawing:parts_list:column:{}:shown", column.name)}})).unwrap();
+    }
+    h.frames(2);
+    unchanged(&mut h, "no column shown");
+}
+
+/// A double-click on a placed list opens its tool card again, with live fields, and not the docked
+/// drawing panel; Esc closes the card and changes nothing.
+#[test]
+fn a_double_click_opens_the_parts_list_tool_card() {
+    let mut h = assembly_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(active_sheet(&h.app).unwrap());
+    // In the middle of the sheet, where no panel or card can cover it.
+    let size = Vec2::new(number(&page(&mut h)["size_mm"][0]), number(&page(&mut h)["size_mm"][1]));
+    let set = json!({"place": {"at": [size.x / 2.0, size.y / 2.0]}});
+    let added = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list", "set": set})).unwrap();
+    settle(&mut h);
+    let inspected = h.app.run("drawing.table.inspect", json!({"table": added["table"]})).unwrap();
+    let outline: Vec<f64> = inspected["outline_mm"].as_array().unwrap().iter().map(number).collect();
+    let (point, _) = paper_point(&mut h, Vec2::new((outline[0] + outline[2]) / 2.0, (outline[1] + outline[3]) / 2.0));
+    assert!(!crate::shell::covered(&h.app, pos2(point[0], point[1])), "the list is on the free sheet: {outline:?}");
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point, "double": true})).unwrap();
+    h.frames(4);
+    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card's fields are live");
+    assert!(crate::scenario::rect_of("dialog:card").is_some(), "a tool card");
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "not the docked panel");
+    let (steps, before) = (h.app.session.undo.len(), h.app.session.drawing("drawing.inspect").unwrap().clone());
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("drawing:parts_list:row_height").is_none(), "Esc closes the card");
+    assert_eq!((h.app.session.undo.len(), h.app.session.drawing("drawing.inspect").unwrap()), (steps, &before), "and changes nothing");
+}
+
+/// Parts List is a tool: while it waits for a click on the sheet, it shows a tool card (its name
+/// and icon at the top, Finish at the bottom), not the docked drawing panel. Finish puts it down.
+#[test]
+fn parts_list_tool_shows_a_tool_card_while_placing() {
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    assert!(crate::scenario::rect_of("dialog:card").is_some(), "a tool card");
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "not the docked panel");
+    h.step(&json!({"widget": "Finish"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::placing_parts_list(&h.app), "Finish puts the tool down");
+    assert!(crate::scenario::rect_of("dialog:card").is_none(), "and the card goes");
+}
+
 #[test]
 fn offscreen_arrow_tracks_the_edge_and_hides_when_paper_is_visible() {
     let area = Rect::from_min_max(pos2(50.0, 20.0), pos2(250.0, 220.0));
@@ -4028,4 +4351,233 @@ fn profile_sheet_dimension_drag() {
         h.app.run("edit.undo", json!({})).unwrap();
         h.frames(4);
     }
+}
+
+#[test]
+fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view_str =
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap()["view"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let view_id = solidcraft_engine::doc::ids::decode(&view_str).unwrap();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view_str, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon_id = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let view_centre = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
+    let balloon_at = |h: &Harness| Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().at);
+    let balloon_tip = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip.map(Vec2::from);
+
+    let on_screen = |h: &Harness, x: f64, y: f64| {
+        let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+        let p = at.screen(Vec2::new(x, y));
+        [p.x, p.y]
+    };
+
+    // 0. While the balloon is NOT sole-selected, clicking or dragging at its automatic edge tip
+    // keeps existing view selection and view-drag behaviour unchanged.
+    let extracted = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let auto_tip_paper =
+        extracted.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("balloon exposes sheet-space arrow tip");
+    h.step(&json!({"click": on_screen(&h, auto_tip_paper.x, auto_tip_paper.y)})).unwrap();
+    h.frames(2);
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![view_id], "clicking an unselected balloon's automatic tip selects the view under it");
+    let initial_view_centre = view_centre(&h);
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, auto_tip_paper.x, auto_tip_paper.y),
+            on_screen(&h, auto_tip_paper.x + 15.0, auto_tip_paper.y)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!((view_centre(&h) - initial_view_centre).len() > 5.0, "dragging an unselected balloon's automatic tip still moves the view");
+    assert_eq!(balloon_tip(&h), None, "view drag must not write a manual balloon tip");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    let view_centre = view_centre(&h);
+
+    // 1. Drag the balloon circle itself: `balloon.at` follows the pointer in one undo step.
+    let from_at = balloon_at(&h);
+    let circle_paper = view_centre + from_at;
+    let undo_before_circle = h.app.session.undo.len();
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, circle_paper.x, circle_paper.y),
+            on_screen(&h, circle_paper.x + 18.0, circle_paper.y + 12.0)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::dragged().is_none(), "balloon circle drag ended");
+    let after_at = balloon_at(&h);
+    assert!((after_at - (from_at + Vec2::new(18.0, 12.0))).len() < 1.5, "balloon circle should follow drag: {from_at:?} -> {after_at:?}");
+    assert_eq!(balloon_tip(&h), None, "dragging circle must leave arrow tip attached to edge");
+    assert_eq!(h.app.session.undo.len(), undo_before_circle + 1, "one undo step for balloon circle drag");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((balloon_at(&h) - from_at).len() < 1e-6, "undo restores balloon circle position");
+    settle(&mut h);
+
+    // 2. Before moving the arrow tip, the balloon's right-click menu does not offer Reset Arrow Tip.
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        !menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "menu must not offer Reset Arrow Tip before a manual tip is set: {:?}",
+        menu_labels(&h)
+    );
+    h.call("ui.menu", json!({"close": true}));
+    h.frames(2);
+
+    // Select the balloon alone, then drag its arrow tip:
+    // `balloon.tip` follows the pointer while `balloon.at` stays put, in one undo step.
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y)})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![balloon_id]);
+    let extracted = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+    let tip_paper =
+        extracted.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("balloon exposes sheet-space arrow tip");
+    let undo_before_tip = h.app.session.undo.len();
+    h.step(&json!({
+        "drag": [
+            on_screen(&h, tip_paper.x, tip_paper.y),
+            on_screen(&h, tip_paper.x + 12.0, tip_paper.y - 9.0)
+        ],
+        "steps": 6
+    }))
+    .unwrap();
+    h.frames(3);
+    assert!(crate::dim_view::dragged().is_none(), "balloon tip drag ended");
+    let moved_tip_view = balloon_tip(&h).expect("dragging arrow tip sets manual balloon.tip");
+    let expected_tip_view = (tip_paper - view_centre) + Vec2::new(12.0, -9.0);
+    assert!((moved_tip_view - expected_tip_view).len() < 1.5, "arrow tip should follow drag: got {moved_tip_view:?}, want {expected_tip_view:?}");
+    assert!((balloon_at(&h) - from_at).len() < 1e-6, "dragging arrow tip must not move balloon circle");
+    assert_eq!(h.app.session.undo.len(), undo_before_tip + 1, "one undo step for arrow tip drag");
+
+    // 3. Double-clicking a manually moved arrow tip does NOT reset it (double-click is for editing).
+    settle(&mut h);
+    let moved_tip_paper = drawing_scene::extract(&mut h.app.session, sheet)
+        .unwrap()
+        .balloons
+        .iter()
+        .find(|b| b.balloon == balloon_id)
+        .and_then(|b| b.tip_mm)
+        .expect("moved balloon exposes updated tip");
+    h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "double": true})).unwrap();
+    h.frames(3);
+    assert_eq!(balloon_tip(&h), Some(moved_tip_view), "double-clicking manual arrow tip must not reset it");
+
+    // 4. Right-clicking the balloon (or its moved tip) offers "Reset Arrow Tip", which resets
+    // `balloon.tip` back to `None` in one undo step; once reset, the menu item disappears.
+    h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(&rows[..2], ["Reset Arrow Tip", "Delete"], "{rows:?}");
+    let undo_before_reset = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
+    settle(&mut h);
+    assert_eq!(balloon_tip(&h), None, "Reset Arrow Tip clears manual balloon.tip");
+    assert_eq!(h.app.session.undo.len(), undo_before_reset + 1, "Reset Arrow Tip is one undo step");
+    h.step(&json!({"click": on_screen(&h, circle_paper.x, circle_paper.y), "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(!menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"), "menu hides Reset Arrow Tip after reset: {:?}", menu_labels(&h));
+    h.call("ui.menu", json!({"close": true}));
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(balloon_tip(&h), Some(moved_tip_view), "Undo restores manual balloon.tip");
+}
+
+#[test]
+fn balloon_tip_respects_drawn_flag_and_group_drag() {
+    crate::dim_view::cancel();
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": "built-in"})).unwrap();
+    let view_str =
+        h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap()["view"]
+            .as_str()
+            .unwrap()
+            .to_string();
+    let view_id = solidcraft_engine::doc::ids::decode(&view_str).unwrap();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view_str, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon_str = added["balloon"].as_str().unwrap().to_string();
+    let balloon_id = solidcraft_engine::doc::ids::decode(&balloon_str).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+
+    let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let view_centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(view_id).unwrap();
+
+    // 1. Undrawn (budget-excluded) balloons never expose a tip hit target, whereas drawn ones do.
+    let mut states = drawing_scene::extract(&mut h.app.session, sheet).unwrap().balloons;
+    let tip_mm = states.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).unwrap();
+    let tip_screen = at.screen(tip_mm);
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_some(), "drawn sole-selected balloon hits tip");
+    for b in &mut states {
+        b.drawn = false;
+    }
+    assert!(view_tools::balloon_tip_at(&states, Some(balloon_id), tip_screen, at).is_none(), "undrawn balloon must not expose tip hit target");
+
+    // 2. When multiple objects are selected (balloon + view), dragging from the tip does not detach it.
+    let sel_balloon = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: balloon_id };
+    let sel_view = solidcraft_engine::Sel::Drawing { drawing: drawing_id, object: view_id };
+    h.app.run("select.set", json!({"items": [sel_balloon.clone(), sel_view.clone()], "add": false})).unwrap();
+    h.frames(2);
+    let end_screen = at.screen(tip_mm + Vec2::new(12.0, 0.0));
+    h.step(&json!({"drag": [[tip_screen.x, tip_screen.y], [end_screen.x, end_screen.y]], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_eq!(
+        h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
+        None,
+        "group drag must not detach a balloon's automatic tip"
+    );
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+
+    // 3. Even with a manual tip set, multi-selection omits Reset Arrow Tip, while right-clicking
+    // the balloon alone offers and applies it.
+    h.app.run("drawing.balloon.edit", json!({"balloon": balloon_str, "set": {"tip": [15.0, -10.0]}})).unwrap();
+    h.app.run("select.set", json!({"items": [sel_balloon, sel_view], "add": false})).unwrap();
+    settle(&mut h);
+    let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+    let circle_screen = at.screen(view_centre + Vec2::new(45.0, 35.0));
+    h.step(&json!({"click": [circle_screen.x, circle_screen.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        !menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "multi-selection menu must not offer Reset Arrow Tip: {:?}",
+        menu_labels(&h)
+    );
+    h.call("ui.menu", json!({"close": true}));
+    h.app.run("select.clear", json!({})).unwrap();
+    h.frames(2);
+    h.step(&json!({"click": [circle_screen.x, circle_screen.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert!(
+        menu_labels(&h).iter().any(|label| label == "Reset Arrow Tip"),
+        "right-clicking an unselected balloon with a manual tip selects it and offers Reset Arrow Tip: {:?}",
+        menu_labels(&h)
+    );
+    crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
+    settle(&mut h);
+    assert_eq!(
+        h.app.session.drawing("drawing.inspect").unwrap().balloons.by_id(balloon_id).unwrap().tip,
+        None,
+        "Reset Arrow Tip clears manual tip from balloon circle right-click"
+    );
 }
