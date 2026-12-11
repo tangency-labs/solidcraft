@@ -1202,13 +1202,17 @@ pub(crate) fn clamped_collapsed_side_cpoint(
             return None;
         }
         tail.iter().all(|&t| t == kn)
+            && start
+                .checked_sub(1)
+                .and_then(|i| knots.get(i))
+                .is_some_and(|&prev| prev < kn)
     } else {
         let head = knots.get(..order)?;
         let &k0 = head.first()?;
         if expected_param.is_some_and(|t| (t - k0).abs() > crate::math::EFF_ZERO) {
             return None;
         }
-        head.iter().all(|&t| t == k0)
+        head.iter().all(|&t| t == k0) && knots.get(order).is_some_and(|&next| next > k0)
     };
     if !clamped || count < 2 {
         return None;
@@ -1302,24 +1306,47 @@ pub(crate) fn clamped_collapsed_side_cpoint(
             if !exact_tol.is_finite() || exact_tol < 0.0 {
                 return None;
             }
-            let rel_bound = 4.0 * f64::EPSILON;
-            let tol_x = exact_tol + rel_bound * p0.x.abs();
-            let tol_y = exact_tol + rel_bound * p0.y.abs();
-            let tol_z = exact_tol + rel_bound * p0.z.abs();
-            for idx in 0..count {
+            let mut all_equal_w = true;
+            for idx in 1..count {
                 let c = point_at(idx)?;
                 let w = if c.w == NOW { 1.0 } else { c.w };
-                if c.z == NOZ
-                    || !w.is_finite()
-                    || w <= 0.0
-                    || !c.x.is_finite()
-                    || !c.y.is_finite()
-                    || !c.z.is_finite()
-                    || (c.x - w * p0.x).abs() > w * tol_x
-                    || (c.y - w * p0.y).abs() > w * tol_y
-                    || (c.z - w * p0.z).abs() > w * tol_z
-                {
-                    return None;
+                if w != w0 {
+                    all_equal_w = false;
+                    break;
+                }
+            }
+            if all_equal_w {
+                for idx in 1..count {
+                    let c = point_at(idx)?;
+                    if c.z == NOZ
+                        || !c.x.is_finite()
+                        || !c.y.is_finite()
+                        || !c.z.is_finite()
+                        || (Vec3::new(c.x / w0, c.y / w0, c.z / w0) - p0).length() > exact_tol
+                    {
+                        return None;
+                    }
+                }
+            } else {
+                let rel_bound = 4.0 * f64::EPSILON;
+                let tol_x = exact_tol + rel_bound * p0.x.abs();
+                let tol_y = exact_tol + rel_bound * p0.y.abs();
+                let tol_z = exact_tol + rel_bound * p0.z.abs();
+                for idx in 0..count {
+                    let c = point_at(idx)?;
+                    let w = if c.w == NOW { 1.0 } else { c.w };
+                    if c.z == NOZ
+                        || !w.is_finite()
+                        || w <= 0.0
+                        || !c.x.is_finite()
+                        || !c.y.is_finite()
+                        || !c.z.is_finite()
+                        || (c.x - w * p0.x).abs() > w * tol_x
+                        || (c.y - w * p0.y).abs() > w * tol_y
+                        || (c.z - w * p0.z).abs() > w * tol_z
+                    {
+                        return None;
+                    }
                 }
             }
         }
@@ -1962,6 +1989,70 @@ mod tests {
                 |i| rounded_far.get(i).copied(),
                 true,
                 CollapseBound::ExactReal,
+            ),
+            None
+        );
+
+        // Over-clamped knot vector [0, 0, 0, 1, 1] at degree 1: row 0 has zero basis support
+        // at u = 0, so the start end must not be treated as a clamped boundary under either
+        // bound (while the valid end [1, 1] preceded by 0 < 1 still passes).
+        let over_clamped = [0.0, 0.0, 0.0, 1.0, 1.0];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            None
+        );
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                false,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::Tolerance(1e-9),
+            ),
+            None
+        );
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &over_clamped,
+                1,
+                true,
+                None,
+                exact_third.len(),
+                |i| exact_third.get(i).copied(),
+                true,
+                CollapseBound::ExactReal,
+            ),
+            Some(CPoint::new(1.0, 0.0, 0.0, 3.0))
+        );
+
+        // Equal-weight rational side uses the exact Euclidean L2 limit (no sqrt(3) box-corner
+        // loosening): (0.76e-9, 0.76e-9, 0.76e-9) has L2 norm ~1.316e-9 > 1e-9.
+        let equal_w_diag = [
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.76e-9, 0.76e-9, 0.76e-9, 1.0),
+        ];
+        assert_eq!(
+            clamped_collapsed_side_cpoint(
+                &knots,
+                1,
+                false,
+                None,
+                equal_w_diag.len(),
+                |i| equal_w_diag.get(i).copied(),
+                true,
+                CollapseBound::Tolerance(1e-9),
             ),
             None
         );

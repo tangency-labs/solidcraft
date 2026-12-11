@@ -665,18 +665,29 @@ pub fn boundary_covers(
 
 /// Which of a clamped patch's four natural sides (in [`boundary_of`]'s order: the u-curve at
 /// the start of v, at its end, the v-curve at the start of u, at its end) is a single point,
-/// via [`NlSurface::clamped_collapsed_sides`] at 10⁻⁹ mm (plus the rational rounding bound on
-/// rational patches; zero coordinate-scale allowance on non-rational patches). `None` for a
-/// patch that is not clamped.
+/// via [`NlSurface::clamped_collapsed_side`] at `10⁻⁹ + 4 ε |p|` mm (covering one-point
+/// rounding at large coordinates while keeping tiny non-collapsed edges such as 10⁻⁵ mm at
+/// 10⁶ mm uncollapsed). `None` for a patch that is not clamped.
 fn collapsed_sides(n: &Nurbs) -> Option<[bool; 4]> {
+    use crate::nurbs::srf_basic::NetSide;
+
     let nl = n.nl_surface()?;
     let _ = patch_box(nl)?;
-    let [u_min, v_min, u_max, v_max] = nl.clamped_collapsed_sides(1e-9);
+    let (nu, nv) = (nl.n(), nl.m());
+    let side_tol = |i: usize, j: usize| -> Option<f64> {
+        let p = point_of(&nl.cpt(i, j).ok()?)?;
+        let scale = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        Some(1e-9 + 4.0 * f64::EPSILON * scale)
+    };
     Some([
-        v_min.is_some(),
-        v_max.is_some(),
-        u_min.is_some(),
-        u_max.is_some(),
+        nl.clamped_collapsed_side(NetSide::VMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::VMax, None, side_tol(0, nv)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMin, None, side_tol(0, 0)?)
+            .is_some(),
+        nl.clamped_collapsed_side(NetSide::UMax, None, side_tol(nu, 0)?)
+            .is_some(),
     ])
 }
 

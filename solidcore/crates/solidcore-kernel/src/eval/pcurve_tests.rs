@@ -4207,4 +4207,36 @@ fn collapsed_side_check_keeps_micro_edge_and_far_rational_corner() {
     .expect("far rational corner patch's three non-collapsed edges");
     assert_eq!(gaps.len(), 3);
     assert!(gaps.iter().all(|g| *g < 1e-6), "{gaps:?}");
+
+    // Non-rational three-use face at x = 1e7 mm whose collapsed u = 0 side differs by 1 ULP
+    // (~1.86e-9 mm > 1e-9 mm): still recognized as collapsed so boundary_covers succeeds.
+    let far_x = 10_000_000.0_f64;
+    let far_x_ulp = far_x.next_up();
+    let one_ulp_patch = Surface::Spline {
+        u_knots: vec![0., 0., 1., 1.],
+        v_knots: vec![0., 0., 1., 1.],
+        points: vec![
+            vec![[far_x, 0., 0.], [far_x_ulp, 0., 0.]],
+            vec![[far_x + 10., 0., 0.], [far_x + 10., 10., 0.]],
+        ],
+    };
+    let one_ulp_edges = vec![
+        (line([far_x, 0., 0.], [far_x + 10., 0., 0.]), [0., 1.]),
+        (line([far_x_ulp, 0., 0.], [far_x + 10., 10., 0.]), [0., 1.]),
+        (
+            line([far_x + 10., 0., 0.], [far_x + 10., 10., 0.]),
+            [0., 1.],
+        ),
+    ];
+    let ulp_gaps = boundary_covers(
+        &one_ulp_patch,
+        &uses_with(&one_ulp_edges),
+        None,
+        SURFACE_GAP_MARGIN,
+        1.0,
+    )
+    .unwrap()
+    .expect("one-ulp collapsed side at x = 1e7 mm still covers its three edges");
+    assert_eq!(ulp_gaps.len(), 3);
+    assert!(ulp_gaps.iter().all(|g| *g < 1e-6), "{ulp_gaps:?}");
 }
