@@ -332,6 +332,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.previous_tab"
             | "view.layout"
             | "view.navigate"
+            | "view.level"
             | "view.ambient_occlusion"
             | "view.isolate_others"
             | "view.perspective"
