@@ -52,6 +52,19 @@ new copy without a warning.
 Update now needs write access to the installed file: an AppImage in a folder you can't write to
 fails with a message, and **Download** is the way to update it.
 
+### Windows: the installer fails with error 1603
+
+An AI app that uses SolidCraft over [MCP](https://github.com/tangency-labs/solidcraft/blob/main/docs/mcp.md)
+keeps `solidcraft-cli.exe mcp` running, one for each open session. Windows Installer can't
+overwrite a program that is running, so the update fails with error 1603 and the old version
+stays installed ([#30745](https://github.com/tangency-labs/solidcraft/issues/30745)).
+
+1. Quit every AI app that has SolidCraft's MCP server open.
+2. In Task Manager's **Details** tab, end any `solidcraft-cli.exe` that is still there, and any
+   `solidcraft.exe` it started. Save open designs first.
+3. Install the update: run **Update now** again from SolidCraft, or run the downloaded `.msi`.
+4. Open the AI app again.
+
 ## Updating from 0.11 to 0.14
 
 SolidCraft 0.11.0 to 0.14.0 only accept packages from the project's old GitHub address. Since
