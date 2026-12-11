@@ -1282,10 +1282,7 @@ fn project_operands_with(s: &mut Session, p: &Value, cmd: &str, keys: &[&str], e
         if let Some(m) = middle_of(v) {
             out[*key] = json!({"midpoint": project_ref(s, &doc, id, &mut sk, &m, cmd, LinkKind::Project)?});
         } else if model_ref(v) {
-            // Another sketch's point is linked as an edge is: in a 3D sketch it stays where it is in
-            // space (#30282).
-            let other_point = v.get("sketch").is_some() && v.get("point").is_some();
-            let kind = if v.get("edge").is_some() || other_point { edge_kind } else { LinkKind::Project };
+            let kind = if v.get("edge").is_some() { edge_kind } else { LinkKind::Project };
             out[*key] = json!(project_ref(s, &doc, id, &mut sk, v, cmd, kind)?);
         }
     }
