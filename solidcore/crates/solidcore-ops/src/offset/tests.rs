@@ -2650,7 +2650,7 @@ fn a_thin_plate_end_moves_inward_along_its_length() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(b.is_manifold_solid().unwrap());
     assert!(rel(volume(&b), 29.98 * 0.008 * 20.0) < 1e-9);
-    through(&b, &o, [29.98, 0.004, 10.0]);
+    assert_offset_plane(&b, &o, &record, [29.98, 0.004, 10.0], [1.0, 0.0, 0.0]);
 }
 
 /// A split can leave a planar cap's UV domain much larger than its trim. Extending just that
@@ -2677,7 +2677,7 @@ fn a_planar_cap_with_a_large_uv_domain_moves_inward() {
     assert_eq!(b.counts().unwrap(), [6, 12, 8]);
     assert!(b.is_manifold_solid().unwrap());
     assert!(rel(volume(&b), 30.0 * 20.0 * 9.98) < 1e-9);
-    through(&b, &o, [15.0, 10.0, 9.98]);
+    assert_offset_plane(&b, &o, &record, [15.0, 10.0, 9.98], [0.0, 0.0, 1.0]);
 }
 
 /// The arms of this L-shaped cap are narrower than the first grid cell centre is from the
@@ -2699,7 +2699,25 @@ fn a_planar_cap_with_narrow_arms_moves_inward() {
     assert_eq!(b.counts().unwrap(), [8, 18, 12]);
     assert!(b.is_manifold_solid().unwrap());
     assert!(rel(volume(&b), (100.0 * 100.0 - 99.0 * 99.0) * 9.98) < 1e-9);
-    through(&b, &o, [0.5, 50.0, 9.98]);
+    assert_offset_plane(&b, &o, &record, [0.5, 50.0, 9.98], [0.0, 0.0, 1.0]);
+}
+
+fn assert_offset_plane(
+    b: &Body,
+    o: &Order,
+    record: &solidcore_record::brep::Brep,
+    point: [f64; 3],
+    outward: [f64; 3],
+) {
+    let f = through(b, o, point);
+    assert!(matches!(
+        record.faces[f].surface,
+        solidcore_record::brep::Surface::Plane { .. }
+    ));
+    let normal = b.face_plane_normal(o, f).unwrap().unwrap();
+    for (got, want) in normal.value.into_iter().zip(outward) {
+        assert!((got - want).abs() <= 1e-9 + normal.bound, "{normal:?}");
+    }
 }
 
 /// `b` shelled closed by `wall`, checked: one valid body of two shells, the inner one round a

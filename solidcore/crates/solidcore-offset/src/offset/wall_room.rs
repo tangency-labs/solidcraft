@@ -459,7 +459,10 @@ fn wall_room(
     let min_seed = m.step - wall;
     let initial_seed = min_seed.max(1e3 * tol);
     if !m.step.is_finite() || !initial_seed.is_finite() {
-        return Err(SolidError::invalid_input(OP, "the room search step must be finite"));
+        return Err(SolidError::invalid_input(
+            OP,
+            "the room search step must be finite",
+        ));
     }
     let not_shown = |deepest: Option<f64>, unproved: bool| WallRoom::NotShown {
         needs: m.found,
@@ -704,12 +707,9 @@ fn sample_planar_trim(
         return Ok(());
     };
     // The normal of a plane is constant over its chart.
-    let Some(normal) = native_failure(surf.evaluate_normal(
-        k,
-        domain.evaluate(0.5, 0.5),
-        Side::Left,
-        Side::Left,
-    ))? else {
+    let Some(normal) =
+        native_failure(surf.evaluate_normal(k, domain.evaluate(0.5, 0.5), Side::Left, Side::Left))?
+    else {
         return Ok(());
     };
     let len = normal.length();
@@ -719,7 +719,12 @@ fn sample_planar_trim(
     if let Some(points) = native_failure(interior_line_samples(k, &mut probe, f, 0.5))? {
         let direction = normal * (inward / len);
         let available = MAX_SAMPLES.saturating_sub(samples.len());
-        samples.extend(points.into_iter().take(available).map(|p| (p, direction, own)));
+        samples.extend(
+            points
+                .into_iter()
+                .take(available)
+                .map(|p| (p, direction, own)),
+        );
     }
     Ok(())
 }
