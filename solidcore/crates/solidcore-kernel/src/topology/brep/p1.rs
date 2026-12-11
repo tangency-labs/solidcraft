@@ -2739,15 +2739,10 @@ fn first_nonseparating_seam(
 
 /// The `SmBSplineCurve` part of a B-spline-derived curve (`SM_CAST_PTR(SmBSplineCurve,
 /// ..)`), `None` for other kinds.
-fn bspline_part(curve: &Curve) -> Option<BSplineCurve> {
-    match curve.kind() {
-        CurveKind::BSpline(c) => Some(c.clone()),
-        CurveKind::Line(c) => Some(c.base.clone()),
-        CurveKind::Ellipse(c) => Some(c.base().clone()),
-        CurveKind::Hyperbola(c) => Some(c.base().clone()),
-        CurveKind::Parabola(c) => Some(c.base().clone()),
-        _ => None,
-    }
+/// Copy of a B-spline-derived curve's B-spline base, materialising any lazy NURB on a line
+/// or conic (matching upstream's `SmBSplineCurve` copy constructor).
+fn bspline_part(k: &Kernel, curve: &Curve) -> Result<Option<BSplineCurve>> {
+    Ok(crate::curve::from_parameters::b_spline_part(k, curve)?.map(std::borrow::Cow::into_owned))
 }
 
 /// `sm_MakeVertexSplitUVTrimCurve` (a helper of `SmBrep::MakeVertexSplitEdge`): splits
@@ -3370,7 +3365,7 @@ pub fn create_corner_blend(
                 null("CreateCornerBlend: GetOrCreateUVTrimCurve left no UV trim curve")
             })?;
             let uv_copy = uv_curve.copy(k)?;
-            let Some(uv_bspline) = bspline_part(&uv_copy) else {
+            let Some(uv_bspline) = bspline_part(k, &uv_copy)? else {
                 return Err(Failure::new(
                     OP,
                     TopologyFailure::CurveNotBSpline {
@@ -3545,8 +3540,16 @@ pub fn create_edge_edge_blend(
     let tolerance = max2(edge::tolerance(b_1, edge1)?, edge::tolerance(b2!(), edge2)?);
     // (a trimmed copy is a B-spline curve, so `bspline_part` finds it whenever there is one)
     let (Some(mut rail1), Some(mut rail2)) = (
-        rail1.as_ref().and_then(bspline_part),
-        rail2.as_ref().and_then(bspline_part),
+        rail1
+            .as_ref()
+            .map(|c| bspline_part(k, c))
+            .transpose()?
+            .flatten(),
+        rail2
+            .as_ref()
+            .map(|c| bspline_part(k, c))
+            .transpose()?
+            .flatten(),
     ) else {
         // Could not build BSplineCurves from Edges
         return Err(SolidError::topology(OP, TopologyFailure::NoTrimmedBSpline));
