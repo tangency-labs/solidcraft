@@ -174,6 +174,30 @@ pub enum CamOperationKind {
         #[serde(default = "default_ramp")]
         ramp_angle: String,
     },
+    /// Clears the area a profile encloses by choosing each step from the measured engaged arc,
+    /// not a fixed stepover. Only the parameters are saved; the path is worked out from them and
+    /// the evaluated model when it is asked for.
+    EngagementDriven {
+        /// The engaged arc above which a step is refused (an angle expression, above 0 and at
+        /// most 360 deg).
+        max_arc: Expr,
+        /// Shortest cut worth taking (a length expression, above 0).
+        min_cut: Expr,
+        /// Material deliberately left on the walls (a length expression, 0 or more).
+        wall_allowance: Expr,
+        /// Material deliberately left on the floor (a length expression, 0 or more).
+        floor_allowance: Expr,
+        /// Chord error allowed on curved boundaries (a length expression, above 0).
+        tolerance: Expr,
+        climb: bool,
+        /// Hard bound on generated passes (a number expression, from 1 to the generator's cap).
+        max_steps: Expr,
+        /// Most feed any move may run at (mm/min, a number expression, above 0).
+        max_feed: Expr,
+        /// Steepest descent into each depth pass (an angle expression; 0 plunges).
+        #[serde(default = "default_ramp")]
+        ramp_angle: Expr,
+    },
     /// Drills at the centre of each profile.
     Drill {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -230,6 +254,7 @@ impl CamOperationKind {
             CamOperationKind::Face { .. } => "face",
             CamOperationKind::Contour { .. } => "contour",
             CamOperationKind::Pocket { .. } => "pocket",
+            CamOperationKind::EngagementDriven { .. } => "engagement-driven",
             CamOperationKind::Drill { .. } => "drill",
             CamOperationKind::VCarve { .. } => "v-carve",
         }

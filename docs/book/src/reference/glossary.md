@@ -436,6 +436,24 @@ rectangular or round and need not follow the profile.
 - **Elsewhere:** end cap, end plate, cap plate.
 - **For translators:** a closing plate on a tube's end, not a cap of a sketch or surface.
 
+### engagement-driven clearing
+
+Roughing out a pocket by choosing each step from the arc of the cutter's edge that is still in the
+material, instead of a fixed stepover.
+
+The step is the largest one whose measured engagement stays under a limit; where no step can
+hold it, a loop clears the place. What the cutter cannot reach is reported as rest rather than
+silently skipped, and no toolpath is saved: the path is worked out from the operation's parameters
+and the model when it is asked for. Compare *pocket*, which cuts fixed rings round the boundary.
+
+- **In SolidCraft:** `cam.op.engagement_driven`; its `max_arc` limit, `min_cut`,
+  `wall_allowance`, `floor_allowance`, `tolerance`, `climb`, `max_steps`, `max_feed` and
+  `ramp_angle` parameters; a design saves the operation as `engagement_driven`.
+- **Don't use:** adaptive clearing, adaptive (for this operation, its parameters or its files).
+- **Elsewhere:** constant-engagement milling.
+- **For translators:** the engagement is the share of the cutter's edge in the material, not the
+  whole tool and not a machine setting.
+
 ### equation curve
 
 A sketch curve whose shape comes from formulas over a range of one variable.

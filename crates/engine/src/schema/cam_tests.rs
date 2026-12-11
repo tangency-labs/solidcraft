@@ -53,3 +53,62 @@ fn an_engagement_check_replies_with_its_schema() {
     assert!(r["operations"][0]["samples"].as_u64().is_some_and(|n| n <= 4000), "{r}");
     matches(&run(&mut s, "cam.engagement", json!({"setap": "x"})), true);
 }
+
+#[test]
+fn the_engagement_driven_command_publishes_its_contract_and_matches_its_reply() {
+    assert_keys(
+        input_schema_for::<super::CamEngagementDrivenParams>(),
+        &[
+            "bottom",
+            "clearance",
+            "climb",
+            "coolant",
+            "faces",
+            "feed",
+            "floor_allowance",
+            "library",
+            "max_arc",
+            "max_feed",
+            "max_steps",
+            "min_cut",
+            "name",
+            "plunge_feed",
+            "profiles",
+            "ramp_angle",
+            "retract",
+            "setup",
+            "sketch",
+            "spindle_rpm",
+            "stepdown",
+            "tolerance",
+            "tool",
+            "top",
+            "wall_allowance",
+        ],
+    );
+    // A key the command does not take is reported against the contract, without running it.
+    let issues = crate::schema::issues("cam.op.engagement_driven", &json!({"sketch": "Pocket", "tool": 1, "max_ark": "90 deg"}));
+    assert!(issues.iter().any(|i| i.message.contains("max_ark")), "{issues:?}");
+
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [24, 18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "cam.tool.define", json!({"number": 1, "kind": "flat", "diameter": 6}));
+    run(&mut s, "cam.setup.create", json!({}));
+    let r = run(
+        &mut s,
+        "cam.op.engagement_driven",
+        json!({"sketch": "Pocket", "tool": 1, "spindle_rpm": 12000, "feed": 600, "bottom": -2, "stepdown": 2}),
+    );
+    let schema = output_schema_for::<super::CamEngagementDrivenResult>();
+    assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {schema:?}");
+    assert!(r.get("param_warnings").is_none(), "{r}");
+    assert_eq!(r["name"], "Engagement1");
+    // Creating works out no path: its path stats and rest are the reads'.
+    assert!(r.get("cut_length").is_none() && r.get("rest_area").is_none() && r.get("warnings").is_none(), "{r}");
+    let listed = run(&mut s, "cam.list", json!({}));
+    let op = &listed["setups"][0]["operations"][0];
+    assert!(op["toolpath"]["cut_length"].as_f64().is_some_and(|v| v > 0.0), "{listed}");
+    assert!(op["rest_area"].as_f64().is_some_and(|v| v > 0.0), "{listed}");
+}
