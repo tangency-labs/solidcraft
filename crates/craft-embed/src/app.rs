@@ -11,9 +11,8 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{Duration, Instant};
 
-use crate::guest::{Guest, GuestEvent};
+use crate::guest::Guest;
 use crate::host::{Host, HostConfig, HostEvent};
 use crate::protocol::ToolSet;
 use crate::ui::{GuestPanel, OffscreenUi};
@@ -89,89 +88,22 @@ pub fn run(app: impl EmbeddableApp, partner: Option<Partner>) -> Result<()> {
 // Embedded: no window, draw into the host's panel
 // ---------------------------------------------------------------------------------------------
 
-/// The longest the guest sleeps with nothing to do, so a missed wake-up cannot stall it.
-const IDLE: Duration = Duration::from_millis(250);
-/// How long to wait for a texture to come back when the host holds all of them.
-const TEXTURE_WAIT: Duration = Duration::from_millis(4);
-
 fn run_embedded(mut app: impl EmbeddableApp) -> Result<()> {
     let mut guest = Guest::connect(app.name(), app.tool_sets())?;
     let mut offscreen = OffscreenUi::new(&guest);
     let enabled = if guest.requested_tool_sets.is_empty() { app.embedded_default() } else { guest.requested_tool_sets.clone() };
     let mut env = AppEnv { embedded: true, enabled_tool_sets: enabled, changed: false };
 
-    // Frames are paced by the host: when something changed, the guest asks for a frame
-    // (`RequestFrame`) and draws when the host answers (`DrawNext`), once per host frame. Only the
-    // first frame is drawn unasked, so the panel has something to show.
-    let mut changed = true;
-    let mut may_draw = true;
-    let mut requested = false;
-    let mut repaint_at: Option<Instant> = None;
-    let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
-    loop {
-        // Ask before waiting: the answer is what ends the wait.
-        if changed && !may_draw && !requested {
-            guest.request_frame()?;
-            requested = true;
+    crate::eframe_guest::pace(&mut guest, &mut offscreen, |guest, offscreen, index, step| {
+        if let Some(enabled) = step.tool_sets {
+            env.enabled_tool_sets = enabled;
         }
-        let now = Instant::now();
-        let ready = changed && may_draw;
-        let timeout = match (ready, repaint_at) {
-            (true, _) if guest.acquire().is_some() => Duration::ZERO,
-            // Every texture is with the host: wait for a release rather than spin.
-            (true, _) => TEXTURE_WAIT,
-            (false, Some(at)) => at.saturating_duration_since(now).min(IDLE),
-            (false, None) => IDLE,
-        };
-        for event in guest.wait(timeout) {
-            match event {
-                GuestEvent::Close => {
-                    // A real app writes its recovery copy here before leaving.
-                    guest.goodbye();
-                    return Ok(());
-                }
-                GuestEvent::Resized => changed = true,
-                GuestEvent::Input { events, focused } => {
-                    offscreen.push_input(events, focused);
-                    changed = true;
-                }
-                GuestEvent::ToolSets(enabled) => {
-                    env.enabled_tool_sets = enabled;
-                    changed = true;
-                }
-                GuestEvent::DrawNext => {
-                    may_draw = true;
-                    requested = false;
-                }
-            }
-        }
-        if repaint_at.is_some_and(|at| Instant::now() >= at) {
-            repaint_at = None;
-            changed = true;
-        }
-        if changed && !may_draw && !requested {
-            guest.request_frame()?;
-            requested = true;
-        }
-        if !(changed && may_draw) {
-            continue;
-        }
-        let Some(index) = guest.acquire() else { continue };
-
-        let started = Instant::now();
-        let delay = offscreen.frame(&mut guest, index, |ui| app.ui(ui, &mut env))?;
-        let took = started.elapsed();
-        frame_rate.frame(&[("frame", took), ("of it waiting for the GPU", guest.last_gpu_wait)]);
-        may_draw = false;
-        // egui asks for its next pass now (an animation) or after a delay (a blinking cursor, a
-        // tooltip); either way the frame is asked of the host when it is due.
-        changed = delay.is_zero();
-        repaint_at = (!changed && delay < Duration::from_secs(3600)).then(|| started + delay);
-
+        let repaint_delay = offscreen.frame(guest, index, |ui| app.ui(ui, &mut env))?;
         if std::mem::take(&mut env.changed) {
             guest.tool_sets_changed(env.enabled_tool_sets.clone())?;
         }
-    }
+        Ok(crate::eframe_guest::Pass { repaint_delay, close: false })
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
