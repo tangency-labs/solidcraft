@@ -10963,3 +10963,117 @@ fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
         assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
     }
 }
+
+/// Regression for #30533: subtracting a box from a body reloaded via `.smb` (`to_smb` /
+/// `from_smb`) must produce the same valid, copyable, measurable solid as subtracting from
+/// the original body, never returning `Ok` with a dangling edge reference.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's section arc angles
+fn cut_after_smb_roundtrip_preserves_valid_topology() {
+    use solidcore::kernel::UpstreamFixes;
+    use solidcore_ops::sweep::loft;
+
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    let side_profile = {
+        let (x, l, t, r) = (-12.0, 7.6, 1.5, 1.1);
+        let arc = |y: f64, start: f64| Curve::Arc {
+            center: [x, y, 0.0],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: r,
+            start,
+            end: start + PI,
+        };
+        vec![
+            line([x, 0.0, -t], [x, l, -t]),
+            line([x, l, -t], [x, l, -r]),
+            arc(l, -PI / 2.0),
+            line([x, l, r], [x, l, t]),
+            line([x, l, t], [x, 0.0, t]),
+            line([x, 0.0, t], [x, 0.0, r]),
+            arc(0.0, PI / 2.0),
+            line([x, 0.0, -r], [x, 0.0, -t]),
+        ]
+    };
+    let section = |xa: f64, xb: f64, y: f64| {
+        let (apex, shoulder, bottom, bev) = (1.48, 1.18, -1.48, 0.15);
+        let (ax, bx) = (xa + bev, xb - bev);
+        let half = (bx - ax) / 2.0;
+        let sag = apex - shoulder;
+        let radius = (half * half + sag * sag) / (2.0 * sag);
+        let cz = apex - radius;
+        let a0 = det::atan2(shoulder - cz, half);
+        vec![
+            Curve::Arc {
+                center: [(ax + bx) / 2.0, y, cz],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius,
+                start: a0,
+                end: PI - a0,
+            },
+            line([ax, y, shoulder], [xa, y, shoulder - bev]),
+            line([xa, y, shoulder - bev], [xa, y, bottom]),
+            line([xa, y, bottom], [xb, y, bottom]),
+            line([xb, y, bottom], [xb, y, shoulder - bev]),
+            line([xb, y, shoulder - bev], [bx, y, shoulder]),
+        ]
+    };
+
+    // Build slab with swept B-spline round ends (without `linear_sweep_arc_is_cylinder`).
+    session::set_thread_fixes(
+        UpstreamFixes::NAMES
+            .iter()
+            .copied()
+            .filter(|&n| n != "linear_sweep_arc_is_cylinder"),
+    )
+    .unwrap();
+    let slab = extrude(
+        &side_profile,
+        [1.0, 0.0, 0.0],
+        24.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let taper = loft(
+        &[section(3.55, 10.07, -1.4), section(3.36, 9.53, 9.0)],
+        1,
+        true,
+    )
+    .unwrap();
+    let body = boolean(slab, taper, BooleanOp::Intersect).unwrap().unwrap();
+
+    all_fixes();
+    let top = || make_box([-13.0, -15.0, 1.02], [26.0, 30.0, 6.0]).unwrap();
+    let orig_cut = boolean(body.copy().unwrap(), top(), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let orig_vol = volume(&orig_cut);
+    assert!(orig_cut.check(CheckLevel::All).unwrap().is_valid());
+
+    for ascii in [false, true] {
+        let reloaded = Body::from_smb(body.to_smb(ascii).unwrap(), ascii).unwrap();
+        let cut = boolean(reloaded, top(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let vol = cut
+            .volume(1e-9)
+            .unwrap_or_else(|e| panic!("ascii={ascii}: volume failed: {e:?}"));
+        assert!(
+            near(vol, orig_vol),
+            "ascii={ascii}: volume {vol} != orig {orig_vol}"
+        );
+        let _ = cut
+            .copy()
+            .unwrap_or_else(|e| panic!("ascii={ascii}: copy failed: {e:?}"));
+        let chk = cut
+            .check(CheckLevel::All)
+            .unwrap_or_else(|e| panic!("ascii={ascii}: check failed: {e:?}"));
+        assert!(chk.is_valid(), "ascii={ascii}: {}", chk.text);
+        let _ = cut
+            .to_record()
+            .unwrap_or_else(|e| panic!("ascii={ascii}: to_record failed: {e:?}"));
+    }
+}

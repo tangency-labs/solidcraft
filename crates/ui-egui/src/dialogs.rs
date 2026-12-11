@@ -1946,6 +1946,23 @@ impl Dialog {
         } else {
             hole_points
         };
+        let sketch_as_profiles = matches!(d.kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. })
+            && d.inputs.first().is_some_and(|i| i.accept & PROFILES != 0);
+        let mut sketch_preselected = false;
+        let preselection: Vec<Sel> = if sketch_as_profiles {
+            preselection
+                .into_iter()
+                .flat_map(|sel| match sel {
+                    Sel::Feature { id } if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) => {
+                        sketch_preselected = true;
+                        sketch_profiles(s, id)
+                    }
+                    sel => vec![sel],
+                })
+                .collect()
+        } else {
+            preselection
+        };
         if matches!(d.kind, Kind::Thread { .. })
             && preselection.iter().filter(|sel| fits(FACES, sel)).take(2).count() > 1
             && let Some(input) = d.inputs.first_mut()
@@ -2148,6 +2165,7 @@ impl Dialog {
         // With nothing pre-selected, a single profile in the sketch being used is taken (#684:
         // not one a feature already builds from).
         if matches!(d.kind, Kind::Extrude { .. } | Kind::Revolve { .. })
+            && !sketch_preselected
             && let Some(inp) = d.inputs.first_mut()
             && inp.items.is_empty()
         {
@@ -3045,14 +3063,10 @@ impl Dialog {
         if self.active != 0
             || !matches!(self.kind, Kind::Extrude { .. } | Kind::Revolve { .. } | Kind::Emboss { .. })
             || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0)
-            || !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }))
         {
             return false;
         }
-        let profiles: Vec<Sel> = crate::open_meshing::session_world(s)
-            .sketch(id)
-            .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
-            .unwrap_or_default();
+        let profiles = sketch_profiles(s, id);
         if profiles.is_empty() {
             return false;
         }
@@ -3871,6 +3885,17 @@ fn outermost_profiles(profiles: &[solidcraft_engine::sketch::Profile]) -> impl I
     };
     let holes: Vec<Vec<String>> = profiles.iter().flat_map(|p| p.hole_curves.iter().map(|h| key(h))).collect();
     (0..profiles.len()).filter(move |&i| profiles.get(i).is_some_and(|p| !holes.contains(&key(&p.outer_curves))))
+}
+
+/// The Profiles picks a whole sketch `id` stands for (`drawn_profiles`); none when it is no sketch.
+fn sketch_profiles(s: &Session, id: u64) -> Vec<Sel> {
+    if !s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. })) {
+        return Vec::new();
+    }
+    crate::open_meshing::session_world(s)
+        .sketch(id)
+        .map(|ss| drawn_profiles(ss).into_iter().map(|index| Sel::Profile { sketch: id, index }).collect())
+        .unwrap_or_default()
 }
 
 /// The profiles of `ss` that make up what was drawn, as `profiles: "all"` takes it (#15521):
@@ -8825,6 +8850,32 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
 
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
 /// bodies were first picked. A picked face stands for its edges. A point is kept once per body (#12453).
+/// An edited bounding solid's margin for each side, as `for_feature` keeps it in the dialog.
+const KEPT_MARGINS: &str = "kept_margins";
+
+/// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
+const KEPT_EDGE_RADII: &str = "kept_edge_radii";
+
+/// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
+/// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
+/// with another type or smooth corners, or with Tangent Chain.
+fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) -> Option<Value> {
+    let kept = d.extra.get(KEPT_EDGE_RADII)?;
+    let constant = d.extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
+    let chain = !lone_edges && d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(true);
+    if !constant || chain || d.extra.contains_key("fit") || d.extra.contains_key("corner") || kept.get("radius")?.as_str() != Some(radius) {
+        return None;
+    }
+    let point = |v: &Value| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?));
+    let kept = kept.get("edges")?.as_array()?;
+    let radii = edges.as_array()?.iter().map(|e| {
+        let at = point(e);
+        let own = kept.iter().find(|k| at.zip(k.get(0).and_then(point)).is_some_and(|(a, b)| a.dist(b) < 1e-9));
+        own.and_then(|k| k.get(1)).cloned().unwrap_or_else(|| json!(radius))
+    });
+    Some(Value::Array(radii.collect()))
+}
+
 fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     let st = crate::open_meshing::session_world(s);
     let mut groups: Vec<(String, Vec<Vec3>)> = Vec::new();
@@ -10033,6 +10084,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 };
                 let mut p = with_single_body(sizes, sels(d, 0));
                 fillet_face_params(s, &mut p, sels(d, 0), None)?;
+                // A face pick stands for edges the command finds itself: no radius per edge then.
+                if p.get("faces").is_none()
+                    && let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
+                {
+                    p["edge_radii"] = radii;
+                }
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
@@ -11397,6 +11454,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
                 continue;
             }
+            if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
+                continue;
+            }
+            if k == KEPT_MARGINS {
+                if v.get("margin") == m.get("margin")
+                    && let Some(sides) = v.get("margins")
+                {
+                    m.insert("margins".into(), sides.clone());
+                }
+                continue;
+            }
             // Keep the primitive section in the dialog while a sketch supplies the profile. The
             // dialog has no end cut control to clear one an edited coil kept.
             if coil_profile && matches!(k.as_str(), "diameter" | "section_size" | "section" | "section_position" | "start_angle" | "end_cut") {
@@ -12240,6 +12308,16 @@ fn world_sel(
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
     faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+}
+
+/// [`face_sel`] for a face a feature saved on `body`: when another body answers at the point (one
+/// touching it there, or lying on it), the face on `body` instead.
+pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option<Sel> {
+    let hit = face_sel(s, p);
+    match body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some()) {
+        Some(own) if !matches!(&hit, Some(Sel::Face { body, .. }) if body == own) => face_sel_on(s, Some(own), p),
+        _ => hit,
+    }
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {
@@ -13112,6 +13190,20 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = edges.iter().enumerate().filter(|(i, _)| !lost.contains(i)).filter_map(|(i, p)| edge_pick(i, p.0)).collect();
                 d.picked_edges = inp.items.clone();
+            }
+            // Radii of their own, one per edge (`edge_radii`, set by a command): kept with the point
+            // of the pick each belongs to, for OK to send them in the picks' order.
+            if let FeatureKind::Fillet { edge_radii, .. } = &f.kind
+                && edge_radii.len() == edges.len()
+                && !edge_radii.is_empty()
+            {
+                let kept = edges.iter().enumerate().zip(edge_radii).filter(|((i, _), _)| !lost.contains(i));
+                let kept = kept.filter_map(|((i, p), r)| match edge_pick(i, p.0)? {
+                    Sel::Edge { point, .. } => Some(json!([pt3(point), r.to_string()])),
+                    _ => None,
+                });
+                d.extra
+                    .insert(KEPT_EDGE_RADII.into(), json!({"radius": shown_expr(radius, ValueKind::Length), "edges": Value::Array(kept.collect())}));
             }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.
@@ -14450,9 +14542,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             crate::dialogs_shaft_spline::reopen(&mut d, s, &f);
             d
         }
-        FeatureKind::BoundingSolid { bodies, contents, .. } => {
+        FeatureKind::BoundingSolid { bodies, contents, margin, margins } => {
             let mut d = start("solid.bounding_solid")?;
             d.kind = Kind::simple_restore(&f.kind)?;
+            // A margin for each side (set by a command), while the Margin field is left alone.
+            if let Some(margins) = margins {
+                let sides: Vec<&str> = margins.iter().map(|m| m.as_ref()).collect();
+                d.extra.insert(KEPT_MARGINS.into(), json!({"margin": shown_expr(margin, ValueKind::Length), "margins": sides}));
+            }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
             }
