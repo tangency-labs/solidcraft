@@ -684,6 +684,128 @@ pub struct TimelineDependentsResult {
     pub param_warnings: Vec<String>,
 }
 
+/// The most levels `timeline.relations` goes up or down.
+pub const MAX_RELATION_DEPTH: u32 = 1000;
+
+/// A feature's parents (what it is built on) and children (what is built on it), read from the
+/// design without building it. Nothing is changed.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields, transform = feature_required)]
+pub struct TimelineRelationsParams {
+    // Optional in the type and required in the schema (`feature_required`).
+    /// The feature in the centre, by id or name.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "FeatureRef")]
+    pub feature: Option<FeatureRef>,
+    /// How many levels of parents (default 1).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
+    pub parents: Option<u32>,
+    /// How many levels of children (default 1).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 1000))]
+    pub children: Option<u32>,
+    /// Also follow order rules that are no reference (a join with no bodies given after what made
+    /// the bodies it may join, a lip after its shell). Default false.
+    #[serde(default)]
+    pub order: bool,
+}
+
+/// Why a feature is a parent of another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKindName {
+    /// The child is built from the sketch.
+    Sketch,
+    /// The child picks a face the parent made.
+    Face,
+    /// The child picks an edge the parent made.
+    Edge,
+    /// The child is built on the construction plane, axis or point.
+    Construction,
+    /// The child names the parent itself (a patterned or mirrored feature).
+    Feature,
+    /// The child works on a body the parent made or last changed.
+    Body,
+    /// The child is a sketch that projects geometry of the parent.
+    Projection,
+    /// No reference: the child must stay after the parent.
+    Order,
+}
+
+impl From<solidcraft_doc::relations::RelationKind> for RelationKindName {
+    fn from(k: solidcraft_doc::relations::RelationKind) -> Self {
+        use solidcraft_doc::relations::RelationKind as K;
+        match k {
+            K::Sketch => Self::Sketch,
+            K::Face => Self::Face,
+            K::Edge => Self::Edge,
+            K::Construction => Self::Construction,
+            K::Feature => Self::Feature,
+            K::Body => Self::Body,
+            K::Projection => Self::Projection,
+            K::Order => Self::Order,
+        }
+    }
+}
+
+/// A feature in a `timeline.relations` answer.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RelationNode {
+    pub id: u64,
+    pub name: String,
+    /// Its kind, as `timeline.inspect` names it (`extrude`, `sketch`, `construction_plane`…).
+    pub kind: String,
+    /// Its kind for people (`Extrude`, `Sketch`…).
+    pub type_name: String,
+    /// The component it belongs to (0 for the design itself).
+    pub component: u64,
+    /// Levels from the centre: negative for parents, 0 for the centre, positive for children.
+    pub level: i64,
+    pub suppressed: bool,
+    /// After the history marker, so not built now.
+    pub rolled_back: bool,
+    /// Why it failed when the design was last built.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// An origin plane, axis or point (`XY`, `X`, `O`) that features in the answer are built on.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RelationOrigin {
+    pub name: String,
+    /// Levels from the centre: always negative (a parent).
+    pub level: i64,
+    /// The features in the answer built on it, by id.
+    pub children: Vec<u64>,
+}
+
+/// One parent-to-child link between two features in the answer.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RelationEdge {
+    pub parent: u64,
+    pub child: u64,
+    /// Why, in a fixed order.
+    pub kinds: Vec<RelationKindName>,
+}
+
+/// What `timeline.relations` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineRelationsResult {
+    /// The feature in the centre, by id.
+    pub centre: u64,
+    /// The centre and its parents and children, in timeline order.
+    pub nodes: Vec<RelationNode>,
+    /// The origin planes, axes and point the centre and its parents are built on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<RelationOrigin>,
+    /// Every link between two features in `nodes`.
+    pub edges: Vec<RelationEdge>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Suppress features (and the joints of the folders given), or bring them back, as one undo
 /// step. A suppressed feature is skipped when the design is built. Give at least one of
 /// `feature`, `features` and `groups`.
