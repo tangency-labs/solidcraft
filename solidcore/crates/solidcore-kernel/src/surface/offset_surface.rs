@@ -2107,9 +2107,10 @@ impl OffsetSurface {
 
         // A simple evaluation on a collapsed boundary of the base (a pole) takes the limit
         // from inside the domain (#13610). The collapsed side is read from the base's
-        // derivatives, not the record, since the record can name the other side at a
-        // corner. Orders past MAX_DERIVATIVE, or a point where both or neither side
-        // qualifies, keep the path below.
+        // derivatives and must be in the base's own record, as for main's limit above:
+        // the offset's record is not refreshed by `reverse` or `swap_uv`. Orders past
+        // MAX_DERIVATIVE, or a point where both or neither side qualifies, keep the path
+        // below.
         let mut on = 0;
         if domain.x_length() > 0.0 {
             let u_tol = 10.0 * EFF_ZERO * (1.0 + domain.x_length());
@@ -2121,7 +2122,7 @@ impl OffsetSurface {
         }
         if do_eval_simple
             && !use_ext
-            && self.singularities & on != 0
+            && on != 0
             && hod + 2 <= crate::nurbs::math::MAX_DERIVATIVE
             && bu.cross(bv).length() < tol
         {
@@ -2131,19 +2132,28 @@ impl OffsetSurface {
                 constant_along_v &= d(0, order)?.length() < tol;
                 constant_along_u &= d(order, 0)?.length() < tol;
             }
-            let u_side_sign = match on & (SS_UMIN | SS_UMAX) {
-                SS_UMIN if constant_along_v => Some(1.0),
-                SS_UMAX if constant_along_v => Some(-1.0),
+            let u_side = match on & (SS_UMIN | SS_UMAX) {
+                SS_UMIN if constant_along_v => Some((SS_UMIN, 1.0)),
+                SS_UMAX if constant_along_v => Some((SS_UMAX, -1.0)),
                 _ => None,
             };
-            let v_side_sign = match on & (SS_VMIN | SS_VMAX) {
-                SS_VMIN if constant_along_u => Some(1.0),
-                SS_VMAX if constant_along_u => Some(-1.0),
+            let v_side = match on & (SS_VMIN | SS_VMAX) {
+                SS_VMIN if constant_along_u => Some((SS_VMIN, 1.0)),
+                SS_VMAX if constant_along_u => Some((SS_VMAX, -1.0)),
                 _ => None,
             };
-            let across = match (u_side_sign, v_side_sign) {
-                (Some(sign), None) => Some((true, sign)),
-                (None, Some(sign)) => Some((false, sign)),
+            let across = match (u_side, v_side) {
+                (Some((bit, sign)), None) => Some((bit, (true, sign))),
+                (None, Some((bit, sign))) => Some((bit, (false, sign))),
+                _ => None,
+            };
+            let across = match across {
+                Some((bit, across))
+                    if ignored(base_singularities(k, surface))?
+                        .is_some_and(|s| s & bit != 0) =>
+                {
+                    Some(across)
+                }
                 _ => None,
             };
             if let Some(across) = across {
