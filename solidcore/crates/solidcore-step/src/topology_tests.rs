@@ -1122,7 +1122,13 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
     // their ratios overflow.
     let apart = |i: usize, j: usize| match i {
         0 => 1e-310,
-        8 => if j.is_multiple_of(2) { 5e8 } else { 8e8 },
+        8 => {
+            if j.is_multiple_of(2) {
+                5e8
+            } else {
+                8e8
+            }
+        }
         _ => weight(i) * weight(j),
     };
     let r = read_solids(&solid_weighted(&[south], &apart));
