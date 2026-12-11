@@ -293,10 +293,11 @@ pub struct ManifoldKernelAdapter<'a> {
     /// When set, constrain `find_region_of_other_face_with_void` to mated-edge regions and
     /// the operation's kept void/solid side (used on radial-sector recovery paths).
     pub(crate) constrain_mated_regions: bool,
-    /// Set by a difference: a region that cannot take a copied face is looked for again among
-    /// those the face's mated edges share. A union and an intersection leave the failure to the
-    /// radial-sector recovery of their callers.
-    pub(crate) recheck_difference_regions: bool,
+    /// Set by a difference or intersection: a region that cannot take a copied face, or
+    /// that lies on the wrong void/solid side of the operation, is looked for again among
+    /// those the face's mated edges share. A union leaves the failure to the radial-sector
+    /// recovery of its callers.
+    pub(crate) recheck_mated_regions: bool,
     intersector: TopologyIntersector<H>,
     curves: Vec<crate::curve::curve::Curve>,
     extra_curves: Vec<crate::curve::curve::Curve>,
@@ -415,8 +416,8 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             &mut other.constrain_mated_regions,
         );
         std::mem::swap(
-            &mut self.recheck_difference_regions,
-            &mut other.recheck_difference_regions,
+            &mut self.recheck_mated_regions,
+            &mut other.recheck_mated_regions,
         );
         std::mem::swap(&mut self.intersector, &mut other.intersector);
         std::mem::swap(&mut self.curves, &mut other.curves);
@@ -432,7 +433,7 @@ impl<'keys> ManifoldKernelAdapter<'keys> {
             records: crate::topology::topology::NotifyRecords::new(),
             topology_deleted: false,
             constrain_mated_regions: false,
-            recheck_difference_regions: false,
+            recheck_mated_regions: false,
             keys,
             body_ids: match keys {
                 NotificationKeys::Namespace(n) => {
@@ -1580,14 +1581,19 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             let Some(region) = found else {
                 return Ok(None);
             };
-            if !self.recheck_difference_regions
-                || !p1::region_cannot_take_face(
-                    primary,
-                    other,
-                    faceuse,
-                    &self.merge.intersector,
-                    region,
-                )?
+            let wrong_void = match required_void {
+                Some(want) => (primary.region(region)?.is_void() != 0) != want,
+                None => false,
+            };
+            if !self.recheck_mated_regions
+                || (!wrong_void
+                    && !p1::region_cannot_take_face(
+                        primary,
+                        other,
+                        faceuse,
+                        &self.merge.intersector,
+                        region,
+                    )?)
             {
                 return Ok(found);
             }
