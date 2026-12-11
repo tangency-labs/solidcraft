@@ -47,7 +47,7 @@ use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
 use crate::surface::side::BoxSide;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu1, p3 as eu3};
@@ -64,8 +64,7 @@ fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
 }
 
 /// A tangent end's rail can cross a natural boundary beyond the seam's trim.
-/// Continue parallel to that boundary, on which the rib starts. Continue in
-/// both directions because the corners on this face share its extended surface.
+/// Continue parallel to that boundary, on which the rib starts.
 fn tangent_end_extension_sides(
     k: &Kernel,
     target: &Brep,
@@ -115,6 +114,52 @@ fn tangent_end_extension_sides(
         }
         _ => Ok(&BoxSide::ALL),
     }
+}
+
+/// A sharp planar cap at the band's other end provides its own end surface.
+/// Both side edges must lead directly to that plane at a three-face vertex.
+fn opposite_end_has_own_plane(
+    k: &Kernel,
+    target: &mut Brep,
+    filleted: EdgeuseId,
+    vertex: VertexId,
+    angle: f64,
+) -> Result<bool> {
+    let Some(edge) = eu1::edge(target, filleted)? else {
+        return Ok(false);
+    };
+    let far = match edge::start_end_vertices(target, edge)? {
+        (Some(a), Some(b)) if a == vertex && b != vertex => b,
+        (Some(a), Some(b)) if b == vertex && a != vertex => a,
+        _ => return Ok(false),
+    };
+    let Some(across) = eu1::radial(target, filleted)? else {
+        return Ok(false);
+    };
+    let (Some(a), Some(b)) = (
+        eu1::corner_mate_edgeuse(target, filleted, Some(far))?,
+        eu1::corner_mate_edgeuse(target, across, Some(far))?,
+    ) else {
+        return Ok(false);
+    };
+    let Some(cap) = face_by_two_edgeuses(target, eu1::radial(target, a)?, eu1::radial(target, b)?)?
+    else {
+        return Ok(false);
+    };
+    if eu1::face(target, filleted)? == Some(cap)
+        || eu1::face(target, across)? == Some(cap)
+        || !target
+            .face(cap)?
+            .surface
+            .as_ref()
+            .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)))
+    {
+        return Ok(false);
+    }
+    Ok(
+        !super::check_tangential_edgeuse_at_vertex(k, target, a, far, angle)?
+            && !super::check_tangential_edgeuse_at_vertex(k, target, b, far, angle)?,
+    )
 }
 
 /// Whether the surface of `side`'s face holds the whole edge of `other` within `tol_3d`
@@ -1692,10 +1737,18 @@ impl FilletCorner {
                     if tangent_end
                         && tangent_side[0] != tangent_side[1]
                         && !has_turned_back
+                        && !self.roll_over
                         && seam.is_none()
+                        && total == 3
+                        && pseudo.geoms().len() == 1
                         && matches!(solver, SolverObject::ConstantRadius(_)) =>
                 {
-                    tangent_end_extension_sides(k, target, surface, face, edge)?
+                    let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
+                    if opposite_end_has_own_plane(k, target, filleted, vertex, angle)? {
+                        tangent_end_extension_sides(k, target, surface, face, edge)?
+                    } else {
+                        &BoxSide::ALL
+                    }
                 }
                 _ => &BoxSide::ALL,
             };
