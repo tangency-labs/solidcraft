@@ -990,6 +990,7 @@ pub(crate) fn poles_at(
 ) -> Result<Vec<(FaceId, u32)>> {
     use crate::geom::extent2d::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
     let near_miss =
         (1000.0 * crate::math::EFF_ZERO).max(crate::math::EFF_ZERO * (1.0 + point.max_dimension()));
     let mut poles = Vec::new();
@@ -997,6 +998,14 @@ pub(crate) fn poles_at(
         let Some(surface) = b.face(f)?.surface.as_ref() else {
             continue;
         };
+        // Fast path: surfaces that cannot have a singular pole side skip `get_singularities`,
+        // `natural_uv_domain_with_nurb`, and `is_closed`.
+        match surface.kind() {
+            SurfaceKind::Plane(_) | SurfaceKind::SurfOfExtrusion(_) => continue,
+            SurfaceKind::Cone(c) if c.cylinder => continue,
+            SurfaceKind::Torus(t) if t.minor_radius < t.major_radius => continue,
+            _ => {}
+        }
         let sing = match surface.get_singularities(k, true, false) {
             Ok(r) => r,
             Err(e) if !e.is_unported_or_cancelled() => continue,
@@ -1008,11 +1017,7 @@ pub(crate) fn poles_at(
         let Some(pole_pts) = sing.pole_points else {
             continue;
         };
-        let dom = match surface.natural_uv_domain_with_nurb(k) {
-            Ok(d) => d,
-            Err(e) if !e.is_unported_or_cancelled() => continue,
-            Err(e) => return Err(e),
-        };
+        let mut dom = None;
         for (bit, pole_pt, seam_dir) in [
             (SS_UMIN, pole_pts[0], SurfParamType::V),
             (SS_VMIN, pole_pts[1], SurfParamType::U),
@@ -1023,7 +1028,18 @@ pub(crate) fn poles_at(
             if (sing.singular & bit) == 0 || d >= near_miss || d.is_nan() {
                 continue;
             }
-            let closed = match surface.is_closed(k, &dom, seam_dir, None, false) {
+            let domain = match dom {
+                Some(existing) => existing,
+                None => match surface.natural_uv_domain_with_nurb(k) {
+                    Ok(d) => {
+                        dom = Some(d);
+                        d
+                    }
+                    Err(e) if !e.is_unported_or_cancelled() => break,
+                    Err(e) => return Err(e),
+                },
+            };
+            let closed = match surface.is_closed(k, &domain, seam_dir, None, false) {
                 Ok((c, _)) => c,
                 Err(e) if !e.is_unported_or_cancelled() => false,
                 Err(e) => return Err(e),

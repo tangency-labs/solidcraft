@@ -1231,21 +1231,20 @@ fn uv_curve_with_end_point(
                 if crate::geom::geom_utility::p1::is_dog_leg(p1, p2, p3, p4, 35.0, 45.0) {
                     // On a V-pole (`SS_VMIN`/`SS_VMAX`), U is the degenerate coordinate;
                     // on a U-pole (`SS_UMIN`/`SS_UMAX`), V is the degenerate coordinate.
-                    let vary_u = bit == SS_VMIN || bit == SS_VMAX;
-                    let (end_i, adj_i, end_c, adj_c, inner_c, far_c) = if at_end {
-                        (base + 3, base + 2, c3, c2, c1, c0)
+                    let direction = if bit == SS_VMIN || bit == SS_VMAX {
+                        crate::nurbs::b_spline_surface::p1::SurfParamType::U
                     } else {
-                        (base, base + 1, c0, c1, c2, c3)
+                        crate::nurbs::b_spline_surface::p1::SurfParamType::V
                     };
-                    let new_end = if vary_u {
-                        Point2::new(far_c.x, end_c.y)
+                    let [s0, s1, s2, s3] = crate::intersect::surface_drop_lib::p2::straighten_pole(
+                        [p1, p2, p3, p4],
+                        !at_end,
+                        direction,
+                    );
+                    let (end_i, adj_i, new_end, new_adj) = if at_end {
+                        (base + 3, base + 2, s3, s2)
                     } else {
-                        Point2::new(end_c.x, far_c.y)
-                    };
-                    let new_adj = if vary_u {
-                        Point2::new(inner_c.x, adj_c.y)
-                    } else {
-                        Point2::new(adj_c.x, inner_c.y)
+                        (base, base + 1, s0, s1)
                     };
                     if dom.contains_point(new_end, 0.0) && dom.contains_point(new_adj, 0.0) {
                         let mut cand_pts = pts.clone();
