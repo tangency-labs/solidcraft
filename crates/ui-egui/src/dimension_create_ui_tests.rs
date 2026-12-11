@@ -1573,6 +1573,36 @@ fn moving_the_text_of_a_dimension_between_circles_picks_horizontal_vertical_or_a
     }
 }
 
+/// Along x or y, a click picks a circle's edge by which side of its centre it is on: right of
+/// it the rightmost point, left of it the leftmost. Circles of radii 5 and 3 at (0, 0) and
+/// (4, 20), both clicked on their right side, the text pulled up past the second: the
+/// horizontal distance between their right edges, 7 − 5 = 2 (the second's far edge along x).
+/// Judged by the half that faces the other circle, both clicks would be near edges, which along
+/// x overlap; the dimension would then stay aligned.
+#[test]
+fn along_x_a_click_right_of_a_circles_centre_picks_its_rightmost_point() {
+    use solidcraft_engine::sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let circles = [("sketch.circle.center", json!({"center":[0,0],"radius":5})), ("sketch.circle.center", json!({"center":[4,20],"radius":3}))];
+    let mut h = sketch_with(&circles, [4., 14.]);
+    h.app.cam.distance = 120.0;
+    h.settle();
+    let dims = dimension_count(&h);
+    for p in [[5., 0.], [7., 20.]] {
+        h.step(&json!({"click":{"world":[p[0],p[1],0]}})).unwrap();
+    }
+    assert_live(&h);
+    h.step(&json!({"move":{"world":[6,32,0]}})).unwrap();
+    h.settle();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let new = added(&h, dims);
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(
+        matches!(new[0].kind, K::CircleCircleDistance { value, circles: TwoCircles::FarB, axis: A::Horizontal, .. } if (value - 2.0).abs() < 1e-5),
+        "{:?}",
+        new[0].kind
+    );
+}
+
 #[test]
 fn a_click_that_only_places_the_text_keeps_the_far_edges() {
     use solidcraft_engine::sketch::{ConstraintKind as K, TwoCircles};

@@ -478,3 +478,21 @@ fn a_far_edge_inside_the_other_circles_reach_along_an_axis_stays_aligned() {
     assert!((r["measured"].as_f64().unwrap() - (cad_geom::det::hypot(2.0, 30.0) - 10.0 + 1.0)).abs() < 1e-5, "{r}");
     assert!(matches!(last(&s), K::CircleCircleDistance { axis: A::Aligned, .. }), "{:?}", last(&s));
 }
+
+/// Near edges that overlap along the axis: circles of radii 5 and 3 at (0, 0) and (4, 20) lie
+/// apart, but along x they cross. Text pulled up past them keeps the gap between them, aligned
+/// (20.396 − 8); an explicit horizontal measures how far they overlap along x, 5 + 3 − 4 = 4.
+#[test]
+fn near_edges_that_overlap_along_an_axis_stay_aligned_unless_asked() {
+    use solidcraft_sketch::{ConstraintKind as K, LinearAxis as A, TwoCircles};
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    add_circle(&mut s, [0.0, 0.0], 5.0, true);
+    add_circle(&mut s, [4.0, 20.0], 3.0, false);
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "text_at": [6, 32], "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - (cad_geom::det::hypot(4.0, 20.0) - 8.0)).abs() < 1e-5, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Apart, axis: A::Aligned, .. }), "{:?}", last(&s));
+    let r = run(&mut s, "sketch.dimension", json!({"entities": ["c1", "c2"], "type": "horizontal", "driven": true}));
+    assert!((r["measured"].as_f64().unwrap() - 4.0).abs() < 1e-5, "{r}");
+    assert!(matches!(last(&s), K::CircleCircleDistance { circles: TwoCircles::Crossing, axis: A::Horizontal, .. }), "{:?}", last(&s));
+}

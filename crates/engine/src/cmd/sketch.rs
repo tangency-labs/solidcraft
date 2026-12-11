@@ -5708,8 +5708,12 @@ fn dimension_result(s: &mut Session, p: &Value) -> Result<DimensionResult> {
                         let aligned = ConstraintKind::CircleCircleDistance { a, b, value: 0.0, circles, axis: LinearAxis::Aligned };
                         let axis = solidcraft_sketch::circles_axis(sk, &aligned, t);
                         // Where the circles lie one inside the other along that axis, a far edge
-                        // stays aligned rather than refuse the place.
-                        if far_taken && inside(apart(axis)) { LinearAxis::Aligned } else { axis }
+                        // stays aligned rather than refuse the place; near edges stay aligned where
+                        // along that axis they would cross or nest, so the gap picked keeps its
+                        // meaning. An explicit horizontal or vertical measures that overlap.
+                        let changes = |axis: LinearAxis| TwoCircles::of(apart(axis), ra, rb) != TwoCircles::of(apart(LinearAxis::Aligned), ra, rb);
+                        let near_changes = !far_taken && !slot_caps(sk, a, b) && changes(axis);
+                        if (far_taken && inside(apart(axis))) || near_changes { LinearAxis::Aligned } else { axis }
                     }
                     _ => LinearAxis::Aligned,
                 };

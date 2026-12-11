@@ -127,6 +127,20 @@ pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
     }
 }
 
+/// [`picked_far_side`] for a dimension that measures along `axis`. Along x or y between two
+/// circles or arcs, the edge measured is the leftmost or rightmost point (the lowest or the
+/// highest), so the click picks it by which side of the centre it lies on along the axis: the
+/// side away from the other circle is the far edge. Where that side cannot be told, and for
+/// an aligned dimension or any other pair, it is [`picked_far_side`].
+pub fn picked_far_side_along(sk: &Sketch, c: usize, other: usize, at: Vec2, axis: LinearAxis) -> bool {
+    let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    let along = match (axis.dir(), sk.center(c), sk.center(other)) {
+        (Some(dir), Some(centre), Some(o)) if c != other && round(c) && round(other) => cad_geom::sketch::far_side_along(centre, o, at, dir),
+        _ => None,
+    };
+    along.unwrap_or_else(|| picked_far_side(sk, c, other, at))
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;

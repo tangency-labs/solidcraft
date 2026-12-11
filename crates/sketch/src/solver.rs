@@ -1702,6 +1702,21 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
             let axis = Vec2::new(0.0, 1.0);
             Some(point(*q, axis) - point(*p, axis))
         }
+        // Two circles measured along x or y: where their centres line up across the axis, open
+        // towards the second centre being past the first along it, as for two points.
+        Block::User(_, ConstraintKind::CircleCircleDistance { a, b, value, circles, axis }) => {
+            let dir = axis.dir()?;
+            let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
+                Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) => Some(*centre),
+                _ => None,
+            };
+            let (p, q) = (centre(*a)?, centre(*b)?);
+            let apart = circles.centres_apart(*value, s.round(*a).1, s.round(*b).1);
+            if apart <= TOL || cad_geom::sketch::apart_along(s.p(p), s.p(q), Some(dir)).0 > TOL {
+                return None;
+            }
+            Some(point(q, dir) - point(p, dir))
+        }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);
             let signed = line_dist(s.p(*p), a, b);

@@ -445,6 +445,34 @@ fn a_horizontal_gap_between_circles_moves_one_along_x_and_keeps_its_side() {
     assert_eq!(back, sk.constraints[k].kind);
 }
 
+/// A dimension along x between two circles whose centres line up across it still moves them:
+/// the solver opens the centres along x, as for two points. Radii 5 and 3, the first fixed at
+/// (0, 0), the second 12 above it: along x the second lies within the first, 5 − 3 − 0 = 2 from
+/// its edge; a value of 1 moves the second centre 1 along x. Started 0.5 along x, it keeps that
+/// side.
+#[test]
+fn a_dimension_along_x_opens_circles_whose_centres_line_up() {
+    for (start, moved) in [(0.0, None), (0.5, Some(1.0))] {
+        let mut sk = Sketch::new();
+        let (a, ca) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+        let (b, cb) = circle(&mut sk, v(start, 12.0), 3.0, false);
+        sk.add_constraint(ConstraintKind::DistanceY { p: ca, q: cb, value: 12.0 }, None).unwrap();
+        let k = sk.constraints.len();
+        let kind = ConstraintKind::CircleCircleDistance { a, b, value: 2.0 - start, circles: TwoCircles::Nested, axis: LinearAxis::Horizontal };
+        sk.add_constraint(kind, None).unwrap();
+        assert!(solve(&mut sk).ok());
+        sk.constraints[k].kind.set_value(1.0);
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 0, "{start}: {rep:?}");
+        let x = sk.points[cb].pos.x;
+        match moved {
+            Some(want) => assert!((x - want).abs() < 1e-7, "{start}: {:?}", sk.points[cb].pos),
+            None => assert!((x.abs() - 1.0).abs() < 1e-7, "{start}: {:?}", sk.points[cb].pos),
+        }
+        assert!((sk.points[cb].pos.y - 12.0).abs() < 1e-7);
+    }
+}
+
 /// The text of a dimension between two circles chooses its axis as for two points, with the
 /// circles' reach along the line through their centres (the centres and the measured edges)
 /// for the points: across from it aligned, pulled past an end up or down horizontal, sideways

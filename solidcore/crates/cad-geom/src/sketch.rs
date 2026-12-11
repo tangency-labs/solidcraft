@@ -592,6 +592,22 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// For a dimension along `dir` (a unit axis) between a circle centred at `centre` and another
+/// centred at `other`: whether a click at `at` on the first picks its far edge along the axis,
+/// the extreme point on the side of its centre away from the other one (the leftmost or the
+/// rightmost, the lowest or the highest). `None` when the side cannot be told: the centres, or
+/// the click and the centre, line up across the axis within round-off.
+pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<bool> {
+    let toward = crate::vec_geom::Vec2Geom::dot(other - centre, dir);
+    let click = crate::vec_geom::Vec2Geom::dot(at - centre, dir);
+    let roundoff = 8.0 * f64::EPSILON * (len2d(centre) + len2d(other) + len2d(at));
+    let tiny = 1e-9 + roundoff;
+    if !(toward.is_finite() && click.is_finite()) || toward.abs() <= tiny || click.abs() <= tiny {
+        return None;
+    }
+    Some((toward < 0.0) != (click < 0.0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -689,6 +705,41 @@ mod tests {
 
     /// Along x, of (3, 0), (-2, 5), (7, 1) and (-2, -4) the first farthest back is (-2, 5) and
     /// the farthest forward (7, 1); no points have no reach.
+    #[test]
+    fn the_side_of_a_click_along_an_axis_picks_the_far_edge() {
+        // A circle at (0, 0), the other at (4, 20): along x the other lies to the right, so a
+        // click right of the centre is the near (rightmost) edge, left of it the far one.
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(4.0, 20.0));
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(5.0, 0.0), Vec2::X),
+            Some(false)
+        );
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(-5.0, 0.0), Vec2::X),
+            Some(true)
+        );
+        // Seen from the other circle, the first lies to the left: its rightmost point is far.
+        assert_eq!(
+            far_side_along(b, a, Vec2::new(7.0, 20.0), Vec2::X),
+            Some(true)
+        );
+        assert_eq!(
+            far_side_along(b, a, Vec2::new(1.0, 20.0), Vec2::X),
+            Some(false)
+        );
+        // Along y the other lies above.
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(0.0, -5.0), Vec2::Y),
+            Some(true)
+        );
+        // Centres one above the other, or a click straight above the centre: no side along x.
+        assert_eq!(
+            far_side_along(a, Vec2::new(0.0, 20.0), Vec2::new(5.0, 0.0), Vec2::X),
+            None
+        );
+        assert_eq!(far_side_along(a, b, Vec2::new(0.0, 5.0), Vec2::X), None);
+    }
+
     #[test]
     fn the_reach_of_points_along_a_direction() {
         let points = [
