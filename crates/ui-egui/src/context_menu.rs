@@ -1134,8 +1134,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         one(act("ui.rename", "Rename", "rename").key("F2").with(json!({"feature":id})).on(exists)),
     ];
     if is_construction {
-        let name = feature.map_or("", |f| f.name.as_str());
-        items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [name], "show": !visible })));
+        items.push(act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })));
     }
     items.extend([
         suppress.on(exists),
@@ -1829,7 +1828,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
         act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": [{"type": "feature", "id": id}] })),
         act("ui.rename", "Rename", "rename").key("F2").with(json!({ "feature": id })),
         Item::sep(),
-        act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [f.name], "show": !visible })),
+        act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [id], "show": !visible })),
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
@@ -3216,6 +3215,11 @@ pub fn toggle_visibility(app: &mut SolveApp) {
             _ => None,
         })
         .collect();
+    // A construction item goes by its feature id: its name may also be a body's (#28152).
+    let origin_item = |name: &String| match app.session.doc.features.iter().find(|f| f.kind.is_construction() && f.name == *name) {
+        Some(f) => json!(f.id),
+        None => json!(name),
+    };
     let canvases = app.tree.picked_canvases.clone();
     let joints = app.tree.picked_joints.clone();
     let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))
@@ -3227,7 +3231,7 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     // One command for the picked bodies, construction items and sketches: the same step the
     // menus run, so hiding from the viewport (V) is undone like any other hide (#2219).
     let mut items: Vec<Value> = bodies.iter().map(|b| json!(b)).collect();
-    items.extend(origin.iter().map(|o| json!(o)));
+    items.extend(origin.iter().map(origin_item));
     items.extend(sketches.iter().map(|s| json!(s)));
     if !items.is_empty() {
         let _ = app.run("browser.visibility", json!({ "items": items, "visible": !hide }));
@@ -4093,6 +4097,26 @@ fn workspace_rows(list: Vec<Item>) -> Vec<Item> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    /// #28152: Show/Hide on a construction row changes only the plane when a body has its name,
+    /// from the plane's own menu and from its Features row menu.
+    #[test]
+    fn show_hide_on_a_plane_sharing_a_bodys_name_changes_only_the_plane() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Top Plate"})).unwrap();
+        let plane = h.app.run("construct.plane.offset", json!({"base": {"face": [5, 5, 10]}, "offset": 2, "name": "Top Plate"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        for menu in [plane_items(&h.app, plane), feature_items(&h.app, plane)] {
+            let item = menu.into_iter().find(|i| i.id == "ui.originPart").expect("a Show/Hide item");
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert_eq!(h.app.session.visibility.hidden_origin, ["Top Plate"]);
+            assert!(h.app.session.body_visible("Top Plate"), "the body stays shown");
+            let item = plane_items(&h.app, plane).into_iter().find(|i| i.id == "ui.originPart").unwrap();
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            assert!(h.app.session.visibility.hidden_origin.is_empty());
+        }
+    }
 
     #[test]
     fn view_family_handles_its_menu_items() {
