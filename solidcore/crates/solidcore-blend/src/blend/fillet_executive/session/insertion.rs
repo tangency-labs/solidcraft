@@ -127,14 +127,27 @@ pub fn edge_attribute_users(
     let serial = intermediate
         .notify_serial()
         .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
-    // (not upstream, #6478) each edge's key read once, then each user looked up: upstream
-    // walked the edges for every user, and the insertion asks for the users at every rail and
-    // side edge, so a face with hundreds of filleted edges took seconds. Keys are unique to their
-    // edge, so the first edge of a key is its only one, and the users keep their order.
+    users_among(
+        attributes,
+        attribute,
+        intermediate.edges().iter().map(|(edge, _)| edge),
+        serial,
+    )
+}
+
+/// [`edge_attribute_users`] over `edges`, the intermediate body's (not upstream, #6478): each
+/// edge's key read once, then each user looked up. Upstream walked the edges for every user, and
+/// the insertion asks for the users at every rail and side edge, so a face with hundreds of
+/// filleted edges took seconds. Keys are unique to their edge, so the first edge of a key is its
+/// only one, and the users keep their order.
+fn users_among(
+    attributes: &AttributeStore,
+    attribute: AttributeHandle,
+    edges: impl Iterator<Item = EdgeId>,
+    serial: u64,
+) -> Result<Vec<EdgeId>> {
     let mut by_key = std::collections::BTreeMap::new();
-    for (edge, _) in intermediate.edges().iter() {
-        #[cfg(test)]
-        SCANNED.with(|n| n.set(n.get() + 1));
+    for edge in edges {
         by_key
             .entry(crate::topology::brep::p3::topology_ref(serial, EntityRef::Edge(edge)).key)
             .or_insert(edge);
@@ -144,12 +157,6 @@ pub fn edge_attribute_users(
         .iter()
         .filter_map(|user| by_key.get(user).copied())
         .collect())
-}
-
-#[cfg(test)]
-thread_local! {
-    /// How many edges [`edge_attribute_users`] read on this thread: its work.
-    static SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// One actual face marker, owned by `with_face_marker` until its scope ends.
@@ -635,17 +642,19 @@ mod tests {
                 .add_attribute(user, state.edge_attribute)
                 .unwrap();
         }
-        SCANNED.with(|n| n.set(0));
         let users =
             edge_attribute_users(state.attributes, state.edge_attribute, state.intermediate)
                 .unwrap();
         assert_eq!(users, vec![edges[4], edges[1], edges[0]]);
-        // the walk per user read 5 + 2 + 6 + 1 = 14 edges
-        assert_eq!(
-            SCANNED.with(std::cell::Cell::get),
-            edges.len(),
-            "each edge read once"
-        );
+        // the same edges, counted as they are read: the walk per user read 5 + 2 + 6 + 1 = 14
+        let read = std::cell::Cell::new(0);
+        let counted = state.intermediate.edges().iter().map(|(edge, _)| {
+            read.set(read.get() + 1);
+            edge
+        });
+        let again = users_among(state.attributes, state.edge_attribute, counted, serial).unwrap();
+        assert_eq!(again, users);
+        assert_eq!(read.get(), edges.len(), "each edge read once");
     }
 
     #[test]
