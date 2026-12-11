@@ -9205,3 +9205,42 @@ fn a_pattern_of_a_first_placement_with_a_turned_component_active_copies_along_th
         }
     }
 }
+
+/// Refs #3473: replay the reported 16-instance Grip flute crash, including its expressions.
+#[test]
+fn sixteen_external_grip_flutes_complete_with_the_expected_volume() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.change", json!({"name": "lid_outer_radius", "expression": 20, "unit": "mm"}));
+    run(&mut s, "parameters.change", json!({"name": "lid_bottom", "expression": 0, "unit": "mm"}));
+    run(&mut s, "parameters.change", json!({"name": "lid_height", "expression": 10, "unit": "mm"}));
+    run(&mut s, "solid.cylinder", json!({"radius": "lid_outer_radius", "height": "lid_height", "base": [0, 0, "lid_bottom"], "body_name": "LID"}));
+    run(
+        &mut s,
+        "parameters.change",
+        json!({"comment": "Radius of shallow external grip flutes", "expression": 2.4, "name": "grip_radius", "unit": "mm"}),
+    );
+    run(
+        &mut s,
+        "parameters.change",
+        json!({"comment": "Flute depth leaves at least 1.6 mm backing at channels", "expression": 0.8, "name": "grip_depth", "unit": "mm"}),
+    );
+    run(&mut s, "parameters.change", json!({"comment": "External grip flute count", "expression": 16, "name": "grip_count", "unit": ""}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": ["lid_outer_radius + grip_radius - grip_depth", 0, "lid_bottom - 1 mm"], "height": "lid_height + 2 mm", "name": "Grip flute", "operation": "cut", "radius": "grip_radius", "targets": ["LID"]}),
+    );
+    run(&mut s, "solid.pattern.circular", json!({"angle": 360, "axis": "Z", "count": "grip_count", "features": ["Grip flute"]}));
+
+    // The 16 flutes do not overlap. In plan each removes the lens between circles
+    // R=20 and r=2.4 with centres d=21.6 apart, through the lid's height h=10.
+    // Lens area = R² acos((d²+R²-r²)/(2dR)) + r² acos((d²+r²-R²)/(2dr))
+    //             - sqrt((-d+R+r)(d+R-r)(d-R+r)(d+R+r))/2
+    //           = 1.8923340774423494 mm².
+    // V = pi R² h - 16 h lens = 12263.597161968397 mm³.
+    let expected = 12_263.597_161_968_397;
+    assert!(rel(volume(&mut s), expected) < 1e-6);
+    let state = s.world_state().unwrap();
+    assert_eq!(state.bodies.len(), 1);
+    assert_eq!(state.bodies[0].name, "LID");
+}
