@@ -302,10 +302,10 @@ fn shallow_ellipse_boss_round_keeps_its_fit_through_history() {
 }
 
 // ---- a concave round taller than its wall carries the wall's plane on and grows the top face to
-// meet the round, as 0.54.0 built it, alone in its fillet or with other edges; under a top not
-// square to the wall, over an opening in the floor, and where the wall can't be carried on, it
-// ends on the wall's top edge, tangent to the floor only (the edge-contact round, what
-// `fit: keep_edge` builds), with a warning that names its edge ----
+// meet the round, alone in its fillet or with other edges; over an opening in the floor, under a
+// curved top, and where the wall can't be carried on otherwise, it ends on the wall's top edge,
+// tangent to the floor only (the edge-contact round, what `fit: keep_edge` builds), with a
+// warning that names its edge ----
 
 /// A 20 x 20 plate, 2 thick (z from -2 to 0), with a rib 2 wide (x) and `h` high across it, its
 /// ends flush with the plate's. The wall edges at its foot are [1, 0, 0] and [-1, 0, 0].
@@ -338,6 +338,56 @@ fn edge_contact_section(r: f64, h: f64) -> f64 {
 fn carried_on_section(r: f64, h: f64) -> f64 {
     let c = (r * r - (r - h) * (r - h)).sqrt();
     edge_contact_section(r, h) + (r - c) * h
+}
+
+/// The area of the polygon `points`, in mm2 counter-clockwise, less what a circle of radius `r`
+/// through its second and third corners takes off it.
+fn polygon_less_segment(points: &[[f64; 2]], r: f64) -> f64 {
+    let after = points.iter().cycle().skip(1);
+    let twice: f64 = points.iter().zip(after).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum();
+    let chord = (points[2][0] - points[1][0]).det_hypot(points[2][1] - points[1][1]);
+    let turn = 2.0 * (chord / (2.0 * r)).det_asin();
+    twice / 2.0 - r * r * (turn - turn.det_sin()) / 2.0
+}
+
+/// What the carried-on round adds per mm beside a wall `h` high at `theta` degrees to the floor
+/// (inside the step), its top falling `fall` degrees away from it: the floor out to the contact
+/// line, r tan(theta / 2) from the foot, the arc to where the top's plane meets it, the top's
+/// plane back to the wall, and the wall.
+fn carried_on_leaning_section(r: f64, h: f64, theta: f64, fall: f64) -> f64 {
+    let (theta, fall) = (theta.to_radians(), fall.to_radians());
+    let on_floor = [r * (theta / 2.0).det_tan(), 0.0];
+    let top = [-h / theta.det_tan(), h];
+    let to_center = [on_floor[0] - top[0], r - top[1]];
+    let towards = to_center[0] * fall.det_cos() + to_center[1] * fall.det_sin();
+    let off = to_center[0] * to_center[0] + to_center[1] * to_center[1] - r * r;
+    let first = towards - (towards * towards - off).sqrt();
+    let meets_top = [top[0] + first * fall.det_cos(), top[1] + first * fall.det_sin()];
+    polygon_less_segment(&[[0.0, 0.0], on_floor, meets_top, top], r)
+}
+
+/// What the edge-contact round adds per mm beside an upright wall `h` high, the floor rising
+/// `rise` degrees from its foot: the floor out to the contact point of the circle of radius `r`
+/// tangent to it through the wall's top edge, the arc up to that edge, and the wall.
+fn edge_contact_on_a_rising_floor_section(r: f64, h: f64, rise: f64) -> f64 {
+    let (sin, cos) = rise.to_radians().det_sin_cos();
+    let out = h * sin + (r * r - (r - h * cos) * (r - h * cos)).sqrt();
+    polygon_less_segment(&[[0.0, 0.0], [out * cos, out * sin], [0.0, h]], r)
+}
+
+/// A 40 x 5 plate 24 long along z with a step 1 high, its foot at (15, 5): the step's wall at
+/// `theta` degrees to the floor inside the step, its top falling `fall` degrees away from the
+/// wall, the floor rising `rise` degrees from the foot.
+fn leaning_step(theta: f64, fall: f64, rise: f64) -> Session {
+    let tan = |degrees: f64| degrees.to_radians().det_tan();
+    let top = 15.0 - 1.0 / tan(theta);
+    let outline = [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0 + 25.0 * tan(rise)], [15.0, 5.0], [top, 6.0], [0.0, 6.0 - top * tan(fall)]];
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 24, "operation": "new", "body_name": "Main"}));
+    s
 }
 
 /// The last fillet's warning names the edge whose round rolls onto the wall's top edge.
@@ -466,34 +516,147 @@ fn of_two_rounds_past_low_walls_only_the_one_that_cant_be_carried_on_rolls() {
     assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
 }
 
-/// The rib of `rib_on_plate(1.0)` with the whole part's end at y = 10 cut back by a plane that
-/// holds the rib's normals and leans 30 degrees over the edge, y = 9 - (z + 2) tan 30: the
-/// round of the rib's foot at x = 1 ends on that plane, as it would on an end square to it, and
-/// carries the wall on. At height z its section is r - sqrt(r^2 - (r - z)^2) wide and runs from
-/// y = -10 to the plane.
+/// The rib of `rib_on_plate(1.0)`, its top level, falling or rising 20 degrees away from its
+/// side at x = 1 or rising 30 (so the wall is carried on square to itself, as under the level
+/// top), with the whole part's end at y = 10 cut back by a plane that holds the rib's
+/// normals and leans 30 degrees over the edge, y = 9 - (z + 2) tan 30: the round of the rib's
+/// foot at x = 1 ends on that plane, as it would on an end square to it, and carries the wall
+/// on. At height z its section, below the plane it grows in, reaches r - sqrt(r^2 - (r - z)^2) out
+/// from the wall and runs from y = -10 to the plane.
 #[test]
 fn a_round_past_a_low_wall_ending_on_a_sloped_end_carries_the_wall_on() {
     let (r, t) = (2.0_f64, 30.0_f64.to_radians().det_tan());
-    let mut s = rib_on_plate(1.0);
-    run(&mut s, "sketch.create", json!({"plane": {"origin": [-12, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
-    let cut = [[9.0 + 0.5 * t, -2.5], [12.0, -2.5], [12.0, 1.5], [9.0 - 3.5 * t, 1.5]];
-    run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"distance": 24, "operation": "cut"}));
+    for (fall, grows) in [(0.0_f64, 0.0), (20.0, 20.0), (-20.0, -20.0), (-30.0, 0.0)] {
+        let falls = fall.to_radians().det_tan();
+        let slope = f64::to_radians(grows).det_tan();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
+        let part = [[-10.0, -2.0], [10.0, -2.0], [10.0, 0.0], [1.0, 0.0], [1.0, 1.0], [-1.0, 1.0 - 2.0 * falls], [-1.0, 0.0], [-10.0, 0.0]];
+        run(&mut s, "sketch.line", json!({"points": part, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 20, "operation": "new", "body_name": "Main"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [-12, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}));
+        let cut = [[9.0 + 0.5 * t, -2.5], [12.0, -2.5], [12.0, 2.5], [9.0 - 4.5 * t, 2.5]];
+        run(&mut s, "sketch.line", json!({"points": cut, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 24, "operation": "cut"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
+        let n = 400_000;
+        let want: f64 = (0..n)
+            .map(|i| {
+                let z = r * (i as f64 + 0.5) / n as f64;
+                let arc = r - (r * r - (r - z) * (r - z)).sqrt();
+                // below the plane z = 1 + x tan(grows)
+                let (from, to) = match grows.total_cmp(&0.0) {
+                    std::cmp::Ordering::Greater => (((z - 1.0) / slope).max(0.0), arc),
+                    std::cmp::Ordering::Less => (0.0, arc.min((z - 1.0) / slope)),
+                    std::cmp::Ordering::Equal => (0.0, if z < 1.0 { arc } else { 0.0 }),
+                };
+                (to - from).max(0.0) * (19.0 - (z + 2.0) * t)
+            })
+            .sum::<f64>()
+            * r
+            / n as f64;
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-6 * want, "fall {fall}: {got} vs {want}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "fall {fall}: {:?}", s.model.results);
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "fall {fall}");
+    }
+}
+
+/// A low wall need not be square to its top: a wall leaning back or over the floor under a level
+/// top, or under one that falls or rises away from it, is carried on past the top, which grows
+/// in its own plane to meet the round. The round stands in the wall's place, with no face between
+/// it and the top.
+#[test]
+fn a_round_past_a_low_wall_grows_its_top_in_the_tops_plane() {
+    for (theta, fall) in
+        [(90.0, 0.0), (85.0, 0.0), (80.0, 0.0), (100.0, 0.0), (90.0, 10.0), (90.0, 20.0), (90.0, -10.0), (90.0, -25.0), (75.0, 15.0), (110.0, -5.0)]
+    {
+        let case = format!("wall {theta}, top falling {fall}");
+        let mut s = leaning_step(theta, fall, 0.0);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", concave_round(json!([[15, 5, 12]]), 2.0));
+        let want = 24.0 * carried_on_leaning_section(2.0, 1.0, theta, fall);
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} vs {want}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{case}: {:?}", s.model.results);
+        let faces = run(&mut s, "model.faces", json!({"body": "Main"}));
+        assert_eq!(faces["faces"].as_array().map(Vec::len), Some(8), "{case}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{case}");
+    }
+}
+
+/// Where the top's plane falls to the floor short of the round's contact line there, as a
+/// chamfered top's does, the wall is carried on square to itself instead: the round meets a ledge
+/// at the wall's top height, and the top stays as it is. A step 1 high and its top chamfered
+/// `wide` at `angle` degrees, or rising at that angle all the way (`wide` 15).
+#[test]
+fn a_round_past_a_low_wall_with_a_chamfered_top_ends_on_a_ledge() {
+    for (radius, wide, angle) in [
+        (2.0, 0.25, 45.0),
+        (2.0, 0.5, 45.0),
+        (2.0, 1.0, 45.0),
+        (2.0, 1.0, 30.0),
+        (1.5, 0.5, 45.0),
+        (1.5, 1.0, 45.0),
+        (2.0, 15.0, 30.0),
+        (2.0, 15.0, 60.0),
+    ] {
+        let case = format!("radius {radius}, top chamfered {wide} at {angle}");
+        let high = 6.0 + wide * f64::to_radians(angle).det_tan();
+        let mut outline = vec![[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [15.0, 5.0], [15.0, 6.0], [15.0 - wide, high]];
+        outline.extend((wide < 15.0).then_some([0.0, high]));
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 24, "operation": "new", "body_name": "Main"}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", concave_round(json!([[15, 5, 12]]), radius));
+        let want = 24.0 * carried_on_section(radius, 1.0);
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} vs {want}");
+        assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{case}: {:?}", s.model.results);
+        // the wall's face becomes the round's, and the ledge is new
+        let faces = run(&mut s, "model.faces", json!({"body": "Main"}));
+        assert_eq!(faces["faces"].as_array().map(Vec::len), Some(outline.len() + 3), "{case}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{case}");
+    }
+}
+
+/// A wall leaning back 10 degrees under a top chamfered 45 degrees is carried on square to the
+/// leaning wall, so the ledge rises 10 degrees to the round.
+#[test]
+fn a_round_past_a_low_leaning_wall_with_a_chamfered_top_ends_square_to_the_wall() {
+    let mut s = leaning_step(80.0, -45.0, 0.0);
     let before = volume(&mut s);
-    run(&mut s, "solid.fillet", concave_round(json!([[1, 0, 0]]), r));
-    let n = 200_000;
-    let want: f64 = (0..n)
-        .map(|i| {
-            let z = (i as f64 + 0.5) / n as f64;
-            (r - (r * r - (r - z) * (r - z)).sqrt()) * (19.0 - (z + 2.0) * t)
-        })
-        .sum::<f64>()
-        / n as f64;
+    run(&mut s, "solid.fillet", concave_round(json!([[15, 5, 12]]), 2.0));
+    let want = 24.0 * carried_on_leaning_section(2.0, 1.0, 80.0, 10.0);
     let got = volume(&mut s) - before;
-    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
     assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{:?}", s.model.results);
     assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
+/// Where the round touches the floor above the plane of the wall's top and above the plane square
+/// to the wall at its top edge, no arc of it would be left tangent to the floor: the round ends
+/// on the wall's top edge, and the warning names it. The floor rises steeply from the wall, under
+/// a level top or one that rises away from it.
+#[test]
+fn a_round_whose_contact_line_lies_above_a_low_walls_top_ends_on_its_top_edge() {
+    for (fall, rise) in [(0.0, 25.0), (0.0, 30.0), (0.0, 40.0), (-20.0, 30.0)] {
+        let case = format!("top falling {fall}, floor rising {rise}");
+        let mut s = leaning_step(90.0, fall, rise);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", concave_round(json!([[15, 5, 12]]), 2.0));
+        let want = 24.0 * edge_contact_on_a_rising_floor_section(2.0, 1.0, rise);
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-6 * want, "{case}: {got} vs {want}");
+        assert_rolled_warning(&s);
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{case}");
+    }
 }
 
 /// A 60 x 40 x 6 block with a pocket 1 deep cut into its top, x from `x0` to 50 and y from 8 to
@@ -951,19 +1114,27 @@ fn leaning_edge_contact_section(r: f64, h: f64, theta: f64) -> f64 {
 }
 
 /// just below the threshold on a wall leaning back, part of the edge-contact round stands over
-/// the wall's foot, beyond the floor's outline; the wall bounds it, not the floor. The wall can't
-/// be carried on past a top that is not square to it, so the fillet's warning names the edge.
+/// the wall's foot, beyond the floor's outline; the wall bounds it, not the floor. `fit:
+/// keep_edge` builds it; the default carries the wall on past its level top.
 #[test]
 fn edge_contact_round_on_a_wall_leaning_back_is_whole() {
     let r = 2.0_f64;
     for (theta, h) in [(80.0_f64, 0.4121759_f64), (60.0, 0.249)] {
-        let mut s = leaning_rib(theta, h);
-        let before = volume(&mut s);
-        run(&mut s, "solid.fillet", concave_round(json!([[1.5, 0, 0]]), r));
+        let mut kept = leaning_rib(theta, h);
+        let before = volume(&mut kept);
+        run(&mut kept, "solid.fillet", json!({"edges": [[1.5, 0, 0]], "radius": r, "fit": "keep_edge", "tangent_chain": false}));
         let want = 20.0 * leaning_edge_contact_section(r, h, theta);
-        let got = volume(&mut s) - before;
+        let got = volume(&mut kept) - before;
         assert!((got - want).abs() < 2e-3, "{theta} deg: {got} vs {want}");
-        assert_rolled_warning(&s);
+
+        let mut carried = leaning_rib(theta, h);
+        run(&mut carried, "solid.fillet", concave_round(json!([[1.5, 0, 0]]), r));
+        let want = 20.0 * carried_on_leaning_section(r, h, theta, 0.0);
+        let got = volume(&mut carried) - before;
+        assert!((got - want).abs() < 1e-6 * want, "{theta} deg carried on: {got} vs {want}");
+        for s in [&kept, &carried] {
+            assert!(s.model.results.iter().all(|res| res.error.is_none() && res.warning.is_none()), "{theta} deg: {:?}", s.model.results);
+        }
     }
 }
 

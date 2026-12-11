@@ -6,11 +6,13 @@
 //! past such a wall. A design of format 79 or later without this change keeps that round: this
 //! step saves `fit: keep_edge` on each of its fillets of a constant radius and the exact fit that
 //! `keep_edge` can take (rolling corners, no setbacks, no per-edge radii), which rounds every
-//! other edge as the exact fit does. A design of format 78 or older, whose exact fit carried the
-//! wall on (0.54.0), builds as it did, and so does a `keep_edge` fillet of any format. A reduce
-//! fillet past such a wall carries the wall on now, whatever its format. The last release warns
-//! about the newer format number and opens what it can read (`crates/doc/src/newer_file.rs`): it
-//! reads `keep_edge` as its exact fit, which builds the same edge-contact round.
+//! other edge as the exact fit does. A design of format 78 or older keeps its fit, and its round
+//! can differ from the one 0.54.0 built: that exact fit carried on only some of these walls (for
+//! a round of 2 past a wall 1 high, not for one of 1.5), and square to the wall whatever the
+//! angle of its top. A `keep_edge` fillet of any format builds as it did. A reduce fillet past
+//! such a wall carries the wall on now, whatever its format. The last release warns about the
+//! newer format number and opens what it can read (`crates/doc/src/newer_file.rs`): it reads
+//! `keep_edge` as its exact fit, which builds the same edge-contact round.
 
 use serde_json::Value;
 

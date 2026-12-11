@@ -6059,12 +6059,11 @@ fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
         panic!("{walls:?}")
     };
     let w = *w;
-    assert!((w.contact - 2.0).abs() < 1e-9 && w.carry, "{w:?}");
+    assert!((w.contact - 2.0).abs() < 1e-9, "{w:?}");
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
-    assert!(
-        (v(w.normal) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-9,
-        "{w:?}"
-    );
+    for out in [w.normal, w.carry.unwrap()] {
+        assert!((v(out) - Vec3::new(1.0, 0.0, 0.0)).length() < 1e-9, "{w:?}");
+    }
     let ends = [Vec3::new(15.0, 0.0, 6.0), Vec3::new(15.0, 24.0, 6.0)];
     for p in ends {
         assert!(w.far.iter().any(|q| (v(*q) - p).length() < 1e-9), "{w:?}");
@@ -6079,8 +6078,8 @@ fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
         .unwrap();
     assert_eq!(c.face, w.wall);
     assert!(
-        (top.abs() - 1.0).abs() < 1e-9 && top * c.other_side < 0.0,
-        "{top}"
+        (top.across.abs() - 1.0).abs() < 1e-9 && top.across * c.other_side < 0.0,
+        "{top:?}"
     );
     assert!(solidcore_ops::edge_along(&b, w.far).unwrap());
     let fill = solidcore_ops::wall_fill(&b, foot, 2.0, &w)
@@ -6122,7 +6121,7 @@ fn a_wall_lower_than_a_rounds_contact_line_is_found_from_the_faces() {
     let foot = nearest_edge(&slotted, [15.0, 12.0, 5.0]);
     let walls = solidcore_ops::short_walls(&slotted, &[foot], 2.0).unwrap();
     assert!(
-        matches!(walls.as_slice(), [Some(w)] if !w.carry),
+        matches!(walls.as_slice(), [Some(w)] if w.carry.is_none()),
         "{walls:?}"
     );
     if let [Some(w)] = walls.as_slice() {
@@ -6166,12 +6165,128 @@ fn a_pockets_wall_has_its_fill_between_its_end_walls() {
     let [Some(w)] = walls.as_slice() else {
         panic!("{walls:?}")
     };
-    assert!(w.carry, "{w:?}");
+    assert!(w.carry.is_some(), "{w:?}");
     let fill = solidcore_ops::wall_fill(&b, foot, 2.0, w).unwrap().unwrap();
     assert!(
         (fill.extent[1] - fill.extent[0] - 20.0).abs() < 1e-9,
         "{fill:?}"
     );
+}
+
+/// A plate 24 long along z with a step 1 high on its top: the step's wall rises from the foot
+/// (15, 5) leaning `lean` degrees back from upright, its top falls `fall` degrees away from the
+/// wall, and the floor rises `rise` degrees from the foot.
+fn leaning_step(lean: f64, fall: f64, rise: f64) -> Body {
+    let rises = |degrees: f64| det::tan(degrees.to_radians());
+    let top = 15.0 - rises(lean);
+    let outline = [
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 5.0 + 15.0 * rises(rise)),
+        (15.0, 5.0),
+        (top, 6.0),
+        (0.0, 6.0 - top * rises(fall)),
+    ];
+    let profile: Vec<_> = (0..outline.len())
+        .map(|i| segment(outline[i], outline[(i + 1) % outline.len()]))
+        .collect();
+    swept(&profile, 24.0)
+}
+
+/// Whatever the angle between a low wall and its top, the fill of a round of 2 past it ends on
+/// the top's plane, or, where that falls to the floor short of the round (a chamfered top), on
+/// the plane square to the wall at its top edge: its section's third corner is where that plane
+/// meets the round, whose centre is (15 + 2 tan((90 - lean) / 2), 7). With a level plane that is
+/// √3 short of the centre, at y 6.
+#[test]
+fn a_low_walls_fill_ends_on_the_plane_of_its_top_or_square_to_the_wall() {
+    all_fixes();
+    let p = |q: solidcore_record::Vec3| Vec3::new(q.x, q.y, q.z);
+    for (lean, fall, grows) in [
+        (10.0, 0.0, 0.0_f64),
+        (5.0, 0.0, 0.0),
+        (-10.0, 0.0, 0.0),
+        (0.0, 20.0, 20.0),
+        (0.0, -20.0, -20.0),
+        (15.0, 10.0, 10.0),
+        (0.0, -45.0, 0.0),
+        (10.0, -45.0, 10.0),
+        (-10.0, -60.0, -10.0),
+    ] {
+        let case = format!("lean {lean}, fall {fall}");
+        let b = leaning_step(lean, fall, 0.0);
+        let foot = nearest_edge(&b, [15.0, 5.0, 12.0]);
+        let walls = solidcore_ops::short_walls(&b, &[foot], 2.0).unwrap();
+        let [Some(w)] = walls.as_slice() else {
+            panic!("{case}: {walls:?}")
+        };
+        let center = [15.0 + w.contact, 7.0];
+        let half_turn = det::tan((45.0 - lean / 2.0_f64).to_radians());
+        assert!((w.contact - 2.0 * half_turn).abs() < 1e-9, "{case}: {w:?}");
+        let (rise, run) = (det::sin(grows.to_radians()), det::cos(grows.to_radians()));
+        let carry = w.carry.unwrap();
+        let off = Vec3::new(carry[0] - run, carry[1] - rise, carry[2]);
+        assert!(off.length() < 1e-9, "{case}: {w:?}");
+        let top = [15.0 - det::tan(lean.to_radians()), 6.0];
+        let towards = (center[0] - top[0]) * run + (center[1] - top[1]) * rise;
+        let off_center = (center[0] - top[0]).powi(2) + (center[1] - top[1]).powi(2);
+        let first = towards - (towards * towards - off_center + 4.0).sqrt();
+        let want = [top[0] + first * run, top[1] + first * rise];
+        let fill = solidcore_ops::wall_fill(&b, foot, 2.0, w).unwrap().unwrap();
+        let segs = fill.section.outer.segs.as_slice();
+        let [_, solidcore_record::Seg2::Line { a, b }, solidcore_record::Seg2::Arc { center: c, .. }, _] =
+            segs
+        else {
+            panic!("{case}: {segs:?}")
+        };
+        let at = |q: solidcore_record::Vec2| {
+            let at = p(fill.plane.origin) + p(fill.plane.x) * q.x + p(fill.plane.y) * q.y;
+            [at.x, at.y]
+        };
+        for (got, want) in [(at(*a), top), (at(*b), want), (at(*c), center)] {
+            let apart = (got[0] - want[0]).hypot(got[1] - want[1]);
+            assert!(apart < 1e-9, "{case}: {got:?} vs {want:?}");
+        }
+        if grows == 0.0 {
+            assert!(
+                (want[0] - (center[0] - 3f64.sqrt())).abs() < 1e-12,
+                "{case}"
+            );
+        }
+    }
+}
+
+/// Where the round of a low wall's foot touches the floor above the plane of the wall's top and
+/// above the plane square to the wall at its top edge, neither leaves an arc tangent to the
+/// floor, so the wall can't be carried on: the floor rises steeply from the wall, or the wall
+/// leans over the floor under a top that rises away from it. For a round of 2 and an upright wall
+/// 1 high the top's plane reaches the contact line, 2 out, at a rise of atan(1 / 2), 26.6
+/// degrees; from there on the wall is carried on square to itself.
+#[test]
+fn a_low_wall_neither_of_whose_planes_meets_the_rounds_arc_cant_be_carried_on() {
+    all_fixes();
+    for (lean, fall, rise, carries) in [
+        (0.0, 0.0, 20.0, true),
+        (0.0, 0.0, 25.0, false),
+        (0.0, 0.0, 40.0, false),
+        (0.0, -25.0, 0.0, true),
+        (0.0, -30.0, 0.0, true),
+        (0.0, -45.0, 20.0, true),
+        (0.0, -45.0, 30.0, false),
+        (-30.0, 0.0, 0.0, true),
+        (-30.0, -45.0, 0.0, false),
+    ] {
+        let case = format!("lean {lean}, fall {fall}, rise {rise}");
+        let b = leaning_step(lean, fall, rise);
+        let foot = nearest_edge(&b, [15.0, 5.0, 12.0]);
+        let walls = solidcore_ops::short_walls(&b, &[foot], 2.0).unwrap();
+        let [Some(w)] = walls.as_slice() else {
+            panic!("{case}: {walls:?}")
+        };
+        assert_eq!(w.carry.is_some(), carries, "{case}");
+        let fill = solidcore_ops::wall_fill(&b, foot, 2.0, w).unwrap();
+        assert_eq!(fill.is_some(), carries, "{case}");
+    }
 }
 
 /// The L above, 30 high, its top cut off by the plane z = 15 + x / 4: the inner upright edge

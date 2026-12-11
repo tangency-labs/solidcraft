@@ -6152,8 +6152,9 @@ pub struct ShortWall {
     pub far: [[f64; 3]; 2],
     /// How far from the edge the round's contact lines lie.
     pub contact: f64,
-    /// Whether the round can be carried on past the wall.
-    pub carry: bool,
+    /// Where the round can be carried on past the wall, the unit direction its top grows in to
+    /// meet the round: in the top's plane, or `normal` where that plane misses the round.
+    pub carry: Option<[f64; 3]>,
     /// The body's length tolerance.
     pub tol: f64,
     /// The box that holds all the round reaches: the prism of `outline` in the frame
@@ -6245,7 +6246,7 @@ fn short_walls_impl(
                 normal: xyz(w.normal),
                 far: [xyz(w.far[0]), xyz(w.far[1])],
                 contact: w.contact,
-                carry: w.carry,
+                carry: w.carry.map(xyz),
                 tol: w.tol,
                 near: NearBox {
                     origin: xyz(n.origin),
@@ -6267,10 +6268,22 @@ fn short_walls_impl(
     measure_body("short_walls", body, |k, b| found(k, b, None))?
 }
 
+/// The top of a short wall as it is carried on (the kernel's
+/// [`solidcore::blend::carried_face::WallTop`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WallTop {
+    /// How far along the carried face's `across` the wall's far edge lies.
+    pub across: f64,
+    /// The unit direction in the top's plane square to the edge, with `x` × `y` along the edge.
+    pub x: [f64; 3],
+    /// The top's unit normal on the side away from the edge.
+    pub y: [f64; 3],
+}
+
 /// The carried face of `body`'s edge at index `edge` that is `wall`'s, found on a part of the
-/// body that holds the wall whole, with the wall's top: how far across the edge its far edge
-/// lies (the kernel's [`solidcore::blend::carried_face::wall_carried_face`]). `None` where
-/// there is none, or the wall's far edge does not end on the slab's ends.
+/// body that holds the wall whole, with the wall's top (the kernel's
+/// [`solidcore::blend::carried_face::wall_carried_face`]). `None` where there is none, the wall
+/// can't be carried on, or its far edge does not end on the slab's ends.
 ///
 /// # Errors
 /// As [`carried_faces`].
@@ -6279,7 +6292,7 @@ pub fn wall_carried_face(
     edge: usize,
     radius: f64,
     wall: &ShortWall,
-) -> Result<Option<(CarriedFace, f64)>> {
+) -> Result<Option<(CarriedFace, WallTop)>> {
     wall_carried_face_impl(body, None, edge, radius, wall)
 }
 
@@ -6293,7 +6306,7 @@ pub fn wall_carried_face_ordered(
     edge: usize,
     radius: f64,
     wall: &ShortWall,
-) -> Result<Option<(CarriedFace, f64)>> {
+) -> Result<Option<(CarriedFace, WallTop)>> {
     wall_carried_face_impl(body, Some(order), edge, radius, wall)
 }
 
@@ -6303,14 +6316,17 @@ fn wall_carried_face_impl(
     edge: usize,
     radius: f64,
     wall: &ShortWall,
-) -> Result<Option<(CarriedFace, f64)>> {
+) -> Result<Option<(CarriedFace, WallTop)>> {
     if !size_ok(radius) {
         return Err(Error::Argument);
     }
+    let Some(carry) = wall.carry else {
+        return Ok(None);
+    };
     let found = |k: &mut Kernel,
                  b: &mut Brep,
                  order: Option<&crate::Order>|
-     -> solidcore::Result<Result<Option<(CarriedFace, f64)>>> {
+     -> solidcore::Result<Result<Option<(CarriedFace, WallTop)>>> {
         let edges = order.map_or_else(|| b.edge_list(), |o| o.edges.as_slice());
         let Some(&e) = edges.get(edge) else {
             return Ok(Err(Error::Argument));
@@ -6321,6 +6337,7 @@ fn wall_carried_face_impl(
         let of_wall = (
             vector(wall.normal),
             [vector(wall.far[0]), vector(wall.far[1])],
+            vector(carry),
             wall.tol,
         );
         let Some((c, top)) =
@@ -6329,6 +6346,11 @@ fn wall_carried_face_impl(
             return Ok(Ok(None));
         };
         let faces = order.map_or_else(|| b.face_list(), |o| o.faces.as_slice());
+        let top = WallTop {
+            across: top.across,
+            x: xyz(top.x),
+            y: xyz(top.y),
+        };
         Ok(carried_face_of(&c, faces)
             .map(|c| Some((c, top)))
             .ok_or(Error::Exception))
@@ -6397,9 +6419,9 @@ fn wall_fill_impl(
     if !size_ok(radius) {
         return Err(Error::Argument);
     }
-    if !wall.carry {
+    let Some(carry) = wall.carry else {
         return Ok(None);
-    }
+    };
     let found = |k: &mut Kernel,
                  b: &mut Brep,
                  order: Option<&crate::Order>|
@@ -6412,7 +6434,8 @@ fn wall_fill_impl(
         if !b.edge_list().contains(&e) || !b.face_list().contains(&face) {
             return Ok(Err(Error::Argument));
         }
-        let of_wall = (face, [vector(wall.far[0]), vector(wall.far[1])], wall.tol);
+        let far = [vector(wall.far[0]), vector(wall.far[1])];
+        let of_wall = (face, far, vector(carry), wall.tol);
         let Some(f) = solidcore::blend::carried_face::wall_fill(k, b, e, radius, of_wall)? else {
             return Ok(Ok(None));
         };

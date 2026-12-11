@@ -275,7 +275,7 @@ fn fillet_removing_with(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTu
 fn rounds_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, carry_walls: bool) -> Result<(Body, Vec<Vec3>, Vec<Vec3>)> {
     let short = if carry_walls { short_walls(body, edges, radius) } else { Vec::new() };
     match (edges, short.as_slice()) {
-        ([pick], [w]) if w.wall.carry => {
+        ([pick], [w]) if w.wall.carry.is_some() => {
             if let Some(b) = carried_wall_round(body, *pick, radius, turn, w) {
                 return Ok((b, Vec::new(), Vec::new()));
             }
@@ -553,7 +553,7 @@ fn carried_in_turn(body: &Body, picks: &[Vec3], short: &[ShortWall], radius: f64
             picked.iter().enumerate().all(|(j, &e)| j == w.pick || ends(e).is_some_and(|other| !other.iter().any(|v| own.contains(v))))
         })
     };
-    let alone: Vec<usize> = short.iter().filter(|w| w.wall.carry && apart(w)).map(|w| w.pick).collect();
+    let alone: Vec<usize> = short.iter().filter(|w| w.wall.carry.is_some() && apart(w)).map(|w| w.pick).collect();
     if alone.is_empty() {
         return None;
     }
@@ -643,7 +643,7 @@ fn round_near_wall(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn, w: &S
     let faces = Faces::of(&local).ok()?;
     let steps = CarryOn { body: &local, faces: Some((&faces, *e)) };
     let blend = |carried: &Body| crate::blend_smlib::fillet(carried, &[pick], radius, turn);
-    solidcore_ops::carried_wall_fill(&steps, &local, &c, top, w.wall.near.fill_reach, blend).ok()?
+    solidcore_ops::carried_wall_fill(&steps, &local, &c, &top, w.wall.near.fill_reach, blend).ok()?
 }
 
 /// A failed step of the kernel's carried-on recipe as this adapter words it: what the step
@@ -1974,28 +1974,47 @@ mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
-    /// A 40 x 24 x 5 plate with a step 15 long and 1 high across it, its foot rounded 2: the wall
-    /// is lower than the round's contact line and both ends of its edge are square to it. What
-    /// the round adds, built as the prism of its section ([`wall_fill`]) or as the round of the
-    /// part near the edge with the wall carried on ([`round_near_wall`]), is the same: joined to
-    /// the plate, the two add the same volume, to a millionth, within the same box.
+    /// A 40 x 5 plate 24 long with a step 15 long and 1 high across it, its foot rounded 2: the
+    /// wall, upright or leaning back or over the floor, is lower than the round's contact line,
+    /// its top is level, falls away from it or rises away from it (steeply, so the wall is carried
+    /// on square to itself), also as a rib 0.5 wide, and both ends of its edge are square to it.
+    /// What the round adds, built as the prism of its section ([`wall_fill`]) or as the round of
+    /// the part near the edge with the wall carried on ([`round_near_wall`]), is the same: joined
+    /// to the plate, the two add the same volume, to a millionth, within the same box.
     #[test]
     fn a_low_walls_prism_adds_what_its_round_near_the_wall_adds() {
-        let plate = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 24.0, 5.0)).unwrap();
-        let step = crate::box_solid(Vec3::new(0.0, 0.0, 5.0), Vec3::new(15.0, 24.0, 6.0)).unwrap();
-        let body = crate::boolean(&plate, &step, crate::BoolOp::Union).unwrap().unwrap();
-        let pick = Vec3::new(15.0, 12.0, 5.0);
-        let walls = short_walls(&body, &[pick], 2.0);
-        let [w] = walls.as_slice() else { panic!("{} short walls", walls.len()) };
-        let added = |fill: Body| {
-            let joined = crate::boolean(&body, &fill, crate::BoolOp::Union).unwrap().unwrap();
-            crate::measure(&crate::boolean(&joined, &body, crate::BoolOp::Cut).unwrap().unwrap()).unwrap()
+        let outline = |lean: f64, fall: f64, wide: f64| {
+            let top = 15.0 - lean.to_radians().det_tan();
+            let back = 6.0 - wide * fall.to_radians().det_tan();
+            [[0.0, 0.0], [40.0, 0.0], [40.0, 5.0], [15.0, 5.0], [top, 6.0], [top - wide, back], [top - wide, 5.0], [0.0, 5.0]]
+                .map(|[x, y]| Vec2::new(x, y))
         };
-        let prism = added(wall_fill(&body, 2.0, w).unwrap());
-        let near = added(round_near_wall(&body, pick, 2.0, FilletTurn::Mitre, w).unwrap());
-        assert!(((prism.volume - near.volume) / near.volume).abs() < 1e-6, "{} vs {}", prism.volume, near.volume);
-        let apart = (prism.bbox.min - near.bbox.min).length().max((prism.bbox.max - near.bbox.max).length());
-        assert!(apart < 1e-6, "{:?} vs {:?}", prism.bbox, near.bbox);
+        for (lean, fall, wide) in [
+            (0.0, 0.0, 10.0),
+            (10.0, 0.0, 10.0),
+            (-10.0, 0.0, 10.0),
+            (0.0, 5.0, 10.0),
+            (0.0, -20.0, 10.0),
+            (15.0, 60.0, 0.5),
+            (0.0, -45.0, 10.0),
+            (10.0, -45.0, 10.0),
+        ] {
+            let case = format!("lean {lean}, fall {fall}, {wide} wide");
+            let profile = Region2 { outer: Loop2::polygon(&outline(lean, fall, wide)), holes: vec![] };
+            let body = crate::build::extrude(&Plane::XY, &[profile], 0.0, 24.0).unwrap().pop().unwrap();
+            let pick = Vec3::new(15.0, 5.0, 12.0);
+            let walls = short_walls(&body, &[pick], 2.0);
+            let [w] = walls.as_slice() else { panic!("{case}: {} short walls", walls.len()) };
+            let added = |fill: Body| {
+                let joined = crate::boolean(&body, &fill, crate::BoolOp::Union).unwrap().unwrap();
+                crate::measure(&crate::boolean(&joined, &body, crate::BoolOp::Cut).unwrap().unwrap()).unwrap()
+            };
+            let prism = added(wall_fill(&body, 2.0, w).unwrap());
+            let near = added(round_near_wall(&body, pick, 2.0, FilletTurn::Mitre, w).unwrap());
+            assert!(((prism.volume - near.volume) / near.volume).abs() < 1e-6, "{case}: {} vs {}", prism.volume, near.volume);
+            let apart = (prism.bbox.min - near.bbox.min).length().max((prism.bbox.max - near.bbox.max).length());
+            assert!(apart < 1e-6, "{case}: {:?} vs {:?}", prism.bbox, near.bbox);
+        }
     }
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
