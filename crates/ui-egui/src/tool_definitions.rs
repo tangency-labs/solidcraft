@@ -228,7 +228,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
     })
 }
 
-/// The Emboss Direction cards (#25634), in the order of the dialog's index: Normal to sketch, the
+/// The Emboss Direction icons (#25634), in the order of the dialog's index: Normal to sketch, the
 /// sketch's line over a cylinder's section with the profile pushed straight down from it; Normal
 /// to face, the section with lines out of its centre and the profile standing on them.
 fn emboss_direction_pictures() -> Vec<solidcraft_panel_layout::form::PictureOption> {
@@ -255,9 +255,7 @@ fn emboss_direction_pictures() -> Vec<solidcraft_panel_layout::form::PictureOpti
         figure: vec![
             FigureMark::Guide(vec![[0.0, -0.35], [0.262, 0.563]]),
             FigureMark::Guide(vec![[0.0, -0.35], [-0.262, 0.563]]),
-            FigureMark::Guide(vec![[0.0, -0.35], [0.0, 0.6]]),
             FigureMark::Fill(vec![[0.132, 0.111], [0.187, 0.304], [0.095, 0.323], [0.0, 0.33], [-0.095, 0.323], [-0.187, 0.304], [-0.132, 0.111]]),
-            FigureMark::Circle { centre: [0.0, -0.35], radius: 0.03 },
             section,
         ],
     };
