@@ -145,3 +145,54 @@ fn a_single_rail_through_the_sections_middles_is_followed_as_the_centerline() {
     let guided_volume = volume(&s, "Guided");
     assert!((guided_volume - want).abs() > 1e-2 * want, "the guide rail was followed as a centerline: {guided_volume}");
 }
+
+/// The issue's command sequence, including the two planes normal to a fit-point spline.
+fn fit_point_centerline(end_radius: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    let curve = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [20, 4], [40, 0]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, t, radius) in [("Start", 0.0, 1.0), ("End", 1.0, end_radius)] {
+        let plane = format!("{name}Plane");
+        run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": curve}, "t": t, "name": plane}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    loft(&mut s, ["Start", "End"], "Bent", json!({"centerline": {"sketch": "Path", "curves": [curve]}})).unwrap();
+    s
+}
+
+/// Equal chord lengths give equal natural-cubic parameter intervals. On the first half,
+/// x=20t, y=6t-2t^3; the second half is its reflection. Thus L is twice the integral of
+/// sqrt(400+(6-6t^2)^2), 0<=t<=1. This independent quadrature is only a test oracle.
+/// Curvature is at most |y''|/20^2 = 12/400, so the radius is >=100/3, above both radii.
+fn fit_point_centerline_length() -> f64 {
+    let n = 4096;
+    let speed = |i: usize| {
+        let t = i as f64 / n as f64;
+        (400.0 + (6.0 - 6.0 * t * t).powi(2)).sqrt()
+    };
+    let sum: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
+    2.0 * (speed(0) + sum + speed(n)) / (3.0 * n as f64)
+}
+
+#[test]
+fn equal_circles_loft_along_a_fit_point_spline() {
+    let s = fit_point_centerline(1.0);
+    let want = PI * fit_point_centerline_length();
+    let got = volume(&s, "Bent");
+    // Same relative fit allowance as the existing circular-centerline cases.
+    assert!((got - want).abs() < 1e-3 * want, "{got} vs {want}");
+    let world = s.world_state().unwrap();
+    let check = solidcraft_kernel::validity(&world.body("Bent").unwrap().body);
+    assert!(check.record.is_ok(), "{check:?}");
+}
+
+#[test]
+fn different_circles_loft_along_a_fit_point_spline() {
+    let s = fit_point_centerline(2.0);
+    let got = volume(&s, "Bent");
+    let lower = PI * fit_point_centerline_length();
+    assert!(got > lower && got < 4.0 * lower, "{got} outside ({lower}, {})", 4.0 * lower);
+}
