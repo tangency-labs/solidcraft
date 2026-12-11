@@ -1426,15 +1426,15 @@ mod tests {
 
     #[test]
     fn command_state_tracks_persistent_effects_and_transient_analyses() {
-        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, StateOverlay, command_state, ribbon_pressed};
+        use crate::cmd::state::{COMPONENT_COLORS, CommandState, PERSISTENT_COMMANDS, SURFACE_TYPES, StateOverlay, command_state, ribbon_pressed};
         let mut s = Session::default();
         boxed(&mut s, 10.0);
         let overlay = StateOverlay::default();
-        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS]) {
+        for &id in PERSISTENT_COMMANDS.iter().chain([&COMPONENT_COLORS, &SURFACE_TYPES]) {
             let (on, off) = match id {
                 "inspect.section" => (json!({"plane": "XY"}), json!({"clear": true})),
                 "inspect.continuity" => (json!({"edges": [[5, 0, 0]]}), json!({"clear": true})),
-                COMPONENT_COLORS => (json!({"enabled": true}), json!({"enabled": false})),
+                COMPONENT_COLORS | SURFACE_TYPES => (json!({"enabled": true}), json!({"enabled": false})),
                 _ => (json!({}), json!({"clear": true})),
             };
             for (params, active) in [(on, true), (off, false)] {

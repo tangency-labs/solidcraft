@@ -841,6 +841,27 @@ fn entries_share_field_definitions_through_defs_and_ref() {
     }
     doubling.insert("d20".into(), json!({"type":"string"}));
     assert!(refused(Value::Object(doubling), json!({"$ref":"#/$defs/d0"})));
+    // Few refs to one large definition multiply the manifest too: 20 x 100 refs copy a 60 KB
+    // definition 2,000 times, 120 MB from a 64 KB manifest. What they copy has a limit as well.
+    let large = |copies: usize| {
+        let refs = |name: &str, count: usize| -> serde_json::Map<String, Value> {
+            (0..count).map(|i| (format!("p{i}"), json!({"$ref": format!("#/$defs/{name}")}))).collect()
+        };
+        let defs = json!({
+            "big": {"type":"string","description":"x".repeat(60_000)},
+            "hundred": {"type":"object","properties":refs("big", 100)},
+        });
+        (defs, json!({"type":"object","properties":refs("hundred", copies)}))
+    };
+    let (defs, property) = large(20);
+    assert!(serde_json::to_vec(&defs).unwrap().len() < 64 * 1024);
+    assert!(refused(defs, property), "copying 120 MB of definitions is refused");
+    // Under the 8 MiB limit the same definitions still expand: 100 copies of 60 KB, 6 MB.
+    let (defs, property) = large(1);
+    let mut value = manifest();
+    value["$defs"] = defs;
+    value["runtime"]["entries"] = json!([{"name":"make","input_schema":{"type":"object","properties":{"a":property}}}]);
+    assert!(parse(&value).is_ok(), "{:?}", parse(&value).err());
 }
 
 #[test]
@@ -1721,6 +1742,74 @@ fn a_loss_report_is_bounded_printable_text() {
         ..LossReport::default()
     };
     assert!(empty.validate().is_err());
+}
+
+#[test]
+fn hook_choices_annotation_is_a_plain_string_and_does_not_restrict_input() {
+    let mut value = manifest();
+    value["runtime"]["entries"] =
+        json!([{"name":"make","input_schema":{"type":"object","properties":{"tool":{"type":"string","x-solidcraft-choices":"hook"}}}}]);
+    let entry = parse(&value).unwrap().runtime.unwrap().entries.remove(0);
+    assert_eq!(strict_input_schema(&entry.input_schema)["properties"]["tool"][HOOK_CHOICES_KEY], "hook");
+    for tool in ["T7", "Unknown tool", ""] {
+        assert_eq!(check_input(&entry.input_schema, &json!({"tool":tool})), Ok(()), "scripts send any string, as before");
+    }
+    for property in [
+        json!({"type":"number","x-solidcraft-choices":"hook"}),
+        json!({"type":"string","x-solidcraft-choices":true}),
+        json!({"type":"string","x-solidcraft-choices":"panel"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","enum":["a"]}),
+        json!({"type":"string","x-solidcraft-choices":"hook","oneOf":[{"const":"a"}]}),
+        // A dropdown of titles would hide the folder granted, or replace the font picker.
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory","x-solidcraft-grant":"read"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","format":"directory"}),
+        json!({"type":"string","x-solidcraft-choices":"hook","x-solidcraft-font":true}),
+    ] {
+        value["runtime"]["entries"][0]["input_schema"]["properties"]["tool"] = property.clone();
+        assert!(parse(&value).is_err(), "{property} must be rejected");
+    }
+}
+
+#[test]
+fn dialog_hook_lists_titled_choices_for_an_annotated_string() {
+    let schema = json!({"type":"object","properties":{
+        "tool":{"type":"string","maxLength":8,"x-solidcraft-choices":"hook"},
+        "size":{"type":"string","oneOf":[{"const":"small"},{"const":"large"}]}
+    }});
+    let reply = r#"{"tool":{"choices":[{"const":"T2","title":"T2 1/4 in end mill"},"T5"],"default":"T5"}}"#;
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(reply), true).unwrap();
+    assert!(update.warning.is_none());
+    assert_eq!(update.values["tool"], "T5");
+    assert_eq!(update.fields["tool"]["choices"][0]["title"], "T2 1/4 in end mill");
+    // A run checks the value against the listed values, as it does narrowed consts.
+    let edited = BTreeSet::from(["tool".into()]);
+    let error = dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(reply), true).unwrap_err();
+    assert!(matches!(error, HostError::InvalidInput { field, .. } if field == "params.tool"));
+    assert_eq!(dialog::apply(&schema, &json!({"tool":"T2"}), &edited, Some(reply), true).unwrap().values["tool"], "T2");
+    // No list: the field takes any string, as without a hook.
+    assert_eq!(dialog::apply(&schema, &json!({"tool":"T9"}), &edited, Some(r#"{"tool":{"choices":[]}}"#), true).unwrap().values["tool"], "T9");
+    // ... and the hook may set it to any string.
+    let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(r#"{"tool":{"choices":[],"default":"T2"}}"#), true).unwrap();
+    assert!(update.warning.is_none(), "{:?}", update.warning);
+    assert_eq!(update.values["tool"], "T2");
+    let long = (0..=dialog::MAX_LISTED_CHOICES).map(|i| json!(format!("T{i}"))).collect::<Vec<_>>();
+    for patch in [
+        json!({"tool":{"choices":[{"const":"T2","title":"T2"},{"const":"T2","title":"again"}]}}),
+        json!({"tool":{"choices":[{"const":2,"title":"T2"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"T2","icon":"x.png"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"line\nbreak"}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"  "}]}}),
+        json!({"tool":{"choices":[{"const":"T2","title":"t".repeat(dialog::MAX_CHOICE_TITLE_CHARS + 1)}]}}),
+        json!({"tool":{"choices":[{"const":"too long a value"}]}}),
+        json!({"tool":{"choices":[null]}}),
+        json!({"tool":{"choices":long}}),
+        json!({"tool":{"choices":["T2"],"default":"T5"}}),
+        json!({"size":{"choices":[{"const":"large","title":"Large"}]}}),
+    ] {
+        let update = dialog::apply(&schema, &json!({}), &BTreeSet::new(), Some(&patch.to_string()), false).unwrap();
+        assert!(update.warning.is_some(), "{patch}");
+        assert!(update.fields.is_empty(), "no partial patch: {patch}");
+    }
 }
 
 #[test]

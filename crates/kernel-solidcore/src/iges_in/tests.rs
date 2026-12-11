@@ -920,3 +920,46 @@ fn a_unit_flag_and_label_that_disagree_keep_the_flag_and_warn() {
     assert_eq!(unit, 1.0);
     assert!(w.iter().any(|w| w.contains("model scale is 2")), "{w:?}");
 }
+
+/// Separate surfaces, each with its own name, come in as bodies with those names, as a solid
+/// does: the entity label, or a name property (406 form 15), which wins over the label. Surfaces
+/// sewn into one body name it only when they all carry the same name (#30372).
+#[test]
+fn separate_named_surfaces_keep_their_names() {
+    // The issue's file: two flat B-spline surfaces labelled PLATEA and PLATEB.
+    let labelled = [
+        "two labelled surfaces                                                   S      1",
+        "1H,,1H;,3Htwo,7Htwo.igs,4Htest,4Htest,32,38,6,308,15,3Htwo,1.,2,2HMM,1,1G      1",
+        "15H20261210.120000,1E-06,100.,4Htest,4Htest,11,0,15H20261210.120000;    G      2",
+        "     128       1       0       0       0       0       0       000000000D      1",
+        "     128       0       0       2       0                  PLATEA       0D      2",
+        "     128       3       0       0       0       0       0       000000000D      3",
+        "     128       0       0       2       0                  PLATEB       0D      4",
+        "128,1,1,1,1,0,0,1,0,0,0,0,1,1,0,0,1,1,1,1,1,1,0.,0.,0.,10.,0.,0.       1P      1",
+        ",0.,10.,0.,10.,10.,0.,0.,1.,0.,1.;                                     1P      2",
+        "128,1,1,1,1,0,0,1,0,0,0,0,1,1,0,0,1,1,1,1,1,1,30.,0.,0.,40.,0.,0       3P      3",
+        ".,30.,10.,0.,40.,10.,0.,0.,1.,0.,1.;                                   3P      4",
+        "S      1G      2D      4P      4                                        T      1",
+    ]
+    .join("\n");
+    let imp = iges_import(&labelled).unwrap();
+    let mut names: Vec<&str> = imp.bodies.iter().map(|b| b.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["PLATEA", "PLATEB"]);
+    // A name property after the surface's own parameters (no further pointers, one property).
+    let (t, form, p) = bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]);
+    let ents = vec![(t, form, format!("{p},0,1,3")), (406, 15, "1,9HHull side".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Hull side"]);
+    // Two surfaces sharing an edge sew into one body; with different names it keeps the
+    // group's name, as before.
+    let (t, form, a) = bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0]);
+    let (_, _, b) = bilinear_patch([10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 10.0, 0.0], [10.0, 10.0, 0.0]);
+    let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,7")), (406, 15, "1,4HLeft".into()), (406, 15, "1,5HRight".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Body1"]);
+    // The same two named alike take that name.
+    let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Panel"]);
+}

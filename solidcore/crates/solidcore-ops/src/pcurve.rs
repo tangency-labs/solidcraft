@@ -13,7 +13,7 @@ use solidcore_record::brep::{
     check_curve, check_curve2, check_interval, check_surface, Budget, Curve, Curve2, Surface,
 };
 
-pub use solidcore::eval::pcurve::{Error, SURFACE_GAP_MARGIN};
+pub use solidcore::eval::pcurve::{drop_unsupported_knots, Error, SURFACE_GAP_MARGIN};
 
 type Result<T> = std::result::Result<T, Error>;
 
@@ -195,6 +195,7 @@ pub fn complete_periodic_seams_noted(
 /// record's checks, which allow a millionth, yet a reader that asks for the trim over exactly
 /// the edge's interval finds it starts after it.
 pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
+    use solidcore::eval::pcurve::snap_end_knots;
     use solidcore_record::brep::{Curve2, Loop};
     const ROUNDING: f64 = 1e-9;
     let intervals: Vec<[f64; 2]> = record.edges.iter().map(|e| e.interval).collect();
@@ -205,9 +206,14 @@ pub(crate) fn snap_trim_ends(record: &mut solidcore_record::brep::Brep) {
                 let Some(&[lo, hi]) = intervals.get(u.edge as usize) else {
                     continue;
                 };
-                let (Curve2::Spline { knots, .. } | Curve2::RationalSpline { knots, .. }) =
-                    &mut u.pcurve;
-                solidcore::eval::pcurve::snap_end_knots(knots, [lo, hi], ROUNDING);
+                match &mut u.pcurve {
+                    Curve2::Spline { knots, points } => {
+                        snap_end_knots(knots, points, [lo, hi], ROUNDING);
+                    }
+                    Curve2::RationalSpline { knots, homogeneous } => {
+                        snap_end_knots(knots, homogeneous, [lo, hi], ROUNDING);
+                    }
+                }
             }
         }
     }
