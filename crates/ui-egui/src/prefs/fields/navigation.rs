@@ -126,6 +126,9 @@ macro_rules! navigation_preferences {
             roll_key: String = "none".into(), PAGE_NAVIGATION;
             /// Spread discrete wheel input across frames (off: apply each event immediately).
             smooth_wheel_zoom: bool = true, PAGE_NAVIGATION => check("Smooth wheel zoom", "Turn off to apply each wheel event immediately, without a smoothing tail");
+            /// A touchpad scroll or pinch borrows the Touchpad preset; a mouse wheel notch or middle
+            /// press gives the chosen one back (#22442). Off by default: the preset never changes.
+            touchpad_auto_preset: bool = false, PAGE_NAVIGATION => check_tr("nav.touchpad_auto.label");
             /// Two-finger trackpad scroll pans (off: it zooms like the wheel); pinch always zooms.
             trackpad_pan: bool = true, PAGE_NAVIGATION;
             /// With the two-finger twist on, it rolls the view about the line of sight through the

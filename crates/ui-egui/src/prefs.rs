@@ -677,7 +677,7 @@ pub const PAGE_PLUGINS: usize = 13;
 pub const PAGE_PRIVACY: usize = 14;
 /// What Preferences accepts for `parameter_list_rows`: `parameters.complete` answers at most 200.
 pub const PARAMETER_LIST_ROWS: std::ops::RangeInclusive<u16> = 5..=200;
-const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
+pub(crate) const WINDOW_PAGES: &[prefs_window::Page<SolveApp>] = &[
     prefs_window::Page::Host(prefs_window::HostPage {
         icon: ui_kit::Icon::Kit("prefs_general"),
         label: "ui.general",
@@ -1990,8 +1990,17 @@ impl Snapshot {
     fn take(app: &SolveApp) -> Snapshot {
         let panel_layout = crate::panel_runtime::preferences_value(app);
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
+        // A Touchpad preset the app borrowed is not a choice (#22442): the settings file keeps the
+        // preset the user chose, so going back to what the dialog found means going back to that
+        // one. A choice made in the dialog ends the borrow on the next frame, and a snapshot of the
+        // borrowed preset would then leave the app on a preset nobody chose. The borrow itself stays
+        // as it was while the dialog is open, so the viewport keeps navigating by touchpad.
+        let mut prefs = app.preferences.clone();
+        if let Some(chosen) = crate::touchpad_auto::saved_nav(app) {
+            prefs.nav = chosen.to_owned();
+        }
         Snapshot {
-            prefs: app.preferences.clone(),
+            prefs,
             panel_layout,
             panel_layout_state: crate::panel_runtime::panel_layout_snapshot(app),
             panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot::capture(app),
@@ -2036,6 +2045,13 @@ impl Snapshot {
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
+        // A Touchpad preset the app still has borrowed is not a setting, so the snapshot holds the
+        // preset the user chose. Putting the settings back leaves the viewport navigating by
+        // touchpad as it did before the dialog opened; a preset chosen in the dialog has ended the
+        // borrow, and that choice stays.
+        if app.touchpad_borrowed.is_some() && app.preferences.touchpad_auto_preset {
+            app.preferences.nav = TOUCHPAD_NAV.into();
+        }
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -2111,6 +2127,13 @@ impl Snapshot {
             held.plugin_grants.clone_from(&app.preferences.plugin_grants);
             held.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
+            // A Touchpad preset the app borrowed is not a setting: the snapshot holds the preset the
+            // user chose and the app is navigating by the borrowed one, so neither is something the
+            // dialog has to apply. Only while a borrow is live — a preset chosen in the dialog ends
+            // it, and that choice is a change.
+            if crate::touchpad_auto::saved_nav(app).is_some() {
+                held.nav.clone_from(&app.preferences.nav);
+            }
             held == app.preferences
         };
         same_prefs

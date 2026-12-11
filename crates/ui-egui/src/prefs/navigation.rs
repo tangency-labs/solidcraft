@@ -130,6 +130,8 @@ fn mouse(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                 });
             });
         });
+        let auto = setting::touchpad_auto_preset(app, ui).backing_on_hover_text(tr!("nav.touchpad_auto.help"));
+        crate::scenario::publish_target("prefs:touchpad_auto_preset", auto.rect);
         if app.preferences.nav == "maya" {
             let axis = setting::maya_horizontal_zoom(app, ui).backing_on_hover_text(tr!(app, "nav.maya_horizontal_zoom.help"));
             crate::scenario::publish_target("prefs:maya_horizontal_zoom", axis.rect);
