@@ -5586,3 +5586,67 @@ fn every_plugin_dialog_message_has_text() {
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
 }
+
+#[test]
+fn entry_number_slider_annotation_requires_bounds_and_preserves_plain_fields() {
+    let bounded = json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"});
+    let (slider, input) = field("randomness", &bounded, true).unwrap();
+    assert_eq!(slider.slider, Some((0.0, 100.0)));
+    assert_eq!(input, Input::Number(20.0));
+    let mut plain = bounded.clone();
+    plain.as_object_mut().unwrap().remove(craft_plugin::WIDGET_KEY);
+    assert_eq!(field("randomness", &plain, true).unwrap().0.slider, None);
+    for missing in ["minimum", "maximum"] {
+        let mut property = bounded.clone();
+        property.as_object_mut().unwrap().remove(missing);
+        assert_eq!(field("randomness", &property, true).unwrap().0.slider, None);
+        let mut command = entry("texture", "edit", json!([]));
+        command.input_schema = json!({"type":"object","properties":{"randomness":property}});
+        let warnings = craft_plugin::widget_warnings(&[command]);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].contains("texture.randomness"));
+        assert!(warnings[0].contains("minimum and maximum"));
+    }
+}
+
+#[test]
+fn entry_number_slider_commits_only_on_release() {
+    let ctx = crate::fonts::test_context();
+    let (field, _) =
+        field("randomness", &json!({"type":"number","minimum":0,"maximum":100,"default":20,"x-solidcraft-widget":"slider"}), true).unwrap();
+    let mut value = 20.0;
+    let mut commits = 0;
+    let mut frame = |events: Vec<egui::Event>| {
+        let mut rect = egui::Rect::NOTHING;
+        let mut output = ctx.run_ui(egui::RawInput { focused: true, events, ..Default::default() }, |ui| {
+            let (response, changed) = form_fields::number_slider(ui, &field.key, &field.label, &field.kind, &mut value, 0.0, 100.0);
+            rect = response.rect;
+            commits += usize::from(changed);
+        });
+        output.textures_delta.clear();
+        (rect, value, commits)
+    };
+    let (rect, _, _) = frame(vec![]);
+    let start = egui::pos2(rect.left() + 20.0, rect.center().y);
+    let end = egui::pos2(rect.left() + 80.0, rect.center().y);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+    let (_, during, count) = frame(vec![egui::Event::PointerMoved(end)]);
+    assert_eq!(during, 20.0);
+    assert_eq!(count, 0, "preview input stays unchanged during a drag");
+    let (_, released, count) = frame(vec![button(end, false)]);
+    assert!((0.0..=100.0).contains(&released));
+    assert_ne!(released, 20.0);
+    assert_eq!(count, 1, "one new preview input on release");
+    assert_eq!(frame(vec![]).2, 1);
+    // Double-click the adjacent value editor, select its text, and type a value.
+    let editor = egui::pos2(rect.right() - 12.0, rect.center().y);
+    frame(vec![egui::Event::PointerMoved(editor), button(editor, true)]);
+    frame(vec![button(editor, false)]);
+    frame(vec![button(editor, true)]);
+    frame(vec![button(editor, false)]);
+    let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+    frame(vec![key(egui::Key::A, egui::Modifiers { ctrl: true, command: true, ..Default::default() }), egui::Event::Text("37".into())]);
+    let (_, typed, _) = frame(vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+    assert_eq!(typed, 37.0, "the slider's adjacent value remains editable by typing");
+}

@@ -152,6 +152,8 @@ pub(crate) fn start_panel_picking(
 /// One property of an entry's input schema, as a field of the dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Field {
+    pub(crate) slider: Option<(f64, f64)>,
+    pub(crate) slider_warning: bool,
     pub(crate) key: String,
     pub(crate) label: String,
     /// The schema's `description`: the row label's hover text.
@@ -384,6 +386,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
         "x-solidcraft-enabled-when",
         "x-solidcraft-defaults",
         "x-solidcraft-grant",
+        craft_plugin::WIDGET_KEY,
         craft_plugin::layout::SECTION,
         craft_plugin::layout::UNIT_FROM,
         craft_plugin::layout::HELP,
@@ -521,6 +524,8 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            slider: craft_plugin::slider_bounds(property),
+            slider_warning: property.get(craft_plugin::WIDGET_KEY).is_some() && craft_plugin::slider_bounds(property).is_none(),
             length_scale: None,
         },
         input,
@@ -608,6 +613,8 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             hook: None,
             hook_baseline: None,
             layout: Layout::default(),
+            slider: None,
+            slider_warning: false,
             length_scale: None,
         },
         Input::Selection(Vec::new()),
@@ -3541,6 +3548,9 @@ fn body(
                     field.folder_chosen |= row_edited || *input != before;
                     if matches!(input, Input::Selection(_)) {
                         picks += 1;
+                    }
+                    if field.slider_warning {
+                        render(ui, [ToolField::status(&format!("slider_bounds:{}", field.key), &tr!("ui.plugin_slider_bounds", field = &field.key))]);
                     }
                     if let Some(hint) = &field.hint {
                         render(ui, [ToolField::status(&format!("hint:{}", field.key), hint)]);

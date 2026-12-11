@@ -42,6 +42,20 @@ fn show<'a>(host: &mut impl ToolBody, target: &'a str, field: &'a Field, row: Ro
 }
 
 pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, field: &Field, input: &mut Input) -> (bool, bool) {
+    if let (Some((lo, hi)), Input::Number(value)) = (field.slider, &mut *input) {
+        let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, value, lo, hi);
+        return (false, changed);
+    }
+    if let (Some((lo, hi)), Input::Typed(text)) = (field.slider, &mut *input)
+        && text.trim().is_empty()
+    {
+        let mut value = lo;
+        let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, &mut value, lo, hi);
+        if changed {
+            *input = Input::Number(value);
+        }
+        return (false, changed);
+    }
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))
 }
@@ -253,4 +267,25 @@ pub(super) fn describe_field(
         _ => false,
     };
     (browse, edited)
+}
+
+/// Retain an uncommitted drag while the entry preview continues to see the old input.
+pub(super) fn number_slider(ui: &mut egui::Ui, key: &str, label: &str, kind: &Kind, value: &mut f64, lo: f64, hi: f64) -> (egui::Response, bool) {
+    let id = ui.scope_id().with(("plugin_slider", key));
+    let mut draft = ui.ctx().data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(*value);
+    ui.label(label);
+    let step = match kind {
+        Kind::Number { step, .. } => *step,
+        _ => None,
+    };
+    let response = crate::ui_kit::slider(ui, &mut draft, lo..=hi, crate::ui_kit::Slider { step, ..Default::default() });
+    let mut changed = false;
+    if response.dragged() || response.is_pointer_button_down_on() {
+        ui.ctx().data_mut(|data| data.insert_temp(id, draft));
+    } else if response.drag_stopped() || response.changed() {
+        ui.ctx().data_mut(|data| data.remove::<f64>(id));
+        changed = *value != draft;
+        *value = draft;
+    }
+    (response, changed)
 }

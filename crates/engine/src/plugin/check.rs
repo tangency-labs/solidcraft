@@ -366,6 +366,16 @@ pub fn check(session: &Session, path: &str) -> CheckResult {
             return result;
         }
     };
+    if let Some(runtime) = &package.manifest.runtime {
+        for warning in craft_plugin::widget_warnings(&runtime.entries) {
+            result.problems.push(problem(
+                Severity::Warning,
+                craft_plugin::WIDGET_KEY,
+                warning,
+                "Set minimum and maximum to finite numbers to use a slider.",
+            ));
+        }
+    }
     for warning in package.swatch_warnings() {
         let picture = warning.starts_with(craft_plugin::swatches::IMAGE_KEY);
         result.problems.push(problem(
