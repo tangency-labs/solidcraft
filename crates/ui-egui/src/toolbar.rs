@@ -6,7 +6,7 @@ use crate::ui_kit::present::resolve;
 use crate::ui_kit::{self, Container, Edge, Surface};
 use egui::{Color32, FontId, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
-use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, StateOverlay, command_state};
+use solidcraft_engine::cmd::state::{self, COMPONENT_COLORS, SURFACE_TYPES, StateOverlay, command_state};
 #[cfg(test)]
 use solidcraft_engine::cmd::state::{PERSISTENT_COMMANDS, persistent_command};
 
@@ -44,7 +44,10 @@ pub fn panels(tab: &str) -> Vec<&'static str> {
 /// The groups that leave what is open (the sketch, the active component, the edit), pinned at
 /// the ribbon's right end when last: labelled Exit, their own buttons never shown pressed.
 pub(crate) fn exit_panel(tab: &str, panel: &str) -> bool {
-    matches!((tab, panel), ("SKETCH", "FINISH SKETCH") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING"))
+    matches!(
+        (tab, panel),
+        ("SKETCH", "FINISH SKETCH") | (crate::workspace::ASSEMBLE_MODE_TAB, "FINISH ASSEMBLE") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING")
+    )
 }
 
 /// Whether a panel of `tab` is on the ribbon now: an exit group only while there is something
@@ -441,13 +444,6 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Transient Update and Managed by controls follow the saved End items.
             let _ = draw_bar_offers(app, ui, &out);
             let tabs_end = out.tabs_end;
-            // The Creative switch takes the right end of the space left to the tabs, left of the
-            // End items, and hides when the tabs need that room. That space ends at the next
-            // part's edge, so it keeps a pill's gap.
-            let switch_right = tabs_end - 6.0;
-            let span = Rect::from_min_max(pos2(out.tabs_start.min(switch_right), out.offer.min.y), pos2(switch_right, out.offer.max.y));
-            let creative = if design_shown(app) { crate::creative_mode::bar_switch(app, ui, span) } else { None };
-            let tabs_end = creative.map_or(tabs_end, |c| tabs_end.min(c.left() - 8.0));
             // Narrow title bars can fit only part of the tab strip. Its hit regions must not
             // extend into the persistent report and window controls.
             let tabs_rect = Rect::from_min_max(pos2(out.tabs_start.min(tabs_end), r.top()), pos2(tabs_end, r.bottom()));
@@ -1372,7 +1368,7 @@ pub(crate) fn persistent_button_name(app: &SolveApp, command: &solidcraft_engine
 }
 
 fn persistent_hint(app: &SolveApp, command: &solidcraft_engine::CommandSpec, enabled: bool) -> Option<String> {
-    (enabled && command.id != COMPONENT_COLORS && persistent_pressed(app, command.id)).then(|| {
+    (enabled && command.id != COMPONENT_COLORS && command.id != SURFACE_TYPES && persistent_pressed(app, command.id)).then(|| {
         let name = persistent_button_name(app, command);
         tr!(solidcraft_ui_text::Locale::for_language(&app.preferences.language), "ui.viewport_status_clear_hint", name = &name)
     })
@@ -1429,11 +1425,12 @@ pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
     app.tr_label(&label).to_string()
 }
 
-/// SKETCH while editing a sketch and SHEET METAL while a sheet body is active take the contextual
-/// tab style; SHEET METAL is an ordinary tab otherwise. WELDMENTS selects itself on a frame member
-/// but keeps the ordinary tab look, as MODEL has when selected.
+/// SKETCH while editing a sketch, ASSEMBLE MODE while Assemble mode runs, and SHEET METAL while a
+/// sheet body is active take the contextual tab style; SHEET METAL is an ordinary tab otherwise.
+/// WELDMENTS selects itself on a frame member but keeps the ordinary tab look, as MODEL has when
+/// selected.
 pub(crate) fn contextual_tab(app: &SolveApp, tab: &str) -> bool {
-    tab == "SKETCH" || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
+    matches!(tab, "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB) || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
 }
 
 /// The names a tab is also published under: the tabs it took over.
@@ -1503,7 +1500,8 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
                 .collect(),
             floating: Container::for_layout(app.ui.layout, Surface::Panel).floating(),
-            underline: matches!(app.ui.tab.as_str(), "SKETCH" | "SHEET METAL").then(|| panel_accent(&t, &app.ui.tab, "")),
+            underline: matches!(app.ui.tab.as_str(), "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB | "SHEET METAL")
+                .then(|| panel_accent(&t, &app.ui.tab, "")),
             handles: TAB_HANDLES,
         };
         ribbon::tabs(ui, &row_data, row)
@@ -3735,6 +3733,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             match k {
                 // An editing embed's host has its own New, Open, Save, Close and settings.
                 Key::N | Key::O | Key::S | Key::W | Key::Comma if app.embed_editor => {}
+                // New, Open and Preferences answer Ctrl+N, Ctrl+O and Ctrl+Comma: a Shift chord on
+                // those keys that the user bound runs its command, as a bound Ctrl+Shift+W does.
+                Key::N | Key::O | Key::Comma
+                    if shown && mods.shift && !crate::keymap::commands_for(app, &crate::keymap::key_name(k, mods)).is_empty() =>
+                {
+                    ran.push(index);
+                    crate::keymap::press(app, &crate::keymap::key_name(k, mods), repeat);
+                }
                 // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
@@ -5937,6 +5943,32 @@ mod dropdown_tests {
         }
         h.step(&json!({"click":{"handle":"dropdown:sketch.line.midpoint"}})).unwrap();
         assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.line.midpoint"));
+    }
+
+    #[test]
+    fn sketch_create_offers_interactive_splines_and_keeps_data_commands_for_scripts() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
+        h.frames(4);
+        for (id, input) in [
+            ("sketch.spline.fit_tolerance", json!({"points":[[0,0],[5,2],[10,0]],"tolerance":0.01})),
+            ("sketch.spline.control_knots", json!({"points":[[0,10],[5,12],[10,10]],"degree":2,"knots":[0,0,0,1,1,1]})),
+        ] {
+            assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "the menu cannot supply arguments for {id}");
+            assert!(!crate::shortcut_box::search(&h.app, id).iter().any(|row| row.0 == id), "search cannot start {id} either");
+            let result = h.app.run(id, input).unwrap();
+            assert_eq!(result["curves"].as_array().map(Vec::len), Some(1), "{id} still runs with explicit data");
+        }
+        h.step(&json!({"click":{"handle":"create_family:Spline"}})).unwrap();
+        h.frames(4);
+        for id in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+            assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "missing interactive tool {id}");
+        }
+        h.step(&json!({"click":{"handle":"dropdown:sketch.spline.fit_point"}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.spline.fit_point"));
     }
 
     /// Plain rows (Point) and family rows (Slot) span the same width, so a plain row's hover
@@ -8933,7 +8965,7 @@ mod fill_width_tests {
                 for (panel, cmds, promote) in &lists {
                     let Some(rect) = crate::scenario::rect_of(&format!("panel:{tab}:{panel}")) else { continue };
                     on_bar += 1;
-                    if *panel != "FINISH SKETCH" {
+                    if !exit_panel(tab, panel) {
                         end = end.max(rect.right() + ribbon::PANEL_GAP);
                     }
                     if crate::toolbar_custom::buttons(&h.app, tab, panel, cmds, *promote).is_empty() {
@@ -9051,7 +9083,7 @@ mod fill_width_tests {
 }
 
 #[cfg(test)]
-mod sketch_return_tab_tests {
+mod mode_return_tab_tests {
     use super::*;
 
     /// #3250: finishing a sketch goes back to the tab it was started from, not always to MODEL.
@@ -9072,7 +9104,7 @@ mod sketch_return_tab_tests {
     /// A second sketch started from another tab returns to that tab, and a start tab that is
     /// not a normal toolbar tab (a stale name) falls back to MODEL.
     #[test]
-    fn sketch_return_tab_follows_each_sketch_and_falls_back_to_model() {
+    fn mode_return_tab_follows_each_sketch_and_falls_back_to_model() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         for start in ["SURFACE", "INSPECT"] {

@@ -1,0 +1,1 @@
+split: a split's imprint runs the bounded merge, so a split body's stored tolerances come out smaller where the old growth was past the bound, and a gap past it is refused (#23891)
