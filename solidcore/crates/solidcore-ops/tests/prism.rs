@@ -3571,6 +3571,29 @@ fn region_place_tells_material_hole_outside_and_boundary() {
     ));
 }
 
+/// #24937: a plane holding a face of the body sections it in that face. The box (0,0,0) to
+/// (20,10,5) has one face in each of z = 5, z = 0 and x = 0; the closed set of the box's points
+/// on such a plane is the face itself, so the section is one region of 20 x 10 = 200 (top and
+/// bottom) and 10 x 5 = 50 (the end), not a refusal as an open section. A plane just outside
+/// (z = 5.5) holds no point of the box: no region.
+#[test]
+fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
+    all_fixes();
+    let body = make_box([0.0, 0.0, 0.0], [20.0, 10.0, 5.0]).unwrap();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    for (plane, expected) in [(at(5.0), 200.0), (at(0.0), 200.0), (Plane::YZ, 50.0)] {
+        let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+        assert_eq!(cut.len(), 1, "{expected}");
+        assert!((cut.iter().map(area).sum::<f64>() - expected).abs() < 1e-9);
+    }
+    assert!(plane_section_regions(&body, &at(5.5), 1e-6)
+        .unwrap()
+        .is_empty());
+}
+
 /// A box's top face is the one planar face on the plane through its top, facing up with the
 /// face's area; a mid-height plane sections it in its footprint; overlap tells apart squares that
 /// share area from squares that only touch.
