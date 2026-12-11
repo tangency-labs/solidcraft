@@ -4920,11 +4920,13 @@ fn finish_pattern(
     // Placements picked for a new pattern that are each the first, root-level placement of their
     // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
     // timeline feature that keeps its name and places its copies from their seed, so they follow
-    // it when a joint moves it (#29369). An edited pattern keeps what it is given. So does a
+    // it when a joint moves it (#29369). A body or feature pattern redefined into one does too
+    // (#22942); an edited pattern of components keeps what it is given. So does a
     // pattern made with a component placed moved or turned active: its feature goes into that
     // component's frame, while the placements it copies are at the root.
     let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
-    let firsts = if comps.is_empty() && s.pattern_edit.is_none() && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    let edits_components = s.pattern_edit.and_then(|id| s.doc.feature(id)).is_some_and(|f| s.doc.is_component_pattern(f.id));
+    let firsts = if comps.is_empty() && !edits_components && at_root() { first_root_placements(&s.doc, &paths) } else { None };
     if comps.is_empty() {
         // A placement a linked subassembly keeps is that design's to place, picked by its path too.
         if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
@@ -4998,7 +5000,7 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a new pattern of each component's first, root-level \
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of each component's first, root-level \
      placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
      `name` is not used, and the copies do not follow the placements they copy when those move";
 
