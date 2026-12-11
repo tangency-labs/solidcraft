@@ -146,9 +146,12 @@ longer puts in the loop (#25597). It falls back to that profile, with a note. A 
 with a free curve (a conic, an ellipse, a spline) and no offset output is saved with one curve ID
 per span only where the span counts are what tells the region from another bounded by the same
 curves; else it names each curve once, so a parameter that changes how many spans a free curve is
-flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A free-curve pick an older version saved span
-by span keeps its exact meaning: after such a change it is an error until the profile is picked
-again. Commands still check a pick with the exact rule, so a curve list that names no profile is
+flattened into keeps the pick, and the pick falls back as a loop of lines, arcs and circles does. A pick saved span by span whose curves
+each make one stretch of its loop, three curves or more, is still found after such a change: by
+the order of those curves round the loop, when exactly one profile has that order. The region
+across a free curve, bounded by the same curves the other way round, never stands for it. Any
+other free-curve pick saved span by span (as older versions saved them) keeps its exact meaning:
+after such a change it is an error until the profile is picked again. Commands still check a pick with the exact rule, so a curve list that names no profile is
 refused when given.
 A sketch on such an extrude's cap falls back the same way: its certificate names the loop, and
 the cap of the same solid extrude at the same end, from the same sketch and on the same body,
