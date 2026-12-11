@@ -11514,3 +11514,145 @@ fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
     );
     assert!(result_both.is_manifold_solid().unwrap());
 }
+
+/// #30925: Cylinder A (r = 2.5, h = 27.5, axis Y, base (5, 0, 10)) cut by Torus B (centre
+/// (15, 10, 7.5), major 10, minor 5), whose top circle touches A's top generatrix at (5, 10, 12.5).
+/// The cut splits A into two solid pieces touching at (5, 10, 12.5); previously, the stepped
+/// radial-sector check on a short near-tangent edge along the grazing neck placed one torus cut
+/// face into the infinite region, inverting that piece and failing `SmBrep::Test #8 Bad Infinite Region`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form numerical oracle in test
+fn cylinder_cut_by_top_tangent_torus_satisfies_volume_identities() {
+    use solidcore_ops::make_torus;
+    use std::f64::consts::FRAC_PI_2;
+
+    // Exact analytic volumes:
+    //   V(A) = pi * 2.5^2 * 27.5
+    //   V(B) = 2 * pi^2 * 10 * 5^2
+    // Exact 1D slice integral for V(A cap B): substitute z = 10 + 2.5 * sin(alpha),
+    // alpha in [-pi/2, pi/2]; for each z-slice the intersection of the cylinder chord
+    // dx = 15 - x in [10 - w, 10 + w] (w = 2.5 * cos(alpha)), dy = y - 10 in [-10, 17.5]
+    // with the torus annulus r_lo <= sqrt(dx^2 + dy^2) <= r_hi (10 +- sqrt(25 - (z - 7.5)^2))
+    // has closed-form area via int sqrt(R^2 - x^2) dx.
+    let cap_area = |r: f64, x_lo: f64, x_hi: f64, y_max: f64| -> f64 {
+        let x_hi = x_hi.min(r);
+        if r <= 0.0 || x_lo >= x_hi {
+            return 0.0;
+        }
+        let x_flat = (r * r - y_max * y_max).max(0.0).sqrt();
+        let mut area = 0.0;
+        if x_lo < x_flat {
+            area += (x_hi.min(x_flat) - x_lo) * y_max;
+        }
+        let lo = x_lo.max(x_flat);
+        if lo < x_hi {
+            let antideriv = |x: f64| {
+                let xc = x.clamp(-r, r);
+                0.5 * (xc * (r * r - xc * xc).max(0.0).sqrt() + r * r * (xc / r).asin())
+            };
+            area += antideriv(x_hi) - antideriv(lo);
+        }
+        area
+    };
+
+    let v_a = PI * 2.5 * 2.5 * 27.5;
+    let v_b = 2.0 * PI * PI * 10.0 * 25.0;
+    let n = 4_000usize;
+    let da = PI / n as f64;
+    let v_inter_exact: f64 = (0..n)
+        .map(|i| {
+            let a = -FRAC_PI_2 + (i as f64 + 0.5) * da;
+            let ca = a.cos();
+            let z = 10.0 + 2.5 * a.sin();
+            let dz = z - 7.5;
+            let hr = (25.0 - dz * dz).max(0.0).sqrt();
+            let (r_lo, r_hi) = (10.0 - hr, 10.0 + hr);
+            let w = 2.5 * ca;
+            let (dx_lo, dx_hi) = (10.0 - w, 10.0 + w);
+            let slice = cap_area(r_hi, dx_lo, dx_hi, 10.0) - cap_area(r_lo, dx_lo, dx_hi, 10.0)
+                + cap_area(r_hi, dx_lo, dx_hi, 17.5)
+                - cap_area(r_lo, dx_lo, dx_hi, 17.5);
+            slice * (2.5 * ca) * da
+        })
+        .sum();
+    let v_cut_exact = v_a - v_inter_exact;
+    let v_union_exact = v_a + v_b - v_inter_exact;
+
+    for fixes_on in [false, true] {
+        if fixes_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
+        }
+        for seam in [0.6131_f64, 0.0_f64] {
+            let circle = Curve::Arc {
+                center: [5.0, 0.0, 10.0],
+                axis: [0.0, 1.0, 0.0],
+                reference: [-1.0, 0.0, 0.0],
+                radius: 2.5,
+                start: seam,
+                end: seam + TAU,
+            };
+            let make_a = || {
+                extrude(
+                    std::slice::from_ref(&circle),
+                    [0.0, 1.0, 0.0],
+                    27.5,
+                    0.0,
+                    DraftCorner::default(),
+                    true,
+                )
+                .unwrap()
+            };
+            let make_b = || make_torus([15.0, 10.0, 7.5], 10.0, 5.0).unwrap();
+
+            let cut = boolean(make_a(), make_b(), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let inter = boolean(make_a(), make_b(), BooleanOp::Intersect)
+                .unwrap()
+                .unwrap();
+            let uni = boolean(make_a(), make_b(), BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+
+            for (label, body) in [("cut", &cut), ("intersect", &inter), ("union", &uni)] {
+                assert!(
+                    body.is_manifold_solid().unwrap(),
+                    "fixes={fixes_on} seam={seam} {label}: not a manifold solid"
+                );
+                let chk = body.check(CheckLevel::All).unwrap();
+                assert!(
+                    chk.is_valid(),
+                    "fixes={fixes_on} seam={seam} {label}: CheckLevel::All failed:\n{}",
+                    chk.text
+                );
+            }
+
+            let v_cut = cut.volume(1e-6).unwrap();
+            let v_inter = inter.volume(1e-6).unwrap();
+            let v_uni = uni.volume(1e-6).unwrap();
+
+            assert!(
+                (v_cut - v_cut_exact).abs() < 1e-3,
+                "fixes={fixes_on} seam={seam}: V(A-B)={v_cut:.6} vs exact {v_cut_exact:.6}"
+            );
+            assert!(
+                (v_inter - v_inter_exact).abs() < 1e-3,
+                "fixes={fixes_on} seam={seam}: V(A∩B)={v_inter:.6} vs exact {v_inter_exact:.6}"
+            );
+            assert!(
+                (v_uni - v_union_exact).abs() < 1e-3,
+                "fixes={fixes_on} seam={seam}: V(A∪B)={v_uni:.6} vs exact {v_union_exact:.6}"
+            );
+            assert!(
+                ((v_cut + v_inter) - v_a).abs() < 1e-3,
+                "fixes={fixes_on} seam={seam}: V(A-B)+V(A∩B) != V(A)"
+            );
+            assert!(
+                ((v_uni + v_inter) - (v_a + v_b)).abs() < 1e-3,
+                "fixes={fixes_on} seam={seam}: V(A∪B)+V(A∩B) != V(A)+V(B)"
+            );
+        }
+    }
+}

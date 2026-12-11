@@ -1575,8 +1575,9 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
     ) -> Result<Option<RegionId>> {
         if !self.constrain_mated_regions {
             let found = self.find_region_of_other_face(k, primary, other, faceuse)?;
-            // A region none of the face's mated edges share was read wrong at one edge, and
-            // the merge cannot get past it (SolidCraft#19326).
+            // A region none of the face's mated edges share, or one on the wrong void/solid
+            // side when a shared region of the operation's side exists, was read wrong at one
+            // edge (SolidCraft#19326, #30925).
             let Some(region) = found else {
                 return Ok(None);
             };
@@ -1587,6 +1588,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                     faceuse,
                     &self.merge.intersector,
                     region,
+                    required_void,
                 )?
             {
                 return Ok(found);
