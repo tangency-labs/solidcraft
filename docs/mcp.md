@@ -115,7 +115,11 @@ Endpoints and multi-client serialization:
 
 - `POST /mcp` accepts JSON-RPC requests and notifications (up to 16 MiB). `initialize` creates a
   new per-client `Mcp-Session-Id` returned in the response header; subsequent requests must send
-  that `Mcp-Session-Id`. Requests return `200 OK` (`application/json`, or `text/event-stream` when
+  that `Mcp-Session-Id`. The server keeps at most 256 sessions. A session ends on `DELETE`, or
+  when the 256 seats are taken and a new client initializes: sessions unused for a day end then,
+  and when there are none, the session unused the longest gives its seat. A request that still
+  carries an ended session's id gets `404 Not Found`, on which the client initializes again.
+  Requests return `200 OK` (`application/json`, or `text/event-stream` when
   `Accept` requests SSE only); notifications return `202 Accepted`.
 - `DELETE /mcp` with `Mcp-Session-Id` closes that client's MCP session (`204 No Content`) without
   shutting down the shared SolidCraft server or disrupting other connected clients.
@@ -433,6 +437,20 @@ answering `step_mode: true` in its `mcp.options` reply. Off by default.
 solidcraft-cli mcp --step-mode
 ```
 
+`--step-log FILE` (or `SOLIDCRAFT_MCP_STEP_LOG=FILE`) appends one JSON line to `FILE` for every
+step that gets a `delta`, and for a step refused while a delta was asked for: what the step was
+and what it did, ready to train or evaluate a model on. Nothing leaves the machine.
+
+```json
+{"tool": "batch", "index": 3, "command": "solid.hole", "params": {"diameter": 5}, "delta": {"valid": true}}
+```
+
+Each line has `tool` (`execute` or `batch`; `call_command` logs as `execute`), `index` (the step's
+place in a batch), `command`, `params`, then `delta` or, for a refused step, `error`. An `execute`
+with `expect` adds `expect` and its `expectation` (`ok`, `measured`, `expected`, `mismatch`). A
+refused step followed by one that goes through is a failure and its fix. A line that cannot be
+written is dropped; the log never fails a step.
+
 ### Structured results
 
 `solidcraft-cli mcp --structured` is for programs that call the tools, such as a Python client,
@@ -634,8 +652,9 @@ An entry you changed (extra arguments, another program) is left as you have it. 
 
 SolidCraft also does this by itself: when the app starts it adds the `solidcraft` entry to each
 installed client (and refreshes its path after an update), and says once which clients it
-connected. It never touches an entry you changed. **Settings > Assistant > Make SolidCraft
-available to AI apps on this computer** turns it off, which removes the entries it added. Runs
+connected. It leaves alone an entry whose program or arguments you changed. Unticking
+**Preferences > Assistant > Add SolidCraft to AI apps** turns it off, which removes the entries
+that run `solidcraft-cli mcp`. Runs
 with `--control` or `SOLIDCRAFT_CONTROL_PORT` (automation) leave your clients alone.
 
 To configure a client by hand instead, these are the entries. OpenCode (`opencode.json`):
@@ -814,7 +833,7 @@ rollback still goes as one request and gets no per-step delta, which `delta_note
 | `new_design` | `name?`, `new_tab?` | Start an empty design. With `new_tab: true` in the desktop app it opens in a tab of its own and becomes the active design, and the design that was open stays open; the reply names it (`document_id`). This client's later calls that name no `document` act on that design, even when another client or the person shows another tab, until the client turns to another tab ([several clients](#desktop-app-management)); without `new_tab`, every later call acts on the active design. `execute` `document.list` lists the open designs and which is active, and `execute` `document.activate {document_id}` shows one ([design tabs](control-protocol.md#design-tabs-and-the-active-design)). When `document.list` says `start_page: true`, the File / Start page covers the design: `document.activate` with the active design's id brings it into view before you tell the user it is on screen. |
 | `cancel` | — | Bridged: cancel this server's request that was still running in the app when its call returned (`control.cancel`, see [Cancelling a request](#cancelling-a-request)). Headless: an error, as nothing is ever left running. Not a `batch` step. |
 | `open` | `path`, `new_tab?`, `up?`, `names?`, `geometry?`, and for a KiCad board `thickness?`, `components?`, `copper?`, `silkscreen?`, `holes?`, `color?`, `representation?` | Open a `.sc` design (or a `.solidcraft` one from an earlier release), a STEP file (`.step`/`.stp`) as a new design holding its bodies (an Import base feature), a 3MF/STL file as mesh bodies, or a KiCad board (`.kicad_pcb`, or the project's `.kicad_pro`) with its copper, silkscreen and component models; the KiCad options are `doc.open`'s own, the same as `execute` with `doc.open` takes, and the reply's `warnings` name each component model that could not be read, and why. With `new_tab: true` in the desktop app the file opens in a tab of its own and the design that was open stays open. Unlike `new_design`, its reply does not name the design: `execute` `document.revision` gives the id of the design that is active, `document.list` shows which design is active (a person busy in a dialog or tool at the window gets the new tab behind the active one), and `execute` `document.activate {document_id}` shows it before you edit (and makes it this client's own tab, see [several clients](#desktop-app-management)). |
-| `save` | `path?`, `format?` (container, json), `overwrite?` (default false) | Save the design (to its current file without `path`). A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. |
+| `save` | `path?`, `format?` (container, json), `overwrite?` (default false), `also_export?` (stl, 3mf, step) | Save the design (to its current file without `path`). A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. `also_export` also exports the design beside its file with the same name (`part.sc`: `part.stl`, `part.3mf`, `part.step`), replacing files already there; the reply's `also_exported` lists each and any error, which does not fail the save. Left out, the save follows the design's own choice (Design Properties, or `document.metadata.set` with `also_export`). |
 
 The `export` tool and an `export` step in `batch` take the same mesh options:
 
@@ -970,7 +989,8 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
 Errors: an unknown tool or arguments that don't match the tool's schema are JSON-RPC
 `-32602` errors (an unknown argument's error lists the tool's arguments); an engine failure
 (bad command parameters, a feature that fails) is a tool result with `isError: true` and the
-engine's message, which the model can read and correct.
+engine's message, which the model can read and correct. A request whose `id` is not a string or
+an integer (null included, as MCP requires) is refused unrun with `-32600` and a null `id`.
 
 ### Long-running requests
 
@@ -1186,6 +1206,17 @@ engine's reply directly, without an additional design-inspection request.
 
 ## Troubleshooting
 
+- **`solidcraft-cli` is running although SolidCraft is closed.** Usually an AI app started it: each one
+  with a `solidcraft` MCP server runs `solidcraft-cli mcp` itself, so the process can appear as
+  soon as that app starts, and closing SolidCraft doesn't end it. SolidCraft adds that entry to
+  the AI apps it finds ([client configuration](#client-configuration)). To end the process now,
+  for example before an update, quit those AI apps completely. To stop it coming back, untick
+  **Preferences > Assistant > Add SolidCraft to AI apps**, then restart the AI apps. This removes
+  each `solidcraft` entry that runs `solidcraft-cli mcp`, including any other settings in it, such as
+  `env`. An entry with another program or other arguments stays. If the process still starts (the
+  configuration file could not be written, for instance), delete the entry in that app's
+  configuration. A server you started yourself with [`mcp --http`](#streamable-http---http) doesn't
+  depend on an AI app: stop it where you started it.
 - **Check whether you are connected to the live app or headless (`version`).** Call `version {}`:
   it returns `{version, commit, mode}` where `mode` is `"app"` when bridged to the desktop window
   and `"headless"` when running in-process. Remember that `solidcraft-cli mcp` without `--connect`

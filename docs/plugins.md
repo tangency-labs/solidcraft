@@ -457,6 +457,30 @@ pinned to the ribbon keeps its button.
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
 ### Grouping ribbon buttons
 
 By default, every entry has its own button in the Model tab's **Plugins** group, including a
@@ -515,7 +539,10 @@ The host finds the entry by its namespaced `<plugin-id>.<entry>` command. The di
 enabled state and grant checks from every placement. Missing command-group grants leave Run off
 with an explanation. Opening a command dialog executes no plugin code; Run submits the
 existing `plugin.run` transaction. By default, importer menu entries show options before choosing
-a file, and File › Open and drag-and-drop import their paths directly.
+a file, and File › Open and drag-and-drop import their paths directly. So does a file named on the
+command line (`solidcraft part.smp`, also with `--read-only`), handed to a running SolidCraft by a
+second launch, or opened by the system: it goes to the importer that claims its extension, or, when
+none does, says that an importer plugin could open it.
 An importer entry may set `"file_first": true` in its manifest to choose the file before its
 options appear, so they can match the file. Its menu entry asks for the file first, and File › Open
 and drag-and-drop already have a path and go straight to the same form. Open file opens it as a
@@ -777,6 +804,13 @@ The manifest is refused when a heading is not text or is longer than 80 characte
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
 
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
+
 ### Font fields
 
 Mark a string property with `"x-solidcraft-font": true` to offer installed font families in the
@@ -796,6 +830,11 @@ The annotation must be `true` on a string property. It is a dialog hint: over MC
 value is still an ordinary string, and input checking accepts unknown names. The operation that
 uses the font reports an unknown font as usual. Other declared string constraints still apply.
 Use an ordinary `enum` or `oneOf` dropdown for a fixed list of names.
+
+With **Preview** on, the viewport uses the font highlighted with Up/Down
+while the picker stays open. Enter or a click accepts the font into the
+form. Escape dismisses the picker and restores the previous preview.
+The final button runs the command with the accepted font.
 
 ### Edit a stored operation through its normal form
 
@@ -1082,7 +1121,7 @@ A reply maps existing property names to patches, for example:
 
 Only `visible`, `enabled`, `choices`, `default`, `value` and `hint` are accepted. Choices must be
 an ordered subset of that property's own `oneOf` constants, satisfying declarative option
-conditions. The hook cannot add properties, change types, enable or reveal a declaratively
+conditions, except on a listed string (below). The hook cannot add properties, change types, enable or reveal a declaratively
 unavailable field, or bypass the input schema. A malformed reply is ignored **whole** with a
 warning. Defaults and values must satisfy the field schema and the narrowed choices. Hints are
 at most 1024 bytes of printable text; input and reply are at most 1 MiB each. A hint is drawn as
@@ -1107,6 +1146,39 @@ the entry. Tool schemas accept omitted keys for hook defaults; the original requ
 checked after the hook. Defaults fill omitted keys; supplied values are preserved. A value outside narrowed
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
+
+#### Choices the hook lists
+
+Some choices come from the user's own data: the tools of a tool library, saved presets, the parts
+of a catalogue. Mark a string property with `"x-solidcraft-choices": "hook"` and the entry's hook
+lists them, each with the title the dropdown shows:
+
+```json
+"tool": {"type": "string", "title": "Tool", "x-solidcraft-choices": "hook"}
+```
+
+```json
+{"tool": {"choices": [{"const": "T2", "title": "T2 1/4 in end mill"},
+                      {"const": "T8", "title": "T8 60° V-bit"}], "default": "T2"}}
+```
+
+- **What it is.** The annotation is `"hook"` on a plain `string` property: one that declares no
+  `enum`, `oneOf` or `format`, no `x-solidcraft-font` and no `x-solidcraft-grant`, since a dropdown
+  of titles must not hide a folder the user grants or replace the font picker. Anything else is
+  refused at install. The value stays a plain string, so scripts, MCP
+  tools and `plugin.run` send it as before, and the tool schema doesn't change.
+- **What the hook lists.** Up to 256 choices, each `{"const": value, "title": shown}` or a bare
+  string (shown as it is). Each value must fit the property (`minLength`, `maxLength`) and appear
+  once; a title is printable text of at most 256 characters. A list that breaks these is ignored
+  whole, as any malformed reply is.
+- **What the dialog shows.** While the hook's reply lists choices, the field is a dropdown of their
+  titles, and choosing one sets the value to its `const`. A value the list doesn't offer (typed
+  before the reply, or remembered) stays shown first until another is chosen, and Run checks it
+  as below. A listed empty value (`{"const": "", "title": "None"}`) is sent as `""` when chosen.
+  Until the hook replies, or when it lists none, the field is a text box, and the hook's `default`
+  or `value` for it may be any string.
+- **What Run checks.** As with narrowed choices: a value outside the list fails with
+  `invalid_input` naming `params.<field>`. With no list, the field takes any string.
 
 ### Selection fields
 
@@ -1536,6 +1608,14 @@ Lists and tables scroll virtually. A list or table leaves room for the controls 
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
+
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
 
 ### Panels from the UI kit's own controls (preview)
 
@@ -1974,6 +2054,10 @@ message catalog (`plugin_error.*`) in the window's language; the command line an
 `exhausted` (`limit` is `fuel`, `memory_mib`, `host_calls`, `stack_kib`, `deadline_ms` or `design_mib`, with
 `allowed`). The engine's own numbers for a stopped run (fuel used and left) go to the debug log.
 
+Native `file` and `doc` commands also stay within the caller's file scope. Plugin grants cannot widen it.
+Plugin scopes exclude hidden descendants, including when the caller explicitly approves a folder.
+Named grants and read-only input grants retain these caller restrictions.
+
 ## Plugin data in a design
 
 A plugin chooses the lifetime of each setting. Keep values that determine a particular part
@@ -2047,9 +2131,28 @@ Revoking approvals or disabling the plugin keeps its settings.
 
 ### Design storage (`storage@0.1`)
 
-A design container reserves `plugins/<plugin-id>/` for a plugin's own files. They are kept and
-saved back untouched when the plugin is missing, and opening a design never fails because a plugin
-is missing.
+A design container reserves `plugins/<plugin-id>/` for a plugin's own files. A supported key is
+`<plugin-id>/<relative-path>`, at most 255 bytes including the id and separators. The id has
+1..64 lowercase ASCII letters, digits or internal hyphens. Each path component contains ASCII
+letters, digits, `.`, `_` or `-`; it must be nonempty and cannot start with `.`. Unsupported names
+are ignored.
+
+SolidCraft loads up to 1024 valid, unique plugin files across all plugins. Missing plugins,
+excess files and unreadable supported data never prevent a design from opening. Readable files
+within the limit remain available, and warnings name supported files left out and the reasons.
+An incomplete design remains editable and autosaves normally. Use **Save As** to save your work
+to a different .sc file: it keeps all readable data and the warning, but cannot recreate the
+omitted files. SolidCraft refuses to overwrite the original source (including its filesystem
+aliases) while plugin data is missing. Recovery snapshots and partial copies record the omitted
+filenames, reasons and original source paths, so reopening or recovering them keeps this
+protection. It survives undo, cloning and edits to loaded files; saving the copy again is allowed.
+Keep the original to recover its unread data separately. Plain JSON still cannot carry loaded
+binary files; use a container for those.
+
+When nothing is missing, readable files are saved back byte for byte even if the plugin is absent.
+Every container writer checks the file count once before writing, including designs without mesh
+imports. Low-level byte encoders can make partial snapshots with omission evidence; file writers
+must check the recorded source paths before replacing a file.
 
 A command plugin keeps its own data there with the `storage@0.1` capability and a data format
 number. Its manifest lists the `storage.*` commands it calls, like any other command, and it

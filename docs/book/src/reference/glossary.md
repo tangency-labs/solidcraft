@@ -671,6 +671,19 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
 
+### Make symmetric
+
+A Form edit that pairs the control points through the cage layout and mirrors one side onto the
+other about a plane, then keeps the Form symmetric about that plane.
+
+- **In SolidCraft:** `form.prototype.make_symmetric` with `axis` or `plane`, `keep` and
+  `tolerance`; `form.prototype.inspect` reports the plane as `symmetry_plane`; a Form's saved
+  `symmetry` carries `normal` for a tilted plane.
+- **Don't use:** mirror (Mirror copies bodies or features), symmetrize.
+- **Elsewhere:** symmetrize, make symmetric.
+- **For translators:** not Mirror, which makes a mirrored copy; this changes one Form so that its
+  two halves match.
+
 ### master spline
 
 One tooth left out, or one space filled, in a shaft spline, so that the hub goes on in one position only.
@@ -1383,6 +1396,7 @@ share a catalogue entry. Each meaning below gets its own term and, in time, its 
 | | a hole sized for a bolt to pass through | clearance (hole) | the Hole dialog's Hole Tap Type, `ui.hole_clearance` |
 | | the room a Combine cut leaves round its tools | offset (Combine) | the Combine dialog's Offset, `ui.combine_offset` |
 | | the room between a tab and its slot, on each side | clearance (joint) | the Tab and Slot dialog's Clearance row, `ui.tab_slot.clearance` |
+| | the radial room a modelled thread's profile is moved by, so printed parts fit | clearance (thread) | the Thread dialog's Clearance row, `ui.thread_clearance` |
 | Fit | fit the view to the model | fit (view) | the view's Fit action, `ui.fit` |
 | | how much room a clearance hole leaves around the bolt | clearance fit | the Hole dialog's Fit, `ui.clearance_fit` |
 | Flat | a hole's flat bottom | flat bottom | the Hole dialog's tip |

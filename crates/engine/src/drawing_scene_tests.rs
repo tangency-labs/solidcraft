@@ -1,11 +1,13 @@
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
+use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group;
-use solidcraft_doc::drawing::view::{DetailBoundary, View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
@@ -259,6 +261,7 @@ fn labels(record: &Sheet) -> Set {
             language: String::new(),
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
+            text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
         },
         &[],
         true,
@@ -890,6 +893,120 @@ fn a_move_and_its_undo_project_nothing() {
     assert_eq!(bytes(&undone.scene), bytes(&before.scene));
 }
 
+/// The lines of view `id` on `sheet`, in paint order. A projected view that still shows its last
+/// picture has the same text.
+fn view_line_text(sheet: &SheetView, id: u64) -> String {
+    let groups: Vec<_> = sheet.scene.groups.iter().filter(|group| group.object == id).collect();
+    serde_json::to_string(&groups).unwrap_or_default()
+}
+
+/// The basis a projected view on `side` of `parent` resolves to, an aligned side or a pictorial corner.
+fn beside_basis(parent: &Plane, side: &str, projection: Projection) -> Plane {
+    let beside = match side {
+        "left" => Beside::Side(ProjectedSide::Left),
+        "right" => Beside::Side(ProjectedSide::Right),
+        "above" => Beside::Side(ProjectedSide::Above),
+        "below" => Beside::Side(ProjectedSide::Below),
+        "above_right" => Beside::Diagonal(Diagonal::AboveRight),
+        "above_left" => Beside::Diagonal(Diagonal::AboveLeft),
+        "below_right" => Beside::Diagonal(Diagonal::BelowRight),
+        "below_left" => Beside::Diagonal(Diagonal::BelowLeft),
+        _ => panic!("unknown side {side}"),
+    };
+    beside.basis(parent, projection, Axonometry::Isometric).unwrap_or_else(|error| panic!("{side}: {error}"))
+}
+
+/// Changing the base view's orientation redraws every projected view: the four aligned sides and the
+/// four pictorial corners. Each isometric corner, and an isometric view turned in the paper plane, is
+/// a different projection of an asymmetric block, so a view that keeps its old lines has not followed
+/// the base.
+#[test]
+fn projected_views_follow_every_base_orientation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 25, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = s.drawing("test").unwrap();
+    let sheet = drawing.sheets[0].id;
+    let base_name = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [180.0, 140.0]}))["view"].clone();
+    let base = ids::decode(base_name.as_str().unwrap()).unwrap();
+    let sides = ["left", "right", "above", "below", "above_right", "above_left", "below_right", "below_left"];
+    let mut children = Vec::new();
+    for side in sides {
+        let mut params = json!({"parent": base_name, "side": side});
+        // A pictorial view is placed apart. The aligned sides take their own place beside the base.
+        if !matches!(side, "left" | "right" | "above" | "below") {
+            let at = match side {
+                "above_right" => [340.0, 230.0],
+                "above_left" => [40.0, 230.0],
+                "below_right" => [340.0, 40.0],
+                _ => [40.0, 40.0],
+            };
+            params["place"] = json!({"at": at});
+        }
+        let made = run(&mut s, "drawing.view.projected", params);
+        children.push((side, ids::decode(made["view"].as_str().unwrap()).unwrap()));
+    }
+    let front = settled(&mut s, sheet);
+    assert!(front.views.iter().all(|view| view.status == Status::Drawn), "front: {:?}", front.views);
+    let front_lines: Vec<_> = children.iter().map(|(_, id)| view_line_text(&front, *id)).collect();
+    assert!(front_lines.iter().all(|lines| !lines.is_empty()));
+
+    // Isometric corners, then the same corners turned in the paper plane. Each one folds every
+    // side off the front view's axes, so none of those pictures may stay.
+    let isometric = [
+        json!("iso_front_right"),
+        json!("iso_front_left"),
+        json!("iso_back_right"),
+        json!("iso_back_left"),
+        serde_json::to_value(ViewDirection::rotated(NamedView::IsoFrontRight, 90.0)).unwrap(),
+        serde_json::to_value(ViewDirection::rotated(NamedView::IsoBackLeft, 35.0)).unwrap(),
+    ];
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for orientation in isometric {
+        let projections = s.drawing_scenes.projections;
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(base), "set": {"view": orientation}}));
+        let now = settled(&mut s, sheet);
+        assert!(
+            s.drawing_scenes.projections > projections,
+            "{orientation}: changing the base drew no view again (projected views kept their last lines)"
+        );
+        assert!(now.stale.is_empty(), "{orientation}: still stale {:?}", now.stale);
+        assert!(now.views.iter().all(|view| view.status == Status::Drawn), "{orientation}: {:?}", now.views);
+        let drawing = s.drawing("test").unwrap();
+        let parent = drawing.resolve_view(base).unwrap().basis;
+        let mut lines = Vec::new();
+        for (index, (side, id)) in children.iter().enumerate() {
+            let got = drawing.resolve_view(*id).unwrap().basis;
+            let expect = beside_basis(&parent, side, drawing.projection);
+            assert_eq!((got.x, got.y), (expect.x, expect.y), "{orientation} {side}");
+            let text = view_line_text(&now, *id);
+            assert_ne!(text, front_lines[index], "{orientation} {side:?}: the view still shows the front projection");
+            assert!(seen.iter().all(|earlier| earlier[index] != text), "{orientation} {side:?}: same lines as another isometric orientation");
+            lines.push(text);
+        }
+        seen.push(lines);
+    }
+    // The six principal views still fold from the base, and front again is the picture we started with.
+    for orientation in ["top", "bottom", "back", "left", "right", "front"] {
+        let projections = s.drawing_scenes.projections;
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(base), "set": {"view": orientation}}));
+        let now = settled(&mut s, sheet);
+        assert!(s.drawing_scenes.projections > projections, "{orientation}: changing the base drew no view again");
+        assert!(now.views.iter().all(|view| view.status == Status::Drawn), "{orientation}: {:?}", now.views);
+        let drawing = s.drawing("test").unwrap();
+        let parent = drawing.resolve_view(base).unwrap().basis;
+        for (side_name, id) in &children {
+            let got = drawing.resolve_view(*id).unwrap().basis;
+            let expect = beside_basis(&parent, side_name, drawing.projection);
+            assert_eq!((got.x, got.y), (expect.x, expect.y), "{orientation} {side_name}");
+            if orientation == "front" {
+                let index = children.iter().position(|(name, _)| *name == *side_name).unwrap();
+                assert_eq!(view_line_text(&now, *id), front_lines[index], "front again draws the original {side_name} projection");
+            }
+        }
+    }
+}
+
 /// A view's picture moves with its lines: its rectangle by exactly the offset, its pixels and
 /// opacity as they were.
 #[test]
@@ -1027,7 +1144,6 @@ fn a_view_the_sheet_refuses_names_the_line() {
         plane_box: None,
         unbroken: None,
         frame: None,
-        exact_break_strokes: false,
         owners: Some(Arc::new(owners)),
         why: None,
         chord_mm: None,
@@ -1310,6 +1426,20 @@ fn a_dimensions_text_waits_for_its_font_off_the_windows_thread() {
     drop(hold);
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
     assert!(!s.drawing_scenes.dimensions[&added].drawn.pending);
+}
+
+/// A drawing's text height is part of what its dimensions are drawn in: changing it draws the
+/// sheet's dimensions again instead of keeping the text drawn before.
+#[test]
+fn changing_the_text_height_draws_the_dimensions_again() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let p = json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}});
+    run(&mut s, "drawing.dimension.add", p);
+    let usual = settled(&mut s, sheet);
+    run(&mut s, "drawing.set", json!({"text_height": 7.0}));
+    let taller = settled(&mut s, sheet);
+    assert_eq!(bytes(&taller.scene), bytes(&built(&s, sheet).scene), "as a fresh sheet draws it");
+    assert_ne!(bytes(&taller.scene), bytes(&usual.scene), "the sheet was drawn again");
 }
 
 /// A drawing's length format is part of what its dimensions are drawn in: changing it draws the
@@ -1859,7 +1989,7 @@ fn an_overlay_that_moves_alone_draws_its_view_again() {
     run(&mut s, "joint.limits", json!({"joint": "Hinge", "min": 0, "max": 60}));
     run(&mut s, "drawing.open", drawing);
     // At 60°: 20 cos 60° across the plate, and 2 sin 60° of its thickness.
-    let at_60 = 20.0 * 60f64.to_radians().cos() + 2.0 * 60f64.to_radians().sin();
+    let at_60 = 20.0 * 60f64.to_radians().det_cos() + 2.0 * 60f64.to_radians().det_sin();
     assert!((height(&mut s) - at_60).abs() < 1e-6, "{}", height(&mut s));
     assert_eq!(bytes(&settled(&mut s, sheet).scene), bytes(&built(&s, sheet).scene));
 }
@@ -2278,7 +2408,7 @@ fn a_dimension_on_a_posed_view_is_drawn_and_follows_its_position() {
     assert!(run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)})).get("out_of_date").is_none());
     run(&mut s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"pose": [{"joint": "Hinge", "values": [30]}]}}));
     let after = settled(&mut s, sheet);
-    let turned = 20.0 + 20.0 * 30f64.to_radians().cos() - 2.0 * 30f64.to_radians().sin();
+    let turned = 20.0 + 20.0 * 30f64.to_radians().det_cos() - 2.0 * 30f64.to_radians().det_sin();
     assert!((tips_apart(group_of(&after.scene, id)) - turned).abs() < 1e-6, "{turned}");
     assert_eq!(bytes(&after.scene), bytes(&built(&s, sheet).scene));
 }
@@ -2687,7 +2817,6 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3085,7 +3214,6 @@ fn a_views_box_is_what_it_draws() {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             chord_mm: None,
@@ -3339,7 +3467,6 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             hatches: Vec::new(),
@@ -3684,7 +3811,6 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
@@ -3703,6 +3829,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         fonts: Vec::new(),
         why: None,
         pending: false,
+        tip_mm: None,
         layout: Default::default(),
         neighbours: Vec::new(),
     };
@@ -3737,7 +3864,6 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         boundary: None,
         plane_box: None,
         unbroken: None,
-        exact_break_strokes: false,
         frame: Some(frame),
         owners: None,
         why: None,
@@ -3751,7 +3877,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         .map(|i| {
             let at = |j| {
                 let a = std::f64::consts::TAU * f64::from(j % 38) / 38.0;
-                centre(i) + Vec2::new(0.5 * a.cos(), 0.3 * a.sin())
+                centre(i) + Vec2::new(0.5 * a.det_cos(), 0.3 * a.det_sin())
             };
             stroke((0..38).map(|j| Seg2::Line { a: at(j), b: at(j + 1) }).collect())
         })
@@ -3778,6 +3904,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                text_height: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
             let resolved = Resolved {
@@ -3802,6 +3929,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
+                crate::drawing_dimension_paper::text_height_mm(drawing, &dimension),
             )
             .unwrap();
             DrawnDimension {
@@ -3816,6 +3944,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 pending: paper.pending,
                 layout: paper.layout,
                 neighbours: vec![],
+                tip_mm: None,
             }
         })
         .collect();
@@ -3854,7 +3983,6 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
@@ -3875,6 +4003,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
             fonts,
             why: None,
             pending: false,
+            tip_mm: None,
             layout: Default::default(),
             neighbours: Vec::new(),
         }
@@ -7469,7 +7598,7 @@ fn a_turned_views_sketch_turns_with_it() {
         let (path, _, _) = stroke_path(&cached_sketch_group(&shown.scene, id).items[0]);
         let (start, end) = (path[0].start(), path[0].end());
         assert!(start.dist(at(0.0)) < 1e-9 && end.dist(at(50.0)) < 1e-9, "{degrees}: over the model: {start:?} {end:?}");
-        let (sin, cos) = degrees.to_radians().sin_cos();
+        let (sin, cos) = degrees.to_radians().det_sin_cos();
         assert!((end - start).dist(Vec2::new(cos, sin) * 25.0) < 1e-9, "{degrees}: {:?}", end - start);
     }
     run(&mut s, "drawing.view.edit", json!({"view":ids::encode(front),"set":{"rotation":0}}));
@@ -7521,7 +7650,6 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
-        exact_break_strokes: false,
         owners: None,
         why: None,
         hatches: Vec::new(),
@@ -7700,7 +7828,6 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         plane_box: None,
         unbroken: None,
         frame: None,
-        exact_break_strokes: false,
         owners: None,
         why: None,
         chord_mm: None,
@@ -8110,7 +8237,7 @@ fn sheet_fill_dots_are_physical_disks_and_unrepresentable_widths_refuse() {
     for item in &group.items {
         let Item::Fill { region } = item else { panic!("a dot became a stroke") };
         assert!(region.holes.is_empty());
-        assert!((region.area() - std::f64::consts::PI * 0.125f64.powi(2)).abs() < 1e-10);
+        assert!((region.area() - std::f64::consts::PI * 0.125f64.det_powi(2)).abs() < 1e-10);
         let Seg2::Arc { center, radius, .. } = region.outer.segs[0] else { panic!("a disk was sampled") };
         assert_eq!(radius, 0.125);
         centers.push((center.x as i32, center.y as i32));
@@ -9808,7 +9935,7 @@ fn a_section_view_draws_its_cutting_line_with_arrows_and_letter_on_its_parent() 
     let v = Vec2::new;
     assert_eq!(wide_pieces_of(cut), vec![vec![(v(150.0, 140.0), v(150.0, 146.0))], vec![(v(150.0, 174.0), v(150.0, 180.0))]]);
     // An arrow at each end: its base on the line's end, its tip 3 mm the arrows' way (+x on paper).
-    let side = 3.0 * (std::f64::consts::PI / 18.0).tan();
+    let side = 3.0 * (std::f64::consts::PI / 18.0).det_tan();
     let fills: Vec<Vec<Vec2>> = cut
         .items
         .iter()
@@ -10294,7 +10421,7 @@ fn odd_angle_cross_bores_export_no_sub_micron_stroke() {
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
         run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 32, "base": [20, 15, -1], "operation": "cut", "targets": ["Block"]}));
         let a = f64::to_radians(degrees);
-        let (cos_a, sin_a) = (a.cos(), a.sin());
+        let (cos_a, sin_a) = (a.det_cos(), a.det_sin());
         let base = [20.0 - 40.0 * cos_a, 15.0 - 40.0 * sin_a, 10.0];
         run(
             &mut s,
@@ -10354,7 +10481,7 @@ fn cross_bore_two_point_length(d: &str) -> Option<f64> {
     let (x0, y0, rest) = cross_bore_xy(rest)?;
     let rest = rest.strip_prefix('L')?;
     let (x1, y1, rest) = cross_bore_xy(rest)?;
-    rest.is_empty().then_some((x1 - x0).hypot(y1 - y0))
+    rest.is_empty().then_some((x1 - x0).det_hypot(y1 - y0))
 }
 
 /// Length of the straight pieces of `d` (`L`, and `Z` back to the subpath start). An arc or curve
@@ -10370,7 +10497,7 @@ fn cross_bore_straight_length(d: &str) -> f64 {
                 let Some((x, y, next)) = cross_bore_xy(&rest[cmd.len_utf8()..]) else { break };
                 if cmd == 'L' {
                     if let Some((px, py)) = pen {
-                        total += (x - px).hypot(y - py);
+                        total += (x - px).det_hypot(y - py);
                     }
                 } else {
                     start = Some((x, y));
@@ -10380,7 +10507,7 @@ fn cross_bore_straight_length(d: &str) -> f64 {
             }
             'Z' | 'z' => {
                 if let (Some((px, py)), Some((sx, sy))) = (pen, start) {
-                    total += (sx - px).hypot(sy - py);
+                    total += (sx - px).det_hypot(sy - py);
                 }
                 pen = start;
                 rest = &rest[cmd.len_utf8()..];
@@ -10586,7 +10713,7 @@ fn a_ring_of_mixed_hole_sizes_draws_one_bolt_circle() {
         (0..n)
             .map(|i| {
                 let a = std::f64::consts::TAU * i as f64 / n as f64;
-                [50.0 + r * a.cos(), 50.0 + r * a.sin(), size(i)]
+                [50.0 + r * a.det_cos(), 50.0 + r * a.det_sin(), size(i)]
             })
             .collect()
     };
@@ -10651,7 +10778,7 @@ fn a_detail_view_cuts_its_bolt_circle_and_marks_to_its_window() {
     let scene = settled(&mut s, sheet).scene;
     let (crosses, circles) = crosses_and_circles(&scene, detail);
     assert_eq!((crosses.len(), circles.len()), (1, 1), "{crosses:?} {circles:?}");
-    assert!((circles[0].2 - 2.0 * 0.4f64.asin()).abs() < 1e-6, "{circles:?}");
+    assert!((circles[0].2 - 2.0 * 0.4f64.det_asin()).abs() < 1e-6, "{circles:?}");
     assert_eq!(bytes(&scene), bytes(&built(&s, sheet).scene));
 }
 
@@ -10770,7 +10897,7 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
     let arc_pts: Vec<Vec2> = (0..=n)
         .map(|i| {
             let a = FRAC_PI_2 * i as f64 / n as f64;
-            Vec2::new(100.0 + r * a.cos(), 100.0 + r * a.sin())
+            Vec2::new(100.0 + r * a.det_cos(), 100.0 + r * a.det_sin())
         })
         .collect();
     let arc_path: Vec<Seg2> = arc_pts.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }).collect();
@@ -10826,7 +10953,6 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             plane_box: None,
             unbroken: None,
             frame: None,
-            exact_break_strokes: false,
             owners: None,
             why: None,
             hatches: Vec::new(),
@@ -10977,7 +11103,7 @@ fn changing_and_clearing_breaks_invalidates_only_the_affected_view_cache() {
 }
 
 #[test]
-fn a_retained_circle_is_accepted_but_a_crossing_curve_and_outside_band_are_refused() {
+fn a_retained_circle_and_a_circle_crossing_the_breaks_are_accepted_but_an_outside_band_is_refused() {
     let (mut s, _, [front, _]) = front_and_top();
     let mut candidate = (**s.drawing("test").unwrap()).clone();
     Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == front).unwrap()).breaks = Some(scene_break(130.0, 170.0));
@@ -10992,39 +11118,104 @@ fn a_retained_circle_is_accepted_but_a_crossing_curve_and_outside_band_are_refus
     Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(30.0, 70.0));
     // The existing circle at x=140, radius 10 is wholly beyond the band [30,70].
     validate_broken_view(&s, &candidate, top).unwrap();
-    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(scene_break(130.0, 145.0));
-    let why = validate_broken_view(&s, &candidate, top).unwrap_err().to_string();
-    assert!(why.contains("break boundary"), "{why}");
+    // #29414: the circle runs from x=130 to x=150, so both lines of the band [135,145] cross it
+    // twice. It is split there: the third of it between the lines goes, the rest keeps its radius,
+    // and the part past the band moves 5 mm (10 mm removed, a 5 mm gap) towards the other.
+    let crossing = scene_break(135.0, 145.0);
+    Arc::make_mut(candidate.views.iter_mut().find(|view| view.id == top).unwrap()).breaks = Some(crossing.clone());
+    validate_broken_view(&s, &candidate, top).unwrap();
     assert!(s.drawing("test").unwrap().view(top).unwrap().breaks.is_none());
+    set_scene_break(&mut s, top, Some(crossing));
+    let sheet = s.drawing("test").unwrap().view(top).unwrap().sheet;
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|view| view.view == top).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|group| group.object == top && group.kind == ObjectKind::View).unwrap();
+    let arcs: Vec<_> = group
+        .items
+        .iter()
+        .flat_map(|item| match item {
+            Item::Stroke { path, .. } => path.as_slice(),
+            _ => &[],
+        })
+        .filter_map(|seg| match seg {
+            Seg2::Arc { center, radius, sweep, .. } if (*radius - 10.0).abs() < 1e-8 => Some((*center, *sweep)),
+            _ => None,
+        })
+        .collect();
+    // The far side's centre is the near side's moved 5 mm back towards it.
+    let moved = arcs.iter().map(|(center, _)| center.x).fold(f64::INFINITY, f64::min);
+    assert!(arcs.iter().all(|(center, _)| (center.x - moved).abs() < 1e-8 || (center.x - (moved + 5.0)).abs() < 1e-8), "{arcs:?}");
+    assert!(arcs.iter().any(|(center, _)| (center.x - (moved + 5.0)).abs() < 1e-8), "{arcs:?}");
+    let swept: f64 = arcs.iter().map(|(_, sweep)| sweep.abs()).sum();
+    assert!((swept - 4.0 * std::f64::consts::FRAC_PI_3).abs() < 1e-8, "{swept} of {arcs:?}");
 }
 
-/// A circular rim seen obliquely is an ellipse. Its ordinary paper strokes are chords with a
-/// bounded deviation, so two vertical cuts through its middle must never use them as straight edges.
+/// #29414 as reported: a hole drilled at an angle near one end of a rail is an ellipse in the top
+/// view. It no longer stops a break through the middle of the rail, which shortens the view.
 #[test]
-fn ellipse_chords_cannot_be_used_as_break_geometry_with_or_without_a_cached_view() {
+fn an_angled_hole_away_from_the_cut_no_longer_stops_a_break() {
     let mut s = Session::default();
-    run(&mut s, "solid.cylinder", json!({"diameter":40, "height":20, "body_name":"Pin"}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 20, "height": 10, "body_name": "Rail"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 30, "base": [160, 10, -8], "axis": [1, 0, 1], "operation": "cut", "targets": ["Rail"]}),
+    );
     run(&mut s, "drawing.create", json!({}));
-    let made = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1", "view":"iso", "scale":"1:1"}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
     let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
-    let params = json!({"view":made["view"], "angle_rad":-std::f64::consts::FRAC_PI_2, "breaks":[{"start":-8,"end":8,"gap_mm":3}]});
-    for cached in [false, true] {
-        if cached {
-            let _ = settled(&mut s, sheet);
-            let drawn = &s.drawing_scenes.views[&view].drawn;
-            assert_eq!(drawn.status, Status::Drawn);
-            assert!(!drawn.exact_break_strokes);
-            let items = &drawn.group.as_ref().unwrap().items;
-            assert!(items.iter().any(|item| matches!(item, Item::Stroke { path, .. } if path.len() > 2)));
-            assert!(
-                items.iter().all(|item| matches!(item, Item::Stroke { path, .. } if path.iter().all(|segment| matches!(segment, Seg2::Line { .. }))))
-            );
-        }
-        let why = s.execute("drawing.view.break", &params).unwrap_err().to_string();
-        assert!(why.contains(BREAK_REQUIRES_EXACT_LINES), "{why}");
-        assert!(s.drawing("test").unwrap().view(view).unwrap().breaks.is_none());
-    }
+    let reply = run(
+        &mut s,
+        "drawing.view.break",
+        json!({"view": made["view"], "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 60, "end": 120, "gap_mm": 5}]}),
+    );
+    assert!((reply["shortening_mm"].as_f64().unwrap() - 55.0).abs() < 1e-6, "{reply}");
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|v| v.view == view).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|group| group.object == view && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((high.x - low.x - 145.0).abs() < 1e-6, "{low:?} {high:?}");
+}
+
+/// #29414: an edge whose paper stroke is a curve other than a circular arc (here an oval plate's
+/// outline, seen from above) no longer stops a break. Two vertical cuts through the oval's middle
+/// cut its outline as they cut straight edges, with or without a cached view, and the view is drawn
+/// shortened by what they remove less the gap.
+#[test]
+fn a_break_cuts_an_oval_outline_with_or_without_a_cached_view() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [100, 0], "major": [200, 0], "minor_radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 5, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let made = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().view(view).unwrap().sheet;
+    let mut candidate = (**s.drawing("test").unwrap()).clone();
+    Arc::make_mut(candidate.views.iter_mut().find(|v| v.id == view).unwrap()).breaks = Some(scene_break(60.0, 140.0));
+    // Before the view is drawn: projected once for the check.
+    validate_broken_view(&s, &candidate, view).unwrap();
+    let unbroken = settled(&mut s, sheet);
+    let group = unbroken.scene.groups.iter().find(|group| group.object == view && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((high.x - low.x - 200.0).abs() < 1e-6, "{low:?} {high:?}");
+    // Once drawn: from the cached projection.
+    validate_broken_view(&s, &candidate, view).unwrap();
+    let params = json!({"view": made["view"], "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": [{"start": 60, "end": 140, "gap_mm": 5}]});
+    let reply = run(&mut s, "drawing.view.break", params);
+    assert!((reply["shortening_mm"].as_f64().unwrap() - 75.0).abs() < 1e-6, "{reply}");
+    let drawn = settled(&mut s, sheet);
+    assert_eq!(drawn.views.iter().find(|v| v.view == view).unwrap().status, Status::Drawn);
+    let group = drawn.scene.groups.iter().find(|group| group.object == view && group.kind == ObjectKind::View).unwrap();
+    let (low, high, _) = reach(group);
+    assert!((high.x - low.x - 125.0).abs() < 1e-6, "{low:?} {high:?}");
+    // Each side of the cut keeps its outline as strokes of several pieces, not one per chord, and
+    // the two zigzag marks span the oval where the lines cross it.
+    let strokes: Vec<_> = group.items.iter().filter_map(|item| if let Item::Stroke { path, .. } = item { Some(path) } else { None }).collect();
+    assert!(strokes.iter().any(|path| path.len() > 2), "{strokes:?}");
+    assert_eq!(strokes.iter().filter(|path| path.len() == 12).count(), 2, "two zigzag marks");
 }
 
 #[test]
@@ -11102,7 +11293,6 @@ fn a_break_shortens_a_plain_cylinder_and_tube_and_keeps_full_length_dimension() 
 
     let unbroken = settled(&mut s, sheet);
     assert_eq!(unbroken.views.iter().find(|v| v.view == front).unwrap().status, Status::Drawn);
-    assert!(s.drawing_scenes.views[&front].drawn.exact_break_strokes, "side view of cylinder has exact break strokes");
 
     let broken_reply = run(&mut s, "drawing.view.break", break_params);
     assert_eq!(broken_reply["count"], 1);
@@ -11166,7 +11356,7 @@ fn broken_rail_arc_strokes_keep_their_closed_flag_width_and_source_index() {
     }
     let group = Group { object: 1, kind: ObjectKind::View, items };
     let owners: Vec<_> = (0..7).map(Some).collect();
-    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT).unwrap();
+    let (shortened, sources) = cut_to_breaks(&group, &owners, &frame, &map, LineGroup::DEFAULT, CHORD_MM).unwrap();
     let arcs: Vec<_> = shortened
         .items
         .iter()
@@ -11249,9 +11439,19 @@ fn ordinate_search_builds_one_leader_per_member() {
         let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
 
         LEADERS.with(|count| count.set(0));
-        let laid =
-            paper::paper_group(dimension, &resolved[0], &on.frame, on.rotation, None, on.line_group, paper::TextDirection::of(d), &fonts, local)
-                .unwrap();
+        let laid = paper::paper_group(
+            dimension,
+            &resolved[0],
+            &on.frame,
+            on.rotation,
+            None,
+            on.line_group,
+            paper::TextDirection::of(d),
+            &fonts,
+            local,
+            crate::drawing_dimension_paper::text_height_mm(d, dimension),
+        )
+        .unwrap();
         let built = LEADERS.with(std::cell::Cell::get);
         assert_eq!(laid.layout.lines.len(), target_count + 1);
         assert_eq!(built, target_count + 1, "the paper-edge search rebuilt leaders for {target_count} targets");

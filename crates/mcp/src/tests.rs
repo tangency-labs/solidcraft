@@ -1,5 +1,6 @@
 //! An agent builds parts through MCP only and verifies them through MCP only.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 use serde_json::{Value, json};
@@ -96,6 +97,31 @@ fn headless_catalogue_atomic_batch_failure_keeps_presets_and_layout_and_session_
     assert_eq!(got["state"]["capabilities"]["native_windows"], false);
     assert!(plain.call("engine.execute", json!({"command":"layout.reset"})).is_err());
     assert!(solidcraft_engine_app::session().run_script(&json!({"commands":[{"command":"layout.get"}]})).is_err());
+}
+
+/// A headless server's own design, named in `document` by its file's path, is found whichever way
+/// the path is spelled for that file: with `.` in it, and on Windows with `/` for `\` or in other
+/// letter case, as the desktop app finds an open tab by path.
+#[test]
+fn headless_document_by_path_matches_any_spelling_of_its_own_file() {
+    use crate::Backend;
+    let dir = std::env::temp_dir().join(format!("solidcraft-mcp-own-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Plate.sc");
+    let mut h = Headless::new(solidcraft_engine_app::session());
+    h.call("engine.execute", json!({"command": "file.save", "params": {"path": path}})).unwrap();
+    let text = path.to_string_lossy().into_owned();
+    let mut spellings = vec![text.clone(), dir.join(".").join("Plate.sc").to_string_lossy().into_owned()];
+    if cfg!(windows) {
+        spellings.extend([text.replace('\\', "/"), text.to_lowercase()]);
+    }
+    for spelled in spellings {
+        let got = h.call("engine.execute", json!({"command": "doc.info", "document": spelled}));
+        assert!(got.is_ok(), "{spelled}: {got:?}");
+    }
+    let other = dir.join("Other.sc").to_string_lossy().into_owned();
+    assert!(h.call("engine.execute", json!({"command": "doc.info", "document": other})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -659,6 +685,11 @@ fn skill_reference_returns_bundled_text_without_backend_calls() {
         ),
         (
             "solidcraft-checking",
+            "reference/check-loop.md",
+            include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/check-loop.md")),
+        ),
+        (
+            "solidcraft-checking",
             "reference/porting.md",
             include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
         ),
@@ -744,7 +775,7 @@ fn skill_reference_refuses_unknown_names_and_paths_with_available_choices() {
         assert!(text.contains("Available files: SKILL.md, reference.md"), "{text}");
     }
     for (skill, files) in [
-        ("solidcraft-checking", "SKILL.md, reference/porting.md"),
+        ("solidcraft-checking", "SKILL.md, reference/check-loop.md, reference/porting.md"),
         ("solidcraft-editing", "SKILL.md"),
         ("solidcraft-reporting", "SKILL.md, reference/report-template.md"),
     ] {
@@ -2398,6 +2429,49 @@ fn batch_delta_per_step_and_step_mode() {
     assert!(r.get("delta").is_none(), "off unless asked: {r}");
 }
 
+/// `--step-log`: one JSON line per step that got a delta, and one for a step refused while a delta
+/// was asked for, so a failure and the step that fixed it are both there. An `execute` with
+/// `expect` logs its expectation; a read gets no delta and no line, and a call that asks no delta
+/// logs nothing.
+#[test]
+fn step_log_writes_each_checked_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps.jsonl");
+    let log = crate::StepLog::open(&path).unwrap();
+    let mut s = server().with_step_log(Some(log));
+    tool(
+        &mut s,
+        "execute",
+        json!({"command": "solid.box", "params": {"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]}, "delta": true, "expect": {"bodies": 1}}),
+    );
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1, "corner": [50, 0, 0]}}));
+    raw_tool(
+        &mut s,
+        "batch",
+        json!({"rollback": false, "delta": true, "commands": [
+            {"command": "solid.hole", "params": {"position": [10, 10, 10], "diameter": 5, "depth": 10}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.fillet", "params": {"edges": [[400, 400, 400]], "radius": 1}},
+        ]}),
+    );
+    let rows: Vec<Value> = std::fs::read_to_string(&path).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!((rows[0]["tool"].as_str(), rows[0]["command"].as_str()), (Some("execute"), Some("solid.box")), "{}", rows[0]);
+    assert_eq!(rows[0]["params"]["length"], 40, "{}", rows[0]);
+    assert_eq!(rows[0]["delta"]["bodies"]["added"][0]["name"], "Body1", "{}", rows[0]);
+    assert_eq!(rows[0]["expect"], json!({"bodies": 1}), "{}", rows[0]);
+    assert_eq!(rows[0]["expectation"]["ok"], true, "{}", rows[0]);
+    assert_eq!(
+        (rows[1]["tool"].as_str(), rows[1]["index"].as_u64(), rows[1]["command"].as_str()),
+        (Some("batch"), Some(0), Some("solid.hole")),
+        "{}",
+        rows[1]
+    );
+    assert_eq!(rows[1]["delta"]["bodies"]["changed"][0]["faces_change"], 1, "{}", rows[1]);
+    assert_eq!((rows[2]["index"].as_u64(), rows[2]["command"].as_str()), (Some(2), Some("solid.fillet")), "{}", rows[2]);
+    assert!(rows[2]["error"].is_string() && rows[2].get("delta").is_none(), "{}", rows[2]);
+}
+
 #[test]
 fn helper_sketches_can_be_hidden() {
     let mut s = server();
@@ -3963,7 +4037,7 @@ fn sheetmetal_skill_example_builds_as_documented() {
     let mut s = server();
     tool(&mut s, "batch", example);
     // AL2 rule (2 mm, K 0.5, R 1 mm); 200x100 base; 150 mm at 90 deg / 20 mm, 50 mm at 45 deg / 15 mm.
-    let setback45 = 3.0 * 22.5f64.to_radians().tan();
+    let setback45 = 3.0 * 22.5f64.to_radians().det_tan();
     let want = 2.0 * (200.0 * 100.0 - 150.0 * 3.0 - 50.0 * setback45 + 150.0 * (PI + 17.0) + 50.0 * (PI / 2.0 + 15.0 - setback45));
     let volume = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().expect("a volume");
     assert!((volume - want).abs() < 1e-4, "the reference states {want} mm3, the build gives {volume}");
@@ -4075,7 +4149,7 @@ fn mechanisms_skill_example_moves_as_documented() {
     assert!(near(&wing, [0.0, 20.0, 1.5]), "joined where it was modelled: {wing:?}");
 
     // The tip at (0, 30 cos θ, 30 sin θ), the root at (0, 0, -40): L² = 2500 + 2400 sin θ.
-    let stroke = |deg: f64| (2500.0 + 2400.0 * deg.to_radians().sin()).sqrt() - 50.0;
+    let stroke = |deg: f64| (2500.0 + 2400.0 * deg.to_radians().det_sin()).sqrt() - 50.0;
     assert!((stroke(20.0) - 7.6268).abs() < 5e-5, "the reference states {}", stroke(20.0));
     exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 20}));
     let list = exec(&mut s, "joint.list", json!({}));
@@ -4086,7 +4160,7 @@ fn mechanisms_skill_example_moves_as_documented() {
     assert!(near(&wing2, [0.0, -18.281, 8.250]), "{wing2:?}");
 
     // The rod reaches +10 mm where L = 60: sin θ = 11/24.
-    let stop = (11.0f64 / 24.0).asin().to_degrees();
+    let stop = (11.0f64 / 24.0).det_asin().to_degrees();
     assert!((stop - 27.280).abs() < 5e-4, "the reference states {stop}");
     let r = exec(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 45}));
     assert_eq!(r["stopped_by_loop"]["joint"], "Stroke", "{r}");
@@ -4185,6 +4259,7 @@ fn skills_name_only_real_tools_and_commands() {
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-editing/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/porting.md")),
+        include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-checking/reference/check-loop.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/SKILL.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-mechanisms/reference.md")),
         include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-reporting/SKILL.md")),
@@ -5718,7 +5793,7 @@ fn server_with_big_sketch(options: crate::Options) -> Server {
     let points: Vec<[f64; 2]> = (0..720)
         .map(|i| {
             let t = f64::from(i) / 720.0 * std::f64::consts::TAU;
-            [30.0 * t.cos(), 30.0 * t.sin()]
+            [30.0 * t.det_cos(), 30.0 * t.det_sin()]
         })
         .collect();
     tool(
@@ -5916,6 +5991,14 @@ fn compact_output_follows_the_apps_preference() {
     assert!(inspect_design_is_compact(&mut s));
     let mut s = Server::new(app(vec![not_running])).with_options(crate::Options { compact: true, ..Default::default() });
     assert!(inspect_design_is_compact(&mut s));
+}
+
+/// #30774: `--compact` holds for a call made before anything is listed.
+#[test]
+fn command_line_options_hold_before_the_first_listing() {
+    let compact = crate::Options { compact: true, ..Default::default() };
+    let mut s = server().with_options(compact);
+    assert!(s.listed_options().compact);
 }
 
 /// #3704: a fake desktop app that records the app-management methods it is asked.
@@ -7046,9 +7129,9 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let skills = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "skill", "solidcraft-m");
     assert_eq!(skills, ["solidcraft-mechanisms", "solidcraft-modeling"]);
     let all_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "file", "");
-    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/porting.md", "reference/report-template.md"]);
+    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]);
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
-    assert_eq!(scoped_files, ["reference/porting.md"]);
+    assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");
@@ -8432,6 +8515,155 @@ fn side_call_serves_document_list_concurrently_while_slow_open_is_in_flight() {
     server_thread.join().unwrap();
 }
 
+/// At the operating system's thread limit a read sent while another call is in flight has no
+/// thread to be answered on: it takes its turn behind that call instead of ending the session, and a
+/// session with no thread to read on is an error, not a panic (#26214).
+#[test]
+fn a_side_call_the_system_gives_no_thread_takes_its_turn() {
+    solidcraft_engine_app::install();
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, _) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("engine.execute"), Some("document.list")) => {
+            json!({"ok": true, "result": {"documents": [{"document_id": "doc-1", "name": "Design 1", "active": true}]}})
+        }
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let refuse = Arc::new(AtomicBool::new(false));
+    let refusing = Arc::clone(&refuse);
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.refuse_threads = refusing;
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+
+    let open = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "open", "arguments": {"path": "part.solidcraft", "new_tab": true}}});
+    writeln!(to_server, "{open}").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+    refuse.store(true, Ordering::SeqCst);
+    let list = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "execute", "arguments": {"command": "document.list", "params": {}}}});
+    writeln!(to_server, "{list}").unwrap();
+    // Time for a side call to be answered, had it a thread.
+    std::thread::sleep(Duration::from_millis(300));
+    release_open.store(true, Ordering::SeqCst);
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut line = String::new();
+    replies.read_line(&mut line).unwrap();
+    let first: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(first["id"], 1, "with no thread the read waits its turn: {first}");
+    line.clear();
+    replies.read_line(&mut line).unwrap();
+    let second: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(second["id"], 2, "{second}");
+    assert!(second["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("doc-1"), "{second}");
+    drop(to_server);
+    server_thread.join().unwrap();
+
+    // No thread at all: serving fails with the reason.
+    let mut s = Server::new(Box::new(Headless::default()));
+    s.refuse_threads = Arc::new(AtomicBool::new(true));
+    let served = s.serve(std::io::Cursor::new(Vec::new()), Vec::new());
+    assert_eq!(served.map_err(|e| e.kind()), Err(std::io::ErrorKind::WouldBlock));
+}
+
+/// A read-only call answered while another is in flight has its arguments checked as ever. One
+/// its tool's schema refuses is not answered on the side: it takes its turn and gets the refusal
+/// it gets when nothing is in flight. Answered on the side it ran with the argument dropped, so
+/// `measure` given `bodys` for `body` measured every body and said nothing.
+#[test]
+fn a_side_call_with_arguments_its_tool_refuses_is_refused_not_run_without_them() {
+    use std::io::{BufRead, Write};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let release_open = Arc::new(AtomicBool::new(false));
+    let open_started = Arc::new(AtomicBool::new(false));
+    let release = Arc::clone(&release_open);
+    let started = Arc::clone(&open_started);
+    let (addr, seen) = scripted_app(move |req| match (req["method"].as_str(), req["params"]["command"].as_str()) {
+        (Some("engine.execute"), Some("doc.open")) => {
+            started.store(true, Ordering::SeqCst);
+            let began = Instant::now();
+            while !release.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            json!({"ok": true, "result": {"opened": true}})
+        }
+        (Some("engine.execute"), Some("document.list")) => {
+            json!({"ok": true, "result": {"documents": [{"document_id": "doc-1", "name": "Design 1", "active": true}]}})
+        }
+        (Some("engine.execute"), Some("inspect.measure")) => json!({"ok": true, "result": {"body_count": 2, "bodies": []}}),
+        (Some("document.selection"), _) => json!({"ok": true, "result": {"selection": null}}),
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let (stdin, mut to_server) = std::io::pipe().unwrap();
+    let (from_server, stdout) = std::io::pipe().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut s = Server::new(Box::new(crate::Remote::new(&addr, None)));
+        s.serve(std::io::BufReader::new(stdin), stdout).unwrap();
+    });
+    let mut send = |id: u64, name: &str, arguments: Value| {
+        writeln!(to_server, "{}", json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}}))
+            .unwrap();
+    };
+    send(1, "open", json!({"path": "part.solidcraft", "new_tab": true}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !open_started.load(Ordering::SeqCst) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(open_started.load(Ordering::SeqCst));
+
+    // While `open` is blocked: a `measure` with an argument it doesn't take, then a call that is
+    // answered on the side.
+    send(2, "measure", json!({"bodys": ["Body1"]}));
+    send(3, "execute", json!({"command": "document.list", "params": {}}));
+
+    let mut replies = std::io::BufReader::new(from_server);
+    let mut next = || {
+        let mut line = String::new();
+        replies.read_line(&mut line).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    };
+    let listed = next();
+    assert_eq!(listed["id"], 3, "only the call its tool accepts is answered while `open` is blocked: {listed}");
+    release_open.store(true, Ordering::SeqCst);
+    let opened = next();
+    assert_eq!(opened["id"], 1, "{opened}");
+    let refused = next();
+    assert_eq!(refused["id"], 2, "{refused}");
+    assert!(refused["error"]["message"].as_str().unwrap_or_default().contains("measure: unknown argument `bodys`"), "{refused}");
+    assert!(!seen.lock().unwrap().1.iter().any(|m| m == "engine.execute inspect.measure"), "the refused call measured nothing");
+
+    drop(to_server);
+    server_thread.join().unwrap();
+}
+
 /// Pure read-only inspection calls (`measure`, `execute { command: "joint.list" }`, and
 /// `execute { command: "component.links" }`) are served concurrently via `side_call` while a slow
 /// `component.link_mode` call is blocked in flight on `scripted_app`, never stalling behind it.
@@ -8596,6 +8828,14 @@ fn side_call_and_remote_read_only_classification_stay_aligned() {
         let line = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {}}}).to_string();
         assert!(crate::server::side_call(&line).is_some(), "tool {tool} must be allowed as side_call");
     }
+    // A request id that is not a string or an integer is not answered apart: it takes its turn
+    // and is refused there, as it is when nothing is in flight.
+    for id in [json!(null), json!(1.5), json!(true), json!({"n": 1})] {
+        let line = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "measure", "arguments": {}}}).to_string();
+        assert!(crate::server::side_call(&line).is_none(), "id {id} must not be answered as a side_call");
+    }
+    let line = json!({"jsonrpc": "2.0", "id": "m-1", "method": "tools/call", "params": {"name": "measure", "arguments": {}}}).to_string();
+    assert!(crate::server::side_call(&line).is_some(), "a string id is a side_call");
 
     for mutating in ["component.link_mode", "solid.box", "doc.open", "parameters.change", "edit.checkpoint", "plugin.run"] {
         let line =

@@ -279,7 +279,7 @@ pub(super) fn run(s: &mut Session, p: &Value, circular: bool) -> Result<Value> {
 /// with a copy along it, as `sketch.offset` makes one for its distance. Its parameter takes the
 /// spacing's expression. A spacing the call gives changes a driving dimension's parameter. For a
 /// driven one, only the spacing it has is taken. A direction that no longer steps loses its
-/// dimension.
+/// dimension, and the pattern keeps a driving one's expression.
 fn spacing_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, index: usize, p: &Value, cmd: &str) -> Result<Vec<String>> {
     let pattern = sk.patterns.get(index).cloned().ok_or_else(|| bad(cmd, "missing sketch pattern"))?;
     let SketchPatternKind::Rectangular { count, count2, spacing, spacing2, row, row2, .. } = &pattern.kind else {
@@ -295,6 +295,9 @@ fn spacing_dimensions(sk: &mut Sketch, doc: &mut solidcraft_doc::Document, index
             .cloned();
         if n < 2 || row.distance != PatternDistance::CountSpacing {
             if let Some(c) = existing {
+                if let Some(param) = c.param.as_deref().and_then(|p| doc.param(p)) {
+                    expressions.entry(key.to_string()).or_insert_with(|| param.expr.clone());
+                }
                 sk.constraints.retain(|k| k.id != c.id);
             }
             continue;

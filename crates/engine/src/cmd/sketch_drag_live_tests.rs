@@ -1,6 +1,7 @@
 //! Live drags (`sketch.drag` with `live: true`): each frame solves the sketch once, without a
 //! rank analysis, and evaluates nothing after it; the gesture's end evaluates the model once.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -573,6 +574,6 @@ fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
             assert!((a - b).abs() < 1e-9, "{entity}, live {live}: {a} != {b}");
         }
         let start = pt(&s, "l1.start");
-        assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
+        assert!((start.x - 10.0).det_hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
 }

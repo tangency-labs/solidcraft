@@ -10,8 +10,9 @@
 //! like a linked offset; a corner's arc is exact. Every pair of fitted spans is proven
 //! apart except at the nodes they share. The result is ordinary curves: it is not linked
 //! to its source.
-use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point};
+use super::{Certificate, H, MAX_OFFSET_WORK, MAX_PIECES, OFFSET_TOLERANCE, Result, bad, certify, certify_hermite, normal_point, too_many_pieces};
 use crate::{CurveKind, Sketch, fit_beziers_mode};
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use solidcraft_geom::prelude::*;
 
@@ -58,7 +59,7 @@ enum Src {
 }
 
 fn rotate(v: Vec2, angle: f64) -> Vec2 {
-    v * angle.cos() + v.perp() * angle.sin()
+    v * angle.det_cos() + v.perp() * angle.det_sin()
 }
 
 /// The plain offset of a chain, by a global parameter `u = piece index + local parameter`.
@@ -130,7 +131,7 @@ impl Raw {
         if !(speed > 1e-12) || !speed.is_finite() {
             return Err(bad("offset source has a stationary tangent"));
         }
-        Ok(Some((v, v.cross(a) / speed.powi(3))))
+        Ok(Some((v, v.cross(a) / speed.det_powi(3))))
     }
     /// Velocity of the plain offset. On a piece it is the source velocity scaled by
     /// `1 - d·k`, negative where the offset runs backwards inside a fold.
@@ -157,6 +158,9 @@ impl Raw {
         }
         let mut segs = Vec::new();
         let mut seg_kinds = Vec::new();
+        // Counted to the end of the chain when it is over the limit, so the refusal can say
+        // how many pieces it has (#30286).
+        let mut count = 0usize;
         for (curve, forward) in order {
             // Lines and arcs of the chain come from their analytic form, free-form curves exactly.
             let mut pieces = sk.exact_pieces(*curve);
@@ -174,12 +178,15 @@ impl Raw {
                     _ => Kind::Free,
                 };
                 let exact = exact_pieces(piece)?;
-                seg_kinds.extend(std::iter::repeat_n(kind, exact.len()));
-                segs.extend(exact);
+                count = count.saturating_add(exact.len());
+                if count <= MAX_PIECES {
+                    seg_kinds.extend(std::iter::repeat_n(kind, exact.len()));
+                    segs.extend(exact);
+                }
             }
-            if segs.len() > MAX_PIECES {
-                return Err(bad("offset source has too many pieces"));
-            }
+        }
+        if count > MAX_PIECES {
+            return Err(too_many_pieces(count, order.len()));
         }
         // The joints as given, before any stationary tail is replaced.
         let ends: Vec<(Vec2, Vec2)> = segs.iter().map(|s: &Seg2| (s.point_at(0.0), s.point_at(1.0))).collect();
@@ -250,9 +257,9 @@ fn exact_pieces(seg: Seg2) -> Result<Vec<Seg2>> {
                     let half = step / 2.0;
                     Seg2::Conic {
                         a: center + Vec2::from_angle(a0) * radius,
-                        apex: center + Vec2::from_angle(a0 + half) * (radius / half.cos()),
+                        apex: center + Vec2::from_angle(a0 + half) * (radius / half.det_cos()),
                         b: center + Vec2::from_angle(a0 + step) * radius,
-                        w: half.cos(),
+                        w: half.det_cos(),
                     }
                 })
                 .collect())
@@ -316,11 +323,11 @@ fn corner(a: &Seg2, b: &Seg2, d: f64) -> Result<Option<Src>> {
     let at = a.point_at(1.0);
     let ta = a.derivative(1.0).normalized().ok_or_else(|| bad("offset source has a stationary tangent"))?;
     let tb = b.derivative(0.0).normalized().ok_or_else(|| bad("offset source has a stationary tangent"))?;
-    let sweep = ta.cross(tb).atan2(ta.dot(tb));
+    let sweep = ta.cross(tb).det_atan2(ta.dot(tb));
     if sweep.abs() > std::f64::consts::PI - 1e-6 {
         return Err(bad("the offset source turns back on itself at a joint"));
     }
-    let step = d.abs() * 2.0 * (sweep.abs() / 2.0).sin();
+    let step = d.abs() * 2.0 * (sweep.abs() / 2.0).det_sin();
     if step <= KINK {
         return Ok(None);
     }
@@ -1077,7 +1084,7 @@ fn hermite_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2, wo
         if !(speed > 1e-12) || !speed.is_finite() {
             return Err(bad("offset source has a stationary tangent"));
         }
-        let curvature = v.cross(a) / speed.powi(3);
+        let curvature = v.cross(a) / speed.det_powi(3);
         let velocity = v * (1.0 - raw.d * curvature);
         // A span the offset runs backwards over (inside a fold) is not a span of this curve.
         if !(1.0 - raw.d * curvature > 0.0) {
@@ -1288,7 +1295,7 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
                 return None;
             }
             let (u, v) = (first - center, last - center);
-            let mut sweep = u.cross(v).atan2(u.dot(v));
+            let mut sweep = u.cross(v).det_atan2(u.dot(v));
             if ccw && sweep <= 0.0 {
                 sweep += std::f64::consts::TAU;
             } else if !ccw && sweep >= 0.0 {
@@ -1300,7 +1307,7 @@ fn exact_run(raw: &Raw, run: &[(usize, f64, f64)], first: Vec2, last: Vec2) -> O
                 .filter_map(|(i, from, to)| match raw.piece(*i) {
                     Ok(Src::Seg(Seg2::Conic { a, b, .. })) => {
                         let (p, q) = (*a - center, *b - center);
-                        Some(p.cross(q).atan2(p.dot(q)).abs() * (to - from))
+                        Some(p.cross(q).det_atan2(p.dot(q)).abs() * (to - from))
                     }
                     _ => None,
                 })
@@ -1460,7 +1467,7 @@ impl Prim {
                 // The tangents at the ends meet at the apex; a little slack covers the
                 // nodes' rounding off the exact circle.
                 let half = sweep / 2.0;
-                let apex = center + Vec2::from_angle(start_angle + half) * (radius / half.cos() * (1.0 + 1e-9) + 1e-9);
+                let apex = center + Vec2::from_angle(start_angle + half) * (radius / half.det_cos() * (1.0 + 1e-9) + 1e-9);
                 Points { points: [p0, apex, p1, p1], len: 3 }
             }
         }
@@ -1697,7 +1704,7 @@ fn samples(raw: &Raw) -> Vec<f64> {
         let mut stack = vec![(a, b, 0u8)];
         while let Some((lo, hi, depth)) = stack.pop() {
             let turn = match (direction(lo), direction(hi)) {
-                (Some(p), Some(q)) => p.cross(q).atan2(p.dot(q)).abs(),
+                (Some(p), Some(q)) => p.cross(q).det_atan2(p.dot(q)).abs(),
                 _ => f64::INFINITY,
             };
             if turn <= 0.35 || depth >= 16 || budget == 0 {
@@ -2185,6 +2192,33 @@ mod tests {
         (9.6, 0.0),
         (0.0, 0.0),
     ];
+
+    /// #30286: a chain of two splines of 130 fit points each (the halves of an ellipse) has
+    /// more pieces in all than an offset takes. The refusal says how many it has, the limit and
+    /// how to get under it, as it does for one curve, and leaves the sketch as it was.
+    #[test]
+    fn a_chain_with_too_many_pieces_names_its_count_the_limit_and_the_remedy() {
+        let mut sk = Sketch::new();
+        let at = |i: usize| {
+            let a = i as f64 / 258.0 * std::f64::consts::TAU;
+            Vec2::new(20.0 * a.det_cos(), 12.5 * a.det_sin())
+        };
+        let points: Vec<usize> = (0..258).map(|i| sk.add_point(at(i), None).unwrap()).collect();
+        let half = |sk: &mut Sketch, pts: Vec<usize>| {
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap()
+        };
+        let upper = half(&mut sk, points[..130].to_vec());
+        let lower = half(&mut sk, points[129..].iter().copied().chain([points[0]]).collect());
+        let order = [(upper, true), (lower, true)];
+        let pieces: usize = order.iter().map(|(curve, _)| sk.exact_pieces(*curve).len()).sum();
+        assert!(sk.exact_pieces(upper).len() <= MAX_PIECES && pieces > MAX_PIECES, "{pieces}");
+        let before = sk.clone();
+        let error = sk.offset_freeform_chain(&order, -0.5).unwrap_err().to_string();
+        for part in [format!("{pieces} pieces"), format!("at most {MAX_PIECES}"), "sketch.spline.fit_tolerance".into(), "Chain".into()] {
+            assert!(error.contains(&part), "{part}: {error}");
+        }
+        assert_eq!(sk, before);
+    }
 
     #[test]
     fn trimmed_offset_of_closed_spline_with_tight_notch() {
@@ -2744,7 +2778,7 @@ mod tests {
     fn ring(n: usize, r: f64) -> Vec<Prim> {
         let step = std::f64::consts::TAU / n as f64;
         let node = |k: usize| Vec2::from_angle((k % n) as f64 * step) * r;
-        let handle = 4.0 / 3.0 * (step / 4.0).tan() * r;
+        let handle = 4.0 / 3.0 * (step / 4.0).det_tan() * r;
         (0..n)
             .map(|k| {
                 let (a, b) = (k as f64 * step, (k + 1) as f64 * step);
