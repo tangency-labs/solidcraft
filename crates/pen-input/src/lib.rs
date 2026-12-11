@@ -129,6 +129,7 @@ impl Wiggle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     #[test]
     fn pen_wiggle_synthetic_samples_require_two_local_quick_reversals() {
         for axis in [emath::vec2(1.0, 0.0), emath::vec2(0.0, 1.0), emath::vec2(0.6, 0.8)] {
@@ -192,7 +193,7 @@ mod tests {
     fn broad_sharp_shakes_work_after_a_long_line_at_different_sample_rates() {
         for hz in [60, 120, 240, 500] {
             for angle in [0.0_f32, 0.7, 1.6, 2.8] {
-                let axis = emath::vec2(angle.cos(), angle.sin());
+                let axis = emath::vec2(angle.det_cos(), angle.det_sin());
                 let side = emath::vec2(-axis.y, axis.x);
                 for amplitude in [12.0, 30.0, 70.0, 150.0, 280.0] {
                     for leg_seconds in [0.08, 0.12] {
@@ -227,7 +228,7 @@ mod tests {
     fn ordinary_lines_corrections_loops_and_handwriting_do_not_switch() {
         for hz in [60, 120, 240, 500] {
             for angle in [0.0_f32, 0.7, 1.6] {
-                let rotate = |x, y| Pos2::ZERO + emath::vec2(angle.cos() * x - angle.sin() * y, angle.sin() * x + angle.cos() * y);
+                let rotate = |x, y| Pos2::ZERO + emath::vec2(angle.det_cos() * x - angle.det_sin() * y, angle.det_sin() * x + angle.det_cos() * y);
                 for scale in [2.51_f32, 3.0, 6.0, 15.0, 40.0, 100.0] {
                     for seconds in [0.3, 1.0, 4.0] {
                         for shape in 0..7 {
@@ -236,12 +237,12 @@ mod tests {
                                     let phase = t * std::f32::consts::TAU;
                                     let (x, y) = match shape {
                                         0 => (scale * t * 3.0, 0.0),
-                                        1 => (scale * t * 3.0, (phase * 3.0).sin() * 0.75),
-                                        2 => (scale * phase.cos(), scale * phase.sin()),
-                                        3 => (scale * phase.sin(), scale * (phase * 2.0).sin()),
-                                        4 => (scale * (3.0 * t + phase.sin()), scale * phase.cos()),
-                                        5 => (scale * t.powi(3), scale * t.powi(2)),
-                                        _ => (scale * (1.0 - (phase * 0.25).cos()), scale * (phase * 0.25).sin()),
+                                        1 => (scale * t * 3.0, (phase * 3.0).det_sin() * 0.75),
+                                        2 => (scale * phase.det_cos(), scale * phase.det_sin()),
+                                        3 => (scale * phase.det_sin(), scale * (phase * 2.0).det_sin()),
+                                        4 => (scale * (3.0 * t + phase.det_sin()), scale * phase.det_cos()),
+                                        5 => (scale * (t * t * t), scale * (t * t)),
+                                        _ => (scale * (1.0 - (phase * 0.25).det_cos()), scale * (phase * 0.25).det_sin()),
                                     };
                                     rotate(x, y)
                                 },
