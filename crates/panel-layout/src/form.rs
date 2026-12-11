@@ -595,6 +595,30 @@ pub struct SymbolOption {
     pub dots: Vec<([f32; 2], f32)>,
 }
 
+/// One stroke of a [`PictureOption`]'s figure, in the figure's own square from -1 to 1 (y up).
+/// The host draws each in its theme's figure colours, so it reads in light and dark alike.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FigureMark {
+    /// A solid outline through the points: the model the figure shows.
+    Line(Vec<[f32; 2]>),
+    /// A dashed construction line through the points.
+    Guide(Vec<[f32; 2]>),
+    /// A filled shape: what the option acts on (an emboss, a cut), in the accent colour.
+    Fill(Vec<[f32; 2]>),
+    /// A circle outline about a centre.
+    Circle { centre: [f32; 2], radius: f32 },
+}
+
+/// A choice drawn as a picture card: a small figure, a label under it and a help line on hover.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PictureOption {
+    /// The automation handle's key, independent of the language.
+    pub key: String,
+    pub label: String,
+    pub help: String,
+    pub figure: Vec<FigureMark>,
+}
+
 /// A grouped two-column result table with explanations for individual values.
 pub struct ResultGroup {
     pub key: String,
@@ -668,6 +692,12 @@ pub enum Control<'a> {
     SymbolChoices {
         label: &'a str,
         choices: Vec<SymbolOption>,
+        selected: &'a mut usize,
+    },
+    /// Picture cards side by side, one per choice; an index past them selects none.
+    PictureChoices {
+        label: &'a str,
+        choices: Vec<PictureOption>,
         selected: &'a mut usize,
     },
     Results {

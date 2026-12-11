@@ -903,6 +903,25 @@ pub const ELEMENTS: &[Element] = &[
             );
         });
     }),
+    element!("form_picture_choices", "dialog:row:Direction", Some("dialog:row:Direction"), |ui, s| {
+        use solidcraft_panel_layout::form::{FigureMark, PictureOption};
+        let section = FigureMark::Circle { centre: [0.0, -0.35], radius: 0.5 };
+        let options = [
+            PictureOption {
+                key: "gallery:along".into(),
+                label: "Along".into(),
+                help: "Straight down the line.".into(),
+                figure: vec![
+                    FigureMark::Line(vec![[-0.8, 0.75], [0.8, 0.75]]),
+                    FigureMark::Guide(vec![[0.0, 0.75], [0.0, 0.15]]),
+                    FigureMark::Fill(vec![[-0.15, 0.13], [0.15, 0.13], [0.15, 0.31], [-0.15, 0.31]]),
+                    section.clone(),
+                ],
+            },
+            PictureOption { key: "gallery:out".into(), label: "Out".into(), help: "Out of the centre.".into(), figure: vec![section] },
+        ];
+        form_picture_choices(ui, "Direction", &options, &mut s.selected);
+    }),
     element!("preset_card", |ui, _| {
         let icon = |p: &egui::Painter, r: egui::Rect, ink: egui::Color32| super::icons::paint_ink(p, r, "settings", ink);
         let width = ui.available_width();

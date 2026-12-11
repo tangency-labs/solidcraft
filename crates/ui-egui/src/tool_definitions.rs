@@ -51,16 +51,28 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                 Field::section("feature_options", "Options", true, options),
             ]
         }
-        Kind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge } => vec![
-            Field::expr("depth", "Depth", depth, ""),
-            Field::binary("type", "Type", deboss, ["Emboss", "Deboss"]),
-            Field::choice("direction", "ui.emboss_direction", direction, &["ui.emboss_normal_to_sketch", "ui.emboss_normal_to_face"]),
-            Field::section("feature_options", "Options", true, vec![Field::toggle("stop_at_edge", "ui.emboss_stop_at_edge", stop_at_edge)]),
-            Field::expr("offset_x", "Offset X", offset_x, solidcraft_ui_text::tr_label("none")),
-            Field::expr("offset_y", "Offset Y", offset_y, solidcraft_ui_text::tr_label("none")),
-            Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
-            Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
-        ],
+        Kind::Emboss { depth, deboss, offset_x, offset_y, angle, direction, stop_at_edge } => {
+            // An Emboss saved before Direction (#21423) shows neither card until one is chosen.
+            let help = if *direction > 1 { tr!("ui.emboss_direction_unset") } else { tr!("ui.emboss_direction_help") };
+            vec![
+                Field::expr("depth", "Depth", depth, ""),
+                Field::binary("type", "Type", deboss, ["Emboss", "Deboss"]),
+                Field::control(
+                    "direction",
+                    crate::tool_form::Control::PictureChoices {
+                        label: "ui.emboss_direction",
+                        choices: emboss_direction_pictures(),
+                        selected: direction,
+                    },
+                )
+                .with_help(help),
+                Field::section("feature_options", "Options", true, vec![Field::toggle("stop_at_edge", "ui.emboss_stop_at_edge", stop_at_edge)]),
+                Field::expr("offset_x", "Offset X", offset_x, solidcraft_ui_text::tr_label("none")),
+                Field::expr("offset_y", "Offset Y", offset_y, solidcraft_ui_text::tr_label("none")),
+                Field::expr("angle", "Angle", angle, solidcraft_ui_text::tr_label("none")),
+                Field::hint("wrap_note", tr!("ui.emboss_wrap_note")),
+            ]
+        }
         Kind::Draft { angle } => vec![Field::expr("angle", "Angle", angle, "")],
         Kind::OffsetPlane { offset } if !through_point => vec![Field::expr("offset", "Distance", offset, "")],
         Kind::TangentPlane { angle } if d.inputs.get(1).is_some_and(|i| !i.items.is_empty()) => vec![Field::expr("angle", "Angle", angle, "")],
@@ -208,4 +220,40 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::SketchIntersect { .. }
         | Kind::SketchProject { .. } => return None,
     })
+}
+
+/// The Emboss Direction cards (#25634), in the order of the dialog's index: Normal to sketch, the
+/// sketch's line over a cylinder's section with the profile pushed straight down from it; Normal
+/// to face, the section with lines out of its centre and the profile standing on them.
+fn emboss_direction_pictures() -> Vec<solidcraft_panel_layout::form::PictureOption> {
+    use solidcraft_panel_layout::form::{FigureMark, PictureOption};
+    // The section: centre (0, -0.35), radius 0.5; the emboss reaches radius 0.68.
+    let section = FigureMark::Circle { centre: [0.0, -0.35], radius: 0.5 };
+    let sketch = PictureOption {
+        key: "emboss-direction:normal_to_sketch".into(),
+        label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_sketch").into(),
+        help: tr!("ui.emboss_normal_to_sketch_help").into(),
+        figure: vec![
+            FigureMark::Line(vec![[-0.85, 0.75], [0.85, 0.75]]),
+            FigureMark::Guide(vec![[-0.15, 0.75], [-0.15, 0.127]]),
+            FigureMark::Guide(vec![[0.15, 0.75], [0.15, 0.127]]),
+            FigureMark::Fill(vec![[-0.15, 0.72], [0.15, 0.72], [0.15, 0.78], [-0.15, 0.78]]),
+            FigureMark::Fill(vec![[-0.15, 0.127], [0.15, 0.127], [0.15, 0.313], [0.0, 0.33], [-0.15, 0.313]]),
+            section.clone(),
+        ],
+    };
+    let face = PictureOption {
+        key: "emboss-direction:normal_to_face".into(),
+        label: solidcraft_ui_text::tr_label("ui.emboss_normal_to_face").into(),
+        help: tr!("ui.emboss_normal_to_face_help").into(),
+        figure: vec![
+            FigureMark::Guide(vec![[0.0, -0.35], [0.262, 0.563]]),
+            FigureMark::Guide(vec![[0.0, -0.35], [-0.262, 0.563]]),
+            FigureMark::Guide(vec![[0.0, -0.35], [0.0, 0.6]]),
+            FigureMark::Fill(vec![[0.132, 0.111], [0.187, 0.304], [0.095, 0.323], [0.0, 0.33], [-0.095, 0.323], [-0.187, 0.304], [-0.132, 0.111]]),
+            FigureMark::Circle { centre: [0.0, -0.35], radius: 0.03 },
+            section,
+        ],
+    };
+    vec![sketch, face]
 }

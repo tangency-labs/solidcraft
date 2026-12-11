@@ -104,6 +104,9 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
                 }
             });
         }
+        Control::PictureChoices { label, choices, selected } => {
+            ui_kit::form_picture_choices(ui, label, &choices, selected);
+        }
         Control::Results { id, columns: [first, second], groups } => {
             use solidcraft_panel_layout::form::ResultSeverity;
             let t = solidcraft_theme::Tokens::get();

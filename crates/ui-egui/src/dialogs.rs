@@ -324,13 +324,20 @@ crate::dialog_descriptor::dialog_descriptors! {
             offset_x: String = String::new() => offset_x.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             offset_y: String = String::new() => offset_y.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
             angle: String = String::new() => angle.as_deref().map(|e| shown_expr(e, ValueKind::Angle)).unwrap_or_default(),
-            // #21423: 0 Normal to sketch, 1 Normal to face.
-            direction: usize = 0 => usize::from(!direction.is_normal_to_sketch()),
+            // #21423: 0 Normal to sketch, 1 Normal to face, 2 none (saved before Direction: built
+            // as it always was, until a card is chosen).
+            direction: usize = 0 => match direction {
+                Some(solidcraft_engine::doc::EmbossDirection::NormalToSketch) => 0,
+                Some(solidcraft_engine::doc::EmbossDirection::NormalToFace) => 1,
+                None => 2,
+            },
             stop_at_edge: bool = false => *stop_at_edge,
         } => {
             let mut p = json!({"depth": depth, "mode": if *deboss { "deboss" } else { "emboss" }});
-            if *direction == 1 {
-                p["direction"] = json!("normal_to_face");
+            match *direction {
+                0 => p["direction"] = json!("normal_to_sketch"),
+                1 => p["direction"] = json!("normal_to_face"),
+                _ => {}
             }
             if *stop_at_edge {
                 p["stop_at_edge"] = json!(true);

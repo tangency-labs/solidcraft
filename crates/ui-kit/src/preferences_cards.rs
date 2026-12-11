@@ -5,6 +5,7 @@
 use super::{metrics::dimension, preferences::centred_text};
 use crate::BackingTooltipExt as _;
 use egui::{Color32, FontId, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use solidcraft_panel_layout::form::{FigureMark, PictureOption};
 use solidcraft_theme::Tokens;
 
 /// How a card or tile looks in a state. Kept separate from painting so the state rules can be tested.
@@ -300,6 +301,81 @@ pub fn settings_picture_choices_sized(
             .inner
         })
     })
+}
+
+/// Paints a figure of [`FigureMark`]s into `rect`: its square from -1 to 1 (y up) centred and
+/// fitted to the rect, on the figure ground, in the figure colours of the theme.
+pub fn paint_figure_marks(p: &Painter, rect: Rect, marks: &[FigureMark]) {
+    let t = Tokens::get();
+    if !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
+    p.rect_filled(rect, t.radius_sm, t.figure_ground);
+    let half = rect.width().min(rect.height()) * 0.45;
+    let place = |q: &[f32; 2]| rect.center() + vec2(q[0], -q[1]) * half;
+    let line = Stroke::new(1.5, t.figure_line);
+    for mark in marks {
+        match mark {
+            FigureMark::Line(points) => {
+                p.add(egui::Shape::line(points.iter().map(place).collect(), line));
+            }
+            FigureMark::Guide(points) => {
+                let points: Vec<_> = points.iter().map(place).collect();
+                p.extend(egui::Shape::dashed_line(&points, Stroke::new(1.0, t.figure_reference), t.space_4, t.space_2 + 1.0));
+            }
+            FigureMark::Fill(points) => {
+                p.add(egui::Shape::convex_polygon(points.iter().map(place).collect(), t.figure_accent, Stroke::new(1.0, t.figure_accent)));
+            }
+            FigureMark::Circle { centre, radius } => {
+                p.circle_stroke(place(centre), radius * half, line);
+            }
+        }
+    }
+}
+
+/// Picture choices in a form row: a card per option side by side, its figure ([`FigureMark`]s)
+/// over its label, the selected one marked as a picture card is, the option's help on hover.
+/// `selected` past the options selects none. True when a card is clicked.
+pub fn form_picture_choices(ui: &mut Ui, label: &str, options: &[PictureOption], selected: &mut usize) -> bool {
+    let t = Tokens::get();
+    let aspect = 4.0 / 3.0;
+    let gap = t.space_6;
+    let columns = options.len().max(1);
+    // The row's height follows the cards' width in its control column, measured as the row does.
+    let row = dimension(ui.available_width());
+    let control = (row - super::metrics::label_column(ui, label, row) - super::metrics::label_gap(ui, row)).max(0.0);
+    let width = card_width(control, columns, gap);
+    let blank = |_: &Painter, _: Rect| {};
+    let height =
+        card_height(&t, width, &Card { label, sub: None, selected: false, enabled: true, options: None, check: false, aspect, figure: &blank });
+    let mut clicked = false;
+    super::layout::sized_row(ui, label, height, |ui| {
+        let width = card_width(ui.available_width(), columns, gap);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing = vec2(gap, gap);
+            for (index, option) in options.iter().enumerate() {
+                let figure = |p: &Painter, rect: Rect| paint_figure_marks(p, rect, &option.figure);
+                let card = Card {
+                    label: &option.label,
+                    sub: None,
+                    selected: *selected == index,
+                    enabled: true,
+                    options: None,
+                    check: false,
+                    aspect,
+                    figure: &figure,
+                };
+                let response = picture_card(ui, &card, width).backing_on_hover_text(&option.help);
+                solidcraft_ui_registry::publish_target(&format!("dialog:{label}:{}", option.label), response.rect);
+                solidcraft_ui_registry::publish_target(&format!("dialog:choice:{}", option.key), response.rect);
+                if response.clicked() && ui.is_enabled() {
+                    *selected = index;
+                    clicked = true;
+                }
+            }
+        });
+    });
+    clicked
 }
 
 /// A toggle tile: the same picture with a checkbox in the corner. Click it to flip `card.selected`.
