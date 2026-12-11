@@ -22,10 +22,11 @@ use std::path::Path;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState};
+use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState, PlaneRef};
 
 use super::{
-    absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, session_bodies, stored,
+    absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
+    session_bodies, stored,
 };
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
@@ -535,6 +536,17 @@ fn face_anchors(f: &solidcraft_doc::Feature) -> Vec<&solidcraft_doc::FaceAnchor>
     out
 }
 
+/// The construction plane a plane is, or is derived from by moving or turning it.
+fn construction_under(plane: &PlaneRef) -> Option<u64> {
+    match plane {
+        PlaneRef::Construction { feature, .. } => Some(**feature),
+        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
+            construction_under(base)
+        }
+        _ => None,
+    }
+}
+
 /// What goes with component `comp`, or why it can't go on its own.
 fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
     let source = &s.doc;
@@ -631,7 +643,21 @@ fn scope(s: &Session, comp: u64, cmd: &str) -> Result<Scope> {
                 return Err(bad(cmd, format!("{} sits on {}{}, which stays outside {name}", f.name, anchor.target.body, of(owner))));
             }
         }
-        if let FeatureKind::Sketch { sketch, .. } = &f.kind {
+        if let FeatureKind::Sketch { plane, sketch } = &f.kind {
+            // Nor does a construction plane that belongs outside it (#30330), also under one
+            // of its own: each plane is made before what is built on it, so the chain ends.
+            let mut next = construction_under(plane);
+            while let Some(id) = next {
+                let used = source.feature(id);
+                if !inside.contains(&id) && !carried.contains(&id) {
+                    let used = used.map_or("a construction plane", |p| p.name.as_str());
+                    return Err(bad(cmd, format!("{} is drawn on {used}, which stays outside {name}", f.name)));
+                }
+                next = match used.map(|u| &u.kind) {
+                    Some(FeatureKind::ConstructionPlane { plane }) => construction_under(plane).filter(|under| *under < id),
+                    _ => None,
+                };
+            }
             for link in sketch.links.iter().filter(|link| !link.frozen) {
                 let outside = link
                     .source
@@ -1163,6 +1189,21 @@ impl Session {
     }
 }
 
+/// Why `file` can't hold a new part: it is this design's own file, or one a link here reads,
+/// under that path or another name for it. A link the design-path rule refuses (a network
+/// location, a device) is compared by its text alone, so nothing connects to it.
+pub(in crate::cmd) fn file_in_use(s: &Session, file: &Path) -> Option<String> {
+    let own = s.path.as_deref();
+    if own.is_some_and(|own| same_file(Path::new(own), file)) {
+        return Some("choose another file than this design's own".to_string());
+    }
+    let link = s.doc.links.values().find(|link| {
+        let source = resolve(own, &link.path);
+        absolute(&source) == absolute(file) || (link_refused(own, &link.path).is_ok() && same_file(&source, file))
+    })?;
+    Some(format!("{} is a file this design links ({}): choose another file", file.display(), link.path))
+}
+
 /// `component.extract`, as the module comment describes it. The new design's file is written
 /// last, once this design is found to look as it did before.
 pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1183,8 +1224,8 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if !solidcraft_io::is_design_container_path(&file) {
         return Err(bad(CMD, "the new design must be a design file: .sc, .scprt or .scasm"));
     }
-    if s.path.as_deref().is_some_and(|own| absolute(Path::new(own)) == file) {
-        return Err(bad(CMD, "choose another file than this design's own"));
+    if let Some(why) = file_in_use(s, &file) {
+        return Err(bad(CMD, why));
     }
     let stem = crate::cmd::file::import::file_stem_name(&file).unwrap_or_else(|| sc.name.clone());
     let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
@@ -3033,6 +3074,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #30330: a sketch on a construction plane of the design reads something that stays behind,
+    /// so Extract is refused up front and by name.
+    #[test]
+    fn a_sketch_on_an_outside_construction_plane_is_refused_by_name() {
+        let dir = folder("outside-plane");
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "Ref plane"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        assert_eq!(s.extract_refusal(part).as_deref(), Some("Sketch1 is drawn on Ref plane, which stays outside Part A"));
+        let file = dir.join("part.solidcraft");
+        assert!(s.execute("component.extract", &json!({"component": "Part A", "path": file})).is_err());
+        assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #30330: the same when the sketch's plane is the component's own but built on an outside one.
+    #[test]
+    fn a_sketch_on_a_plane_built_on_an_outside_plane_is_refused_by_name() {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Ref plane"}));
+        let part = run(&mut s, "component.create", json!({"name": "Part A"}))["component"].as_u64().unwrap();
+        run(&mut s, "construct.plane.offset", json!({"base": "Ref plane", "offset": 5, "name": "Local"}));
+        run(&mut s, "sketch.create", json!({"plane": "Local"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        assert_eq!(s.extract_refusal(part).as_deref(), Some("Sketch1 is drawn on Ref plane, which stays outside Part A"));
+    }
+
     /// #25099: a sketch on a fixed plane that projects another component's body reads it too, so
     /// Extract is refused by name as well.
     #[test]
@@ -3617,6 +3691,78 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
         assert!(part.doc.param("plate_h").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save as Part File with no path names the file itself, so a file already under that name
+    /// stays as it was.
+    #[test]
+    fn save_part_default_name_never_replaces_a_file() {
+        let dir = folder("save-part-taken");
+        let (mut s, plate, _) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        std::fs::write(dir.join("Plate.scprt"), b"another part").unwrap();
+        let e = s.execute("component.save_part", &json!({"component": "Plate"})).unwrap_err().to_string();
+        assert!(e.contains("already there"), "{e}");
+        assert_eq!(std::fs::read(dir.join("Plate.scprt")).unwrap(), b"another part");
+        assert!(!s.doc.links.contains_key(&plate));
+        // A path of the caller's own choosing is written, as Save As writes it.
+        run(&mut s, "component.save_part", json!({"component": "Plate", "path": dir.join("Plate.scprt")}));
+        assert!(s.doc.links.contains_key(&plate));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part file the design links is another component's source: a new part is never written
+    /// over it, and Split into Part Files gives the new part a name of its own.
+    #[test]
+    fn a_linked_part_file_is_never_written_over() {
+        let dir = folder("linked-taken");
+        let (mut s, _, other) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        run(&mut s, "component.save_part", json!({"component": "Plate"}));
+        let part = std::fs::read(dir.join("Plate.scprt")).unwrap();
+        for command in ["component.extract", "component.save_part"] {
+            let e = s.execute(command, &json!({"component": other, "path": dir.join("Plate.scprt")})).unwrap_err().to_string();
+            assert!(e.contains("a file this design links"), "{command}: {e}");
+        }
+        assert_eq!(std::fs::read(dir.join("Plate.scprt")).unwrap(), part);
+
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "NewBody"}));
+        let out = run(&mut s, "component.split_all", json!({"overwrite": true}));
+        assert_eq!(out["parts"][1]["path"], dir.join("Plate (2).scprt").to_str().unwrap(), "{out}");
+        assert_eq!(std::fs::read(dir.join("Plate.scprt")).unwrap(), part);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link to the design's own file is that file under another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_is_never_written_over_the_design_through_a_link() {
+        let dir = folder("own-alias");
+        let (mut s, plate, _) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let design = std::fs::read(dir.join("asm.sc")).unwrap();
+        std::os::unix::fs::symlink(dir.join("asm.sc"), dir.join("alias.sc")).unwrap();
+        let e = s.execute("component.extract", &json!({"component": plate, "path": dir.join("alias.sc")})).unwrap_err().to_string();
+        assert!(e.contains("this design's own"), "{e}");
+        assert_eq!(std::fs::read(dir.join("asm.sc")).unwrap(), design);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dangling link is something already there too: Split into Part Files does not write
+    /// through it unasked.
+    #[cfg(unix)]
+    #[test]
+    fn split_all_does_not_write_through_a_dangling_link() {
+        let dir = folder("split-dangling");
+        let (mut s, _, _) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        std::os::unix::fs::symlink(dir.join("elsewhere.scprt"), dir.join("Plate.scprt")).unwrap();
+        let e = s.execute("component.split_all", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("already there"), "{e}");
+        assert!(!dir.join("elsewhere.scprt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
