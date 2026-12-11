@@ -9205,3 +9205,32 @@ fn a_pattern_of_a_first_placement_with_a_turned_component_active_copies_along_th
         }
     }
 }
+
+/// Refs #6869: replay the reported command workflow with hand-checkable dimensions.
+#[test]
+fn rectangular_feature_pattern_preserves_parameter_driven_extrusion_length() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"s_len","expression":"197.7 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"s_anzahl","expression":"3","unit":""}));
+    run(&mut s, "parameters.add", json!({"name":"s_abstand","expression":"10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":1,"distance":"s_len","operation":"new","name":"Extrude5"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Extrude5"],"dir1":[1,0,0],"count1":"s_anzahl","spacing1":"s_abstand*2","reversed":true}),
+    );
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    let measured = s.execute("inspect.measure", &json!({})).unwrap();
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 3);
+    // Each copy is the same 10 × 5 profile extruded 197.7 mm, not 10 mm.
+    for body in bodies {
+        assert_eq!(body["closed"], json!(true));
+        assert!((body["volume_mm3"].as_f64().unwrap() - 9885.0).abs() < 1e-5);
+        let height = body["bbox"]["max"][2].as_f64().unwrap() - body["bbox"]["min"][2].as_f64().unwrap();
+        assert!((height - 197.7).abs() < 1e-7);
+    }
+}
