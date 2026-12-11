@@ -494,15 +494,17 @@ fn wall_room(
         // A cap from a split can have a domain much wider than its trim. Refining a grid
         // over that domain can still miss the entire face. Only sample locations change:
         // the trim classification and witness certificate are the same for both grids.
-        if planar_face_offset
-            && samples.len() == first
-            && native_failure(create_uv_trim_curves(k, b, f))?.is_some()
-        {
-            let domain = native_failure(certified_uv_trim_domain(k, b, f))?
-                .flatten()
-                .and_then(|trim| dom.intersect(&trim).ok());
-            if let Some(domain) = domain.filter(|domain| *domain != dom) {
-                sample_wall(k, b, f, domain, inward, own, &mut samples)?;
+        if planar_face_offset && samples.len() == first {
+            // Preparing trims can repair their end points and adjust edge tolerances. The
+            // offset must still build on the original body, where the witness is certified.
+            let mut probe = b.clone_standing_for_self_keeping_definitions()?;
+            if native_failure(create_uv_trim_curves(k, &mut probe, f))?.is_some() {
+                let domain = native_failure(certified_uv_trim_domain(k, &probe, f))?
+                    .flatten()
+                    .and_then(|trim| dom.intersect(&trim).ok());
+                if let Some(domain) = domain.filter(|domain| *domain != dom) {
+                    sample_wall(k, &mut probe, f, domain, inward, own, &mut samples)?;
+                }
             }
         }
     }
