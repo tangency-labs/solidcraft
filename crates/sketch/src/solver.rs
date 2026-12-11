@@ -730,12 +730,19 @@ impl State<'_> {
         if curve.reversed { -sweep } else { sweep }
     }
     /// What a line-to-circle distance measures: the gap from line `l` to the edge of circle or
-    /// arc `c`, or (`inside`) how far the edge reaches past the line.
-    fn line_circle_gap(&self, l: usize, c: usize, inside: bool) -> f64 {
+    /// arc `c`, or (`inside`) how far the edge reaches past the line, or (`far`) the distance
+    /// to the far edge of the circle.
+    fn line_circle_gap(&self, l: usize, c: usize, inside: bool, far: bool) -> f64 {
         let (a, b) = self.line(l);
         let (cc, r) = self.round(c);
         let d = line_dist(cc, a, b).abs();
-        if inside { r - d } else { d - r }
+        if far {
+            d + r
+        } else if inside {
+            r - d
+        } else {
+            d - r
+        }
     }
     /// What a point-to-circle distance measures: the gap from point `p` to the edge of circle
     /// or arc `c`, or (`inside`) how far within the edge the point lies.
@@ -749,6 +756,13 @@ impl State<'_> {
         let (ca, ra) = self.round(a);
         let (cb, rb) = self.round(b);
         circles.gap(ca.dist(cb), ra, rb)
+    }
+    /// What a distance between two circles or arcs reads, as they lie: the gap, kept a distance
+    /// when a far edge has since moved inside the other circle ([`TwoCircles::measured`]).
+    fn circle_circle_measured(&self, a: usize, b: usize, circles: TwoCircles) -> f64 {
+        let (ca, ra) = self.round(a);
+        let (cb, rb) = self.round(b);
+        circles.measured(ca.dist(cb), ra, rb)
     }
     fn slot_length(&self, a: usize, b: usize) -> f64 {
         let (ca, ra) = self.round(a);
@@ -780,11 +794,45 @@ impl State<'_> {
             }
         }
     }
-    /// Unit tangent of any curve at its point `p` (an end point for open free-form curves).
+    /// Direction of curve `c` where it passes nearest `q` (not of unit length), read from its
+    /// exact pieces, or for a general weighted spline (no `Seg2` form) from its rational curve,
+    /// as [`State::freeform_dist`] reads it.
+    fn direction_nearest(&self, c: usize, q: Vec2) -> Option<Vec2> {
+        if let Some(CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(n), .. }) = self.sk.curves.get(c).map(|c| &c.kind) {
+            let p = self.spline_points(pts, *periodic && !*control);
+            if let Some(record) = self.memoized(c, |m| &mut m.records, spline_memo::record_size, || n.rational_record(&p, *degree)) {
+                let hit = solidcraft_kernel::curves::closest_point(&record, [q.x, q.y, 0.0], 1e-9).ok().flatten()?;
+                let Some(CurveAt::Velocity { first, .. }) =
+                    solidcraft_kernel::curves::curve_at(&record, hit.parameter, CurveOrder::Velocity).ok().flatten()
+                else {
+                    return None;
+                };
+                return Some(Vec2::new(first.x, first.y));
+            }
+        }
+        let mut best: Option<(f64, Vec2)> = None;
+        for seg in self.segs(c) {
+            let t = seg.closest_param(q);
+            let d = q.dist(seg.point_at(t));
+            if best.is_none_or(|(b, _)| d < b) {
+                best = Some((d, seg.derivative(t)));
+            }
+        }
+        best.map(|(_, d)| d)
+    }
+    /// Unit tangent of any curve at point `p`: at its own end for an open free-form curve, else
+    /// where its exact pieces pass nearest `p` (a point held on it, or the end of another curve
+    /// joined to it by Coincident).
     fn tangent_at(&self, c: usize, p: usize) -> Option<Vec2> {
         match self.sk.curves.get(c).map(|c| &c.kind)? {
-            CurveKind::Line { a, b } => (self.p(*b) - self.p(*a)).normalized(),
+            CurveKind::Line { a, b } => cad_geom::sketch::line_direction(self.p(*a), self.p(*b)),
             CurveKind::Circle { .. } | CurveKind::Arc { .. } => (self.p(p) - self.round(c).0).perp().normalized(),
+            // Not at its own end: a point held on the curve, or another curve's end joined to it.
+            // An ellipse has no end.
+            kind @ (CurveKind::Spline { .. } | CurveKind::Conic { .. }) if kind.ends().is_none_or(|(s, e)| p != s && p != e) => {
+                self.direction_nearest(c, self.p(p))?.normalized()
+            }
+            CurveKind::Ellipse { .. } => self.direction_nearest(c, self.p(p))?.normalized(),
             CurveKind::Spline { pts, control, periodic, handles, .. } => {
                 let q = self.spline_points(pts, *periodic && !*control);
                 if handles.is_empty() {
@@ -797,17 +845,9 @@ impl State<'_> {
             CurveKind::Conic { a, b, apex, .. } => {
                 if p == *a {
                     (self.p(*apex) - self.p(*a)).normalized()
-                } else if p == *b {
-                    (self.p(*b) - self.p(*apex)).normalized()
                 } else {
-                    None
+                    (self.p(*b) - self.p(*apex)).normalized()
                 }
-            }
-            CurveKind::Ellipse { .. } => {
-                let poly = self.poly(c);
-                let q = self.p(p);
-                let k = (0..poly.len().saturating_sub(1)).min_by(|i, j| poly[*i].dist(q).total_cmp(&poly[*j].dist(q)))?;
-                (*poly.get(k + 1)? - *poly.get(k)?).normalized()
             }
         }
     }
@@ -1088,7 +1128,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             // At zero this is point-on-line; the signed distance retains its slope.
             out.push(if value.abs() <= TOL { d } else { d.abs() - value });
         }
-        LineCircleDistance { l, c, value, inside } => out.push(s.line_circle_gap(l, c, inside) - value),
+        LineCircleDistance { l, c, value, inside, far } => out.push(s.line_circle_gap(l, c, inside, far) - value),
         PointCircleDistance { p, c, value, inside } => out.push(s.point_circle_gap(p, c, inside) - value),
         CircleCircleDistance { a, b, value, circles } => out.push(s.circle_circle_gap(a, b, circles) - value),
         // A length within convergence tolerance of zero means the line's two ends meet:
@@ -1167,9 +1207,9 @@ fn measure(s: &State, k: &ConstraintKind) -> Option<f64> {
             let (a, b) = s.line(l);
             line_dist(s.p(p), a, b).abs()
         }
-        LineCircleDistance { l, c, inside, .. } => s.line_circle_gap(l, c, inside),
+        LineCircleDistance { l, c, inside, far, .. } => s.line_circle_gap(l, c, inside, far),
         PointCircleDistance { p, c, inside, .. } => s.point_circle_gap(p, c, inside),
-        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_gap(a, b, circles),
+        CircleCircleDistance { a, b, circles, .. } => s.circle_circle_measured(a, b, circles),
         Length { l, .. } => {
             let (a, b) = s.line(l);
             a.dist(b)
@@ -1632,14 +1672,23 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
         _ => 0.0,
     };
     match b {
-        Block::User(_, ConstraintKind::Distance { p, q, value }) if *value > TOL => {
-            let d = s.p(*q) - s.p(*p);
+        // A line's length is the distance between its two ends.
+        Block::User(_, k) if matches!(**k, ConstraintKind::Distance { value, .. } | ConstraintKind::Length { value, .. } if value > TOL) => {
+            let (p, q) = match **k {
+                ConstraintKind::Distance { p, q, .. } => (p, q),
+                ConstraintKind::Length { l, .. } => match s.sk.curves.get(l).map(|c| &c.kind) {
+                    Some(CurveKind::Line { a, b }) => (*a, *b),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            let d = s.p(q) - s.p(p);
             if d.len() > TOL {
                 return None;
             }
             // Unequal nonzero components avoid symmetry with axes and 45-degree guides.
             let direction = d.normalized().unwrap_or(Vec2::new(0.6, 0.8));
-            Some(point(*q, direction) - point(*p, direction))
+            Some(point(q, direction) - point(p, direction))
         }
         // The same for a horizontal or vertical distance: the magnitude has no slope where the
         // two points line up, so open towards `q` being past `p` along the axis.
@@ -4217,9 +4266,10 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 out.push((Orient::RadiusOrder(a, b), vec![*ci]));
             }
             // The circle stays on its side of the line: the distance is unsigned.
-            ConstraintKind::LineCircleDistance { l, c, value, .. } => {
+            ConstraintKind::LineCircleDistance { l, c, value, far, .. } => {
                 if let Some(CurveKind::Circle { c: centre, .. } | CurveKind::Arc { c: centre, .. }) = s.sk.curves.get(c).map(|x| &x.kind) {
-                    out.push((Orient::OfLine(*centre, l, value + s.round(c).1), vec![*ci]));
+                    let r = s.round(c).1;
+                    out.push((Orient::OfLine(*centre, l, if far { value - r } else { value + r }), vec![*ci]));
                 }
             }
             // A line tangent to a circle: the circle stays on its side (away from their ends, the

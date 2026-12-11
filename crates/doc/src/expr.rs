@@ -1635,6 +1635,43 @@ fn eval_params_uncached(params: &[ParamDef], doc_len: f64) -> (BTreeMap<String, 
     eval_params_uncached_with(params, BTreeMap::new(), BTreeMap::new(), doc_len)
 }
 
+/// The error `e` of a parameter, as the error of a parameter that reads it quotes it
+/// (`` `a` has an error: e ``). `e` may quote the error of what its own parameter reads, and so on
+/// down a chain of parameters. Quoted whole each time, the errors of a chain behind one parameter
+/// with an error grow with the square of its length: 172 MB for 4,000 parameters. So an error
+/// quotes at most [`MAX_QUOTED`] parameters: the nearest ones, `…` for the ones left out, and
+/// the last one with its error, which is the one to fix.
+fn quoted_error(e: &str) -> std::borrow::Cow<'_, str> {
+    const QUOTE: &str = "` has an error: ";
+    const LEFT_OUT: &str = "… ";
+    // Where each parameter that `e` quotes starts in it, nearest first, and where they end.
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while starts.len() <= MAX_QUOTED
+        && let Some(name) = e.get(at..).and_then(|rest| rest.strip_prefix('`'))
+        && let Some(end) = name.find(QUOTE)
+        && !name.get(..end).is_some_and(|name| name.contains('`'))
+    {
+        starts.push(at);
+        at += 1 + end + QUOTE.len();
+    }
+    let rest = e.get(at..).unwrap_or_default();
+    // The nearest ones that stay: one place is the quoting parameter's, one the last one's.
+    let keep = MAX_QUOTED - 2;
+    let nearest = e.get(..starts.get(keep).copied().unwrap_or(at)).unwrap_or_default();
+    if rest.starts_with(LEFT_OUT) && starts.len() > keep {
+        format!("{nearest}{rest}").into()
+    } else if !rest.starts_with(LEFT_OUT) && starts.len() >= MAX_QUOTED {
+        let last = starts.last().and_then(|last| e.get(*last..)).unwrap_or_default();
+        format!("{nearest}{LEFT_OUT}{last}").into()
+    } else {
+        e.into()
+    }
+}
+
+/// Most parameters that one parameter's error quotes (`` `a` has an error: `b` has an error: … ``).
+const MAX_QUOTED: usize = 8;
+
 fn eval_params_uncached_with(
     params: &[ParamDef],
     mut done: BTreeMap<String, Value>,
@@ -1718,7 +1755,7 @@ fn eval_params_uncached_with(
             let next = if let Some(v) = done.get(&name) {
                 Read::Known(Ok(*v))
             } else if let Some(e) = errors.get(&name) {
-                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {e}"))))
+                Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
             } else if let Some(def) = index.get(name.as_str()).copied() {
                 place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
             } else {
@@ -2475,6 +2512,27 @@ mod tests {
         assert_eq!(references("2*width + sin(ang) + 3 mm + pi"), vec!["width".to_string(), "ang".to_string()]);
         let (_, e) = eval_params(&[def("s", "s", "mm")], 1.0);
         assert!(e["s"].contains("s → s"));
+    }
+
+    /// A parameter that reads one with an error quotes that error, and so on down a chain. A long
+    /// chain's errors name the nearest parameters and the last one, not every parameter between:
+    /// quoted whole each time, the errors of these 4,000 parameters took 172 MB.
+    #[test]
+    fn a_long_chain_behind_an_error_names_its_nearest_parameters_and_the_last() {
+        let chain = |n: u32| -> Vec<ParamDef> {
+            (0..n).map(|i| def(&format!("p{i}"), &i.checked_sub(1).map_or("nosuch".to_string(), |d| format!("p{d}")), "mm")).collect()
+        };
+        let cause = "`p0` has an error: unknown parameter `nosuch`";
+        let quoted = |from: u32, to: u32| (to..=from).rev().map(|i| format!("`p{i}` has an error: ")).collect::<String>();
+        let (_, errors) = eval_params(&chain(9), 1.0);
+        assert_eq!(errors["p0"], "unknown parameter `nosuch`");
+        assert_eq!(errors["p3"], format!("{}{cause}", quoted(2, 1)));
+        assert_eq!(errors["p8"], format!("{}{cause}", quoted(7, 1)), "eight parameters are quoted whole");
+        let (values, errors) = eval_params(&chain(4000), 1.0);
+        assert!(values.is_empty());
+        assert_eq!(errors["p9"], format!("{}… {cause}", quoted(8, 2)));
+        assert_eq!(errors["p3999"], format!("{}… {cause}", quoted(3998, 3992)));
+        assert!(errors.values().all(|e| e.len() < 250), "{:?}", errors.values().map(String::len).max());
     }
 
     /// A chain of parameters comes to the same values whichever end of it is listed first, however

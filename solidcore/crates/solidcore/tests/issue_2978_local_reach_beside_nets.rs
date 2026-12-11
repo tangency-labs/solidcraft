@@ -917,3 +917,102 @@ fn a_closed_spline_extrusions_top_offsets_beside_its_seam() {
     let want = 1.4 * before;
     assert!((after - want).abs() <= AGREE * want, "{after} vs {want}");
 }
+
+/// #29696: a boss on a spline extrusion makes two four-face vertices when its foot
+/// crosses the rim. Only the exposed top rises; the boss top and the underside of
+/// the overhang stay at their old heights.
+#[test]
+fn raising_a_spline_extrusions_top_keeps_its_boss_and_overhang() {
+    use solidcore::boolean::api_brep::boolean_union;
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::topology::brep::validation::{check_brep, CheckLevel};
+
+    let outline = closed_fit_spline(&[
+        (30.0, 0.0),
+        (22.7, 15.1),
+        (0.0, 18.0),
+        (-22.7, 15.1),
+        (-30.0, 0.0),
+        (-19.7, -13.1),
+        (0.0, -22.0),
+        (19.7, -13.1),
+    ]);
+    let radius = 1.9;
+    let disk = std::f64::consts::PI * (radius * radius);
+    // Green's integral (x dy - y dx)/2 along the eight Hermite cubics.
+    let base_area = 1_874.442_151_437_679;
+    // The part of the disk outside the profile: the circle arc and the cubic pieces
+    // between their two crossings (x = ±0.644522417, y = -21.987341840 for y = -20.2).
+    for (y, overhang) in [(-20.0, 0.0), (-20.2, 0.086_537_511_98)] {
+        let mut k = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Default::default()
+        };
+        let base = solidcore::sweep::api_brep::create_linear_sweep(
+            &mut k,
+            &[Some(&outline)],
+            Vec3::Z,
+            25.0,
+            true,
+        )
+        .unwrap();
+        let boss = create_cylinder(&mut k, Point3::new(0.0, y, 25.0), radius, 3.8).unwrap();
+        let mut b = boolean_union(&mut k, base, boss).unwrap();
+        b.refresh_cached_topology();
+        let tops: Vec<_> = offset_fixture::planar_faces_at(&k, &b, 2, 25.0)
+            .into_iter()
+            .filter(|&f| face_area(&k, &mut b, f, TIGHT).unwrap() > disk)
+            .collect();
+        assert_eq!(tops.len(), 1, "the exposed top");
+        let tolerance = b.tolerance();
+        let mut ex = OffsetFacesExecutive::new();
+        let moved = ex.offset_faces(&mut k, &mut b, &tops, 1.8);
+        assert!(moved.is_ok(), "y={y}: {moved:?}, {}", ex.reason());
+        assert!(solidcore::topology::brep::p2::is_manifold_solid(&b).unwrap());
+        assert_eq!(b.face_list().len(), if overhang > 0.0 { 6 } else { 5 });
+        assert_eq!(
+            solidcore::query::api_queries::brep_material_census(&b).unwrap(),
+            (1, 0)
+        );
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{check:?}");
+
+        // The contour of a horizontal face is unchanged by the vertical move.
+        let cap_area = |b: &mut Brep, z| {
+            let f = cap_at(&k, b, z);
+            face_area(&k, b, f, TIGHT).unwrap()
+        };
+        let area_tol = 2.0 * std::f64::consts::PI * radius * tolerance;
+        for (z, want) in [(0.0, base_area), (26.8, base_area - disk + overhang)] {
+            let got = cap_area(&mut b, z);
+            assert!(
+                (got - want).abs() <= area_tol,
+                "y={y}, z={z}: {got} vs {want}"
+            );
+        }
+        let boss_top = cap_at(&k, &b, 28.8);
+        let (area, centre) = face_centroid(&k, &mut b, boss_top, TIGHT).unwrap();
+        assert!(
+            (area - disk).abs() <= area_tol,
+            "boss top: {area} vs {disk}"
+        );
+        assert!(
+            (centre - Point3::new(0.0, y, 28.8)).length() <= tolerance,
+            "{centre:?}"
+        );
+        if overhang > 0.0 {
+            let got = cap_area(&mut b, 25.0);
+            assert!(
+                (got - overhang).abs() <= area_tol,
+                "underside {got} vs {overhang}"
+            );
+        }
+        let want = 26.8 * base_area + (3.8 - 1.8) * disk + 1.8 * overhang;
+        let got = brep_volume_default(&k, &mut b, TIGHT).unwrap();
+        assert!(
+            (got - want).abs() <= 1.8 * area_tol + TIGHT * want,
+            "y={y}: {got} vs {want}"
+        );
+    }
+}
