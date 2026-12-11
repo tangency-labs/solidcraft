@@ -28,8 +28,7 @@ const HELD_DRAG_SCROLL_SPEED: f32 = 600.0;
 /// a drag to the edge. Where the pointer is across that direction is the caller's to check.
 /// Returns whether it scrolled.
 pub fn held_drag_scroll(ui: &egui::Ui, pointer: egui::Pos2, vertical: bool) -> bool {
-    let click = ui.ctx().options(|o| o.input_options.max_click_dist);
-    if !ui.input(|i| i.pointer.press_origin()).is_some_and(|from| from.distance(pointer) > click) {
+    if !moved_since_press(ui, pointer) {
         return false;
     }
     let band = Tokens::get().space_24;
@@ -45,6 +44,27 @@ pub fn held_drag_scroll(ui: &egui::Ui, pointer: egui::Pos2, vertical: bool) -> b
     ui.scroll_with_delta_animation(delta, egui::style::ScrollAnimation::none());
     ui.ctx().request_repaint();
     true
+}
+
+/// Whether the pointer has gone more than a click's distance from where the button was pressed at
+/// any time since that press: a drag carried back to its press point is still a drag. Remembered for
+/// the press (its time and place), so the next press starts afresh.
+fn moved_since_press(ui: &egui::Ui, pointer: egui::Pos2) -> bool {
+    let click = ui.ctx().options(|o| o.input_options.max_click_dist);
+    let Some((from, at)) = ui.input(|i| i.pointer.press_origin().zip(i.pointer.press_start_time())) else {
+        return false;
+    };
+    let press = (from.x.to_bits(), from.y.to_bits(), at.to_bits());
+    let id = egui::Id::new("held_drag_scroll_moved");
+    let moved = ui.ctx().data(|d| d.get_temp::<(u32, u32, u64)>(id)) == Some(press);
+    if moved {
+        return true;
+    }
+    if from.distance(pointer) > click {
+        ui.ctx().data_mut(|d| d.insert_temp(id, press));
+        return true;
+    }
+    false
 }
 
 /// Whether `pointer` is where a drag scrolls the list `ui` draws up and down

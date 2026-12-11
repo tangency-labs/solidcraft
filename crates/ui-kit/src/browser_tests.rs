@@ -610,6 +610,30 @@ fn rows_dragged_and_held_at_the_bottom_edge_scroll_them() {
     rig.press(edge, PointerButton::Primary, false, Modifiers::NONE);
 }
 
+/// #30727: a row pressed by the bottom edge, dragged away and brought back to where it was pressed
+/// is still dragged, so held there it scrolls the rows.
+#[test]
+fn a_drag_brought_back_to_its_press_point_by_the_edge_still_scrolls() {
+    let rig = Rig::new();
+    rig.host.borrow_mut().extra = 30;
+    rig.height.set(120.0);
+    rig.frame(Vec::new());
+    let top = rig.rect(1).top();
+    let a = rig.at("row:A");
+    // The row under this point, near the bottom edge, is pressed and dragged up, then back.
+    let low = pos2(a.x, top + 112.0);
+    rig.time.set(rig.time.get() + 1.0);
+    rig.frame(vec![Input::PointerMoved(low)]);
+    rig.press(low, PointerButton::Primary, true, Modifiers::NONE);
+    rig.frame(vec![Input::PointerMoved(low - vec2(0.0, 40.0))]);
+    for _ in 0..30 {
+        rig.frame(vec![Input::PointerMoved(low)]);
+    }
+    let folder_top = rig.drawn.borrow().iter().find(|d| d.id == 1).map(|d| d.rect.top());
+    assert!(folder_top.is_none_or(|t| t < top - 40.0), "back at its press point by the edge, the drag still scrolls: {folder_top:?} from {top}");
+    rig.press(low, PointerButton::Primary, false, Modifiers::NONE);
+}
+
 #[test]
 fn keyboard_and_search_are_off_by_default() {
     let rig = Rig::new();
