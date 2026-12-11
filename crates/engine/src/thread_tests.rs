@@ -139,6 +139,105 @@ fn a_grouped_modelled_thread_is_listed_by_model_threads() {
     assert_eq!(bodies.len(), 2, "both grouped modelled threads are listed: {listed}");
 }
 
+/// What a rename may change in a state: each body's name and face names, and the threads.
+fn named(st: &solidcraft_doc::ModelState) -> Value {
+    let bodies: Vec<Value> = st.bodies.iter().map(|b| json!([b.name, *solidcraft_doc::naming::face_names(b)])).collect();
+    json!({"bodies": bodies, "cosmetic": st.threads, "modelled": st.modelled_threads})
+}
+
+/// The names of the state after every feature.
+fn every_name(s: &Session) -> Vec<Value> {
+    s.model.results.iter().map(|r| named(&r.state)).collect()
+}
+
+/// #30458: renaming a threaded body evaluated the whole design again. Its threads take the new
+/// name instead, as in the renamed design evaluated afresh, and so do undo and redo.
+#[test]
+fn renaming_a_threaded_body_evaluates_nothing() {
+    for modeled in [false, true] {
+        let cases: [&[(&str, Value)]; 3] = [
+            &[
+                ("solid.cylinder", json!({"diameter":8,"height":12,"body_name":"Bolt"})),
+                ("solid.thread", json!({"face":[4,0,6],"designation":"M8","modeled":modeled})),
+            ],
+            &[
+                ("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Bolt"})),
+                ("solid.hole", json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"M6","modeled":modeled})),
+                ("solid.box", json!({"length":4,"width":4,"height":4,"corner":[0,0,10],"operation":"join"})),
+            ],
+            &[
+                ("solid.cylinder", json!({"diameter":8,"height":12,"body_name":"Bolt"})),
+                ("solid.thread", json!({"face":[4,0,6],"designation":"M8","modeled":modeled})),
+                ("solid.pattern.rectangular", json!({"bodies":["Bolt"],"dir1":[1,0,0],"count1":3,"spacing1":20})),
+            ],
+        ];
+        for (case, commands) in cases.into_iter().enumerate() {
+            let what = format!("case {case}, modeled {modeled}");
+            let mut s = Session::default();
+            for (command, params) in commands {
+                run(&mut s, command, params.clone());
+            }
+            let before = every_name(&s);
+            assert!(before.last().unwrap().to_string().contains("\"body\":\"Bolt\""), "{what}: threaded: {before:?}");
+            s.evaluations = 0;
+            run(&mut s, "body.rename", json!({"body":"Bolt","name":"Screw"}));
+            assert_eq!(s.evaluations, 0, "{what}: a rename evaluates nothing");
+            let after = every_name(&s);
+            assert!(!after.last().unwrap().to_string().contains("\"Bolt\""), "{what}: {after:?}");
+            let mut fresh = Session::new((*s.doc).clone());
+            fresh.refresh();
+            assert_eq!(every_name(&fresh), after, "{what}: as evaluating the renamed design");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(every_name(&s), before, "{what}: undo");
+            run(&mut s, "edit.redo", json!({}));
+            assert_eq!(every_name(&s), after, "{what}: redo");
+            assert_eq!(s.evaluations, 0, "{what}: nor do its undo and redo");
+            s.refresh();
+            assert_eq!(s.model.last_recomputed, 0, "{what}: the next evaluation reuses every result");
+        }
+    }
+}
+
+/// #30458: renaming several threaded bodies at once keeps every result; where the bodies' names
+/// can't just change (a message quotes one), the design is evaluated once, not once per body.
+#[test]
+fn renaming_several_bodies_evaluates_the_design_once_at_most() {
+    let mut s = Session::default();
+    for (i, name) in ["P", "l", "a"].into_iter().enumerate() {
+        run(&mut s, "solid.cylinder", json!({"base":[20 * i,0,0],"diameter":8,"height":12,"operation":"new","body_name":name}));
+        run(&mut s, "solid.thread", json!({"face":[20 * i + 4,0,6],"designation":"M8","modeled":true}));
+    }
+    let rename = |s: &mut Session| {
+        run(s, "body.rename", json!({"bodies":["P","l","a"],"name":"Screw"}));
+        let after = every_name(s);
+        for name in ["Screw", "Screw (2)", "Screw (3)"] {
+            assert!(
+                s.model.state().body(name).is_some_and(|_| after.last().unwrap()["modelled"].to_string().contains(&format!("\"{name}\""))),
+                "{after:?}"
+            );
+        }
+        let mut fresh = Session::new((*s.doc).clone());
+        fresh.refresh();
+        assert_eq!(every_name(&fresh), after, "as evaluating the renamed design");
+        assert_eq!(
+            s.model.results.iter().map(|r| (&r.error, &r.warning)).collect::<Vec<_>>(),
+            fresh.model.results.iter().map(|r| (&r.error, &r.warning)).collect::<Vec<_>>()
+        );
+    };
+    rename(&mut s);
+    assert_eq!(s.model.last_recomputed, 0, "the renamed bodies are not built again");
+    run(&mut s, "edit.undo", json!({}));
+    // A later feature fails, with a message the bodies' old names are in.
+    run(&mut s, "solid.box", json!({"name":"Base","corner":[0,30,0],"length":10,"width":10,"height":10,"operation":"new","body_name":"Plate"}));
+    let pocket = run(&mut s, "solid.box", json!({"corner":[2,32,2],"length":3,"width":3,"height":3,"operation":"cut","targets":"Plate"}));
+    run(&mut s, "timeline.edit", json!({"feature":"Base","set":{"body_names":["Renamed"]}}));
+    let error = s.model.result(pocket["feature"].as_u64().unwrap()).and_then(|r| r.error.clone()).unwrap();
+    assert!(["P", "l", "a"].iter().all(|n| error.contains(n)), "{error}");
+    s.evaluations = 0;
+    rename(&mut s);
+    assert_eq!(s.evaluations, 1, "one evaluation for the three bodies");
+}
+
 /// #26387: a modelled thread in a component occurrence travels with the placement, as a cosmetic
 /// one does, so the world state's model.threads lists it where the component is.
 #[test]
