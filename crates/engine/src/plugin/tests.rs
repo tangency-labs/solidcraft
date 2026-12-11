@@ -8205,3 +8205,69 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }
+
+#[test]
+fn evaluated_mesh_transfer_pages_concatenate_without_changing_tessellation() {
+    // First case reaches the triangle cap; second reaches the distinct-vertex cap.
+    for period in [100, 20_000] {
+        let mut s = strip_of_unshared_triangles(20_000, period);
+        let expected = s.model.state().body("Strip").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap();
+        let count = expected.triangles.len();
+        assert_eq!(s.execute("model.mesh", &json!({"body":"Strip", "count_only":true})).unwrap(), json!({"triangle_count":count}));
+        let error = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap_err().to_string();
+        assert!(error.contains("first"));
+        let mut first = 0;
+        let mut all_positions = Vec::<[f64; 3]>::new();
+        let mut all_triangles = Vec::<[usize; 3]>::new();
+        loop {
+            let reply = s.execute("model.mesh", &json!({"body":"Strip", "first":first})).unwrap();
+            assert!(serde_json::to_vec(&reply).unwrap().len() < 1024 * 1024);
+            assert_eq!(reply["triangle_count"], count);
+            let positions: Vec<[f64; 3]> = serde_json::from_value(reply["positions"].clone()).unwrap();
+            let triangles: Vec<[usize; 3]> = serde_json::from_value(reply["triangles"].clone()).unwrap();
+            assert!(positions.len() <= 8192);
+            assert!(triangles.len() <= 16384);
+            let base = all_positions.len();
+            all_positions.extend(positions);
+            all_triangles.extend(triangles.iter().map(|t| t.map(|i| i + base)));
+            first += triangles.len();
+            if reply["next"].is_null() {
+                assert_eq!(first, count);
+                break;
+            }
+            assert!(!triangles.is_empty());
+            assert_eq!(reply["next"], first);
+        }
+        assert_eq!(all_triangles.len(), count);
+        // Canonicalize concatenated indices by source position, then compare every index triple.
+        let key = |p: [f64; 3]| p.map(|c| (c + 0.).to_bits());
+        let mut source_indices = std::collections::HashMap::new();
+        for (i, p) in expected.positions.iter().enumerate() {
+            source_indices.entry(key([p.x, p.y, p.z])).or_insert(i);
+        }
+        for (actual, expected_triangle) in all_triangles.iter().zip(&expected.triangles) {
+            assert_eq!(
+                actual.map(|i| source_indices[&key(all_positions[i])]),
+                expected_triangle.map(|i| {
+                    let p = expected.positions[i as usize];
+                    source_indices[&key([p.x, p.y, p.z])]
+                })
+            );
+        }
+        let empty = s.execute("model.mesh", &json!({"body":"Strip", "first":count})).unwrap();
+        assert_eq!(empty["triangles"], json!([]));
+        assert!(empty["next"].is_null());
+        assert!(s.execute("model.mesh", &json!({"body":"Strip", "first":count + 1})).is_err());
+    }
+}
+
+#[test]
+fn evaluated_mesh_transfer_legacy_reply_is_byte_identical() {
+    let mut s = strip_of_unshared_triangles(12, 6);
+    let mesh = s.model.state().body("Strip").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.05)).unwrap();
+    let (positions, triangles) = crate::cmd::plugin_shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles).unwrap();
+    let legacy = json!({"body":"Strip", "component":s.model.state().body("Strip").unwrap().component,
+        "frame":"component-local-mm", "positions":positions, "triangles":triangles});
+    let reply = s.execute("model.mesh", &json!({"body":"Strip"})).unwrap();
+    assert_eq!(serde_json::to_vec(&reply).unwrap(), serde_json::to_vec(&legacy).unwrap());
+}

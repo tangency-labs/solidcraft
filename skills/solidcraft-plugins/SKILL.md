@@ -73,3 +73,11 @@ raised ceiling for larger requests. An `over_ceiling` names host policy; `exhaus
 the manifest budget. Follow each error's named limit instead of raising unrelated budgets.
 Ship a zip containing the manifest and component, without source or tests. Review its
 dry-run installation result before authorized installation or execution.
+
+## Read a large body mesh
+
+Declare `mesh@0.1` alongside `commands@0.2`. Ask `model.mesh` with `count_only: true`
+for `{triangle_count}`, or start with `first: 0` and follow `next` until null. Each page
+has its own positions and triangle indices; rebase indices when joining pages. Keep the
+body, tolerance and design revision unchanged throughout. Omitting `first` preserves the
+legacy whole-mesh response and refusal beyond the transfer caps.
