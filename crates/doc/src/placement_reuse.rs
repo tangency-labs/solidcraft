@@ -1122,6 +1122,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         canvases,
         param_comments,
         text_params,
+        // User parameter groups organize the window without changing geometry inputs.
+        user_parameter_groups: _,
         next_component_color_index: _,
         materials,
         // Display only: which file colour shows over a material's look.

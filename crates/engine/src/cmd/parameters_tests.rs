@@ -2395,3 +2395,71 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
     }
 }
+
+#[test]
+fn parameter_groups_keep_values_and_geometry_through_history() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "len / 2"}));
+    run(&mut s, "parameters.add", json!({"name": "label", "unit": "text", "expression": "'W-' + number(width, 0)"}));
+    let before = run(&mut s, "parameters.list", json!({}));
+    let expected_volume = volume(&mut s);
+    s.evaluations = 0;
+    let servo = run(&mut s, "parameters.group.create", json!({"name": "Servo"}))["group"]["id"].clone();
+    let pcb = run(&mut s, "parameters.group.create", json!({"name": "PCB"}))["group"]["id"].clone();
+    for (name, group) in [("len", &servo), ("width", &pcb), ("label", &pcb)] {
+        run(&mut s, "parameters.group.assign", json!({"name": name, "group": group}));
+    }
+    let grouped = run(&mut s, "parameters.list", json!({"include_user_groups": true}));
+    assert_eq!(grouped["user_groups"].as_array().unwrap().len(), 2);
+    assert_eq!(row(&grouped, "label")["user_group"], pcb);
+    assert_eq!(row(&grouped, "len")["user_group"], servo);
+    assert_eq!(run(&mut s, "parameters.list", json!({})), before);
+
+    let no_change = s.doc.as_ref().clone();
+    for input in [json!({"name": "label"}), json!({"name": "label", "group": u64::MAX}), json!({"name": "no_such_parameter", "group": pcb})] {
+        err(&mut s, "parameters.group.assign", input);
+        assert_eq!(*s.doc, no_change);
+    }
+    run(&mut s, "parameters.group.rename", json!({"group": pcb, "name": "Board"}));
+    let removed = run(&mut s, "parameters.group.delete", json!({"group": pcb}));
+    assert_eq!(removed["unassigned"], 2);
+    assert!(s.doc.text_param("label").is_some());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.user_parameter_groups.membership("label"), pcb.as_u64());
+    run(&mut s, "parameters.group.assign", json!({"name": "label", "group": pcb}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.user_parameter_groups.membership("label"), None);
+    assert_eq!(s.evaluations, 0);
+    assert!(rel(volume(&mut s), expected_volume) < 1e-9);
+}
+
+#[test]
+fn parameter_groups_survive_reopening_and_follow_parameter_lifecycle() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "width", "expression": "20 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "tag", "unit": "text", "expression": "servo"}));
+    let group = run(&mut s, "parameters.group.create", json!({"name": "Mount"}))["group"]["id"].clone();
+    run(&mut s, "parameters.group.create", json!({"name": "Empty"}));
+    for name in ["width", "tag"] {
+        run(&mut s, "parameters.group.assign", json!({"name": name, "group": group}));
+    }
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let reopened = solidcraft_io::read_design(&bytes).unwrap();
+    assert_eq!(reopened.user_parameter_groups, s.doc.user_parameter_groups);
+    assert_eq!(reopened.user_parameter_groups.groups()[1].name, "Empty");
+    let json = s.doc.to_json_checked().unwrap();
+    assert_eq!(solidcraft_doc::Document::from_json(&json).unwrap().user_parameter_groups, s.doc.user_parameter_groups);
+
+    run(&mut s, "parameters.change", json!({"name": "width", "new_name": "span"}));
+    run(&mut s, "parameters.rename", json!({"name": "tag", "new_name": "label"}));
+    for name in ["span", "label"] {
+        assert_eq!(s.doc.user_parameter_groups.membership(name), group.as_u64());
+    }
+    run(&mut s, "parameters.change", json!({"delete": "span"}));
+    run(&mut s, "parameters.delete", json!({"name": "label"}));
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "10 mm"}));
+    for name in ["span", "label", "width", "tag"] {
+        assert_eq!(s.doc.user_parameter_groups.membership(name), None);
+    }
+}

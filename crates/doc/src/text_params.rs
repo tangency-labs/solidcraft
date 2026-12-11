@@ -519,6 +519,7 @@ impl Document {
             return Err(DocError::Invalid(format!("`{name}` is used by {}", list.join(", "))));
         }
         self.text_params.retain(|p| p.name != name);
+        self.user_parameter_groups.remove_member(name);
         self.favorites.remove(name);
         Ok(())
     }

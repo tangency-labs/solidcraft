@@ -6938,6 +6938,9 @@ pub struct Document {
     /// Named texts the words of sketch texts can be built from ([`crate::text_params`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub text_params: Vec<crate::text_params::TextParam>,
+    /// Named user parameter groups and their members. Expressions do not read this section.
+    #[serde(default, skip_serializing_if = "crate::params::UserParameterGroups::is_empty")]
+    pub user_parameter_groups: crate::params::UserParameterGroups,
     #[serde(deserialize_with = "crate::format::deserialize_features")]
     pub features: Vec<Feature>,
     /// Timeline marker: features at or after this index are rolled back (not evaluated).
@@ -7483,6 +7486,7 @@ impl Document {
             .iter()
             .filter_map(|g| g.id.number())
             .chain(self.timeline_groups.iter().filter_map(|g| g.id.number()))
+            .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
             .chain(self.canvases.iter().map(|c| c.id))
             .chain(self.point_clouds.iter().map(|c| c.id))
             .chain(self.notes.iter().map(|n| n.id))
@@ -7551,6 +7555,7 @@ impl Document {
             metadata: Default::default(),
             params: Vec::new(),
             text_params: Vec::new(),
+            user_parameter_groups: Default::default(),
             features: Vec::new(),
             marker: None,
             next_id: 1,
@@ -8577,6 +8582,7 @@ impl Document {
         }
         let mut d = crate::format::read(s)?;
         d.plugin_data.read_omissions(std::mem::take(&mut d.plugin_data_omissions));
+        d.validate_user_parameter_groups()?;
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
         }

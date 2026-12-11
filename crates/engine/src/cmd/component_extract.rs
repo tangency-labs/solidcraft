@@ -1077,6 +1077,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     let parents: BTreeSet<solidcraft_doc::ids::ObjectId> = part.timeline_groups.iter().filter_map(|g| g.parent).collect();
     part.timeline_groups.retain(|g| !g.features.is_empty() || !g.joints.is_empty() || parents.contains(&g.id));
     prune_params(&mut part);
+    part.user_parameter_groups = Default::default();
     if !source.configs.is_empty() {
         notices.push(format!("the configurations stay in this design; {stem} has none"));
     }

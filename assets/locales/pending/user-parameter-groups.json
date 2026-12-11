@@ -1,0 +1,50 @@
+{
+  "ar": {
+    "cmd.parameters.group.assign": "إسناد معلمة إلى مجموعة",
+    "cmd.parameters.group.create": "مجموعة معلمات جديدة",
+    "cmd.parameters.group.delete": "حذف مجموعة المعلمات",
+    "cmd.parameters.group.rename": "إعادة تسمية مجموعة المعلمات"
+  },
+  "de": {
+    "cmd.parameters.group.assign": "Parameter einer Gruppe zuweisen",
+    "cmd.parameters.group.create": "Neue Parametergruppe",
+    "cmd.parameters.group.delete": "Parametergruppe löschen",
+    "cmd.parameters.group.rename": "Parametergruppe umbenennen"
+  },
+  "en": {
+    "cmd.parameters.group.assign": "Assign Parameter to Group",
+    "cmd.parameters.group.create": "New Parameter Group",
+    "cmd.parameters.group.delete": "Delete Parameter Group",
+    "cmd.parameters.group.rename": "Rename Parameter Group"
+  },
+  "he": {
+    "cmd.parameters.group.assign": "שיוך פרמטר לקבוצה",
+    "cmd.parameters.group.create": "קבוצת פרמטרים חדשה",
+    "cmd.parameters.group.delete": "מחיקת קבוצת פרמטרים",
+    "cmd.parameters.group.rename": "שינוי שם קבוצת פרמטרים"
+  },
+  "ja": {
+    "cmd.parameters.group.assign": "パラメータをグループに割り当て",
+    "cmd.parameters.group.create": "新しいパラメータグループ",
+    "cmd.parameters.group.delete": "パラメータグループを削除",
+    "cmd.parameters.group.rename": "パラメータグループ名を変更"
+  },
+  "ko": {
+    "cmd.parameters.group.assign": "매개변수를 그룹에 할당",
+    "cmd.parameters.group.create": "새 매개변수 그룹",
+    "cmd.parameters.group.delete": "매개변수 그룹 삭제",
+    "cmd.parameters.group.rename": "매개변수 그룹 이름 변경"
+  },
+  "vi": {
+    "cmd.parameters.group.assign": "Gán tham số vào nhóm",
+    "cmd.parameters.group.create": "Nhóm tham số mới",
+    "cmd.parameters.group.delete": "Xóa nhóm tham số",
+    "cmd.parameters.group.rename": "Đổi tên nhóm tham số"
+  },
+  "zh": {
+    "cmd.parameters.group.assign": "将参数分配到组",
+    "cmd.parameters.group.create": "新建参数组",
+    "cmd.parameters.group.delete": "删除参数组",
+    "cmd.parameters.group.rename": "重命名参数组"
+  }
+}

@@ -15,9 +15,10 @@ use crate::schema::parameters::{
     AddedValue, Completion, CompletionKind, DrivenFeature, EvalKind, ExprCompleteParams, ExprCompletions, ExprEvaluateParams, ExprEvaluated,
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
-    ParamGraphParams, ParamGraphResult, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterRow,
-    ParameterUser, SwitchedFeature,
+    ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
+    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
+    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
+    ParameterRow, ParameterUser, SwitchedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -64,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<ParamListResult>)
         .params(
-        "favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
+        "include_user_groups?: bool, favorites?: bool (only favourites), filter?: all|user|sketch|driven|feature|model|favorites → parameters (name, expression, unit, value (mm/deg in every \
          reply), display_value (in its own unit), source, feature/input, comment, favorite, uses, used_by, read_only, error) and cycles",
     ),
     CommandSpec::new("parameters.add", "Add User Parameter", crate::checked!("parameters.add", add))
@@ -97,6 +98,30 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&COMMENT_CONTRACT)
         .output(output_schema_for::<ParamCommented>)
         .params("name, comment"),
+    CommandSpec::new("parameters.group.create", "New Parameter Group", crate::checked!("parameters.group.create", create_group))
+        .icon("folder")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupCreate>::new())
+        .output(output_schema_for::<ParamGroupSaved>)
+        .params("name: the new group name"),
+    CommandSpec::new("parameters.group.rename", "Rename Parameter Group", crate::checked!("parameters.group.rename", rename_group))
+        .icon("rename")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupRename>::new())
+        .output(output_schema_for::<ParamGroupSaved>)
+        .params("group: id, name: the new group name"),
+    CommandSpec::new("parameters.group.delete", "Delete Parameter Group", crate::checked!("parameters.group.delete", delete_group))
+        .icon("delete")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupDelete>::new())
+        .output(output_schema_for::<ParamGroupDeleted>)
+        .params("group: id (its parameters stay in the design)"),
+    CommandSpec::new("parameters.group.assign", "Assign Parameter to Group", crate::checked!("parameters.group.assign", assign_group))
+        .icon("folder")
+        .doc_only()
+        .contract(&TypedContract::<ParamGroupAssign>::new())
+        .output(output_schema_for::<ParamGroupAssigned>)
+        .params("name: a user parameter, group: id or null to unassign"),
     CommandSpec::new("parameters.name_driven", "Name Driven Dimension", crate::checked!("parameters.name_driven", name_driven))
         .icon("dimension")
         .contract(&NAME_DRIVEN_CONTRACT)
@@ -679,8 +704,62 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     rows.sort_by_key(|r| !r.favorite);
     let cycles = solidcraft_doc::cycles(&s.doc.all_param_exprs());
     let count = rows.len();
-    let parameters = rows.into_iter().map(ParameterRow::from).collect();
-    reply(cmd, ParamListResult { parameters, count, cycles: cycles.into_iter().collect(), param_warnings: Vec::new() })
+    let include_groups = bool_(p, "include_user_groups") == Some(true);
+    let groups = &s.doc.user_parameter_groups;
+    let parameters = rows
+        .into_iter()
+        .map(|row| {
+            let mut row = ParameterRow::from(row);
+            if include_groups && row.source == "user" {
+                row.user_group = groups.membership(&row.name);
+            }
+            row
+        })
+        .collect();
+    let user_groups = include_groups.then(|| groups.groups().iter().map(ParameterGroup::from).collect());
+    reply(cmd, ParamListResult { parameters, user_groups, count, cycles: cycles.into_iter().collect(), param_warnings: Vec::new() })
+}
+
+fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
+    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+}
+
+fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.create";
+    let input: ParamGroupCreate = group_input(cmd, p)?;
+    let group = s.doc_mut().create_user_parameter_group(&input.name)?;
+    reply(cmd, ParamGroupSaved { group: ParameterGroup::from(&group) })
+}
+
+fn rename_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.rename";
+    let input: ParamGroupRename = group_input(cmd, p)?;
+    let old = s.doc.user_parameter_groups.group(input.group)?;
+    let group = if old.name == input.name.trim() {
+        ParameterGroup::from(old)
+    } else {
+        ParameterGroup::from(&s.doc_mut().rename_user_parameter_group(input.group, &input.name)?)
+    };
+    reply(cmd, ParamGroupSaved { group })
+}
+
+fn delete_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.delete";
+    let input: ParamGroupDelete = group_input(cmd, p)?;
+    let unassigned = s.doc_mut().delete_user_parameter_group(input.group)?;
+    reply(cmd, ParamGroupDeleted { group: input.group, unassigned })
+}
+
+fn assign_group(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.group.assign";
+    let input: ParamGroupAssign = group_input(cmd, p)?;
+    let name = input.name.trim();
+    if s.doc.user_parameter_groups.membership(name) == input.group {
+        s.doc.check_user_parameter_group_assignment(name, input.group)?;
+    } else {
+        s.doc_mut().assign_user_parameter_group(name, input.group)?;
+    }
+    reply(cmd, ParamGroupAssigned { name: name.to_string(), group: input.group })
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {

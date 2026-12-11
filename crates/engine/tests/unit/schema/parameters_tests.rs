@@ -22,7 +22,7 @@ fn schemas_and_the_key_check_agree() {
         input_schema_for::<ParamChangeParams>(),
         &["changes", "comment", "delete", "expression", "favorite", "name", "new_name", "unit", "value"],
     );
-    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter"]);
+    assert_keys(input_schema_for::<ParamListParams>(), &["favorites", "filter", "include_user_groups"]);
     assert_keys(input_schema_for::<ParamUsersParams>(), &["name"]);
     assert_keys(input_schema_for::<ParamGraphParams>(), &[]);
     assert_keys(input_schema_for::<ParamExportParams>(), &["format", "path"]);
@@ -534,4 +534,29 @@ fn a_switched_feature_serializes_as_the_schema_says() {
         json!({"changed": {"W": 1.0}, "recomputed": 2, "restored": 0, "errors": [], "switched": [{"feature": 3, "name": "Hole", "suppressed": true}]})
     );
     matches(output_schema_for::<ParamChanged>(), "parameters.change", &reply);
+}
+
+#[test]
+fn parameter_group_commands_reply_with_their_schemas() {
+    use super::{ParamGroupAssigned, ParamGroupDeleted, ParamGroupSaved};
+
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|why| panic!("{id} {p}: {why}"));
+    run("parameters.add", json!({"name": "span", "expression": "5 mm"}));
+
+    let created = run("parameters.group.create", json!({"name": "Mount"}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.create", &created);
+    let id = &created["group"]["id"];
+    let renamed = run("parameters.group.rename", json!({"group": id, "name": "Board"}));
+    matches(output_schema_for::<ParamGroupSaved>(), "parameters.group.rename", &renamed);
+    for group in [id, &Value::Null] {
+        let reply = run("parameters.group.assign", json!({"name": "span", "group": group}));
+        matches(output_schema_for::<ParamGroupAssigned>(), "parameters.group.assign", &reply);
+        assert_eq!(&reply["group"], group);
+    }
+    let list = run("parameters.list", json!({"include_user_groups": true}));
+    matches(output_schema_for::<ParamListResult>(), "parameters.list", &list);
+    assert_eq!(list["user_groups"][0], renamed["group"]);
+    let deleted = run("parameters.group.delete", json!({"group": id}));
+    matches(output_schema_for::<ParamGroupDeleted>(), "parameters.group.delete", &deleted);
 }

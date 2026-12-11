@@ -664,6 +664,9 @@ pub struct ParamChangedOne {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ParamListKeys {
+    /// Include the saved user groups and the group ID of each member.
+    #[serde(default)]
+    pub include_user_groups: bool,
     /// Only the favourites. When true, `filter` isn't read. Default: false.
     #[serde(default, deserialize_with = "list_favorites")]
     pub favorites: Option<bool>,
@@ -714,6 +717,9 @@ impl JsonSchema for ParamListParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ParameterRow {
     pub name: String,
+    /// The saved user group ID, when groups were requested and this parameter is assigned.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_group: Option<u64>,
     pub expression: String,
     /// Its unit; `""` for none, `text` for a text parameter.
     pub unit: String,
@@ -751,6 +757,7 @@ impl From<ParamRow> for ParameterRow {
     fn from(r: ParamRow) -> Self {
         ParameterRow {
             name: r.name,
+            user_group: None,
             expression: r.expression,
             unit: r.unit,
             value: r.value,
@@ -774,6 +781,9 @@ impl From<ParamRow> for ParameterRow {
 pub struct ParamListResult {
     /// The parameters listed, favourites first.
     pub parameters: Vec<ParameterRow>,
+    /// The groups in creation order, including empty groups, when requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_groups: Option<Vec<ParameterGroup>>,
     /// How many there are.
     pub count: usize,
     /// The names whose expressions refer to themselves, directly or through others.
@@ -781,6 +791,68 @@ pub struct ParamListResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// The name for a new group.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupCreate {
+    pub name: String,
+}
+
+/// Rename an existing group.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupRename {
+    pub group: u64,
+    pub name: String,
+}
+
+/// Delete an existing group while keeping all its parameters.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupDelete {
+    pub group: u64,
+}
+
+/// Move a parameter into a group. An explicit null removes its assignment.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamGroupAssign {
+    #[serde(deserialize_with = "param_name")]
+    pub name: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schemars(required)]
+    pub group: Option<u64>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParameterGroup {
+    pub id: u64,
+    pub name: String,
+}
+
+impl From<&solidcraft_doc::UserParameterGroup> for ParameterGroup {
+    fn from(group: &solidcraft_doc::UserParameterGroup) -> Self {
+        Self { id: group.id, name: group.name.clone() }
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupSaved {
+    pub group: ParameterGroup,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupDeleted {
+    pub group: u64,
+    pub unassigned: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamGroupAssigned {
+    pub name: String,
+    pub group: Option<u64>,
 }
 
 /// List what uses a parameter: other parameters, feature inputs, sketch dimensions,

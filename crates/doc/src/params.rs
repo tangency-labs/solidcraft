@@ -5,7 +5,7 @@
 //! come from the expression references.
 
 use cad_geom::det::DetMath;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[path = "params_import_order.rs"]
 mod import_order;
@@ -1237,6 +1237,145 @@ impl Document {
     }
 }
 
+/// A named group in the Parameters window, in creation order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserParameterGroup {
+    pub id: u64,
+    pub name: String,
+}
+
+/// Document organization for the Named view.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UserParameterGroups {
+    #[serde(default)]
+    groups: Vec<UserParameterGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    members: BTreeMap<String, u64>,
+}
+
+impl UserParameterGroups {
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.members.is_empty()
+    }
+
+    pub fn groups(&self) -> &[UserParameterGroup] {
+        &self.groups
+    }
+
+    pub fn group(&self, id: u64) -> Result<&UserParameterGroup> {
+        self.groups.iter().find(|g| g.id == id).ok_or_else(|| DocError::Unknown(format!("parameter group {id}")))
+    }
+
+    pub fn membership(&self, name: &str) -> Option<u64> {
+        self.members.get(name).copied()
+    }
+
+    pub(crate) fn remove_member(&mut self, name: &str) {
+        self.members.remove(name);
+    }
+
+    fn checked_label(&self, name: &str, except: Option<u64>) -> Result<String> {
+        let name = name.trim();
+        check_group_label(name)?;
+        if self.groups.iter().any(|g| Some(g.id) != except && g.name == name) {
+            return Err(DocError::Invalid(format!("there is already a parameter group called `{name}`")));
+        }
+        Ok(name.to_string())
+    }
+}
+
+fn check_group_label(name: &str) -> Result<()> {
+    if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+        return Err(DocError::Invalid("a parameter group name needs 1 to 128 characters without control characters".into()));
+    }
+    Ok(())
+}
+
+impl Document {
+    pub fn is_groupable_parameter(&self, name: &str) -> bool {
+        self.text_param(name).is_some() || self.param(name).is_some_and(|p| !p.model)
+    }
+
+    pub fn create_user_parameter_group(&mut self, name: &str) -> Result<UserParameterGroup> {
+        if self.user_parameter_groups.groups.len() >= MAX_PARAMS {
+            return Err(DocError::Invalid("too many parameter groups".into()));
+        }
+        let name = self.user_parameter_groups.checked_label(name, None)?;
+        let group = UserParameterGroup { id: self.allocate_id()?, name };
+        self.user_parameter_groups.groups.push(group.clone());
+        Ok(group)
+    }
+
+    pub fn rename_user_parameter_group(&mut self, id: u64, name: &str) -> Result<UserParameterGroup> {
+        let name = self.user_parameter_groups.checked_label(name, Some(id))?;
+        let group =
+            self.user_parameter_groups.groups.iter_mut().find(|g| g.id == id).ok_or_else(|| DocError::Unknown(format!("parameter group {id}")))?;
+        group.name = name;
+        Ok(group.clone())
+    }
+
+    pub fn delete_user_parameter_group(&mut self, id: u64) -> Result<usize> {
+        self.user_parameter_groups.group(id)?;
+        self.user_parameter_groups.groups.retain(|g| g.id != id);
+        let members = &mut self.user_parameter_groups.members;
+        let before = members.len();
+        members.retain(|_, group| *group != id);
+        Ok(before - members.len())
+    }
+
+    pub fn check_user_parameter_group_assignment(&self, name: &str, group: Option<u64>) -> Result<()> {
+        if !self.is_groupable_parameter(name) {
+            return Err(DocError::Invalid(format!("`{name}` is not a stored user parameter")));
+        }
+        if let Some(id) = group {
+            self.user_parameter_groups.group(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn assign_user_parameter_group(&mut self, name: &str, group: Option<u64>) -> Result<()> {
+        self.check_user_parameter_group_assignment(name, group)?;
+        if let Some(id) = group {
+            self.user_parameter_groups.members.insert(name.to_string(), id);
+        } else {
+            self.user_parameter_groups.remove_member(name);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_user_parameter_groups(&mut self) -> Result<()> {
+        let groups = &mut self.user_parameter_groups;
+        if groups.groups.len() > MAX_PARAMS || groups.members.len() > MAX_PARAMS.saturating_mul(2) {
+            return Err(DocError::Invalid("too many parameter groups or members".into()));
+        }
+        let mut ids = HashSet::new();
+        let mut names = HashSet::new();
+        for group in &groups.groups {
+            check_group_label(&group.name)?;
+            if group.id == 0 || group.name.trim() != group.name || !ids.insert(group.id) || !names.insert(group.name.as_str()) {
+                return Err(DocError::Invalid("invalid or duplicate parameter group".into()));
+            }
+        }
+        if !groups.members.is_empty() {
+            let eligible: HashSet<_> =
+                self.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).chain(self.text_params.iter().map(|p| p.name.as_str())).collect();
+            groups.members.retain(|name, id| ids.contains(id) && eligible.contains(name.as_str()));
+        }
+        Ok(())
+    }
+
+    /// Group edits leave the evaluated model and placements intact.
+    pub fn differs_only_in_user_parameter_groups(&self, previous: &Document) -> bool {
+        if self.user_parameter_groups == previous.user_parameter_groups {
+            return false;
+        }
+        let mut normalized = previous.clone();
+        normalized.user_parameter_groups.clone_from(&self.user_parameter_groups);
+        normalized.next_id = self.next_id;
+        *self == normalized
+    }
+}
+
 /// Something that uses a parameter.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -1800,6 +1939,7 @@ impl Document {
             return Err(DocError::Invalid(format!("`{name}` is used by {}", list.join(", "))));
         }
         self.params.retain(|p| p.name != name);
+        self.user_parameter_groups.members.remove(name);
         self.favorites.remove(name);
         Ok(())
     }
@@ -1958,6 +2098,9 @@ impl Document {
                     }
                 }
             }
+        }
+        if let Some(group) = self.user_parameter_groups.members.remove(old) {
+            self.user_parameter_groups.members.insert(new.to_string(), group);
         }
         if self.favorites.remove(old) {
             self.favorites.insert(new.to_string());
@@ -3065,5 +3208,33 @@ pub(crate) mod param_rows_tests {
         let pks = &doc.assembly.studies[0].params;
         assert_eq!(pks[0].value, "width");
         assert_eq!(pks[1].value, "span * 2");
+    }
+}
+
+#[cfg(test)]
+mod user_group_tests {
+    use super::*;
+
+    #[test]
+    fn user_parameter_groups_validate_saved_membership() {
+        let mut doc = Document::new("groups");
+        let old = doc.to_json_checked().unwrap();
+        assert!(!old.contains("user_parameter_groups"));
+        assert!(Document::from_json(&old).unwrap().user_parameter_groups.is_empty());
+        doc.add_user_param("span", "25 mm", None, None).unwrap();
+        let group = doc.create_user_parameter_group(" Mount ").unwrap();
+        assert_eq!(group.name, "Mount");
+        assert!(doc.create_user_parameter_group("Mount").is_err());
+        let model = doc.new_model_param("10 mm", "mm").unwrap();
+        assert!(doc.assign_user_parameter_group(&model, Some(group.id)).is_err());
+        doc.assign_user_parameter_group("span", Some(group.id)).unwrap();
+        let mut value = serde_json::to_value(&doc).unwrap();
+        value["user_parameter_groups"]["members"][&model] = group.id.into();
+        value["user_parameter_groups"]["members"]["missing"] = group.id.into();
+        let opened = Document::from_json(&value.to_string()).unwrap();
+        assert_eq!(opened.user_parameter_groups, doc.user_parameter_groups);
+        let duplicate = value["user_parameter_groups"]["groups"][0].clone();
+        value["user_parameter_groups"]["groups"].as_array_mut().unwrap().push(duplicate);
+        assert!(Document::from_json(&value.to_string()).is_err());
     }
 }
