@@ -1958,7 +1958,7 @@ fn a_slot_across_a_hole_tangent_to_its_face_cuts() {
 /// is the block's corner `x` in `[0, 10]`, `y` in `[15, 25]` outside the circle of radius
 /// 10 about `(0, 15)`, swept through the block's height. Its arc is tangent to its side
 /// `y = 25` at `(0, 25)`, on the knife edge, and its wall meets the groove in a curve that
-/// stays within `x^4 / 12000` of the top up to that point.
+/// approaches the top with a gap of leading order `x^4 / 12000` near that point.
 fn knife_corner_cut(k: &mut Kernel, swept_down: bool) -> solidcore::Result<Brep> {
     use solidcore::primitive::api_curves as curves;
     let block = api::create_box(k, Point3::new(-10.0, -25.0, 0.0), 20.0, 50.0, 150.0)?;
@@ -2027,6 +2027,13 @@ fn a_corner_cut_whose_arc_ends_on_a_grooves_knife_edge_cuts() {
             check.lines()
         );
         assert_eq!(counts(&result), [9, 21, 14], "swept down {swept_down}");
+        assert_eq!(
+            solidcore::topology::brep::p1::shells(&mut k, &result, None)
+                .unwrap()
+                .len(),
+            1,
+            "swept down {swept_down}"
+        );
         let got = volume_of(&k, &mut result);
         assert!(
             (got - want).abs() <= VOLUME_REL_TOL * want,
