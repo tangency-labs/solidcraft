@@ -45,6 +45,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
+use crate::surface::side::BoxSide;
 use crate::surface::surface::Surface;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge;
@@ -59,6 +60,36 @@ fn invalid(reason: &'static str) -> SolidError {
 
 fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
     value.ok_or_else(|| invalid(reason))
+}
+
+/// A tangent end's rail can cross a natural boundary beyond the seam's trim.
+/// Continue parallel to that boundary, on which the rib starts. Continue in
+/// both directions because the corners on this face share its extended surface.
+fn tangent_end_extension_sides(
+    k: &Kernel,
+    target: &Brep,
+    surface: &Surface,
+    face: FaceId,
+    seam: EdgeId,
+) -> Result<&'static [BoxSide]> {
+    let Some(use_) = edge::edgeuse_of_face(target, seam, Some(face))? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let Some(trim) = eu1::uv_trim_curve_pointer(target, use_)? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let Some(bounds) = trim.certified_bounding_box(k, &trim.natural_interval())? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let (lo, hi) = (bounds.min(), bounds.max());
+    if lo.x < hi.x && lo.y == hi.y && (lo.y == domain.min().y || lo.y == domain.max().y) {
+        Ok(&[BoxSide::UMin, BoxSide::UMax])
+    } else if lo.y < hi.y && lo.x == hi.x && (lo.x == domain.min().x || lo.x == domain.max().x) {
+        Ok(&[BoxSide::VMin, BoxSide::VMax])
+    } else {
+        Ok(&BoxSide::ALL)
+    }
 }
 
 /// Whether the surface of `side`'s face holds the whole edge of `other` within `tol_3d`
@@ -1625,13 +1656,26 @@ impl FilletCorner {
             // At a tangent end the end face is continued as itself: the end rib's shape
             // there depends on how its curvature differs from the rail's face across the
             // seam, which a linear (G1) extension would not keep (tangency-labs/smlib@856b54e).
-            let extension = if mixed && (tangent_side[0] || tangent_side[1]) {
+            let tangent_end = mixed && (tangent_side[0] || tangent_side[1]);
+            let extension = if tangent_end {
                 crate::surface::extend::Continuity::Natural
             } else {
                 crate::surface::extend::Continuity::Tangent
             };
+            let extension_sides = match extend_edge {
+                Some(edge)
+                    if tangent_end
+                        && tangent_side[0] != tangent_side[1]
+                        && !has_turned_back
+                        && seam.is_none()
+                        && matches!(solver, SolverObject::ConstantRadius(_)) =>
+                {
+                    tangent_end_extension_sides(k, target, surface, face, edge)?
+                }
+                _ => &BoxSide::ALL,
+            };
             let new_surface = surface
-                .extended_sides(k, &crate::surface::side::BoxSide::ALL, extension, ext_dist)?
+                .extended_sides(k, extension_sides, extension, ext_dist)?
                 .surface;
             // Copy pNewSurface, when possible as an analytic surface
             let new_extend_surface = new_surface.copy_and_add_analytics(k)?;
@@ -1658,7 +1702,7 @@ impl FilletCorner {
             let new_surface = surface
                 .extended_sides(
                     k,
-                    &crate::surface::side::BoxSide::ALL,
+                    &BoxSide::ALL,
                     crate::surface::extend::Continuity::Natural,
                     ext_dist,
                 )?
