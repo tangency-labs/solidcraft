@@ -79,7 +79,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&TOGGLE_DRIVEN_CONTRACT)
         .output(output_schema_for::<ToggleDrivenResult>)
-        .params(concat!("constraint: dimension id, driven?: bool (default toggles); a driving dimension gets a parameter with its current value", sketch_target_doc!())),
+        .params(concat!("constraint: dimension id, driven?: bool (default toggles); a driving dimension gets a parameter with its current value", sketch_target_doc!(), ". Making a dimension driving (driven: false, or a toggle of a driven one) works only in the sketch being edited, because its check reads that sketch")),
     CommandSpec::new("sketch.toggle_diameter", "Toggle Radius / Diameter", crate::checked!("sketch.toggle_diameter", toggle_diameter))
         .icon("dimension")
         .enabled(in_sketch)

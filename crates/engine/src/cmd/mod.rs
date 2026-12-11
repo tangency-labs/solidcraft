@@ -12,7 +12,7 @@ macro_rules! created_doc {
 /// The params-doc note of a sketch tool that takes `sketch` (see `CommandSpec::allowed_for`).
 macro_rules! sketch_target_doc {
     () => {
-        "; sketch?: id or name (the sketch to work in; with it the command works with no sketch open; default: the sketch being edited). `enabled` in engine.commands describes the window's state: it is false while no sketch is open, and a call that names `sketch` still works"
+        "; sketch?: id or name (the sketch to work in; with it the command works with no sketch open; default: the sketch being edited). A snap (\"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", a model vertex or edge) is taken only in the sketch being edited, so give [x,y] in another sketch. While a drawing's sheet sketch is edited, `sketch` may only be that sketch's exact id. `enabled` in engine.commands describes the window's state: it is false while no sketch is open, and a call that names `sketch` still works"
     };
 }
 

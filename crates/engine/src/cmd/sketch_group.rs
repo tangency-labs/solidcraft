@@ -53,7 +53,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&OPEN_CONTRACT)
         .output(output_schema_for::<GroupOpenResult>)
-        .params(concat!("group: id. Opens the group to edit its curves in place, without ungrouping it: the group stays where it is (its axis, and everything outside the group, is held where it is while it is open), the constraints it held drive again (those that no longer hold where the geometry is, as after a turn or a resize, are removed: `dropped`), and its curves can be trimmed, filleted, dimensioned, dragged one by one, deleted, and drawn to. One group is open at a time: another open group is closed first (`closed`). Finishing the sketch closes it. Returns group, restored, dropped, closed?", sketch_target_doc!())),
+        .params("group: id. Opens the group to edit its curves in place, without ungrouping it: the group stays where it is (its axis, and everything outside the group, is held where it is while it is open), the constraints it held drive again (those that no longer hold where the geometry is, as after a turn or a resize, are removed: `dropped`), and its curves can be trimmed, filleted, dimensioned, dragged one by one, deleted, and drawn to. One group is open at a time: another open group is closed first (`closed`). Finishing the sketch closes it. Returns group, restored, dropped, closed?; sketch?: id or name (default: the sketch being edited). A group stays open only while its sketch is edited, so `sketch` must be the sketch being edited: edit that sketch first"),
     CommandSpec::new("sketch.group.close", "Close Group", crate::checked!("sketch.group.close", close_group))
         .in_sketch_part()
         .icon("c_group")

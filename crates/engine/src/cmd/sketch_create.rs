@@ -16,6 +16,14 @@ macro_rules! text_style_doc {
     };
 }
 
+/// The `sketch` note of `sketch.text` and `sketch.edit_text`: unlike the shared note
+/// (`sketch_target_doc!`), the text always goes into the sketch being edited.
+macro_rules! text_sketch_doc {
+    () => {
+        "; sketch?: id or name (default: the sketch being edited): it only picks the sketch that the reply's `created` compares. The text always goes into the sketch being edited, so a sketch must be open"
+    };
+}
+
 use super::sketch::{
     SlotPlaced, add_c, circumcircle, corner_arg, edit, edit_untied, ids_of, length_expr, mark_construction, place_point, placed_arg, req_parg_in,
     slot_parts, slot_width, slot_width_dimension,
@@ -268,7 +276,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "text: string (\\n breaks lines), or text_expression: the words built from text parameters (parameters.add with unit text), number parameters and quoted texts joined by + (\"Label + '-L'\", \"'W' + Width\"; a number parameter shows its value in the design's units, \"85 mm\", an angle in degrees, \"30°\"; number(Width) is the number alone and number(Width, 2) has 2 decimals): the text keeps it, its words follow the parameters (a parameter edit or a configuration row relabels it) and `exprs` returns it as `text`; at: baseline start [x,y], height?: capital height mm (default 5), angle?: deg; at's x and y, height and angle each take a number or an expression over the design's parameters as a string (\"plate_width / 2\", \"label_size\"): the text keeps the expression, follows the parameters, and returns it in `exprs`; an expression naming no parameter is the number it comes to, a bare number in one is in the design's units, \
          font?: an installed font's family or full name, or a .ttf/.otf file path (~ and %VAR% expand; default: the built-in Liberation Sans), ",
         text_style_doc!(),
-        sketch_target_doc!(),
+        text_sketch_doc!(),
         created_doc!()
     )),
     CommandSpec::new("sketch.edit_text", "Edit Text", crate::checked!("sketch.edit_text", edit_text))
@@ -282,7 +290,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             text_style_doc!(),
             " (each kept when left out); or edits: [{link or entity, text?, at?, …}]: several texts changed together, the design rebuilt once \
              (all or nothing; returns edits: each one's result); live?: bool: one frame of an interactive change (the sketch is solved, the features after it stay as they were until `sketch.drag_end`)",
-            sketch_target_doc!(),
+            text_sketch_doc!(),
             created_doc!()
         )),
 ];
