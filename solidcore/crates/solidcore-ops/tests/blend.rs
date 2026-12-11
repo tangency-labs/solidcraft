@@ -17202,8 +17202,10 @@ fn two_distance_fillet_of_a_cone_rim_revolves_the_conic() {
 /// (`ExactRound`) hold a circular section or a chamfer's chord, and none holds a conic's weight.
 /// This records that omission for its follow-up, #30689, so the face is known to be a bare
 /// exact surface rather than an accident: each rim's fillet adds exactly one face that is none
-/// of the supports' kinds, and that face has no definition. A conic class of `ExactRound` would
-/// make this test fail, and then it changes to assert the definition.
+/// of the supports' kinds, and that face has no definition. The blend definition ledger lists
+/// the kind (`exact-round`) with #30689, as the blend rule asks of a face without one. A conic
+/// class of `ExactRound` would make this test fail, and then it changes to assert the definition
+/// and the ledger entry goes.
 #[test]
 fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
     all_fixes();
@@ -17243,6 +17245,15 @@ fn two_distance_fillet_faces_are_exact_without_a_stored_definition_yet() {
             "{name}: the conic face has no stored definition yet, {blends:?}"
         );
     }
+    let ledger = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../solidcore/tests/data/blend_definition_ledger/exact-round.md"
+    );
+    let entry = std::fs::read_to_string(ledger).unwrap();
+    assert!(
+        entry.contains("#30689") && entry.contains("conic"),
+        "the ledger names the omission and its follow-up: {entry}"
+    );
 }
 
 /// Direct sequential filleting of `[vertical edge, convex mitre seam]` at radius `R <= r` on a
