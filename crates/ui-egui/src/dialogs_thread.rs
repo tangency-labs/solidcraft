@@ -1667,7 +1667,7 @@ pub(crate) fn choose(app: &crate::SolveApp, d: &mut Dialog, fix: solidcraft_engi
 pub(crate) fn apply_chosen(d: &Dialog, cmds: &mut [(String, Value)]) {
     let Some(chosen) = &d.thread_fix else { return };
     for (cmd, p) in cmds {
-        if cmd == "solid.thread" && serde_json::to_string(&*p).is_ok_and(|key| chosen.keys.contains(&key)) {
+        if cmd.as_str() == "solid.thread" && serde_json::to_string(&*p).is_ok_and(|key| chosen.keys.contains(&key)) {
             for (name, value) in &chosen.adds {
                 p[*name] = value.clone();
             }
@@ -1678,7 +1678,7 @@ pub(crate) fn apply_chosen(d: &Dialog, cmds: &mut [(String, Value)]) {
 /// The end of the first picked face nearer its pick: a point on its axis at that end, which `from`
 /// takes as the end to start from. `None` for a pick that is no round face.
 fn nearer_end(app: &crate::SolveApp, d: &Dialog) -> Option<cad_values::Vec3> {
-    use solidcraft_engine::solidcraft_geom::Vec3Geom as _;
+    use solidcraft_engine::geom::Vec3Geom as _;
     let Some(Sel::Face { body, point, .. }) = d.inputs.first().and_then(|input| input.items.first()).cloned() else { return None };
     let st = match d.editing {
         Some((id, _)) => app.session.model.state_before(id),
