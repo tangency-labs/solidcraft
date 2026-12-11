@@ -986,6 +986,34 @@ fn a_design_linked_twice_replays_each_links_configuration() {
     let r = run(&mut s, "timeline.export_script", json!({}));
     let t = replay(&r["script"]);
     assert_eq!(rows(&t), rows(&s));
+    let steps = r["script"].to_string();
+    assert!(steps.contains("configuration_identity"), "{steps}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A link left with more parameters than one command takes still replays with all of them.
+#[test]
+fn a_link_with_more_than_64_parameters_replays_them_all() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-script-link-params-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("block.sc");
+    let mut u = Session::default();
+    for i in 0..70 {
+        run(&mut u, "parameters.add", json!({"name": format!("p{i}"), "expression": "10 mm"}));
+    }
+    run(&mut u, "solid.box", json!({"length": "p0", "width": "p69", "height": 10}));
+    run(&mut u, "file.save", json!({"path": source.to_string_lossy()}));
+
+    let mut s = Session::default();
+    let comp = run(&mut s, "component.insert_design", json!({"path": source.to_string_lossy()}))["component"].as_u64().unwrap();
+    for range in [0..64, 64..70] {
+        let values: serde_json::Map<String, Value> = range.map(|i| (format!("p{i}"), Value::from("20 mm"))).collect();
+        run(&mut s, "component.set_link_parameters", json!({"component": comp, "parameters": values, "merge": true}));
+    }
+    let t = replay(&script(&mut s));
+    let values = |s: &Session| s.doc.links.values().map(|l| l.parameters.clone()).collect::<Vec<_>>();
+    assert_eq!(values(&t), values(&s));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

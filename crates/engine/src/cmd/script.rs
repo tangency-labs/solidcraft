@@ -711,11 +711,19 @@ pub(crate) fn script_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, own:
                     o.insert("name".into(), json!(c.name));
                     if let Some(row) = link.configuration {
                         o.insert("configuration".into(), json!(row));
+                        // So the replay refuses a file whose row of that id was replaced.
+                        o.insert("configuration_identity".into(), json!(link.configuration_identity));
                     }
-                    if !link.parameters.is_empty() {
-                        o.insert("parameters".into(), json!(link.parameters));
+                    // One command sets at most 64 parameters; merged edits can leave a link more.
+                    let values: Vec<(&String, &String)> = link.parameters.iter().collect();
+                    let mut chunks = values.chunks(64).map(|chunk| chunk.iter().copied().collect::<std::collections::BTreeMap<_, _>>());
+                    if let Some(first) = chunks.next() {
+                        o.insert("parameters".into(), json!(first));
                     }
                     out.push(step("component.insert_design", Value::Object(o)));
+                    for more in chunks {
+                        out.push(step("component.set_link_parameters", json!({"component": c.id, "parameters": more, "merge": true})));
+                    }
                     comp_map.insert(c.id, c.id);
                     occ_map.insert(c.id.saturating_add(1), c.id.saturating_add(1));
                     sim_next = c.id.saturating_add(3);
