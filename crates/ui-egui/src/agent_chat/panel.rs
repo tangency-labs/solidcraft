@@ -313,6 +313,8 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// Show the classic top-of-panel harness/model/config dropdown strip (`agent_legacy_header_controls`).
+    pub legacy_header_controls: bool,
     /// Cross-harness models and thinking effort choices for the composer quick selector.
     pub composer_models: super::ComposerModelCatalog,
 }
@@ -353,6 +355,7 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            legacy_header_controls: app.preferences.agent_legacy_header_controls,
             composer_models: super::composer_model_catalog(app),
         }
     }
@@ -1256,8 +1259,12 @@ fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow
     #[cfg(target_arch = "wasm32")]
     let _ = (chat, view, flow, prefs);
     #[cfg(not(target_arch = "wasm32"))]
-    if !view.shared && has_top_status_controls(chat, view) {
-        ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+    if !view.shared {
+        if view.legacy_header_controls {
+            ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+        } else if has_top_status_controls(chat, view) {
+            ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1402,7 +1409,9 @@ fn top_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state
         solidcraft_ui_registry::publish_rect("agent_chat:providers", ui.clip_rect());
         if shared {
             new_chat_confirmation(chat, ui);
-            if has_top_status_controls(chat, view) {
+            if view.legacy_header_controls {
+                ui_kit::assistant_controls(ui, |ui| switcher(chat, view, ui));
+            } else if has_top_status_controls(chat, view) {
                 ui_kit::assistant_controls(ui, |ui| top_status_controls(chat, view, ui));
             }
         }
@@ -2008,12 +2017,12 @@ fn composer_model_popover(chat: &mut AgentChat, view: &PanelView, ctx: &egui::Co
         pos_y = screen.top() + margin;
     }
 
+    let style = ctx.global_style();
     let card_frame = || {
-        egui::Frame::NONE
+        Container::popup_frame(&style)
             .fill(t.dialog_body)
             .stroke(Stroke::new(1.0, t.control_border))
             .corner_radius(egui::CornerRadius::same(t.radius_lg))
-            .shadow(egui::epaint::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(96) })
             .inner_margin(egui::Margin::symmetric(6, 8))
     };
 
@@ -2030,12 +2039,13 @@ fn composer_model_popover(chat: &mut AgentChat, view: &PanelView, ctx: &egui::Co
     let mut picked: Option<(String, String, Option<(String, String)>)> = None;
     let mut toggled_option: Option<(String, String, String)> = None;
 
-    let main_area = egui::Area::new(Id::unique(("sc_composer_model_area", ctx.viewport_id())))
+    let main_area = Container::new(ctx, Surface::Popup)
+        .area(Id::unique(("sc_composer_model_area", ctx.viewport_id())))
         .order(egui::Order::Foreground)
         .fixed_pos(pos2(pos_x, pos_y))
         .constrain_to(screen.shrink(margin))
         .show(ctx, |ui| {
-            card_frame().show(ui, |ui| {
+            Container::show_backing(ui, card_frame(), |ui| {
                 ui.set_width(popup_w - 12.0);
                 ui.spacing_mut().item_spacing.y = 2.0;
 
@@ -2296,12 +2306,13 @@ fn composer_model_popover(chat: &mut AgentChat, view: &PanelView, ctx: &egui::Co
                 let est_sub_h = state.last_sub_rect.map_or(32.0 + entry.effort_choices.len() as f32 * 28.0 + 16.0, |r| r.height());
                 let sub_y = (row_top - 8.0).clamp(screen.top() + margin, (screen.bottom() - margin - est_sub_h).max(screen.top() + margin));
 
-                let sub_area = egui::Area::new(Id::unique(("sc_composer_effort_area", ctx.viewport_id())))
+                let sub_area = Container::new(ctx, Surface::Popup)
+                    .area(Id::unique(("sc_composer_effort_area", ctx.viewport_id())))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos2(sub_x, sub_y))
                     .constrain_to(screen.shrink(margin))
                     .show(ctx, |ui| {
-                        card_frame().show(ui, |ui| {
+                        Container::show_backing(ui, card_frame(), |ui| {
                             ui.set_width(sub_w - 12.0);
                             ui.spacing_mut().item_spacing.y = 2.0;
 
@@ -2364,12 +2375,13 @@ fn composer_model_popover(chat: &mut AgentChat, view: &PanelView, ctx: &egui::Co
                 let est_sub_h = state.last_sub_rect.map_or(natural_sub_h.min(max_sub_h), |r| r.height());
                 let sub_y = (row_top - 8.0).clamp(screen.top() + margin, (screen.bottom() - margin - est_sub_h).max(screen.top() + margin));
 
-                let sub_area = egui::Area::new(Id::unique(("sc_composer_options_area", ctx.viewport_id())))
+                let sub_area = Container::new(ctx, Surface::Popup)
+                    .area(Id::unique(("sc_composer_options_area", ctx.viewport_id())))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos2(sub_x, sub_y))
                     .constrain_to(screen.shrink(margin))
                     .show(ctx, |ui| {
-                        card_frame().show(ui, |ui| {
+                        Container::show_backing(ui, card_frame(), |ui| {
                             ui.set_width(sub_w - 12.0);
                             ui.spacing_mut().item_spacing.y = 2.0;
 
@@ -2839,8 +2851,8 @@ fn top_status_controls(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui
     }
 }
 
-/// Legacy top switcher strip kept for existing unit tests while all controls live in the composer selector.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Classic top switcher strip kept behind `agent_legacy_header_controls` (`false` by default).
+#[cfg(not(target_arch = "wasm32"))]
 fn switcher(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let all = &view.agents;
@@ -3034,7 +3046,7 @@ pub(super) fn no_agents(ui: &mut egui::Ui) {
 
 /// The width of a provider or model picker: its label's, from the usual picker width up to 200
 /// points and never wider than the panel, so a short name is read whole and a long one truncates.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn picker_width(ui: &egui::Ui, label: &str) -> f32 {
     let t = Tokens::get();
     let label: String = label.chars().take(64).collect();
@@ -3043,7 +3055,7 @@ fn picker_width(ui: &egui::Ui, label: &str) -> f32 {
     text.clamp(t.form_label_width, most)
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn service_tier_picker(chat: &mut AgentChat, ui: &mut egui::Ui, entry: &agents::Entry) {
     let tiers = entry.service_tiers();
     if tiers.is_empty() {
@@ -3097,7 +3109,7 @@ pub(super) fn config_name(option: &acp::ConfigOption) -> &str {
 }
 
 /// "Name · value", so each picker says what it sets.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn config_button_label(option: &acp::ConfigOption, current: Option<&acp::ConfigChoice>) -> String {
     let selected = config_value(option, current);
     if is_service_tier_option(option) {
@@ -3108,12 +3120,12 @@ fn config_button_label(option: &acp::ConfigOption, current: Option<&acp::ConfigC
 }
 
 /// The most characters of a picker's label that are shown.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 const CONFIG_LABEL_CHARS: usize = 64;
 
 /// An agent's select options are authoritative. Compact value pickers share a strip below the
 /// agent switcher; only a narrow chat wraps them, rather than spending two full rows per option.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::ConfigOption]) {
     let t = Tokens::get();
     let pending = chat.config_pending;
@@ -3148,7 +3160,7 @@ fn config_selects(chat: &mut AgentChat, ui: &mut egui::Ui, options: &[acp::Confi
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 fn config_select(chat: &mut AgentChat, ui: &mut egui::Ui, option: &acp::ConfigOption, width: f32, pending: bool) {
     let t = Tokens::get();
     let current = option.options.iter().find(|choice| choice.value == option.current_value);
@@ -5632,6 +5644,7 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            legacy_header_controls: false,
             composer_models: Default::default(),
         }
     }

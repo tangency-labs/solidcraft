@@ -39,6 +39,9 @@ macro_rules! assistant_preferences {
             agent_follow_opened_tabs: bool = true, PAGE_ASSISTANT;
             /// Discovered agents removed by the user; refreshing discovery does not bring them back.
             agent_hidden_discovered: std::collections::BTreeSet<String> = Default::default(), PAGE_ASSISTANT;
+            /// Show the classic harness, model, effort, and option dropdowns at the top of the Assistant
+            /// panel instead of using only the bottom composer model selector (#30713). Off by default.
+            agent_legacy_header_controls: bool = false, PAGE_ASSISTANT;
             /// An agent's slow commands over the control channel (MCP) compute off the window thread,
             /// so the window stays live while they run (#1989, [`crate::control_job`]), the default. Off:
             /// they run on the window thread, and the window waits for each.
