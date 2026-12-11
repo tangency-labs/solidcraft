@@ -228,6 +228,7 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("formats", (0, 2)),
     ("forms", (0, 1)),
     ("host", (0, 1)),
+    ("mesh", (0, 1)),
     ("screen", (0, 1)),
     ("shaders", (0, 2)),
     ("storage", (0, 1)),

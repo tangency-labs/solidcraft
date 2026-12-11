@@ -2,8 +2,8 @@
 use super::CommandSpec;
 use crate::schema::plugin::{
     CheckParams, EditParams, FormValidation, GrantStatus, GrantsParams, GrantsResult, ImportParams, ImportedDesign, InspectParams, InspectResult,
-    InstallParams, InstallResult, ListParams, ListResult, ListedPlugin, MeshParams, MeshResult, PreviewParams, PreviewResult, RemoveParams,
-    RemoveResult, RevokeParams, RevokeResult, RunParams, RunResult, StoredGrant, ToolsParams, ToolsResult,
+    InstallParams, InstallResult, ListParams, ListResult, ListedPlugin, MeshGeometry, MeshPage, MeshParams, MeshResult, PreviewParams, PreviewResult,
+    RemoveParams, RemoveResult, RevokeParams, RevokeResult, RunParams, RunResult, StoredGrant, ToolsParams, ToolsResult,
 };
 use crate::{
     Result, Session, checked,
@@ -337,17 +337,71 @@ fn mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let state = s.model.state();
     let body = state.body(&p.body).ok_or_else(|| bad("model.mesh", "unknown body"))?;
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(p.tolerance))?;
-    // (sharing never changes the triangle count, so a body over that limit is refused before any
-    // array of its corners is built)
-    if mesh.triangles.len() > MESH_MAX_TRIANGLES {
-        return Err(bad(
-            "model.mesh",
-            format!("mesh exceeds the plugin transfer budget: {} triangles, at most {MESH_MAX_TRIANGLES}", mesh.triangles.len()),
-        ));
+    let triangle_count = mesh.triangles.len();
+    if p.count_only {
+        return serde_json::to_value(MeshResult::Count { triangle_count }).map_err(|e| bad("model.mesh", e.to_string()));
     }
-    let (positions, triangles) = shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles)?;
-    let component = body.component;
-    let result = MeshResult { body: p.body, component, frame: "component-local-mm".into(), positions, triangles, param_warnings: vec![] };
+    let (positions, triangles, page) = if let Some(first) = p.first {
+        if first > triangle_count {
+            return Err(bad("model.mesh", "first must not exceed triangle_count"));
+        }
+        let mut positions = Vec::new();
+        let mut triangles = Vec::new();
+        let mut shared = std::collections::HashMap::new();
+        for triangle in mesh.triangles.iter().skip(first).take(MESH_MAX_TRIANGLES) {
+            // Stage one complete triangle so a vertex-limited page never consumes part of it.
+            let mut corners = Vec::with_capacity(3);
+            for index in triangle {
+                let v = mesh.positions.get(*index as usize).ok_or_else(|| bad("model.mesh", "mesh triangle names a vertex it does not have"))?;
+                let point = [v.x, v.y, v.z];
+                corners.push(point);
+            }
+            let mut staged = Vec::new();
+            let mut indices = [0; 3];
+            for (slot, point) in corners.into_iter().enumerate() {
+                let key = point.map(|c| (c + 0.).to_bits());
+                let existing = shared.get(&key).copied().or_else(|| staged.iter().position(|(k, _)| *k == key).map(|i| (positions.len() + i) as u32));
+                indices[slot] = match existing {
+                    Some(index) => index,
+                    None => {
+                        let index = (positions.len() + staged.len()) as u32;
+                        staged.push((key, point));
+                        index
+                    }
+                };
+            }
+            if positions.len() + staged.len() > MESH_MAX_VERTICES {
+                break;
+            }
+            for (key, point) in staged {
+                shared.insert(key, positions.len() as u32);
+                positions.push(point);
+            }
+            triangles.push(indices);
+        }
+        let end = first + triangles.len();
+        (positions, triangles, Some(MeshPage { triangle_count, next: (end < triangle_count).then_some(end) }))
+    } else {
+        if triangle_count > MESH_MAX_TRIANGLES {
+            return Err(bad(
+                "model.mesh",
+                format!(
+                    "mesh exceeds the plugin transfer budget: {triangle_count} triangles, at most {MESH_MAX_TRIANGLES}; use first: 0 to read pages"
+                ),
+            ));
+        }
+        let (positions, triangles) = shared_corners(mesh.positions.iter().map(|v| [v.x, v.y, v.z]), &mesh.triangles)?;
+        (positions, triangles, None)
+    };
+    let result = MeshResult::Geometry(MeshGeometry {
+        page,
+        body: p.body,
+        component: body.component,
+        frame: "component-local-mm".into(),
+        positions,
+        triangles,
+        param_warnings: vec![],
+    });
     serde_json::to_value(result).map_err(|e| bad("model.mesh", e.to_string()))
 }
 
@@ -379,7 +433,9 @@ pub(crate) fn shared_corners(positions: impl ExactSizeIterator<Item = [f64; 3]>,
             if shared.len() == MESH_MAX_VERTICES {
                 return Err(bad(
                     "model.mesh",
-                    format!("mesh exceeds the plugin transfer budget: more than {MESH_MAX_VERTICES} distinct vertices (of {corners} corners)"),
+                    format!(
+                        "mesh exceeds the plugin transfer budget: more than {MESH_MAX_VERTICES} distinct vertices (of {corners} corners); use first: 0 to read pages"
+                    ),
                 ));
             }
             shared.push(p);

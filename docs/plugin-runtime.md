@@ -180,8 +180,21 @@ reads and writes its own folder through the `storage.*` commands (see
 number in millimetres (default 0.05). It returns `body`, its owning `component`,
 `frame: "component-local-mm"`, `positions: [[x,y,z], ...]` and `triangles: [[i,j,k], ...]`. Indices are
 zero-based. The mesh is of the evaluated body, rather than only the original import's vertices.
-Corners at exactly the same position are handed over once and shared by their triangles (no position moves), so a mesh body that stores three corners per triangle counts its distinct points. The command refuses more than 8192 vertices or 16384 triangles after that, naming the counts. A plugin's host-call result must
-also fit the JSON byte limit; a smaller mesh can still exceed that limit and be refused.
+Corners at exactly the same position are handed over once and shared by their triangles (no position moves). Without `first`, the reply is unchanged; more than 8192 distinct vertices or 16384 triangles is refused with a message suggesting `first`.
+
+The additive `mesh@0.1` capability advertises paging and counting through the existing
+`commands.run` JSON interface; no WIT signature or existing capability changes.
+Declare it alongside `commands@0.2` when requiring these inputs on the host.
+`model.mesh {body, tolerance?, first: 0}` returns a page with its own shared `positions`,
+local `triangles`, the whole body's `triangle_count`, and `next` (the next triangle index,
+or null at the end). Each page takes consecutive triangles until either cap is reached.
+`first` may equal the count for an empty final page; larger indices are invalid.
+`count_only: true` returns only `{triangle_count}` and takes precedence over `first`.
+Keep the same body and tolerance between pages, and do not edit the design: tessellation
+and triangle order are unchanged by paging. Use `design-state` to detect intervening edits.
+The mesh is tessellated on each call; paging does not cache it.
+With at most 8192 positions (three JSON f64 values each) and 16384 index triples
+(indices at most 8191), page geometry stays below the 1 MiB host-result limit.
 No reconstruction, fitting, sewing, mesh replacement or conversion algorithm is part of this API.
 
 A plugin computes its specialised behaviour externally, then emits ordinary native commands or
