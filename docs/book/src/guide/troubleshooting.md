@@ -94,11 +94,12 @@ so the kept result is tested again.
 - **Report it.** GitHub doesn't accept `.sc` (or `.solidcraft`) attachments, so zip the file
   (`design.sc.zip`) and attach it to an issue, with the crash report if there is one.
 
-## A large design takes minutes to open after an update
+## After an update, a large design rebuilds its features
 
 A saved design usually holds the finished model next to its history, so it opens without
-rebuilding. Another version of SolidCraft has to rebuild that model from the history, which
-can take minutes for a design with hundreds of bodies.
+rebuilding. Another version of SolidCraft has to rebuild the features in that history
+(fillets, joins and so on). Each feature takes its own time, which can add up to minutes in
+a design with hundreds of bodies.
 
 - **Open it in the app and save it once.** The file then holds this version's model, and the
   next open in the same version can use it. A very large model may not fit in the file; the
