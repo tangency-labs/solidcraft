@@ -88,34 +88,36 @@ pub(crate) struct Pass {
 const TEXTURE_WAIT: Duration = Duration::from_millis(4);
 /// The longest the guest sleeps with nothing to do, so a missed wake-up cannot stall it.
 const IDLE: Duration = Duration::from_millis(250);
-/// How long a closing guest waits for a texture to draw its last frame into.
-const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// The guest's frame loop, paced by the host: when something changed, the guest asks for a frame
 /// (`RequestFrame`) and draws when the host answers (`DrawNext`), once per host frame. Only the
 /// first frame is drawn unasked, so the panel has something to show.
 ///
-/// `draw` draws frame `index` with what the host asked for since the last one ([`Step`]).
+/// `draw` draws frame `index` with what the host asked for since the last one ([`Step`]). When the
+/// host closes (or is gone), `draw` runs once more with no texture and `Step::closing`: the app
+/// sees the close request and can keep its work, and nothing is drawn, so no texture is needed.
 pub(crate) fn pace(
     guest: &mut Guest,
     offscreen: &mut OffscreenUi,
-    mut draw: impl FnMut(&mut Guest, &mut OffscreenUi, usize, Step) -> Result<Pass>,
+    mut draw: impl FnMut(&mut Guest, &mut OffscreenUi, Option<usize>, Step) -> Result<Pass>,
 ) -> Result<()> {
     let mut tool_sets = None;
     let mut changed = true;
     let mut may_draw = true;
     let mut requested = false;
-    let mut closing: Option<Instant> = None;
+    let mut closing = false;
     let mut repaint_at: Option<Instant> = None;
     let mut frame_rate = crate::stats::FrameRate::new("guest: frames drawn");
     loop {
         // Ask before waiting: the answer is what ends the wait.
-        if changed && !may_draw && !requested && closing.is_none() {
+        if changed && !may_draw && !requested {
             guest.request_frame()?;
             requested = true;
         }
-        let ready = (changed && may_draw) || closing.is_some();
-        let timeout = match (ready, repaint_at) {
+        let ready = changed && may_draw;
+        // The earliest of a repaint egui asked for and the textures' trim.
+        let wake = [repaint_at, guest.trim_due()].into_iter().flatten().min();
+        let timeout = match (ready, wake) {
             (true, _) if guest.acquire().is_some() => Duration::ZERO,
             // Every texture is with the host: wait for a release rather than spin.
             (true, _) => TEXTURE_WAIT,
@@ -124,9 +126,7 @@ pub(crate) fn pace(
         };
         for event in guest.wait(timeout) {
             match event {
-                GuestEvent::Close => {
-                    closing.get_or_insert_with(Instant::now);
-                }
+                GuestEvent::Close => closing = true,
                 GuestEvent::Resized => changed = true,
                 GuestEvent::Input { events, focused } => {
                     offscreen.push_input(events, focused);
@@ -142,34 +142,34 @@ pub(crate) fn pace(
                 }
             }
         }
-        if let Some(since) = closing {
-            // The host is gone: there is nobody to draw a last frame for. Or it keeps every
-            // texture: leave without one.
-            if guest.host_gone() {
-                return Ok(());
-            }
-            if guest.acquire().is_none() && since.elapsed() >= CLOSE_WAIT {
+        if closing {
+            draw(guest, offscreen, None, Step { closing: true, tool_sets: tool_sets.take() })?;
+            if !guest.host_gone() {
                 guest.goodbye();
-                return Ok(());
             }
+            return Ok(());
         }
         if repaint_at.is_some_and(|at| Instant::now() >= at) {
             repaint_at = None;
             changed = true;
         }
-        if changed && !may_draw && !requested && closing.is_none() {
+        // Exact-size textures once the panel has settled: their first frame is drawn for the host.
+        if guest.trim_textures()? {
+            changed = true;
+        }
+        if changed && !may_draw && !requested {
             guest.request_frame()?;
             requested = true;
         }
-        if !((changed && may_draw) || closing.is_some()) {
+        if !(changed && may_draw) {
             continue;
         }
         let Some(index) = guest.acquire() else { continue };
 
         let started = Instant::now();
-        let pass = draw(guest, offscreen, index, Step { closing: closing.is_some(), tool_sets: tool_sets.take() })?;
-        frame_rate.frame(&[("frame", started.elapsed()), ("of it waiting for the GPU", guest.last_gpu_wait)]);
-        if closing.is_some() || pass.close {
+        let pass = draw(guest, offscreen, Some(index), Step { closing: false, tool_sets: tool_sets.take() })?;
+        frame_rate.frame(&[("frame", started.elapsed()), ("on the GPU, from submission", guest.last_gpu_time())]);
+        if pass.close {
             guest.goodbye();
             return Ok(());
         }
