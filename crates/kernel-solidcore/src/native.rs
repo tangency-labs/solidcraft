@@ -1,6 +1,7 @@
 //! SolidCraft native, versioned binary geometry. No STEP conversion or display meshes.
 //! Exact: a decoded body is the encoded one, number for number, for the same producer.
 use crate::{Body, KernelError, Result, guard};
+use cad_geom::det::DetMath;
 use solidcore_record::native::{self as file, Runtime, Saved};
 
 mod metadata;
@@ -89,7 +90,7 @@ fn encode_held(body: &Body, (kernel, stored): &(&'static str, solidcraft_kernel_
 /// The body [`encode_held`] wrote, read back by the kernel that holds it: `Err` (a cache miss:
 /// the design replays) when this build has no such kernel, another version of it wrote the body,
 /// or the kernel or its metadata refuses it.
-fn decode_held(bytes: &[u8]) -> Result<Body> {
+fn decode_held(bytes: &[u8], restore: &RestoreHeld<'_>) -> Result<Body> {
     if bytes.len() > file::MAX_BYTES {
         return Err(invalid("version or size"));
     }
@@ -103,7 +104,7 @@ fn decode_held(bytes: &[u8]) -> Result<Body> {
     let saved: solidcore_record::brep::envelope::Metadata =
         serde_json::from_value(header.get("metadata").cloned().ok_or_else(|| invalid("held body metadata"))?).map_err(invalid)?;
     let stored = solidcraft_kernel_api::StoredBody { version: version.to_owned(), bytes: input.to_vec() };
-    let mut body = restore(kernel, &stored)?;
+    let mut body = restored(kernel, &stored, restore)?;
     check_held_metadata(&saved, body.face_count(), body.edge_count())?;
     if size > 0.0 {
         body.size = size;
@@ -114,13 +115,13 @@ fn decode_held(bytes: &[u8]) -> Result<Body> {
 
 /// The body `kernel` stored as `stored`, held by that kernel again: `Err` when this build has
 /// no such kernel or the kernel refuses it (another version of it wrote it, say).
-fn restore(kernel: &str, stored: &solidcraft_kernel_api::StoredBody) -> Result<Body> {
+fn restored(kernel: &str, stored: &solidcraft_kernel_api::StoredBody, restore: &RestoreHeld<'_>) -> Result<Body> {
     #[cfg(feature = "backend-loopback")]
     if kernel == crate::loopback::NAME {
         return crate::loopback::restore(stored);
     }
-    // A kernel the composition root registered reads back what it stored.
-    if let Some(held) = crate::route::held_kernel::run("restore a stored body", |k| if k.backend().0 == kernel { k.restore(stored) } else { None }) {
+    // A kernel the composition root registered reads back what it stored (the router asks it).
+    if let Some(held) = restore(kernel, stored) {
         return Ok(Body::held(held));
     }
     Err(invalid(format!("a body of the kernel `{kernel}`, which this build does not have")))
@@ -172,15 +173,26 @@ pub fn shared_brep_record(body: &Body) -> Result<std::sync::Arc<solidcore_record
 /// The body in SMLib (see [`Body::smlib`]), as an owned copy.
 pub fn smlib_body(body: &Body) -> Result<solidcraft_smlib::Brep> {
     let _span = solidcraft_profile::span("kernel", "smlib_body");
-    body.smlib()?.try_clone().map_err(|e| KernelError::smlib("SMLib", e))
+    body.smlib()?.try_clone().map_err(|e| crate::smlib_error("SMLib", e))
 }
 
 /// Decode bounded untrusted data. Validate indices before topology extraction.
 /// Only a caller that has checked who produced the data may treat it as evaluated geometry.
+/// A body another kernel stored misses (the design replays): the router's
+/// `decode_native_body` asks the kernel registered by that name ([`decode_native_body_with`]).
 pub fn decode_native_body(bytes: &[u8]) -> Result<Body> {
+    decode_native_body_with(bytes, &|_, _| None)
+}
+
+/// How a body another kernel stored is read back: the kernel named, given what it stored, holds
+/// it again, or `None` when this build has no such kernel or it refuses the bytes.
+pub type RestoreHeld<'a> = dyn Fn(&str, &solidcraft_kernel_api::StoredBody) -> Option<std::sync::Arc<dyn solidcraft_kernel_api::HeldBody>> + 'a;
+
+/// [`decode_native_body`] with a body another kernel stored read back by `restore`.
+pub fn decode_native_body_with(bytes: &[u8], restore: &RestoreHeld<'_>) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "decode_native_body");
     if bytes.starts_with(HELD_MAGIC) {
-        return guard("decode native B-rep", || decode_held(bytes));
+        return guard("decode native B-rep", || decode_held(bytes, restore));
     }
     // A body stored as solidcore's is read back as solidcore's, as it was written: a body
     // another kernel held was stored in that kernel's form.
@@ -216,7 +228,7 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
     let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
-        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| KernelError::smlib("SMLib", e))? } else { Vec::new() };
+        if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
     Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
 }
 
@@ -232,14 +244,23 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// A complete copy therefore has identity numbering, including when a canonical *export*
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
-    let brep = smlib_body(body)?;
+    number_smlib_copy(body, smlib_body(body)?)
+}
+
+/// Number round shaft stock for an operation that needs its original cylinder.
+pub(crate) fn smlib_round_shaft_copy_ordered(body: &Body) -> Result<Option<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| number_smlib_copy(body, brep)).transpose()
+}
+
+fn number_smlib_copy(body: &Body, brep: solidcraft_smlib::Brep) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     let record = body.kernel_record();
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
     // Keep the operand separate from the export that checks an unexpected copy's numbering:
     // filling in its trims can raise local tolerances.
-    Ok((brep.try_clone().map_err(|e| KernelError::smlib("SMLib", e))?, numbering(record, &brep)))
+    Ok((brep.try_clone().map_err(|e| crate::smlib_error("SMLib", e))?, numbering(record, &brep)))
 }
 
 /// The shared trusted import for an ordinary boolean, with its record numbering.
@@ -257,6 +278,14 @@ pub(crate) fn smlib_operand_to_consume(body: &Body) -> Result<(std::sync::Arc<so
     operand_ordered(body, body.smlib_to_consume()?)
 }
 
+/// A disposable operand for a screw cut, numbered against the original stock record.
+pub(crate) fn smlib_screw_cut_operand(
+    body: &Body,
+) -> Result<Option<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)>> {
+    let shaft = body.smlib_import_round_shaft().map_err(|e| crate::smlib_error("SMLib", e))?;
+    shaft.map(|brep| operand_ordered(body, std::sync::Arc::new(brep))).transpose()
+}
+
 fn operand_ordered(
     body: &Body,
     brep: std::sync::Arc<solidcraft_smlib::Brep>,
@@ -266,7 +295,7 @@ fn operand_ordered(
     if complete_record_import(record, &brep) {
         return Ok((brep, Some(solidcraft_smlib::history::Order::default())));
     }
-    let probe = brep.try_clone().map_err(|e| KernelError::smlib("SMLib", e))?;
+    let probe = brep.try_clone().map_err(|e| crate::smlib_error("SMLib", e))?;
     let order = numbering(record, &probe);
     Ok((brep, order))
 }
@@ -313,7 +342,7 @@ pub(crate) fn smlib_record_ordered_with(
     } else {
         solidcraft_smlib::Brep::from_record(record, true)
     }
-    .map_err(|e| KernelError::smlib("SMLib", e))?;
+    .map_err(|e| crate::smlib_error("SMLib", e))?;
     let order = numbering(record, &brep);
     Ok((brep, order))
 }
@@ -422,7 +451,7 @@ fn same_numbering(a: &solidcore_record::brep::Brep, b: &solidcore_record::brep::
     });
     let at_same_place = a.vertices.iter().zip(vertices).all(|(x, y)| {
         let Some(y) = y.and_then(|i| b.vertices.get(i as usize)) else { return false };
-        let d = (0..3).map(|k| (x.point[k] - y.point[k]).powi(2)).sum::<f64>().sqrt();
+        let d = (0..3).map(|k| (x.point[k] - y.point[k]).det_powi(2)).sum::<f64>().sqrt();
         d <= x.tolerance + y.tolerance + a.tolerance + b.tolerance
     });
     loops_alike && at_same_place

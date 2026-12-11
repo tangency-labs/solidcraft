@@ -496,6 +496,18 @@ fn a_new_list_lists_what_its_sheet_documents() {
     assert_eq!(named["record"]["kind"]["parts_list"]["of"]["component"], json!(0), "{named}");
 }
 
+/// A component name two components share is refused as ambiguous, with both ids, not as a name
+/// the design hasn't.
+#[test]
+fn a_list_of_a_component_name_two_components_share_says_so() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let (plate, bolt) = (s.doc.find_component("Plate").unwrap(), s.doc.find_component("Bolt").unwrap());
+    s.doc_mut().components.iter_mut().filter(|c| c.id == plate).for_each(|c| c.name = "Bolt".into());
+    let why = refused(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"list": {"component": "Bolt"}}}));
+    assert!(why.contains("ambiguous component `Bolt`") && why.contains(&format!("{}, {}", plate.min(bolt), plate.max(bolt))), "{why}");
+}
+
 /// Placing a list saves what its view shows, once: the same numbers, one numbering however many lists
 /// show the view, and the step after it doesn't save them again. A list of another view numbers that
 /// view. An undo puts back the drawing and keeps the numbers, as a drawing's step puts back only the
@@ -998,18 +1010,26 @@ fn the_assembly_sheet_keeps_its_parts_list_revisions_and_tag_through_the_model()
     assert_eq!(counted(&mut s), first_level(2));
     assert_eq!(printed(&mut s), (items.clone(), revisions.clone(), record.clone()), "a model edit leaves the drawing alone");
 
-    // Saved and opened again: the same SVG, list, revisions, tag and record.
-    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1"}))["svg"].as_str().unwrap().to_string();
+    // Saved and opened again: the same SVG, list, revisions, tag and record. By kind of line, so the
+    // colours below are written (an export is all black when not asked, #18991).
+    let svg = |s: &mut Session| exec(s, "drawing.export", json!({"sheet": "Sheet 1", "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
     parts_on_paper(&s, "rows");
     revisions_on_paper(&s, &["1", "3"]);
     w23_assert_assembly_annotations(&s, &balloons, tag_id);
+    // Saved, the design takes its file's name, which its title block shows (#19009): the sheet is
+    // exported once it has its name.
+    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     let before = svg(&mut s);
-    for object in [list_id, revision_table, balloons[0], balloons[1], tag_id] {
+    // The lists' and the tag's words stay in the ink, as the title block's do; a balloon's number takes the
+    // words' colour, as a note's does (#18989).
+    let ink = "<path fill=\"#000\" stroke=\"none\" d=\"";
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.text;
+    let words = format!("<path fill=\"#{r:02X}{g:02X}{b:02X}\" stroke=\"none\" d=\"");
+    for (object, outlines) in [(list_id, ink), (revision_table, ink), (balloons[0], words.as_str()), (balloons[1], words.as_str()), (tag_id, ink)] {
         let marker = format!("data-object=\"{object}\"");
         let group = before.split(&marker).nth(1).unwrap_or_else(|| panic!("missing object {object} in SVG")).split("</g>").next().unwrap();
-        assert!(group.contains("<path fill=\"#000\" stroke=\"none\" d=\""), "missing filled outlines for object {object}");
+        assert!(group.contains(outlines), "missing filled outlines for object {object}");
     }
-    let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     assert_eq!(svg(&mut opened), before, "the same SVG after save and reopen");
     parts_on_paper(&opened, "rows");
     revisions_on_paper(&opened, &["1", "3"]);
@@ -1086,4 +1106,72 @@ fn the_open_assembly_sheet_follows_a_deleted_holder() {
     exec(&mut s, "drawing.update", json!({}));
     check_sheet(&mut s, "1", true);
     assert_eq!(inspect(&mut s, &balloons[1])["record"], before, "the lost balloon keeps its original reference");
+}
+
+/// #28974: a second (and third) parts list added to a sheet without an explicit `place` stacks
+/// clear of existing tables on that sheet rather than landing on top of the first, while a list
+/// on another sheet still starts at the corner and an explicit `place` is kept verbatim.
+#[test]
+fn default_placed_tables_keep_clear_of_existing_tables_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let first_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let second_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let third_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(first_reply["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
+    assert_eq!(second_reply["record"]["place"]["anchor"]["corner"], json!("top_right"));
+    assert_eq!(third_reply["record"]["place"]["anchor"]["corner"], json!("top_right"));
+
+    let (first, second, third) = (id_of(&first_reply), id_of(&second_reply), id_of(&third_reply));
+    let b1 = on_sheet(&s, first).1.expect("first table bounds");
+    let b2 = on_sheet(&s, second).1.expect("second table bounds");
+    let b3 = on_sheet(&s, third).1.expect("third table bounds");
+    let room = Room::on(&s.drawing("test").unwrap().sheets[0], "test").unwrap();
+    for (label, b) in [("first", b1), ("second", b2), ("third", b3)] {
+        assert!(room.holds(&b), "{label} table stays inside drawing space and off title block: {b:?}");
+    }
+    assert!((b1.min.y - b2.max.y - TABLE_GAP_MM).abs() < 1e-6, "second stacks below first by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
+    assert!((b2.min.y - b3.max.y - TABLE_GAP_MM).abs() < 1e-6, "third stacks below second by {TABLE_GAP_MM} mm: {b2:?} vs {b3:?}");
+    assert!((b1.max.x - b2.max.x).abs() < 1e-6 && (b2.max.x - b3.max.x).abs() < 1e-6);
+
+    // A second revision table stacks above the first at the bottom left.
+    let rev1 = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let rev2 = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let r1 = on_sheet(&s, rev1).1.expect("first revision bounds");
+    let r2 = on_sheet(&s, rev2).1.expect("second revision bounds");
+    assert!(room.holds(&r1) && room.holds(&r2), "revision tables stay inside room: {r1:?} {r2:?}");
+    assert!((r2.min.y - r1.max.y - TABLE_GAP_MM).abs() < 1e-6, "second revision stacks above first: {r1:?} vs {r2:?}");
+
+    // An explicit `place` is preserved verbatim even when it matches an existing table.
+    let explicit = run(
+        &mut s,
+        ADD,
+        json!({"sheet": sheet, "kind": "parts_list", "set": {"place": {"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}}}),
+    );
+    assert_eq!(explicit["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
+
+    // Another sheet with no tables yet still starts at top_right [0, 0].
+    let sheet2 = s.execute("drawing.sheet.add", &json!({})).unwrap()["sheet"].as_str().unwrap().to_string();
+    let on_other = run(&mut s, ADD, json!({"sheet": sheet2, "kind": "parts_list"}));
+    assert_eq!(on_other["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
+}
+
+/// #28974: when no vertical room remains above the title block on the right margin, a second
+/// default-placed parts list shifts left along the top edge instead of overlapping the first
+/// table or the title block.
+#[test]
+fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    // Make the first parts list tall enough that a second identical list cannot fit above the title block.
+    let first = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"row_height_mm": 70.0}})));
+    let second = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"row_height_mm": 70.0}})));
+    let b1 = on_sheet(&s, first).1.expect("first tall table bounds");
+    let b2 = on_sheet(&s, second).1.expect("second tall table bounds");
+    let room = Room::on(&s.drawing("test").unwrap().sheets[0], "test").unwrap();
+    assert!(room.holds(&b1) && room.holds(&b2), "both tables fit off the title block: {b1:?} {b2:?}");
+    let shared = b1.intersection(&b2).size();
+    assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {b1:?} vs {b2:?}");
+    assert!((b1.min.x - b2.max.x - TABLE_GAP_MM).abs() < 1e-6, "second shifted left by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
+    assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
 }

@@ -11,10 +11,10 @@ use crate::SolveApp;
 /// has no calibration saved, the offer has not been made (and dismissed) for it, and the user has
 /// not asked never to see it (`never`, one flag for every device, not kept per device). The 3Dconnexion
 /// driver (macOS, key `3dxware`) already applies its own settings, so calibration isn't offered
-/// for it.
+/// for it, and neither is it for a 3D mouse another program reads (`bridge …`, `openaxis …`), which sends calibrated motion.
 pub fn should_offer(device: Option<&str>, calibrated: bool, offered: &BTreeSet<String>, enabled: bool, never: bool) -> bool {
     let Some(device) = device else { return false };
-    enabled && !never && !calibrated && !offered.contains(device) && !device.starts_with("3dxware")
+    enabled && !never && !calibrated && !offered.contains(device) && !device.starts_with("3dxware") && !crate::space_mouse::read_by_device_app(device)
 }
 
 /// Whether the card offers to swap to the direct (hidraw) reader: the user chose spacenavd, it is
@@ -27,14 +27,11 @@ pub fn swap_offered(device: &str, drivers: Option<crate::space_mouse::DriversPre
 
 /// How long the notice stays when nobody is pointing at it: long enough to read it, find the
 /// mouse and decide, which 15 seconds was too short for.
-pub(crate) const SHOW_SECONDS: f64 = 30.0;
-
-/// A longer gap than this between two looks at the offer means it was not on screen meanwhile.
-pub(crate) const AWAY_SECONDS: f64 = 2.0;
+pub(crate) use crate::ui_kit::present::notices::OFFER_SECONDS as SHOW_SECONDS;
 
 /// Whether the notice, first shown or last pointed at `since`, has been up long enough at `now`.
 pub fn expired(since: f64, now: f64) -> bool {
-    now - since >= SHOW_SECONDS
+    crate::ui_kit::present::notices::expired(since, now, SHOW_SECONDS)
 }
 
 /// What the offer's toast can do when clicked: its buttons, and `Close`, its close (×).
@@ -51,16 +48,6 @@ pub enum Action {
 }
 
 impl Action {
-    /// What the button is for, which sets its look and place on the toast.
-    pub(crate) fn kind(self) -> crate::viewport::ToastKind {
-        use crate::viewport::ToastKind;
-        match self {
-            Self::Calibrate => ToastKind::Primary,
-            Self::Swap => ToastKind::Secondary,
-            Self::Close | Self::Never => ToastKind::Dismiss,
-        }
-    }
-
     /// The button's text, as a message id.
     pub fn label(self) -> &'static str {
         match self {
@@ -126,12 +113,9 @@ pub fn due(app: &mut SolveApp, ctx: &egui::Context) -> Option<Offer> {
     let now = ctx.input(|i| i.time);
     // Time away does not count as time shown: after a gap (the window was in the background, Preferences
     // or the start page was up, the toast could not be drawn) the 30 seconds start again.
-    let away = now - app.space_mouse.offer_seen > AWAY_SECONDS;
+    let previous = app.space_mouse.offer_since.as_ref().filter(|(shown, _)| *shown == device).map(|(_, since)| *since);
+    let since = crate::ui_kit::present::notices::device_offer_start(previous, app.space_mouse.offer_seen, now);
     app.space_mouse.offer_seen = now;
-    let since = match &app.space_mouse.offer_since {
-        Some((shown, since)) if *shown == device && !away => *since,
-        _ => now,
-    };
     app.space_mouse.offer_since = Some((device.clone(), since));
     if expired(since, now) {
         app.space_mouse.offer_hidden.insert(device);
@@ -155,8 +139,7 @@ pub(crate) fn left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The toast was drawn at `rect`: a pointer on it keeps it from expiring.
 pub fn keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        let now = ctx.input(|i| i.time);
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
         app.space_mouse.offer_since = app.space_mouse.offer_since.take().map(|(device, _)| (device, now));
     }
 }
@@ -261,6 +244,10 @@ mod tests {
         }
         // The driver on macOS has its own settings; there is nothing to calibrate.
         assert!(!should_offer(Some("3dxware"), false, &none, true));
+        // Nor has a device app's 3D mouse: its app sends calibrated motion.
+        for device in [crate::space_mouse::bridge_device("Rotatrix"), crate::space_mouse::openaxis_device("Rotatrix")] {
+            assert!(!super::should_offer(Some(&device), false, &none, true, false), "{device}");
+        }
     }
 
     #[test]

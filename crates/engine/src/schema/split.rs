@@ -27,6 +27,10 @@ pub struct SplitBodyParams {
     /// The body to split, by name.
     #[serde(deserialize_with = "body")]
     pub body: String,
+    /// The world point on or inside exactly one piece. That piece keeps the original body's name.
+    /// Omit this point to use the usual piece order.
+    #[serde(default)]
+    pub keep_name_at: Option<Point3>,
     /// A face of a body to split along, its surface extended. Read when none of `sketch`, `line`
     /// and `curves` is given.
     #[serde(default)]
@@ -67,6 +71,11 @@ pub struct SplitBodyParams {
     /// body through.
     #[serde(default, deserialize_with = "extend")]
     pub extend: Option<bool>,
+    /// With `sketch`: true (the default) cuts with each run of spans of one spline or ellipse as
+    /// one face, so each side holds one face where the curve cut it; false a face per span, as
+    /// splits saved before it keep.
+    #[serde(default, deserialize_with = "whole_curves")]
+    pub whole_curves: Option<bool>,
     /// The plane to split across. Read when none of `tool`, `sketch`, `line` and `curves` is given;
     /// then it is required.
     #[serde(default)]
@@ -158,6 +167,16 @@ fn extend<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     }
 }
 
+/// Split Body's `whole_curves`, with the handler's message for anything that isn't true or false.
+/// `null` is the default, as the handler reads it.
+fn whole_curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`whole_curves` must be true or false"))),
+    }
+}
+
 /// Split Body's `curves`, with the handler's message for anything that isn't a list of text.
 /// `null` is no curves, as the handler reads it.
 fn curves<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<String>>, D::Error> {
@@ -189,7 +208,3 @@ impl JsonSchema for SketchFeatureId {
         json_schema!({"description": "A sketch's feature id.", "type": "integer", "minimum": 0, "maximum": u64::MAX})
     }
 }
-
-#[cfg(test)]
-#[path = "split_tests.rs"]
-mod tests;

@@ -38,6 +38,7 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+pub(crate) use hatch::polygonal;
 #[path = "drawing_view_lines.rs"]
 mod lines;
 #[path = "drawing_view_threads.rs"]
@@ -55,7 +56,7 @@ pub use threads::ThreadLine;
 #[path = "drawing_view_flat.rs"]
 mod flat;
 
-pub use flat::{Flat, bend_dashes_mm, flat, flat_from, flat_group};
+pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -355,6 +356,19 @@ enum Why<'p> {
 pub struct DrawnView {
     pub view: ResolvedView,
     pub design: Option<Arc<DesignHidden>>,
+    /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
+    /// other view, or a flat whose bends have no notes.
+    pub bend_notes: Option<Arc<FlatNotes>>,
+}
+
+/// What a flat pattern view writes along its bend lines (RFC 0025 §4.6): the text of each bend
+/// that has a shown bend note in the model, by the bend's number ([`solidcraft_doc::Document::flat_bend_notes`]),
+/// and the drawing's font and language, so a change to any of them draws the view again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatNotes {
+    pub notes: Vec<(usize, String)>,
+    pub font: String,
+    pub language: String,
 }
 
 impl std::ops::Deref for DrawnView {
@@ -369,19 +383,54 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design }
+        DrawnView { view, design, bend_notes: None }
+    }
+
+    /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
+    /// `s`'s design ([`FlatNotes`]).
+    pub fn of(s: &Session, d: &Drawing, view: ResolvedView) -> DrawnView {
+        let bend_notes = view.flat.as_ref().and_then(|of| {
+            let notes = flat_bend_notes(s, &of.body);
+            (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
+        });
+        DrawnView { bend_notes, ..DrawnView::new(s, view) }
     }
 
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None }
+        DrawnView { view, design: None, bend_notes: None }
     }
+}
+
+/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, kept on each thread for
+/// the last few (design, model state) pairs: a sheet asks for it for each flat view every time it is
+/// read, and finding a note's bend folds the sheet. A body without notes asks nothing.
+fn flat_bend_notes(s: &Session, body: &str) -> Vec<(usize, String)> {
+    type Kept = (std::sync::Weak<solidcraft_doc::Document>, std::sync::Weak<solidcraft_doc::ModelState>, String, Vec<(usize, String)>);
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !s.doc.bend_notes.iter().any(|note| note.face.body == body) {
+        return Vec::new();
+    }
+    let state = s.model.state();
+    // A weak handle keeps its allocation, so an address seen again is the same design and state.
+    let same = |(doc, model, of, _): &Kept| doc.as_ptr() == Arc::as_ptr(&s.doc) && model.as_ptr() == Arc::as_ptr(&state) && of == body;
+    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.3.clone())) {
+        return notes;
+    }
+    let notes = s.doc.flat_bend_notes(&s.model, body);
+    KEPT.with_borrow_mut(|kept| {
+        kept.insert(0, (Arc::downgrade(&s.doc), Arc::downgrade(&state), body.to_string(), notes.clone()));
+        kept.truncate(4);
+    });
+    notes
 }
 
 /// View `id` of `d` as it draws from `s` ([`DrawnView::new`]).
 pub fn drawn_view(s: &Session, d: &Drawing, id: u64) -> solidcraft_doc::Result<DrawnView> {
-    d.resolve_view(id).map(|view| DrawnView::new(s, view))
+    d.resolve_view(id).map(|view| DrawnView::of(s, d, view))
 }
 
 /// Why a saved view doesn't draw a body ([`left_out`]).
@@ -614,7 +663,8 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     if let Some(row) = choice.configuration {
         copy.doc.configs.row(RowKey::Id(row)).ok_or(Unmeasured::NoConfiguration)?;
         // Whatever keeps it off is said as `NotConfigured`: the message, and the command it names, are dropped.
-        let put = crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD).map_err(|_| Unmeasured::NotConfigured)?;
+        let put = crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
+            .map_err(|_| Unmeasured::NotConfigured)?;
         failing = put.new_errors;
     }
     // A study sets the values it keys, and the joints' other values follow the solve; joint values
@@ -1211,13 +1261,6 @@ pub fn detail_window(boundary: &Boundary, frame: &ViewFrame) -> Shape {
     }
 }
 
-/// Why detail view `view` can't be drawn yet, if it can't: its region is cut from its lines, and a
-/// shaded part's picture isn't cut yet.
-pub fn not_detailed_yet(view: &ResolvedView) -> Option<&'static str> {
-    let shaded = view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded();
-    (view.detail.is_some() && shaded).then_some("not supported yet: a shaded detail view")
-}
-
 /// Saved view `id` of `drawing`, one of `s`'s design's drawings, on its sheet: the extents of what it
 /// shows on its plane ([`measured`]; a view's source is the design the drawing is in), grown by
 /// [`shows`] and its overlays' [`reach`], at its scale, with the model's middle on its centre ([`Drawing::view_centre`]); with nothing to
@@ -1230,6 +1273,7 @@ pub fn on_sheet(s: &Session, drawing: &Drawing, id: u64, cmd: &str) -> Result<On
 
 /// Where a saved view puts what it draws on its sheet ([`view_on_sheet`]).
 pub(crate) struct ViewOnSheet {
+    pub breaks: Option<solidcraft_geom::drawing_break::BreakMap>,
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
     /// The view's centre, in paper mm from the sheet's lower-left corner.
@@ -1269,7 +1313,8 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     else {
         return Err(NOT_DRAWN);
     };
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation })
+    let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
+    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation, breaks })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.
@@ -1311,6 +1356,23 @@ pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
 /// model's middle on `centre`; with nothing to measure, the placeholder.
 pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2), Unmeasured>, centre: Vec2, cmd: &str) -> Result<OnSheet> {
+    let (mut placed, frame) = unbroken_placement(view, measured, centre, cmd)?;
+    if placed.unmeasured.is_none()
+        && let Some(breaks) = &view.breaks
+    {
+        let map = breaks.map(view.scale.value).map_err(|e| bad(cmd, e.to_string()))?;
+        placed.boundary = solidcraft_feature_drawing::view_break::boundary(&frame, &map, placed.boundary).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    Ok(placed)
+}
+
+/// The original view on the sheet, before a saved break is applied to its contents.
+pub(crate) fn unbroken_placement(
+    view: &ResolvedView,
+    measured: std::result::Result<(Extents, Aabb2), Unmeasured>,
+    centre: Vec2,
+    cmd: &str,
+) -> Result<(OnSheet, ViewFrame)> {
     let scale = view.scale.value;
     let (extents, shows, unmeasured) = match measured {
         Ok((extents, shows)) => (extents, shows, None),
@@ -1322,8 +1384,9 @@ pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2
     };
     // A detail view's boundary is its region's: it shows nothing past it.
     let shows = view.detail.map_or(shows, |region| region.shape().bounds());
-    let boundary = view_frame(view, &extents.model, centre, cmd)?.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(OnSheet { boundary, extents, unmeasured })
+    let frame = view_frame(view, &extents.model, centre, cmd)?;
+    let boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok((OnSheet { boundary, extents, unmeasured }, frame))
 }
 
 /// Each of `views` of `drawing` (one of `s`'s design's) whose boundary leaves its sheet's drawing

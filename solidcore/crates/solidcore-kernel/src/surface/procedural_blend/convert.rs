@@ -37,7 +37,8 @@ use crate::blend::fillet_section::station::as_b_spline;
 use crate::error::surface::SurfaceFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR};
 use crate::geom::axis2_placement::Axis2Placement;
-use crate::geom::content::{ContentId, Digest};
+use crate::geom::certificates::{self, Proof};
+use crate::geom::content::ContentId;
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -957,8 +958,8 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
         if k.uncertified() || offset.is_uncertified() {
             return Ok(Some(FaceDefinition::Offset(Box::new(record))));
         }
-        let keyed = offset_proof_record(&record, &surface_record(net)?);
-        record.bound = proved_remembered(k, PROOF_OFFSET, &keyed, || offset.recertify(k, net))?;
+        // (the proof is kept by its numbers' content where the sheet was built: this reads it)
+        record.bound = offset.recertify(k, net)?;
         return Ok(Some(FaceDefinition::Offset(Box::new(record))));
     }
     let unrecorded = |e: SolidError| match e {
@@ -1089,7 +1090,7 @@ pub fn definition_surface(
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
             // proved past the stored bound is not certified within it
-            let proved = proved_offset(k, d, &definition, &sheet, &net)?;
+            let proved = proved_offset(k, d, &definition, &sheet)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
             if !(proved <= d.bound) {
                 return Ok(Err(proved));
@@ -1111,148 +1112,52 @@ pub fn definition_surface(
     })
 }
 
-/// [`RecertifyMemo`]'s cap on the proofs it keeps: past it the memo starts again empty. Each
-/// entry is a 16-byte digest and its bound, so the cap holds about 1.5 MiB however large the
-/// records are.
-const RECERTIFY_MEMO_ENTRIES: usize = 1 << 16;
-
-/// The memo of the certificates a kernel holds for the blend and offset faces of a record (not
-/// upstream): the bound proved for each by [`ProceduralBlend::recertify`], an exact round's
-/// recertify or [`OffsetDefinition::recertify`], by what was proved and every bit of the face's
-/// record (its definition and its net, by their debug text, which writes each double so that it
-/// reads back exactly) and of the kernel's tolerances and fixes, taken as one 128-bit digest
-/// ([`proof_key`]). The certificate reads nothing else, so a hit stands for the proof run again.
-///
-/// It is filled where a face's certificate is known to hold: when a reader's proof finishes, and
-/// when a body is written to its record ([`face_definition`]), since every blend face of a body is
-/// certified within its bound (docs/definitions-and-certificates.md §7 inv. 1) and its record
-/// rebuilds bit for bit (inv. 9). An offset sheet's bound is proved once for its writer and kept
-/// for its reader. A body that goes through one operation after another comes back from each as
-/// a record, and its blends are certified once where they are made, not again at every import.
-/// A procedural blend's entry written that way is its stated bound, at least what the proof
-/// gives; the reader asks only whether the net is certified within it. Only a certificate that
-/// finished is kept, not a refusal or a cancel. [`Kernel::memoize_curve_caches`] turns it off,
-/// with the curve cache memo.
-///
-/// The keys were the records' text until solidcore#3551: an offset sheet of a lofted face is
-/// megabytes of it, so a shell of 64 such faces passed the 8 MiB cap the text keys had and
-/// emptied the memo again and again, and every sheet was proved twice more, by the body's writer
-/// and by its reader (222 s of the 980 s shell of the ticket's vase).
-#[derive(Debug, Default)]
-pub struct RecertifyMemo {
-    bounds: std::collections::HashMap<ContentId, f64>,
-}
-
-impl RecertifyMemo {
-    /// The blends the memo keeps.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.bounds.len()
-    }
-
-    /// Whether it keeps none.
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bounds.is_empty()
-    }
-
-    /// Keeps `bound` for `key`, holding at most `cap` entries: past the cap the memo starts
-    /// again empty. A key it keeps already keeps its bound.
-    fn remember(&mut self, key: ContentId, bound: f64, cap: usize) {
-        if self.bounds.contains_key(&key) {
-            return;
-        }
-        if self.bounds.len() >= cap {
-            self.bounds.clear();
-        }
-        self.bounds.insert(key, bound);
-    }
-}
-
-/// Text written straight into a [`Digest`], so a key is never held as text.
-struct DigestText<'a>(&'a mut Digest);
-
-impl std::fmt::Write for DigestText<'_> {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        std::hash::Hasher::write(self.0, s.as_bytes());
-        Ok(())
-    }
-}
-
-/// The key a proof of `record` is kept under in [`RecertifyMemo`]: the 128-bit digest
-/// ([`Digest`]) of what is proved (`kind`), every bit of the record (its debug text, which writes
-/// each double so that it reads back exactly), and the kernel's tolerances and fixes, the same
-/// text the key was before it was a digest. `None` when the kernel keeps no memo
+/// The key a proof of `record` is kept under in the kernel's certificates
+/// ([`crate::geom::certificates`]): the 128-bit digest of what is proved (`kind`), every bit of
+/// the record (its debug text, which writes each double so that it reads back exactly), and the
+/// kernel's tolerances and fixes. `None` when the kernel keeps no memo
 /// ([`Kernel::memoize_curve_caches`] off).
 ///
-/// Two different texts of at most `n` four-byte coefficients share a digest with probability at
-/// most `(n / (2^61 - 1))^2` ([`Digest`]): under `2^-82` for a text of 4 MiB and under `2^-74`
-/// for one of 64 MiB.
-fn proof_key(k: &Kernel, kind: &str, record: &dyn std::fmt::Debug) -> Option<ContentId> {
-    use std::fmt::Write as _;
-    if !k.memoize_curve_caches {
-        return None;
-    }
-    let mut digest = Digest::new();
-    let mut key = DigestText(&mut digest);
-    // (writing to a digest never fails)
-    let _ = write!(key, "{kind}\n{:?}", k.tolerances);
-    for (name, on) in k.fixes.flags() {
-        let _ = key.write_str(if on { "+" } else { "-" });
-        let _ = key.write_str(name);
-    }
-    let _ = write!(key, "\n{record:?}");
-    Some(digest.finish())
+/// The blend and offset faces of a record are certified once: when a reader's proof finishes,
+/// and when a body is written to its record ([`face_definition`]), since every blend face of a
+/// body is certified within its bound (docs/definitions-and-certificates.md §7 inv. 1) and its
+/// record rebuilds bit for bit (inv. 9). A body that goes through one operation after another
+/// comes back from each as a record, and its blends are certified once where they are made, not
+/// again at every import. A procedural blend's entry written that way is its stated bound, at
+/// least what the proof gives; the reader asks only whether the net is certified within it.
+/// (Until solidcore#3551 this was a memo of its own, keyed by the records' text: an offset sheet
+/// of a lofted face is megabytes of it, and a shell of 64 such faces emptied it again and again.)
+fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<ContentId> {
+    certificates::key_of_record(k, kind, record)
 }
 
 /// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
-/// kernel's [`RecertifyMemo`] when it finished that proof before, else proved now and kept. Only
+/// kernel's certificates when it finished that proof before, else proved now and kept. Only
 /// a proof that finished is kept, never a refusal or a cancel.
 fn proved_remembered(
     k: &Kernel,
-    kind: &str,
+    kind: Proof,
     record: &dyn std::fmt::Debug,
     prove: impl FnOnce() -> Result<f64>,
 ) -> Result<f64> {
-    let Some(key) = proof_key(k, kind, record) else {
-        return prove();
-    };
-    if let Some(&hit) = k
-        .recertify_memo
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .bounds
-        .get(&key)
-    {
-        return Ok(hit);
-    }
-    let bound = prove()?;
-    remember_proof(k, key, bound);
-    Ok(bound)
+    // (a record's proof takes a stated bound with "Certify geometry" off: kept at that rigor)
+    let key = proof_key(k, kind, record);
+    certificates::proved_once(k, key, certificates::Rigor::of(k), prove)
 }
 
-/// Keeps `bound` as the proof of `key` in the kernel's [`RecertifyMemo`]. A kernel with
-/// "Certify geometry" off keeps nothing: what it takes as stated it has not proved, and the memo
-/// is shared with kernels that certify.
+/// Keeps `bound` as the proof of `key` in the kernel's certificates, at the kernel's rigor: what
+/// a kernel with "Certify geometry" off states without proving it never stands for a proof
+/// ([`certificates::Rigor`]).
 fn remember_proof(k: &Kernel, key: ContentId, bound: f64) {
-    if k.uncertified() {
-        return;
-    }
-    k.recertify_memo
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remember(key, bound, RECERTIFY_MEMO_ENTRIES);
+    certificates::keep(k, Some(key), bound);
 }
 
 /// What [`proved_remembered`] proves for a procedural blend's record.
-const PROOF_PROCEDURAL: &str = "procedural blend";
+const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
 /// What it proves for an exact round's record.
-const PROOF_EXACT: &str = "exact round";
-/// What it proves for an offset sheet: its definition's record with the bound left out (the bound
-/// is what the proof gives), and its net.
-const PROOF_OFFSET: &str = "offset sheet";
+const PROOF_EXACT: Proof = Proof::ExactRound;
 
-/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's [`RecertifyMemo`] when it
+/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's the kernel's certificates ([`crate::geom::certificates`]) when it
 /// recertified the same `record` (the one `pb` was made from) before.
 fn recertify_remembered(
     k: &Kernel,
@@ -1265,46 +1170,22 @@ fn recertify_remembered(
     })
 }
 
-/// Keeps `bound`, the bound a certified offset sheet was built with ([`sheet_bound`] of its
-/// definition's base, distance and map on `net`), as the proof of its record: the one its writer
-/// ([`face_definition`]) and a reader ([`definition_surface`]) would run, on the same numbers. A
-/// thickened body's sheets are then proved once, where they are made, not again when the body is
-/// written. A sheet whose record cannot be written keeps nothing (its writer then says why).
-///
-/// [`sheet_bound`]: crate::surface::offset_definition::sheet_bound
-pub fn remember_offset_sheet_proof(
-    k: &Kernel,
-    definition: &OffsetDefinition,
-    net: &BSplineSurface,
-    bound: f64,
-) {
-    if !k.memoize_curve_caches {
-        return;
-    }
-    let (Ok(record), Ok(net)) = (definition.to_record(k), surface_record(net)) else {
-        return;
-    };
-    if let Some(key) = proof_key(k, PROOF_OFFSET, &offset_proof_record(&record, &net)) {
-        remember_proof(k, key, bound);
-    }
-}
-
 /// The distance an offset sheet's net (`sheet`, its stored numbers `net`) is proved within of its
 /// definition `d` (`definition`, made from it): the proof its record's reader runs
-/// ([`definition_surface`]), from the kernel's memo when it ran on the same numbers before, else
-/// run now and kept. "Certify geometry" off takes the stated bound as it is (§4.7).
+/// ([`definition_surface`]), from the kernel's certificates when it ran on the same numbers
+/// before (where the sheet was built, or by the record's writer), else run now and kept
+/// ([`crate::geom::certificates::Proof::OffsetNet`]). "Certify geometry" off takes the stated
+/// bound as it is (§4.7).
 fn proved_offset(
     k: &Kernel,
     d: &OffsetDefinitionRecord,
     definition: &OffsetDefinition,
     sheet: &BSplineSurface,
-    net: &NurbsSurfaceRecord,
 ) -> Result<f64> {
     if k.uncertified() {
         return Ok(d.bound);
     }
-    let keyed = offset_proof_record(d, net);
-    proved_remembered(k, PROOF_OFFSET, &keyed, || definition.recertify(k, sheet))
+    definition.recertify(k, sheet)
 }
 
 /// The bound to store for an offset face whose definition is `d` and whose net, as its record
@@ -1325,24 +1206,7 @@ pub fn offset_record_bound(
 ) -> Result<f64> {
     let definition = OffsetDefinition::from_record(k, d)?;
     let sheet = surface_of(net)?;
-    // (keyed by the numbers as the kernel holds them, as the reader keys them)
-    let held = surface_record(&sheet)?;
-    proved_offset(k, d, &definition, &sheet, &held)
-}
-
-/// An offset sheet's definition record and net as [`PROOF_OFFSET`] keys them: the record's bound
-/// set to 0, since the proof reads every field but that one.
-fn offset_proof_record(
-    d: &OffsetDefinitionRecord,
-    net: &NurbsSurfaceRecord,
-) -> (OffsetDefinitionRecord, NurbsSurfaceRecord) {
-    (
-        OffsetDefinitionRecord {
-            bound: 0.0,
-            ..d.clone()
-        },
-        net.clone(),
-    )
+    proved_offset(k, d, &definition, &sheet)
 }
 
 /// Give each face of `faces` its definition back: its net is the face's surface as it was
@@ -2574,47 +2438,25 @@ mod tests {
         }
     }
 
-    /// The memo keeps entries up to its cap and starts again empty when the next one would pass
-    /// it; a key it keeps keeps its first bound. (Its keys are 16-byte digests since
-    /// solidcore#3551, so the old cap on key bytes, and the refusal of a key larger than that cap,
-    /// have nothing left to test: every key is the same size.)
-    #[test]
-    fn the_recertify_memo_starts_again_past_its_cap() {
-        let mut memo = RecertifyMemo::default();
-        memo.remember(1, 1.0, 2);
-        memo.remember(2, 2.0, 2);
-        memo.remember(2, 9.0, 2);
-        assert_eq!(memo.len(), 2, "two keys fill the cap exactly");
-        assert_eq!(
-            memo.bounds.get(&2),
-            Some(&2.0),
-            "a kept key keeps its bound"
-        );
-        memo.remember(3, 3.0, 2);
-        assert_eq!(memo.len(), 1, "a key past the cap starts the memo again");
-        assert_eq!(memo.bounds.get(&3), Some(&3.0));
-        assert_eq!(memo.bounds.get(&1), None);
-    }
-
     /// The key of a record is its text's digest: the same record and kind give the same key,
     /// another kind or one changed double another, and a kernel that keeps no memo none.
     #[test]
     fn a_proof_key_is_the_digest_of_the_records_text() {
         let mut k = Kernel::default();
-        let a = proof_key(&k, PROOF_OFFSET, &[1.0_f64, 2.0]);
+        let a = proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]);
         assert!(a.is_some());
-        assert_eq!(a, proof_key(&k, PROOF_OFFSET, &[1.0_f64, 2.0]));
+        assert_eq!(a, proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]));
         assert_ne!(a, proof_key(&k, PROOF_EXACT, &[1.0_f64, 2.0]));
         assert_ne!(
             a,
             proof_key(
                 &k,
-                PROOF_OFFSET,
+                PROOF_PROCEDURAL,
                 &[1.0_f64, f64::from_bits(2.0_f64.to_bits() + 1)]
             )
         );
         k.memoize_curve_caches = false;
-        assert_eq!(proof_key(&k, PROOF_OFFSET, &[1.0_f64, 2.0]), None);
+        assert_eq!(proof_key(&k, PROOF_PROCEDURAL, &[1.0_f64, 2.0]), None);
     }
 
     /// solidcore#3551: a record whose text is megabytes long (a dense offset sheet's) is proved
@@ -2625,12 +2467,12 @@ mod tests {
         // 10 MiB of debug text ("0.1, " two million times), past the old cap on its own
         let record = vec![0.1_f64; 1 << 21];
         let mut proofs = 0;
-        let first = proved_remembered(&k, PROOF_OFFSET, &record, || {
+        let first = proved_remembered(&k, PROOF_PROCEDURAL, &record, || {
             proofs += 1;
             Ok(0.25)
         })
         .unwrap();
-        let again = proved_remembered(&k, PROOF_OFFSET, &record, || {
+        let again = proved_remembered(&k, PROOF_PROCEDURAL, &record, || {
             proofs += 1;
             Ok(0.5)
         })

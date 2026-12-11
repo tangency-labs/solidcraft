@@ -1,15 +1,14 @@
 //! Exact closed support boundaries, sampled only to choose an arc-length parameter.
 use super::{Definition, Placement, association::domain_layout};
 use crate::{DocError, Result, kernel};
-use solidcraft_geom::prelude::*;
-use solidcraft_geom::{
-    subdivision::{
-        Cage,
-        matching::{self, Config, Domain, Solution, Target, Tolerances},
-    },
-    tess::SurfaceJet,
+use cad_geom::det::DetMath;
+use solidcraft_feature_forms::{
+    Cage,
+    matching::{self, Config, Domain, Solution, Target, Tolerances},
 };
-use solidcraft_kernel::api::record::{Plane, Vec3};
+use solidcraft_geom::prelude::*;
+use solidcraft_geom::tess::SurfaceJet;
+use solidcraft_kernel::api::{Plane, Vec3};
 
 #[path = "support_binding.rs"]
 mod binding;
@@ -382,7 +381,7 @@ impl BoundarySupport {
             let coordinates = distances.iter().map(|d| (phase + sign * d / length).rem_euclid(1.0)).collect::<Vec<_>>();
             let mut error = 0.0;
             for (point, &fraction) in points.iter().zip(&coordinates) {
-                error += point.dist(self.at(fraction)?.0).powi(2);
+                error += point.dist(self.at(fraction)?.0).det_powi(2);
             }
             if best.as_ref().is_none_or(|(old, _, _)| error < *old) {
                 best = Some((error, reverse, coordinates));
@@ -506,7 +505,7 @@ impl BoundarySupport {
                 let mut score = 0.0;
                 for (k, &i) in corners.iter().enumerate() {
                     let target = if reverse { (offset + count - k) % count } else { (offset + k) % count };
-                    score += points.get(i)?.dist(self.corners.get(target)?.1).powi(2);
+                    score += points.get(i)?.dist(self.corners.get(target)?.1).det_powi(2);
                 }
                 if best.as_ref().is_none_or(|&(old, _, _)| score < old) {
                     best = Some((score, offset, reverse));
@@ -574,13 +573,13 @@ impl BoundarySupport {
         &self,
         definition: &Definition,
         config: &Config,
-        fit: &solidcraft_geom::subdivision::fitting::Fit,
+        fit: &solidcraft_feature_forms::fitting::Fit,
     ) -> Result<matching::Report> {
         let layout = domain_layout(definition.hierarchy.as_ref())?;
         let owners = layout.as_ref().map(|layout| layout.owners.as_slice());
         let domain = Domain::new(&definition.cage, owners).map_err(|e| invalid(e.to_string()))?;
         matching::measure_fitted_match(domain, config, &fit.patches, |f| {
-            self.target(f, &definition.placement, config.order).map_err(|e| solidcraft_geom::subdivision::SubdivisionError(e.to_string()))
+            self.target(f, &definition.placement, config.order).map_err(|e| solidcraft_feature_forms::SubdivisionError(e.to_string()))
         })
         .map_err(|e| invalid(e.to_string()))
     }
@@ -613,7 +612,7 @@ impl BoundarySupport {
         matching::match_domain(
             Domain::new(&cage, owners).map_err(|e| invalid(e.to_string()))?,
             config,
-            |f| self.target(f, &definition.placement, config.order).map_err(|e| solidcraft_geom::subdivision::SubdivisionError(e.to_string())),
+            |f| self.target(f, &definition.placement, config.order).map_err(|e| solidcraft_feature_forms::SubdivisionError(e.to_string())),
             tolerance,
             definition.symmetry.as_ref(),
         )

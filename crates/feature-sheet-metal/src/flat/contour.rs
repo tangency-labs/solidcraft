@@ -12,6 +12,7 @@
 //! How an arc's ends move: finding `develop.contour--long-arc-cut-short-at-its-corners`.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::TAU;
 
@@ -80,7 +81,7 @@ fn offset_profile(segs: &[Seg2], depth: f64, thickness: f64, flip: bool, smooth:
     let joint = |a: &Seg2, b: &Seg2| -> Result<(Vec2, bool), ContourRefusal> {
         let (na, nb) = (away(a.end_tangent()).ok_or_else(short)?, away(b.start_tangent()).ok_or_else(short)?);
         let (da, db) = (a.end_tangent().normalized().ok_or_else(short)?, b.start_tangent().normalized().ok_or_else(short)?);
-        let turn = da.cross(db).abs().atan2(da.dot(db));
+        let turn = da.cross(db).abs().det_atan2(da.dot(db));
         let corner = a.end();
         Ok(if turn <= smooth {
             (corner + na * depth, false)
@@ -229,6 +230,7 @@ fn shifted_crossing(a: Shifted, b: Shifted, corner: Vec2) -> Option<Vec2> {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     use super::*;
@@ -250,7 +252,7 @@ mod tests {
         assert!(a.dist(Vec2::new(0.0, 1.0)) < 1e-12, "{a:?}");
         assert!((b.x - x).abs() < 1e-12 && (b.y - 1.0).abs() < 1e-12, "{b:?}");
         let Seg2::Arc { center, radius, start, sweep } = out[1] else { panic!("{out:?}") };
-        let begin = (1f64).atan2(x);
+        let begin = (1f64).det_atan2(x);
         assert_eq!((center, radius), (Vec2::ZERO, 9.0));
         assert!((start - begin).abs() < 1e-12 && (sweep - (PI / 2.0 - begin)).abs() < 1e-12, "{start} {sweep}");
         // The other way round (material on the left) the surfaces swap sides: y = −1 and
@@ -258,7 +260,7 @@ mod tests {
         let out = offset_contour(&segs, 1.0, 2.0, true, SMOOTH).unwrap();
         let Seg2::Arc { radius, start, .. } = out[1] else { panic!("{out:?}") };
         assert_eq!(radius, 11.0);
-        assert!((start - (-1f64).atan2(120f64.sqrt())).abs() < 1e-12, "{start}");
+        assert!((start - (-1f64).det_atan2(120f64.sqrt())).abs() < 1e-12, "{start}");
     }
 
     /// Two quarter turns of radius 10 meeting at a right angle at (10, 0): up round the origin
@@ -276,9 +278,9 @@ mod tests {
         let meet = Vec2::new(5.0 + k, 5.0 - k);
         let Seg2::Arc { radius, start, sweep, .. } = out[0] else { panic!("{out:?}") };
         assert_eq!((radius, start), (9.0, -PI / 2.0));
-        assert!((sweep - (meet.y.atan2(meet.x) + PI / 2.0)).abs() < 1e-12, "{sweep}");
+        assert!((sweep - (meet.y.det_atan2(meet.x) + PI / 2.0)).abs() < 1e-12, "{sweep}");
         let Seg2::Arc { radius, start, sweep, .. } = out[1] else { panic!("{out:?}") };
-        let begin = (meet.y - 10.0).atan2(meet.x - 10.0);
+        let begin = (meet.y - 10.0).det_atan2(meet.x - 10.0);
         assert_eq!(radius, 9.0);
         assert!((start - begin).abs() < 1e-12 && (start + sweep).abs() < 1e-12, "{start} {sweep}");
     }
@@ -322,16 +324,16 @@ mod tests {
             panic!("{out:?}")
         };
         assert_eq!((center, radius), (Vec2::ZERO, 9.0));
-        let begin = (1f64).atan2(s);
-        assert!((start - begin).abs() < 1e-12 && (sweep - (s.atan2(1.0) - begin)).abs() < 1e-12, "{start} {sweep}");
+        let begin = (1f64).det_atan2(s);
+        assert!((start - begin).abs() < 1e-12 && (sweep - (s.det_atan2(1.0) - begin)).abs() < 1e-12, "{start} {sweep}");
         assert!(near(a1, 1.0, s) && near(b1, 1.0, 1.0), "{a1:?} {b1:?}");
         assert!(near(a2, 1.0, 1.0) && near(b2, s, 1.0), "{a2:?} {b2:?}");
         let out = offset_closed_contour(&quarter, 1.0, 0.0, true, SMOOTH).unwrap();
         let s = 120f64.sqrt();
         let [Seg2::Arc { radius, start, sweep, .. }, Seg2::Line { a: a1, b: b1 }, Seg2::Line { a: a2, b: b2 }] = out[..] else { panic!("{out:?}") };
-        let begin = (-1f64).atan2(s);
+        let begin = (-1f64).det_atan2(s);
         assert_eq!(radius, 11.0);
-        assert!((start - begin).abs() < 1e-12 && (sweep - (s.atan2(-1.0) - begin)).abs() < 1e-12, "{start} {sweep}");
+        assert!((start - begin).abs() < 1e-12 && (sweep - (s.det_atan2(-1.0) - begin)).abs() < 1e-12, "{start} {sweep}");
         assert!(near(a1, -1.0, s) && near(b1, -1.0, -1.0), "{a1:?} {b1:?}");
         assert!(near(a2, -1.0, -1.0) && near(b2, s, -1.0), "{a2:?} {b2:?}");
         // Moved 6 inside, the line y = 6 misses the circle of radius 4.
@@ -347,16 +349,16 @@ mod tests {
     /// longer.
     #[test]
     fn a_long_arc_cut_short_by_its_corners_keeps_less_than_a_turn() {
-        let k = (6f64).atan2(8.0);
+        let k = (6f64).det_atan2(8.0);
         let cut = [
             Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: -k, sweep: PI + 2.0 * k },
             Seg2::Line { a: Vec2::new(-8.0, -6.0), b: Vec2::new(8.0, -6.0) },
         ];
         let out = offset_closed_contour(&cut, 7.875, 0.0, false, SMOOTH).unwrap();
         let [Seg2::Arc { center, radius, start, sweep }, Seg2::Line { a, b }] = out[..] else { panic!("{out:?}") };
-        let begin = (1.875f64).atan2(1.0);
+        let begin = (1.875f64).det_atan2(1.0);
         assert_eq!((center, radius), (Vec2::ZERO, 2.125));
-        assert!((start - begin).abs() < 1e-12 && (sweep - ((1.875f64).atan2(-1.0) - begin)).abs() < 1e-12, "{start} {sweep}");
+        assert!((start - begin).abs() < 1e-12 && (sweep - ((1.875f64).det_atan2(-1.0) - begin)).abs() < 1e-12, "{start} {sweep}");
         assert!(a.dist(Vec2::new(-1.0, 1.875)) < 1e-12 && b.dist(Vec2::new(1.0, 1.875)) < 1e-12, "{a:?} {b:?}");
     }
 
@@ -367,7 +369,7 @@ mod tests {
     /// circle closes smoothly on itself and stays a whole circle of radius 9.
     #[test]
     fn a_closed_lens_of_two_arcs_meets_where_the_shifted_circles_cross() {
-        let k = (3f64).atan2(4.0);
+        let k = (3f64).det_atan2(4.0);
         let lens = [
             Seg2::Arc { center: Vec2::new(0.0, 3.0), radius: 5.0, start: -PI + k, sweep: PI - 2.0 * k },
             Seg2::Arc { center: Vec2::new(0.0, -3.0), radius: 5.0, start: k, sweep: PI - 2.0 * k },
@@ -378,9 +380,9 @@ mod tests {
             panic!("{out:?}")
         };
         assert_eq!((c0, r0, c1, r1), (Vec2::new(0.0, 3.0), 4.0, Vec2::new(0.0, -3.0), 4.0));
-        let (b0, b1) = ((-3f64).atan2(-r7), (3f64).atan2(r7));
-        assert!((s0 - b0).abs() < 1e-12 && (w0 - ((-3f64).atan2(r7) - b0)).abs() < 1e-12, "{s0} {w0}");
-        assert!((s1 - b1).abs() < 1e-12 && (w1 - ((3f64).atan2(-r7) - b1)).abs() < 1e-12, "{s1} {w1}");
+        let (b0, b1) = ((-3f64).det_atan2(-r7), (3f64).det_atan2(r7));
+        assert!((s0 - b0).abs() < 1e-12 && (w0 - ((-3f64).det_atan2(r7) - b0)).abs() < 1e-12, "{s0} {w0}");
+        assert!((s1 - b1).abs() < 1e-12 && (w1 - ((3f64).det_atan2(-r7) - b1)).abs() < 1e-12, "{s1} {w1}");
         let circle = [Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: TAU }];
         assert_eq!(
             offset_closed_contour(&circle, 1.0, 0.0, false, SMOOTH),

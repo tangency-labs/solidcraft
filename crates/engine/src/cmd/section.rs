@@ -63,7 +63,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          (take that plane out; the last turns the section off); or hide / show: a plane's id or [ids] (a hidden plane stays in the \
          section and cuts nothing until shown); or folder: false (hide the Analysis folder: the planes on show stop cutting and \
          come back with folder: true; while it is hidden, hide and show change only which planes come back, and a plane added or \
-         moved shows it again, with them); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
+         moved shows it again, with them, and so does adding a plane it would bring back, which adds none); or clear: true (all planes); save?: a name, to keep the plane made or moved as a saved \
          section of that name too (one plane; replaces a saved section of that name; saved with the design). Each change is one \
          undo step; the design is untouched unless `save` is given. \
          Returns section: the plane made {id, origin, normal, hatch, slice if a slice, and for a named plane axis and at} \
@@ -200,11 +200,12 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     let (origin, normal, axis) = plane(s, p, cmd)?;
+    // A bare number is in the design's length unit, as the Section Analysis dialog shows it.
     let length = |key: &str| -> Result<Option<f64>> {
-        match expr(p, key) {
-            Some(e) => s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}"))),
-            None => Ok(None),
-        }
+        let Some(e) = expr(p, key) else { return Ok(None) };
+        let kind = solidcraft_doc::expr::Kind::Length;
+        let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
+        s.doc.eval(&typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
     };
     let (offset, at) = (length("offset")?, length("at")?);
     let offset = match (offset, at, axis) {
@@ -229,12 +230,27 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         None => true,
     };
     let tol = 1e-9 * (1.0 + origin.len());
-    let twice = |s: &Session| {
-        s.section
-            .iter()
-            .chain(&s.section_hidden)
-            .any(|c| Some(c.id) != replace && (c.normal - normal).len() <= 1e-9 && c.normal.dot(origin - c.origin).abs() <= tol)
-    };
+    let same = |c: &SectionPlane| Some(c.id) != replace && (c.normal - normal).len() <= 1e-9 && c.normal.dot(origin - c.origin).abs() <= tol;
+    // The plane is one the hidden Analysis folder brings back: it cuts nothing now, so adding it
+    // shows the folder again, with it, and adds nothing (#29123). It stays as it is.
+    if add
+        && let Some(twin) = s.section_hidden.iter().find(|c| same(c)).copied()
+        && s.section_folder.as_ref().is_some_and(|back| back.contains(&twin.id))
+    {
+        set_shown(s, &[twin.id], true);
+        s.section_hatch = hatch;
+        s.refresh_display();
+        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": hatch});
+        if let Some(t) = s.section_slices.get(&twin.id) {
+            made["slice"] = json!(t);
+        }
+        if let Some(i) = axis {
+            made["axis"] = json!(["X", "Y", "Z"].get(i).copied().unwrap_or("?"));
+            made["at"] = json!(axis_component(twin.origin, i));
+        }
+        return Ok(made);
+    }
+    let twice = |s: &Session| s.section.iter().chain(&s.section_hidden).any(same);
     if (add || replace.is_some()) && twice(s) {
         return Err(bad(cmd, "the section already cuts with this plane"));
     }

@@ -4,6 +4,9 @@
 //! sets. With nothing set, components draw with the built-in dark tokens. It holds no data files and knows no theme
 //! file format: a host's theme system resolves its own palettes and hands them over ([`set_custom`],
 //! [`scoped_panel_tokens`], [`set_published`]).
+// Display only: drawing, colour and interaction maths that never reaches a design, so the
+// platform's libm is fine here (the workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 use std::cell::Cell;
 
@@ -15,7 +18,7 @@ pub use palettes::icon_strokes;
 
 use egui::{Color32, Stroke};
 use serde::{Deserialize, Serialize};
-use solidcraft_color::AnalysisColors;
+use solidcraft_color::{AnalysisColors, KernelKindColors};
 
 /// Expanded Wide hosts compose controls and content in one total row below
 /// this logical height. Independent of pixel density and user UI scaling.
@@ -928,7 +931,7 @@ pub enum PaperLine {
     Dimension,
     /// Dimension text.
     DimensionText,
-    /// Note text and leaders.
+    /// Note text, in the dimension text's colour (a note's leader takes the dimension lines').
     Note,
 }
 
@@ -1024,6 +1027,13 @@ pub fn set_vision(mode: ColorVision) {
 pub fn srgb(c: [f32; 3]) -> Color32 {
     let byte = |x: f32| (x.clamp(0.0, 1.0) * 255.0).round() as u8;
     Color32::from_rgb(byte(c[0]), byte(c[1]), byte(c[2]))
+}
+
+/// The Surface Types view's colour for the kind of face at `index` in the kernel's `FaceKind::ALL`
+/// order, for drawing in the UI; `None` where the face keeps the body's colour (a plane).
+#[must_use]
+pub fn kernel_kind(colors: &KernelKindColors, index: usize) -> Option<Color32> {
+    colors.of(index).map(|[r, g, b]| Color32::from_rgb(r, g, b))
 }
 
 /// Colours for native viewport markers and the agent pointer. Command artwork uses the SVG palette.
@@ -1430,6 +1440,8 @@ pub struct Tokens {
     pub sketch_centerline: Color32,
     /// The curves of a sketch group and its axis while the group is not fully constrained.
     pub sketch_group: Color32,
+    /// The member face an Endplate Connector's Mating Surface bolts to, in the Edit Plate window.
+    pub end_plate_mating: Color32,
     /// Sheet metal flat pattern: bend up, bend down.
     pub bend_up: Color32,
     pub bend_down: Color32,
@@ -1448,7 +1460,7 @@ pub struct Tokens {
     /// does. Each colour stays apart from the others and from the ink for normal vision and for
     /// every colour vision mode, so no mode changes them, and reads on its paper (WCAG: 3:1 for a
     /// line, 4.5:1 for text). The line types still carry the meaning: a colour is extra help (D26
-    /// of #13159).
+    /// of #13159). The values are [`solidcraft_color::SheetLines`], which the paper writers read too.
     pub paper_lines: [Color32; 5],
     pub paper_dark_lines: [Color32; 5],
     /// Interference: the clash fill, before its shading.
@@ -1462,6 +1474,9 @@ pub struct Tokens {
     /// and reddish purple stay apart in every colour vision mode, so no mode changes them.
     pub continuity: [Color32; 4],
     pub analysis: AnalysisColors,
+    /// The Surface Types view (`inspect.surface_types`): each kind of face by the surface label the
+    /// kernel stores it on, in the component colours' palette.
+    pub kernel_kinds: KernelKindColors,
     pub icons: IconColors,
     /// The SolidCraft mark on the application bar: light, mid and dark faces (the gaps between
     /// them show the bar).
@@ -1733,6 +1748,7 @@ impl Tokens {
             comb_teeth: view.comb_teeth,
             continuity: view.continuity,
             analysis: view.analysis,
+            kernel_kinds: view.kernel_kinds,
             ..self
         }
     }
@@ -2352,6 +2368,7 @@ mod tests {
                 );
                 assert_eq!((t.joint_manipulator, t.joint_axis), (v.joint_manipulator, v.joint_axis));
                 assert_eq!(t.analysis, v.analysis);
+                assert_eq!(t.kernel_kinds, v.kernel_kinds);
                 // The window's: panels, text, accents, dialogs, and the chips over the view with
                 // their borders and icons.
                 assert_eq!(

@@ -379,7 +379,8 @@ pub(crate) fn menu_items(app: &SolveApp) -> Vec<Item> {
 
 /// Make the camera as it is now the design's Home view (`view.set_home`).
 pub(crate) fn set_home(app: &mut SolveApp) {
-    let done = serde_json::to_value(app.cam).map_err(|e| e.to_string()).and_then(|camera| app.run("view.set_home", json!({ "camera": camera })));
+    let done =
+        serde_json::to_value(app.cam.captured()).map_err(|e| e.to_string()).and_then(|camera| app.run("view.set_home", json!({ "camera": camera })));
     if let Err(e) = done {
         app.set_status(e, true);
     }
@@ -598,7 +599,7 @@ mod tests {
     use super::*;
 
     fn box_mesh() -> Arc<Mesh> {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 40, "width": 20, "height": 10})).unwrap();
         s.world_state().unwrap().bodies[0].mesh()
     }
@@ -606,7 +607,7 @@ mod tests {
     #[test]
     fn a_body_at_the_aspect_limit_is_still_accepted_once_packed() {
         let bar = |thin: f64| {
-            let mut s = solidcraft_engine::Session::default();
+            let mut s = solidcraft_engine_app::session();
             s.execute("solid.box", &json!({"length": 50, "width": thin, "height": thin})).unwrap();
             // Turned 45 degrees about its length, so the packing rounds its thin widths.
             let mut mesh = (*s.world_state().unwrap().bodies[0].mesh()).clone();
@@ -638,7 +639,7 @@ mod tests {
             (Some([0, 128, 255]), Some([200, 30, 40]), Some([200, 30, 40]))
         );
         // A box 25 times larger snapshots to the same shape.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.box", &json!({"length": 1000, "width": 500, "height": 250})).unwrap();
         let big = Shape::of("Big", &s.world_state().unwrap().bodies[0].mesh(), None, &BTreeMap::new()).unwrap();
         let bb = big.mesh.bounds();
@@ -751,7 +752,7 @@ mod tests {
 
     #[test]
     fn long_sticks_and_thin_sheets_are_refused_whichever_way_they_lie() {
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         let mesh = |s: &mut solidcraft_engine::Session, params: Value| {
             s.execute("solid.box", &params).unwrap();
             s.world_state().unwrap().bodies.last().unwrap().mesh()
@@ -775,7 +776,7 @@ mod tests {
     #[test]
     fn a_body_at_the_limit_fits_in_a_settings_profile_with_room_to_spare() {
         // A sphere close to the triangle limit: as many points as a smooth body has.
-        let mut s = solidcraft_engine::Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.execute("solid.sphere", &json!({"radius": 10})).unwrap();
         let mesh = s.world_state().unwrap().bodies[0].mesh();
         let mut big = (*mesh).clone();

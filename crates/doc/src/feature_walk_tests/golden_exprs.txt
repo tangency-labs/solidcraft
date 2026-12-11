@@ -19,10 +19,10 @@ frame_end_plate
     Hole Diameter = ep.hole (Length)
     Hole Edge Limit = ep.edge_limit (Length)
     Corner Chamfer = ep.corner (Length)
-    Top Chamfer = ep.top (Length)
-    Bottom Chamfer = ep.bottom (Length)
-    Hole Top Chamfer = ep.hole_top (Length)
-    Hole Bottom Chamfer = ep.hole_bottom (Length)
+    Bottom Chamfer = ep.top (Length)
+    Top Chamfer = ep.bottom (Length)
+    Hole Bottom Chamfer = ep.hole_top (Length)
+    Hole Top Chamfer = ep.hole_bottom (Length)
     Hole X = ep.hole1.x (Length)
     Hole Y = ep.hole1.y (Length)
     Hole X = ep.hole2.x (Length)
@@ -37,12 +37,35 @@ frame_end_plate
     Hole Diameter = fp.hole (Length)
     Hole Edge Limit = fp.edge_limit (Length)
     Corner Chamfer = fp.corner (Length)
-    Top Chamfer = fp.top (Length)
-    Bottom Chamfer = fp.bottom (Length)
-    Hole Top Chamfer = fp.hole_top (Length)
-    Hole Bottom Chamfer = fp.hole_bottom (Length)
+    Bottom Chamfer = fp.top (Length)
+    Top Chamfer = fp.bottom (Length)
+    Hole Bottom Chamfer = fp.hole_top (Length)
+    Hole Top Chamfer = fp.hole_bottom (Length)
     Slot = fp.slot (Length)
   expressions: ep1.angle, ep1.offset, ep.x0, ep.x1, ep.y0, ep.y1, ep.thickness, ep.hole, ep.edge_limit, ep.corner, ep.top, ep.bottom, ep.hole_top, ep.hole_bottom, ep.hole1.x, ep.hole1.y, ep.hole2.x, ep.hole2.y, ep.bolt, ep.slot, fp.x0, fp.x1, fp.y0, fp.y1, fp.thickness, fp.hole, fp.edge_limit, fp.corner, fp.top, fp.bottom, fp.hole_top, fp.hole_bottom, fp.slot, 0, 0, 0
+frame_end_plate_mating
+  inputs:
+    Angle = ep2.angle (Angle)
+    Offset = ep2.offset (Length)
+    X0 = ep2.x0 (Length)
+    X1 = ep2.x1 (Length)
+    Y0 = ep2.y0 (Length)
+    Y1 = ep2.y1 (Length)
+    Thickness = ep2.thickness (Length)
+    Corner Chamfer = ep2.corner (Length)
+    Bottom Chamfer = ep2.top (Length)
+    Top Chamfer = ep2.bottom (Length)
+    Hole Bottom Chamfer = ep2.hole_top (Length)
+    Hole Top Chamfer = ep2.hole_bottom (Length)
+    Hole X = ep2.hole1.x (Length)
+    Hole Y = ep2.hole1.y (Length)
+    Bolt = ep2.bolt (Length)
+    Slot = ep2.slot (Length)
+    Hole Diameter = mt.hole (Length)
+    Slot = mt.slot (Length)
+    Hole Top Chamfer = mt.hole_top (Length)
+    Hole Bottom Chamfer = mt.hole_bottom (Length)
+  expressions: ep2.angle, ep2.offset, ep2.x0, ep2.x1, ep2.y0, ep2.y1, ep2.thickness, ep2.corner, ep2.top, ep2.bottom, ep2.hole_top, ep2.hole_bottom, ep2.hole1.x, ep2.hole1.y, ep2.bolt, ep2.slot, mt.hole, mt.slot, mt.hole_top, mt.hole_bottom, 0, 0, 0
 frame_member_turn
   inputs:
     Angle = turn.angle (Angle)
@@ -264,6 +287,13 @@ thread
   inputs:
     Length = thread.length (Length)
   expressions: thread.length
+thread_with_clearance
+  inputs:
+    Length = thread.length (Length)
+    Chamfer angle = thread.chamfer_angle (Angle)
+    Chamfer depth = thread.chamfer_depth (Length)
+    Clearance = thread.clearance (Length)
+  expressions: thread.length, thread.chamfer_angle, thread.chamfer_depth, thread.clearance
 shaft_spline
   inputs:
     Teeth = shaft_spline.teeth (Unitless)
@@ -389,6 +419,7 @@ pipe
     Diameter = pipe.diameter (Length)
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
+cable_body
 frame_member
   inputs:
     Height = 40 (Length)

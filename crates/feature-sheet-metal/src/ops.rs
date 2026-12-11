@@ -12,10 +12,11 @@ use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 
 pub use crate::flat::{
     BeadAgainst, BeadRefusal, Bent, ContourRefusal, CornerTailParent, CornerTailRefusal, CornerTailWithHistory, Fold, HoleBend, HoleRefusal,
-    JointRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS, PanelRefusal, Refusal, RuleRefusal, bead_against, bead_flank_angle, bead_footprint,
-    crossings, curve_through, cut_holes, develop, flat_hole_masses, fold, hole_masses, offset_closed_contour, offset_contour, overlap_across,
-    retarget_corner_tail, retarget_corner_tail_with_history, segment_in_region, set_back_past, set_back_past_with_history, shared_edge_ways,
-    tear_slit, zone_middle, zones_cross,
+    JointRefusal, MAX_JOINTS, MAX_PANELS, MIN_BEAD_RADIUS, PanelRefusal, ProfileFrame, Refusal, RuleRefusal, anchor_past_outer_sharp, bead_against,
+    bead_flank_angle, bead_footprint, crossings, curve_through, cut_holes, develop, edge_fractions, flat_hole_masses, fold, hole_masses,
+    offset_closed_contour, offset_contour, overlap_across, profile_frame, profile_tilt, retarget_corner_tail, retarget_corner_tail_with_history,
+    segment_in_region, set_back_past, set_back_past_to_line, set_back_past_to_line_with_history, set_back_past_with_history, shared_edge_ways,
+    shift_along, tear_slit, zone_middle, zones_cross,
 };
 
 /// The exact extent `(min, max)` of `region`'s outer contour along `direction` within `eps`.
@@ -213,10 +214,39 @@ mod tests {
         // flange's, cut 2 deep into the base.
         let ends = Anchor { panel: 1, origin: Vec2::new(0.0, 0.0), dir: Vec2::new(1.0, 0.0) };
         let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
-        let place = Rigid2 { cos: 1.0, sin: 0.0, shift: Vec2::new(0.0, 5.0) };
+        let place = Rigid2::shifted(Vec2::new(0.0, 5.0));
         let (from, to) = (Vec2::new(30.0, 0.0), Vec2::new(30.0, 5.0));
         assert_eq!(tear_slit(from, to, 2.0, &ends, 30.0, &outline, &place), Some([Vec2::new(30.0, -2.0), Vec2::new(30.0, 25.0)]));
         assert_eq!(tear_slit(from, from, 2.0, &ends, 30.0, &outline, &place), None);
+    }
+
+    fn x_axis() -> Anchor {
+        Anchor { panel: 1, origin: Vec2::new(0.0, 0.0), dir: Vec2::new(1.0, 0.0) }
+    }
+
+    #[test]
+    fn a_profile_frame_on_record_values_is_the_kernels() {
+        let outline = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, -20.0), Vec2::new(0.0, -20.0)]);
+        let f = profile_frame(&x_axis(), true, 1.5, 2.0, &outline);
+        assert_eq!(f, ProfileFrame { origin: Vec2::new(0.0, 0.0), x: Vec2::new(1.0, 0.0), y: Vec2::new(0.0, -1.0), depth: 0.0, height: 20.0 });
+        assert_eq!(anchor_past_outer_sharp(true, 1.5, 2.0), 0.0);
+        let away = profile_frame(&x_axis(), false, 1.5, 2.0, &outline);
+        let past = anchor_past_outer_sharp(false, 1.5, 2.0);
+        assert_eq!(away.origin, Vec2::new(0.0, past));
+        assert_eq!(away.depth, 2.0);
+        assert_eq!(away.height, 20.0 + past);
+    }
+
+    #[test]
+    fn a_profiles_tilt_stretch_and_shift_on_record_values_are_the_kernels() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(profile_tilt(z, z), 0.0);
+        assert_eq!(profile_tilt(Vec3::new(0.0, 1.0, 0.0), z), 1.0);
+        let edge = (Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0));
+        assert_eq!(edge_fractions(edge.0, edge.1, &x_axis(), [10.0, 0.0]), Some([0.0, 1.0]));
+        assert_eq!(edge_fractions(edge.0, edge.0, &x_axis(), [10.0, 0.0]), None);
+        let to = Anchor { panel: 2, origin: Vec2::new(4.0, 3.0), dir: Vec2::new(1.0, 0.0) };
+        assert_eq!(shift_along(&x_axis(), &to), 4.0);
     }
 
     /// A contour's surfaces come back as record segments: an L of two lines shifted 1 with the

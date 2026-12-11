@@ -49,6 +49,7 @@ fn placed() -> (Session, u64, [u64; 2]) {
         settings,
         reference_shown_percent: 0.0,
         centre_marks: None,
+        breaks: None,
         label: None,
         rotation: 0.0,
     })]);
@@ -1241,4 +1242,57 @@ fn the_assembly_sheet_refuses_a_balloon_on_its_hidden_second_holder() {
     assert_eq!(restored["record"], before_hide["record"]);
     assert_eq!(restored["occurrence"], json!([second, block]));
     assert!(restored["warnings"].is_null(), "{restored}");
+}
+
+/// `drawing.balloon.edit` supports manual arrow tip adjustment (`set.tip`), resetting back to the
+/// model edge (`set.tip: null`), and adjusting `set.along`; `BalloonState.tip_mm` reflects the
+/// effective sheet-space tip position and refuses out-of-range coordinates.
+#[test]
+fn balloon_edit_moves_tip_and_along_and_resets_to_edge() {
+    use solidcraft_geom::Vec2Geom;
+    let (mut s, view, [_, bracket]) = placed();
+    let balloon_str = add(&mut s, view, bracket)["balloon"].as_str().unwrap().to_string();
+    let balloon_id = ids::decode(&balloon_str).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let view_centre = s.drawing("test").unwrap().view_centre(view).unwrap();
+
+    let initial = settled(&mut s, sheet);
+    let initial_tip =
+        initial.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("resolved balloon exposes its arrow tip on paper");
+
+    // 1. Move the arrow tip manually via `set.tip` (in mm from view centre).
+    let target_view_tip = [22.5, -14.0];
+    let edited = run(&mut s, EDIT, json!({"balloon": balloon_str, "set": {"tip": target_view_tip}}));
+    assert_eq!(edited["changed"], json!(["tip"]), "{edited}");
+    let after_tip = settled(&mut s, sheet);
+    let moved_tip =
+        after_tip.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("manually moved balloon exposes its new arrow tip");
+    let expected_sheet_tip = view_centre + cad_values::Vec2::from(target_view_tip);
+    assert!((moved_tip - expected_sheet_tip).len2() < 1e-12, "got {moved_tip:?}, want {expected_sheet_tip:?}");
+
+    // 2. Hostile / out-of-range tip and along values are cleanly refused.
+    let bad_tip = refused(&mut s, EDIT, json!({"balloon": balloon_str, "set": {"tip": [1.0e9, 0.0]}}));
+    assert!(bad_tip.contains("arrow tip"), "{bad_tip}");
+    let bad_along = refused(&mut s, EDIT, json!({"balloon": balloon_str, "set": {"along": 1.5}}));
+    assert!(bad_along.contains("from 0 to 1"), "{bad_along}");
+
+    // 3. Reset `tip` to `null` and verify it snaps back to the automatic model edge tip.
+    let reset = run(&mut s, EDIT, json!({"balloon": balloon_str, "set": {"tip": null}}));
+    assert_eq!(reset["changed"], json!(["tip"]), "{reset}");
+    let after_reset = settled(&mut s, sheet);
+    let reset_tip = after_reset.balloons.iter().find(|b| b.balloon == balloon_id).and_then(|b| b.tip_mm).expect("reset balloon still has edge tip");
+    assert!((reset_tip - initial_tip).len2() < 1e-12, "reset should return to {initial_tip:?}, got {reset_tip:?}");
+
+    // 4. Editing `along` updates the edge parameter and moves the tip along the edge.
+    let along_res = run(&mut s, EDIT, json!({"balloon": balloon_str, "set": {"along": 0.25}}));
+    assert_eq!(along_res["changed"], json!(["along"]), "{along_res}");
+    assert_eq!(read(&mut s, &balloon_str)["record"]["along"], json!(0.25));
+
+    // 5. Undo reverts `along`, `reset`, and manual `tip` cleanly.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(read(&mut s, &balloon_str)["record"].get("along").is_none());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(read(&mut s, &balloon_str)["record"]["tip"], json!(target_view_tip));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(read(&mut s, &balloon_str)["record"].get("tip").is_none());
 }

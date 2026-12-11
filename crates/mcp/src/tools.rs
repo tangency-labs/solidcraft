@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use serde_json::{Map, Value, json};
 use solidcraft_engine::io::vfs;
+use solidcraft_engine::schema::ParamCheck;
 use solidcraft_engine::timing;
 
 use solidcraft_mcp_server::{Effect, object, string, tool};
@@ -57,11 +58,37 @@ fn expect_schema() -> Value {
     })
 }
 
+/// The `delta` argument of `execute` and `call_command`: what the command did, to check one step
+/// before the next (`crate::step_delta`). `step_mode`: the server adds it unless told not to.
+fn delta_schema(step_mode: bool) -> Value {
+    let description = [
+        "Add `delta`: what the command did to the design, measured before and after. {bodies: {added: [{name, closed, \
+                        volume_mm3, area_mm2, faces, edges, bbox}], removed: [names], changed: [{name, and of each figure that moved its new \
+                        value and change: volume_mm3 and volume_change_mm3, area_mm2 and area_change_mm2, faces and faces_change, edges and \
+                        edges_change, bbox, closed}]}, total: {bodies, volume_mm3, volume_change_mm3}, valid, problems: [a body that no longer \
+                        encloses a volume or can no longer be measured, a feature that fails now and did not before], warnings: [the \
+                        command's warning, note or notice and the measure's notes on the bodies it touched]}. A command that keeps no undo \
+                        step (a read, a view change) gets none. Costs one measure and one timeline read before and after; bodies the \
+                        command did not touch keep their measure, so on a design measured at the step before only new geometry is \
+                        measured (default ",
+        default_word(step_mode),
+        ")",
+    ]
+    .concat();
+    json!({"type": "boolean", "description": description})
+}
+
+/// How a tool description gives the default of `delta`.
+fn default_word(step_mode: bool) -> &'static str {
+    if step_mode { "true: this server runs in step mode" } else { "false" }
+}
+
 /// The tools `solidcraft-cli mcp` lists by default ([`Options::core_tools`]): the command search
-/// and call pair, which reach every command, and the session tools an agent uses on most calls.
-/// The others still answer when called by name, and `--all-tools` lists them.
+/// and call pair, which reach every command, and the session tools an agent uses on most calls,
+/// `screenshot` among them: an agent asked for a picture of the design must see this server's own
+/// tool, or it reaches for another server's. The others still answer when called by name, and `--all-tools` lists them.
 pub const CORE_TOOLS: &[&str] =
-    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "pending", "skill_reference"];
+    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"];
 
 /// External-client tools for driving the desktop app's built-in per-tab Assistant.
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
@@ -155,6 +182,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "id": string("Command id, e.g. \"solid.box\""),
                     "params": {"type": "object", "description": "The command's parameters"},
+                    "delta": delta_schema(opts.step_mode),
                 }),
                 &["id"],
             ),
@@ -184,6 +212,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "params": {"type": "object", "description": "The command's parameters"},
                     "verbose": {"type": "boolean", "description": "false: omit the full feature body list and sketch ids repeated outside `created`; keep created_bodies, changed_bodies and removed_bodies. When a sketch command creates more points than its new curves have ends (spline poles), `created.points` becomes `created.point_count`. A `created` list of more than 20 ids (a drawing of many curves) is left out and counted instead: `curve_count`, `constraint_count`, `dimension_count` (and `point_count`); `sketch.inspect` lists every id. An export's repeated mesh warnings become one line per kind with their count and the worst, and `warning_count` then gives how many lines there were (it is absent when no two warnings were of one kind: use the length of `warnings`). `timeline.export_script` with a `path` leaves the script out when the reply has `bytes` (the file's size); a reply without `bytes`, from an older app, keeps the script (default true)"},
                     "expect": expect_schema(),
+                    "delta": delta_schema(opts.step_mode),
                 }),
                 &["command"],
             ),
@@ -198,7 +227,10 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              list_commands (engine.commands, narrowed by its arguments), describe_command (engine.describe), execute ({command, params}), \
              measure (inspect.measure), compare_picture (inspect.compare_picture, numbers only: no overlay PNG), \
              inspect_design (document.inspect), undo, redo, export, save, open, new_design, crash_reports; screenshot, \
-             body_topology, batch and pending can't be steps. On an error the steps already run are undone (unless \
+             body_topology, batch and pending can't be steps. Before the first step runs, every step's params are checked \
+             against its command's schema as call_command checks them: a mismatch refuses the batch, naming the step and \
+             the field (a server run with --param-check warn runs such steps and adds param_warnings instead). On an \
+             error the steps already run are undone (unless \
              rollback: false). Connected to the desktop, rollback batches refuse known commands that open or switch design tabs. \
              If the steps must run one at a time, this server must recognize every command in a rollback batch. \
              The reply names the failing step (index from 0), its error, \
@@ -228,7 +260,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "dry_run": {"type": "boolean", "description": "Run all steps normally (including measure/inspect and `expect`), then unconditionally roll back all document, model and undo/redo history changes so the session is unchanged (`dry_run: true`, `rolled_back: true`). Refuses disk-writing/external steps such as save and export, layout steps and `rollback: false` before anything runs (default false)"},
                     "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
-                    "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false)"},
+                    "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took"},
+                    "delta": {"type": "boolean", "description": format!("Add `delta` to the result of every step that keeps an undo step: what that step did, as `execute`'s `delta` gives it, measured against the step before (step N's after is step N+1's before, so each step costs one read of the design). A step that opens or switches to another design gets none. A run of parameter edits that `coalesce_parameters` sets together gets one delta, on its last step. Bridged, the steps then go one by one, not as one request; a batch with application layout steps and a rollback runs as one request and gets no per-step delta (`delta_note` says so) (default {})", default_word(opts.step_mode))},
                     "profile": {"type": "boolean", "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)"},
                     "verbose": {"type": "boolean", "description": "false: a compact reply. Feature steps leave out the full body list (created_bodies, changed_bodies and removed_bodies stay), sketch steps the ids they repeat outside `created`, and `created.points` becomes `created.point_count` when there are more points than the new curves have ends; a `created` list of more than 20 ids is left out and counted instead (`curve_count` and the like); `sketch.inspect` lists every id. An export's repeated mesh warnings become one line per kind with their count and the worst, and `warning_count` then gives how many lines there were (it is absent when no two warnings were of one kind: use the length of `warnings`). `timeline.export_script` with a `path` leaves the script out when the reply has `bytes` (the file's size); a reply without `bytes`, from an older app, keeps the script (default true)"},
                     "expect": expect_schema(),
@@ -343,7 +376,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "screenshot",
             "Look at the design",
-            "Render the design and return it as a PNG image. Headless: a render of the model, fitted to the view, drawn on a GPU \
+            "A picture of the SolidCraft design: renders it and returns the PNG in the reply as an image, to look at or show \
+             the user. Call it with no arguments whenever an image, render, preview or screenshot of the part is wanted; it needs \
+             no window. Headless: the whole model fitted to a 960 x 600 picture from the iso view, drawn on a GPU \
              with the viewport's pipelines (a software GPU driver where there is no GPU), or by the CPU rasterizer, without \
              analysis colours, where no GPU driver can draw it or SOLIDCRAFT_GPU=cpu. \
              Connected to the app: a screenshot of the window (source \"window\", the default) or a render of the model \
@@ -442,10 +477,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
+                    "gravity": {"type": "boolean", "description": "sdf: false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down (default true)"},
                     "model_uris": {"type": "boolean", "description": "sdf: name files as model://<folder>/<file> (default false: relative to model.sdf)"},
                     "expand_linked": {"type": "boolean", "description": "urdf, mjcf and sdf: read the designs linked components name and put their links, joints, motion links, joint dynamics and mass overrides in the robot, each element named behind its placement path, instead of one welded block each (default false; a design that cannot be read stays welded, its reason in the reply's report; sdf: implies kinematics)"},
                     "pose": {"type": "string", "enum": ["current", "reference"], "description": "urdf, mjcf and sdf: the joint values the file is written at: current (default) or reference, every joint at its zero moved into its limits (a urdf has no starting pose: both give the same file)"},
-                    "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics, an STL per link, instead of one link (default false; static then defaults to false)"},
+                    "kinematics": {"type": "boolean", "description": "sdf: write every link and joint of the assembly with limits and dynamics instead of one link, as File > Export SDF Model does: a link per placement, each copy of a sub-assembly with joints of its own, each mesh once, the decals on their links (default false; static then defaults to false)"},
                 }),
                 &["path"],
             ),
@@ -694,7 +730,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             "new_design",
             "New design",
             "Start a new, empty design (unsaved changes to the current one are discarded). With `new_tab: true` in the desktop app it opens in a \
-             tab of its own and the current design stays open; every later call acts on the new design, and `document_id` in the reply \
+             tab of its own and the current design stays open; this client's later calls that name no `document` act on the new design, \
+             even when another client or the person shows another tab, until this client turns to another tab, and `document_id` in the reply \
              names it (`document.list` and `document.activate` list and switch between the open designs, through `execute`).",
             object(
                 json!({
@@ -747,7 +784,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "path": string("Path to save to, e.g. part.sc (default: the current file)"),
                     "format": {"type": "string", "enum": ["container", "json"], "description": "Design encoding (default: JSON for .json, container otherwise)"},
-                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"}
+                    "overwrite": {"type": "boolean", "description": "Replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused (default false)"},
+                    "also_export": {"type": "array", "items": {"type": "string", "enum": ["stl", "3mf", "step"]}, "description": "Once the design is written, also export it beside the design file with the same base name (part.sc: part.stl, part.3mf, part.step), as File > Export writes the whole design; files already there are replaced. A failed export is listed in also_exported and does not fail the save. Left out, the save follows the design's own choice (its also_export property, set in Design Properties or with document.metadata.set); [] writes none"}
                 }),
                 &[],
             ),
@@ -771,11 +809,11 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         ),
     ];
     for def in &mut defs {
-        if let Some(name) = def["name"].as_str()
-            && is_document_targeted_tool(name)
+        let arg = def["name"].as_str().filter(|name| is_document_targeted_tool(name)).map(document_arg);
+        if let Some(arg) = arg
             && let Some(props) = def.pointer_mut("/inputSchema/properties").and_then(Value::as_object_mut)
         {
-            props.entry("document").or_insert_with(document_arg);
+            props.entry("document").or_insert(arg);
         }
     }
     defs
@@ -801,10 +839,18 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
     )
 }
 
-fn document_arg() -> Value {
+/// The `document` argument of `tool`. Its default follows the server: pictures show the window,
+/// and clients sharing one HTTP server have no tab of their own (#27584).
+fn document_arg(tool: &str) -> Value {
+    let default = if matches!(tool, "screenshot" | "compare_picture") {
+        "the active tab"
+    } else {
+        "the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with \
+         `document.activate` (refused once that tab is closed)"
+    };
     json!({
         "anyOf": [{"type": "string"}, {"type": "integer"}],
-        "description": "Target open tab by `document_id`, `tab_id`, file path, or title (default: active tab)"
+        "description": format!("Target open tab by `document_id`, `tab_id`, file path, or title (default: {default})")
     })
 }
 
@@ -929,12 +975,14 @@ fn text_result(v: &Value, is_error: bool, opts: Options) -> Value {
 const AGENT_PREFERENCES: &[&str] =
     &["default_units", "theme", "language", "up_axis", "ui_scale", "zoom_to_cursor", "smooth_wheel_zoom", "show_frame_rate"];
 
-/// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`) and an
-/// out-of-band cancellation flag (`notifications/cancelled`).
+/// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`), an
+/// out-of-band cancellation flag (`notifications/cancelled`) and the step log (`--step-log`).
 #[derive(Clone, Default)]
 pub struct CallContext {
     pub progress: Option<solidcraft_mcp_server::ProgressReporter>,
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Where each step that gets a `delta` is logged (`--step-log`).
+    pub step_log: Option<crate::StepLog>,
 }
 
 impl CallContext {
@@ -947,12 +995,19 @@ impl CallContext {
             reporter.report(progress, total, message);
         }
     }
+
+    /// With `--step-log`, one row for a step that got a delta or was refused.
+    fn log_step(&self, row: crate::step_log::Row) {
+        if let Some(log) = &self.step_log {
+            log.write(&row.json());
+        }
+    }
 }
 
 /// Engine/control commands that only read design or document state (never mutate the design,
 /// undo history, or files). Used by `server::side_call` so concurrent read-only inspections never
-/// stall behind an in-flight call on the primary connection.
-#[cfg(not(target_arch = "wasm32"))]
+/// stall behind an in-flight call on the primary connection, and by `server` to skip redundant
+/// post-call `document.revision` polling.
 const READ_ONLY_COMMANDS: &[&str] = &[
     "document.list",
     "document.revision",
@@ -981,7 +1036,6 @@ const READ_ONLY_COMMANDS: &[&str] = &[
 
 /// Whether `command` (resolved case-insensitively and trimmed as the engine does, or matched
 /// directly for control-only command names) is a pure read-only command.
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn is_read_only_command(command: &str) -> bool {
     let Some(trimmed) = solidcraft_engine::normalize_command_id(command) else {
         return false;
@@ -1030,6 +1084,13 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.call(method, params)
     }
 
+    fn call_batch(&mut self, mut params: Value) -> Result<Value, crate::backend::BatchCallError> {
+        if let Some(o) = params.as_object_mut() {
+            o.entry("document").or_insert_with(|| self.document.clone());
+        }
+        self.inner.call_batch(params)
+    }
+
     fn supports_plugin_tools(&mut self) -> bool {
         self.inner.supports_plugin_tools()
     }
@@ -1048,6 +1109,10 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn in_process(&self) -> bool {
         self.inner.in_process()
+    }
+
+    fn step_state(&mut self) -> Option<std::sync::Arc<solidcraft_engine::step_delta::StepState>> {
+        self.inner.step_state()
     }
 
     fn notice(&self) -> Option<String> {
@@ -1077,6 +1142,11 @@ impl Backend for DocumentScopedBackend<'_> {
 
     fn design_state(&mut self) -> Option<crate::backend::DesignState> {
         self.inner.design_state()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
+        self.inner.subscribe_changes(on_event)
     }
 }
 
@@ -1123,9 +1193,9 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
-        "execute" => return execute(b, a, opts),
+        "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
-        "call_command" => return call_command(b, a, opts),
+        "call_command" => return call_command(b, a, opts, ctx),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1136,20 +1206,54 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
 }
 
 /// `execute`: one command, then its `expect` checked against the design.
-fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let expect = match Expect::parse(a) {
         Ok(e) => e,
         Err(e) => return text_result(&Value::String(e), true, opts),
     };
+    let delta = match crate::step_delta::wanted(a, opts.step_mode) {
+        Ok(on) => on && str_arg(a, "command").is_some_and(crate::step_delta::applies_to),
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
+    let before = delta.then(|| crate::step_delta::Snapshot::take(b));
+    let command = str_arg(a, "command").unwrap_or_default();
+    let params = a.get("params").cloned().unwrap_or(Value::Null);
+    let row = |outcome, expectation| crate::step_log::Row {
+        tool: "execute",
+        index: None,
+        command,
+        params: &params,
+        outcome,
+        expect: a.get("expect"),
+        expectation,
+    };
     match dispatch(b, "execute", a) {
-        Ok(v) => with_expectation(b, v, expect, opts),
-        Err(e) => text_result(&Value::String(e), true, opts),
+        Ok(mut v) => {
+            let Some(before) = &before else { return with_expectation(b, v, expect, opts) };
+            let d = crate::step_delta::delta(b, command, before, &v);
+            let expectation = expect.as_ref().map(|e| evaluate_expect(b, e));
+            ctx.log_step(row(Ok(&d), expectation.as_ref()));
+            if !v.is_object() {
+                v = json!({"result": v});
+            }
+            v["delta"] = d;
+            match expectation {
+                Some(x) => attach_expectation(v, x, false, opts),
+                None => text_result(&v, false, opts),
+            }
+        }
+        Err(e) => {
+            if before.is_some() {
+                ctx.log_step(row(Err(&e), None));
+            }
+            text_result(&Value::String(e), true, opts)
+        }
     }
 }
 
 /// `call_command {id, params}`: the params checked against the command's schema, then the
 /// command run as `execute` runs it, with a compact reply.
-fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(id) = str_arg(a, "id") else {
         return text_result(&Value::String("`id` is required: a command id from find_commands".into()), true, opts);
     };
@@ -1161,7 +1265,10 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> V
     call.insert("command".into(), json!(id));
     call.insert("params".into(), params);
     call.insert("verbose".into(), json!(false));
-    execute(b, &call, opts)
+    if let Some(v) = a.get("delta") {
+        call.insert("delta".into(), v.clone());
+    }
+    execute(b, &call, opts, ctx)
 }
 
 /// What `execute` or `batch` was told the design would measure once the call went through
@@ -1394,6 +1501,8 @@ fn command_error(command: &str, error: String) -> String {
     if normalized.is_empty() {
         return error;
     }
+    let near = (normalized.len() / 4).max(2);
+    let verb = id.rsplit(['.', ' ', '-']).find(|s| !s.is_empty());
     let words: Vec<_> = id.split(|c: char| !c.is_ascii_alphanumeric()).filter(|s| !s.is_empty()).collect();
     let mut closest: Vec<_> = solidcraft_engine::command_specs()
         .into_iter()
@@ -1401,10 +1510,13 @@ fn command_error(command: &str, error: String) -> String {
             let candidate = normalize(spec.id);
             let distance = command_distance(&normalized, &candidate);
             let shared = spec.id.split('.').filter(|word| words.iter().any(|w| w.eq_ignore_ascii_case(word))).count();
+            let same_verb = verb.is_some_and(|v| spec.id.rsplit('.').next().is_some_and(|cand_verb| cand_verb.eq_ignore_ascii_case(v)));
             let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id);
-            (alternative || distance <= (normalized.len() / 4).max(2) || shared > 0).then_some((
+            (alternative || distance <= near || same_verb || shared > 0).then_some((
                 normalized != candidate,
                 !alternative,
+                distance > near,
+                !same_verb,
                 distance,
                 std::cmp::Reverse(shared),
                 spec.id,
@@ -1412,7 +1524,7 @@ fn command_error(command: &str, error: String) -> String {
         })
         .collect();
     closest.sort_unstable();
-    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, id)| format!("`{id}`")).collect();
+    let hints: Vec<_> = closest.iter().take(3).map(|(_, _, _, _, _, _, id)| format!("`{id}`")).collect();
     let mut message = format!("unknown command `{command}`");
     if !hints.is_empty() {
         message.push_str(&format!("; closest: {}", hints.join(", ")));
@@ -1668,6 +1780,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "exact_brep",
                     "name",
                     "static",
+                    "gravity",
                     "model_uris",
                     "expand_linked",
                     "pose",
@@ -1746,7 +1859,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "redo" => exec(b, "edit.redo", json!({})),
         "new_design" => exec(b, "file.new", pick(a, &["name", "new_tab"])),
         "open" => exec(b, "doc.open", open_params(a)),
-        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => exec(b, "file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
         other => Err(format!("unknown tool `{other}`")),
     }
 }
@@ -1931,12 +2044,39 @@ impl Narrow {
     }
 }
 
+/// Whether engine command `c` (its canonical id) with `params` can change the app's active design
+/// tab: a tab switch, an opened or imported file, a closed tab or a new design in a tab of its own.
+pub(crate) fn command_turns_tab(c: &str, params: Option<&Value>) -> bool {
+    matches!(c, "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "file.import")
+        || (c == "file.new" && params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))
+}
+
+/// The engine command batch `step` runs (a command, or a tool or `execute` standing for one), as
+/// its canonical id, with its params; `None` for a step that is no command.
+pub(crate) fn batch_step_command(step: &Value) -> Option<(&'static str, Value)> {
+    let (command, params, _) = batch_step(step).ok()?;
+    let (id, params) = if command.is_empty() {
+        (step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or(""), step.get("params").cloned().unwrap_or(Value::Null))
+    } else {
+        (command.as_str(), params)
+    };
+    solidcraft_engine::find_command(id).map(|spec| (spec.id, params))
+}
+
 /// A `batch` step as the engine command it runs: an engine command as it is, or one of these
 /// tools' names (an agent writes the tool it knows) with that tool's arguments as its params.
 /// `Ok((command, params, narrow))`: `narrow` cuts the step's result down as the tool would; an empty
 /// `command` means the step is an engine command already.
 fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
-    let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).ok_or("missing `command`")?;
+    let command = match step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+        Some(c) if !c.trim().is_empty() => c,
+        _ => {
+            if let Some(other) = ["cmd", "tool", "name"].into_iter().find(|k| step.get(k).is_some()) {
+                return Err(format!("missing `command` (found `{other}`): a step is {{command, params}}"));
+            }
+            return Err("missing `command`".into());
+        }
+    };
     // Any other key would be dropped and the command run without its parameters, failing (if at
     // all) with an error about a parameter that seems to be there: `args` for `params`.
     if let Some(k) = step.as_object().into_iter().flat_map(Map::keys).find(|k| !matches!(k.as_str(), "command" | "id" | "params")) {
@@ -2020,6 +2160,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "exact_brep",
                     "name",
                     "static",
+                    "gravity",
                     "model_uris",
                     "expand_linked",
                     "pose",
@@ -2027,7 +2168,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                 ],
             ),
         ),
-        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite"])),
+        "save" => mapped("file.save", pick(a, &["path", "format", "overwrite", "also_export"])),
         "open" => mapped("doc.open", open_params(a)),
         "new_design" => mapped("file.new", pick(a, &["name", "new_tab"])),
         "crash_reports" => match a.get("id") {
@@ -2053,6 +2194,16 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
     }
+}
+
+/// A step that names a tool takes that tool's arguments as its `params`, so they are checked
+/// against the tool's schema (`defs`) as the tool's own call checks them. Unchecked, the mapping
+/// in [`batch_step`] dropped what it did not know and the step ran without it: a `call_command`
+/// step whose `params` came as text ran its command with none.
+fn tool_step_arguments(step: &Value, defs: &[Value]) -> Result<(), String> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or_default();
+    let arguments = step.get("params").filter(|p| !p.is_null()).cloned().unwrap_or(json!({}));
+    solidcraft_mcp_server::check_arguments(defs, tool, &arguments)
 }
 
 /// The tool names a `batch` step may not be (or is mapped from): `execute` must not wrap them.
@@ -2246,6 +2397,12 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
             Err(e) => json!({"omitted": omitted, "error": e}),
         };
     }
+}
+
+/// The steps of the script file a `batch` call names as `path`, read as the batch reads them;
+/// `None` when it names none or the file can't be read (the batch then fails unsent).
+pub(crate) fn batch_file_steps(args: &Value) -> Option<Vec<Value>> {
+    script_file(args.as_object()?).ok().flatten()
 }
 
 /// The steps of the script file `batch` was given as `path` (`None`: it was given `commands`).
@@ -2528,10 +2685,14 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
             None => return text_result(&Value::String("batch: `report` must be true or false".into()), true, opts),
         },
     };
+    let delta = match crate::step_delta::wanted(a, opts.step_mode) {
+        Ok(on) => on,
+        Err(e) => return text_result(&Value::String(format!("batch: {e}")), true, opts),
+    };
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
-    let outcome = batch_run(b, a, dry_run, report, expect.as_ref(), ctx);
+    let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), opts, ctx);
     if outcome.is_error {
         return text_result(&outcome.reply, true, opts);
     }
@@ -2648,7 +2809,17 @@ fn preflight_refusal(refusal: solidcraft_engine::batch_preflight::Refusal, count
 }
 
 /// The batch itself: its reply and whether it failed.
-fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report: bool, expect: Option<&Expect>, ctx: &CallContext) -> BatchOutcome {
+#[allow(clippy::too_many_arguments)]
+fn batch_run(
+    b: &mut dyn Backend,
+    a: &Map<String, Value>,
+    dry_run: bool,
+    report: bool,
+    delta: bool,
+    expect: Option<&Expect>,
+    opts: Options,
+    ctx: &CallContext,
+) -> BatchOutcome {
     let from_file = match script_file(a) {
         Ok(f) => f,
         Err(e) => return BatchOutcome::err(json!(e)),
@@ -2673,10 +2844,15 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     // fails the batch before anything is sent.
     let mut mapped: Vec<Value> = Vec::with_capacity(steps.len());
     let mut narrows: Vec<(usize, Narrow)> = Vec::new();
+    // The tools' schemas, built when the first step names a tool.
+    let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
+            if !command.is_empty() {
+                tool_step_arguments(step, tool_defs.get_or_insert_with(|| tool_definitions_with(opts)))?;
+            }
             let (id, command_params) = if command.is_empty() {
                 (step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or(""), step.get("params"))
             } else {
@@ -2689,14 +2865,7 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                 Some(c @ ("component.edit_in_place" | "component.finish_edit")) => {
                     Err(format!("`{c}` goes to another design's tab: send it on its own, not in a batch"))
                 }
-                Some(c)
-                    if rollback
-                        && b.has_ui()
-                        && (matches!(
-                            c,
-                            "view.next_tab" | "view.previous_tab" | "document.activate" | "document.close" | "doc.open" | "file.import"
-                        ) || (c == "file.new" && command_params.and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true))) =>
-                {
+                Some(c) if rollback && b.has_ui() && command_turns_tab(c, command_params) => {
                     Err(format!("`{c}` can change the active design tab: run it separately or use `rollback: false`"))
                 }
                 _ => Ok((command, params, narrow)),
@@ -2710,8 +2879,6 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                 }
                 mapped.push(json!({"command": command, "params": params}));
             }
-            // A step without a command fails where it stands, as before.
-            Err(e) if e == "missing `command`" => mapped.push(step.clone()),
             Err(e) => {
                 let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
                 // Nothing ran: the design is where the batch started, as a rollback leaves it (#10749).
@@ -2735,12 +2902,26 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     }
     let steps = &mapped;
     let atomic_layout = rollback && steps.iter().any(layout_step);
+    // A delta per step needs the design read between steps, so the steps go one by one. Layout
+    // steps with a rollback must run as one request in the app, so they get no per-step delta.
+    let step_deltas = delta && !atomic_layout;
     // A step the batch would refuse at its turn refuses it now, before anything runs (#5853).
-    // Only where the commands run in this process: a running app may be another version, with
-    // commands this one lacks, and checks the batch against its own registry when it gets it.
-    if b.in_process()
-        && let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, b.param_check(), &[])
-    {
+    // Unknown command ids only where the commands run in this process: a running app may be
+    // another version, with commands this one lacks, and checks the batch against its own
+    // registry when it gets it.
+    // At the default level, `off`, every step's parameters are also checked against its
+    // command's contract, as `call_command` checks a call: otherwise a key the command doesn't
+    // take is dropped and the step builds something else (`solid.box` with `centred`, the key a
+    // stored box has, placed the box by its corner). `warn` runs such a step and reports it,
+    // and `strict` refuses it here or in the app, as before.
+    let level = b.param_check();
+    let refusal = match (b.in_process(), level) {
+        (true, ParamCheck::Off) => solidcraft_engine::batch_preflight::check(steps, ParamCheck::Strict, &[]),
+        (true, level) => solidcraft_engine::batch_preflight::check(steps, level, &[]),
+        (false, ParamCheck::Off) => solidcraft_engine::batch_preflight::contracts(steps),
+        (false, _) => None,
+    };
+    if let Some(refusal) = refusal {
         return preflight_refusal(refusal, steps.len(), rollback, dry_run);
     }
     // A tool step's result as the tool would reply it: a `list_commands` step's catalog filtered,
@@ -2762,9 +2943,10 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
         o.insert("profile".into(), Value::Bool(profile));
     }
     let fits_transport = params.to_string().len().saturating_add(64 * 1024) <= solidcraft_engine::MAX_LINE;
+    let one_request = fits_transport && !step_deltas;
     // Oversized bridged dry runs go step by step: refuse unrecognized commands before taking a checkpoint.
     if dry_run
-        && !fits_transport
+        && !one_request
         && b.has_ui()
         && let Some(mut refusal) = solidcraft_engine::batch_preflight::check(steps, solidcraft_engine::schema::ParamCheck::Off, &[])
     {
@@ -2799,8 +2981,8 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     // `report: true`: the design as it is before the first step, to set against what the batch
     // leaves (taken after the checkpoint, so a dry run's rollback covers nothing it changed).
     let before = report.then(|| crate::batch_report::Snapshot::take(b));
-    if fits_transport {
-        match b.call("engine.batch", params) {
+    if one_request {
+        match b.call_batch(params) {
             Ok(mut r) => {
                 if let Some(failed) = r.get_mut("failed")
                     && let (Some(command), Some(error)) = (failed.get("command").and_then(Value::as_str), failed.get("error").and_then(Value::as_str))
@@ -2819,6 +3001,13 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                     let message = if is_err { format!("batch stopped at step {done}/{total}") } else { format!("completed {done}/{total} steps") };
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
+                let mut reply = reply;
+                if delta && let Some(o) = reply.as_object_mut() {
+                    o.insert(
+                        "delta_note".into(),
+                        json!("no delta per step: a batch with application layout steps and a rollback runs as one request in the app"),
+                    );
+                }
                 return match dry_checkpoint {
                     // The app names the features its batch left failing (`failing`) itself.
                     Some(id) => finish_dry_run(b, id, reply, is_err, expect, before.as_ref(), None),
@@ -2832,29 +3021,25 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                 };
             }
             // A newer app may know about tab-switching commands this server cannot preflight.
-            Err(e) if rollback && e.starts_with("engine.batch unavailable:") && e.ends_with("switches to another design") => {
+            Err(crate::backend::BatchCallError::AppRefused(e) | crate::backend::BatchCallError::Transport(e))
+                if rollback && e.starts_with("engine.batch unavailable:") && e.ends_with("switches to another design") =>
+            {
                 forget_checkpoint(b, dry_checkpoint);
                 return BatchOutcome::err(Value::String(e));
             }
             // Older apps and the headless session, or the app wants the steps one by one.
-            Err(e) if e.starts_with("unknown method") || e.starts_with("engine.batch unavailable") => {}
-            Err(e) if solidcraft_engine::panels::commands::structured_error(&e).is_some() => {
-                forget_checkpoint(b, dry_checkpoint);
-                return BatchOutcome::err(Value::String(e));
-            }
-            // Never sent: no app to send it to. Refused unrun: every connection the app serves is
-            // taken (#10967). Or sent and still running (it was not cancelled): the `pending` tool
-            // gets its result.
-            Err(e) if e.starts_with(crate::backend::NOT_RUNNING) || e.starts_with(STILL_RUNNING) || e.contains(crate::backend::REFUSED_UNRUN) => {
-                return BatchOutcome::err(Value::String(e));
-            }
-            // The app said it ran nothing (the user declined the call), or the call was cancelled.
-            Err(e) if e.starts_with(solidcraft_control::NOT_RUN) || e.starts_with("cancelled:") || e.starts_with("stopped:") => {
-                forget_checkpoint(b, dry_checkpoint);
+            Err(crate::backend::BatchCallError::AppRefused(e) | crate::backend::BatchCallError::Transport(e))
+                if e.starts_with("unknown method") || e.starts_with("engine.batch unavailable") => {}
+            // Explicit refusal or error returned by the app (`{"ok": false, "error": ...}`):
+            // the app answered and did not lose the request.
+            Err(crate::backend::BatchCallError::AppRefused(e)) => {
+                if !e.starts_with(crate::backend::NOT_RUNNING) && !e.starts_with(STILL_RUNNING) && !e.contains(crate::backend::REFUSED_UNRUN) {
+                    forget_checkpoint(b, dry_checkpoint);
+                }
                 return BatchOutcome::err(Value::String(e));
             }
             // The app may have run it: sending the steps again would apply them twice.
-            Err(e) => {
+            Err(crate::backend::BatchCallError::Transport(e)) => {
                 let msg = if dry_run {
                     format!(
                         "the app did not answer engine.batch ({e}); the dry run may have run without rolling back: inspect the design before sending it again"
@@ -2904,6 +3089,8 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     // The kernel's share can only be measured where the commands run: in this process.
     let profile = profile && b.in_process();
     let total = steps.len() as f64;
+    // With `delta`, the design as the last step left it: the next step's "before".
+    let mut last: Option<crate::step_delta::Snapshot> = None;
     // With `coalesce_parameters`, each run of plain parameter edits as one edit (#5822); a run
     // whose combined edit is refused goes step by step.
     for run in solidcraft_engine::batch_params::plan(steps, coalesce) {
@@ -2914,14 +3101,26 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
                     let at = indices.first().copied().unwrap_or(results.len());
                     return cancel_batch(b, start, dry_checkpoint, rollback, timed, rows, clock.ms(), steps, results, at);
                 }
-                let (r, took) = timing::time(profile, || exec(b, "parameters.change", solidcraft_engine::batch_params::combined_params(&changes)));
+                let watch = step_deltas.then(|| step_before(b, &mut last));
+                let combined = solidcraft_engine::batch_params::combined_params(&changes);
+                let (r, took) = timing::time(profile, || exec(b, "parameters.change", combined.clone()));
                 match r {
                     Ok(v) => {
                         if timed {
                             rows.push(took.to_json(indices.first().copied().unwrap_or(0), "parameters.change"));
                         }
-                        let rows = solidcraft_engine::batch_params::step_results(steps, &indices, &v);
-                        results.extend(rows.into_iter().map(|v| if verbose { v } else { compact(v) }));
+                        let d = watch.map(|ms| step_after(b, &mut last, "parameters.change", &v, ms));
+                        let mut run: Vec<Value> = solidcraft_engine::batch_params::step_results(steps, &indices, &v)
+                            .into_iter()
+                            .map(|v| if verbose { v } else { compact(v) })
+                            .collect();
+                        if let Some((d, ms)) = d {
+                            let index = indices.last().copied();
+                            ctx.log_step(batch_row(index, "parameters.change", &combined, Ok(&d)));
+                            attach_delta(run.last_mut(), d);
+                            note_delta_ms(timed, &mut rows, ms);
+                        }
+                        results.extend(run);
                         let done = results.len();
                         ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: parameters.change", steps.len())));
                         continue;
@@ -2936,8 +3135,11 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
             }
             let Some(step) = steps.get(i) else { continue };
             let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str);
+            let switches = changes_design(step);
+            let watch = (step_deltas && !switches && command.is_some_and(crate::step_delta::applies_to)).then(|| step_before(b, &mut last));
+            let params = step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}));
             let (r, took) = timing::time(profile, || match command {
-                Some(id) => exec(b, id, step.get("params").cloned().filter(|p| !p.is_null()).unwrap_or(json!({}))),
+                Some(id) => exec(b, id, params.clone()),
                 None => Err("missing `command`".to_string()),
             });
             if timed {
@@ -2945,13 +3147,30 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
             }
             match r {
                 Ok(v) => {
-                    let v = narrow(i, v);
-                    results.push(if verbose { v } else { compact(v) });
+                    if watch.is_none() {
+                        // A step with no delta may still change the design (`edit.undo` keeps no
+                        // undo step), or switch to another one: the next delta reads it afresh.
+                        last = None;
+                    }
+                    let d = watch.map(|ms| step_after(b, &mut last, command.unwrap_or_default(), &v, ms));
+                    let mut v = narrow(i, v);
+                    if !verbose {
+                        v = compact(v);
+                    }
+                    if let Some((d, ms)) = d {
+                        ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Ok(&d)));
+                        attach_delta(Some(&mut v), d);
+                        note_delta_ms(timed, &mut rows, ms);
+                    }
+                    results.push(v);
                     let done = i + 1;
                     let label = command.unwrap_or("step");
                     ctx.report_progress(done as f64, Some(total), Some(&format!("step {done}/{}: {label}", steps.len())));
                 }
                 Err(e) => {
+                    if watch.is_some() {
+                        ctx.log_step(batch_row(Some(i), command.unwrap_or_default(), &params, Err(&e)));
+                    }
                     // A step still running in the app was not cancelled: the rollback first waits for
                     // it (the backend does), so a restored checkpoint takes it back too.
                     let running = e.starts_with(STILL_RUNNING);
@@ -3010,6 +3229,47 @@ fn batch_run(b: &mut dyn Backend, a: &Map<String, Value>, dry_run: bool, report:
     crate::batch_report::attach(b, before.as_ref(), &mut reply);
     start.finish(b);
     BatchOutcome::ok(reply)
+}
+
+/// Before a step that gets a delta: make sure the design as it is now has been read (the step
+/// before usually read it already). Returns the milliseconds that took.
+fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>) -> f64 {
+    let clock = timing::Clock::start();
+    if last.is_none() {
+        *last = Some(crate::step_delta::Snapshot::take(b));
+    }
+    clock.ms()
+}
+
+/// After a step that went through: its delta against `last`, which becomes the design as it is
+/// now; and the milliseconds the delta took, `ms_before` included.
+fn step_after(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>, command: &str, reply: &Value, ms_before: f64) -> (Value, f64) {
+    let clock = timing::Clock::start();
+    let after = crate::step_delta::Snapshot::take(b);
+    let d = last.as_ref().map_or(Value::Null, |before| crate::step_delta::between(command, before, &after, reply));
+    *last = Some(after);
+    (d, ms_before + clock.ms())
+}
+
+/// A `batch` step's row for the step log.
+fn batch_row<'a>(index: Option<usize>, command: &'a str, params: &'a Value, outcome: Result<&'a Value, &'a str>) -> crate::step_log::Row<'a> {
+    crate::step_log::Row { tool: "batch", index, command, params, outcome, expect: None, expectation: None }
+}
+
+/// Put `delta` on a step's result.
+fn attach_delta(result: Option<&mut Value>, d: Value) {
+    let Some(v) = result else { return };
+    if !v.is_object() {
+        *v = json!({"result": v.take()});
+    }
+    v["delta"] = d;
+}
+
+/// With `timings`, the delta's time on the step's row.
+fn note_delta_ms(timed: bool, rows: &mut [Value], ms: f64) {
+    if timed && let Some(row) = rows.last_mut().and_then(Value::as_object_mut) {
+        row.insert("delta_ms".into(), json!(timing::round_ms(ms)));
+    }
 }
 
 /// Abort a per-step `batch` cleanly when MCP `notifications/cancelled` arrives mid-batch,

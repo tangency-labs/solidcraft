@@ -12,11 +12,11 @@ use solidcraft_engine::Sel;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::{AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Construction, Continuity};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
 use solidcraft_panel_layout::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OP_LABELS, OPS, op_index};
+use crate::dialogs::{Kind, OPS, op_index};
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
     items, point_value as pt,
@@ -138,10 +138,15 @@ crate::dialog_descriptor::dialog_descriptors! {
                 axis: Option<Value>,
             },
             Sweep(crate::dialogs_sweep::SweepOpts),
+            /// The solid's proposed wall pairs, the limit and the options (#11439).
+            Midsurface(crate::dialogs_midsurface::MidOpts),
             /// `rail_fit`: how the guide rails reshape the sections (an index into the sweep dialog's
             /// rail fits).
             Loft {
                 rail_fit: usize,
+                /// How smoothly each end meets its section's extrusion or the face beside its
+                /// edges (#20545), [first, last].
+                continuity: [Continuity; 2],
             },
             /// `continuity`: each end's, [from, to]; `bulge`: how
             /// full each end leaves (0 is the plain bridge); `stitch`: sew the blend onto both bodies.
@@ -160,9 +165,11 @@ crate::dialog_descriptor::dialog_descriptors! {
                 curves: Vec<crate::boundary_curves::CurveSetting>,
             },
             /// `continuity`: how a patch on edges meets the faces
-            /// beside its loop).
+            /// beside its loop); `edges`: the edges of the loop that meet theirs with a continuity
+            /// of their own.
             Patch {
                 continuity: Continuity,
+                edges: Vec<PatchEdge>,
             },
             RefinedWeld,
             Unstitch,
@@ -200,6 +207,7 @@ impl Surf {
             Surf::Extrude { .. } => "SURFACE EXTRUDE",
             Surf::Revolve { .. } => "SURFACE REVOLVE",
             Surf::Sweep(_) => "SURFACE SWEEP",
+            Surf::Midsurface(_) => "MIDSURFACE",
             Surf::Loft { .. } => "SURFACE LOFT",
             Surf::Blend { .. } => "BLEND SURFACE",
             Surf::Boundary { .. } => "BOUNDARY SURFACE",
@@ -240,6 +248,17 @@ pub(crate) fn levels(allowed: &[Continuity]) -> Levels {
     Levels::new(order(allowed.first()), order(allowed.last()))
 }
 
+/// The levels the active kernel builds for `by` (`Construction::offered`), for the shared
+/// continuity picker, keeping `saved`: a saved level it does not build stays shown and kept, never
+/// lowered, as in [`continuity_row`].
+pub(crate) fn offered_keeping(by: Construction, saved: Option<usize>) -> Levels {
+    let offered = levels(&by.offered());
+    match saved {
+        Some(saved) if !offered.contains(saved) => Levels::new(offered.lowest().min(saved), offered.highest().max(saved)),
+        _ => offered,
+    }
+}
+
 /// The continuity picker's hover text in the user's language: a line per level, then `note`.
 pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
     levels.help(|id| solidcraft_ui_text::tr_by_id(id).to_string(), note)
@@ -248,10 +267,20 @@ pub(crate) fn continuity_help(levels: Levels, note: Option<&str>) -> String {
 /// The one control that chooses a continuity order, wherever one is chosen: the shared
 /// continuity picker (`solidcraft_panel_layout::continuity`, also `ui_kit::continuity`) over
 /// `allowed` (what the construction builds, `Construction::offered`). Its labels name the order
-/// and its code, "Curvature (G2)", and its hover text has a line per order; a value not in
-/// `allowed` shows the first. Tokens: `row, dropdown`.
+/// and its code, "Curvature (G2)", and its hover text has a line per order. A saved value not in
+/// `allowed` (one the active kernel does not build) stays shown and kept. Tokens: `row, dropdown`.
 pub(crate) fn continuity_row(host: &mut impl ToolBody, label: &str, id: &str, value: &mut Continuity, allowed: &[Continuity]) {
     continuity_row_noted(host, label, id, value, allowed, None)
+}
+
+/// A loft's two continuity rows, its first section's and its last's (#20545), over what the
+/// active kernel builds for a loft's ends (`Construction::LoftEnds`). A saved level outside them
+/// stays shown and kept ([`continuity_row`]). `id` prefixes the rows' ids.
+pub(crate) fn loft_continuity_rows(host: &mut impl ToolBody, id: &str, continuity: &mut [Continuity; 2]) {
+    let [first, last] = continuity;
+    let offered = Construction::LoftEnds.offered();
+    continuity_row(host, "Start continuity", &format!("{id}_cont0"), first, &offered);
+    continuity_row(host, "End continuity", &format!("{id}_cont1"), last, &offered);
 }
 
 /// [`continuity_row`] with a feature's own line under the orders' hover lines (what a patch does
@@ -264,13 +293,37 @@ pub(crate) fn continuity_row_noted(
     allowed: &[Continuity],
     note: Option<&str>,
 ) {
-    let mut level = value.order();
     let levels = levels(allowed);
     let help = continuity_help(levels, note);
-    continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
-    if let Some(chosen) = Continuity::from_order(level) {
+    let saved = value.order();
+    if levels.contains(saved) {
+        let mut level = saved;
+        continuity::field(id, label, &mut level, levels, &help, |field| render(host, [field]));
+        if let Some(chosen) = Continuity::from_order(level) {
+            *value = chosen;
+        }
+        return;
+    }
+    // A saved level the active kernel does not offer stays shown and kept, never lowered: the
+    // router hands it to solidcore (counted) or refuses it, naming the kernel.
+    let mut options: Vec<usize> = levels.iter().collect();
+    options.push(saved);
+    options.sort_unstable();
+    let labels: Vec<&str> = options.iter().map(|level| continuity::label(*level)).collect();
+    let mut index = options.iter().position(|level| *level == saved).unwrap_or_default();
+    render(host, [Field::choice(id, label, &mut index, &labels).with_help(&help)]);
+    if let Some(chosen) = options.get(index).copied().and_then(Continuity::from_order) {
         *value = chosen;
     }
+}
+
+/// A patch edge with a continuity of its own, kept on its pick: the body and the point it was
+/// picked at, which is also where the command finds the edge (`{edge, g}`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PatchEdge {
+    pub body: String,
+    pub point: Vec3,
+    pub g: Continuity,
 }
 
 /// What each dialog's continuity rows offer: the orders its construction builds, from the
@@ -285,14 +338,65 @@ fn patch_corner_note() -> String {
     tr!("ui.patch_continuity_corner_tip").to_string()
 }
 
+/// Whether `e` is the continuity of pick `x`.
+fn patch_edge_holds(e: &PatchEdge, x: &Sel) -> bool {
+    matches!(x, Sel::Edge { body, point, .. } if *body == e.body && *point == e.point)
+}
+
+/// A patch on a loop of edges: under the Continuity row, a row per edge, named as the list of
+/// picks names it, with the same picker. An edge follows the Continuity row until its own row is
+/// set to another level; setting it back to the row's level makes it follow again. Shown folded,
+/// as most patches meet every edge alike.
+fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<PatchEdge>, picks: &[Sel]) {
+    let edges: Vec<(&String, usize, Vec3)> =
+        picks.iter().filter_map(|x| if let Sel::Edge { body, index, point } = x { Some((body, *index, *point)) } else { None }).collect();
+    // What is not on a picked edge goes, so a row never stands for an edge that is not there.
+    own.retain(|e| picks.iter().any(|x| patch_edge_holds(e, x)));
+    // Only a loop of edges takes a continuity per edge.
+    if edges.len() < 2 || edges.len() != picks.len() {
+        return;
+    }
+    let orders = patch_orders();
+    let levels = levels(&orders);
+    let help = continuity_help(levels, None);
+    let rows: Vec<(String, String)> =
+        edges.iter().enumerate().map(|(n, (body, index, _))| (format!("pa_cont_edge_{n}"), format!("{body} · edge {index}"))).collect();
+    let before: Vec<usize> = edges
+        .iter()
+        .map(|(body, _, point)| {
+            let g = own.iter().find(|e| e.body == **body && e.point == *point).map_or(all, |e| e.g);
+            levels.index(g.order())
+        })
+        .collect();
+    let mut chosen = before.clone();
+    let children: Vec<Field> =
+        rows.iter().zip(chosen.iter_mut()).map(|((id, label), index)| Field::choice(id, label, index, levels.labels()).with_help(&help)).collect();
+    render(host, [Field::section("pa_edges", "ui.patch_edge_continuity", false, children)]);
+    for ((body, _, point), (now, was)) in edges.iter().zip(chosen.iter().zip(&before)) {
+        if now == was {
+            continue;
+        }
+        let Some(g) = Continuity::from_order(levels.at(*now)) else { continue };
+        own.retain(|e| !(e.body == **body && e.point == *point));
+        if g != all {
+            own.push(PatchEdge { body: (*body).clone(), point: *point, g });
+        }
+    }
+}
+
 fn blend_orders() -> Vec<Continuity> {
     Construction::Bridge.offered()
 }
 
-/// A boundary's one row serves its loop patch (a bridge) and its curve network alike: the orders
-/// a network builds, the fewer of the two.
+/// What a boundary's Continuity row offers for its curve network.
 pub(crate) fn boundary_orders() -> Vec<Continuity> {
     Construction::Network.offered()
+}
+
+/// What a boundary's Continuity row offers: the loop patch is a bridge and builds up to
+/// Curvature change (G3), a curve network up to Curvature (G2).
+fn boundary_form_orders(looped: bool) -> Vec<Continuity> {
+    if looped { Construction::Bridge.offered() } else { boundary_orders() }
 }
 
 /// What Surface Fillet and Surface Chamfer leave of the two surfaces: both cut back and sewn,
@@ -348,8 +452,11 @@ const EXTENTS: [&str; 2] = ["Distance", "To Object"];
 const EXTEND_MODES: [&str; 4] = ["natural", "tangent", "curvature", "law"];
 const EXTEND_LAW: usize = 3;
 
-/// The levels an extension builds beside Natural: Tangent (G1) and Curvature (G2).
-const EXTEND_LEVELS: Levels = Levels::new(1, 2);
+/// The levels an extension offers beside Natural, as the active kernel builds them
+/// (`Construction::Extend`): Tangent (G1) and Curvature (G2) in solidcore. `saved` stays shown.
+fn extend_levels(saved: Option<usize>) -> Levels {
+    offered_keeping(Construction::Extend, saved)
+}
 
 /// A stored extension's mode as an index into [`EXTEND_MODES`].
 fn extend_mode_index(mode: solidcraft_engine::doc::ExtendMode) -> usize {
@@ -414,6 +521,7 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
         Surf::Boundary { .. } => {
             vec![SelInput::new("Curves", CURVES | EDGES, true).chains(), SelInput::new("Cross curves", CURVES | EDGES, true).chains()]
         }
+        Surf::Midsurface(_) => crate::dialogs_midsurface::inputs(),
         Surf::Patch { .. } => {
             vec![
                 SelInput::new("Boundary", PROFILES | CURVES | EDGES, true).chains(),
@@ -461,10 +569,11 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         },
         "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
-        "surface.loft" => Surf::Loft { rail_fit: 0 },
+        "surface.loft" => Surf::Loft { rail_fit: 0, continuity: [Continuity::G0; 2] },
+        "surface.midsurface" => Surf::Midsurface(crate::dialogs_midsurface::MidOpts::default()),
         "surface.blend" => Surf::Blend { continuity: [Continuity::G1; 2], bulge: [0.0, 0.0], stitch: false },
         "surface.boundary" => Surf::Boundary { continuity: Continuity::G1, join: false, curves: Vec::new() },
-        "surface.patch" => Surf::Patch { continuity: Continuity::G0 },
+        "surface.patch" => Surf::Patch { continuity: Continuity::G0, edges: Vec::new() },
         "form.refined_weld" => Surf::RefinedWeld,
         "surface.unstitch" => Surf::Unstitch,
         "surface.reverse_normal" => Surf::ReverseNormal,
@@ -545,7 +654,10 @@ pub(crate) fn rows(
             let mut dir = usize::from(*symmetric);
             render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
             *symmetric = dir == 1;
-            enter |= render(host, [Field::choice("th_op", "Operation", operation, &OP_LABELS).reveals(&[crate::dialogs::targets::TARGETS])]);
+            enter |= render(
+                host,
+                [Field::choice("th_op", "Operation", operation, &crate::dialogs_new_component::LABELS).reveals(&[crate::dialogs::targets::TARGETS])],
+            );
         }
         Surf::Extend { distance, to_object, mode } => {
             let mut extent = usize::from(*to_object);
@@ -560,10 +672,9 @@ pub(crate) fn rows(
             if *mode != EXTEND_LAW {
                 let mut level = (*mode > 0).then_some(*mode);
                 // Natural's own hover line first, then a line per level.
-                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(EXTEND_LEVELS, None));
-                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, EXTEND_LEVELS, &help, |field| {
-                    render(host, [field])
-                });
+                let levels = extend_levels(level);
+                let help = format!("{}\n{}", tr!("ui.extend_natural_tip"), continuity_help(levels, None));
+                continuity::field_with_own("sx_cont", "Continuity", "ui.extend_natural", &mut level, levels, &help, |field| render(host, [field]));
                 *mode = level.unwrap_or(0);
             }
         }
@@ -658,8 +769,9 @@ pub(crate) fn rows(
                 )],
             );
         }
-        Surf::Patch { continuity } => {
+        Surf::Patch { continuity, edges } => {
             continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
+            patch_edge_rows(host, *continuity, edges, items(inputs, 0));
         }
         Surf::Blend { continuity, bulge, stitch } => {
             let [from, to] = continuity;
@@ -676,7 +788,15 @@ pub(crate) fn rows(
             // Patch keeps an edge's own continuity beside its one for all. Choosing this row's
             // value for such a curve in the list makes it follow this row again
             // (`boundary_curves::chosen`).
-            continuity_row(host, "Continuity", "bo_cont", continuity, &boundary_orders());
+            // The row offers what the picks' form builds: a loop of sketch curves up to G3, a
+            // network up to G2. A level the form does not build comes down to its highest.
+            let orders = boundary_form_orders(boundary_loop_shape(*join, inputs));
+            if let Some(top) = orders.last()
+                && continuity.order() > top.order()
+            {
+                *continuity = *top;
+            }
+            continuity_row(host, "Continuity", "bo_cont", continuity, &orders);
             let mut op = usize::from(*join);
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
@@ -693,8 +813,13 @@ pub(crate) fn rows(
             );
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
-        Surf::Loft { rail_fit } => crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit),
+        Surf::Loft { rail_fit, continuity } => {
+            crate::dialogs_sweep::rail_fit_row(host, "sl", rail_fit);
+            loft_continuity_rows(host, "sl", continuity);
+        }
         Surf::SplitFace | Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
+        // Its rows ask the engine for the proposal: drawn by the dense dialog, which holds the app.
+        Surf::Midsurface(_) => {}
     }
     enter
 }
@@ -784,7 +909,7 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
 /// face as {body, point} (its surface extended).
 fn tool(app: &SolveApp, sel: Option<&Sel>) -> Result<(&'static str, Value), String> {
     match sel {
-        Some(Sel::Plane { name }) => Ok(("plane", json!(name))),
+        Some(Sel::Plane { name, feature }) => Ok(("plane", json!(Sel::pick_key(name, *feature)))),
         Some(Sel::Face { body, index, point }) => match crate::dialogs::planar_face(&app.session, body, *index) {
             Some((_, n)) => Ok(("plane", json!({"origin": pt(*point), "normal": pt(n)}))),
             None => Ok(("tool", json!({"body": body, "point": pt(*point)}))),
@@ -915,9 +1040,14 @@ pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<V
 /// The sketch of a boundary's loop patch: two to four sketch curves of one sketch in Curves and
 /// nothing across. None: the picks make a curve network.
 pub(crate) fn boundary_loop(s: &solidcraft_engine::Session, join: bool, inputs: &[SelInput]) -> Option<u64> {
+    boundary_loop_shape(join, inputs).then(|| crate::dialogs::picks_sketch_in(s, items(inputs, 0), None)).flatten()
+}
+
+/// Whether the picks have the loop patch's shape: two to four sketch curves, nothing across and
+/// no Join ([`boundary_loop`] also needs them in one sketch).
+fn boundary_loop_shape(join: bool, inputs: &[SelInput]) -> bool {
     let (picks, across) = (items(inputs, 0), items(inputs, 1));
-    let looped = across.is_empty() && !join && picks.curve_ids().len() == picks.len() && (2..=4).contains(&picks.len());
-    looped.then(|| crate::dialogs::picks_sketch_in(s, picks, None)).flatten()
+    across.is_empty() && !join && picks.curve_ids().len() == picks.len() && (2..=4).contains(&picks.len())
 }
 
 /// The command a surface dialog makes.
@@ -954,7 +1084,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // it can name a different line than the one the pick highlights (#7452, #3726).
             let profile_sketch = p.get("sketch").and_then(Value::as_u64);
             p["axis"] = match items(inputs, 1).first() {
-                Some(Sel::Axis { name }) => json!(name),
+                Some(Sel::Axis { name, feature }) => json!(Sel::pick_key(name, *feature)),
                 Some(curve @ Sel::SketchCurve { .. }) => crate::dialogs::sketch_curve_axis(app, curve, profile_sketch)?,
                 Some(x) => crate::dialogs::axis_param(app, x)?,
                 None => axis.clone().ok_or("select an axis")?,
@@ -983,7 +1113,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::params(app, opts, items(inputs, 2).first(), &[items(inputs, 3), items(inputs, 4)], &mut p)?;
             ("surface.sweep", p)
         }
-        Surf::Loft { rail_fit } => {
+        Surf::Loft { rail_fit, continuity } => {
             need(0, "the sections")?;
             // Each picked profile is a section, and so is each chain of picked curves (those of
             // one sketch that meet end to end), in the order of their first pick: two sections
@@ -1022,6 +1152,8 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             // Connectors and end leaves set with the canvas handles (#16528).
             crate::loft_handles::shape_params(extra, count, &mut p);
+            // Each end's continuity, as the dialog shows it (#20545).
+            p["continuity"] = json!(continuity.map(Continuity::as_str));
             ("surface.loft", p)
         }
         Surf::Blend { continuity, bulge, stitch } => {
@@ -1098,7 +1230,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 }
             }
         }
-        Surf::Patch { continuity } => {
+        Surf::Patch { continuity, edges: own } => {
             need(0, "a boundary (sketch profiles, a loop of 3D curves or a loop of edges)")?;
             let picks = items(inputs, 0);
             let profiles: Vec<(u64, usize)> = picks.profiles();
@@ -1111,7 +1243,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 let edges: Vec<Value> = picks.edge_points().into_iter().map(pt).collect();
                 let body = picks.iter().find_map(|x| if let Sel::Edge { body, .. } = x { Some(body.clone()) } else { None });
                 let mut p = json!({"edges": edges, "body": body});
-                if *continuity != Continuity::G0 {
+                // The edges with a continuity of their own go as `{all, edges}`, the rest as one word.
+                let own: Vec<Value> = own
+                    .iter()
+                    .filter(|e| picks.iter().any(|x| patch_edge_holds(e, x)))
+                    .map(|e| json!({"edge": pt(e.point), "g": e.g.as_str()}))
+                    .collect();
+                if !own.is_empty() {
+                    p["continuity"] = json!({"all": continuity.as_str(), "edges": own});
+                } else if *continuity != Continuity::G0 {
                     p["continuity"] = json!(continuity.as_str());
                 }
                 let points: Vec<Value> = items(inputs, 1)
@@ -1156,7 +1296,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // A picked direction, else the one the feature was made with (Edit Feature).
             let kept = extra.get("direction").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let dir = match items(inputs, 2).first() {
-                Some(x) => Some(crate::dialogs::axis_of(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
+                Some(x) => Some(crate::dialogs::picked_axis(app, x).ok_or("the direction must be an axis, a sketch line or a straight edge")?.1),
                 None => kept,
             };
             match (mode, dir) {
@@ -1268,7 +1408,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             // goes with Distance, and a null is one Distance dropped.
             let kept = extra.get("up_to").is_some_and(|v| !v.is_null() && v != "bounds");
             match (*to_object, picked) {
-                (true, Some(Sel::Plane { name })) => p["up_to"] = json!(name),
+                (true, Some(Sel::Plane { name, feature })) => p["up_to"] = json!(Sel::pick_key(name, *feature)),
                 (true, Some(Sel::Face { body, point, .. })) => p["up_to"] = json!({"body": body, "point": pt(*point)}),
                 (true, Some(Sel::Body { name })) => p["up_to"] = json!({"body": name}),
                 (true, None) if kept => {}
@@ -1369,6 +1509,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.untrim", p)
         }
+        Surf::Midsurface(o) => crate::dialogs_midsurface::command(o, inputs)?,
         Surf::SplitFace => {
             need(0, "the faces to split")?;
             need(1, "the splitting tool")?;
@@ -1395,7 +1536,10 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
     k.fill_simple_params(&mut p);
     if let Value::Object(m) = &mut p {
         // A ruled surface's kept direction is used above, or dropped with its mode.
-        for (k, v) in extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction")) {
+        // The Component name goes with New Component only (`dialogs_new_component::apply`).
+        for (k, v) in
+            extra.iter().filter(|(k, _)| !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME)
+        {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
     }
@@ -1418,13 +1562,19 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
     // Stored values the dialog shows no box for, sent back unchanged on OK.
     let mut kept = Map::new();
     let (k, fill): (Surf, Vec<Vec<Sel>>) = match kind {
+        FeatureKind::SurfaceMidsurface { .. } => {
+            // The thinnest wall has no box: the options keep it, for Find Pairs and for OK.
+            let (o, ins) = crate::dialogs_midsurface::for_feature(kind)?;
+            return Some((Kind::Surface(Surf::Midsurface(o)), ins, kept));
+        }
         FeatureKind::SurfaceRevolve { sketch, profiles, curves, axis, angle, angle2, symmetric, .. } => {
             let (pick, stored) = match axis {
-                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase() }), None),
-                AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase() }), None),
+                AxisRef::World { axis } => (Some(Sel::Axis { name: axis.to_ascii_uppercase(), feature: None }), None),
+                AxisRef::SketchAxis { axis } => (Some(Sel::Axis { name: axis.to_ascii_lowercase(), feature: None }), None),
                 AxisRef::SketchLine { curve, sketch: Some(owner) } => (Some(crate::selection::curve_pick(curve, *owner, s.active_sketch)), None),
                 AxisRef::SketchLine { curve, sketch: None } => (Some(crate::selection::curve_pick(curve, sketch.0, s.active_sketch)), None),
-                AxisRef::Construction { name } => (Some(Sel::Axis { name: name.to_string() }), None),
+                // By its id, under the name it has now (#28953).
+                AxisRef::Construction { feature } => (s.doc.feature(feature.0).map(solidcraft_engine::browser_find::construction_sel), None),
                 AxisRef::Line { origin, dir } => (None, Some(crate::dialogs::line_axis_value(s, frame, origin, dir.0))),
                 // An edge or face that is gone stays the reference until another is picked.
                 AxisRef::Model { geo } => match crate::dialogs::model_axis_sel(s, geo) {
@@ -1500,9 +1650,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
         }
         FeatureKind::SurfaceBoundary { sketch, curves, orders, crown, samples, .. } => {
             let first = orders.first().copied().unwrap_or(Continuity::G1);
-            let offered = boundary_orders().contains(&first);
+            let offered = boundary_form_orders(true).contains(&first);
             // What the dialog does not show is kept as it was: a crown, the stations, and orders
-            // that differ from side to side or that the list does not offer (G3).
+            // that differ from side to side or that the loop patch does not build.
             let mut extra = Map::new();
             if *crown != 0.0 {
                 extra.insert("crown".into(), json!(crown));
@@ -1549,11 +1699,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
         FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
-            // What the dialog does not show is kept as it was: each end's continuity and crown,
-            // and the connectors and end leaves the canvas handles edit (#16528).
-            if *continuity != [Continuity::G0, Continuity::G0] {
-                kept.insert("continuity".into(), json!(continuity.map(Continuity::as_str)));
-            }
+            // What the dialog does not show is kept as it was: each end's crown, and the
+            // connectors and end leaves the canvas handles edit (#16528). Each end's continuity
+            // is the dialog's own (#20545).
             if *crown != [0.0, 0.0] {
                 kept.insert("crown".into(), json!(crown));
             }
@@ -1569,9 +1717,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 })
                 .collect();
             let fill = std::iter::once(picked).chain(crate::dialogs_sweep::rail_sels(rails, s.active_sketch)).collect();
-            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit) }, fill)
+            (Surf::Loft { rail_fit: crate::dialogs_sweep::rail_fit_index(*rail_fit), continuity: *continuity }, fill)
         }
-        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next } => {
+        FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);
             let direction = match extent.direction {
                 Direction::Positive => 0,
@@ -1629,30 +1777,45 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                     }
                 }
             }
-            // What the dialog does not show is kept as it was: the crown, edges with a
-            // continuity of their own, and points that are not on a face any more.
+            // An edge with a continuity of its own comes back on the pick it was made from. What
+            // the dialog does not show is kept as it was: the crown, an edge continuity whose
+            // edge is not among the picks any more, and points that are not on a face any more.
             let through: Vec<Sel> = points.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect();
             let mut extra = Map::new();
             if *crown != 0.0 {
                 extra.insert("crown".into(), json!(crown));
             }
-            if !continuity.edges.is_empty() {
+            let mut own = Vec::new();
+            let mut lost = false;
+            for e in &continuity.edges {
+                let picked = sels.iter().find_map(|x| match x {
+                    Sel::Edge { body, point, .. } if *point == e.edge.0 => Some(body),
+                    _ => None,
+                });
+                match picked {
+                    Some(body) => own.push(PatchEdge { body: body.clone(), point: e.edge.0, g: e.g }),
+                    None => lost = true,
+                }
+            }
+            if lost {
                 extra.insert("continuity".into(), serde_json::to_value(continuity).unwrap_or(Value::Null));
+                own.clear();
             }
             if through.len() != points.len() {
                 extra.insert("points".into(), json!(points.iter().map(|p| pt(p.0)).collect::<Vec<_>>()));
             }
-            let k = Surf::Patch { continuity: continuity.all };
+            let k = Surf::Patch { continuity: continuity.all, edges: own };
             let mut ins = inputs(&k);
             for (input, picks) in ins.iter_mut().zip([sels, through]) {
                 input.items = picks;
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceOffset { faces, .. } => {
-            (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect()])
+        FeatureKind::SurfaceOffset { faces, body, .. } => {
+            let on = body.as_ref().map(|b| b.as_ref());
+            (Surf::simple_restore(kind)?, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect()])
         }
-        FeatureKind::SurfaceRuled { edges, distance, mode, angle, direction, flip, corners, face, .. } => {
+        FeatureKind::SurfaceRuled { body, edges, distance, mode, angle, direction, flip, corners, face, .. } => {
             let k = Surf::Ruled {
                 distance: distance.to_string(),
                 mode: match mode {
@@ -1666,7 +1829,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 round: *corners == RuledCorners::Round,
             };
             let mut ins = inputs(&k);
-            let fill = [edges.iter().filter_map(edge).collect(), face.and_then(|p| crate::dialogs::face_sel(s, p.0)).into_iter().collect()];
+            let fill = [
+                edges.iter().filter_map(edge).collect(),
+                face.and_then(|p| crate::dialogs::saved_face_sel(s, Some(body.as_ref()), p.0)).into_iter().collect(),
+            ];
             for (inp, items) in ins.iter_mut().zip(fill) {
                 inp.items = items;
             }
@@ -1726,7 +1892,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             let sels: Vec<Sel> = if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
             } else {
-                faces.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect()
+                faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, Some(body.as_ref()), p.0)).collect()
             };
             (if matches!(kind, FeatureKind::Unstitch { .. }) { Surf::Unstitch } else { Surf::ReverseNormal }, vec![sels])
         }
@@ -1846,10 +2012,10 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
             };
             (
                 Surf::Untrim { holes: index, outer: *outer, in_place: *in_place },
-                vec![crate::dialogs::face_sel(s, face.point.0).into_iter().collect(), picked],
+                vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }
-        FeatureKind::SplitFace { faces, plane, tool, sketch, loops, .. } => {
+        FeatureKind::SplitFace { faces, body, plane, tool, sketch, loops, .. } => {
             // The splitting tool: a plane, a face, or the sketch whose curves divide the face
             // (#17555). A sketch that is gone keeps its place in the kept values, as before.
             let tool_pick = sketch.and_then(|sketch| sketch_tool(app, sketch.0));
@@ -1864,7 +2030,8 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat) -> Option<(K
                 Some(sel) => vec![sel],
                 None => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
             };
-            (Surf::SplitFace, vec![faces.iter().filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect(), tool_items])
+            let on = body.as_ref().map(|b| b.as_ref());
+            (Surf::SplitFace, vec![faces.iter().filter_map(|p| crate::dialogs::saved_face_sel(s, on, p.0)).collect(), tool_items])
         }
         _ => return None,
     };
@@ -1935,6 +2102,41 @@ mod tests {
     /// their construction builds. Every level reads as its friendly name with its code after it
     /// ("Curvature (G2)", owner's decision of 2026-12-06) in each complete catalogue and the RTL
     /// ones, its hover line names the code, and the kit's word for it is the kernel's.
+    /// A saved level the construction does not offer (one another kernel left out, or that a
+    /// design kept) stays shown in the row and kept, never lowered to the lowest offered: Match
+    /// offers G1 to G3, and a G4 stays G4 until another level is chosen.
+    #[test]
+    fn a_saved_level_that_is_not_offered_stays_shown_and_kept() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.start", json!({"command": "surface.match"}));
+        h.frames(3);
+        if let Some(crate::dialogs::Dialog { kind: Kind::Surface(Surf::Match { order }), .. }) = h.app.dialog.as_mut() {
+            *order = Continuity::G4;
+        }
+        h.frames(3);
+        assert!(h.widget("Smooth curvature change (G4)").is_some(), "the saved level shows");
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G4 })), "and is kept");
+        h.step(&json!({"click": {"handle": "dialog:Continuity"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:Continuity:Curvature (G2)"}})).unwrap();
+        h.frames(2);
+        assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Match { order: Continuity::G2 })), "an offered level is chosen");
+    }
+
+    /// A row that asks the kernel for its levels keeps a saved level outside them shown: Match
+    /// builds G1 to G3, and a saved G4 widens the run to it; nothing saved, or a level inside,
+    /// leaves the kernel's run.
+    #[test]
+    fn offered_levels_keep_a_saved_level_shown() {
+        assert_eq!(offered_keeping(Construction::Match, None), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(2)), Levels::new(1, 3));
+        assert_eq!(offered_keeping(Construction::Match, Some(4)), Levels::new(1, 4));
+        assert_eq!(offered_keeping(Construction::Extend, None), Levels::new(1, 2), "Tangent and Curvature beside Natural");
+        assert_eq!(offered_keeping(Construction::LoftEnds, None), Levels::new(0, 3), "a loft's ends, Position to Curvature change");
+        assert_eq!(offered_keeping(Construction::LoftEnds, Some(4)), Levels::new(0, 4));
+    }
+
     #[test]
     fn continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();

@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, profiles, sketch_id};
+use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -63,13 +63,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_stitch")
         .contract(&STITCH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); name?, body_name?"),
+        .params("bodies: [names] (surfaces sewn into the first; a solid when they close); tolerance?: expr (default: tight); allow_open?: bool (default false; suppress the open-boundary warning for an intentionally open sheet); name?, body_name?"),
     CommandSpec::new("surface.thicken", "Thicken", crate::checked!("surface.thicken", thicken)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect; targets?"),
+        .params("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?"),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -87,25 +87,25 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_extrude")
         .contract(&SURFACE_EXTRUDE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); name?, body_name? (a surface body: walls only, no caps)"),
+        .params("sketch?: id|name; curves?: [curve ids] (open or closed chains of curves meeting end to end) and/or profiles? (their boundaries; the default when no curves are given); distance: expr (unless `to` or `to_next`); to?: [x,y,z] (To Object: end at the face, vertex or point there; a curved or slanted face trims the walls where they meet its surface); to_offset?: expr (how far past `to`; a flat face square to the extrusion or a point only); to_next?: bool (To Next: each wall runs on, one way as `direction` says, until it first meets a solid or surface body, its faces as they are; a wall that meets none, or runs on past the side of a body covering only part of it, is refused); direction?: positive|negative|symmetric (symmetric: distance is the total, split evenly around the start plane, as solid.extrude); convention?: total_distance|legacy_per_side (as solid.extrude; default total_distance; legacy_per_side: the distance on each side, as older symmetric surface extrudes keep); distance2?: expr; start_offset?: expr; taper?: expr (angle the walls lean by, the profile being the section at the start; positive: outward, so the far end is larger; closed profiles and closed loops of curves only, a profile's holes leaning the other way, as on solid.extrude's solid, whose side walls these are; one side only, not with `to` or `to_next`); corner?: preserve_curvature|tangent|round (how the taper closes a sharp corner, as solid.extrude); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as solid.extrude's walls are; false: a wall per span, as surface extrudes saved before it keep); name?, body_name? (a surface body: walls only, no caps)"),
     CommandSpec::new("surface.revolve", "Surface Revolve", crate::checked!("surface.revolve", surface_revolve)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_revolve")
         .contract(&SURFACE_REVOLVE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep); name?, body_name? (a surface body, no caps)"),
+        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are; false: a wall per span, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep); name?, body_name? (a surface body, no caps)"),
     CommandSpec::new("surface.sweep", "Surface Sweep", crate::checked!("surface.sweep", surface_sweep)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_sweep")
         .contract(&SURFACE_SWEEP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); name?, body_name? (a surface body, no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); path_sketch: sketch; path: [curve ids in order] (a path with corners, or 3D curves, gives ruled walls mitred at the corners); path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves); orientation?, twist?, scale?, rails?, rail_fit? (as solid.sweep); name?, body_name? (a surface body, no caps); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are, not with twist, scale, rails or an orientation direction; false: a wall per span, as surface sweeps saved before it keep); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.loft", "Surface Loft", crate::checked!("surface.loft", surface_loft)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_loft")
         .contract(&SURFACE_LOFT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
+        .params("sections: [{sketch, curves?: [curve ids], profiles?} | {body, edges: [[x,y,z]]}] (2…50 in order; each one chain: a profile without holes, or curves meeting end to end, planar or of a 3D sketch; all open or all closed (all open with a 3D sketch curve); a body edge chain takes the face the chain bounds as the surface the end repeats); continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how much of the surface at the first and last section the loft repeats — the tangent plane, the curvature, or how that curvature changes); crown?: [number, number] (default 0: how full each end leaves, -0.9 flattest to 3 fullest); rails?, rail_fit? (as solid.loft; sketch sections, both ends g0); connectors?, leave? (as solid.loft; planar sketch sections, both ends g0; on open sections each connector also splits the sections into strips that pair); faced?: bool (default true: through planar sketch sections, the walls face out of the region closed sections bound, as solid.loft's faces do, and an open section's direction crossed with its sketch normal, as surface.extrude's; false: each wall along its skinned surface's normal, as surface lofts saved before it keep); sampled_ends?: bool (default false: ends above g0 through planar sketch sections leave square to their sections' planes, meeting the straight extrusion of the section with the continuity asked, exactly, as solid.loft's; true: towards the next section's centre, sampled, as surface lofts saved before it keep); name?, body_name? (a surface body: ruled between two sections, smooth through three or more; no caps); stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.offset", "Offset Surface", crate::checked!("surface.offset", offset)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_offset")
@@ -114,13 +114,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far a fitted face may stray, default 0.01 mm). Planes and cylinders move exactly; other faces are fitted. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)"),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
-        .icon("surface_offset")
+        .icon("surface_midsurface")
         .contract(&MIDSURFACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("body; max_thickness?: expr (default: the analysis's suggestion); min_thickness?: expr (default 0); min_aspect?: number (default 5: walls whose span is less than this many times their thickness need a decision; lower flags fewer, higher more); pairs?: [[[x,y,z], [x,y,z]]] (a point on each face of each pair to build, as surface.midsurface_analyze lists them; default: the pairs it is sure of); exclude?: [[x,y,z]] (points on faces whose pairs are left out); include_review_pairs?: bool (default false); carry_holes?: bool (default true: holes through both faces stay holes); suppress_holes_below?: expr (default 0: holes no wider are filled); keep_original?: bool (default true); stitch?: bool (default true: one surface body sewn where sheets meet, edges where three meet left open, a solid where the sheets close, as surface.stitch's; false: a body per sheet, and per piece of a sheet a joint cut in pieces across a carried hole); name?, body_name?. The surface halfway between each pair of faces that face each other across material (flat walls, drafted walls up to 10 degrees on the plane bisecting their faces, and round walls), joined where walls meet. The feature stores the pairs chosen (a round pair not built yet among them); the reply's warning lists what is not covered"),
     CommandSpec::new("surface.midsurface_analyze", "Midsurface Analysis", crate::checked!("surface.midsurface_analyze", midsurface_analyze))
         .noundo().read_only()
-        .icon("surface_offset")
+        .icon("surface_midsurface")
         .contract(&MIDSURFACE_ANALYZE_CONTRACT)
         .output(output_schema_for::<MidsurfaceAnalysis>)
         .params("body; max_thickness?: expr (default: the suggestion from a first look); min_thickness?: expr (default 0); min_aspect?: number (default 5). Read-only: the proposed pairs (faces, points, thickness, thinnest, thickest, draft in degrees, area, coverage, aspect, confidence high|review, notes), the faces in no pair with their reasons (a rim of a wall is accounted for), the wall thicknesses found with a suggested max_thickness each, and what building the confident pairs leaves out"),
@@ -165,13 +165,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). The two must meet along one seam: more than one seam is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
+        .params("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, in seam order; rounds that run into each other, as a closed seam's halves, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face (a surface cut into several pieces is refused with first or none, and with a solid under any trim). Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit"),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
         .contract(&SURFACE_CHAMFER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, +Z, whichever of a and b it is; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). The two must meet along one seam: more than one seam is refused. One undo step; nothing is made if they don't meet, or the bevel does not fit"),
+        .params("a, b: {body, point} (two bodies, in either order, a point [x,y,z] mm on each face: each a surface body of one face, or one of them a solid body, whose face at the point the bevel runs on, as surface.fillet; not both solids; the points pick the side of the other surface or face that is kept; a point the bevel would cut away is refused); distance: expr (length > 0; alone: how far back along each surface the bevel reaches; with distance2 or angle: along the reference surface); distance2?: expr (length > 0: how far back along the other surface, not the reference) or angle?: expr (strictly between 0 and 180 deg: the angle the bevel makes with the reference surface), not both; flip?: bool (default false: the reference surface is the face whose normal at the middle of the seam points most upward, +Z, whichever of a and b it is, chosen at each seam on its own where there are several, so it may be a at one and b at another; true: the one pointing most downward, -Z; no effect with distance alone); trim?: both|first|none (as surface.fillet: both: each surface is cut back and sewn to the bevel, one body under a's name; first: only a, whatever flip says; none: the bevel alone as a new surface body; with a solid, both and first alike cut back only the surface, and the solid is never changed); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own bevel under the same trim (none: one new body per bevel, as surface.fillet); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each kept piece must be one face, as surface.fillet. One undo step; nothing is made if they don't meet, or the bevel does not fit"),
 ];
 
 fn patch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -209,8 +209,11 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let sketch = feature_sketch(s, p, cmd)?;
         // With only 3D loops asked for, the sketch's own-plane profiles stay untouched.
-        let profiles =
-            if !profiles_3d.is_empty() && p.get("profiles").is_none() { ProfileSel::Indices { indices: Vec::new() } } else { profiles(p, cmd)? };
+        let profiles = if !profiles_3d.is_empty() && p.get("profiles").is_none() {
+            ProfileSel::Indices { indices: Vec::new() }
+        } else {
+            super::feature_sketch_profiles(s, p, sketch, cmd)?
+        };
         let kind = FeatureKind::Patch {
             sketch: Some(SketchId(sketch)),
             profiles,
@@ -282,8 +285,8 @@ fn patch_continuity(p: &Value, cmd: &str) -> Result<PatchContinuity> {
             Ok(PatchContinuity { all, edges })
         }
         Some(_) => {
-            let (lowest, highest) = Construction::Patch.orders();
-            Err(bad(cmd, format!("`continuity` must be {}, or a list of {{edge, g}}", Continuity::words(lowest, highest))))
+            let levels = solidcraft_kernel::continuity_levels(Construction::Patch);
+            Err(bad(cmd, format!("`continuity` must be {}, or a list of {{edge, g}}", Continuity::words(levels.lowest, levels.highest))))
         }
     }
 }
@@ -363,7 +366,7 @@ fn point_pair(p: &Value, cmd: &str, key: &str, which: &str) -> Result<Option<[Po
 fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.extrude";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let to_next = bool_(p, "to_next").unwrap_or(false);
     let extent = if to_next {
         // To Next takes no length: each wall runs on until it meets a body.
@@ -390,7 +393,8 @@ fn surface_extrude(s: &mut Session, p: &Value) -> Result<Value> {
     if to_next && extent.direction == solidcraft_doc::Direction::Symmetric {
         return Err(bad(cmd, "not supported yet: `to_next` to both sides (`direction: symmetric`)"));
     }
-    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next })
+    let whole_curves = whole_curves(p, cmd)?;
+    add_feature(s, p, FeatureKind::SurfaceExtrude { sketch: SketchId(sketch), profiles, curves, extent, to_next, whole_curves })
 }
 
 /// A body by name, and points on some of its faces (none: all of them).
@@ -451,19 +455,19 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The profiles and curves a surface builder takes: `curves`, and `profiles` (all of them when
 /// neither is given).
-fn sheet_inputs(p: &Value, cmd: &str) -> Result<(Option<solidcraft_doc::ProfileSel>, Vec<String>)> {
+fn sheet_inputs(s: &Session, p: &Value, sketch: u64, cmd: &str) -> Result<(Option<solidcraft_doc::ProfileSel>, Vec<String>)> {
     let curves = string_list(cmd, p, "curves")?;
     if curves.len() > 1000 {
         return Err(bad(cmd, "at most 1000 curves"));
     }
-    let profiles = if curves.is_empty() || p.get("profiles").is_some() { Some(profiles(p, cmd)?) } else { None };
+    let profiles = if curves.is_empty() || p.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, p, sketch, cmd)?) } else { None };
     Ok((profiles, curves))
 }
 
 fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.revolve";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let axis = axis_param(s, sketch, p, cmd)?;
     let angle = expr(p, "angle").unwrap_or_else(|| "360 deg".into());
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
@@ -477,11 +481,32 @@ fn surface_revolve(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`faced` must be true or false"))?,
     };
     let stays_surface = stays_surface(p, cmd)?;
+    let whole_curves = whole_curves(p, cmd)?;
     add_feature(
         s,
         p,
-        FeatureKind::SurfaceRevolve { sketch: SketchId(sketch), profiles, curves, axis, angle, angle2, symmetric, faced, stays_surface },
+        FeatureKind::SurfaceRevolve {
+            sketch: SketchId(sketch),
+            profiles,
+            curves,
+            axis,
+            angle,
+            angle2,
+            symmetric,
+            faced,
+            stays_surface,
+            whole_curves,
+        },
     )
+}
+
+/// `whole_curves` (default true): each run of spans of one spline or ellipse is one wall; false
+/// keeps a wall per span, as features saved before it have.
+fn whole_curves(p: &Value, cmd: &str) -> Result<bool> {
+    match p.get("whole_curves") {
+        None | Some(Value::Null) => Ok(true),
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false")),
+    }
 }
 
 /// `stays_surface` (default true): a result whose shells close stays a surface body (#21969);
@@ -496,7 +521,7 @@ fn stays_surface(p: &Value, cmd: &str) -> Result<bool> {
 fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
     let sketch = feature_sketch(s, p, cmd)?;
-    let (profiles, curves) = sheet_inputs(p, cmd)?;
+    let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
     let (path_sketch, path, path_body, path_edges) = super::features::sweep_path(s, p, cmd)?;
     // A surface sweep's path is the curves of one sketch (its own format keeps plain ids);
     // a curve of another sketch is refused.
@@ -531,6 +556,7 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
             rail_fit,
             spline_as_samples: false,
             stays_surface: stays_surface(p, cmd)?,
+            whole_curves: whole_curves(p, cmd)?,
         },
     )
 }
@@ -574,17 +600,10 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         if curves.len() > 1000 {
             return Err(bad(cmd, "at most 1000 curves a section"));
         }
-        let profiles = if sec.get("profiles").is_some() { Some(profiles(sec, cmd)?) } else { None };
+        let profiles = if sec.get("profiles").is_some() { Some(super::feature_sketch_profiles(s, sec, sketch, cmd)?) } else { None };
         sections.push(solidcraft_doc::SheetSection { sketch: SketchId(sketch), profiles, curves, body: None, edges: Vec::new() });
     }
-    let continuity = match p.get("continuity") {
-        None => [Continuity::G0, Continuity::G0],
-        Some(v) => {
-            let list = v.as_array().filter(|a| a.len() == 2).ok_or_else(|| bad(cmd, "`continuity` must be two words, one per end"))?;
-            let word = |x: Option<&Value>| crate::params::continuity(cmd, x, "a `continuity` entry", Construction::Bridge);
-            [word(list.first())?, word(list.get(1))?]
-        }
-    };
+    let continuity = super::features::loft_continuity_param(p, cmd)?;
     let crown = match p.get("crown") {
         None | Some(Value::Null) => [0.0, 0.0],
         Some(v) => {
@@ -607,7 +626,11 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     if !connectors.is_empty() && sections.iter().any(|sec| sec.body.is_some()) {
         return Err(bad(cmd, "a section picked from a body's edges takes no connector yet: remove the connectors, or draw that section in a sketch"));
     }
-    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave })
+    let sampled_ends = match p.get("sampled_ends") {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`sampled_ends` must be true or false"))?,
+    };
+    Ok(FeatureKind::SurfaceLoft { sections, continuity, crown, rails, rail_fit, faced, stays_surface, connectors, leave, sampled_ends })
 }
 
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
@@ -616,7 +639,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let tolerance = expr(p, "tolerance");
     if let Some(t) = &tolerance {
@@ -639,6 +662,15 @@ fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         given => expr(p, key).map(Some).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
+    }
+}
+
+/// A required length or expression under `key`: `missing` when absent or null; a value given that
+/// is not a number or an expression (a number past 1e9, a word) says what is wrong with it.
+fn required_expr(p: &Value, key: &str, cmd: &str, missing: &str) -> Result<Expr> {
+    match p.get(key) {
+        None | Some(Value::Null) => Err(bad(cmd, missing)),
+        given => expr(p, key).ok_or_else(|| bad(cmd, format!("`{key}` {}", expr_problem(given)))),
     }
 }
 
@@ -689,7 +721,8 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
     };
     let max = match &max_given {
         Some((_, v)) => *v,
-        None => match mid::suggested_max_thickness(&body).map_err(|e| bad(cmd, e.to_string()))? {
+        // The suggestion is probed from the minimum given, so it lies past it.
+        None => match mid::suggested_max_thickness(&body, min).map_err(|e| bad(cmd, e.to_string()))? {
             Some(v) => v,
             // Nothing confident at any shell-like thickness: look as far as a fifth of the body.
             None => mid::probe_max_thickness(&body),
@@ -859,8 +892,24 @@ fn midsurface_analyze(s: &mut Session, p: &Value) -> Result<Value> {
                     mid::JointKind::Tangent => ("tangent", None, None, None),
                     mid::JointKind::Open(why) => ("not_joined", None, None, Some(why.clone())),
                 };
-                MidsurfaceJoint { pairs: j.pairs, kind: kind.into(), centre, radius, why }
+                MidsurfaceJoint { pairs: j.pairs.to_vec(), kind: kind.into(), centre, radius, ends: None, warning: None, why }
             })
+            .chain(mid::flat_joints(&input.body, &a)?.into_iter().map(|j| {
+                let (kind, ends, warning, why) = match j.kind {
+                    mid::FlatJointKind::Made { meet, ends, warning } => {
+                        let kind = match meet {
+                            mid::WallsMeet::Corner => "l",
+                            mid::WallsMeet::Tee => "t",
+                            mid::WallsMeet::Cross => "x",
+                            mid::WallsMeet::Star => "star",
+                        };
+                        (kind, Some(ends), warning, None)
+                    }
+                    mid::FlatJointKind::Open(why) => ("not_joined", None, None, Some(why)),
+                    mid::FlatJointKind::Unread(why) => ("unread", None, None, Some(why)),
+                };
+                MidsurfaceJoint { pairs: j.pairs, kind: kind.into(), centre: None, radius: None, ends, warning, why }
+            }))
             .collect(),
         completeness: MidsurfaceCompleteness {
             faces: c.faces,
@@ -921,7 +970,7 @@ fn trim_param(p: &Value, cmd: &str) -> Result<FilletTrim> {
 fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.chamfer";
     let (a, b) = fillet_faces(s, p, cmd)?;
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let distance2 = optional_expr(p, "distance2", cmd)?;
     let angle = optional_expr(p, "angle", cmd)?;
@@ -955,7 +1004,7 @@ fn surface_chamfer(s: &mut Session, p: &Value) -> Result<Value> {
 fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.fillet";
     let (a, b) = fillet_faces(s, p, cmd)?;
-    let radius = expr(p, "radius").ok_or_else(|| bad(cmd, "`radius` is required"))?;
+    let radius = required_expr(p, "radius", cmd, "`radius` is required")?;
     check_expr(s, &radius, Kind::Length, cmd, "radius")?;
     let trim = trim_param(p, cmd)?;
     add_feature(s, p, FeatureKind::SurfaceFillet { a, b, radius, trim, extend: optional_flag(p, "extend", false, cmd)? })
@@ -971,7 +1020,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     if edges.is_empty() || edges.len() > 10_000 {
         return Err(bad(cmd, "`edges` must list points on a chain of the body's edges"));
     }
-    let distance = expr(p, "distance").ok_or_else(|| bad(cmd, "`distance` is required"))?;
+    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
     let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
         None | Some("normal") => RuledMode::Normal,
@@ -982,7 +1031,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let angle = match mode {
         RuledMode::Angle => {
-            let a = expr(p, "angle").ok_or_else(|| bad(cmd, "`angle` is required with mode angle"))?;
+            let a = required_expr(p, "angle", cmd, "`angle` is required with mode angle")?;
             check_expr(s, &a, Kind::Angle, cmd, "angle")?;
             Some(a)
         }
@@ -1050,6 +1099,11 @@ fn bodies_param(s: &Session, p: &Value, cmd: &str) -> Result<Vec<String>> {
     if let Some(b) = bodies.iter().find(|b| st.body(b).is_none()) {
         return Err(bad(cmd, format!("no body `{b}`")));
     }
+    // A body named twice is a slip: Stitch would sew it to itself and Thicken make two solids of it.
+    let mut seen = std::collections::BTreeSet::new();
+    if let Some(b) = bodies.iter().find(|b| !seen.insert(b.as_str())) {
+        return Err(bad(cmd, format!("body `{b}` was listed more than once")));
+    }
     Ok(bodies)
 }
 
@@ -1058,13 +1112,18 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let bodies = bodies_param(s, p, cmd)?;
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
-    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, form_seam: None })
+    let allow_open = bool_(p, "allow_open").unwrap_or(false);
+    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, allow_open, form_seam: None })
 }
 
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
+    super::extrude_component::construct(s, p, "surface.thicken", thicken_body)
+}
+
+fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
     let bodies = bodies_param(s, p, cmd)?;
-    let thickness = expr(p, "thickness").ok_or_else(|| bad(cmd, "`thickness` is required"))?;
+    let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
@@ -1156,7 +1215,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     if up_to == Some(ExtendTo::Bounds) && mode != ExtendMode::Natural {
         return Err(bad(cmd, "only a natural extension goes back to the surface's bounds"));
     }
-    let distance = match (expr(p, "distance"), &up_to) {
+    let distance = match (optional_expr(p, "distance", cmd)?, &up_to) {
         (Some(d), _) => d,
         (None, Some(_)) => "0 mm".into(),
         (None, None) => return Err(bad(cmd, "`distance` is required (or `up_to`)")),
@@ -1336,6 +1395,7 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use crate::Session;
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
@@ -1470,46 +1530,195 @@ mod tests {
         assert!((area(&s, "A") - 400.0).abs() < 1e-6 && (area(&s, "B") - 400.0).abs() < 1e-6);
     }
 
+    /// A half-round wall of radius 5 from z = -8 to 8, its arc from `start` through `through` to
+    /// `end` in the XY plane, as surface body `name`.
+    fn half_round_wall(s: &mut Session, name: &str, start: [f64; 2], end: [f64; 2], through: [f64; 2]) {
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"plane": "XY", "name": sk}));
+        let arc = run(s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}))["created"]["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": sk, "curves": [arc], "distance": 16, "direction": "symmetric", "body_name": name}));
+    }
+
     /// Two half-round walls (radius 5, z -8..8): A round the z axis, arched up through (0, 5); B
     /// round (0, 6), arched down through (0, 1). The circles cross at (±4, 3), so the kept caps
-    /// (A's top, B's bottom) meet along two lines: a blend with two seams is refused alike in
-    /// every trim mode, with a message that names the limit, and the design is unchanged. Two
-    /// sheets meeting along one edge still blend in every mode.
+    /// (A's top, B's bottom) meet along two lines, the corners of a lens.
+    fn lens() -> Session {
+        let mut s = Session::default();
+        half_round_wall(&mut s, "A", [5.0, 0.0], [-5.0, 0.0], [0.0, 5.0]);
+        half_round_wall(&mut s, "B", [5.0, 6.0], [-5.0, 6.0], [0.0, 1.0]);
+        s
+    }
+
+    /// The new bodies a feature made beside A and B, by name.
+    fn made_beside_a_and_b(s: &Session) -> Vec<String> {
+        s.world_state().unwrap().bodies.iter().filter(|b| b.name != "A" && b.name != "B").map(|b| b.name.clone()).collect()
+    }
+
+    /// Surface Fillet where the surfaces meet along two seams (#24347): the lens's two corners
+    /// are each rounded, in every trim mode. A ball of radius r = 1/2 inside both circles
+    /// (radius 5, centres (0, 0) and (0, 6)) has its centre 5 - r = 9/2 from each, at
+    /// (±sqrt(81/4 - 9), 3), and touches each circle at angle t from the line y = 3 seen from
+    /// its centre, sin t = 3 / (9/2) = 2/3. Each cap keeps 5 (pi - 2t) of its arc and each round
+    /// turns through 2t, so per mm along z: `both` is 2 * 5 (pi - 2t) + 2 * r * 2t, that is
+    /// 10 pi - 18 t; `first` is A's cap and the two rounds, 5 pi - 8 t (B whole, 5 pi); with
+    /// `none` each round alone is 2 r t = t, A and B whole. The walls are 16 long.
     #[test]
-    fn surface_fillet_refuses_two_seams_alike_in_every_trim_mode() {
-        let wall = |s: &mut Session, name: &str, start: [f64; 2], end: [f64; 2], through: [f64; 2]| {
-            let sk = format!("{name} sketch");
-            run(s, "sketch.create", json!({"plane": "XY", "name": sk}));
-            let arc = run(s, "sketch.arc.three_point", json!({"start": start, "end": end, "through": through}))["created"]["curves"][0]
-                .as_str()
-                .unwrap()
-                .to_string();
-            run(s, "sketch.finish", json!({}));
-            run(s, "surface.extrude", json!({"sketch": sk, "curves": [arc], "distance": 16, "direction": "symmetric", "body_name": name}));
-        };
-        let lens = || {
-            let mut s = Session::default();
-            wall(&mut s, "A", [5.0, 0.0], [-5.0, 0.0], [0.0, 5.0]);
-            wall(&mut s, "B", [5.0, 6.0], [-5.0, 6.0], [0.0, 1.0]);
+    fn surface_fillet_rounds_every_seam_in_every_trim_mode() {
+        // asin(2/3).
+        let t = 0.729_727_656_226_966_3;
+        let pi = std::f64::consts::PI;
+        let close = |got: f64, want: f64| (got - want).abs() < 1e-3 * want;
+        let fillet = |trim: &str| {
+            let mut s = lens();
+            let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "radius": 0.5, "trim": trim});
+            s.execute("surface.fillet", &p).unwrap_or_else(|e| panic!("{trim}: {e}"));
             s
         };
+        let s = fillet("both");
+        let st = s.world_state().unwrap();
+        assert!(st.body("B").is_none() && st.body("A").unwrap().body.is_surface());
+        assert_eq!(st.body("A").unwrap().body.face_count(), 4);
+        assert!(close(area(&s, "A"), 16.0 * (10.0 * pi - 18.0 * t)), "{}", area(&s, "A"));
+        assert!(made_beside_a_and_b(&s).is_empty());
+        // Undo brings both walls back; redo and a cold reopen give the same body.
+        let got = area(&s, "A");
+        let mut s = s;
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.world_state().unwrap().body("B").is_some());
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "A") - got).abs() < 1e-9);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "A") - got).abs() < 1e-6);
+
+        let s = fillet("first");
+        assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
+        assert!(close(area(&s, "A"), 16.0 * (5.0 * pi - 8.0 * t)), "{}", area(&s, "A"));
+        assert!(close(area(&s, "B"), 16.0 * 5.0 * pi), "{}", area(&s, "B"));
+        assert!(made_beside_a_and_b(&s).is_empty());
+
+        let s = fillet("none");
+        assert!(close(area(&s, "A"), 16.0 * 5.0 * pi) && close(area(&s, "B"), 16.0 * 5.0 * pi));
+        let made = made_beside_a_and_b(&s);
+        assert_eq!(made.len(), 2, "{made:?}");
+        for name in &made {
+            assert!(s.world_state().unwrap().body(name).unwrap().body.face_count() == 1);
+            assert!(close(area(&s, name), 16.0 * t), "{name}: {}", area(&s, name));
+        }
+        // The rounds' body names go in the order of their faces' names (which follow history),
+        // as the pieces of one body's do, not in the order the kernel listed them: the two
+        // rounds' faces are told apart, and the first name holds the round whose face sorts first.
+        let faces: Vec<String> = made.iter().map(|name| names(&s, name).into_iter().min().unwrap_or_default()).collect();
+        assert!(faces.iter().all(|n| n.contains("blend")) && faces.windows(2).all(|w| w[0] < w[1]), "{made:?} {faces:?}");
+    }
+
+    /// Surface Chamfer on the lens's two seams (#24347): every trim mode bevels both corners.
+    /// An equal chamfer of `distance` d = 1/2 between these round walls has each foot a straight
+    /// d from the edge, on its own circle. On A (radius 5 round the origin) the corner (4, 3) is
+    /// at angle asin(3/5), and a chord d long subtends 2 asin(d / 10) more, so the foot is at
+    /// phi = asin(3/5) + 2 asin(1/20) and h = 5 sin phi - 3 off y = 3. With sin(2 asin(1/20)) =
+    /// (1/10) sqrt(1 - 1/400) and cos(2 asin(1/20)) = 1 - 1/200 = 199/200, h = 5 (3/5 * 199/200 +
+    /// 4/5 * sqrt(399) / 200) - 3 = 0.4 sqrt(0.9975) - 0.015 = 0.38450. The lens is mirror
+    /// symmetric across x = 0 and y = 3, so each bevel is a vertical strip 2 h wide and 16 long.
+    /// `both` is A's and B's caps cut back to the feet and the two bevels; `first` is A's cap and
+    /// the two bevels.
+    #[test]
+    fn surface_chamfer_bevels_every_seam_in_every_trim_mode() {
+        let chamfer = |trim: &str| {
+            let mut s = lens();
+            let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "distance": 0.5, "trim": trim});
+            s.execute("surface.chamfer", &p).unwrap_or_else(|e| panic!("{trim}: {e}"));
+            s
+        };
+        let h = 0.4 * 0.9975_f64.sqrt() - 0.015;
+        let bevel = 16.0 * 2.0 * h;
+        let s = chamfer("none");
+        let made = made_beside_a_and_b(&s);
+        assert_eq!(made.len(), 2, "{made:?}");
+        for name in &made {
+            assert!((area(&s, name) - bevel).abs() < 1e-3 * bevel, "{name}: {} vs {bevel}", area(&s, name));
+        }
+        let both = chamfer("both");
+        assert_eq!(both.world_state().unwrap().body("A").unwrap().body.face_count(), 4);
+        assert!(both.world_state().unwrap().body("B").is_none());
+        let first = chamfer("first");
+        assert_eq!(first.world_state().unwrap().body("A").unwrap().body.face_count(), 3);
+        // Each cap keeps its arc between the feet, each foot at angle phi = asin(3/5) + 2 asin(1/20)
+        // seen from its centre: 5 (pi - 2 phi) of it, 16 long.
+        let cap = 16.0 * 5.0 * (std::f64::consts::PI - 2.0 * 0.743_542_822_404_823_6);
+        let (got_first, got_both) = (area(&first, "A"), area(&both, "A"));
+        assert!((got_first - (cap + 2.0 * bevel)).abs() < 1e-3 * got_first, "{got_first} vs {}", cap + 2.0 * bevel);
+        assert!((got_both - (2.0 * cap + 2.0 * bevel)).abs() < 1e-3 * got_both, "{got_both} vs {}", 2.0 * cap + 2.0 * bevel);
+    }
+
+    /// A tube (radius 5, z -8..8, one face round its axis) and a disc of radius 5 at z = 0 that
+    /// ends on it: the tube's top and the disc meet along one closed seam, whatever vertices the
+    /// two circles have, and it is rounded as one (#24347). A ball of radius 1 inside the cup
+    /// rolls round a circle of radius 4 at z = 1: the round is a quarter of a torus, its area
+    /// the integral over a quarter turn of 2 pi (4 + sin u), 2 pi (2 pi + 1). `both` keeps the
+    /// disc of radius 4 (16 pi) and the wall from z = 1 to 8 (70 pi) besides it; `first` the wall
+    /// and the round, the disc whole (25 pi); `none` makes the round alone, one body.
+    #[test]
+    fn surface_fillet_rounds_a_closed_seam_as_one() {
+        let pi = std::f64::consts::PI;
+        let round = 2.0 * pi * (2.0 * pi + 1.0);
+        let close = |got: f64, want: f64| (got - want).abs() < 1e-3 * want;
+        let cup = |trim: &str| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tube sketch"}));
+            let circle =
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}))["created"]["curves"][0].as_str().unwrap().to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.extrude",
+                json!({"sketch": "Tube sketch", "curves": [circle], "distance": 16, "direction": "symmetric", "body_name": "Tube"}),
+            );
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Disc sketch"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Disc sketch", "body_name": "P"}));
+            let p = json!({"a": {"body": "Tube", "point": [5, 0, 5]}, "b": {"body": "P", "point": [0, 0, 0]}, "radius": 1, "trim": trim});
+            s.execute("surface.fillet", &p).unwrap_or_else(|e| panic!("{trim}: {e}"));
+            s
+        };
+        let s = cup("both");
+        assert!(s.world_state().unwrap().body("P").is_none());
+        assert!(close(area(&s, "Tube"), 86.0 * pi + round), "{}", area(&s, "Tube"));
+        let s = cup("first");
+        assert!(close(area(&s, "Tube"), 70.0 * pi + round), "{}", area(&s, "Tube"));
+        assert!(close(area(&s, "P"), 25.0 * pi), "{}", area(&s, "P"));
+        let s = cup("none");
+        let made: Vec<String> =
+            s.world_state().unwrap().bodies.iter().filter(|b| b.name != "Tube" && b.name != "P").map(|b| b.name.clone()).collect();
+        assert_eq!(made.len(), 1, "{made:?}");
+        assert!(made.iter().all(|name| close(area(&s, name), round)), "{made:?}");
+        assert!(close(area(&s, "Tube"), 160.0 * pi) && close(area(&s, "P"), 25.0 * pi));
+    }
+
+    /// A blend that does not fit on the lens (#24347): a ball of radius 3 can't lie inside both
+    /// circles (it would need its centre 2 from each, and they are 6 apart), so the refusal names
+    /// a seam by its middle, alike in every trim mode, and nothing changes.
+    #[test]
+    fn surface_fillet_names_the_seam_whose_round_does_not_fit() {
         for trim in ["both", "first", "none"] {
             let mut s = lens();
             let before = s.doc.features.len();
-            let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "radius": 0.5, "trim": trim});
+            let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "radius": 3, "trim": trim});
             let err = s.execute("surface.fillet", &p).expect_err(trim).to_string();
-            assert!(err.contains("a blend with more than one seam is not supported yet"), "{trim}: {err}");
+            assert!(err.contains("the seam through [4, 3, 0] mm") || err.contains("the seam through [-4, 3, 0] mm"), "{trim}: {err}");
             assert_eq!(s.doc.features.len(), before, "{trim}");
             let st = s.world_state().unwrap();
-            assert!(st.body("A").is_some() && st.body("B").is_some(), "{trim}");
+            assert!(st.body("A").is_some() && st.body("B").is_some() && made_beside_a_and_b(&s).is_empty(), "{trim}");
         }
-        for trim in ["both", "first", "none"] {
-            let mut s = Session::default();
-            sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
-            sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
-            let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]}, "radius": 2, "trim": trim});
-            s.execute("surface.fillet", &p).unwrap_or_else(|e| panic!("{trim}: {e}"));
-        }
+        // A bad size is the parameter's fault, not a seam's: refused as it is, naming none.
+        let mut s = lens();
+        let p = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 1, 0]}, "distance": 0.5, "angle": "180 deg"});
+        let err = s.execute("surface.chamfer", &p).expect_err("180 deg").to_string();
+        assert!(!err.contains("seam"), "{err}");
     }
 
     /// A 20 x 10 x 10 box (x -10..10, y 0..10, z -10..0, so its top face is z = 0) and a sheet
@@ -1626,7 +1835,7 @@ mod tests {
         }
         let mut s = mk();
         run(&mut s, "surface.chamfer", json!({"a": {"body": "T", "point": [-4.5, 0, 4.5]}, "b": {"body": "Box", "point": [7, 0, 0]}, "distance": 2}));
-        let want = (up - 2.0) * 10.0 + 4.0 * (3.0 * pi / 8.0).sin() * 10.0;
+        let want = (up - 2.0) * 10.0 + 4.0 * (3.0 * pi / 8.0).det_sin() * 10.0;
         let got = area(&s, "T");
         assert!((got - want).abs() < 1e-3, "{got} vs {want}");
         assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9);
@@ -1650,13 +1859,63 @@ mod tests {
         };
         refused(&mut s, json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "radius": 1}), "both solids");
         refused(&mut s, json!({"a": {"body": "S", "point": [0, 5, 9]}, "b": top, "radius": 30}), "");
-        refused(&mut s, json!({"a": {"body": "Narrow", "point": [0, 5, 6]}, "b": top, "radius": 2}), "along one whole edge");
+        refused(&mut s, json!({"a": {"body": "Narrow", "point": [0, 5, 6]}, "b": top, "radius": 2}), "along whole edges");
         refused(&mut s, json!({"a": {"body": "Short", "point": [0, 5, 6]}, "b": top, "radius": 2}), "");
         let e = s.execute("surface.chamfer", &json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "distance": 1})).unwrap_err().to_string();
         assert!(e.contains("both solids"), "{e}");
         assert_eq!(s.doc.features.len(), before);
         box_unchanged(&s);
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
+    }
+
+    /// An arch standing on a box's top (#24347): a half-round wall of radius 5 round the y axis
+    /// (XZ sketches have u along x and v along -z: its sketch arc runs through (0, -5)), across
+    /// the whole top (y -5..5) and standing on the top's two edges at x = ±5 (the box is 10 x 10
+    /// x 10, x -5..5), so the arch above the top and the top meet along two lines.
+    /// A ball of radius r = 1 rolling inside on both has its centre at (±sqrt(25 - 10), 1), 4 from
+    /// the axis, and touches the arch at angle b from the top seen from the axis, sin b = 1/4.
+    /// The arch keeps 5 (pi - 2b) of its arc and each round turns through pi/2 + b, so `both`
+    /// (and `first`, alike with a solid) is 10 (5 (pi - 2b) + 2 (pi/2 + b)) = 10 (6 pi - 8 b), and
+    /// `none` makes two rounds of 10 (pi/2 + b) each. The box is never changed.
+    #[test]
+    fn surface_fillet_rounds_every_seam_of_an_arch_on_a_solid_face() {
+        // asin(1/4).
+        let b = 0.252_680_255_142_078_65;
+        let pi = std::f64::consts::PI;
+        let close = |got: f64, want: f64| (got - want).abs() < 1e-3 * want;
+        let arch = |trim: &str| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -5, -10], "body_name": "Box"}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Arch sketch"}));
+            let arc = run(&mut s, "sketch.arc.three_point", json!({"start": [4, 3], "end": [-4, 3], "through": [0, -5]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.extrude",
+                json!({"sketch": "Arch sketch", "curves": [arc], "distance": 10, "direction": "symmetric", "body_name": "Arch"}),
+            );
+            let p = json!({"a": {"body": "Arch", "point": [0, 0, 5]}, "b": {"body": "Box", "point": [0, 0, 0]}, "radius": 1, "trim": trim});
+            s.execute("surface.fillet", &p).unwrap_or_else(|e| panic!("{trim}: {e}"));
+            let st = s.world_state().unwrap();
+            let bx = &st.body("Box").unwrap().body;
+            assert!(!bx.is_surface() && bx.face_count() == 6 && (volume(&s, "Box") - 1000.0).abs() < 1e-9, "{trim}");
+            s
+        };
+        for trim in ["both", "first"] {
+            let s = arch(trim);
+            assert_eq!(s.world_state().unwrap().body("Arch").unwrap().body.face_count(), 3, "{trim}");
+            assert!(close(area(&s, "Arch"), 10.0 * (6.0 * pi - 8.0 * b)), "{trim}: {}", area(&s, "Arch"));
+        }
+        let s = arch("none");
+        let made: Vec<String> =
+            s.world_state().unwrap().bodies.iter().filter(|x| x.name != "Arch" && x.name != "Box").map(|x| x.name.clone()).collect();
+        assert_eq!(made.len(), 2, "{made:?}");
+        for name in &made {
+            assert!(close(area(&s, name), 10.0 * (pi / 2.0 + b)), "{name}: {}", area(&s, name));
+        }
     }
 
     /// Surface Fillet refuses what it cannot round, without changing the design.
@@ -1727,6 +1986,184 @@ mod tests {
         assert!(s.execute("surface.extrude", &json!({"sketch": "S", "curves": ["l1"], "distance": 4, "through_all": true})).is_err());
     }
 
+    /// Surface Extrude of a fit spline through five points is one wall over the whole curve, as
+    /// solid.extrude's wall is, where it made one per span (four); with a line after it, two
+    /// walls. A feature saved before (no `whole_curves`) keeps a wall per span, through a save
+    /// and reopening, and an edit of it keeps that; `whole_curves: false` asks for it too.
+    #[test]
+    fn surface_extrude_sweeps_one_wall_over_a_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[40, 0], [40, -10]], "ids": ["l1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let faces = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.face_count();
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "Whole", "name": "WholeFeature"}));
+        assert_eq!(faces(&s, "Whole"), 1, "one wall over the spline");
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "l1"], "distance": 10, "body_name": "Two"}));
+        assert_eq!(faces(&s, "Two"), 2, "the spline's wall and the line's");
+        run(
+            &mut s,
+            "surface.extrude",
+            json!({"sketch": "S", "curves": ["s1"], "distance": 10, "whole_curves": false, "body_name": "Spans", "name": "SpansFeature"}),
+        );
+        assert_eq!(faces(&s, "Spans"), 4, "a wall per span when asked");
+        // The same area either way: the same surface.
+        assert!((area(&s, "Whole") - area(&s, "Spans")).abs() < 1e-6 * area(&s, "Whole"));
+        // A design saved before the field: its surface extrude has none, and keeps a wall per span.
+        let mut old: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            if feature["type"] == "surface_extrude" {
+                feature.as_object_mut().unwrap().remove("whole_curves");
+            }
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert_eq!(faces(&reopened, "Whole"), 4, "a design saved before keeps its walls");
+        // Edit Feature (the dialog's parameters, which name no `whole_curves`) keeps the walls it has.
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "WholeFeature", "command": "surface.extrude", "params": {"sketch": "S", "curves": ["s1"], "distance": 12, "body_name": "Whole"}}),
+        );
+        assert_eq!(faces(&reopened, "Whole"), 4, "an edit keeps the walls the feature has");
+        // A new design saves the field, and reopens with one wall.
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(faces(&cold, "Whole"), 1);
+        assert_eq!(faces(&cold, "Spans"), 4);
+    }
+
+    /// Surface Revolve and Surface Sweep of a fit spline through five points make one wall over the
+    /// whole curve, as Surface Extrude does, where they made one per span (four); with
+    /// `whole_curves: false`, and in a design saved before the field (none), a wall per span.
+    #[test]
+    fn surface_revolve_and_sweep_make_one_wall_over_a_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, -10], [40, -10]], "ids": ["ax"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["up"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let faces = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.face_count();
+        let revolve = |s: &mut Session, name: &str, whole: Option<bool>| {
+            let mut p =
+                json!({"sketch": "S", "curves": ["s1"], "axis": "ax", "angle": "90 deg", "body_name": name, "name": format!("{name}Feature")});
+            if let Some(w) = whole {
+                p["whole_curves"] = json!(w);
+            }
+            run(s, "surface.revolve", p);
+        };
+        let sweep = |s: &mut Session, name: &str, whole: Option<bool>| {
+            let mut p =
+                json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": name, "name": format!("{name}Feature")});
+            if let Some(w) = whole {
+                p["whole_curves"] = json!(w);
+            }
+            run(s, "surface.sweep", p);
+        };
+        revolve(&mut s, "Turned", None);
+        revolve(&mut s, "TurnedSpans", Some(false));
+        sweep(&mut s, "Swept", None);
+        sweep(&mut s, "SweptSpans", Some(false));
+        for (whole, spans) in [("Turned", "TurnedSpans"), ("Swept", "SweptSpans")] {
+            assert_eq!(faces(&s, whole), 1, "{whole}: one wall over the spline");
+            assert_eq!(faces(&s, spans), 4, "{spans}: a wall per span when asked");
+            assert!((area(&s, whole) - area(&s, spans)).abs() < 1e-6 * area(&s, whole), "{whole}: the same surface");
+        }
+        // A design saved before the field: its features have none, and keep a wall per span.
+        let mut old: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        for feature in old["features"].as_array_mut().unwrap() {
+            if feature["type"] == "surface_revolve" || feature["type"] == "surface_sweep" {
+                feature.as_object_mut().unwrap().remove("whole_curves");
+            }
+        }
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        assert_eq!(faces(&reopened, "Turned"), 4, "a revolve saved before keeps its walls");
+        assert_eq!(faces(&reopened, "Swept"), 4, "a sweep saved before keeps its walls");
+        // Edit Feature (the dialog's parameters, which name no `whole_curves`) keeps the walls it has.
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "TurnedFeature", "command": "surface.revolve", "params": {"sketch": "S", "curves": ["s1"], "axis": "ax", "angle": "80 deg", "body_name": "Turned"}}),
+        );
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature": "SweptFeature", "command": "surface.sweep", "params": {"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": "Swept"}}),
+        );
+        assert_eq!(faces(&reopened, "Turned"), 4, "an edit keeps the walls the revolve has");
+        assert_eq!(faces(&reopened, "Swept"), 4, "an edit keeps the walls the sweep has");
+        // A new design saves the field, and reopens with one wall.
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(faces(&cold, "Turned"), 1);
+        assert_eq!(faces(&cold, "Swept"), 1);
+    }
+
+    /// As Surface Extrude's: a feature after a Surface Sweep's joined wall that picked its face (an
+    /// offset of it) still finds that face when the spline changes shape. The path runs from the
+    /// spline's plane to z = -20 (an XZ sketch's y is world -Z), so the wall holds (10, 5, -10).
+    #[test]
+    fn a_face_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "P"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["up"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.sweep", json!({"sketch": "S", "curves": ["s1"], "path_sketch": "P", "path": ["up"], "body_name": "Wall"}));
+        assert_eq!(s.world_state().unwrap().body("Wall").unwrap().body.face_count(), 1);
+        run(&mut s, "surface.offset", json!({"faces": [[10, 5, -10]], "body": "Wall", "distance": "1 mm", "body_name": "Off", "name": "Offset1"}));
+        let offset = s.doc.find_feature("Offset1").unwrap().id;
+        let picked = s.doc.find_feature("Offset1").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| !n.is_empty()), "the pick is stored by name: {picked:?}");
+        let ok = |s: &Session| s.model.results.iter().find(|r| r.id == offset).is_some_and(|r| r.error.is_none());
+        assert!(ok(&s));
+        // Move the middle fit point: the spline changes shape, its spans with it.
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+        let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+        let middle = sk.points[pts[2]].id.clone();
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.move_point", json!({"point": middle, "to": [20, -8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(ok(&s), "the offset still finds the wall's face");
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("Wall").unwrap().body.face_count(), 1);
+        assert!(st.body("Off").is_some_and(|b| b.body.face_count() == 1));
+    }
+
+    /// A feature after the joined wall that picked its face (an offset of it) still finds that face
+    /// when the spline changes shape: the wall is named after its curve, not after a span, and a
+    /// moved fit point leaves it one face of that curve.
+    #[test]
+    fn a_face_picked_on_a_spline_wall_survives_a_change_of_the_spline() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 5], [20, -3], [30, 4], [40, 0]], "ids": ["s1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "body_name": "Wall"}));
+        run(&mut s, "surface.offset", json!({"faces": [[10, 5, 5]], "body": "Wall", "distance": "1 mm", "body_name": "Off", "name": "Offset1"}));
+        let offset = s.doc.find_feature("Offset1").unwrap().id;
+        let picked = s.doc.find_feature("Offset1").unwrap().face_names.clone();
+        assert!(!picked.is_empty() && picked.iter().all(|n| !n.is_empty()), "the pick is stored by name: {picked:?}");
+        let ok = |s: &Session| s.model.results.iter().find(|r| r.id == offset).is_some_and(|r| r.error.is_none());
+        assert!(ok(&s));
+        // Move the middle fit point: the spline changes shape, its spans with it.
+        let sketch = s.doc.find_feature("S").unwrap().id;
+        let sk = s.model.state().sketch(sketch).unwrap().sketch.clone();
+        let solidcraft_sketch::CurveKind::Spline { pts, .. } = &sk.curves[sk.curve_index("s1").unwrap()].kind else { panic!("a spline") };
+        let middle = sk.points[pts[2]].id.clone();
+        run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+        run(&mut s, "sketch.move_point", json!({"point": middle, "to": [20, -8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert!(ok(&s), "the offset still finds the wall's face");
+        let st = s.world_state().unwrap();
+        assert_eq!(st.body("Wall").unwrap().body.face_count(), 1);
+        assert!(st.body("Off").is_some_and(|b| b.body.face_count() == 1));
+    }
+
     /// Surface Extrude of a profile gives its walls alone; patching both ends and stitching
     /// makes the solid that solid.extrude makes of the same profile.
     /// To Object (#16537): a surface extrude ends at a flat face square to it (and a To offset
@@ -1758,7 +2195,7 @@ mod tests {
         // To the rod's curved underside: the wall at x = 0 for |y| <= 3 ends at
         // z = 20 - sqrt(25 - y^2). Area: 6 * 20 - (3 * 4 + 25 * asin(3/5)).
         run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["across"], "to": [0, 0, 15], "body_name": "ToRod"}));
-        let want = 120.0 - (12.0 + 25.0 * (0.6f64).asin());
+        let want = 120.0 - (12.0 + 25.0 * (0.6f64).det_asin());
         assert!((area(&s, "ToRod") - want).abs() < want * 1e-4, "{} vs {want}", area(&s, "ToRod"));
         // Its top runs from z = 15 in the middle to z = 16 at the ends; nothing inside or past the rod is kept.
         let bb = bounds(&s, "ToRod");
@@ -1772,7 +2209,7 @@ mod tests {
         run(&mut s, "sketch.line", json!({"points": [[0, -3], [0, 3]], "ids": ["raised"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": "Up", "curves": ["raised"], "to": [5, 0, 15], "body_name": "FromRaised"}));
-        let want = 90.0 - (12.0 + 25.0 * (0.6f64).asin());
+        let want = 90.0 - (12.0 + 25.0 * (0.6f64).det_asin());
         assert!((area(&s, "FromRaised") - want).abs() < want * 1e-4, "{} vs {want}", area(&s, "FromRaised"));
         let bb = bounds(&s, "FromRaised");
         assert!((bb.min.z - 5.0).abs() < 1e-6 && (bb.max.z - 16.0).abs() < 1e-4, "{bb:?}");
@@ -1878,7 +2315,7 @@ mod tests {
         // Up to the rod's curved underside: the wall at x = 0 for |y - 40| <= 3 ends at
         // z = 20 - sqrt(25 - (y - 40)^2). Area: 6 * 20 - (3 * 4 + 25 * asin(3/5)).
         run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["at_rod"], "to_next": true, "body_name": "ToRod"}));
-        let want = 120.0 - (12.0 + 25.0 * (0.6f64).asin());
+        let want = 120.0 - (12.0 + 25.0 * (0.6f64).det_asin());
         assert!((area(&s, "ToRod") - want).abs() < want * 1e-4, "{} vs {want}", area(&s, "ToRod"));
         let bb = bounds(&s, "ToRod");
         assert!(bb.min.z.abs() < 1e-6 && (bb.max.z - 16.0).abs() < 1e-4, "{bb:?}");
@@ -1963,21 +2400,21 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         let bounds = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
         let (h, alpha) = (10.0, 10f64.to_radians());
-        let grow = h * alpha.tan();
+        let grow = h * alpha.det_tan();
         let reply = run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": 10, "taper": "10 deg", "body_name": "Walls"}));
         assert!(reply["warning"].is_null(), "{reply}");
         let st = s.world_state().unwrap();
         let walls = &st.body("Walls").unwrap().body;
         assert!(walls.is_surface() && walls.face_count() == 4);
         assert_eq!(walls.open_edge_count().unwrap(), 8);
-        let want = 4.0 * (20.0 + grow) * h / alpha.cos();
+        let want = 4.0 * (20.0 + grow) * h / alpha.det_cos();
         assert!((area(&s, "Walls") - want).abs() < want * 1e-9, "{} vs {want}", area(&s, "Walls"));
         // The loop at the far end is the square grown by h tan α on every side.
         let bb = bounds(&s, "Walls");
         assert!((bb.min.x + grow).abs() < 1e-9 && (bb.max.y - 20.0 - grow).abs() < 1e-9 && (bb.max.z - h).abs() < 1e-9, "{bb:?}");
         // The solid Extrude of the same profile and taper has these walls and two caps.
         run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 10, "taper": "10 deg", "operation": "new", "body_name": "Solid"}));
-        let caps = 400.0 + (20.0 + 2.0 * grow).powi(2);
+        let caps = 400.0 + (20.0 + 2.0 * grow).det_powi(2);
         assert!((area(&s, "Solid") - caps - want).abs() < want * 1e-9, "{} vs {want}", area(&s, "Solid") - caps);
         // Flipped, leaning in, from 3 above the sketch: the square as drawn at z = 3, smaller at -7.
         run(
@@ -1985,7 +2422,7 @@ mod tests {
             "surface.extrude",
             json!({"sketch": "R", "distance": 10, "direction": "negative", "start_offset": "3 mm", "taper": "-10 deg", "body_name": "Down"}),
         );
-        let want_down = 4.0 * (20.0 - grow) * h / alpha.cos();
+        let want_down = 4.0 * (20.0 - grow) * h / alpha.det_cos();
         assert!((area(&s, "Down") - want_down).abs() < want_down * 1e-9, "{} vs {want_down}", area(&s, "Down"));
         let bb = bounds(&s, "Down");
         assert!((bb.max.z - 3.0).abs() < 1e-9 && (bb.min.z + 7.0).abs() < 1e-9 && bb.min.x.abs() < 1e-9, "{bb:?}");
@@ -2004,7 +2441,7 @@ mod tests {
         run(&mut s, "sketch.line", json!({"points": [[70, 0], [80, 0], [80, 10]], "ids": ["a", "b"]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": [circle], "distance": 10, "taper": "10 deg", "body_name": "Cone"}));
-        let want_cone = PI * (10.0 + grow) * h / alpha.cos();
+        let want_cone = PI * (10.0 + grow) * h / alpha.det_cos();
         assert!((area(&s, "Cone") - want_cone).abs() < want_cone * 1e-3, "{} vs {want_cone}", area(&s, "Cone"));
         assert!((bounds(&s, "Cone").max.x - 55.0 - grow).abs() < 1e-6);
         let open = s.execute("surface.extrude", &json!({"sketch": "C", "curves": ["a", "b"], "distance": 10, "taper": "10 deg"})).unwrap_err();
@@ -2030,19 +2467,48 @@ mod tests {
         // triangles on a base of 20, the apex 10 / tan 80° up and 10 / sin 80° along each slope.
         run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": 10, "taper": "-80 deg", "body_name": "Pyramid"}));
         let steep = 80f64.to_radians();
-        let want_pyramid = 4.0 * 0.5 * 20.0 * 10.0 / steep.sin();
+        let want_pyramid = 4.0 * 0.5 * 20.0 * 10.0 / steep.det_sin();
         assert!((area(&s, "Pyramid") - want_pyramid).abs() < want_pyramid * 1e-9, "{} vs {want_pyramid}", area(&s, "Pyramid"));
-        assert!((bounds(&s, "Pyramid").max.z - 10.0 / steep.tan()).abs() < 1e-9);
+        assert!((bounds(&s, "Pyramid").max.z - 10.0 / steep.det_tan()).abs() < 1e-9);
         // So does a circle: leaning in by 60°, radius 5 closes 5 / tan 60° up, and the sheet is the
         // cone to that apex, π · 5 · 5 / sin 60°, as the solid's is.
         run(&mut s, "surface.extrude", json!({"sketch": "C", "curves": [circle], "distance": 10, "taper": "-60 deg", "body_name": "Apex"}));
         let lean = 60f64.to_radians();
-        let want_apex = PI * 25.0 / lean.sin();
+        let want_apex = PI * 25.0 / lean.det_sin();
         assert!((area(&s, "Apex") - want_apex).abs() < want_apex * 1e-3, "{} vs {want_apex}", area(&s, "Apex"));
-        assert!((bounds(&s, "Apex").max.z - 5.0 / lean.tan()).abs() < 1e-6);
+        assert!((bounds(&s, "Apex").max.z - 5.0 / lean.det_tan()).abs() < 1e-6);
         // Refused: a taper that is no angle, and a corner rule that is none of the three.
         assert!(s.execute("surface.extrude", &json!({"sketch": "R", "distance": 10, "taper": "5 mm"})).is_err());
         assert!(s.execute("surface.extrude", &json!({"sketch": "R", "distance": 10, "taper": "10 deg", "corner": "sharp"})).is_err());
+    }
+
+    #[test]
+    fn stitch_accepts_an_intentionally_open_sheet() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "B", [10.0, 0.0], [20.0, 10.0]);
+        let bad = json!({"bodies": ["A", "Missing"], "allow_open": true});
+        assert!(s.execute("surface.stitch", &bad).is_err());
+        assert_eq!(s.world_state().unwrap().bodies.len(), 2);
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "name": "Join", "allow_open": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        let id = s.doc.features.last().unwrap().id;
+        let check = |s: &Session| {
+            let state = s.world_state().unwrap();
+            assert_eq!(state.bodies.len(), 1);
+            let body = &state.body("A").unwrap().body;
+            assert_eq!((body.face_count(), body.edge_count(), body.open_edge_count().unwrap()), (2, 7, 6));
+            assert!((area(s, "A") - 200.0).abs() < 1e-9);
+            assert!(s.model.result(id).unwrap().warning.is_none());
+        };
+        check(&s);
+
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&cold);
+        run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"]}}));
+        check(&cold);
+        run(&mut cold, "timeline.redefine", json!({"feature":"Join", "command":"surface.stitch", "params":{"bodies":["A","B"], "allow_open":false}}));
+        assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some("Stitch result `A` remains open (boundary edges: 6)."));
     }
 
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
@@ -2429,7 +2895,7 @@ mod tests {
             json!({"sketch": "S", "curves": ["side"], "axis": "y", "angle": "90 deg", "symmetric": true, "body_name": "Both"}),
         );
         let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body("Both").unwrap().body).unwrap().bbox;
-        let z = 3.0 * (PI / 4.0).sin();
+        let z = 3.0 * (PI / 4.0).det_sin();
         assert!((bb.min.z + z).abs() < 1e-3 && (bb.max.z - z).abs() < 1e-3, "{bb:?}");
         run(&mut s, "surface.revolve", json!({"sketch": "S", "curves": ["slant"], "axis": "y", "body_name": "Cone"}));
         close(area(&s, "Cone"), PI * 3.0 * 5.0);
@@ -2565,6 +3031,38 @@ mod tests {
         ]);
         run(&mut s, "surface.revolve", legacy);
         assert!(s.world_state().unwrap().body("Q").unwrap().is_closed());
+    }
+
+    /// #21969 through the file: a design saved with its model opens with that model, nothing
+    /// evaluated, and the closed full turn in it is still a surface body there. The saved model
+    /// used to leave out what kind of body a surface operation made, so the turn opened as a
+    /// solid of 750π mm³ that a boolean took, until something made it evaluate again.
+    #[test]
+    fn a_closed_surface_opened_from_its_saved_model_is_still_a_surface() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [10, -10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "name": "Turn", "body_name": "R"}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 4, "height": 4, "corner": [6, -2, 2], "body_name": "Block"}));
+        let path = std::env::temp_dir().join(format!("solidcraft-closed-surface-{}.solidcraft", std::process::id()));
+        std::fs::write(&path, s.design_container(solidcraft_io::DesignCompression::Fast, false, true).unwrap()).unwrap();
+        let mut t = Session::default();
+        let opened = t.execute("doc.open", &json!({"path": path}));
+        std::fs::remove_file(&path).unwrap();
+        opened.unwrap();
+        assert_eq!(t.model.results.len(), s.model.results.len());
+        assert!(t.model.results.iter().zip(&s.model.results).all(|(a, b)| a.ms == b.ms), "taken from the file, not evaluated");
+        let kind = |s: &Session| {
+            let st = s.world_state().unwrap();
+            let b = st.body("R").unwrap();
+            (b.is_surface(), b.is_closed())
+        };
+        assert_eq!(kind(&t), (true, false), "the closed full turn opens as the surface body it was saved as");
+        let measured = run(&mut t, "inspect.measure", json!({"bodies": ["R"]}));
+        assert!(measured["bodies"][0]["volume_mm3"].is_null(), "{measured}");
+        let err = t.execute("solid.combine", &json!({"target": "Block", "tools": ["R"], "operation": "cut"})).unwrap_err().to_string();
+        assert!(err.contains("R is a surface body: Stitch it into a solid first."), "{err}");
     }
 
     /// #21969, the other surface operations that can close: a circle of radius 2 swept round a
@@ -2777,6 +3275,8 @@ mod tests {
 
     /// Check the command's two original rims and stitch independently made sketch caps.
     /// Keep the checks independent of how the kernel sets the G1 derivative magnitude.
+    /// Ends above g0 are built the way surface lofts saved before #20545's square ends keep
+    /// (`sampled_ends`): along the line between the sections' centres.
     fn circular_surface_loft(ends: Option<[&str; 2]>, offset: f64, reverse: bool, crown: [f64; 2]) -> Session {
         let mut s = Session::default();
         // Equal radii on the offset case make the centre displacement unambiguous:
@@ -2791,6 +3291,7 @@ mod tests {
         let mut params = json!({"sections": names.map(|sketch| json!({"sketch":sketch,"profiles":[0]})), "body_name":"Sheet", "crown": crown});
         if let Some(ends) = ends {
             params["continuity"] = json!(ends);
+            params["sampled_ends"] = json!(true);
         }
         run(&mut s, "surface.loft", params);
         // Off the original +X seam. These points test the command, not agreement
@@ -2871,7 +3372,7 @@ mod tests {
             "surface.loft",
             json!({
                 "sections":[{"sketch":"A","curves":ids},{"sketch":"B","curves":ids}],
-                "body_name":"Walls","continuity":["g1","g0"],"faced":false
+                "body_name":"Walls","continuity":["g1","g0"],"faced":false,"sampled_ends":true
             }),
         );
         // The original clockwise chain has tangent +Y on its west side;
@@ -2893,7 +3394,7 @@ mod tests {
         run(
             &mut s,
             "surface.loft",
-            json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"]}),
+            json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"],"sampled_ends":true}),
         );
         // The west rim is tangent to Y, and its run has no X component.
         // A cancelled centroid moment tips the normal away from X here.
@@ -2908,12 +3409,12 @@ mod tests {
     /// end speed exceeds twice the local gap, a quadratic run retraces itself.
     #[test]
     fn surface_loft_g1_does_not_double_back_at_a_tilted_cap() {
-        let q = 1.0_f64.hypot(0.5);
+        let q = 1.0_f64.det_hypot(0.5);
         for continuity in [["g1", "g0"], ["g0", "g1"]] {
             for crown in [-0.9, 0.0, 3.0] {
                 let mut s = Session::default();
                 for (name, z, slope, width) in [("A", 0.0, 0.0, 10.0), ("B", 5.5, 0.5, 10.0 * q)] {
-                    let scale = 1.0_f64.hypot(slope);
+                    let scale = 1.0_f64.det_hypot(slope);
                     run(&mut s, "sketch.create", json!({"name":name, "plane":{"origin":[0,0,z],"x_dir":[1,0,0],"y_dir":[0,1.0/scale,slope/scale]}}));
                     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-width],"p1":[10,width]}));
                     run(&mut s, "sketch.finish", json!({}));
@@ -2921,7 +3422,7 @@ mod tests {
                 run(
                     &mut s,
                     "surface.loft",
-                    json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":continuity,"crown":[crown,crown]}),
+                    json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":continuity,"crown":[crown,crown],"sampled_ends":true}),
                 );
                 for sketch in ["A", "B"] {
                     run(&mut s, "surface.patch", json!({"sketch":sketch,"profiles":[0],"body_name":format!("Cap{sketch}")}));
@@ -2957,7 +3458,7 @@ mod tests {
             run(
                 &mut s,
                 "surface.loft",
-                json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"]}),
+                json!({"sections":[{"sketch":"A","profiles":[0]},{"sketch":"B","profiles":[0]}],"body_name":"Sheet","continuity":["g1","g0"],"sampled_ends":true}),
             );
             for sketch in ["A", "B"] {
                 run(&mut s, "surface.patch", json!({"sketch":sketch,"profiles":[0],"body_name":format!("Cap{sketch}")}));
@@ -2971,6 +3472,125 @@ mod tests {
                 assert!((volume(&s, "Sheet") - 12.0 * area).abs() < 1e-5);
             }
         }
+    }
+
+    /// A wall extruded 10 up from a circle of radius 10 on XY, and a surface loft "Neck" from
+    /// that circle drawn again at its top (z = 10) to a circle of radius 5 at z = 30, centred
+    /// `aside` along x, with `extra`; with `stitch`, sewn onto the wall as one body, "Wall".
+    fn wall_and_neck(aside: f64, extra: Value, stitch: bool) -> Session {
+        let mut s = Session::default();
+        for (name, z, radius, x) in [("Base", 0, 10, 0.0), ("Top", 10, 10, 0.0), ("Small", 30, 5, aside)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.circle.center", json!({"center": [x, 0], "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "surface.extrude", json!({"sketch": "Base", "profiles": [0], "distance": 10, "body_name": "Wall"}));
+        let mut loft =
+            json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "name": "Neck", "body_name": "Neck"});
+        for (k, v) in extra.as_object().unwrap() {
+            loft[k.as_str()] = v.clone();
+        }
+        run(&mut s, "surface.loft", loft);
+        if stitch {
+            run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Neck"]}));
+        }
+        s
+    }
+
+    /// The seam on the wall's top rim (z = 10), measured with `inspect.continuity` on the exact
+    /// faces: its order, worst normal angle (degrees), curvature jump (1/mm) and jump of the
+    /// curvature's change (1/mm²).
+    fn rim_seam(s: &mut Session) -> (String, f64, f64, f64) {
+        let h = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let v = run(s, "inspect.continuity", json!({"body": "Wall", "edges": [[h, h, 10.0]], "samples": 65}));
+        let e = v["bodies"][0]["edges"].as_array().and_then(|a| a.first()).cloned().unwrap_or_default();
+        let at = |k: &str| e[k]["value"].as_f64().unwrap_or(f64::NAN);
+        (
+            e["order"].as_str().unwrap_or_default().to_string(),
+            at("normal_angle_deg"),
+            at("curvature_jump_per_mm"),
+            at("curvature_change_jump_per_mm2"),
+        )
+    }
+
+    /// A surface loft through sketch sections meets the straight extrusion of its end section
+    /// with the continuity asked, exactly, as a solid loft does (#20545): measured across the rim
+    /// where it is stitched onto a wall extruded from that section, at `inspect.continuity`'s
+    /// default tolerances (1°, 0.01 /mm, 0.001 /mm²). g0 is the ruled cone from radius 10 to 5
+    /// over 20, a crease of atan(5 / 20) = 14.04°; g1 leaves square to the section's plane,
+    /// tangent to the wall; g2 also has the wall's zero curvature up the rim; g3 also its zero
+    /// change. At crown 0 the order found is the one asked, and the next one above it fails. Each
+    /// order holds at every crown, which only changes how fast the end leaves.
+    #[test]
+    fn a_surface_loft_meets_the_extrusion_of_its_section_with_the_continuity_asked() {
+        let crease = (5.0_f64 / 20.0).det_atan().to_degrees();
+        let mut seen = Vec::new();
+        for crown in [0.0, -0.9, 3.0] {
+            for g in ["g0", "g1", "g2", "g3"] {
+                let mut s = wall_and_neck(0.0, json!({"continuity": [g, "g0"], "crown": [crown, 0.0]}), true);
+                let (order, angle, bend, change) = rim_seam(&mut s);
+                seen.push((g, crown, order, angle, bend, change));
+            }
+        }
+        for (g, crown, order, angle, bend, change) in &seen {
+            eprintln!("{g}, crown {crown}: order {order}, normal angle {angle:.3e} deg, curvature jump {bend:.3e} /mm, its change {change:.3e} /mm2");
+        }
+        for (g, crown, order, angle, bend, change) in &seen {
+            // The order asked always holds. At crown 0 the next one fails, as for a solid loft's
+            // end; a fuller end (crown 3) leaves the wall so slowly that the bend it keeps falls
+            // under the analysis's curvature tolerance too.
+            assert!(order.as_str() >= *g, "crown {crown}: {seen:?}");
+            if *crown == 0.0 {
+                assert_eq!(order, g, "{seen:?}");
+            }
+            let k = g[1..].parse::<u8>().unwrap();
+            if k == 0 {
+                assert!((angle - crease).abs() < 1e-6, "{g}: {angle} vs {crease}");
+            } else {
+                assert!(*angle < 1e-4, "{g}, crown {crown}: {angle}");
+            }
+            if k >= 2 {
+                assert!(*bend < 1e-6, "{g}, crown {crown}: {bend}");
+            }
+            if k >= 3 {
+                assert!(*change < 1e-7, "{g}, crown {crown}: {change}");
+            }
+        }
+    }
+
+    /// A surface loft saved before square ends (`sampled_ends`, which the format step gives every
+    /// saved surface loft with an end above g0) keeps its surface through reopening and through a
+    /// redefine that keeps its continuity; one that picks other continuity gets square ends, the
+    /// surface a new surface loft with that continuity is, to the bit. With the small circle 3
+    /// aside, the sampled end leaves towards its centre and the square one along the wall, so the
+    /// two are different surfaces.
+    #[test]
+    fn a_surface_loft_saved_with_sampled_ends_keeps_them_until_its_continuity_changes() {
+        let sampled = |s: &Session| matches!(s.doc.find_feature("Neck").unwrap().kind, FeatureKind::SurfaceLoft { sampled_ends: true, .. });
+        let square = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"]}), false);
+        assert!(!sampled(&square));
+        assert!(!square.doc.to_json().contains("sampled_ends"), "a new surface loft saves no mark");
+        let old = wall_and_neck(3.0, json!({"continuity": ["g2", "g0"], "sampled_ends": true}), false);
+        let area_old = area(&old, "Neck");
+        assert!((area_old - area(&square, "Neck")).abs() > 1e-3, "the two ends are different surfaces: {area_old}");
+        let mut old = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
+        assert!(sampled(&old));
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let params = json!({"sections": [{"sketch": "Top", "profiles": [0]}, {"sketch": "Small", "profiles": [0]}], "body_name": "Neck"});
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": params.clone()}));
+        assert!(sampled(&old), "a redefine that names no continuity keeps the sampled ends");
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let mut same = params.clone();
+        same["continuity"] = json!(["G2", "g0"]);
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": same}));
+        assert!(sampled(&old), "nor does one that names the same continuity");
+        assert_eq!(area(&old, "Neck").to_bits(), area_old.to_bits());
+        let mut other = params;
+        other["continuity"] = json!(["g3", "g0"]);
+        run(&mut old, "timeline.redefine", json!({"feature": "Neck", "command": "surface.loft", "params": other}));
+        assert!(!sampled(&old), "other continuity gets square ends");
+        let new_g3 = wall_and_neck(3.0, json!({"continuity": ["g3", "g0"]}), false);
+        assert_eq!(area(&old, "Neck").to_bits(), area(&new_g3, "Neck").to_bits());
     }
 
     /// A surface loft's walls face out of the region its closed sections bound, as a solid
@@ -3142,8 +3762,8 @@ mod tests {
     /// cleanly refused.
     #[test]
     fn surface_loft_through_3d_sketch_curves_with_guide_rails() {
-        use solidcraft_geom::brep::eval::SurfaceEval;
         use solidcraft_geom::prelude::*;
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
 
         let mut s = Session::default();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Space"}));
@@ -3189,7 +3809,7 @@ mod tests {
                 .faces
                 .iter()
                 .filter_map(|f| {
-                    let ev = SurfaceEval::new(&f.surface).ok()?;
+                    let ev = solidcraft_kernel::record_surface(&f.surface).ok()?;
                     let uv = ev.project(p, None, f64::INFINITY)?;
                     Some(ev.point(uv)?.dist(p))
                 })
@@ -3391,7 +4011,7 @@ mod tests {
                 "surface.loft",
                 json!({"sections": [{"sketch": "Low", "curves": ["a"]}, {"sketch": "High", "curves": [line]}], "continuity": ["g1", "g1"], "body_name": line}),
             );
-            let (got, want) = (area(&s, line), 10.0 * gap.hypot(10.0));
+            let (got, want) = (area(&s, line), 10.0 * gap.det_hypot(10.0));
             assert!((got - want).abs() < want * 1e-6, "{line}: area {got} vs a flat strip's {want}");
         }
     }
@@ -3698,7 +4318,7 @@ mod tests {
         let pi = std::f64::consts::PI;
         assert!((area(&s, "Half") - (150.0 * pi - 100.0)).abs() < 150.0 * pi * 1e-3, "{}", area(&s, "Half"));
         let name = solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first().cloned().unwrap();
-        let on = [10.0 * 2.5f64.cos(), 10.0 * 2.5f64.sin(), 5.0];
+        let on = [10.0 * 2.5f64.det_cos(), 10.0 * 2.5f64.det_sin(), 5.0];
         assert!(s.execute("surface.untrim", &json!({"face": {"body": "Half", "point": on}})).is_err(), "no holes, outer kept");
         run(&mut s, "surface.untrim", json!({"face": {"body": "Half", "point": on}, "outer": true, "in_place": true}));
         let st = s.world_state().unwrap();
@@ -3751,7 +4371,7 @@ mod tests {
         let pi = std::f64::consts::PI;
         let mut s = Session::default();
         quarter_cylinder(&mut s, "Strip");
-        let top = [10.0 * (pi / 4.0).cos(), 10.0 * (pi / 4.0).sin(), 20.0];
+        let top = [10.0 * (pi / 4.0).det_cos(), 10.0 * (pi / 4.0).det_sin(), 20.0];
         run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [top], "distance": "5 mm", "name": "Up"}));
         let want = 10.0 * pi / 2.0 * 25.0;
         assert!((area(&s, "Strip") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Strip"));
@@ -3806,7 +4426,7 @@ mod tests {
         let mut s = Session::default();
         quarter_cylinder(&mut s, "Strip");
         let before = s.doc.features.len();
-        let top = [10.0 * (std::f64::consts::PI / 4.0).cos(), 10.0 * (std::f64::consts::PI / 4.0).sin(), 20.0];
+        let top = [10.0 * (std::f64::consts::PI / 4.0).det_cos(), 10.0 * (std::f64::consts::PI / 4.0).det_sin(), 20.0];
         for p in [
             json!({"body": "Strip", "edges": [top]}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "sideways"}),
@@ -3818,6 +4438,17 @@ mod tests {
             json!({"body": "Nope", "edges": [top], "distance": 5}),
         ] {
             assert!(s.execute("surface.extend", &p).is_err(), "{p}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // A distance past a kilometre is refused for its size, in every mode; one that is not
+        // positive is refused as such. Before, 10 km said "the extension distance must be positive".
+        for mode in ["natural", "tangent", "curvature", "law"] {
+            let far = json!({"body": "Strip", "edges": [top], "distance": "10000000 mm", "mode": mode});
+            let e = s.execute("surface.extend", &far).expect_err(mode).to_string();
+            assert!(e.contains("the extension distance must be at most 1000000 mm"), "{mode}: {e}");
+            let back = json!({"body": "Strip", "edges": [top], "distance": "-2 mm", "mode": mode});
+            let e = s.execute("surface.extend", &back).expect_err(mode).to_string();
+            assert!(e.contains("the extension distance must be positive"), "{mode}: {e}");
         }
         assert_eq!(s.doc.features.len(), before);
     }
@@ -3852,7 +4483,7 @@ mod tests {
         assert!((area(&s, "Sheet") - 150.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         let bb = bbox(&s, "Sheet");
         assert!(
-            (bb.max.x - (10.0 + 5.0 * 30f64.to_radians().cos())).abs() < 1e-9 && (bb.max.z - 2.5).abs() < 1e-9 && bb.min.z.abs() < 1e-9,
+            (bb.max.x - (10.0 + 5.0 * 30f64.to_radians().det_cos())).abs() < 1e-9 && (bb.max.z - 2.5).abs() < 1e-9 && bb.min.z.abs() < 1e-9,
             "{bb:?}"
         );
         let saved = s.doc.to_json();
@@ -3899,7 +4530,7 @@ mod tests {
         assert!((bbox(&s, "S").min.x + 25.0).abs() < 1e-9, "{:?}", bbox(&s, "S"));
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "surface.extend", json!({"body": "S", "edges": [[0, 0, 5]], "mode": "law", "angle": "30 deg", "up_to": {"body": "Wall"}}));
-        let want = 200.0 + 10.0 * 25.0 / 30f64.to_radians().cos();
+        let want = 200.0 + 10.0 * 25.0 / 30f64.to_radians().det_cos();
         assert!((area(&s, "S") - want).abs() < 1e-6, "{} vs {want}", area(&s, "S"));
         // The mode and target are saved and read back.
         let saved = s.doc.to_json();
@@ -3915,7 +4546,7 @@ mod tests {
         let pi = std::f64::consts::PI;
         let mut s = Session::default();
         quarter_cylinder(&mut s, "Strip");
-        let top = [10.0 * (pi / 4.0).cos(), 10.0 * (pi / 4.0).sin(), 20.0];
+        let top = [10.0 * (pi / 4.0).det_cos(), 10.0 * (pi / 4.0).det_sin(), 20.0];
         run(&mut s, "surface.extend", json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law"}));
         let want = 125.0 * pi;
         assert!((area(&s, "Strip") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Strip")); // (measured on meshes)
@@ -3924,7 +4555,7 @@ mod tests {
         let want = 100.0 * pi + pi / 4.0 * 22.5 * 5.0;
         assert!((area(&s, "Strip") - want).abs() < want * 1e-3, "{} vs {want}", area(&s, "Strip")); // (measured on meshes)
         let bb = bbox(&s, "Strip");
-        assert!((bb.max.z - (20.0 + 5.0 * 30f64.to_radians().cos())).abs() < 1e-6 && (bb.max.x - 12.5).abs() < 1e-6, "{bb:?}");
+        assert!((bb.max.z - (20.0 + 5.0 * 30f64.to_radians().det_cos())).abs() < 1e-6 && (bb.max.x - 12.5).abs() < 1e-6, "{bb:?}");
     }
 
     /// A trimmed edge (#17384): the square sheet cut to the quarter disc of radius 8 by a sketch
@@ -3960,7 +4591,7 @@ mod tests {
         quarter_cylinder(&mut s, "Strip");
         run(&mut s, "solid.box", json!({"corner": [30, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
         let before = s.doc.features.len();
-        let top = [10.0 * (std::f64::consts::PI / 4.0).cos(), 10.0 * (std::f64::consts::PI / 4.0).sin(), 20.0];
+        let top = [10.0 * (std::f64::consts::PI / 4.0).det_cos(), 10.0 * (std::f64::consts::PI / 4.0).det_sin(), 20.0];
         for p in [
             json!({"body": "Strip", "edges": [top], "distance": 5, "angle": "10 deg"}),
             json!({"body": "Strip", "edges": [top], "distance": 5, "mode": "law", "angle": "90 deg"}),
@@ -4109,7 +4740,7 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         let (r, a): (f64, f64) = (10.0, 3.0);
         let n = 4000;
-        let f = |phi: f64| 2.0 * a * a * phi.cos().powi(2) * r / (r * r - (a * phi.sin()).powi(2)).sqrt();
+        let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
         let h = pi / n as f64;
         let ends = (0..=n)
             .map(|k| {
@@ -4124,7 +4755,7 @@ mod tests {
             .sum::<f64>()
             * h
             / 3.0;
-        let inside = 16.0 * 2.0 * r * (a / r).asin() + ends;
+        let inside = 16.0 * 2.0 * r * (a / r).det_asin() + ends;
         run(&mut s, "surface.trim", json!({"body": "Half", "curves": {"sketch": "Slot"}, "keep": [0, 10, 20]}));
         // (Measured on meshes.)
         assert!((area(&s, "Half") - inside).abs() < inside * 1e-3, "{} vs {inside}", area(&s, "Half"));
@@ -4169,7 +4800,7 @@ mod tests {
         run(&mut s, "sketch.slot.overall", json!({"p0": [0, -9], "p1": [0, -31], "width": 6}));
         run(&mut s, "sketch.finish", json!({}));
         let (r, a, d): (f64, f64, f64) = (10.0, 3.0, 20.0);
-        let inside = 32.0 * r * (a / d).atan() + 2.0 * pi * r * ((a * a + d * d).sqrt() - d);
+        let inside = 32.0 * r * (a / d).det_atan() + 2.0 * pi * r * ((a * a + d * d).sqrt() - d);
         let all = pi * r * 40.0;
         let bound = 45e-6 * 2.0 * pi * a;
         // The kernel's own integral over the trimmed faces, to a relative 1e-8.
@@ -4402,7 +5033,7 @@ mod tests {
         // The cover is a smooth surface on the rim, close to the cylinder that cut it (its area
         // within 1% of the cylinder's inside the rim).
         let area = solidcraft_kernel::measure(cover).unwrap().area;
-        let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).asin();
+        let want = 28.0 * 40.0 * 2.0 * (14.0f64 / 40.0).det_asin();
         assert!((area - want).abs() < want * 1e-2, "{area} vs {want}");
         assert!(s.execute("surface.thicken", &json!({"bodies": ["Nope"], "thickness": 1})).is_err());
         assert!(s.execute("surface.trim", &json!({"body": "Sheet"})).is_err());
@@ -4990,7 +5621,7 @@ mod tests {
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 40], "body_name": "High"}));
         run(&mut s, "surface.unstitch", json!({"body": "High", "faces": [[0, 0, 40]]}));
         let rim = |z: f64| -> Value {
-            json!((0..8).map(|k| f64::from(k) * 0.785 + 0.1).map(|a| json!([10.0 * a.cos(), 10.0 * a.sin(), z])).collect::<Vec<_>>())
+            json!((0..8).map(|k| f64::from(k) * 0.785 + 0.1).map(|a| json!([10.0 * a.det_cos(), 10.0 * a.det_sin(), z])).collect::<Vec<_>>())
         };
         // Unstitching keeps the wall under the body's own name.
         let blend = json!({"from": {"body": "Low", "edges": rim(30.0)}, "to": {"body": "High", "edges": rim(40.0)}, "continuity": ["g1", "g1"], "body_name": "Neck"});
@@ -5003,7 +5634,7 @@ mod tests {
             grid.iter()
                 .map(|row| {
                     let (a, b) = (row[0], row[row.len() - 1]);
-                    (a.y.atan2(a.x) - b.y.atan2(b.x)).rem_euclid(std::f64::consts::TAU).to_degrees()
+                    (a.y.det_atan2(a.x) - b.y.det_atan2(b.x)).rem_euclid(std::f64::consts::TAU).to_degrees()
                 })
                 .map(|d| d.min(360.0 - d))
                 .fold(0.0, f64::max)
@@ -5034,7 +5665,7 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "body_name": "Tube"}));
         run(&mut s, "surface.unstitch", json!({"body": "Tube", "faces": [[0, 0, 30]]}));
-        let rim: Vec<Value> = (0..8).map(|k| f64::from(k) * 0.785).map(|a| json!([10.0 * a.cos(), 10.0 * a.sin(), 30.0])).collect();
+        let rim: Vec<Value> = (0..8).map(|k| f64::from(k) * 0.785).map(|a| json!([10.0 * a.det_cos(), 10.0 * a.det_sin(), 30.0])).collect();
         (s, json!(rim))
     }
 
@@ -5267,6 +5898,31 @@ mod tests {
         assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
     }
 
+    /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
+    /// as it was. Before, Stitch failed inside the kernel ("SMLib failed (status 1001)") and
+    /// Thicken made two identical 10 × 10 × 2 solids of the one sheet.
+    #[test]
+    fn stitch_and_thicken_refuse_a_body_listed_twice() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "SheetA", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "XY", "SheetB", [10.0, 0.0], [20.0, 10.0]);
+        let before = s.doc.features.len();
+        for (cmd, p) in [
+            ("surface.stitch", json!({"bodies": ["SheetA", "SheetA"]})),
+            ("surface.stitch", json!({"bodies": ["SheetA", "SheetB", "SheetA"]})),
+            ("surface.thicken", json!({"bodies": ["SheetA", "SheetA"], "thickness": 2})),
+        ] {
+            let e = s.execute(cmd, &p).expect_err(&p.to_string()).to_string();
+            assert!(e.contains("body `SheetA` was listed more than once"), "{cmd} {p}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // Each named once, both still work.
+        run(&mut s, "surface.thicken", json!({"bodies": ["SheetA"], "thickness": 2, "body_name": "Slab"}));
+        assert!((volume(&s, "Slab") - 200.0).abs() < 1e-9);
+        run(&mut s, "surface.stitch", json!({"bodies": ["SheetA", "SheetB"]}));
+        assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
+    }
+
     /// Unstitching and re-stitching a middle body preserves its rank in both flat multi-body
     /// models and multi-component assemblies (where root features must not pull a subcomponent's
     /// body into root at rank 0).
@@ -5341,5 +5997,55 @@ mod tests {
         run(&mut s, "surface.stitch", json!({"bodies": ["SheetA", "SheetB"], "body_name": "SheetA"}));
         assert_eq!(body_names(&s), ["Peer", "SheetA"]);
         assert!((area(&s, "SheetA") - 200.0).abs() < 1e-9);
+    }
+
+    /// A required length past the 1e9 a number may be, or a value that is no number or expression,
+    /// is refused naming what is wrong with it, as Extrude's distance is, in every surface command
+    /// that requires one; left out, it is still "required". Before, a distance of 1e10 said
+    /// "`distance` is required".
+    #[test]
+    fn a_required_length_out_of_range_is_refused_for_its_value() {
+        let mut s = Session::default();
+        // A in the XY plane (x -10..10, y -10..10); B in the XZ plane (x -10..10, z -10..10).
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        let seam = json!({"a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]}});
+        let with = |base: &Value, key: &str, v: Value| {
+            let mut p = base.clone();
+            p[key] = v;
+            p
+        };
+        let cases = [
+            ("surface.offset", json!({"faces": [[0, 5, 0]]}), "distance", "`distance` is required"),
+            ("surface.thicken", json!({"bodies": ["A"]}), "thickness", "`thickness` is required"),
+            ("surface.extend", json!({"body": "A", "edges": [[10, 0, 0]]}), "distance", "`distance` is required (or `up_to`)"),
+            ("surface.ruled", json!({"body": "A", "edges": [[10, 0, 0]]}), "distance", "`distance` is required"),
+            (
+                "surface.ruled",
+                json!({"body": "A", "edges": [[10, 0, 0]], "distance": 5, "mode": "angle"}),
+                "angle",
+                "`angle` is required with mode angle",
+            ),
+            ("surface.fillet", seam.clone(), "radius", "`radius` is required"),
+            ("surface.chamfer", seam.clone(), "distance", "`distance` is required"),
+        ];
+        let before = s.doc.features.len();
+        let mut wrong = Vec::new();
+        for (cmd, base, key, missing) in &cases {
+            for (given, want) in [
+                (json!(1e10), format!("`{key}` must be a number between -1e9 and 1e9")),
+                (json!(true), format!("`{key}` must be a number or an expression")),
+                (Value::Null, missing.to_string()),
+            ] {
+                let p = if given.is_null() { base.clone() } else { with(base, key, given.clone()) };
+                match s.execute(cmd, &p) {
+                    Ok(_) => wrong.push(format!("{cmd} {key}={given}: accepted")),
+                    Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{cmd} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(s.doc.features.len(), before);
     }
 }

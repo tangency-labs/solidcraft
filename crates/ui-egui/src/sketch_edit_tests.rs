@@ -330,6 +330,111 @@ mod exit_keeps_view {
     }
 }
 
+/// Owner, 2026-12-11: a pan while the view turned to face a new sketch stopped the turn half way,
+/// leaving the sketch seen at a slant. A pan or zoom now lets the turn finish exactly square on to
+/// the sketch, the pan and zoom kept; an orbit is the user turning the view, which stops the turn
+/// where it is.
+mod entry_turn_with_navigation {
+    use crate::prefs::NavButton;
+    use crate::scenario::Harness;
+    use egui::{Event, PointerButton, Pos2, vec2};
+    use serde_json::json;
+    use solidcraft_viewport::Camera;
+
+    /// A sketch just started on XY from the iso view, the middle button mapped to `middle`; the
+    /// view is still turning to face the sketch. With the camera the turn ends on, and a spot of
+    /// the view to navigate on.
+    fn turning(middle: &str) -> (Harness, Camera, Pos2) {
+        let mut h = Harness::new();
+        h.app.preferences.nav_button_map.insert(NavButton::Middle.id().to_owned(), middle.to_owned());
+        h.call("ui.view", json!({"view": "iso"}));
+        h.settle();
+        // As the plane's click starts it, without the step's settling frames: the turn has
+        // not begun to move yet.
+        let before = h.app.cam;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        assert!(h.app.look_at_opened_sketch(before), "the view turns to face the sketch");
+        h.frames(10);
+        let facing = h.app.cam_anim.expect("the view is turning to face the sketch").to;
+        let at = h.app.viewport.rect.expect("the view is drawn").center() + vec2(-120.0, 60.0);
+        (h, facing, at)
+    }
+
+    fn middle(at: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos: at, button: PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE }
+    }
+
+    /// A middle drag from `at`, a frame each step.
+    fn drag(h: &mut Harness, at: Pos2) {
+        h.frame_with(vec![Event::PointerMoved(at), middle(at, true)]);
+        for step in 1..=4 {
+            h.frame_with(vec![Event::PointerMoved(at + vec2(15.0, 10.0) * step as f32)]);
+        }
+        h.frame_with(vec![middle(at + vec2(60.0, 40.0), false)]);
+    }
+
+    fn direction(cam: &Camera) -> (f64, f64, f64) {
+        (cam.yaw, cam.pitch, cam.roll)
+    }
+
+    /// Left alone, the turn ends on the camera facing the sketch, its view along the normal.
+    #[test]
+    fn the_turn_ends_square_on() {
+        let (mut h, facing, _) = turning("pan");
+        h.frames(120);
+        assert!(h.app.cam_anim.is_none());
+        assert_eq!(h.app.cam, facing);
+        let back = h.app.cam.back();
+        assert!(back.z > 0.0 && back.x.abs().max(back.y.abs()) < 1e-5, "{back:?}");
+    }
+
+    #[test]
+    fn a_pan_while_turning_still_ends_square_on() {
+        let (mut h, facing, at) = turning("pan");
+        drag(&mut h, at);
+        assert!(h.app.cam_anim.is_some(), "the pan does not stop the turn");
+        h.frames(120);
+        assert!(h.app.cam_anim.is_none());
+        let cam = h.app.cam;
+        assert_eq!(direction(&cam), direction(&facing), "square on to the sketch, exactly as without the pan");
+        assert_eq!(cam.distance, facing.distance, "a pan does not zoom");
+        // The pan is kept: the sketch moved across the screen, not toward it.
+        let moved = facing.frame_coords(cam.target);
+        assert!(moved.x.abs().max(moved.y.abs()) > 1.0 && moved.z.abs() < 1e-6, "{moved:?}");
+    }
+
+    #[test]
+    fn a_wheel_zoom_while_turning_still_ends_square_on() {
+        let (mut h, facing, at) = turning("pan");
+        let wheel = Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, 120.0),
+            modifiers: egui::Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+        };
+        h.frame_with(vec![Event::PointerMoved(at), wheel]);
+        h.frames(2);
+        assert!(h.app.cam_anim.is_some(), "the zoom does not stop the turn");
+        h.frames(120);
+        let cam = h.app.cam;
+        assert_eq!(direction(&cam), direction(&facing));
+        assert!((cam.distance / facing.distance - 1.0).abs() > 0.01, "the zoom is kept: {} vs {}", cam.distance, facing.distance);
+    }
+
+    /// An orbit is the user turning the view: the turn stops and the view is theirs.
+    #[test]
+    fn an_orbit_while_turning_takes_the_view_over() {
+        let (mut h, facing, at) = turning("orbit");
+        drag(&mut h, at);
+        assert!(h.app.cam_anim.is_none(), "the orbit stops the turn");
+        let cam = h.app.cam;
+        h.frames(60);
+        assert_eq!(h.app.cam, cam, "and nothing turns the view back");
+        assert_ne!(direction(&cam), direction(&facing));
+    }
+}
+
 /// OK and Cancel in the view's corner (#6709): in a sketch without a dialog, the check is Finish
 /// Sketch and the cross Cancel Sketch, as on the ribbon; with a dialog open in the sketch, the pair
 /// answers the dialog and the sketch stays open.
@@ -832,6 +937,89 @@ fn several_features_from_one_used_sketch_with_apply() {
     h.settle();
 }
 
+/// #27727: Extrude opened with nothing selected takes its first profile by a click. The sketch of
+/// that profile stays shown until the window closes, as the sketch an Extrude started from does
+/// (#6940): after Apply the extrusion uses the sketch, and its other profiles can still be
+/// clicked for the next one. Closing the window hides the used sketch again.
+#[test]
+fn extrude_opened_with_nothing_selected_keeps_the_sketch_of_its_first_profile_shown() {
+    use crate::dialogs::Kind;
+    use serde_json::json;
+    use solidcraft_engine::Sel;
+    let shown = |h: &crate::scenario::Harness, sketch| solidcraft_engine::view::sketch_shown(&h.app.session, sketch);
+    let profile_at = |h: &crate::scenario::Harness, sketch, x: f64, y: f64| {
+        crate::open_meshing::session_world(&h.app.session)
+            .sketch(sketch)
+            .and_then(|ss| ss.profiles.iter().position(|p| p.contains(cad_values::Vec2::new(x, y))))
+            .unwrap()
+    };
+    let picked = |h: &crate::scenario::Harness| h.app.dialog.as_ref().and_then(|d| d.inputs.first()).map(|i| i.items.clone()).unwrap_or_default();
+    // The preview and the extrusion compute off the window thread: wait, as a person does.
+    let wait = |h: &mut crate::scenario::Harness, features: usize| {
+        for _ in 0..3000 {
+            if !h.app.preview.busy && h.app.applying.is_none() && h.app.session.doc.features.len() >= features {
+                break;
+            }
+            h.frames(1);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        h.frames(2);
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [30, 10]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("select.set", json!({"items": []})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.settle();
+    let features = h.app.session.doc.features.len();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Extrude { .. })), "Extrude is open");
+    assert!(picked(&h).is_empty(), "nothing is picked when Extrude opens: {:?}", picked(&h));
+    assert!(shown(&h, sketch), "the unused sketch is shown");
+    h.step(&json!({"click": {"world": [5, 5, 0]}})).unwrap();
+    h.settle();
+    assert_eq!(picked(&h), vec![Sel::Profile { sketch, index: profile_at(&h, sketch, 5.0, 5.0) }], "the click picks the first rectangle");
+    wait(&mut h, features);
+    assert!(shown(&h, sketch), "the sketch is shown after its first profile is picked");
+    for attempt in 0..4 {
+        h.step(&json!({"click": {"handle": "dialog:apply"}})).unwrap();
+        wait(&mut h, features + 1);
+        if h.app.session.doc.features.len() > features {
+            break;
+        }
+        assert!(attempt < 3, "Apply made no extrusion");
+        h.settle();
+    }
+    h.settle();
+    assert!(h.app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Extrude { .. })), "Apply keeps Extrude open");
+    assert!(solidcraft_engine::view::sketch_consumed(&h.app.session, sketch), "the applied extrusion uses the sketch");
+    assert!(shown(&h, sketch), "the sketch stays shown for the next profile");
+    h.step(&json!({"click": {"world": [25, 5, 0]}})).unwrap();
+    h.settle();
+    assert_eq!(picked(&h), vec![Sel::Profile { sketch, index: profile_at(&h, sketch, 25.0, 5.0) }], "the click picks the second rectangle");
+    // The eye shows the used sketch as on while the window draws it, so one click hides it.
+    // Without the eye's hiding (taken away here without the Show that keeps a used sketch
+    // shown), the window shows it again.
+    assert!(crate::browser::sketch_visible(&h.app, sketch), "the eye is on for the sketch the window shows");
+    crate::browser::set_sketch_visible(&mut h.app, sketch, false);
+    h.settle();
+    assert!(!shown(&h, sketch), "the eye hides the sketch while Extrude is open");
+    h.app.session.visibility.hidden_sketches.retain(|id| *id != sketch);
+    h.settle();
+    assert!(shown(&h, sketch), "no longer hidden by the eye, the sketch is shown again");
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.features.len(), features + 1, "Cancel keeps what Apply made and adds nothing");
+    assert!(!shown(&h, sketch), "the used sketch is hidden again once the window closes");
+    assert!(!h.app.session.visibility.shown_sketches.contains(&sketch), "nothing keeps the used sketch shown afterwards");
+}
+
 /// #6940: Apply in a fillet window starts the next fillet with no edges, and forgets the edges it
 /// applied, so a Tangent Chain toggle cannot bring them back into the next one.
 #[test]
@@ -963,7 +1151,6 @@ mod remembered_sketch_views {
     use super::*;
     use crate::scenario::Harness;
     use crate::sketch_palette::SketchOpenView;
-    use solidcraft_engine::Session;
 
     #[test]
     fn three_modes_keep_the_old_default_and_distinguish_finish_from_cancel() {
@@ -1035,7 +1222,7 @@ mod remembered_sketch_views {
         h.app.finish_sketch();
         h.settle();
 
-        crate::documents::open_tab(&mut h.app, Session::default()).unwrap();
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
         assert!(h.app.sketch_last_views.last.is_empty(), "another design has no remembered views");
         crate::documents::switch(&mut h.app, 0);
         assert_eq!(h.app.sketch_last_views.last.get(&id), Some(&saved), "returning to the tab restores its own history");
@@ -1304,7 +1491,7 @@ fn malformed_explicit_sketch_view_is_never_replaced_by_a_fallback() {
     use solidcraft_engine::schema::ParamCheck;
     for check in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
         for view in [json!("1"), json!(-1), json!(1.5)] {
-            let mut session = solidcraft_engine::Session::default();
+            let mut session = solidcraft_engine_app::session();
             session.param_check = check;
             let mut app = SolveApp::new(session, Default::default());
             let before = app.docs.views.to_json();
@@ -1663,7 +1850,7 @@ fn stopped_sketch_catch_up_rejects_even_an_already_finished_worker_result() {
 fn sketch_model_refreshes_are_bounded_and_current_design_gets_the_first_slot() {
     use serde_json::json;
     fn pending() -> solidcraft_engine::Session {
-        let mut session = solidcraft_engine::Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
         // An empty sketch a person entered goes when it finishes, which the model must catch up on.
         session.mark_sketch_entered_by_person();
@@ -1865,6 +2052,16 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.label = None;
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
+    // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    let cut = app
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .unwrap();
+    let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
+    let drawing = app.session.drawing("drawing.inspect").unwrap();
+    let section = drawing.view(cut).unwrap();
+    assert_eq!(drawing.label_text(cut).as_deref(), Some("A-A"));
+    assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, section, 2), "A-A");
+    assert_eq!(crate::drawing_workspace::browser::name_of(&app, cut).as_deref(), Some("A-A"));
 }
 
 #[test]
@@ -1984,7 +2181,7 @@ fn ownerless_sheet_sketch_does_not_receive_hosted_tool_input() {
     use serde_json::json;
     // Headless callers legitimately own no UI tile. Importing that state into a
     // host must not treat the missing owner as permission for every tile.
-    let mut session = solidcraft_engine::Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.execute("solid.box", &json!({"length":40,"width":30,"height":5})).unwrap();
     let made = session.execute("drawing.create", &json!({})).unwrap();
     session.execute("drawing.sketch.create", &json!({"owner":made["sheets"][0]["id"]})).unwrap();
@@ -2046,4 +2243,126 @@ fn extrude_from_an_edited_sketch_with_two_profiles_waits_for_a_pick() {
     h.step(&json!({"start": "solid.extrude"})).unwrap();
     h.settle();
     assert_eq!(h.app.dialog.as_ref().expect("Extrude opens").inputs[0].items, vec![]);
+}
+
+/// #7958: Finish Sketch pressed while a spline is still being placed. The points are placed by
+/// real clicks, the first on the end of a solid line and the last on the end of a construction
+/// line, and the spline they make has to be in the design the file saves.
+#[test]
+fn finish_sketch_adds_the_spline_still_being_placed() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::doc::Document;
+    use solidcraft_engine::sketch::CurveKind;
+
+    // The line type of the end point is not what decides it, so the last click lands on the
+    // end of a solid line and on the end of a construction line.
+    for construction in [false, true] {
+        // The ribbon's Finish runs the command; the palette's and the context menu's call
+        // `finish_sketch` directly. Both have to keep the spline.
+        for ribbon in [false, true] {
+            let mut h = Harness::new();
+            h.app.home.open = false;
+            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[-40, -10], [-20, 0]], "ids": ["base"]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[30, 20], [30, 40]], "construction": construction, "ids": ["guide"]})).unwrap();
+            let sid = h.app.session.active_sketch.unwrap();
+            h.app.cam.distance = 120.0;
+            h.settle();
+            h.step(&json!({"start": "sketch.spline.fit_point"})).unwrap();
+            for at in [[-20.0, 0.0], [5.0, 25.0], [30.0, 40.0]] {
+                h.step(&json!({"click": {"sketch": at}})).unwrap();
+            }
+            assert_eq!(h.app.tool.as_ref().unwrap().pts.len(), 3, "three clicks are placed and none is committed yet");
+            if ribbon {
+                h.app.start("sketch.finish");
+            } else {
+                h.app.finish_sketch();
+            }
+            h.settle();
+            assert!(h.app.session.active_sketch.is_none(), "construction={construction} ribbon={ribbon}: the sketch is left");
+
+            // What the file holds, read back the way a reopened design reads it.
+            let saved = h.app.session.doc.to_json();
+            let reopened = solidcraft_engine_app::session_new(Document::from_json(&saved).unwrap());
+            let state = reopened.model.state();
+            let sk = &state.sketch(sid).unwrap().sketch;
+            let spline = sk
+                .curves
+                .iter()
+                .find_map(|curve| match &curve.kind {
+                    CurveKind::Spline { pts, .. } => Some(pts),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Finish Sketch lost the spline; construction={construction} ribbon={ribbon}; status={:?}", h.app.status));
+            assert_eq!(spline.len(), 3, "construction={construction} ribbon={ribbon}");
+            let end_of = |id: &str| match &sk.curves[sk.curve_index(id).unwrap()].kind {
+                CurveKind::Line { b, .. } => *b,
+                _ => panic!("{id} is a line"),
+            };
+            assert_eq!(spline[0], end_of("base"), "the spline starts on the solid line's end");
+            assert_eq!(spline[2], end_of("guide"), "the spline ends on the other line's end");
+            assert_eq!(sk.curves[sk.curve_index("guide").unwrap()].construction, construction);
+        }
+    }
+}
+
+/// #7958: a spline with fewer than two points makes no curve, so Finish Sketch leaves as it did.
+#[test]
+fn finish_sketch_drops_a_spline_with_fewer_than_two_points() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    for clicks in [0, 1] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.cam.distance = 120.0;
+        h.settle();
+        h.step(&json!({"start": "sketch.spline.fit_point"})).unwrap();
+        for at in [[-20.0, 0.0], [20.0, 10.0]].into_iter().take(clicks) {
+            h.step(&json!({"click": {"sketch": at}})).unwrap();
+        }
+        h.app.finish_sketch();
+        h.settle();
+        assert!(h.app.session.active_sketch.is_none(), "{clicks} clicks: the sketch is left");
+        assert!(h.app.tool.is_none());
+        let state = h.app.session.model.state();
+        let sk = &state.sketch(sid).unwrap().sketch;
+        assert!(sk.curves.is_empty(), "{clicks} clicks make no curve: {:?}", sk.curves);
+    }
+}
+
+/// #7958: a spline the command refuses leaves the sketch open with its points still placed, so
+/// the error can be corrected. Cancel Sketch still leaves without what was not finished.
+#[test]
+fn a_refused_spline_keeps_the_sketch_open_with_its_points() {
+    use crate::scenario::Harness;
+    use cad_values::Vec2;
+    use serde_json::json;
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.start("sketch.spline.fit_point");
+    // Two points on the same spot: the command refuses them ("consecutive points must differ"),
+    // which is the failure a finished tool has to survive.
+    let points = vec![(Vec2::new(10.0, 10.0), None), (Vec2::new(10.0, 10.0), None)];
+    h.app.tool.as_mut().unwrap().pts = points.clone();
+    let before = h.app.session.doc.to_json();
+    h.app.finish_sketch();
+    assert_eq!(h.app.session.active_sketch, Some(sid), "the sketch stays open");
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, points, "the placed points stay");
+    assert_eq!(h.app.session.doc.to_json(), before, "nothing was added");
+    // The ribbon's Finish keeps them too.
+    h.app.start("sketch.finish");
+    assert_eq!(h.app.session.active_sketch, Some(sid));
+    assert_eq!(h.app.tool.as_ref().unwrap().pts, points);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    // Cancel Sketch throws them away, as it always did.
+    h.app.cancel_sketch();
+    assert!(h.app.session.active_sketch.is_none());
+    assert!(h.app.tool.is_none());
+    assert!(h.app.session.doc.features.is_empty());
 }

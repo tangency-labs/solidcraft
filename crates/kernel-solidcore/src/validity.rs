@@ -4,30 +4,7 @@
 
 use crate::{Body, brep_record};
 
-/// What the validity checks found for one body. `Err` holds why a check failed.
-#[derive(Clone, Debug)]
-pub struct Validity {
-    /// The record: structure, then geometry against topology within tolerances.
-    pub record: Result<(), String>,
-    /// SMLib's `check(All)` of the record.
-    pub smlib: Option<SmlibCheck>,
-}
-
-/// SMLib's verdict on a body.
-#[derive(Clone, Debug)]
-pub enum SmlibCheck {
-    Valid,
-    Invalid(String),
-    /// The record can't be built in SMLib yet (a geometry kind the conversion doesn't take): no
-    /// verdict, and no fault of the body's.
-    NotSupported(String),
-}
-
-impl Validity {
-    pub fn ok(&self) -> bool {
-        self.record.is_ok() && !matches!(self.smlib, Some(SmlibCheck::Invalid(_)))
-    }
-}
+pub use solidcraft_kernel_api::validation::{SmlibCheck, Validity};
 
 /// Runs every validity check this build has on `body`.
 pub fn validity(body: &Body) -> Validity {
@@ -37,6 +14,21 @@ pub fn validity(body: &Body) -> Validity {
         solidcore_ops::record_check::agreement(r).map_err(|e| format!("geometry: {e}"))
     });
     Validity { record: checked, smlib: smlib_validity(body) }
+}
+
+/// The largest distance the shared check measures between points of `body`'s record that should
+/// coincide (`solidcore_ops::record_check::largest_gap`: an edge's curve and its vertices, a
+/// pcurve on its surface and its edge's curve, a vertex loop's vertex and its surface), in mm,
+/// past the record's tolerances or within them: the comparison table's measured accuracy
+/// (`docs/design/kernel-layer.md` §8). Read from the record, after the exchange for a body another
+/// kernel holds. `Ok(None)` for a record with nothing to measure.
+///
+/// # Errors
+/// The record cannot be made, or the check refuses it other than by a gap (a point it cannot
+/// evaluate, a loop that runs the wrong way).
+pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
+    let record = brep_record(body).map_err(|e| e.to_string())?;
+    solidcore_ops::record_check::largest_gap(&record).map(|g| g.map(|g| g.gap)).map_err(|e| e.to_string())
 }
 
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {

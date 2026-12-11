@@ -257,7 +257,7 @@ mod sheets {
     use crate::prism_curve::{Run, projected};
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib planar regions: {what}"), e)
+        crate::smlib_error(format!("SMLib planar regions: {what}"), e)
     }
 
     /// `regions` (in the plane's own coordinates) as one sheet on z = 0. SMLib's face builder
@@ -430,6 +430,7 @@ mod sheets {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod planar_tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::Loop2;
     #[test]
     fn single_prism_intersection_uses_common_height_in_both_orders() {
@@ -450,7 +451,7 @@ mod planar_tests {
                         let body = result.expect("a positive-height half disc is a solid");
                         assert!(body.validity().is_empty());
                         assert!(body.history().is_some(), "clipped caps and walls retain their operand history");
-                        let expected = std::f64::consts::PI * (2.5 * k).powi(2) * (top - bottom) * k / 2.0;
+                        let expected = std::f64::consts::PI * (2.5 * k).det_powi(2) * (top - bottom) * k / 2.0;
                         let actual = crate::measure(&body).unwrap().volume;
                         assert!((actual - expected).abs() < expected * 2e-3, "{lo} {height} {k}: {actual} != {expected}");
                         let bounds = body.mesh(&crate::MeshTolerance::chord(k * 1e-3)).unwrap().bounds();
@@ -583,6 +584,50 @@ mod planar_tests {
         let v = crate::measure(&body).unwrap().volume;
         assert!((v - exact * 2.0).abs() < 1e-3 * exact, "{v}");
     }
+    /// #26442: a letter's bowl as some fonts draw it, two cubics meeting at a point with the
+    /// handle on that point collapsed on both sides (the cubic into it has P2 = P3, the one out
+    /// of it P0 = P1), so each stops there with zero speed. Sketch text passes such cubics on as
+    /// they are. The loop, closed by a line, meets there at a corner and, with the other handles
+    /// level with the point, smoothly; each extrudes straight and with exact regions to one solid
+    /// of the loop's area times the height, which passes SMLib's full check.
+    #[test]
+    fn a_glyph_whose_cubics_have_collapsed_handles_extrudes() {
+        let v = |x: f64, y: f64| Vec2::new(x, y);
+        let mut failed = Vec::new();
+        for (name, into, out_of) in [("corner", v(6.0, 0.0), v(6.0, 20.0)), ("smooth", v(10.0, 0.0), v(10.0, 20.0))] {
+            let tip = v(10.0, 10.0);
+            let outline = Loop2 {
+                segs: vec![
+                    Seg2::Cubic { p0: v(0.0, 0.0), p1: into, p2: tip, p3: tip },
+                    Seg2::Cubic { p0: tip, p1: tip, p2: out_of, p3: v(0.0, 20.0) },
+                    Seg2::Line { a: v(0.0, 20.0), b: v(0.0, 0.0) },
+                ],
+            };
+            let region = Region2 { outer: outline, holes: vec![] };
+            let area = region.area();
+            assert!(area > 100.0, "{name}: {area}");
+            let straight = crate::extrude_whole_sides(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0, &|_, _| false);
+            let exact = extrude_planar_regions(&Plane::XY, std::slice::from_ref(&region), 0.0, 3.0);
+            for (how, body) in [("straight", straight.map(|mut b| b.remove(0))), ("exact regions", exact)] {
+                let body = match body {
+                    Ok(body) => body,
+                    Err(e) => {
+                        failed.push(format!("{name}, {how}: {e}"));
+                        continue;
+                    }
+                };
+                assert!(!body.is_mesh(), "{name}, {how}: mesh body");
+                assert!(body.smlib_refusal().is_none(), "{name}, {how}: refused body: {:?}", body.smlib_refusal());
+                assert!(body.smlib().is_ok(), "{name}, {how}: no exact solid");
+                if let Some(check) = crate::validation::failing_check(&body).unwrap() {
+                    failed.push(format!("{name}, {how}: {check}"));
+                }
+                let volume = crate::measure(&body).unwrap().volume;
+                assert!((volume - 3.0 * area).abs() < 1e-6 * area, "{name}, {how}: {volume} for {area} mm² extruded 3 mm");
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
     #[test]
     fn free_form_loops_that_are_not_finite_are_refused() {
         let plate = rectangle(Vec2::ZERO, Vec2::new(100.0, 60.0));
@@ -693,7 +738,7 @@ mod planar_tests {
     /// corners: an arc of radius `r` tangent to both edges there, closed by two lines that meet
     /// `reach` out past the corner.
     fn plate_and_corner_fillet(theta: f64, r: f64, reach: f64) -> (Region2, Region2) {
-        let (sn, cs) = theta.sin_cos();
+        let (sn, cs) = theta.det_sin_cos();
         let rot = |x: f64, y: f64| Vec2::new(x * cs - y * sn, x * sn + y * cs);
         let (w, lo, hi) = (200.0, -40.25, -3.25);
         let plate = Region2 { outer: Loop2::polygon(&[rot(0.0, hi), rot(0.0, lo), rot(w, lo), rot(w, hi)]), holes: vec![] };
@@ -740,7 +785,7 @@ mod planar_tests {
     /// lies against its base: the strip's corners on that edge rounded to the nanometre, as a
     /// flange keeps them, and moved by `off`. Both turned by `theta` about the origin.
     fn plate_and_strip_by_a_bent_edge(theta: f64, slope: f64, off: Vec2) -> (Region2, Region2) {
-        let (sn, cs) = theta.sin_cos();
+        let (sn, cs) = theta.det_sin_cos();
         let rot = |x: f64, y: f64| Vec2::new(x * cs - y * sn, x * sn + y * cs);
         let nm = |p: Vec2| Vec2::new((p.x * 1e9).round() / 1e9, (p.y * 1e9).round() / 1e9) + off;
         let plate = [rot(95.0, 50.0 + 5.0 * slope), rot(100.0, 50.0), rot(150.0, 50.0), rot(150.0, 80.0), rot(95.0, 80.0)];
@@ -794,6 +839,10 @@ mod planar_tests {
         bad.outer.segs[0] = Seg2::Line { a: Vec2::new(f64::NAN, 0.0), b: Vec2::X };
         assert!(planar_regions_boolean(&[bad], &[], BoolOp::Union, 1e-7).is_err());
         let many = vec![plate; MAX_PLANAR_SEGMENTS / 4 + 1];
-        assert!(planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).is_err());
+        let error = planar_regions_boolean(&many, &[], BoolOp::Union, 1e-7).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "invalid input: planar boolean: planar profile refused: at least 8196 segments, past the limit of 8192. Simplify the profile."
+        );
     }
 }

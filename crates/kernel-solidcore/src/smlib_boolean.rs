@@ -14,13 +14,15 @@ mod smlib {
 
     use crate::body::Body;
     use crate::history::History;
-    use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_shared_operand_ordered};
+    use crate::native::{
+        body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
+    };
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
 
     fn failed(what: &str, e: impl crate::Cause) -> KernelError {
-        KernelError::smlib(format!("SMLib boolean: {what}"), e)
+        crate::smlib_error(format!("SMLib boolean: {what}"), e)
     }
 
     /// An operand in SMLib, with where each of its faces and edges is in the body's order: the
@@ -37,11 +39,18 @@ mod smlib {
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         a.require_brep("a boolean")?;
         b.require_brep("a boolean")?;
+        let shaft = if op == BoolOp::Cut
+            && b.kernel_record().faces.iter().any(|face| matches!(face.surface, solidcore_record::brep::Surface::Sweep { .. }))
+        {
+            smlib_screw_cut_operand(a)?
+        } else {
+            None
+        };
         // Solids an operand keeps apart where they touch along an edge go in sharing it (#14419);
         // where that fails, the operands go in as the record keeps them, as before.
         let (shared_a, shared_b) = (smlib_shared_operand_ordered(a)?.map(made), smlib_shared_operand_ordered(b)?.map(made));
         if shared_a.is_some() || shared_b.is_some() {
-            let sa = match shared_a {
+            let sa = match shared_a.or_else(|| shaft.clone()) {
                 Some(s) => s,
                 None => smlib_operand_ordered(a)?,
             };
@@ -54,7 +63,11 @@ mod smlib {
                 Err(e) => log::debug!(target: "smlib", "boolean with touching solids shared: {e}"),
             }
         }
-        combine(a, b, smlib_operand_to_consume(a)?, smlib_operand_to_consume(b)?, op)
+        let sa = match shaft {
+            Some(sa) => sa,
+            None => smlib_operand_to_consume(a)?,
+        };
+        combine(a, b, sa, smlib_operand_to_consume(b)?, op)
     }
 
     /// [`boolean`] of `a` and `b` as SMLib's `sa` and `sb`, each with its numbering.
@@ -138,7 +151,10 @@ mod smlib {
         };
         let body = with_history(body, history, a, b);
         if let Some((sa, sb)) = check_operands {
-            checked_decoded(&body, &[&sa, &sb])?;
+            checked_decoded(&body, &[&sa, &sb], &[a, b], (op == BoolOp::Cut).then_some((a, b)))?;
+        }
+        if step == Step::Defer && op == BoolOp::Cut {
+            return Ok(Some(body.left_cut_unchecked("SMLib boolean", &[a, b], a.solid_id())));
         }
         Ok(Some(left(body, step, &[a, b])))
     }
@@ -197,7 +213,7 @@ mod smlib {
         };
         let body = body.with_checked_history(history, &record::counts(bodies));
         if step == Step::Check {
-            checked_decoded(&body, &operand_refs)?;
+            checked_decoded(&body, &operand_refs, bodies, None)?;
         }
         Ok(left(body, step, bodies))
     }
@@ -210,18 +226,22 @@ mod smlib {
 
     /// An error when SMLib's check refuses `body` as [`Body::smlib`] imports it (for a
     /// non-manifold result, already the separate solids export split it into; #22138).
-    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep]) -> Result<()> {
+    fn checked_decoded(body: &Body, operands: &[&solidcraft_smlib::Brep], bodies: &[&Body], cut: Option<(&Body, &Body)>) -> Result<()> {
         let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded("SMLib boolean", body.record())? else {
             return Ok(());
         };
         // Each operand is checked as a copy: a check edits the body it is given, and an operand may
         // be its body's own form, shared (`crate::native::smlib_operand_ordered`).
         let checks: Vec<_> = operands.iter().map(|s| s.try_clone().and_then(|c| c.check_owned(CheckLevel::All))).collect();
-        if crate::validation::inherited(&detail, &checks) || crate::validation::inherited_untouched_curve_cusps(body, &detail, &checks) {
+        if crate::validation::accepts_inherited(Some(body), &detail, &checks, bodies) {
             return Ok(());
         }
+        let face = cut.and_then(|(a, b)| {
+            crate::validation::grazing_cut_face(body, &detail, &checks, a.face_count(), b.face_count()).map(|face| (a.solid_id(), face))
+        });
         let detail = crate::validation::with_fold_note(&detail, &checks);
-        Err(failed(&crate::validation::refuses(checks.into_iter()), detail))
+        let why = crate::validation::refuses(checks.into_iter());
+        Err(crate::validation::cut_refusal(format!("SMLib boolean: {why}: {detail}"), face))
     }
 
     /// `body` with `history` where it describes `body` made from `a` and `b`.
