@@ -2,6 +2,7 @@
 //! record): evaluation, derivatives, lengths, areas, containment, polylines and triangles.
 //! Sketches produce profiles; the kernel turns them into faces.
 
+use std::cell::OnceCell;
 use std::f64::consts::TAU;
 #[cfg(test)]
 use std::f64::consts::{FRAC_PI_2, PI};
@@ -1045,7 +1046,7 @@ impl Loop2Geom for Loop2 {
             .collect()
     }
     fn contains(&self, p: Vec2) -> bool {
-        self.polyline(1e-3).contains(p)
+        self.polyline(CONTAINS_TOL).contains(p)
     }
     fn centroid(&self) -> Vec2 {
         let poly = self.polyline(1e-3);
@@ -1083,6 +1084,9 @@ pub trait Region2Geom {
     fn interior_point(&self) -> Vec2;
     /// Whether `p` lies inside the region.
     fn contains(&self, p: Vec2) -> bool;
+    /// The region ready to test many points: [`Region2Geom::contains`] makes its loops' polylines
+    /// again for each.
+    fn prepared(&self) -> PreparedRegion2<'_>;
     /// The radius of the largest circle inside the region: how far its sides can move inwards
     /// before they meet (a taper going in closes it there). Found by a grid search refined
     /// around the best point, to about `tol`.
@@ -1093,6 +1097,28 @@ pub trait Region2Geom {
     fn triangulate(&self, tol: f64) -> Vec<[Vec2; 3]>;
     /// The region's centre of area.
     fn centroid(&self) -> Vec2;
+}
+
+/// The chord error of the polylines a point is tested against.
+const CONTAINS_TOL: f64 = 1e-3;
+
+/// A region ready to test many points ([`Region2Geom::prepared`]): each loop's polyline is made
+/// once, a hole's when a point inside the outer loop first needs it.
+#[derive(Clone, Debug)]
+pub struct PreparedRegion2<'a> {
+    outer: Ring<Vec2>,
+    holes: Vec<(&'a Loop2, OnceCell<Ring<Vec2>>)>,
+}
+
+impl PreparedRegion2<'_> {
+    /// Whether `p` lies inside the region.
+    pub fn contains(&self, p: Vec2) -> bool {
+        self.outer.contains(p)
+            && !self
+                .holes
+                .iter()
+                .any(|(h, poly)| poly.get_or_init(|| h.polyline(CONTAINS_TOL)).contains(p))
+    }
 }
 
 impl Region2Geom for Region2 {
@@ -1144,7 +1170,13 @@ impl Region2Geom for Region2 {
         c
     }
     fn contains(&self, p: Vec2) -> bool {
-        self.outer.contains(p) && !self.holes.iter().any(|h| h.contains(p))
+        self.prepared().contains(p)
+    }
+    fn prepared(&self) -> PreparedRegion2<'_> {
+        PreparedRegion2 {
+            outer: self.outer.polyline(CONTAINS_TOL),
+            holes: self.holes.iter().map(|h| (h, OnceCell::new())).collect(),
+        }
     }
     fn inradius(&self, tol: f64) -> f64 {
         let loops: Vec<Ring<Vec2>> = self.loops().map(|l| l.polyline(tol)).collect();
@@ -1259,6 +1291,83 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
         }
     }
     sum
+}
+
+// The distance-to-segment neighborhood is convex. De Casteljau control hulls
+// therefore certify a bound on the whole curve, not just sampled positions.
+// Projection along the chord is continuous from one end to the other, so the
+// same bound holds in both directions between the curve and the replacement.
+fn cubic_near_chord(points: [Vec2; 4], a: Vec2, b: Vec2, tolerance: f64, depth: u8) -> bool {
+    let chord = b - a;
+    let length = chord.len();
+    if length <= 1e-12 || tolerance <= 0.0 {
+        return false;
+    }
+    let near = |p: Vec2| {
+        let along = (p - a).dot(chord) / length;
+        let across = (p - a).cross(chord).abs() / length;
+        // L1 bounds Euclidean distance, including beyond either end.
+        across + (-along).max(0.0) + (along - length).max(0.0) <= tolerance
+    };
+    if points.iter().all(|p| near(*p)) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let [p0, p1, p2, p3] = points;
+    let q0 = (p0 + p1) * 0.5;
+    let q1 = (p1 + p2) * 0.5;
+    let q2 = (p2 + p3) * 0.5;
+    let r0 = (q0 + q1) * 0.5;
+    let r1 = (q1 + q2) * 0.5;
+    let mid = (r0 + r1) * 0.5;
+    cubic_near_chord([p0, q0, r0, mid], a, b, tolerance, depth - 1)
+        && cubic_near_chord([mid, r1, q2, p3], a, b, tolerance, depth - 1)
+}
+
+/// Certify a short or reversing cubic's replacement by its chord, with clearance
+/// from other contours. Control hull boxes enclose lines and polynomial Beziers;
+/// unsupported segments conservatively prevent cleanup.
+pub fn cubic_cleanup_chord(points: [Vec2; 4], tolerance: f64, others: &[Vec<Seg2>]) -> bool {
+    if !tolerance.is_finite() || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+        return false;
+    }
+    let [a, c1, c2, b] = points;
+    let chord = b - a;
+    let start = c1 - a;
+    let end = b - c2;
+    let middle = c2 - c1;
+    let suspect = start.dot(chord) < 0.0
+        || end.dot(chord) < 0.0
+        || start.dot(middle) < 0.0
+        || end.dot(middle) < 0.0
+        || (start.len() > 0.0 && start.len() < tolerance)
+        || (end.len() > 0.0 && end.len() < tolerance);
+    if !suspect || !cubic_near_chord(points, a, b, tolerance, 10) {
+        return false;
+    }
+    others.iter().flatten().all(|seg| {
+        let controls = match seg {
+            Seg2::Line { a, b } => vec![*a, *b],
+            Seg2::Cubic { p0, p1, p2, p3 } => vec![*p0, *p1, *p2, *p3],
+            Seg2::Conic { a, apex, b, w } if *w > 0.0 => vec![*a, *apex, *b],
+            _ => return false,
+        };
+        if !controls.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
+            return false;
+        }
+        // Disjoint expanded boxes prove Euclidean clearance greater than the
+        // cleanup bound. Failure to prove clearance retains the original curve.
+        let min_x = controls.iter().fold(f64::INFINITY, |v, p| v.min(p.x));
+        let max_x = controls.iter().fold(f64::NEG_INFINITY, |v, p| v.max(p.x));
+        let min_y = controls.iter().fold(f64::INFINITY, |v, p| v.min(p.y));
+        let max_y = controls.iter().fold(f64::NEG_INFINITY, |v, p| v.max(p.y));
+        max_x < a.x.min(b.x) - tolerance
+            || min_x > a.x.max(b.x) + tolerance
+            || max_y < a.y.min(b.y) - tolerance
+            || min_y > a.y.max(b.y) + tolerance
+    })
 }
 
 #[cfg(test)]
@@ -1979,6 +2088,71 @@ mod tests {
             assert!(tris.len() > 100);
             assert_eq!(tris, every_edge(r, tol));
         }
+    }
+
+    #[test]
+    fn a_prepared_region_answers_as_its_loops_polylines_do() {
+        // A plate with two round holes and a triangular one, and a disc, at random points (fixed
+        // seed), at each loop's polyline corners and on its segments, at the holes' centres, and
+        // at points that are not finite or huge.
+        let holes = vec![
+            Loop2::circle(Vec2::new(10.0, 10.0), 3.0),
+            Loop2::circle(Vec2::new(25.0, 15.0), 2.5),
+            Loop2::polygon(&[
+                Vec2::new(30.0, 22.0),
+                Vec2::new(36.0, 22.0),
+                Vec2::new(33.0, 27.0),
+            ]),
+        ];
+        let regions = [
+            Region2 {
+                outer: square(0.0, 0.0, 40.0),
+                holes,
+            },
+            Region2 {
+                outer: Loop2::circle(Vec2::new(5.0, 5.0), 4.0),
+                holes: vec![],
+            },
+        ];
+        let mut seed = 29_950_u64;
+        let mut unit = || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut points: Vec<Vec2> = (0..400)
+            .map(|_| Vec2::new(50.0 * unit() - 5.0, 50.0 * unit() - 5.0))
+            .collect();
+        for r in &regions {
+            for l in r.loops() {
+                points.extend(l.polyline(1e-3).iter().copied());
+                points.extend(
+                    l.segs
+                        .iter()
+                        .flat_map(|s| [0.0, 0.25, 0.5].map(|t| s.point_at(t))),
+                );
+            }
+        }
+        points.extend([
+            Vec2::new(10.0, 10.0),
+            Vec2::new(25.0, 15.0),
+            Vec2::new(f64::NAN, 1.0),
+            Vec2::new(f64::INFINITY, 1.0),
+            Vec2::new(1e300, 1.0),
+        ]);
+        let mut inside = 0;
+        for r in &regions {
+            let prepared = r.prepared();
+            for p in &points {
+                let want = r.outer.polyline(1e-3).contains(*p)
+                    && !r.holes.iter().any(|h| h.polyline(1e-3).contains(*p));
+                assert_eq!(prepared.contains(*p), want, "{p:?}");
+                assert_eq!(r.contains(*p), want, "{p:?}");
+                inside += usize::from(want);
+            }
+        }
+        assert!(inside > 50, "{inside}");
     }
 
     #[test]

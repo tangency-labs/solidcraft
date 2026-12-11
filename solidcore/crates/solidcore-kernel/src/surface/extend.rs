@@ -144,6 +144,9 @@ const LEAST_STEP_TRIES: usize = 8;
 /// Tangent (each step mirrors the whole piece, doubling it), `ceil(e / h)` for Curvature (one
 /// span of the last span's length `h` a step).
 const MAX_STEPS: usize = 4096;
+/// A budget on the net points one Tangent or Curvature extension adds to its source (32 MB of
+/// them): each Tangent step doubles the net, so [`MAX_STEPS`] does not bound its size.
+const MAX_MIRROR_POINTS: usize = 1 << 20;
 
 /// How a surface continues past its side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -945,7 +948,23 @@ fn solve(
     let mut reach: Option<f64> = None;
     let mut overshoot = 1e-6;
     for _ in 0..BRACKET_TRIES {
-        let Some((made_ask, s, b)) = try_ask(ask)? else {
+        let asked = match try_ask(ask) {
+            // the asks grew past the net's budget with every length short of d (it saturates):
+            // refused, naming the longest reached, or the longest workable below the last ask
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::NotExact,
+                distance: None,
+                ..
+            }) if past.is_none() => {
+                let named = match (reach, short) {
+                    (None, Some((e, _))) => longest_workable(e)?.map(|(_, l, _)| l),
+                    (r, _) => r,
+                };
+                return Err(not_exact(named));
+            }
+            other => other?,
+        };
+        let Some((made_ask, s, b)) = asked else {
             break;
         };
         ask = made_ask;
@@ -1498,6 +1517,13 @@ impl Local {
         Ok(2.0 * gamma(6 * inserted) + gamma(self.q + 6))
     }
 
+    /// How many net points the rows hold.
+    fn points(&self) -> usize {
+        self.rows
+            .iter()
+            .fold(0, |n, r| usize::saturating_add(n, r.len()))
+    }
+
     /// Whether every weight is positive.
     fn is_positive(&self) -> bool {
         !self.rational
@@ -1653,6 +1679,10 @@ impl Local {
                     operation: OP,
                     reason: "the extension needs more mirror steps than its budget",
                 });
+            }
+            // a step can double the net: one that could pass the budget is not made
+            if cur.points().saturating_sub(self.points()) > MAX_MIRROR_POINTS / 2 {
+                return Err(not_exact(None));
             }
             // Curvature mirrors at most the last Bezier span a step, so its C2 point is
             // that span's end and the extension is continuous in e; Tangent mirrors

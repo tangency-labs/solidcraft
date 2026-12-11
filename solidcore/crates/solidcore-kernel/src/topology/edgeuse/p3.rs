@@ -4964,7 +4964,19 @@ pub(crate) fn evaluate_binormal_in(
         // (EvaluateBinormal), which would seem to invite infinite recursion. However,
         // that method calls this one only with bUse3DOnly set to TRUE, so this will
         // never happen. (status ignored upstream, passed on by the fork)
-        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true)?;
+        //
+        // Not upstream (tangency-labs/solidcore#3399): a trim built here that would raise its
+        // edge is fitted again tightly (`Caches::refit_raising_trims`, [`refit_raising_trim`]),
+        // as a boolean's cover test fits its trims. Fitted at the edge's own tolerance, the
+        // trim lies anywhere within that tolerance of the edge, and `SetUVTrimCurve` raises the
+        // edge to twice its distance: an r1 fillet's stitch over a box union's corner
+        // (`issue_17896_plane_line_trims_are_not_copied`) raised a 4e-5 edge to 6.54e-5 for a
+        // trim fitted 3.27e-5 from it, and kept 4e-5 where the same fit came out 1.97e-5 away;
+        // which of the two the fit gives turns on the last bits of the edge's geometry.
+        let refit = k.caches.refit_raising_trims.replace(true);
+        let fetch = get_or_create_uv_trim_curve(k, brep.get_mut()?, eu, false, false, true);
+        k.caches.refit_raising_trims.set(refit);
+        let fetch = fetch?;
         fetch.status?;
     }
     let b = brep.get();
@@ -6228,7 +6240,10 @@ mod tests {
         }
 
         // Running the exact same move twice on identical geometry reuses `TrimBoundMemo` with
-        // zero additional move bisection pieces on the second pass.
+        // zero additional move bisection pieces on the second pass. (Since #24801 the composed
+        // bound settles these trims, so neither pass bisects; a bisected pair read back from
+        // the memo is checked by
+        // `a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting`.)
         let (mut k, mut b1, _) = sphere_edges(Point3::new(2000.0, 0.0, 0.0));
         let (_, mut b2, _) = sphere_edges(Point3::new(2000.0, 0.0, 0.0));
         k.caches.clear();
@@ -6249,7 +6264,8 @@ mod tests {
     /// trims before the move are the same data bit for bit in every copy; only the move's
     /// rounding (`room`) and `‖A‖` differ. Both moves here round by far less than a
     /// [`TRIM_BOUND_FLOOR`] of `T`, so the proof before the move is asked at the same cutoff,
-    /// and the second copy's move reads it back and bisects no piece. The answer read back
+    /// and the second copy's move reads it back and bisects no piece (since #24801 neither
+    /// move bisects: the composed bound settles each trim). The answer read back
     /// from the first move leaves the second copy the tolerances its own move gives on a
     /// kernel with no memo at all.
     #[test]
@@ -6277,9 +6293,15 @@ mod tests {
         k.work_counters.reset();
         crate::topology::brep::p5::transform(&mut k, &mut first, &first_move, None, false).unwrap();
         let first_pieces = k.work_counters.move_trim_bisection_pieces();
-        assert!(
-            first_pieces > 0,
-            "the first move bisected no trim: nothing to prove once"
+        // (#24801: the sphere's edge curves and trims are Bézier chains on different
+        // breakpoints, which the composed bound now settles before the move at once, so no
+        // move bisects; the second copy's tolerances must still be the memo-free move's. A
+        // bisected pair read back from the memo is checked by
+        // `a_translated_copy_of_a_trim_reads_back_its_proof_without_bisecting`, the cutoff
+        // by `the_cutoff_before_a_move_is_a_step_of_the_tolerance_within_covered`)
+        assert_eq!(
+            first_pieces, 0,
+            "the first move bisected {first_pieces} pieces"
         );
         k.work_counters.reset();
         crate::topology::brep::p5::transform(&mut k, &mut second, &second_move, None, false)
