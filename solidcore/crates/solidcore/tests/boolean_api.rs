@@ -1959,7 +1959,7 @@ fn a_slot_across_a_hole_tangent_to_its_face_cuts() {
 /// 10 about `(0, 15)`, swept through the block's height. Its arc is tangent to its side
 /// `y = 25` at `(0, 25)`, on the knife edge, and its wall meets the groove in a curve that
 /// approaches the top with a gap of leading order `x^4 / 12000` near that point.
-fn knife_corner_cut(k: &mut Kernel, swept_down: bool) -> solidcore::Result<Brep> {
+fn knife_corner_cut(k: &mut Kernel, swept_down: bool, height: f64) -> solidcore::Result<Brep> {
     use solidcore::primitive::api_curves as curves;
     let block = api::create_box(k, Point3::new(-10.0, -25.0, 0.0), 20.0, 50.0, 150.0)?;
     let frame = Axis2Placement::new(
@@ -1969,7 +1969,7 @@ fn knife_corner_cut(k: &mut Kernel, swept_down: bool) -> solidcore::Result<Brep>
     );
     let groove = api::create_cylinder_on(k, &frame, 15.0, 20.0)?;
     let block = boolean_difference(k, block, groove)?;
-    let z = if swept_down { 150.0 } else { 0.0 };
+    let z = if swept_down { height } else { 0.0 };
     let p = |x: f64, y: f64| Point3::new(x, y, z);
     let line = |a: Point3, b: Point3| Curve::from(curves::create_line_segment(a, b).unwrap());
     let profile = [
@@ -1979,7 +1979,7 @@ fn knife_corner_cut(k: &mut Kernel, swept_down: bool) -> solidcore::Result<Brep>
     ];
     let refs: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
     let up = if swept_down { -1.0 } else { 1.0 };
-    let tool = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, up), 150.0, true)?;
+    let tool = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, up), height, true)?;
     boolean_difference(k, block, tool)
 }
 
@@ -2015,29 +2015,62 @@ fn knife_corner_cut_volume() -> f64 {
 /// every face of it was deleted ("every region of it is void").
 #[test]
 fn a_corner_cut_whose_arc_ends_on_a_grooves_knife_edge_cuts() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore::topology::{brep::p1, edge, face::p2, vertex};
+
     let want = knife_corner_cut_volume();
-    for swept_down in [true, false] {
+    // At 151 the cutter's cap lies beyond the corner of the groove. The same
+    // crossing then reaches a side of each domain, with no tool domain corner there.
+    for (height, swept_down) in [(150.0, true), (150.0, false), (151.0, true), (151.0, false)] {
+        let case = format!("tool height {height}, swept down {swept_down}");
         let mut k = rig_kernel();
-        let mut result = knife_corner_cut(&mut k, swept_down)
-            .unwrap_or_else(|e| panic!("swept down {swept_down}: {e}"));
+        let mut result =
+            knife_corner_cut(&mut k, swept_down, height).unwrap_or_else(|e| panic!("{case}: {e}"));
         let check = check_brep(&mut k, &mut result, CheckLevel::Level2).unwrap();
-        assert!(
-            check.is_valid(),
-            "swept down {swept_down}: Level2 {:?}",
-            check.lines()
-        );
-        assert_eq!(counts(&result), [9, 21, 14], "swept down {swept_down}");
+        assert!(check.is_valid(), "{case}: Level2 {:?}", check.lines());
+        assert_eq!(counts(&result), [9, 21, 14], "{case}");
         assert_eq!(
-            solidcore::topology::brep::p1::shells(&mut k, &result, None)
-                .unwrap()
-                .len(),
+            p1::shells(&mut k, &result, None).unwrap().len(),
             1,
-            "swept down {swept_down}"
+            "{case}"
+        );
+        let cylinders: Vec<_> = p1::faces(&result, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let surface = p2::surface(&result, f).unwrap().unwrap();
+                matches!(surface.kind(), SurfaceKind::Cone(cone) if cone.is_cylinder())
+            })
+            .collect();
+        assert_eq!(
+            cylinders.len(),
+            3,
+            "{case}: the groove and two cutter wall faces"
+        );
+        let corner = Point3::new(0.0, 25.0, 150.0);
+        let corner_vertex = p1::vertices(&result, None)
+            .unwrap()
+            .into_iter()
+            .find(|&v| vertex::point(&result, v).unwrap().distance(corner) <= result.tolerance())
+            .unwrap_or_else(|| panic!("{case}: the groove corner has no vertex"));
+        assert!(
+            vertex::edges(&result, corner_vertex, None)
+                .unwrap()
+                .into_iter()
+                .any(|e| {
+                    edge::faces(&result, e, None)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|f| cylinders.contains(f))
+                        .count()
+                        == 2
+                }),
+            "{case}: the crossing must end at the groove corner"
         );
         let got = volume_of(&k, &mut result);
         assert!(
             (got - want).abs() <= VOLUME_REL_TOL * want,
-            "swept down {swept_down}: volume {got} vs {want}"
+            "{case}: volume {got} vs {want}"
         );
     }
 }
