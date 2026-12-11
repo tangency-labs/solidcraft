@@ -475,10 +475,65 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
 }
 
 /// A constant fillet of `edges` at `radius`; where that is too large, each edge it doesn't fit
-/// on alone gets a [`taper`], and the rest the constant radius. The result and the taper of each
-/// edge (in `edges`' order; None where the radius is constant).
+/// on alone gets a [`taper`], and the rest the constant radius. An edge beside a wall lower than
+/// the round's contact line gets a taper where one builds ([`tapered_past_low_walls`]). The
+/// result and the taper of each edge (in `edges`' order; None where the radius is constant).
 pub fn fillet_tapered(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let _span = solidcraft_profile::span("kernel", "fillet_tapered");
+    match tapered_past_low_walls(body, edges, radius) {
+        Some(made) => Ok(made),
+        None => tapered_where_too_large(body, edges, radius),
+    }
+}
+
+/// [`fillet_tapered`] with each edge beside a wall lower than the round's contact line
+/// ([`crate::blend::short_wall_picks`]) on a [`taper`], where that builds and passes SMLib's
+/// check, then the other edges as [`tapered_where_too_large`] rounds them, which rolls a low
+/// wall's round onto its top edge. `None` where no such taper builds, or the others don't.
+fn tapered_past_low_walls(body: &Body, edges: &[Vec3], radius: f64) -> Option<(Body, Vec<Option<Taper>>)> {
+    let short = crate::blend::short_wall_picks(body, edges, radius);
+    if short.is_empty() {
+        return None;
+    }
+    let counts = crate::record::counts(&[body]);
+    let mut cur = crate::boolean_record::operand(body, 0, &counts);
+    let mut tapers = vec![None; edges.len()];
+    let mut others = Vec::new();
+    for (i, (p, slot)) in edges.iter().zip(tapers.iter_mut()).enumerate() {
+        let made = short.contains(&i).then(|| tapered_edge(body, &cur, *p, radius)).and_then(Result::ok);
+        match made.filter(|(b, _)| crate::blend::passes_check(b)) {
+            Some((b, t)) => {
+                cur = crate::record::after(b, &cur, &counts);
+                *slot = Some(t);
+            }
+            None => others.push((*p, slot)),
+        }
+    }
+    if others.len() == edges.len() {
+        return None;
+    }
+    if !others.is_empty() {
+        let picks: Vec<Vec3> = others.iter().map(|(p, _)| *p).collect();
+        let (b, own) = tapered_where_too_large(&cur, &picks, radius).ok()?;
+        if !crate::blend::passes_check(&b) {
+            return None;
+        }
+        cur = crate::record::after(b, &cur, &counts);
+        for ((_, slot), t) in others.into_iter().zip(own) {
+            *slot = t;
+        }
+    }
+    Some((cur, tapers))
+}
+
+/// `cur` with its edge at `at` on the [`taper`] that edge of `body` takes.
+fn tapered_edge(body: &Body, cur: &Body, at: Vec3, radius: f64) -> Result<(Body, Taper)> {
+    let t = taper(body, at, radius)?;
+    Ok((fillet_variable_spline(cur, at, t.start, &t.spline)?, t))
+}
+
+/// [`fillet_tapered`] with a taper only where the constant round is too large.
+fn tapered_where_too_large(body: &Body, edges: &[Vec3], radius: f64) -> Result<(Body, Vec<Option<Taper>>)> {
     let why = match crate::fillet(body, edges, radius) {
         Err(KernelError::TooLarge(why)) => why,
         other => return other.map(|b| (b, vec![None; edges.len()])),

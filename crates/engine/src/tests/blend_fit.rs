@@ -547,6 +547,134 @@ fn a_round_wider_than_a_slots_floor_is_refused() {
     assert!(refused.contains("larger than the faces beside its edges allow"), "{refused}");
 }
 
+/// `fit: taper` past a wall lower than the round's contact line: the round of 2 does not fit the
+/// 1 mm wall, so it tapers to the room the wall leaves, 0.9 of its height along the whole edge,
+/// 0.81 (1 - pi/4) per mm, and says so. The wall is not carried on: the top stays as it is.
+#[test]
+fn fit_taper_past_a_low_wall_tapers_to_the_wall() {
+    let mut s = rib_on_plate(1.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 2, "fit": "taper", "tangent_chain": false}));
+    let want = 840.0 + 20.0 * 0.81 * (1.0 - PI / 4.0);
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+    let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("tapers to the room on 1 of 1 edges, down to 0.9 mm"), "{warning}");
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
+/// A `plate` (x by y) 5 thick from the origin, with a wall 1 high on it: `size` (x by y) from
+/// `corner`.
+fn low_wall(plate: [f64; 2], corner: [f64; 2], size: [f64; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": plate[0], "width": plate[1], "height": 5, "body_name": "Main"}));
+    join_wall(&mut s, corner, size);
+    s
+}
+
+/// A wall 1 high joined to [`low_wall`]'s plate.
+fn join_wall(s: &mut Session, corner: [f64; 2], size: [f64; 2]) {
+    let wall =
+        json!({"length": size[0], "width": size[1], "height": 1, "corner": [corner[0], corner[1], 5], "operation": "join", "targets": ["Main"]});
+    run(s, "solid.box", wall);
+}
+
+/// `fit: taper` where the edge of a low wall takes no taper: ending on an outside corner of the
+/// wall (both ends, a free-standing pad's, or one), on an end that leans out over the wall's
+/// foot, or on an end slanted outward in plan.
+/// The round of 2 stays rolled onto the wall's top edge, so a design saved with it opens with
+/// its shape. It is c - sqrt(r^2 - (r - z)^2) wide at height z over the floor, c = sqrt 3, and
+/// `length(x, z)` long.
+#[test]
+fn fit_taper_keeps_the_round_of_a_low_wall_whose_edge_takes_no_taper() {
+    let rolled = |mut s: Session, edge: [f64; 3], length: &dyn Fn(f64, f64) -> f64| {
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": 2, "fit": "taper", "tangent_chain": false}));
+        let n = 200_000;
+        let want: f64 = (0..n)
+            .map(|i| {
+                let z = (f64::from(i) + 0.5) / f64::from(n);
+                let wide = 3.0_f64.sqrt() - (4.0 - (2.0 - z) * (2.0 - z)).sqrt();
+                wide * length(edge[0] + wide / 2.0, 5.0 + z)
+            })
+            .sum::<f64>()
+            / f64::from(n);
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-6, "{edge:?}: {got} vs {want}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty(), "{edge:?}");
+    };
+    let cut_end = |plane: serde_json::Value, outline: [[f64; 2]; 4], distance: f64| {
+        let mut s = low_wall([40.0, 24.0], [0.0, 0.0], [15.0, 24.0]);
+        run(&mut s, "sketch.create", json!({"plane": plane}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": distance, "operation": "cut"}));
+        s
+    };
+    rolled(low_wall([60.0, 40.0], [10.0, 8.0], [40.0, 24.0]), [50.0, 20.0, 5.0], &|_, _| 24.0);
+    rolled(low_wall([40.0, 24.0], [0.0, 0.0], [15.0, 12.0]), [15.0, 6.0, 5.0], &|_, _| 12.0);
+    let side = json!({"origin": [-5, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    let leaning = cut_end(side, [[16.0, -1.0], [30.0, -1.0], [30.0, 8.0], [20.0, 8.0]], 60.0);
+    rolled(leaning, [15.0, 8.0, 5.0], &|_, z| 16.0 + 4.0 * (z + 1.0) / 9.0);
+    let below = json!({"origin": [0, 0, -1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    let slanted = cut_end(below, [[-1.0, 14.0], [41.0, 22.0], [41.0, 30.0], [-1.0, 30.0]], 10.0);
+    rolled(slanted, [15.0, 8.0, 5.0], &|x, _| 14.0 + 8.0 * (x + 1.0) / 42.0);
+}
+
+/// Of two low walls in one `fit: taper` fillet, the one whose edge takes a taper keeps it where
+/// the other's (a free-standing pad's foot) doesn't and stays rolled, in either order of the
+/// picks; the warning counts the one.
+#[test]
+fn fit_taper_tapers_past_one_low_wall_where_anothers_edge_takes_no_taper() {
+    for edges in [json!([[10, 20, 5], [45, 20, 5]]), json!([[45, 20, 5], [10, 20, 5]])] {
+        let mut s = low_wall([60.0, 40.0], [0.0, 0.0], [10.0, 40.0]);
+        join_wall(&mut s, [30.0, 8.0], [15.0, 24.0]);
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 2, "fit": "taper", "tangent_chain": false}));
+        let want = 40.0 * 0.81 * (1.0 - PI / 4.0) + 24.0 * edge_contact_section(2.0, 1.0);
+        let got = volume(&mut s) - before;
+        assert!((got - want).abs() < 1e-3, "{edges}: {got} vs {want}");
+        let warning = s.model.results.last().and_then(|res| res.warning.clone()).unwrap_or_default();
+        assert!(warning.contains("tapers to the room on 1 of 2 edges, down to 0.9 mm"), "{warning}");
+        assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+    }
+}
+
+/// `fit: reduce` past the rib's 1 mm wall, its floor ending 1.5 out at the foot of a block 3 high:
+/// a round of 2 fits neither carried on (its contact line 2 out) nor rolled onto the rib's top
+/// edge (sqrt(2r - 1) = 1.73 out). Reduced, it is the largest round carried on, its contact line
+/// at most 1.5 out, not the largest rolled onto the top edge (1.62, its contact line 1.5 out). It
+/// adds 20 carried_on_section(r, 1).
+#[test]
+fn fit_reduce_past_a_low_wall_finds_the_largest_round_carried_on() {
+    let mut s = rib_on_plate(1.0);
+    run(&mut s, "solid.box", json!({"length": 2, "width": 20, "height": 3, "corner": [2.5, -10, 0], "operation": "join", "targets": ["Main"]}));
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.fillet", json!({"edges": [[1, 0, 0]], "radius": 2, "fit": "reduce", "tangent_chain": false}));
+    let r = made["radius_applied"].as_f64().unwrap_or_default();
+    assert!((1.48..=1.5).contains(&r), "{made}");
+    let got = volume(&mut s) - before;
+    let want = 20.0 * carried_on_section(r, 1.0);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
+/// `fit: reduce` of a low wall's edge and of the foot of a slot 1.5 wide in the plate's underside,
+/// which share no face: a round of 2 is too large for the slot's floor only, so the slot's is
+/// reduced and the wall's keeps its 2, carried on as it is alone.
+#[test]
+fn fit_reduce_for_a_tight_edge_elsewhere_still_carries_a_low_wall_on() {
+    let mut s = low_wall([40.0, 24.0], [0.0, 0.0], [15.0, 24.0]);
+    run(&mut s, "solid.box", json!({"length": 1.5, "width": 24, "height": 3, "corner": [30, 0, 0], "operation": "cut", "targets": ["Main"]}));
+    let before = volume(&mut s);
+    let made = run(&mut s, "solid.fillet", json!({"edges": [[15, 12, 5], [30, 12, 3]], "radius": 2, "fit": "reduce", "tangent_chain": false}));
+    let r = made["radius_applied"].as_f64().unwrap_or_default();
+    assert!((1.48..=1.5).contains(&r), "{made}");
+    let got = volume(&mut s) - before;
+    let want = 24.0 * (carried_on_section(2.0, 1.0) + (1.0 - PI / 4.0) * r * r);
+    assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+    assert!(s.model.state().body("Main").unwrap().body.validity().is_empty());
+}
+
 /// A wall as high as the radius, or higher, is rounded tangent to both faces, which adds
 /// (1 - pi/4) r^2 per mm.
 #[test]

@@ -532,6 +532,12 @@ fn short_walls(body: &Body, picks: &[Vec3], radius: f64) -> Vec<ShortWall> {
     picked.iter().zip(walls).enumerate().filter_map(|(pick, (edge, wall))| Some(ShortWall { pick, edge: *edge, wall: wall? })).collect()
 }
 
+/// The indices of `picks` whose edges lie beside a wall lower than the contact line of a round of
+/// radius `radius` ([`short_walls`]): a round of that radius does not fit the wall there.
+pub(crate) fn short_wall_picks(body: &Body, picks: &[Vec3], radius: f64) -> Vec<usize> {
+    short_walls(body, picks, radius).into_iter().map(|w| w.pick).collect()
+}
+
 /// `body`'s edges at `picks` rounded in turn, where some are beside walls the rounds can be
 /// carried on past (`short`, [`short_walls`]) and share no vertex with another pick's edge: the
 /// other picks together first, then each of those alone, each step as [`fillet_removing_rolled`]
@@ -597,12 +603,17 @@ fn carried_wall_round(body: &Body, pick: Vec3, radius: f64, turn: FilletTurn, w:
         None => round_near_wall(body, pick, radius, turn, w)?,
     };
     // checked here, where a refusal still leaves SMLib's round, not at the end of the feature
-    if !crate::validation::skipped() && !matches!(crate::validation::failing_check(&kept), Ok(None)) {
+    if !passes_check(&kept) {
         return None;
     }
     let joined = crate::boolean(body, &kept, crate::BoolOp::Union).ok()??;
     let joined = closed(body, joined).ok()?;
     Some(over_body_alone(joined, body, w.edge))
+}
+
+/// Whether `body` passes SMLib's check; not asked where the evaluation skips the checks.
+pub(crate) fn passes_check(body: &Body) -> bool {
+    crate::validation::skipped() || matches!(crate::validation::failing_check(body), Ok(None))
 }
 
 /// What the round of radius `radius` past the short wall `w` adds below the wall's top, where
@@ -950,12 +961,14 @@ fn radius_step(radius: f64) -> f64 {
 
 /// The largest radius below `radius` (to three significant digits) at which the fillet of
 /// these edges works, with its result; `Ok(None)` when none does. Each candidate is a real fillet
-/// of the edges, so the radius returned is one that was built; the search runs up to 22 of
-/// them, with up to 6 led by the sizes the refusals name (a refusal of a fillet feature's exact
-/// fit runs it to name the largest that fits, and so does `fit: reduce`). The budget is that
-/// count of candidates, never time, so the radius found is the same on every computer and
-/// however busy it is. A refusal as too large or a failed operation permits another size;
-/// bad input and kernel faults stop the search. The rounds turn at side edges as `turn` says.
+/// of the edges, so the radius returned is one that was built. Past a wall lower than its contact
+/// line that is the round carried on ([`fillet_removing_rolled`]), or where none is, the one
+/// rolled onto the wall's top edge. The search runs up to 22 of them, with up to 6 led by the
+/// sizes the refusals name (a refusal of a fillet feature's exact fit runs it to name the largest
+/// that fits, and so does `fit: reduce`). The budget is that count of candidates, never time, so
+/// the radius found is the same on every computer and however busy it is. A refusal as too large
+/// or a failed operation permits another size; bad input and kernel faults stop the search. The
+/// rounds turn at side edges as `turn` says.
 pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<Option<(f64, Body)>> {
     fillet_max_why(body, edges, radius, turn, None).map(|search| search.found)
 }
@@ -964,7 +977,29 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 /// largest radius the refusal of `radius` named ([`named_fit`]), tried first.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
-    largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn))
+    let search = largest_that_fits(radius, hint, |r| match exact_round(body, edges, r, turn)? {
+        (b, false) => Ok(b),
+        _ => Err(too_large("the round rolls onto the top edge of a wall lower than its contact line")),
+    })?;
+    if search.found.is_none() && !short_walls(body, edges, radius).is_empty() {
+        return largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn));
+    }
+    Ok(search)
+}
+
+/// The round of `edges` at radius `r` as the exact fit builds it past a wall lower than its
+/// contact line ([`short_walls`], [`rounds_removing`]), or SMLib's ([`fillet_turning`]) where
+/// there is none or that fails or removes a picked edge whole; and whether it rolls onto such a
+/// wall's top edge.
+fn exact_round(body: &Body, edges: &[Vec3], r: f64, turn: FilletTurn) -> Result<(Body, bool)> {
+    let past_low_wall = !short_walls(body, edges, r).is_empty();
+    if past_low_wall
+        && let Ok((b, gone, rolled)) = rounds_removing(body, edges, r, turn, true)
+        && gone.is_empty()
+    {
+        return Ok((b, !rolled.is_empty()));
+    }
+    fillet_turning(body, edges, r, turn).map(|b| (b, past_low_wall))
 }
 
 /// [`fillet_max`] for an equal-distance chamfer of these edges: the largest distance below
@@ -1075,10 +1110,11 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
     let Some(groups) = interacting_groups(body, edges).filter(|g| g.len() > 1 && g.len() <= MAX_GROUPS) else { return one() };
     let mut radii = vec![radius; edges.len()];
     let mut searches = 0;
+    let mut sized = Vec::with_capacity(groups.len());
     for g in &groups {
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
-        let r = match fillet_turning(body, &pts, radius, turn) {
-            Ok(_) => continue,
+        let r = match exact_round(body, &pts, radius, turn) {
+            Ok(_) => radius,
             Err(KernelError::TooLarge(why)) if searches < MAX_SEARCHES => {
                 searches += 1;
                 match fillet_max_why(body, &pts, radius, turn, named_fit(&why))?.found {
@@ -1094,12 +1130,27 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
                 *x = r;
             }
         }
+        sized.push((pts, r));
     }
-    match fillet_each(body, edges, &radii, turn) {
+    let past_low_wall = sized.iter().any(|(pts, r)| !short_walls(body, pts, *r).is_empty());
+    let in_turn = if past_low_wall { rounds_in_turn(body, &sized, turn).ok() } else { None };
+    match in_turn.map_or_else(|| fillet_each(body, edges, &radii, turn), Ok) {
         Ok(b) => Ok(Some((radii, b))),
         Err(KernelError::TooLarge(_)) => one(),
         Err(e) => Err(e),
     }
+}
+
+/// Each of `groups` of `body`'s edges rounded in turn at its radius ([`exact_round`]), the
+/// result's history over `body`.
+fn rounds_in_turn(body: &Body, groups: &[(Vec<Vec3>, f64)], turn: FilletTurn) -> Result<Body> {
+    let counts = crate::record::counts(&[body]);
+    let mut cur = crate::boolean_record::operand(body, 0, &counts);
+    for (pts, r) in groups {
+        let (b, _) = exact_round(&cur, pts, *r, turn)?;
+        cur = crate::record::after(b, &cur, &counts);
+    }
+    Ok(cur)
 }
 
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), all in one SMLib
