@@ -2653,6 +2653,33 @@ fn a_thin_plate_end_moves_inward_along_its_length() {
     through(&b, &o, [29.98, 0.004, 10.0]);
 }
 
+/// A split can leave a planar cap's UV domain much larger than its trim. Extending just that
+/// domain leaves the 30 by 20 mm rectangle and the solid's geometry unchanged.
+#[test]
+fn a_planar_cap_with_a_large_uv_domain_moves_inward() {
+    use solidcore::geom::extent2d::Extent2d;
+
+    all_fixes();
+    let b = block();
+    let o = order(&b);
+    let lid = top(&b, &o);
+    {
+        let mut brep = b.lock();
+        let face = brep.face_mut(o.faces[lid]).unwrap();
+        let lo = face.uv_domain.min();
+        let hi = face.uv_domain.max();
+        face.uv_domain = Extent2d::from_bounds(lo.x, lo.y, hi.x + 10_000.0, hi.y + 10_000.0);
+    }
+    offset_faces_with(&b, &o, &[lid], -0.02, Contract::Closed).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 30.0 * 20.0 * 9.98) < 1e-9);
+    through(&b, &o, [15.0, 10.0, 9.98]);
+}
+
 /// `b` shelled closed by `wall`, checked: one valid body of two shells, the inner one round a
 /// void region, of `whole - cavity` (to 1e-9 of the whole and 1e-3 of the cavity, so a cavity
 /// left out fails; but never below 1e-12 of the whole, the volume's own rounding, where the
