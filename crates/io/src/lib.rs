@@ -502,7 +502,7 @@ pub fn translator_name(n: &str) -> bool {
         lower.match_indices(words).any(|(i, _)| {
             let before = lower.get(..i).unwrap_or_default();
             let after = lower.get(i + words.len()..).unwrap_or_default().trim_start();
-            (before.is_empty() || before.ends_with(' ')) && after.chars().next().is_none_or(|c| c.is_ascii_digit())
+            (before.is_empty() || before.ends_with(' ')) && after.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ' ')
         })
     };
     label("step translator") || label("step processor") || n.starts_with("=>[")
@@ -2824,7 +2824,13 @@ mod tests {
         for n in ["Open CASCADE STEP translator 7.8 1", "open cascade step translator 6.8 1.1", "Open CASCADE STEP translator", "=>[0:1:1:2]"] {
             assert!(translator_name(n), "{n:?}");
         }
-        for n in ["Two-step processor housing", "Two step processor housing", "3-step translator bracket", "Footstep translator 2"] {
+        for n in [
+            "Two-step processor housing",
+            "Two step processor housing",
+            "3-step translator bracket",
+            "Footstep translator 2",
+            "Two step processor 2 housing",
+        ] {
             assert!(!translator_name(n), "{n:?}");
         }
     }
