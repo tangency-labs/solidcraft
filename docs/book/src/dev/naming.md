@@ -46,6 +46,13 @@ curve the profile segment lies on exactly; nothing is sampled.
   then unverified.
 - **Merged faces.** A face made of several (a join flush with the body) takes the name of the face
   they are all pieces of, else the target's; it answers to the others' names too (aliases).
+- **Pushed faces.** Press Pull of a flat face, or an Extrude from a face that joins or cuts the
+  face's own body and starts on the face, buries or removes that face and leaves the extrude's far
+  cap where the push took it. The cap keeps its own name (`F4:top`) and also answers to the pushed
+  face's name (`F1:+x`) and to what that face answered to, as synonyms: a reference to the pushed
+  face finds it moved, as after Offset Face. Only when the cap is one whole face of the result and
+  no other face has the name or is another piece of the pushed face; an extrude with a start offset, to two sides, as a new body or as a
+  thin wall pushes no face.
 - **Edges** are named by the faces they separate, `<face A>|<face B>`, `~k` when several edges run
   between the same two faces (numbered by where they lie; a reference by such a number is
   reported when only geometry confirms it).

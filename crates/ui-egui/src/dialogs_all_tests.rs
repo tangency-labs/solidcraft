@@ -3974,7 +3974,10 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
         h.app.dialog.as_mut().unwrap().active = 1;
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
         h.app.set_origin_shown(false);
-        assert!(!h.app.origin_visible(), "{command} respects a hidden origin");
+        // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
+        assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
+        assert_eq!(crate::viewport::origin_axes(&h.app).len(), 3, "{command}: every origin axis");
+        assert!(crate::viewport::origin_planes(&h.app).is_empty(), "{command} keeps hidden origin planes hidden");
         h.app.set_origin_shown(true);
         assert!(h.app.origin_visible(), "{command} respects a shown origin");
     }
@@ -6002,4 +6005,21 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}
+
+/// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
+#[test]
+fn editing_a_surface_offset_keeps_its_tolerance() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    let id = app
+        .run("surface.offset", serde_json::json!({"faces": [[0, 0, 10]], "body": "Body1", "distance": "2 mm", "tolerance": "0.5 mm"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = for_feature(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    crate::test_support::run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
