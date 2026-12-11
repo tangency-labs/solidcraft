@@ -2477,3 +2477,57 @@ fn saved_symmetric_thicken_skin_names_nested_copy() {
         }
     }
 }
+
+#[test]
+fn saved_center_on_numbered_whole_cylinder_edge_reopens() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "name": "Cylinder"}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [10, 0, 20]}, "name": "Center"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let features = saved["features"].as_array_mut().unwrap();
+    let center = features.iter_mut().find(|f| f["name"] == "Center").unwrap();
+    let canonical = center["def"]["of"]["name"].as_str().unwrap().to_string();
+    assert!(canonical.contains(":side:c1"), "{canonical}");
+    let old = canonical.replace(":side:c1", ":side:c1#2");
+    center["def"]["of"]["name"] = json!(old);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_eq!(error(&cold, "Center"), None);
+    let state = cold.model.state();
+    let body = state.body("Body1").unwrap();
+    let at = Vec3::new(10.0, 0.0, 20.0);
+    assert!(solidcraft_doc::naming::locate_edge(body, &canonical, at).is_ok());
+    // Only the construction reference may recover the supporting circle.
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, at).is_err());
+    // Cylinder: pi r² h = 2000 pi mm³; the construction point adds no material.
+    assert!((volume_of(&cold, "Body1") - 2000.0 * std::f64::consts::PI).abs() < 1e-7);
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, Vec3::new(10.0, 0.0, 10.0)).is_err());
+}
+
+#[test]
+fn saved_fillet_on_numbered_half_cylinder_rim_requires_reselect_on_reopen() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20, "name": "Cylinder"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "name": "Round"}));
+    assert_eq!(error(&s, "Round"), None);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let canonical = round["edge_names"][0].as_str().unwrap();
+    assert!(canonical.contains(":side:c1") && canonical.contains(":top"), "{canonical}");
+    // The old numbered side described half the rim, not today's full circle.
+    let old = canonical.replace(":side:c1", ":side:c1#2");
+    round["edge_names"] = json!([old]);
+    let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    cold.model.no_cache = true;
+    cold.refresh();
+    assert_eq!(reselect(&cold, "Round").as_deref(), Some(old.as_str()));
+    // Refusing the missing half-rim leaves the cylinder: pi r² h = 2000 pi mm³.
+    assert!((volume_of(&cold, "Body1") - 2000.0 * std::f64::consts::PI).abs() < 1e-7);
+}
