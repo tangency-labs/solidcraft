@@ -6481,3 +6481,39 @@ fn projected_curve_pieces_keep_no_joint_they_run_through_smoothly() {
     assert!(pieces > 0, "the projected curve has rational pieces");
     eprintln!("projected onto the sphere: {pieces} rational pieces, {total} control points");
 }
+
+/// In a 3D sketch, Coincident between a point of another sketch and a 3D spline's point holds
+/// the spline point on that point projected onto the sketch's plane, as projecting it first does
+/// (#30282). The projected point keeps the constraint when the source point moves.
+#[test]
+fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
+    let mut s = Session::default();
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let id = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [20, 10, 10], [50, 0, 20], [80, 5, 30]]}));
+    let out = run(&mut s, "sketch.constraint.coincident", json!({"a": {"point": format!("{line}.end"), "sketch": flat}, "b": "w1.3"}));
+    assert!(out["constraint"].is_string(), "{out}");
+    let last = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(id).unwrap().sketch;
+        let projected: Vec<_> = sk.points.iter().filter(|p| p.id != "origin").map(|p| p.pos).collect();
+        assert_eq!(projected.len(), 1, "one projected point");
+        let spline = sk.wires.iter().find(|w| w.id == "w1").unwrap();
+        (*spline.fit.last().unwrap(), projected[0], sk.constraints.len() + sk.wire_constraints.len())
+    };
+    // The line's end, (50, 20, 0) in the design, is (50, 0) on the XZ plane.
+    let (end, point, count) = last(&s);
+    assert!((point.x - 50.0).abs() < 1e-9 && point.y.abs() < 1e-9, "{point:?}");
+    assert!((end.x - 50.0).abs() < 1e-6 && end.y.abs() < 1e-6 && end.z.abs() < 1e-6, "{end:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // The source point moves: the spline point follows, its constraint kept.
+    run(&mut s, "sketch.edit", json!({"sketch": flat}));
+    run(&mut s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": [60, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (end, point, after) = last(&s);
+    assert_eq!(after, count, "the constraint is kept");
+    assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
+}
