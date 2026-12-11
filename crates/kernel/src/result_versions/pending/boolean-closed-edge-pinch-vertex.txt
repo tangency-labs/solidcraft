@@ -1,0 +1,1 @@
+boolean: a cut whose intersection is two closed loops meeting at one point keeps both loops whole (#30924)
