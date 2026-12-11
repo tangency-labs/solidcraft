@@ -1,4 +1,18 @@
 {
+  "ar": {
+    "cmd.file.converters": "المحوّلات المثبّتة",
+    "cmd.file.open_with_converter": "فتح بمحوّل",
+    "converter.add": "إضافة محوّل والموافقة عليه",
+    "converter.consent": "يشغّل هذا برنامجًا محليًا يمكنه الوصول إلى ملفاتك. يوافق «تحويل» على هذا البرنامج بعينه ووسائطه للطلبات القادمة. لا توافق إلا على برامج تثق بها.",
+    "converter.convert": "تحويل",
+    "converter.extensions": "امتدادات الإدخال (مفصولة بفواصل)",
+    "converter.name": "الاسم المعروض",
+    "converter.offer": "تحويل باستخدام {name}",
+    "converter.program": "المسار الكامل للبرنامج",
+    "converter.remove": "إزالة الموافقة",
+    "converter.settings": "المحوّلات المثبّتة",
+    "converter.settings_help": "اختر محوّلًا محليًا تثق به. إضافة برنامجه توافق على أن يقرأ الملفات وينشئ تصاميم محوّلة. أزل إدخاله لسحب الموافقة."
+  },
   "en": {
     "cmd.file.converters": "Installed Converters",
     "cmd.file.open_with_converter": "Open with Converter",
@@ -12,5 +26,61 @@
     "converter.remove": "Remove approval",
     "converter.settings": "Installed converters",
     "converter.settings_help": "Choose a local converter you trust. Adding its program approves it to read files and create converted designs. Remove its entry to revoke approval."
+  },
+  "he": {
+    "cmd.file.converters": "ממירים מותקנים",
+    "cmd.file.open_with_converter": "פתיחה באמצעות ממיר",
+    "converter.add": "הוספה ואישור של ממיר",
+    "converter.consent": "פעולה זו מפעילה תוכנה מקומית עם גישה לקבצים שלך. „המרה” מאשרת את התוכנה הזו בדיוק ואת הארגומנטים שלה לבקשות הבאות. אשר רק תוכנות שאתה סומך עליהן.",
+    "converter.convert": "המרה",
+    "converter.extensions": "סיומות קלט (מופרדות בפסיקים)",
+    "converter.name": "שם תצוגה",
+    "converter.offer": "המרה באמצעות {name}",
+    "converter.program": "נתיב מלא לתוכנה",
+    "converter.remove": "הסרת האישור",
+    "converter.settings": "ממירים מותקנים",
+    "converter.settings_help": "בחר ממיר מקומי שאתה סומך עליו. הוספת התוכנה שלו מאשרת לה לקרוא קבצים וליצור עיצובים מומרים. הסר את הרשומה כדי לבטל את האישור."
+  },
+  "ja": {
+    "cmd.file.converters": "インストール済みのコンバーター",
+    "cmd.file.open_with_converter": "コンバーターで開く",
+    "converter.add": "コンバーターを追加して承認",
+    "converter.consent": "ファイルにアクセスできるローカルプログラムを起動します。「変換」を押すと、このプログラムとその引数を今後の要求に対して承認します。信頼できるプログラムだけを承認してください。",
+    "converter.convert": "変換",
+    "converter.extensions": "入力の拡張子（カンマ区切り）",
+    "converter.name": "表示名",
+    "converter.offer": "{name} で変換",
+    "converter.program": "プログラムの絶対パス",
+    "converter.remove": "承認を取り消す",
+    "converter.settings": "インストール済みのコンバーター",
+    "converter.settings_help": "信頼できるローカルのコンバーターを選んでください。プログラムを追加すると、ファイルを読み込んで変換したデザインを作ることを承認します。承認を取り消すには項目を削除します。"
+  },
+  "vi": {
+    "cmd.file.converters": "Trình chuyển đổi đã cài",
+    "cmd.file.open_with_converter": "Mở bằng trình chuyển đổi",
+    "converter.add": "Thêm và phê duyệt trình chuyển đổi",
+    "converter.consent": "Thao tác này chạy một chương trình cục bộ có quyền truy cập tệp của bạn. Chuyển đổi sẽ phê duyệt đúng chương trình này và các tham số của nó cho các lần sau. Chỉ phê duyệt chương trình bạn tin cậy.",
+    "converter.convert": "Chuyển đổi",
+    "converter.extensions": "Phần mở rộng đầu vào (phân cách bằng dấu phẩy)",
+    "converter.name": "Tên hiển thị",
+    "converter.offer": "Chuyển đổi bằng {name}",
+    "converter.program": "Đường dẫn tuyệt đối của chương trình",
+    "converter.remove": "Gỡ phê duyệt",
+    "converter.settings": "Trình chuyển đổi đã cài",
+    "converter.settings_help": "Chọn một trình chuyển đổi cục bộ bạn tin cậy. Thêm chương trình của nó là phê duyệt cho nó đọc tệp và tạo thiết kế đã chuyển đổi. Xóa mục đó để thu hồi phê duyệt."
+  },
+  "zh": {
+    "cmd.file.converters": "已安装的转换器",
+    "cmd.file.open_with_converter": "用转换器打开",
+    "converter.add": "添加并批准转换器",
+    "converter.consent": "这会启动一个可以访问你文件的本地程序。点击“转换”即批准此程序及其参数用于今后的请求。只批准你信任的程序。",
+    "converter.convert": "转换",
+    "converter.extensions": "输入扩展名（用逗号分隔）",
+    "converter.name": "显示名称",
+    "converter.offer": "用 {name} 转换",
+    "converter.program": "程序的绝对路径",
+    "converter.remove": "撤销批准",
+    "converter.settings": "已安装的转换器",
+    "converter.settings_help": "选择一个你信任的本地转换器。添加它的程序即批准它读取文件并创建转换后的设计。删除该条目即可撤销批准。"
   }
 }
