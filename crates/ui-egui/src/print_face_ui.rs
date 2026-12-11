@@ -24,10 +24,11 @@ pub(crate) fn sync(session: &mut solidcraft_engine::Session, prefs: &crate::pref
     session.keep_print_faces = prefs.keep_print_faces;
 }
 
-/// Say in the status line which print faces an open (`file_load.print_faces_left_out`, no
-/// error) or a save (`ui.print_faces_not_saved`, an error like the save's other warnings) left
-/// out, from the reply's `print_faces_left_out` (#30189). Nothing when it lists none.
-pub(crate) fn say_left_out(app: &mut SolveApp, reply: &serde_json::Value, key: &str, error: bool) {
+/// Say in the status line which print faces an open (`file_load.print_faces_left_out`) or a save
+/// (`ui.print_faces_not_saved`) left out, from the reply's `print_faces_left_out` (#30189). Not
+/// an error: leaving them out is intended (#11512), so no bug report is offered. Nothing when it
+/// lists none.
+pub(crate) fn say_left_out(app: &mut SolveApp, reply: &serde_json::Value, key: &str) {
     use crate::i18n::LocaleNames as _;
     let bodies: Vec<&str> =
         reply.get("print_faces_left_out").and_then(serde_json::Value::as_array).into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
@@ -36,7 +37,7 @@ pub(crate) fn say_left_out(app: &mut SolveApp, reply: &serde_json::Value, key: &
     }
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let names: Vec<String> = bodies.iter().map(|b| language.given_name(b)).collect();
-    app.set_localized_status(language.format(key, &[("bodies", &names.join(", "))]), error);
+    app.set_localized_status(language.format(key, &[("bodies", &names.join(", "))]), false);
 }
 
 /// Whether face `index` of `body` (as the viewport names it) is that body's print face now.
@@ -270,8 +271,9 @@ mod tests {
             h.app.status = None;
             assert!(crate::save_job::start(&mut h.app, "file.save", json!({"path": path})));
             crate::save_job::tick(&mut h.app, true);
-            let (text, _) = status(&h);
+            let (text, error) = status(&h);
             assert!(text.contains("Saved without the print faces of Block") && text.contains("Keep print faces"), "every save says it: {text}");
+            assert!(!error, "intended, so no error and no bug report offered: {text}");
         }
         assert!(h.app.session.doc.print_faces.contains_key("Block"), "the session keeps it");
 
@@ -303,13 +305,13 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.status = None;
         crate::save_job::show_warning(&mut h.app, &Ok(json!({"warnings": ["Model cache not saved."], "print_faces_left_out": ["Block"]})));
-        assert_eq!(status(&h), ("Model cache not saved.".to_string(), true));
-        let log: Vec<&str> = h.app.messages.iter().map(|m| m.text.as_str()).collect();
-        assert!(log.iter().any(|m| m.contains("print faces of Block")), "{log:?}");
+        assert_eq!(status(&h), ("Model cache not saved.".to_string(), true), "a real warning stays a warning");
+        let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+        assert!(log.iter().any(|(m, error)| m.contains("print faces of Block") && !error), "{log:?}");
         h.app.status = None;
         crate::save_job::show_warning(&mut h.app, &Ok(json!({"print_faces_left_out": ["Block"]})));
         let (text, error) = status(&h);
-        assert!(text.contains("print faces of Block") && error, "{text}");
+        assert!(text.contains("print faces of Block") && !error, "{text}");
     }
 
     #[test]

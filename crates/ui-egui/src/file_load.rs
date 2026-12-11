@@ -2965,7 +2965,7 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                             app.say_newer_file();
                             app.say_plugin_data();
                             app.say_signature(&made.result);
-                            crate::print_face_ui::say_left_out(app, &made.result, "file_load.print_faces_left_out", false);
+                            crate::print_face_ui::say_left_out(app, &made.result, "file_load.print_faces_left_out");
                         } else if request.note.is_none()
                             && let Some(note) = linked_signing_note(&request.path)
                         {

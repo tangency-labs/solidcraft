@@ -5119,7 +5119,7 @@ impl SolveApp {
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
-        print_face_ui::say_left_out(self, &r, "file_load.print_faces_left_out", false);
+        print_face_ui::say_left_out(self, &r, "file_load.print_faces_left_out");
         self.say_link_open_warning(&r);
         Ok(())
     }
