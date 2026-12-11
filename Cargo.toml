@@ -134,6 +134,8 @@ solidcore-cadir = { path = "solidcore/crates/solidcore-cadir" }
 # subtree (RFC 0003, item 1.1), with the display mesh and its levels of detail, the types
 # SolidCraft's meshes are. Vendored with solidcore, in the same subtree.
 solidcore-tess = { path = "solidcore/crates/solidcore-tess" }
+# Threads that a call waits for, shared out the one way (std threads, the browser's worker pool, or none).
+solidcore-par = { path = "solidcore/crates/solidcore-par" }
 # test tooling: a dev-dependency only (xtask/src/layers.rs)
 solidcraft-testkit = { path = "crates/testkit" }
 

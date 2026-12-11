@@ -27,6 +27,8 @@ cad-refusals = { version = "0.1.0", path = "../cad-refusals" }
 serde = { version = "1", features = ["derive"] }
 spade = { version = "2.15", default-features = false, features = ["std"] }
 thiserror.workspace = true
+# Threads a call waits for: std threads on the desktop, the browser's worker pool (`beside`, `blend_setback`).
+solidcore-par = { version = "0.1.0", path = "../solidcore-par" }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The kept workers of `beside::work_beside` (the browser build works its items one by one).
