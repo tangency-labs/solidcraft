@@ -2800,6 +2800,17 @@ impl Dialog {
         {
             return Some(Sel::Plane { name: name.clone(), feature: *feature });
         }
+        // Finished sketches do not draw their origin. Do not let that invisible
+        // hit steal a loft section pick from the face or profile behind it.
+        // Explicit sketch points (including circle centres) remain apex picks.
+        if self.active == 0
+            && matches!(self.kind, Kind::Loft { .. })
+            && let Hit::SketchPoint { sketch, id, .. } = h
+            && id == "origin"
+            && s.active_sketch != Some(*sketch)
+        {
+            return None;
+        }
         let inp = self.active_input()?;
         if self.takes_components() {
             return match h {

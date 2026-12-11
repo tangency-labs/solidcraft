@@ -5922,3 +5922,27 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
 }
+
+#[test]
+fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius":10,"height":10,"body_name":"Cylinder"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","offset":30})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.loft").unwrap();
+    let origin = Hit::SketchPoint { sketch, id: "origin".into(), at: Vec2::ZERO };
+    assert!(d.candidate(&h.app.session, &origin).is_none());
+    let world = h.app.session.world_state().unwrap();
+    let face = world.body("Cylinder").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.999)).unwrap();
+    let point = Vec3::new(0.0, 0.0, 10.0);
+    d.pick(&h.app.session, Sel::Face { body: "Cylinder".into(), index: face.index, point });
+    d.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].1["sections"], json!([{"face":[0,0,10],"body":"Cylinder"},{"sketch":sketch,"profiles":[0]}]));
+    // A deliberately selected point still serialises as an apex.
+    let mut apex = Dialog::for_command(&h.app, "solid.loft").unwrap();
+    apex.pick(&h.app.session, Sel::SketchPoint { id: format!("{sketch}:origin") });
+    apex.pick(&h.app.session, Sel::Profile { sketch, index: 0 });
+    assert_eq!(apply_commands(&h.app, &apex).unwrap()[0].1["sections"][0], json!({"sketch":sketch,"point":"origin"}));
+}
