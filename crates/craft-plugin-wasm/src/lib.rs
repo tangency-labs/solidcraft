@@ -186,7 +186,7 @@ pub fn update_fields<H: PluginHost + 'static>(
 pub fn describe_ui<H: PluginHost + 'static>(host: H, manifest: &Manifest, component: &[u8]) -> (H, Result<craft_plugin::ui::Declarations>) {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     {
-        native::ui::describe(host, manifest, component, RuntimeOptions::default())
+        native::ui_describe(host, manifest, component, RuntimeOptions::default())
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {

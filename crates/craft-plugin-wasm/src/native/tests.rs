@@ -3512,3 +3512,41 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
 }
+
+#[test]
+fn ui_v2_toolbar_enabled_binding_describes_and_runs() {
+    let mut manifest = panel_manifest();
+    manifest.runtime.as_mut().unwrap().ui.as_mut().unwrap().panels[0].layout = serde_json::from_value(json!({
+        "root": 0, "nodes": [{"widget": {"button": {"label": "Jobs", "entry": "make", "enabled": {"bind": "/picked"}}}}]
+    }))
+    .unwrap();
+    let (package, version) = API.split_once('@').unwrap();
+    let mut source = include_str!("../ui_fixture.wat")
+        .replace("__PACKAGE__", package)
+        .replace("__VERSION__", version)
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2")
+        .replace("/ui@", "/ui-v2@")
+        .replace("/ui-provider@", "/ui-provider-v2@");
+    source = source
+        .replace(
+            "(type $button-spec (record",
+            r#"(type $bindable-bool (variant (case "literal" bool) (case "bind" string)))
+(export "bindable-bool" (type $export-bindable-bool (eq $bindable-bool)))
+(type $button-spec (record"#,
+        )
+        .replace(r#"(field "entry" string)))"#, r#"(field "entry" string) (field "enabled" (option $export-bindable-bool))))"#);
+    // Canonical widget tag 4 is a button. Optional enabled contains variant 1, a binding.
+    let words: [u32; 12] = [4, 4010, 4, 0, 0, 0, 4040, 4, 1, 1, 4200, 7];
+    let bytes: String = words.into_iter().flat_map(u32::to_le_bytes).map(|b| format!("\\{b:02x}")).collect();
+    source = source
+        .replace("    (@producers", &format!("    (data (i32.const 3300) \"{bytes}\")\n    (data (i32.const 4200) \"/picked\")\n    (@producers"));
+    let component = wat::parse_str(source).unwrap();
+    check_component(&manifest, &component, RuntimeOptions::default()).unwrap();
+    let (_, described) = crate::describe_ui(App::default(), &manifest, &component);
+    assert_eq!(described.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let (_, result) = crate::run(App::default(), &manifest, &component, "make", &json!({}));
+    result.unwrap();
+}
