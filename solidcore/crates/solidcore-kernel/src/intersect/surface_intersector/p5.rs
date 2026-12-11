@@ -160,16 +160,27 @@ fn prioritize_grazing_cylinder_starts(intersector: &mut SurfaceIntersector<'_>) 
             {
                 return false;
             }
+            let Ok(tangent) = point.crv_deriv().unitize() else {
+                return false;
+            };
             let mut grazes = false;
             let mut crosses = false;
             for side in [SrfIndex::First, SrfIndex::Second] {
-                let tangent = point.uv_deriv(side);
-                for (kind, rate) in [
-                    (point.u_param_type(side), tangent.x),
-                    (point.v_param_type(side), tangent.y),
+                for (kind, direction) in [
+                    (point.u_param_type(side), point.srf_dv(side)),
+                    (point.v_param_type(side), point.srf_du(side)),
                 ] {
                     if boundary(kind) {
-                        let along = is_zero_to_tol(rate, EFF_ZERO);
+                        let Ok(direction) = direction.unitize() else {
+                            return false;
+                        };
+                        let sine = tangent.cross(direction).length();
+                        if !sine.is_finite() {
+                            return false;
+                        }
+                        // Compare unit directions in model space. The two normalizations,
+                        // cross product and norm can round a zero sine by at most gamma(32).
+                        let along = sine <= gamma(32);
                         grazes |= along;
                         crosses |= !along;
                     }
