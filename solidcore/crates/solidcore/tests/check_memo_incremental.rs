@@ -267,6 +267,40 @@ fn a_sphere_join_reuses_face_checks_when_vertex_face_gap_slots_change() {
 }
 
 #[test]
+fn a_sphere_seam_is_checked_again_after_a_vertex_face_gap_changes() {
+    use solidcore::topology::vertex;
+
+    let sphere = primitives::create_sphere(&mut Kernel::default(), Point3::ZERO, 5.0).unwrap();
+    let face = sphere.face_list()[0];
+    let v = sphere.vertex_list()[0];
+    let seam_use = vertex::vertexuse_of_face(&sphere, v, Some(face))
+        .unwrap()
+        .unwrap();
+    let make = || sphere.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let unchanged = k.work_counters.vertex_drops();
+    assert!(on(&mut k, &make).is_empty());
+    let reused = k.work_counters.vertex_drops() - unchanged;
+    let changed = || {
+        let mut b = make();
+        // Stay below the tolerance pass's half-vertex-tolerance limit.
+        let length = b.vertex(v).unwrap().tolerance / 4.0;
+        let gap = &mut b.vertexuse_mut(seam_use).unwrap().vertex_face_gap;
+        gap.vertexuse = Some(seam_use);
+        gap.gap_3d = length;
+        b
+    };
+    let before = k.work_counters.vertex_drops();
+    assert_eq!(on(&mut k, &changed), full(&changed));
+    assert!(
+        k.work_counters.vertex_drops() - before > reused,
+        "the seam classification was reused after its input gap changed"
+    );
+}
+
+#[test]
 fn a_missing_trim_still_clears_its_stale_vertex_face_gap() {
     use solidcore::topology::edgeuse::p1::{mate, set_uv_trim_curve, UvTrimCurveArg};
 

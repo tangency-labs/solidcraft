@@ -23,6 +23,7 @@ mod resources;
 mod server;
 mod skill_reference;
 mod step_delta;
+mod step_log;
 mod tools;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -53,6 +54,9 @@ pub use skill_reference::skill_file;
 pub use skill_reference::skills;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
+pub use step_log::STEP_LOG_ENV;
+pub use step_log::STEP_LOG_FLAG;
+pub use step_log::StepLog;
 pub use tools::ASSISTANT_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
@@ -112,19 +116,68 @@ pub fn scratch_dir() -> Option<PathBuf> {
             #[cfg(unix)]
             std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
             let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
-            (0..16u32).find_map(|i| {
+            let made = (0..16u32).find_map(|i| {
                 let d = vfs::temp_dir().join(format!("solidcraft-mcp-{}-{:x}", std::process::id(), seed.wrapping_add(i)));
                 b.create(&d).ok().map(|()| d)
-            })
+            });
+            if let Some(d) = &made {
+                remove_at_exit(d);
+            }
+            made
         })
         .clone()
 }
+
+/// The scratch folder, held open until the process ends or [`cleanup_scratch_dir`] lets it go
+/// (Windows only).
+#[cfg(windows)]
+static SCRATCH_HOLD: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+/// Have Windows remove the scratch folder when this process ends, however it ends, if it is empty
+/// then: a client that stops its MCP server by terminating it (as clients on Windows do) never
+/// lets [`cleanup_scratch_dir`] run, and each such run left an empty folder in the temp folder.
+/// The folder is held open with delete-on-close until the process ends; everyone may still read,
+/// write and delete in it. Elsewhere [`cleanup_scratch_dir`] at shutdown is all there is.
+#[cfg(windows)]
+fn remove_at_exit(dir: &std::path::Path) {
+    use std::os::windows::fs::OpenOptionsExt;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x1 | 0x2 | 0x4;
+    // A folder opens only with backup semantics; delete-on-close removes it as the last handle
+    // closes, and leaves it if a file is still in it.
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    let held = std::fs::OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ_WRITE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(dir);
+    if let (Ok(file), Ok(mut hold)) = (held, SCRATCH_HOLD.lock()) {
+        *hold = Some(file);
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_at_exit(_dir: &std::path::Path) {}
+
+/// Close the handle [`remove_at_exit`] keeps, which removes the folder now if it is empty: a
+/// removal asked for while it is held would only mark the folder to go when the process ends.
+#[cfg(windows)]
+fn let_go() {
+    if let Ok(mut hold) = SCRATCH_HOLD.lock() {
+        drop(hold.take());
+    }
+}
+
+#[cfg(not(windows))]
+fn let_go() {}
 
 /// Best-effort cleanup at process shutdown, after all MCP activity has stopped. Only remove
 /// this process's empty scratch folder: saved files, other processes' folders and the recovery
 /// folder must survive. Looking up the cached path never creates a folder just to clean it up.
 pub fn cleanup_scratch_dir() {
     if let Some(Some(dir)) = SCRATCH_DIR.get() {
+        let_go();
         let _ = std::fs::remove_dir(dir);
     }
 }

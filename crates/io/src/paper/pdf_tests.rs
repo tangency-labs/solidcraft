@@ -5,6 +5,7 @@ use cad_values::{Loop2, Region2, Seg2, Vec2};
 use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind, Scene};
 
 use super::*;
+use crate::paper::SheetLines;
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -363,6 +364,53 @@ fn strokes_and_fills_are_painted_as_the_other_writers_paint_them() {
     assert_eq!(set, [("w", &[0.35][..]), ("d", &[3.85, 1.4, 0.325][..]), ("w", &[0.7][..]), ("d", &[0.0][..])], "{content}");
     let paints: Vec<&str> = ops.iter().map(|(op, _)| op.as_str()).filter(|op| ["S", "s", "f*", "h"].contains(op)).collect();
     assert_eq!(paints, ["S", "S", "S", "S", "s", "h", "h", "f*"], "{content}");
+}
+
+/// Each kind of line is stroked in its colour on white paper, and back in black after it (#18989);
+/// with `Lines::Black` nothing sets a colour, so every mark is the default black as before.
+#[test]
+fn each_kind_of_line_is_stroked_in_its_colour() {
+    let line = |y: f64, pattern: Option<Dashes>| stroke(vec![Seg2::Line { a: p(10.0, y), b: p(100.0, y) }], false, 0.35, pattern);
+    let hidden = Some(Dashes { lengths_mm: vec![4.2, 1.05], phase_mm: 0.0 });
+    let view = vec![line(10.0, None), line(20.0, hidden), line(30.0, None)];
+    let groups = vec![
+        Group { object: 1, kind: ObjectKind::View, items: view },
+        Group { object: 2, kind: ObjectKind::Dimension, items: vec![line(40.0, None)] },
+    ];
+    let sheet = Scene::new(p(210.0, 297.0), groups);
+    let colours = |lines| {
+        let bytes = paper_pdf_pages_with(&[sheet.prepare().unwrap()], &NONE, lines, None).unwrap().0;
+        let ops = ops(&content(&bytes));
+        ops.into_iter().filter(|(op, _)| ["RG", "rg", "G", "g"].contains(&op.as_str())).collect::<Vec<_>>()
+    };
+    let rgb = |c: [u8; 3]| c.map(|v| f64::from(v) / 255.0);
+    let got = colours(Lines::Kinds(SheetLines::LIGHT));
+    let want = [("RG", rgb(SheetLines::LIGHT.hidden)), ("RG", [0.0; 3]), ("RG", rgb(SheetLines::LIGHT.line))];
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for ((op, n), (want_op, want_n)) in got.iter().zip(want) {
+        assert_eq!(op, want_op);
+        assert!(n.iter().zip(want_n).all(|(a, b)| (a - b).abs() < 1e-3), "{n:?} is not {want_n:?}");
+    }
+    assert!(colours(Lines::Black).is_empty());
+}
+
+/// A note's words are filled in the text colour as real text too, not only as outlines: the fill
+/// colour is set before the text is (#18989). With `Lines::Black` no colour is set.
+#[test]
+fn real_text_is_filled_in_the_text_colour() {
+    use solidcraft_sketch::{TextStyle, paper_text};
+    let (runs, fonts) = paper_text("HOLE A", None, "", p(20.0, 30.0), 3.5, 0.0, &TextStyle::default()).unwrap().unwrap();
+    let sheet = Scene {
+        fonts,
+        ..Scene::new(p(210.0, 297.0), vec![Group { object: 1, kind: ObjectKind::Note, items: runs.into_iter().map(Item::Text).collect() }])
+    };
+    let painted = |lines| ops(&content(&paper_pdf_pages_with(&[sheet.prepare().unwrap()], &PdfOptions::default(), lines, None).unwrap().0));
+    let kinds = painted(Lines::Kinds(SheetLines::LIGHT));
+    let first_text = kinds.iter().position(|(op, _)| op == "Tj").expect("real text");
+    let fill = kinds[..first_text].iter().rev().find(|(op, _)| op == "rg").expect("a fill colour before the text");
+    let want = SheetLines::LIGHT.text.map(|v| f64::from(v) / 255.0);
+    assert!(fill.1.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} is not {want:?}", fill.1);
+    assert!(!painted(Lines::Black).iter().any(|(op, _)| op == "rg" || op == "RG"));
 }
 
 /// A page under 3 pt a side, a title over 1,000 characters and a date past the year 9999 are
@@ -1093,7 +1141,7 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     let prepared = [sheet.prepare().unwrap()];
     let provider = Provider::default();
     let pages: [&dyn Pictures; 1] = [&provider];
-    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
+    let (bytes, _) = paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 254.0 })).unwrap();
     let file = text(&bytes);
     let page = content(&bytes);
     assert_eq!(page.matches(" Do").count(), 2, "{page}");
@@ -1122,8 +1170,8 @@ fn pictures_are_embedded_when_their_pixels_are_given() {
     assert!(!text(&plain).contains("/Subtype /Image"));
     // A source for each page, at a resolution a picture may have.
     let none: [&dyn Pictures; 0] = [];
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
-    assert!(paper_pdf_pages_with(&prepared, &NONE, Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &none, dpi: 254.0 })).is_err());
+    assert!(paper_pdf_pages_with(&prepared, &NONE, Lines::default(), Some(PdfPictures { pages: &pages, dpi: 5000.0 })).is_err());
 }
 
 /// Asked to, a sheet PDF asks a viewer to print it at its true size: `/PrintScaling /None` in the

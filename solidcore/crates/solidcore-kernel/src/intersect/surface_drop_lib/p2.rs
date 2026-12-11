@@ -1501,7 +1501,7 @@ pub(crate) fn near_pole_polygon(
 
 /// Line up the endpoint on the pole and its adjacent control with the controls
 /// at the other end, along the varying coordinate of the pole.
-fn straighten_pole(
+pub(crate) fn straighten_pole(
     [mut p1, mut p2, mut p3, mut p4]: [Point2; 4],
     at_start: bool,
     direction: SurfParamType,

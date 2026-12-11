@@ -3336,6 +3336,17 @@ pub(crate) fn refresh_sketch_links_with(
             }
             if recovered_rim.is_none() {
                 let Some((body, hit)) = found else {
+                    // An edge between two pieces of a face its feature now builds whole (#25084)
+                    // lies inside that face: no edge is taken for it, the projection keeps the
+                    // curve it had, and the sketch builds.
+                    if l.kind == LinkKind::Project
+                        && relative.is_none()
+                        && let Some(face) = st.body(body).and_then(|b| crate::name_lookup::edge_inside_whole_face(b, name, *at))
+                    {
+                        sk.set_link_lost(&l.id, true);
+                        warn.push(format!("projected edge `{name}` now lies inside face `{face}`; last geometry retained"));
+                        continue;
+                    }
                     lost_by_name.push(lose_named(doc, sk, l, name, lost_names, &mut warn));
                     continue;
                 };

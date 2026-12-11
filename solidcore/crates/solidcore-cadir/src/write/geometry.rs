@@ -15,7 +15,6 @@
 //! (u, v). No chart here reverses orientation; one that did would turn the natural normal, which
 //! the face's sense would say.
 
-use cadmpeg_ir::features::FinitePoint3;
 use cadmpeg_ir::geometry::SolvedCurveGeometry;
 use cadmpeg_ir::geometry::SolvedSurfaceGeometry;
 use cadmpeg_ir::geometry::analytic::{
@@ -28,6 +27,7 @@ use cadmpeg_ir::geometry::nurbs::{
 use cadmpeg_ir::geometry::pcurve::{PcurveGeometry, PcurveNurbs, PcurveNurbsPoles, WeightedPole2};
 use cadmpeg_ir::math::{Point2, Point3, Vector3};
 use cadmpeg_ir::scalar::NonZeroReal;
+use cadmpeg_ir::units::FinitePoint3;
 use solidcore::Vec3;
 use solidcore_record::brep::{Curve as BCurve, Curve2, Frame, Surface as BSurface};
 

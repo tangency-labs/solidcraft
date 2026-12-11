@@ -989,4 +989,54 @@ mod tests {
             h.frames(1);
         }
     }
+
+    /// #28548: editing a Capture Position rolls the design back to before it, where the part
+    /// still sits at its old place. The editor's preview draws the part where the feature puts
+    /// it, follows a distance typed before OK, and OK keeps that distance.
+    #[test]
+    fn editing_previews_the_part_where_the_capture_puts_it() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let o1 = h.app.run("component.create", json!({"name": "PartA", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxA"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": o1, "translate": [30, 0, 0], "capture": false})).unwrap();
+        let cp_id = h.app.run("component.capture_position", json!({})).unwrap()["feature"].as_u64().unwrap();
+        h.frames(2);
+
+        h.app.edit_feature(cp_id);
+        h.frames_after_preview(3);
+        assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(Kind::CapturePosition(_))));
+        assert!(h.app.preview.active && h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+        let b = h.app.preview.bounds;
+        assert!((b.min.x - 30.0).abs() < 1e-6 && (b.max.x - 40.0).abs() < 1e-6, "drawn where the capture puts it: {b:?}");
+
+        if let Some(Kind::CapturePosition(c)) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            c.moves[0].x = "50 mm".into();
+        }
+        h.frames_after_preview(3);
+        let b = h.app.preview.bounds;
+        assert!((b.min.x - 50.0).abs() < 1e-6 && (b.max.x - 60.0).abs() < 1e-6, "follows the typed distance: {b:?}");
+
+        // Renamed as well: still drawn as a placement on the model the view shows, where hidden
+        // parts stay hidden, though nothing is placed in the rolled-back design.
+        if let Some(d) = h.app.dialog.as_mut() {
+            d.extra.insert("feature_edit_name".into(), json!("Shelf placed"));
+        }
+        let cmds = crate::dialogs::preview_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(cmds.iter().any(|(c, _)| c == "timeline.rename"), "{cmds:?}");
+        let shown = crate::dialogs_assembly::world_preview(&h.app.session, &cmds, crate::preview::colors(&h.app));
+        assert!(shown.is_some_and(|built| built.is_ok()), "a renamed capture is previewed on the placed model");
+
+        h.frames(2);
+        h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+        h.settle();
+        assert!(h.app.dialog.is_none());
+        let FeatureKind::CapturePosition { moves, .. } = &h.app.session.doc.feature(cp_id).unwrap().kind else {
+            panic!("expected CapturePosition");
+        };
+        assert_eq!(moves[0].translate[0], "50 mm");
+        let b = h.app.session.world_state().unwrap().body("BoxA").unwrap().mesh().bounds();
+        assert!((b.min.x - 50.0).abs() < 1e-5, "{b:?}");
+    }
 }

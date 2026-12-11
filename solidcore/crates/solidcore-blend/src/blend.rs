@@ -27,6 +27,7 @@ pub mod fillet_exact;
 pub mod fillet_executive;
 pub mod fillet_geom;
 pub mod fillet_intersector;
+pub mod fillet_outline;
 pub use solidcore_kernel::blend::fillet_law;
 pub use solidcore_kernel::blend::fillet_overflow;
 pub mod fillet_removal;

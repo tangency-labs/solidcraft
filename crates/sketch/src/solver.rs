@@ -2218,17 +2218,17 @@ fn run_key(
 
 /// Iterations [`polish`] takes at most.
 const POLISH_ITERS: usize = 3;
-/// What [`polish`] asks of the axis: a tenth of [`TOL`] at the members it places.
-const POLISH_SHARE: f64 = 0.1;
-/// Below this share of the component's largest coordinate a residual is rounding:
-/// [`polish`] asks no less (64 units in the last place).
+/// Below this share of the largest coordinate solved a residual is rounding: what [`polish`]
+/// asks (64 units in the last place).
 const POLISH_RESOLUTION: f64 = 64.0 * f64::EPSILON;
 
-/// A few more iterations on a component LM solved that places group members left out of the
-/// solve ([`carried`]): a member placed from its group's axis is off by the axis' error times
-/// how far it reaches ([`carried::Moments::reach`]), so the axis is solved until that is a
-/// tenth of [`TOL`], or down to the rounding of the component's coordinates. Its work
-/// counts against `budget` as LM's does. Returns the largest residual left.
+/// A few more iterations on what LM solved, down to the rounding of its coordinates. LM stops
+/// once every residual is below [`TOL`], which leaves errors that grow away from where they are
+/// measured: a direction row (parallel, perpendicular, horizontal, vertical) has no length in
+/// it, so a residual left there is an angle (a line held perpendicular to an exact one stayed
+/// 1e-10 rad off), and a group member left out of the solve ([`carried`]) is off by its axis'
+/// error times how far it reaches. Its work counts against `budget` as LM's does. Returns the
+/// largest residual left.
 fn polish(
     sk: &Sketch,
     lay: &Layout,
@@ -2239,12 +2239,14 @@ fn polish(
     residual: f64,
     budget: &mut Budget,
 ) -> f64 {
-    let reach = blocks.iter().filter_map(|(b, _)| if let Block::Carried(m) = b { Some(m.reach()) } else { None }).fold(1.0_f64, f64::max);
     let size = vars.iter().filter_map(|v| x.get(*v)).fold(1.0_f64, |s, v| s.max(v.abs()));
-    let tol = (TOL * POLISH_SHARE / reach).max(size * POLISH_RESOLUTION);
+    let tol = size * POLISH_RESOLUTION;
     if !(residual >= tol) {
         return residual;
     }
+    // The variables LM was given are counted once, at the solve this one finishes.
+    #[cfg(test)]
+    let _quiet = lm_vars::Quiet::new();
     if !budget.counts_numeric() {
         return lm_compute(sk, lay, blocks, vars, x, col, POLISH_ITERS, None, false, tol).map_or(residual, |(_, r)| r);
     }
@@ -2532,11 +2534,30 @@ pub(crate) mod lm_vars {
     thread_local! {
         static VARS: Cell<usize> = const { Cell::new(0) };
         static RUNS: Cell<usize> = const { Cell::new(0) };
+        static QUIET: Cell<bool> = const { Cell::new(false) };
     }
 
     pub(super) fn add(n: usize) {
+        if QUIET.with(Cell::get) {
+            return;
+        }
         VARS.with(|c| c.set(c.get() + n));
         RUNS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// While one lives, runs are not counted: [`super::polish`] finishes a counted solve.
+    pub(super) struct Quiet(bool);
+
+    impl Quiet {
+        pub(super) fn new() -> Self {
+            Quiet(QUIET.with(|c| c.replace(true)))
+        }
+    }
+
+    impl Drop for Quiet {
+        fn drop(&mut self) {
+            QUIET.with(|c| c.set(self.0));
+        }
     }
 
     /// The variables since the last call.
@@ -5188,6 +5209,9 @@ fn solve_inner(
                     iterations += its;
                     residual = r;
                     solved = residual < ACCEPT;
+                    if solved && !rest.is_empty() {
+                        residual = residual.min(polish(sk, &lay, &rest_blocks, &rest, &mut x, &col, residual, budget));
+                    }
                     if !solved {
                         // The rest cannot be solved with the pinned values: the whole component is.
                         for (&v, s0) in vars.iter().zip(&start) {
@@ -5226,8 +5250,10 @@ fn solve_inner(
                 iterations += its;
                 residual = r;
             }
-            // Only success matters to a status-only solve (a drag's held one): not polished.
-            if residual < ACCEPT && !give_up && sub.iter().any(|(b, _)| matches!(b, Block::Carried(_))) {
+            // A status-only solve is polished too: it places the geometry as a full one (a drag
+            // keeps what it places). A pinned solve that succeeded was polished above, with its
+            // pins.
+            if residual < ACCEPT && !solved {
                 columns(&mut col, vars, vars);
                 residual = residual.min(polish(sk, &lay, &sub, vars, &mut x, &col, residual, budget));
             }

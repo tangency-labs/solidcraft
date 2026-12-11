@@ -52,6 +52,7 @@ mod edge;
 mod face;
 mod loops;
 mod seams;
+pub(crate) use face::assert_test_face34;
 mod shell;
 mod tangent_sections;
 mod vertex;

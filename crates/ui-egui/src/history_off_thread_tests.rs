@@ -1026,7 +1026,7 @@ fn an_agent_batch_computes_off_the_window_thread() {
 #[test]
 fn an_agent_export_runs_on_a_copy() {
     let (mut h, tx) = agent_harness();
-    let dir = std::env::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.stl").to_string_lossy().to_string();
     let export = ask(&tx, "engine.execute", json!({"command": "file.export", "params": {"path": path}}));
@@ -1092,6 +1092,41 @@ fn an_agent_cope_computes_ahead_and_its_template_export_reads_a_copy() {
     assert!(path.is_file());
     assert!(std::sync::Arc::ptr_eq(&treated, &h.app.session.doc));
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// An agent's `parts.insert` is computed ahead on a copy like its other design changes: building
+/// the part and finding the holes it is seated on took the window thread minutes on a large
+/// assembly. The part is the one the command makes when it runs here, as one undo step.
+#[test]
+fn an_agent_part_insert_computes_ahead() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 30, "height": 10})).unwrap();
+    for x in [15, 45] {
+        h.app.run("solid.hole", json!({"position": [x, 15, 10], "diameter": 6.4})).unwrap();
+    }
+    let params = json!({"family": "socket_head_cap_screw", "size": "M6", "length": 20, "at": [[18.2, 15, 10], [48.2, 15, 10]]});
+    let mut here = h.app.session.scratch();
+    let expected = here.execute("parts.insert", &params).unwrap();
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    let before = h.app.session.doc.clone();
+    let undo = h.app.session.undo.len();
+    let insert = ask(&tx, "engine.execute", json!({"command": "parts.insert", "params": params}));
+    let view = ask(&tx, "ui.inspect", json!({}));
+    h.frames(1);
+    assert!(view.try_recv().is_ok_and(|r| r["ok"] == true), "the window answers meanwhile");
+    // The worker may already have finished; while it computes, the design is untouched.
+    if h.app.agent_computing().is_some() {
+        assert!(std::sync::Arc::ptr_eq(&before, &h.app.session.doc));
+    }
+    let reply = reply_to(&mut h, &insert);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(expected["joints"].as_array().map(Vec::len), Some(2), "{expected}");
+    assert_eq!(h.app.session.doc.to_json(), here.doc.to_json());
+    assert_eq!(h.app.session.undo.len(), undo + 1);
 }
 
 /// #4604: measuring the whole design (an inspection measures every body) reads a copy off the
@@ -1661,7 +1696,7 @@ fn a_batch_the_cursor_acts_out_computes_nothing_on_the_window_thread() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
     let dir = root.join("sample");
     std::fs::create_dir_all(&dir).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
@@ -2188,6 +2223,33 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+/// #30451: a run that the worker refuses because the design moved on before it started answers
+/// `stale_revision` and leaves the plugin's last recorded failure as it was.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_plugin_run_the_worker_refuses_as_stale_keeps_the_last_failure() {
+    let (mut h, tx) = agent_harness();
+    let root = plugin_package_for_worker_test("stale-at-worker");
+    let manifest_path = root.join("sample/plugin.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["capabilities"] = json!(["commands@0.1", "design@0.1"]);
+    std::fs::write(manifest_path, manifest.to_string()).unwrap();
+    let path = root.join("sample").to_string_lossy().into_owned();
+    let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+    let expected = h.app.session.design_token();
+    // The design moves on before the run is asked for: the worker's copy refuses it.
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
+    h.app.session.plugin_state.run_failures.record("sample", "make", "an earlier trap");
+    let earlier = h.app.session.plugin_state.run_failures.get("sample").cloned();
+    let params = json!({"path":path,"approval":inspected["approval"],"entry":"make","expected_design":expected});
+    let reply = reply_to(&mut h, &ask(&tx, "engine.execute", json!({"command":"plugin.run","params":params})));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["kind"], "stale_revision", "{reply}");
+    assert_eq!(reply["expected"], json!(expected), "{reply}");
+    assert_eq!(h.app.session.plugin_state.run_failures.get("sample").cloned(), earlier, "a stale refusal is not a failed run");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

@@ -67,7 +67,17 @@ fn install_kinds_are_told_apart() {
     );
     // An empty variable doesn't count.
     assert_eq!(probe("linux", true, &[("APPIMAGE", "")], "/opt/sc/bin/solidcraft", &[]), InstallKind::LinuxTarball);
-    assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]), InstallKind::Deb);
+    assert_eq!(
+        probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", "/var/lib/rpm"]),
+        InstallKind::Deb { repo: false }
+    );
+    // The apt repository's source, in either format: apt updates it.
+    for source in ["/etc/apt/sources.list.d/solidcraft.list", "/etc/apt/sources.list.d/solidcraft.sources"] {
+        assert_eq!(
+            probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/dpkg/info/solidcraft.list", source]),
+            InstallKind::Deb { repo: true }
+        );
+    }
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/var/lib/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &["/usr/lib/sysimage/rpm"]), InstallKind::Rpm);
     assert_eq!(probe("linux", true, &[], "/usr/bin/solidcraft", &[]), InstallKind::Other);
@@ -227,7 +237,7 @@ fn each_installation_gets_its_own_file() {
     let name = |k: InstallKind, arch: &str| r.asset_for(&k, arch).map(|a| a.name.clone());
     assert_eq!(name(InstallKind::AppImage("/a".into()), "x86_64").as_deref(), Some("solidcraft-linux-x86_64.AppImage"));
     assert_eq!(name(InstallKind::AppImage("/a".into()), "aarch64").as_deref(), Some("solidcraft-linux-aarch64.AppImage"));
-    assert_eq!(name(InstallKind::Deb, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
+    assert_eq!(name(InstallKind::Deb { repo: false }, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.deb"));
     assert_eq!(name(InstallKind::Rpm, "x86_64").as_deref(), Some("solidcraft-linux-x86_64.rpm"));
     assert_eq!(name(InstallKind::LinuxTarball, "aarch64").as_deref(), Some("solidcraft-0.10.0-linux-aarch64.tar.gz"));
     assert_eq!(name(InstallKind::WindowsMsi, "x86_64").as_deref(), Some("solidcraft-windows-x64.msi"));
@@ -240,7 +250,7 @@ fn each_installation_gets_its_own_file() {
     assert_eq!(name(InstallKind::MacApp("/A.app".into()), "aarch64").as_deref(), Some("solidcraft-macos-aarch64.dmg"));
     assert_eq!(name(InstallKind::MacApp("/A.app".into()), "x86_64").as_deref(), Some("solidcraft-macos-x86_64.dmg"));
     assert_eq!(name(InstallKind::Other, "x86_64"), None);
-    assert_eq!(name(InstallKind::Deb, "riscv64"), None);
+    assert_eq!(name(InstallKind::Deb { repo: false }, "riscv64"), None);
     // Download: the file, or the page when there is none or a package manager updates it.
     assert_eq!(
         r.download_url(&InstallKind::WindowsMsi, "x86_64"),
@@ -259,9 +269,13 @@ fn each_installation_gets_its_own_file() {
     );
     assert_eq!(InstallKind::Flatpak(APP_ID.into()).update_command(None).as_deref(), Some("flatpak update io.tangencylabs.solidcraft"));
     assert_eq!(
-        InstallKind::Deb.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
+        InstallKind::Deb { repo: false }.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(),
         Some("sudo apt install ./solidcraft-linux-x86_64.deb")
     );
+    // From the apt repository: apt updates it, and Download opens the release page.
+    let repo = InstallKind::Deb { repo: true };
+    assert_eq!(repo.update_command(Some("solidcraft-linux-x86_64.deb")).as_deref(), Some("sudo apt update && sudo apt upgrade"));
+    assert_eq!(r.download_url(&repo, "x86_64"), r.page);
     assert_eq!(InstallKind::WindowsMsi.update_command(None), None);
 }
 
@@ -721,6 +735,70 @@ fn closing_a_manual_check_does_not_reopen_it_when_an_update_arrives() {
     h.frames(2);
     assert!(!h.app.updater.open);
     assert!(offered(&h.app).is_some(), "the update remains available from the title bar");
+}
+
+/// #30323: the window rests in every state of the updater. A download's progress draws it once a
+/// second, not ten times: one frame of the software renderer can take every core of an old
+/// processor for most of a second.
+#[test]
+fn the_updater_lets_the_window_rest() {
+    let dir = scratch();
+    let dmg = dir.0.join("SolidCraft.dmg");
+    std::fs::write(&dmg, b"dmg").unwrap();
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let progress = Arc::new(install::Progress::default());
+    progress.total.store(141_000_704, std::sync::atomic::Ordering::Relaxed);
+    let (_job, rx) = std::sync::mpsc::channel();
+    let (_check, checked) = std::sync::mpsc::channel();
+    let mut report = Vec::new();
+    for page in ["home", "design"] {
+        h.app.home.open = page == "home";
+        if page == "design" {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        }
+        let restart = install::Outcome::Restart("solidcraft".into());
+        let installer = install::Outcome::Installer("msiexec".into(), Vec::new());
+        for (state, open, installed, status) in [
+            ("offered", false, None, Status::Idle),
+            ("offer", true, None, Status::Idle),
+            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("restart", true, Some(Ok(restart)), Status::Idle),
+            ("installer", true, Some(Ok(installer)), Status::Idle),
+            ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
+            ("checking", true, None, Status::Checking),
+            ("check failed", true, None, Status::Failed("offline".into())),
+        ] {
+            h.app.updater.open = open;
+            h.app.updater.installed = installed;
+            h.app.updater.status = status;
+            h.frames_at_rest(30.0, 0.0);
+            report.push((page, state, h.frames_at_rest(10.0, 0.0)));
+        }
+        h.app.updater.status = Status::Idle;
+    }
+    h.app.updater.installed = None;
+    h.app.updater.rx = Some((checked, false));
+    h.app.updater.status = Status::Checking;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "check running", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.rx = None;
+    h.app.updater.status = Status::Idle;
+    h.app.updater.job = Some((rx, progress.clone()));
+    h.app.updater.open = false;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "downloading, window closed", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.open = true;
+    h.frames_at_rest(30.0, 0.0);
+    let downloading = h.frames_at_rest(10.0, 0.0);
+    println!("frames in 10 s at rest: {report:?}, downloading {downloading}");
+    for (page, state, drawn) in report {
+        assert!(drawn <= 4, "{page}, {state}: {drawn} frames in 10 s at rest");
+    }
+    assert!((8..=12).contains(&downloading), "downloading: {downloading} frames in 10 s");
+    // The progress still comes in by itself.
+    progress.done.store(74 << 20, std::sync::atomic::Ordering::Relaxed);
+    h.frames_at_rest(1.5, 0.0);
+    assert!(h.widget("Downloading and verifying… 74.0 of 134.5 MB").is_some());
 }
 
 #[test]

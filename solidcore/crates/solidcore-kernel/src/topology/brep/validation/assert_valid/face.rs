@@ -263,8 +263,20 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
     // 39: no Vertex may be shared by two Face Loops
     let ok = !need || assert_test_face39(b, f)?;
     rtn &= cx.rep.this_bool(b, C, this, 39, ok)?;
-    if geo {
-        rtn &= face_seams(k, b, cx, f, has_surface)?;
+    // The seam classifier reads and refreshes vertex-to-face gaps at every check level.
+    if geo || !crate::geom::check_memo::face_tolerances_clean(k, f) {
+        rtn &= face_seams(k, b, cx, f)?;
+    }
+    if geo && has_surface && cx.bases() {
+        let level = cx.rep.level;
+        rtn &= seams::surface_assert_valid(
+            k,
+            b,
+            f,
+            cx.rep.array.as_deref_mut(),
+            level,
+            geometry_key(20002, f.index()),
+        )?;
     }
 
     // all done
@@ -324,14 +336,8 @@ fn face_shape(
     Ok(rtn)
 }
 
-/// The geometric tests of [`face`] on its seams (29, 31, 36) and its surface's own check.
-fn face_seams(
-    k: &mut Kernel,
-    b: &mut Brep,
-    cx: &mut Cx<'_>,
-    f: FaceId,
-    has_surface: bool,
-) -> Result<bool> {
+/// The geometric tests of [`face`] on its seams (29, 31, 36).
+fn face_seams(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
 
@@ -361,20 +367,6 @@ fn face_seams(
     let ok = !cx.rep.need(2) || problem.near_miss == SurfParamType::Neither;
     rtn &= cx.rep.this_bool(b, C, this, 36, ok)?;
 
-    // when the face has a surface: Check Face->Surface
-    if has_surface && cx.bases() {
-        let level = cx.rep.level;
-        rtn &= seams::surface_assert_valid(
-            k,
-            b,
-            f,
-            cx.rep.array.as_deref_mut(),
-            level,
-            geometry_key(20002, f.index()),
-        )?;
-    }
-
-    // all done
     Ok(rtn)
 }
 
@@ -398,7 +390,7 @@ pub(super) fn faceuse(b: &Brep, cx: &mut Cx<'_>, fu: FaceuseId) -> Result<bool> 
 
 /// `sm_AssertTestFace34`: `false` when two edges of the face are coincident over a
 /// range (`GlobalCoincidenceChecker` within the larger edge tolerance).
-fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
+pub(crate) fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool> {
     let edges = crate::topology::face::p4::edges(b, f, None, false, None)?;
 
     // (#431) GlobalCoincidenceChecker finds nothing for two curves whose boxes over

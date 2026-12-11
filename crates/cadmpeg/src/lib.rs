@@ -47,10 +47,18 @@ pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
 /// A row-major 4 × 4 placement matrix of a FreeCAD file's objects.
 type Mat4 = [[f64; 4]; 4];
 
-/// A FreeCAD file's design history in wire form: what `crates/io` rebuilds as SolidCraft features.
+/// A FreeCAD file's design history in wire form (cadmpeg's CADIR 11 design layer): what
+/// `crates/io` rebuilds as SolidCraft features.
 #[derive(Clone, Debug)]
 pub struct DesignHistory {
+    /// The features, in history order: the order of the design's containers (a PartDesign body's
+    /// features in its order), then any no container lists.
     pub features: Vec<serde_json::Value>,
+    /// Each feature's PartDesign body, by feature id: the body's name (its label) and its object
+    /// name (what [`DesignHistory::placements`] holds its placement by).
+    pub bodies: std::collections::HashMap<String, (String, String)>,
+    /// Each feature's FreeCAD type (`PartDesign::Pocket`), by feature id.
+    pub types: std::collections::HashMap<String, String>,
     pub sketches: std::collections::HashMap<String, serde_json::Value>,
     pub entities: Vec<serde_json::Value>,
     pub constraints: Vec<serde_json::Value>,
@@ -63,9 +71,9 @@ pub struct DesignHistory {
     /// direction from the third column of its placement, where a FreeCAD origin axis runs along
     /// the first.
     pub pattern_axes: std::collections::HashMap<String, (solidcraft_kernel::api::record::Vec3, solidcraft_kernel::api::record::Vec3)>,
-    /// A point on each model edge a feature names (a string of the feature arena that is an edge
-    /// id), in model coordinates: its carrier at the middle of its range. An edge whose point
-    /// cannot be computed is absent.
+    /// A point on each model edge a feature's pick resolves to (cadmpeg states the edges a pick
+    /// names in the current model, where it resolves them), in model coordinates: its carrier at
+    /// the middle of its range. An edge whose point cannot be computed is absent.
     pub edge_points: std::collections::HashMap<String, solidcraft_kernel::api::record::Vec3>,
     /// How many B-rep faces the file's model holds. None: the file has no solid or surface to
     /// import, only sketches or other edges.
@@ -306,11 +314,8 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
     // decides when they say nothing, and a `.usd` layer is binary unless it says otherwise.
     let ext = if ext == "usd" { String::from("usdc") } else { ext };
     let (_, decoded) = decode::decode(name, &ext, bytes, &[format.codec()], options.max_bytes)?;
-    let (mut ir, report, _) = decoded.into_parts();
+    let (ir, report, _) = decoded.into_parts();
     let y_up = format == Format::Usd && decode::says_y_up(&ir);
-    if format == Format::Usd {
-        decode::colours_to_srgb(&mut ir);
-    }
     // A Rhino object's colour is often its layer's default (black), which is not how Rhino
     // shades it; IGES's and OpenUSD's colours are how the part looks. Where OpenUSD gives a
     // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.

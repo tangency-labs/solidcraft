@@ -42,6 +42,9 @@ pub enum EdgeEnd {
     Start,
     /// Where the edge ends.
     End,
+    /// The one end of it that no other edge of its body reaches: a corner of one named edge, as
+    /// where a revolved face closes on its axis, a dome's tip (#30320).
+    Alone,
 }
 
 /// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
@@ -106,7 +109,8 @@ pub struct BodyPoint {
     pub centre: bool,
     /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
     /// whose vertices have no other edge): which end of the first named edge it is. Without it
-    /// such a corner reads ambiguous, as it did before it was saved.
+    /// such a corner reads ambiguous, as it did before it was saved. Of a corner of one named edge,
+    /// [`EdgeEnd::Alone`]: the end of it no other edge reaches.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
     pub end_of_first: Option<EdgeEnd>,
     /// As [`ModelEdge::path`].

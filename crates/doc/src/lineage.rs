@@ -375,6 +375,23 @@ impl Traced {
         Traced { body: copy, lineage, recipe: None }
     }
 
+    /// This copy with the faces it copies from another feature's body left unnamed (as
+    /// [`Lineage::copied`] leaves a sheet's): a part of it that a feature cuts into other bodies
+    /// must not make them count as copies of that body ([`Operand::CopiedTool`]) (#30184).
+    pub fn uncopied(mut self) -> Traced {
+        if let Some(lineage) = &mut self.lineage {
+            lineage.operands = lineage
+                .operands
+                .iter()
+                .map(|op| match op.as_ref() {
+                    Operand::CopiedTool { roles, .. } => Arc::new(Operand::Made(vec![Vec::new(); roles.len()])),
+                    _ => op.clone(),
+                })
+                .collect();
+        }
+        self
+    }
+
     /// This tool, built by `recipe`.
     pub fn with_recipe(self, recipe: Option<u64>) -> Traced {
         Traced { recipe, ..self }

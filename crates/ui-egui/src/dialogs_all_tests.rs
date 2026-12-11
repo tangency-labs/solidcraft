@@ -3974,7 +3974,10 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
         h.app.dialog.as_mut().unwrap().active = 1;
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
         h.app.set_origin_shown(false);
-        assert!(!h.app.origin_visible(), "{command} respects a hidden origin");
+        // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
+        assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
+        assert_eq!(crate::viewport::origin_axes(&h.app).len(), 3, "{command}: every origin axis");
+        assert!(crate::viewport::origin_planes(&h.app).is_empty(), "{command} keeps hidden origin planes hidden");
         h.app.set_origin_shown(true);
         assert!(h.app.origin_visible(), "{command} respects a shown origin");
     }
@@ -5371,6 +5374,33 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     assert!(p.get("components").is_none(), "{p}");
 }
 
+/// Editing a body pattern can switch it to a component: OK redefines the same feature, without
+/// the body copies' options (#22942).
+#[test]
+fn editing_a_body_pattern_into_a_pattern_of_components_keeps_the_feature() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let comp = h.app.run("component.create", json!({"name": "Peg"})).unwrap()["component"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "PegBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "body_name": "Block"})).unwrap();
+    h.app
+        .run("solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "join": true, "name": "Row"}))
+        .unwrap();
+    let id = h.app.session.doc.features.iter().find(|f| f.name == "Row").map(|f| f.id).unwrap();
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
+    d.inputs[0].accept = crate::selection::OCCURRENCES;
+    d.inputs[0].items = vec![Sel::Occurrence { path: vec![first] }];
+    let commands = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(commands[0].0, "timeline.redefine");
+    let params = &commands[0].1["params"];
+    assert_eq!(params["components"], json!(["Peg"]), "{params}");
+    assert!(params.get("join").is_none(), "{params}");
+    h.app.run(&commands[0].0, commands[0].1.clone()).unwrap();
+    assert!(h.app.session.doc.is_component_pattern(id));
+}
+
 #[test]
 fn pattern_labels_show_one_placement_number_for_each_opening_in_a_copy() {
     let mut h = Harness::new();
@@ -6002,4 +6032,21 @@ fn a_box_that_takes_nothing_keeps_drafts_faces() {
     h.step(&json!({"click": {"world": [10, 10, 20]}, "shift": true})).unwrap();
     h.frames(2);
     assert_eq!(faces(&h), 3, "Shift+click adds one more face");
+}
+
+/// The window shows no box for a surface offset's tolerance, so OK keeps the stored one.
+#[test]
+fn editing_a_surface_offset_keeps_its_tolerance() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), crate::Services::default());
+    app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 10})).unwrap();
+    let id = app
+        .run("surface.offset", serde_json::json!({"faces": [[0, 0, 10]], "body": "Body1", "distance": "2 mm", "tolerance": "0.5 mm"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let d = for_feature(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    crate::test_support::run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }

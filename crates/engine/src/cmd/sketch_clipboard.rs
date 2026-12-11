@@ -36,20 +36,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&COPY_CONTRACT)
         .output(output_schema_for::<Copied>)
-        .params("entities?: [curve or point ids] (default: the selected sketch geometry); the constraints and dimensions among them (and `Equal` constraints to other curves in the same sketch) come along"),
+        .params(concat!("entities?: [curve or point ids] (default: the selected sketch geometry); the constraints and dimensions among them (and `Equal` constraints to other curves in the same sketch) come along", sketch_target_doc!())),
     CommandSpec::new("sketch.cut", "Cut Sketch Entities", crate::checked!("sketch.cut", cut)).icon("cut")
         .enabled(in_sketch)
         .contract(&CUT_CONTRACT)
         .output(output_schema_for::<Copied>)
-        .params("entities?: [curve or point ids] (default: the selected sketch geometry): copies them as sketch.copy does, then deletes them (one undo step)"),
+        .params(concat!("entities?: [curve or point ids] (default: the selected sketch geometry): copies them as sketch.copy does, then deletes them (one undo step)", sketch_target_doc!())),
     CommandSpec::new("sketch.paste", "Paste Sketch Entities", crate::checked!("sketch.paste", paste))
         .icon("paste")
         .enabled(in_sketch)
         .contract(&PASTE_CONTRACT)
         .output(output_schema_for::<Pasted>)
-        .params(
-        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another; sketch?: target (default: the active sketch)",
-    ),
+        .params(concat!(
+        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another",
+        sketch_target_doc!(),
+    )),
     CommandSpec::new("sketch.replace", "Replace Sketch", crate::checked!("sketch.replace", replace))
         .icon("sketch")
         .contract(&REPLACE_CONTRACT)

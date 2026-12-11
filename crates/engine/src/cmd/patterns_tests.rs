@@ -3368,6 +3368,213 @@ fn a_pattern_of_a_join_and_a_later_cut_keeps_the_original_cut() {
     }
 }
 
+/// #30184: #23564 with a post made as a new body and a pattern that joins its copies. The copies
+/// of the post join the post only after the pattern's copies are made, so they filled the original
+/// slot in: Body2 kept only the copies' slots. With a slot that names the post, each copy of the
+/// slot cut only its own copy of the post, and the join filled those slots in too. With `join` the
+/// original slot keeps its five faces and Body2 has the faces it has without `join`.
+#[test]
+fn a_joined_pattern_of_a_new_body_and_a_later_cut_keeps_the_original_cut() {
+    let faces_of_post = |join: bool, named: bool, moved: bool| {
+        let mut s = Session::default();
+        if moved {
+            run(&mut s, "component.create", json!({"name": "Unit"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 300, "width": 300, "height": 40}));
+        run(&mut s, "solid.cylinder", json!({"radius": 44, "height": 120, "base": [150, 150, 40], "operation": "new_body"}));
+        let mut slot = json!({"corner": [190, 147, 110], "length": 40, "width": 6, "height": 40, "operation": "cut"});
+        if named {
+            slot["targets"] = json!(["Body2"]);
+        }
+        run(&mut s, "solid.box", slot);
+        let r = run(
+            &mut s,
+            "solid.pattern.circular",
+            json!({"features": ["Cylinder1", "Box2"], "axis": {"face": [194, 150, 45]}, "count": 4, "angle": "270 deg", "join": join}),
+        );
+        assert!(r["error"].is_null(), "{r}");
+        // Every copy of the slot cuts its own post: none of them is reported as removing nothing.
+        assert!(r["warning"].is_null(), "join {join}, named {named}, moved {moved}: {r}");
+        if moved {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.ground", json!({"occurrence": 2, "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": 2, "translate": [60, 0, 0]}));
+        }
+        let faces = run(&mut s, "model.faces", json!({"body": "Body2"}));
+        let names: Vec<String> = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect();
+        let post = s.model.state().body("Body2").map(|b| b.body.clone());
+        assert!(post.is_some_and(|b| !b.is_surface() && solidcraft_kernel::validity(&b).ok()), "Body2 is not a valid solid");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert!(m["bodies"].as_array().into_iter().flatten().all(|b| b["closed"] == true), "{m}");
+        let slot_id = s.doc.features.iter().find(|f| f.name == "Box2").map_or(0, |f| f.id);
+        (names, m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN), slot_id)
+    };
+    // The plate and the post with four slots, each as in the test above for a joined post.
+    let (r0, a) = (44.0f64, 3.0f64);
+    let slot = 40.0 * (a * (r0 * r0 - a * a).sqrt() + r0 * r0 * (a / r0).det_asin() - 2.0 * a * 40.0);
+    let want = 300.0 * 300.0 * 40.0 + PI * r0 * r0 * 120.0 - 4.0 * slot;
+    // With `moved`, it is all built in a component that is then moved 60 mm along x, as in
+    // `window_pattern_with_a_rail`: the post's tools and the slot's lie in that component's frame.
+    for (named, moved) in [(false, false), (true, false), (false, true), (true, true)] {
+        let (apart, _, _) = faces_of_post(false, named, moved);
+        let (joined, joined_volume, slot_id) = faces_of_post(true, named, moved);
+        for role in ["+y", "-y", "+z", "-z", "-x"] {
+            let name = format!("F{slot_id}:{role}");
+            assert!(joined.contains(&name), "named {named}, moved {moved}: no face {name} in {joined:?}");
+        }
+        // The post's side, top and bottom, and five faces for each of its slots (a slot's +x end
+        // lies outside the post): joined, all four, 3 + 4 * 5. Apart, an unnamed slot's copies cut
+        // every post they reach, and the posts lie on each other, so Body2 has all four too; a slot
+        // that names the post is copied onto each copy of it, so Body2 keeps its own: 3 + 5.
+        let apart_faces = if named { 8 } else { 23 };
+        assert_eq!((joined.len(), apart.len()), (23, apart_faces), "named {named}, moved {moved}: joined {joined:?}, apart {apart:?}");
+        assert!(rel(joined_volume, want) < 1e-6, "named {named}, moved {moved}: {joined_volume} mm³, expected {want} mm³ (four slots of {slot} mm³)");
+    }
+}
+
+/// #30184: a joined pattern of a new block and a cut that runs 20 mm past it, into the copy's
+/// place. Each copy of the block keeps all but its own copy's notch, with or without `join`: the
+/// copy touching the block (spacing 10), 1 mm apart (11) or well apart (20). Only what a copy puts
+/// back into the original cut is cut from it again, never the rest of the original cut's tool.
+/// With `moved`, it is all built in a component, which is then moved 60 mm along x, so the
+/// block's tools and the cut's are built in that component's frame, not the design's.
+#[test]
+fn a_joined_pattern_cuts_a_new_body_copy_only_where_it_fills_the_original_cut() {
+    let volume_with = |spacing: f64, join: bool, moved: bool| {
+        let mut s = Session::default();
+        if moved {
+            run(&mut s, "component.create", json!({"name": "Unit"}));
+        }
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [8, 4, 5], "length": 22, "width": 2, "height": 10, "operation": "cut"}));
+        let r = run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["Box1", "Box2"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing, "join": join}),
+        );
+        assert!(r["error"].is_null(), "{r}");
+        if moved {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.ground", json!({"occurrence": 2, "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": 2, "translate": [60, 0, 0]}));
+        }
+        volume(&mut s)
+    };
+    // Each block loses the notch at its +x end, x 8 to 10, y 4 to 6, z 5 to 10: 2 * 2 * 5 mm³.
+    let want = 2.0 * (1000.0 - 20.0);
+    for moved in [false, true] {
+        for spacing in [10.0, 11.0, 20.0] {
+            for join in [false, true] {
+                let v = volume_with(spacing, join, moved);
+                assert!(rel(v, want) < 1e-9, "moved {moved}, spacing {spacing}, join {join}: {v} mm³, expected {want} mm³");
+            }
+        }
+    }
+}
+
+/// #30184: a joined pattern, count 3, of a new block and a cut that names it and runs 20 mm past
+/// it, at a spacing of 9 mm, so each block overlaps the next. Each copy of the cut cuts its own
+/// block, and its notch is kept where the next block lies on it: the joined blocks, x 0 to 28,
+/// lose three whole notches, x 8, 17 and 26 to 2 mm more. No copy's tool cuts another block.
+#[test]
+fn a_joined_pattern_of_overlapping_new_bodies_cuts_each_copy_by_its_own_named_cut() {
+    let volume_with = |join: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10}));
+        run(&mut s, "solid.box", json!({"corner": [8, 4, 5], "length": 22, "width": 2, "height": 10, "operation": "cut", "targets": ["Body1"]}));
+        let r = run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features": ["Box1", "Box2"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 9, "join": join}),
+        );
+        assert!(r["error"].is_null(), "{r}");
+        assert!(r["warning"].is_null(), "join {join}: {r}");
+        volume(&mut s)
+    };
+    // A notch is x 2 by y 2 by z 5 mm. Apart, three blocks of 1000 mm³ with one notch each.
+    let notch = 2.0 * 2.0 * 5.0;
+    let apart = volume_with(false);
+    assert!(rel(apart, 3.0 * (1000.0 - notch)) < 1e-9, "apart: {apart} mm³");
+    let joined = volume_with(true);
+    let want = 28.0 * 10.0 * 10.0 - 3.0 * notch;
+    assert!(rel(joined, want) < 1e-9, "joined: {joined} mm³, expected {want} mm³");
+}
+
+/// #30184: two slots that name the post, one above the other, in one joined pattern: both keep
+/// their original faces and all their copies.
+#[test]
+fn a_joined_pattern_of_a_new_body_and_two_named_cuts_keeps_both_original_cuts() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 300, "width": 300, "height": 40}));
+    run(&mut s, "solid.cylinder", json!({"radius": 44, "height": 120, "base": [150, 150, 40], "operation": "new_body"}));
+    for z in [110, 60] {
+        run(&mut s, "solid.box", json!({"corner": [190, 147, z], "length": 40, "width": 6, "height": 40, "operation": "cut", "targets": ["Body2"]}));
+    }
+    let r = run(
+        &mut s,
+        "solid.pattern.circular",
+        json!({"features": ["Cylinder1", "Box2", "Box3"], "axis": {"face": [194, 150, 45]}, "count": 4, "angle": "270 deg", "join": true}),
+    );
+    assert!(r["error"].is_null(), "{r}");
+    assert!(r["warning"].is_null(), "{r}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body2"}));
+    let names: Vec<String> = faces["faces"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str().map(str::to_owned)).collect();
+    for slot in ["F3", "F4"] {
+        for role in ["+y", "-y", "+z", "-z", "-x"] {
+            let name = format!("{slot}:{role}");
+            assert!(names.contains(&name), "no face {name} in {names:?}");
+        }
+    }
+    // The post's side, top and bottom, and five faces for each of its eight slots: 3 + 8 * 5.
+    assert_eq!(names.len(), 43, "{names:?}");
+}
+
+/// #30184: a key lying in the slot. Made after the slot and not copied, the slot cut again leaves
+/// it whole. Copied, its copies fill the four slots of the joined post: made after the slot, or
+/// made before a slot that names only the post, so that the slot never cut the key.
+#[test]
+fn a_joined_pattern_of_a_new_body_and_a_later_cut_leaves_a_key_in_the_cut() {
+    let (r0, a) = (44.0f64, 3.0f64);
+    // The slot's part inside the post, as in the tests above, and the key, 40 x 6 x 40 mm.
+    let slot = 40.0 * (a * (r0 * r0 - a * a).sqrt() + r0 * r0 * (a / r0).det_asin() - 2.0 * a * 40.0);
+    let key = 40.0 * 6.0 * 40.0;
+    let plate = 300.0 * 300.0 * 40.0;
+    let post = PI * r0 * r0 * 120.0;
+    for (copied, key_first) in [(false, false), (true, false), (true, true)] {
+        let mut s = Session::default();
+        let slot_box = json!({"corner": [190, 147, 110], "length": 40, "width": 6, "height": 40, "operation": "cut"});
+        let key_box = json!({"corner": [190, 147, 110], "length": 40, "width": 6, "height": 40, "operation": "new_body", "body_name": "Key"});
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 300, "width": 300, "height": 40}));
+        run(&mut s, "solid.cylinder", json!({"radius": 44, "height": 120, "base": [150, 150, 40], "operation": "new_body"}));
+        if key_first {
+            run(&mut s, "solid.box", key_box);
+            let mut named = slot_box;
+            named["targets"] = json!(["Body2"]);
+            run(&mut s, "solid.box", named);
+        } else {
+            run(&mut s, "solid.box", slot_box);
+            run(&mut s, "solid.box", key_box);
+        }
+        let features = if copied { json!(["Cylinder1", "Box2", "Box3"]) } else { json!(["Cylinder1", "Box2"]) };
+        let r = run(
+            &mut s,
+            "solid.pattern.circular",
+            json!({"features": features, "axis": {"face": [194, 150, 45]}, "count": 4, "angle": "270 deg", "join": true}),
+        );
+        assert!(r["error"].is_null(), "{r}");
+        let m = run(&mut s, "inspect.measure", json!({}));
+        if copied {
+            // The post with four slots and four keys, which fill them: post + 4 * (key - slot).
+            let want = plate + post + 4.0 * (key - slot);
+            let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+            assert!(rel(v, want) < 1e-6, "key first {key_first}: {v} mm³, expected {want} mm³: {m}");
+        } else {
+            let got = m["bodies"].as_array().into_iter().flatten().find(|b| b["name"] == "Key").and_then(|b| b["volume_mm3"].as_f64());
+            assert!(got.is_some_and(|v| rel(v, key) < 1e-9), "Key {got:?} mm³, expected {key} mm³: {m}");
+        }
+    }
+}
+
 /// #23564 with a finite To Object slot whose stop is gone before the pattern: the slot is cut
 /// again before the post's copies from its own inputs, as its copies are, and not refused because
 /// its stop face is no longer in the model. All four slots stay, in the plate and in the post.
@@ -7117,6 +7324,40 @@ fn a_pattern_count_below_one_is_refused() {
     assert!(failed, "a count of 0 must be refused");
 }
 
+/// A body pattern redefined to a component's first, root-level placement, or to the component by
+/// name, becomes a pattern of that component: the same timeline feature, still editable (#22942).
+#[test]
+fn a_body_pattern_redefined_to_components_stays_in_the_timeline() {
+    for by_name in [false, true] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part"}));
+        let (component, occurrence) = (part["component"].as_u64().unwrap(), part["occurrence"].as_u64().unwrap());
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"PartBox"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Row"}));
+        let id = s.doc.features.iter().find(|f| f.name == "Row").unwrap().id;
+        let mut params = json!({"dir1":[0,0,1],"count1":3,"spacing1":20});
+        if by_name {
+            params["components"] = json!(["Part"]);
+        } else {
+            params["occurrences"] = json!([[occurrence]]);
+        }
+        run(&mut s, "timeline.redefine", json!({"feature":"Row","command":"solid.pattern.rectangular","params":params}));
+        let placed = |s: &Session| s.doc.occurrences.iter().filter(|o| o.component == component).count();
+        assert!(s.doc.is_component_pattern(id), "the same feature, now of components");
+        assert_eq!(placed(&s), 3, "the seed and two copies");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(
+            &mut reopened,
+            "timeline.redefine",
+            json!({"feature":"Row","command":"solid.pattern.rectangular",
+            "params":{"components":["Part"],"dir1":[0,0,1],"count1":4,"spacing1":20}}),
+        );
+        assert_eq!(placed(&reopened), 4, "it can still be edited after reload");
+    }
+}
+
 /// A pattern of picked placements adds them again once and keeps no timeline feature, so a body
 /// pattern redefined into one says so instead of "did not make a feature" (#22942).
 #[test]
@@ -7128,6 +7369,9 @@ fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     run(&mut s, "component.activate", json!({"component": 0}));
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[30,0,0],"body_name":"Block"}));
     run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Block"],"dir1":[0,0,1],"count1":3,"spacing1":20,"name":"Pattern"}));
+    // A later placement of the component is not what a pattern of components repeats.
+    let component = s.doc.occurrences.iter().find(|o| o.id == occurrence).unwrap().component;
+    let occurrence = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
     let (doc, occurrences) = (s.doc.clone(), s.doc.occurrences.len());
     let err = s
         .execute(

@@ -5,7 +5,8 @@ use egui::{Rect, Ui};
 use solidcraft_engine::SketchFinishEvent;
 use solidcraft_views::WindowId;
 
-use crate::ui_kit::toast::{self, NoticeLifetime};
+use crate::ui_intent::{Act, Described, Intent, IntentSink, NodeId, NodeKind, Phase};
+use crate::ui_kit::toast::NoticeLifetime;
 
 struct Notice {
     event: SketchFinishEvent,
@@ -21,7 +22,8 @@ pub(crate) struct State {
 impl State {
     /// Consume each engine event once, routing to the window captured when the sketch ended.
     pub(crate) fn enqueue(&mut self, document: u64, window: WindowId, event: SketchFinishEvent) {
-        self.notices.insert((document, window), Notice { event, lifetime: NoticeLifetime::new(6.0), link: None });
+        self.notices
+            .insert((document, window), Notice { event, lifetime: NoticeLifetime::new(crate::notice_host::STATUS_MS as f64 / 1000.0), link: None });
     }
 
     /// Enter this window's last-painted notice from the canvas; focused widgets retain
@@ -62,36 +64,46 @@ impl State {
         self.notices.contains_key(&(document, window))
     }
 
+    pub(crate) fn entries(&self, document: u64) -> impl Iterator<Item = (WindowId, &SketchFinishEvent)> {
+        self.notices.range((document, 0)..=(document, WindowId::MAX)).map(|((_, window), notice)| (*window, &notice.event))
+    }
+
+    pub(crate) fn take(&mut self, document: u64, id: &NodeId) -> Option<SketchFinishEvent> {
+        let window = self
+            .entries(document)
+            .find_map(|(w, event)| (id.as_str().strip_prefix("notices/") == Some(key(document, w, event).as_str())).then_some(w))?;
+        self.notices.remove(&(document, window)).map(|n| n.event)
+    }
+
     #[cfg(test)]
     pub(crate) fn latest_for(&self, document: u64, window: WindowId) -> Option<&SketchFinishEvent> {
         self.notices.get(&(document, window)).map(|notice| &notice.event)
     }
 
     /// Call once in the owning window's overlay, never from an individual tile.
-    /// Returning the original event requests reopening through the existing sketch-edit path.
-    pub(crate) fn show(&mut self, ui: &Ui, free: Rect, obstacles: &[Rect], document: u64, window: WindowId) -> Option<SketchFinishEvent> {
-        let notice = self.notices.get_mut(&(document, window))?;
-        let message = tr!("sketch_finish.finished", name = &notice.event.name);
-        let action = tr!("sketch_finish.edit");
-        let t = solidcraft_theme::Tokens::get();
-        let size = crate::ui_kit::measure_inline_notice(ui, &message, action, free.width());
-        let free = notice_band(free, size, obstacles, t.space_8);
+    pub(crate) fn show(&mut self, ui: &Ui, free: Rect, obstacles: &[Rect], owner: (u64, WindowId), module: &Described, sink: &IntentSink) -> bool {
+        let (document, window) = owner;
+        let Some(notice) = self.notices.get_mut(&owner) else { return false };
+        let key = key(document, window, &notice.event);
+        let NodeKind::Feed { entries } = &module.root.kind else { return false };
+        let Some(node) = entries.iter().find(|n| n.id.as_str().strip_prefix("notices/") == Some(key.as_str())) else { return false };
         let id = ui.scope_id().with(("sketch_finish", document, window, notice.event.sequence));
-        let shown = toast::inline_notice(ui, free, id, &message, action)?;
+        let fit = |size| notice_band(free, size, obstacles, solidcraft_theme::Tokens::get().space_8);
+        let Some((shown, expired)) = crate::ui_kit::present::notices::sketch_finished(ui, node, id, free.width(), fit, &mut notice.lifetime) else {
+            return false;
+        };
         notice.link = Some((id.with("link"), ui.ctx().viewport_id(), ui.ctx().cumulative_frame_nr()));
         crate::scenario::publish_rect(&format!("sketch:finished:{document}:{window}"), shown.rect);
         crate::scenario::publish_target(&format!("sketch:edit_finished:{document}:{window}"), shown.link);
-        let expired = notice.lifetime.advance(ui.input(|input| input.time), shown.held);
-        if shown.clicked {
-            return self.notices.remove(&(document, window)).map(|notice| notice.event);
+        if shown.clicked
+            && let Ok(node) = node.id.child("edit")
+        {
+            return sink.post(Intent { node, instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit }).is_ok();
         }
         if expired {
-            self.notices.remove(&(document, window));
-            ui.ctx().request_repaint();
-        } else if !shown.held {
-            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(notice.lifetime.remaining().clamp(0.01, 6.0)));
+            self.notices.remove(&owner);
         }
-        None
+        false
     }
 }
 
@@ -119,4 +131,8 @@ fn notice_band(safe: Rect, size: egui::Vec2, obstacles: &[Rect], gap: f32) -> Re
         }
     }
     Rect::NOTHING
+}
+
+pub(crate) fn key(document: u64, window: WindowId, event: &SketchFinishEvent) -> String {
+    format!("sketch_finish:{document}:{window}:{}", event.sequence)
 }

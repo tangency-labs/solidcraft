@@ -3225,6 +3225,29 @@ pub fn delete_face_with_body_identity(
     })
 }
 
+/// Deletes `f` without removing its edges/vertices or re-nesting regions while already inside an
+/// edit (`with_caller_identities` already active).
+pub(crate) fn delete_face_preserving_edges_in_edit(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+) -> Result<Vec<EntityRef>> {
+    delete_face_in(
+        k,
+        b,
+        env,
+        &mut DeletionMarks::Retained,
+        f,
+        DeleteFaceOptions {
+            delete_edges_vertices: false,
+            do_region_nesting: false,
+            region_to_keep: None,
+        },
+        None,
+    )
+}
+
 /// [`delete_face`] once the identities are checked and seeded ([`with_caller_identities`]).
 #[allow(clippy::too_many_lines)]
 fn delete_face_in(

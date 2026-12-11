@@ -49,10 +49,11 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // 117 -> 119 because touch_twist_turns and touch_twist_snap (two-finger twist and its snap
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
-    // Navigation preferences.
+    // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
+    // names) is one more portable Sketch preference.
     assert_eq!(
         keys.len(),
-        121,
+        122,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -910,6 +911,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "sketch_recent_snap",
         "sketch_snap_to_visible_grid",
         "sketch_state_icons",
+        "sketch_state_marks",
         "sketch_tab_always",
         "sketch_tracking_guides",
         "sketch_tracking_points",
@@ -956,7 +958,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Test change: two more portable keys, ribbon_small_icons and ribbon_help (#6165).
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
-    assert_eq!(expected.len(), 121);
+    // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
+    assert_eq!(expected.len(), 122);
     assert_eq!(actual, expected);
 }
 
@@ -1202,4 +1205,27 @@ fn a_profile_carries_the_view_navigators_body_and_one_without_leaves_it_alone() 
     broken["view_navigator"] = json!({"texture": "glossy", "arrows": "yes", "home": true, "extra": 1});
     assert_eq!(sanitize(&broken).unwrap()["view_navigator"], json!({"home": true}), "only what this version reads");
     assert_eq!(checked["preferences"]["navigator_style"], "custom");
+}
+
+/// A profile that follows the system's light or dark setting wears its Day and Night themes, so
+/// the imported ones travel with it to another computer.
+#[test]
+fn a_follow_system_profile_carries_its_imported_day_and_night_themes() {
+    let mut h = Harness::new();
+    for name in ["Day Mine", "Night Mine"] {
+        let out = h.call("ui.prefs", json!({"theme_import":{"format":"solidcraft-theme/1","name":name,"base":"dark"}}));
+        assert!(out["error"].is_null(), "{out}");
+    }
+    let out = h.call("ui.prefs", json!({"theme":"system", "theme_day":"day-mine", "theme_night":"night-mine"}));
+    assert!(out["error"].is_null(), "{out}");
+    run(&mut h, "settings.profile.save", json!({"name":"Follow"}));
+    let profile = run(&mut h, "settings.profile.export", json!({"name":"Follow"}))["profile"].clone();
+
+    let mut other = Harness::new();
+    run(&mut other, "settings.profile.import", json!({"profile":profile}));
+    let out = run(&mut other, "settings.profile.apply", json!({"name":"Follow"}));
+    assert_eq!(out["skipped"], json!([]));
+    let themes: Vec<&str> = other.app.preferences.custom_themes.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(themes, ["day-mine", "night-mine"]);
+    assert_eq!((other.app.preferences.theme_day.as_str(), other.app.preferences.theme_night.as_str()), ("day-mine", "night-mine"));
 }

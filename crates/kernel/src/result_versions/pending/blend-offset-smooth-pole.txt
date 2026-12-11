@@ -1,0 +1,1 @@
+blend: offsetting a smooth collapsed pole on a blend patch uses exact pole evaluation instead of linear step-off extrapolation (#30453)

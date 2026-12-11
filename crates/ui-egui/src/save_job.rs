@@ -188,7 +188,9 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
         // This is the user's own Save: only this path may sign with the keyring.
         copy.signing_allowed = true;
         let (tx, rx) = std::sync::mpsc::channel();
-        let given = params.clone();
+        // The design's Also save as files are written after the save, by `also_export`.
+        let mut given = params.clone();
+        crate::also_export::not_in_the_save(&mut given);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         // The save's notices are in the window's language, as an open's are.
@@ -257,7 +259,9 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
             copy.param_check = level;
         }
         let (tx, rx) = std::sync::mpsc::channel();
-        let run = params.clone();
+        // An agent's save that names no `also_export` follows the design's: written after it.
+        let mut run = params.clone();
+        crate::also_export::not_in_the_save(&mut run);
         let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
         let watching = progress.clone();
         let language = solidcraft_ui_text::language();
@@ -320,6 +324,8 @@ fn take_up_control(
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
                 crate::control::post_design_saved(app, &copy.document_id, previous);
+                // An agent's save follows the preference too, unless it named its own formats.
+                crate::also_export::after_save(app, copy, Some(params));
                 Ok(v)
             }
             Err(e) => Err(e.to_string()),
@@ -327,7 +333,11 @@ fn take_up_control(
         return app.after_command(command, params, revision, selected, result);
     }
     let (r, saved_path) = match result {
-        Ok(v) => (Ok(v), adopt_off_screen(app, command, &copy)),
+        Ok(v) => {
+            let saved_path = adopt_off_screen(app, command, &copy);
+            crate::also_export::after_save(app, copy, Some(params));
+            (Ok(v), saved_path)
+        }
         Err(e) => (Err(e.to_string()), None),
     };
     report_off_screen(app, command, &r, saved_path.as_deref());
@@ -388,7 +398,7 @@ pub(crate) fn start_host_default(app: &mut SolveApp, command: &'static str, mut 
 pub(crate) fn start_host(
     app: &mut SolveApp,
     command: &'static str,
-    params: Value,
+    mut params: Value,
     reply: Option<Sender<Value>>,
     check: Option<solidcraft_engine::schema::ParamCheck>,
 ) -> Result<(), String> {
@@ -396,6 +406,8 @@ pub(crate) fn start_host(
         return Err("a file operation is in progress".into());
     }
     let persist = app.services.persist_design.as_ref().ok_or("no host design storage")?;
+    // The browser keeps only the design file: no Also save as files beside it.
+    crate::also_export::not_in_the_save(&mut params);
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     let original_path = app.session.path.clone();
     let original_name = app.session.doc.name.clone();
@@ -522,6 +534,8 @@ pub fn tick(app: &mut SolveApp, wait: bool) {
                     } else {
                         background_saved_path = adopt_off_screen(app, command, &copy);
                     }
+                    // The design file is written: Also save as STL, 3MF and STEP go on a worker.
+                    crate::also_export::after_save(app, copy, None);
                     (Ok(v), false)
                 }
                 // Checking the bytes can take time on a synced drive. The worker asks here only for
@@ -733,6 +747,7 @@ fn finish_save_all(app: &mut SolveApp, outcomes: Vec<SaveAllOutcome>, skipped: V
                 if let Some(path) = adopt_saved_metadata(app, item.uid, &item.document_id, item.previous_path) {
                     saved_paths.push(path);
                 }
+                crate::also_export::after_save(app, item.copy, None);
             }
             Err(_) if item.cancelled => cancelled_count += 1,
             Err(e) => errors.push((item.name, e)),
@@ -804,6 +819,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     if let Some(given) = params.as_object_mut() {
         given.entry("preview").or_insert(Value::Bool(true));
     }
+    crate::also_export::not_in_the_save(&mut params);
     let (targets, skipped) = collect_save_all_targets(app);
     if targets.is_empty() {
         report_save_all_status(app, &[], &skipped, &[], 0);
@@ -998,9 +1014,21 @@ fn finish_result(app: &mut SolveApp, command: &str, result: &Result<Value, Strin
 }
 
 /// Show the save's first warning as an error. An incomplete link check is not one: the save
-/// already said it as a Design links notice.
-fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
+/// already said it as a Design links notice. Print faces the file left out (#30189) are said
+/// first, and on the status line only in place of the plain "Saved" status: a signed or
+/// earlier-signature save, a Design links notice and "saved earlier" keep it, as does a warning
+/// said after it.
+pub(crate) fn show_warning(app: &mut SolveApp, result: &Result<Value, String>) {
     let Ok(v) = result else { return };
+    if let Some(bodies) = crate::print_face_ui::left_out_names(app, v) {
+        let text = tr!(app, "ui.print_faces_not_saved", bodies = &bodies);
+        let plain = v.get("path").and_then(Value::as_str).map(|path| tr!(app, "ui.design_saved", path = crate::display_user_path(path)));
+        let show = match &app.status {
+            None => true,
+            Some((shown, _, error)) => !error && plain.as_deref() == Some(shown.as_str()),
+        };
+        crate::print_face_ui::say_left_out(app, text, show);
+    }
     let links = v.get("link_warning").and_then(Value::as_str);
     if let Some(first) = v["warnings"].as_array().and_then(|w| w.iter().filter_map(Value::as_str).find(|w| Some(*w) != links)) {
         app.set_status(first, true);
@@ -1875,6 +1903,25 @@ mod tests {
             text,
             "Design links: The link check for copy.sc reached its limit. No cycle was found in the links checked. You can continue using the design."
         );
+    }
+
+    /// The Design links notice stays on the status line when the same save leaves a print face
+    /// out; the print-face line goes to the messages list (#30189).
+    #[test]
+    fn a_design_links_notice_stays_on_the_status_line_beside_a_print_face_left_out() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        open_over_limit_assembly(&mut h);
+        h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("body.print_face", json!({"body": "Block", "point": [20, 5, 2.5]})).unwrap();
+        assert!(!h.app.preferences.keep_print_faces);
+        let copy = h.dir.join("copy.sc");
+        assert!(super::start(&mut h.app, "file.save_as", json!({"path": copy.to_string_lossy()})));
+        super::tick(&mut h.app, true);
+        let (text, _, error) = h.app.status.clone().unwrap_or_default();
+        assert!(text.starts_with("Design links: The link check for copy.sc reached its limit.") && !error, "{text}");
+        let log: Vec<(&str, bool)> = h.app.messages.iter().map(|m| (m.text.as_str(), m.error)).collect();
+        assert!(log.iter().any(|(m, error)| m.contains("print faces of Block") && !error), "{log:?}");
     }
 
     /// The notice is in the window's language, though the save runs on a worker thread.

@@ -11,8 +11,8 @@ use solidcraft_geom::Aabb3;
 use solidcraft_kernel::profile::KernelTimes;
 
 use super::{
-    Answer, DEFAULT_BUDGET_S, Job, MAX_BUDGET_S, MAX_CACHED, MAX_INTERFERENCE_PAIRS, MESH_NOT_CHECKED, MassSlot, OPEN_BODY_NOT_CHECKED, Outcome,
-    SLOWEST, Side, excluded_pairs, round_ms, run_jobs,
+    Answer, DEFAULT_BUDGET_S, DeclaredOverlap, Intents, Job, MAX_BUDGET_S, MAX_CACHED, MAX_INTERFERENCE_PAIRS, MESH_NOT_CHECKED, MassSlot,
+    OPEN_BODY_NOT_CHECKED, Outcome, SLOWEST, Side, excluded_pairs, intent_text, round_ms, run_jobs,
 };
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::Unchecked;
@@ -962,6 +962,66 @@ fn a_surface_body_through_a_solid_is_unchecked_not_clear() {
     assert!((got - 250.0).abs() < 1e-3 * 250.0, "{got}: {i}");
 }
 
+/// A box moved into another (#overlap check): the step's delta hints the check of the moved box
+/// against the rest, and the check names both boxes with the shared 5 mm cube, where it is and
+/// that nothing says it is meant to be there. Declared with a reason it is intended from then on,
+/// and so is a pair a Combine takes, wherever the Combine stands.
+#[test]
+fn a_box_moved_into_another_is_hinted_named_and_told_unintended() {
+    use crate::step_delta::StepState;
+    let mut s = Session::default();
+    cube(&mut s, "Box1", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Box2", 10.0, [20.0, 0.0, 0.0]);
+    let before = StepState::take(&s, None);
+    run(&mut s, "solid.move", json!({"bodies": ["Box2"], "translate": [-15, 5, 5]}));
+    let delta = before.delta(&StepState::take(&s, Some(&before)));
+    assert_eq!(
+        delta["hint"],
+        r#"Box2 was added or moved; pictures cannot show whether parts overlap: check fit with inspect.interference {"against":"*","bodies":["Box2"]}"#,
+        "{delta}"
+    );
+
+    let i = run(&mut s, "inspect.interference", json!({"bodies": ["Box2"], "against": "*"}));
+    assert_eq!(hit_pairs(&i), vec![pair_of("Box1", "Box2")], "{i}");
+    let hit = &i["interferences"][0];
+    assert!((f(&hit["volume_mm3"]) - 125.0).abs() < 1e-6, "5 x 5 x 5 mm: {hit}");
+    for (k, want) in [7.5, 7.5, 7.5].into_iter().enumerate() {
+        assert!((f(&hit["center"][k]) - want).abs() < 1e-6, "{hit}");
+    }
+    assert_eq!(hit["intent"], "unintended", "{hit}");
+    // The whole design says the same.
+    assert_eq!(run(&mut s, "inspect.interference", json!({}))["interferences"][0]["intent"], "unintended");
+
+    // Declared with a reason: left out of this call as any excluded pair, intended from then on.
+    let declared = run(&mut s, "inspect.interference", json!({"exclude_pairs": [["Box2", "Box1", "press fit of the bush"]]}));
+    assert_eq!((declared["count"].as_u64(), declared["pairs_excluded"].as_u64()), (Some(0), Some(1)), "{declared}");
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["interferences"][0]["intent"], "intended: declared (press fit of the bush)", "{i}");
+    for bad in [json!([["Box1", "Box2", ""]]), json!([["Box1", "Box2", 3]]), json!([["Box1", "Box2", "x", "y"]])] {
+        assert!(s.execute("inspect.interference", &json!({"exclude_pairs": bad})).is_err(), "{bad}");
+    }
+
+    // A Combine that keeps its tool takes both boxes: their overlap is the one it joins.
+    let mut s = Session::default();
+    cube(&mut s, "Box1", 10.0, [0.0, 0.0, 0.0]);
+    cube(&mut s, "Box2", 10.0, [5.0, 5.0, 5.0]);
+    cube(&mut s, "Box3", 10.0, [12.0, 12.0, 12.0]);
+    run(&mut s, "solid.combine", json!({"operation": "join", "target": "Box1", "tools": ["Box2"], "keep_tools": true}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    let intents: Vec<(String, String)> = i["interferences"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|h| {
+            let mut p = [h["a"].as_str().unwrap_or("").to_string(), h["b"].as_str().unwrap_or("").to_string()];
+            p.sort();
+            (p.join("+"), h["intent"].as_str().unwrap_or("").to_string())
+        })
+        .collect();
+    assert!(intents.contains(&("Box1+Box2".into(), "intended: combined by Combine1".into())), "{i}");
+    assert!(intents.contains(&("Box2+Box3".into(), "unintended".into())), "{i}");
+}
+
 // `inspect.interference` keeps the pairs it answered ([`super::PairCache`], #28209): a call after
 // one that answered a pair answers it as checking it again would, without the pair's contact
 // test or boolean. The handler as it was before the cache is kept here as the reference, and
@@ -985,7 +1045,8 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let want = string_list(cmd, p, "bodies")?;
     // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
     // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing.
-    let against = if p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
+    let against_all = p.get("against").and_then(Value::as_str) == Some(super::AGAINST_ALL);
+    let against = if against_all || p.get("against").is_none_or(Value::is_null) { None } else { Some(string_list(cmd, p, "against")?) };
     let skip = crate::cmd::clearance::read_skip_within(p, cmd)?;
     let use_envelopes = crate::cmd::envelopes::use_envelopes(p, cmd)?;
     let ignore_engaged = crate::cmd::thread_engagement::ignore_requested(p, cmd)?;
@@ -1002,7 +1063,11 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         if use_envelopes { names.iter().map(|n| envelopes.standing_in(n).to_string()).collect() } else { names }
     };
     let want: Vec<String> = stand(want);
-    let against: Option<Vec<String>> = against.map(stand);
+    let against: Option<Vec<String>> = if against_all && !want.is_empty() {
+        Some(st.bodies.iter().map(|b| b.name.clone()).filter(|n| envelopes.by_default(n, use_envelopes)).collect())
+    } else {
+        against.map(stand)
+    };
     let in_against = |name: &String| against.as_ref().is_some_and(|a| a.contains(name));
     // Without `bodies`, every body but those in `against`; a body named in both is in both.
     let is_subject = |name: &String| {
@@ -1049,7 +1114,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
         // An envelope around the other body is no finding.
         envelopes.encloses(&a.name, &b.name)
-            || excluded.iter().any(|(x, y)| (matches(x, &a.name) && matches(y, &b.name)) || (matches(x, &b.name) && matches(y, &a.name)))
+            || excluded.iter().any(|e| (matches(&e.a, &a.name) && matches(&e.b, &b.name)) || (matches(&e.a, &b.name) && matches(&e.b, &a.name)))
     };
     let before = pairs.len();
     let pairs: Vec<(usize, usize)> = pairs.into_iter().filter(|&(i, j)| !left_out(i, j)).collect();
@@ -1144,7 +1209,9 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         };
         timed.push((d.ms, time));
         match d.outcome {
-            Outcome::Hit(overlap) => hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap }),
+            Outcome::Hit(overlap) => {
+                hits.push(PlacedOverlap { a_part: place(&overlap.a), b_part: place(&overlap.b), overlap, intent: String::new() })
+            }
             Outcome::Clear => {}
             Outcome::Unchecked(reason) => unchecked.push(placed(Unchecked { a, b: Some(b), reason, distance_mm: None, exact: None })),
         }
@@ -1166,6 +1233,15 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         ignore_engaged,
         &mut thread_engagements,
     );
+    let declared: Vec<DeclaredOverlap> = excluded.into_iter().filter(|e| e.reason.is_some()).collect();
+    let mut hits = hits;
+    {
+        let intents = Intents::new(s, &st);
+        for h in &mut hits {
+            h.intent = intent_text(intents.why(&h.overlap.a, &h.overlap.b).as_deref());
+        }
+    }
+    s.declare_overlaps(declared);
     let reply = InterferenceResult {
         count: hits.len(),
         thread_engagements,

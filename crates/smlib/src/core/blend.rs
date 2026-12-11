@@ -500,6 +500,10 @@ fn blend_call(
     let options = solidcore_ops::BlendOptions {
         turn: map_turn(turn),
         judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
+        edge_overflow: match crate::overflow() {
+            crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
+            crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+        },
         ..solidcore_ops::BlendOptions::default()
     };
     let corners_made = match open {

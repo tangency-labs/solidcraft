@@ -2722,6 +2722,122 @@ fn a_design_saved_without_linked_bodies_reads_them_from_the_linked_files_when_it
     let _ = std::fs::remove_dir_all(dir);
 }
 
+fn corrupt_first_link_record(kind: &mut solidcraft_doc::FeatureKind) {
+    let solidcraft_doc::FeatureKind::Import { records: Some(records), .. } = kind else { panic!("native linked records expected") };
+    let mut bad = (**records).clone();
+    // Structurally valid, but the vertex no longer meets its incident edge curves.
+    bad.bodies[0].brep.as_mut().unwrap().vertices[0].point[2] += 0.5;
+    bad.warnings.push("historical read notice that must not repeat".into());
+    *records = solidcraft_kernel::SharedRecords::new(bad);
+}
+
+#[test]
+fn unchanged_link_reports_a_host_record_refused_on_reopen() {
+    let dir = folder("left-out-host-refusal");
+    let source = dir.join("part.sc");
+    let mut valid = Session::default();
+    run(&mut valid, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "LinkedPin"}));
+    run(&mut valid, "file.save", json!({"path": source}));
+    let source_bytes = std::fs::read(&source).unwrap();
+    let (host, file) = saved_without_linked_bodies(&dir, &source, "assembly.json");
+    assert_eq!(linked_payloads(&file), [false]);
+    let feature = host.doc.links.values().next().unwrap().feature;
+    let name = host.doc.feature(feature).unwrap().body_names[0].clone();
+    let mut opened = Session::default();
+    // Inject the damaged record only after hydration, never into the valid linked source or
+    // the lean saved host. The actual doc.open path must report the host evaluator's refusal.
+    let reply = super::with_left_out_record_edit(
+        &source,
+        |feature| corrupt_first_link_record(&mut feature.kind),
+        || run(&mut opened, "doc.open", json!({"path": file})),
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(linked_payloads(&file), [false]);
+    assert_eq!(opened.model.state().bodies.len(), 1, "only the host's own box survives");
+    let report = opened.model.result(feature).unwrap().import_report.as_ref().unwrap();
+    let issue = report.issues.iter().find(|i| solidcraft_doc::import_defects::lost_kind(i.kind)).unwrap();
+    assert!(issue.detail.contains("geometry disagrees"), "{issue:?}");
+    let warnings = reply["warnings"].as_array().expect("doc.open must not silently drop a linked body");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains(&name) && w.contains(&issue.detail))), "{reply}");
+    assert!(!warnings.iter().any(|w| w.as_str().unwrap().contains("changed since")), "{reply}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn unchanged_link_reports_a_source_record_refused_during_evaluation() {
+    let dir = folder("left-out-source-refusal");
+    let seed = dir.join("seed.sc");
+    let source = dir.join("part.sc");
+    let mut valid = Session::default();
+    run(&mut valid, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "LostPin"}));
+    run(&mut valid, "file.save", json!({"path": seed}));
+    let mut part = Session::default();
+    let inserted = run(&mut part, "component.insert_design", json!({"path": seed}));
+    let feature = inserted["feature"].as_u64().unwrap();
+    let lost_name = part.doc.feature(feature).unwrap().body_names[0].clone();
+    let doc = part.doc_mut();
+    // An ordinary import in the source, not a link whose own file could restore the body.
+    doc.links.clear();
+    let import = doc.feature_mut(feature).unwrap();
+    corrupt_first_link_record(&mut import.kind);
+    run(&mut part, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50,0,0], "body_name": "Survivor"}));
+    let refusal = part.model.result(feature).unwrap().import_report.as_ref().unwrap();
+    assert!(
+        refusal.issues.iter().any(|i| solidcraft_doc::import_defects::lost_kind(i.kind) && i.detail.contains("geometry disagrees")),
+        "{refusal:?}"
+    );
+    std::fs::write(&source, solidcraft_io::write_design_container(&part.doc).unwrap()).unwrap();
+    let source_bytes = std::fs::read(&source).unwrap();
+    let (_, file) = saved_without_linked_bodies(&dir, &source, "assembly.json");
+    assert_eq!(linked_payloads(&file), [false]);
+    // The source has not changed since insertion or the host's lean save.
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+    assert_eq!(opened.model.state().bodies.len(), 2, "the source survivor and host's own box remain");
+    assert!(!opened.model.state().bodies.iter().any(|b| b.name == lost_name));
+    let warnings = reply["warnings"].as_array().expect("a refusal in the linked source must reach doc.open");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains(&lost_name) && w.contains("geometry disagrees"))), "{reply}");
+    for excluded in ["changed since", "historical read notice"] {
+        assert!(!warnings.iter().any(|w| w.as_str().unwrap().contains(excluded)), "{reply}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_link_names_the_refusal_when_its_source_keeps_no_body() {
+    let dir = folder("left-out-source-refusal-alone");
+    let seed = dir.join("seed.sc");
+    let source = dir.join("part.sc");
+    let mut valid = Session::default();
+    run(&mut valid, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "LostPin"}));
+    run(&mut valid, "file.save", json!({"path": seed}));
+    let mut part = Session::default();
+    let inserted = run(&mut part, "component.insert_design", json!({"path": seed}));
+    let feature = inserted["feature"].as_u64().unwrap();
+    let lost_name = part.doc.feature(feature).unwrap().body_names[0].clone();
+    // Linked while its one body is good; the source then holds that Import alone, refused.
+    std::fs::write(&source, solidcraft_io::write_design_container(&part.doc).unwrap()).unwrap();
+    let (_, file) = saved_without_linked_bodies(&dir, &source, "assembly.json");
+    let doc = part.doc_mut();
+    doc.links.clear();
+    corrupt_first_link_record(&mut doc.feature_mut(feature).unwrap().kind);
+    part.refresh();
+    assert!(part.model.state().bodies.is_empty(), "the source keeps no body");
+    std::fs::write(&source, solidcraft_io::write_design_container(&part.doc).unwrap()).unwrap();
+    let mut opened = Session::default();
+    let said = match opened.execute("doc.open", &json!({"path": file})) {
+        Ok(reply) => {
+            let errors: Vec<String> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            format!("{reply} {errors:?}")
+        }
+        Err(e) => e.to_string(),
+    };
+    assert!(said.contains("no solid bodies to link"), "{said}");
+    assert!(said.contains(&lost_name) && said.contains("geometry disagrees"), "the refusal must be named: {said}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Each body the session shows: its name and its box (to 1e-6 mm), sorted by name.
 fn named_boxes(s: &mut Session) -> Vec<(String, Vec<f64>)> {
     let measured = run(s, "inspect.measure", json!({}));

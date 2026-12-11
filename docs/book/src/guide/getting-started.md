@@ -117,6 +117,31 @@ or directory`, AppImageLauncher 2.x is intercepting it: it can't start AppImages
 static runtime, as SolidCraft's is. Update AppImageLauncher to 3.0 (so far only published as
 betas; 3.0.0-beta-3 or newer works), or remove it.
 
+### Linux apt repository
+
+On Debian, Ubuntu, Mint, Pop!_OS and other Debian-based distributions (x86-64 and ARM64, glibc
+2.35 or newer: Ubuntu 22.04, Debian 12 and later), add SolidCraft's apt repository once, and
+`sudo apt update && sudo apt upgrade` brings each new release like any other package:
+
+```sh
+sudo apt install -y curl gpg
+curl -fsSL https://apt.solidcraft.io/solidcraft.gpg | sudo gpg --dearmor --yes -o /usr/share/keyrings/solidcraft.gpg
+echo "deb [signed-by=/usr/share/keyrings/solidcraft.gpg] https://apt.solidcraft.io stable main" | sudo tee /etc/apt/sources.list.d/solidcraft.list
+sudo apt update
+sudo apt install solidcraft
+```
+
+A `.deb` you installed by hand is the same package: after these steps apt updates it.
+
+`stable` carries the releases. For the pre-releases as well, before they become a release, use
+`beta` in place of `stable` in `/etc/apt/sources.list.d/solidcraft.list`; `beta` also gets every
+release, so it never falls behind. Earlier versions stay in the repository:
+`apt list -a solidcraft` lists them and `sudo apt install solidcraft=<version>` installs one.
+
+The repository is signed with the key `351D F6E7 4FC0 7720 4207 6E3C FD26 3F95 FCB8 C01A`
+(`gpg --show-keys /usr/share/keyrings/solidcraft.gpg` shows it). To remove the repository:
+`sudo rm /etc/apt/sources.list.d/solidcraft.list /usr/share/keyrings/solidcraft.gpg`.
+
 ### Linux Flatpak
 
 Install Flatpak using your distribution's package manager. For an installation that receives

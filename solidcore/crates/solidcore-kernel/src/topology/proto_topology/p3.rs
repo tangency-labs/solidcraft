@@ -1509,6 +1509,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 // anything is split or combined.
                 let (t11, t12) = (sol.start.param(0)?, sol.end.param(0)?);
                 let (t21, t22) = (sol.start.param(1)?, sol.end.param(1)?);
+
                 let collapses = self.overlap_collapses_to_an_end(k, &*geometry, pe1, t11, t12)?
                     || self.overlap_collapses_to_an_end(k, &*geometry, pe2, t21, t22)?;
                 // Not upstream (#22813): two proto edges that meet at a proto vertex are
@@ -1544,6 +1545,77 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         }
                     }
                     continue;
+                }
+                // Not upstream (#30355): when one disjoint proto edge is a self-loop whose
+                // entire curve is certified inside its single proto vertex's tolerance ball
+                // (`speck_on_vertex`) and the other is not, their range overlap is
+                // geometrically a single-point contact at that vertex. Split the longer edge
+                // once at the overlap midpoint, combine that vertex with the speck's proto
+                // vertex (widened to cover the speck), and remove the redundant self-loop
+                // speck so it neither fails with `OverlapBelowSplitResolution` nor combines
+                // a full edge into a collapsed loop.
+                let speck_info =
+                    |pe: ProtoEdgeId| -> Result<Option<(ProtoVertexId, f64, Point3, Point3)>> {
+                        let e = self
+                            .proto_edge(pe)
+                            .ok_or(dangling("proto edge is deleted"))?;
+                        let (Some(s), Some(t)) = (e.start_proto_vertex(), e.end_proto_vertex())
+                        else {
+                            return Ok(None);
+                        };
+                        if s != t {
+                            return Ok(None);
+                        }
+                        let Some(&first_ed) = e.edge_definitions().first() else {
+                            return Ok(None);
+                        };
+                        let Some(pv) = self.proto_vertex(s) else {
+                            return Ok(None);
+                        };
+                        let ivl = e.xsect_interval();
+                        let speck_tol = pv.tolerance(k) + e.tolerance(k);
+                        let crv_handle = self
+                            .edge_def(first_ed)
+                            .ok_or(dangling("edge definition is deleted"))?
+                            .xsect_curve_3d();
+                        let crv = curve_of(&*geometry, crv_handle)?;
+                        Ok(
+                            super::p2::speck_on_vertex(k, crv, ivl, pv.position(), speck_tol)?
+                                .map(|(gap, p0, p1)| (s, gap, p0, p1)),
+                        )
+                    };
+                match (speck_info(pe1)?, speck_info(pe2)?) {
+                    (Some((spv, gap, p0, p1)), None) => {
+                        let t_mid = 0.5 * (t21 + t22);
+                        let (npv, _npe) = self.proto_edge_split(k, geometry, pe2, t_mid)?;
+                        let lpv = self.which_pv_to_combine(k, &*geometry, pe2, t_mid, npv)?;
+                        self.combine_and_delete_pvs(Some(spv), lpv)?;
+                        if let Some(pv_mut) = self.proto_vertex_mut(spv) {
+                            pv_mut.absorb(&[p0, p1], true);
+                            pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
+                            pv_mut.set_position(pv_mut.position());
+                        }
+                        self.remove_proto_edge(pe1)?;
+                        self.forget_proto_edge(pe1);
+                        deleted.extend(self.delete_proto_edge_object(pe1));
+                        return Ok(deleted);
+                    }
+                    (None, Some((spv, gap, p0, p1))) => {
+                        let t_mid = 0.5 * (t11 + t12);
+                        let (npv, _npe) = self.proto_edge_split(k, geometry, pe1, t_mid)?;
+                        let lpv = self.which_pv_to_combine(k, &*geometry, pe1, t_mid, npv)?;
+                        self.combine_and_delete_pvs(Some(spv), lpv)?;
+                        if let Some(pv_mut) = self.proto_vertex_mut(spv) {
+                            pv_mut.absorb(&[p0, p1], true);
+                            pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
+                            pv_mut.set_position(pv_mut.position());
+                        }
+                        self.remove_proto_edge(pe2)?;
+                        self.forget_proto_edge(pe2);
+                        deleted.extend(self.delete_proto_edge_object(pe2));
+                        return Ok(deleted);
+                    }
+                    _ => {}
                 }
                 if collapses {
                     return Err(SolidError::topology(

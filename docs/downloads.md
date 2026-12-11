@@ -10,6 +10,8 @@ Every platform and package. The links point at the latest release.
 - **Linux:** download the [AppImage][linux-appimage], allow it to run as a program and open it.
   Or install the [.deb][linux-deb] (Ubuntu, Debian, Mint) or [.rpm][linux-rpm] (Fedora,
   openSUSE), or use [Flatpak](https://docs.solidcraft.io/guide/getting-started.html#linux-flatpak).
+  On Debian and Ubuntu, the [apt repository](https://docs.solidcraft.io/guide/getting-started.html#linux-apt-repository)
+  installs SolidCraft and keeps it updated with `sudo apt update && sudo apt upgrade`.
   With Snap: download the [.snap file][linux-snap] (ARM64: [.snap file][linux-arm64-snap]) and follow the
   [local installation instructions](https://docs.solidcraft.io/guide/getting-started.html#linux-snap).
   For ARM64: [AppImage][linux-arm64-appimage], [.deb][linux-arm64-deb], [.rpm][linux-arm64-rpm].

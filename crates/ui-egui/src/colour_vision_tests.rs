@@ -288,6 +288,8 @@ fn groups(t: &Tokens) -> Vec<Group> {
         group("card text", &[("form_ink", t.form_ink), ("form_error", t.form_error)], &[("dialog_body", t.dialog_body)]),
         group("card hints", &[("form_dim", t.form_dim)], &[("dialog_body", t.dialog_body)]),
         group("card primary", &[("form_primary", t.form_primary)], &[("dialog_body", t.dialog_body)]),
+        // The Edit Plate window draws the member face a Mating Surface bolts to beside the plate's own lines.
+        group("end plate mating face", &[("end_plate_mating", t.end_plate_mating), ("form_ink", t.form_ink)], &[("dialog_body", t.dialog_body)]),
         group("navigation status", &[("form_primary", t.form_primary), ("warning", t.warning)], &[("dialog_body", t.dialog_body)]),
         // NAVIGATOR_AXES draws all three axes on the figure ground; its filled tips have letters.
         group(

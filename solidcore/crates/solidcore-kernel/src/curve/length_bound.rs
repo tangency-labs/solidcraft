@@ -13,7 +13,8 @@
 //! **Settling a limit.** [`Curve::proved_length_at_most`] asks the same enclosure whether the
 //! length is at most a limit, and it stops as soon as the pieces settle that: an enclosure whose
 //! lower end is past the limit proves the length is more than it, and one whose upper end is
-//! within it proves the length is at most. Asking [`Curve::length_bound`] for a bracket no wider
+//! within it proves the length is at most. The work-limited predicate uses the chord and
+//! tangent cone directly. Asking [`Curve::length_bound`] for a bracket no wider
 //! than the limit instead answers the same, but a curve far longer than the limit never gets
 //! there: it halves to [`MAX_PIECES`] (a piece may carry no upper end at all) and is refused.
 //!
@@ -42,6 +43,9 @@
 //! halving does not narrow, so the halving stops where the widest piece's narrowable part
 //! is no more than its rounding (measured: a bracket 4.9e-9 wide, 16384 pieces, on a
 //! rational arc of length 4 at the origin; 5.6e-9 on a cubic).
+//! For a quadratic piece with speed proved positive, Simpson's rule with an interval
+//! remainder also bounds its length. It narrows faster than the tangent cone, so many
+//! fewer pieces need to carry the rounding of their control points.
 //!
 //! **Rounding.** The points are taken in difference form, `w_s (P_s - P_0)` on a span (to
 //! `2u` relative by Kahan's products), so that their rounding scales with the span's size,
@@ -87,6 +91,8 @@ use crate::math::PI;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::surface::side::Bracket;
+
+mod quadratic;
 
 const OP: &str = "curve::length_bound";
 
@@ -167,10 +173,10 @@ impl Curve {
                     arc_bound(k, self, el.base(), el.x_radius().max(el.y_radius()), a, b)?;
                 Ok(at_floor(bracket, width, pieces))
             }
-            CurveKind::Ellipse(el) => spline_bound(el.base(), a, b, width),
-            CurveKind::BSpline(c) => spline_bound(c, a, b, width),
-            CurveKind::Parabola(c) => spline_bound(c.base(), a, b, width),
-            CurveKind::Hyperbola(c) => spline_bound(c.base(), a, b, width),
+            CurveKind::Ellipse(el) => spline_bound(k, el.base(), a, b, width),
+            CurveKind::BSpline(c) => spline_bound(k, c, a, b, width),
+            CurveKind::Parabola(c) => spline_bound(k, c.base(), a, b, width),
+            CurveKind::Hyperbola(c) => spline_bound(k, c.base(), a, b, width),
             _ => Err(SolidError::Unsupported {
                 operation: OP,
                 reason: "no certified length for this curve kind",
@@ -426,8 +432,8 @@ struct Piece {
     b: f64,
     lower: f64,
     upper: f64,
-    /// The part of the width halving narrows, `c / cos phi - c` (infinite without an
-    /// upper bound); the rest is rounding, which halving does not narrow.
+    /// The part of the width halving narrows (the cone's `c / cos phi - c` or the width
+    /// of the quadrature remainder). The rest is rounding, which halving does not narrow.
     geometric: f64,
 }
 
@@ -620,10 +626,9 @@ impl Span {
         finite.then_some((out, rounding))
     }
 
-    /// The bracket of the piece `[a, b]` (module docs): its chord `c`, and `c / cos phi`,
-    /// `phi` the widest angle between the chord and the hodograph's cone. A piece outside
-    /// this span is refused, named: the rounding bound holds within it (module docs).
-    fn piece(&self, a: f64, b: f64) -> Result<Piece> {
+    /// The homogeneous controls of `[a, b]`, refused outside the span where the rounding
+    /// bound applies.
+    fn piece_controls(&self, a: f64, b: f64) -> Result<Vec<H>> {
         if !(self.start <= a && a < b && b <= self.end) {
             return Err(Failure::new(
                 OP,
@@ -636,6 +641,50 @@ impl Span {
             )
             .into_error());
         }
+        Ok(self.bezier(a, b))
+    }
+
+    /// The chord and tangent cone enclosure used by the work-limited predicate.
+    fn piece(&self, a: f64, b: f64) -> Result<Piece> {
+        Ok(self.cone_piece(a, b, &self.piece_controls(a, b)?))
+    }
+
+    /// Also enclose the integral of a quadratic's speed when a caller needs a narrow bracket.
+    fn narrow_piece(&self, a: f64, b: f64) -> Result<Piece> {
+        let pts = self.piece_controls(a, b)?;
+        let cone = self.cone_piece(a, b, &pts);
+        let Some((length, remainder_width)) =
+            quadratic::length(&pts, self.rounding, self.rounding_w)
+        else {
+            return Ok(cone);
+        };
+        let lower = cone.lower.max(length.lo);
+        let upper = cone.upper.min(length.hi);
+        if lower > upper {
+            return Err(Failure::new(
+                OP,
+                CurveFailure::LengthNotEnclosed {
+                    why: "the speed integral and tangent cone enclosures are disjoint",
+                },
+            )
+            .into_error());
+        }
+        let geometric = if length.hi - length.lo < cone.upper - cone.lower {
+            remainder_width
+        } else {
+            cone.geometric
+        };
+        Ok(Piece {
+            a,
+            b,
+            lower,
+            upper,
+            geometric: geometric.min(upper - lower),
+        })
+    }
+
+    /// The chord and tangent cone enclosure for the given homogeneous Bezier controls.
+    fn cone_piece(&self, a: f64, b: f64, pts: &[H]) -> Piece {
         let open = |lower: f64| Piece {
             a,
             b,
@@ -643,9 +692,8 @@ impl Span {
             upper: f64::INFINITY,
             geometric: f64::INFINITY,
         };
-        let pts = self.bezier(a, b);
         let (Some(&h0), Some(&h1)) = (pts.first(), pts.last()) else {
-            return Ok(open(0.0));
+            return open(0.0);
         };
         // the ends, Euclidean (from P_0), and their rounding
         let (e, ew, wl) = (self.rounding, self.rounding_w, self.w_min);
@@ -657,7 +705,7 @@ impl Span {
         let slack = 2.0 * 3.0_f64.sqrt() * e_point + gamma(4) * c;
         let lower = (c - slack).max(0.0);
         if c <= slack {
-            return Ok(open(lower));
+            return open(lower);
         }
         let unit = chord * (1.0 / c);
         // the chord's own direction to its rounding
@@ -726,11 +774,11 @@ impl Span {
             let len = v.length();
             let err = input + gamma(4 * p + 8) * terms;
             if len <= err {
-                return Ok(open(lower));
+                return open(lower);
             }
             let along = unit.dot(v);
             if along <= 0.0 {
-                return Ok(open(lower));
+                return open(lower);
             }
             // the angle to the chord as atan2 of its sine and cosine parts (an acos near 1
             // knows a small angle only to sqrt(eps)), widened by the coefficient's and the
@@ -738,20 +786,20 @@ impl Span {
             let phi =
                 det::atan2(unit.cross(v).length(), along) + det::asin((err / len).min(1.0)) + du;
             if phi >= 0.5 * PI {
-                return Ok(open(lower));
+                return open(lower);
             }
             cos_phi = cos_phi.min(det::cos(phi));
         }
         if !(cos_phi.is_finite() && cos_phi > 0.0) {
-            return Ok(open(lower));
+            return open(lower);
         }
-        Ok(Piece {
+        Piece {
             a,
             b,
             lower,
             upper: (c + slack) / cos_phi * (1.0 + gamma(8)),
             geometric: c / cos_phi - c,
-        })
+        }
     }
 }
 
@@ -790,19 +838,20 @@ impl Ord for Queued {
 /// where that part is no more than the piece's rounding, which halving does not narrow
 /// (each piece carries its own): past that the bracket would widen. The result depends on
 /// the widths alone.
-fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached> {
+fn spline_bound(k: &Kernel, c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached> {
     if c.degree()? == 0 {
         return Err(SolidError::invalid_input(OP, "a B-spline of degree 0"));
     }
     let mut spans: Vec<Span> = Vec::new();
     let mut queue = std::collections::BinaryHeap::new();
     for w in breaks(c, a, b)?.windows(2) {
+        k.check_cancelled(OP)?;
         let [lo, hi] = w else { continue };
         if hi <= lo {
             continue;
         }
         let span = Span::of(c, 0.5 * (lo + hi))?;
-        queue.push(Queued(spans.len(), span.piece(*lo, *hi)?));
+        queue.push(Queued(spans.len(), span.narrow_piece(*lo, *hi)?));
         spans.push(span);
     }
     let mut done: Vec<Piece> = Vec::new();
@@ -818,6 +867,7 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached>
     // whether the halving stopped because the widest piece is mostly rounding
     let mut floored = false;
     while pieces < MAX_PIECES {
+        k.check_cancelled(OP)?;
         if halvings % 64 == 0 && total(&queue, &done) <= width {
             break;
         }
@@ -839,8 +889,8 @@ fn spline_bound(c: &BSplineCurve, a: f64, b: f64, width: f64) -> Result<Reached>
             done.push(piece);
             continue;
         }
-        queue.push(Queued(s, span.piece(piece.a, m)?));
-        queue.push(Queued(s, span.piece(m, piece.b)?));
+        queue.push(Queued(s, span.narrow_piece(piece.a, m)?));
+        queue.push(Queued(s, span.narrow_piece(m, piece.b)?));
         pieces += 1;
         halvings += 1;
     }

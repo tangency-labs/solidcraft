@@ -198,9 +198,16 @@ impl Request {
     fn request_cancelled(&self) -> bool {
         self.ticket.as_ref().is_some_and(|t| t.is_cancelled())
     }
-    pub(crate) fn sheet_batch(folder: &str, drawing: u64, format: &'static str, files: Vec<(u64, String)>, stamp: Option<bool>) -> Self {
+    pub(crate) fn sheet_batch(
+        folder: &str,
+        drawing: u64,
+        format: &'static str,
+        files: Vec<(u64, String)>,
+        stamp: Option<bool>,
+        lines: serde_json::Map<String, Value>,
+    ) -> Self {
         let mut request = Self::new(folder, Kind::ExportSheet);
-        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp }));
+        request.sheet_batch = Some(Arc::new(SheetBatch { drawing, format, files, stamp, lines }));
         request
     }
     /// It adds what it reads to the active design.
@@ -305,6 +312,8 @@ struct SheetBatch {
     drawing: u64,
     format: &'static str,
     stamp: Option<bool>,
+    /// The line choices each sheet's export takes, as one file's would: `lines` and `line_colours`.
+    lines: serde_json::Map<String, Value>,
     files: Vec<(u64, String)>,
 }
 
@@ -1538,6 +1547,7 @@ fn start(app: &mut SolveApp) {
 
     scratch.disabled_plugins = app.session.disabled_plugins.clone();
     scratch.plugin_limits = app.session.plugin_limits;
+    scratch.libraries = std::sync::Arc::clone(&app.session.libraries);
     crate::print_face_ui::sync(&mut scratch, &app.preferences);
     if insert {
         scratch.selection = app.session.selection.clone();
@@ -2216,6 +2226,9 @@ fn compute_sheet_batch(
                 if let Some(stamp) = batch.stamp {
                     params["stamp"] = json!(stamp);
                 }
+                for (key, value) in &batch.lines {
+                    params[key.as_str()] = value.clone();
+                }
                 match session.execute("drawing.export", &params) {
                     Ok(reply) => exports.push(reply),
                     Err(error) => {
@@ -2420,6 +2433,8 @@ fn show_provisional(app: &mut SolveApp) {
     }
     app.home.open = false;
     crate::open_meshing::start(app, None);
+    // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
+    crate::documents::show_opened_home(app);
     let tab = app.docs.active_tab();
     if let Some(r) = app.file_load.running.as_mut() {
         r.provisional.tab = Some(tab);
@@ -2644,6 +2659,7 @@ fn behind(app: &mut SolveApp, mut running: Running) {
             crate::operations::ended(app, &key, Outcome::Done);
             if request.kind == Kind::Open {
                 app.home.add_recent(&request.path);
+                crate::documents::opened_behind(app, uid);
                 crate::documents::design_opened(app, &request.path);
             }
             if rebind_agent_tab
@@ -2921,7 +2937,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     // In place of the saved model the person may have turned around: their view stays.
                     if provisional.is_some() {
                         app.cam = camera;
+                        // Nor framed again once the layout is known: the meshing above asked for it.
+                        app.pending_fit = None;
                         crate::open_meshing::keep_camera(app);
+                    } else if request.kind == Kind::Open {
+                        // A design with a Home view of its own comes up at it (#28968).
+                        crate::documents::show_opened_home(app);
                     }
                     crate::frame_watch::step(app, "start meshing and frame");
                     // A caller that said which way is up has been answered: no offer to stand the part up.
@@ -2932,10 +2953,20 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                     if let Kind::Recover { .. } = request.kind {
                         recovered(app, request);
                     } else {
+                        // Print faces the open left out (#30189) replace only the plain opened
+                        // status; any other notice keeps the status line.
+                        let left_out = crate::print_face_ui::left_out_names(app, &made.result)
+                            .map(|bodies| tr!(app, "file_load.print_faces_left_out", bodies = &bodies));
                         if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
                             app.set_status(tr!("document.opened_read_only").to_string(), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else if let Some(summary) = crate::timeline::import_warning_status(app, &made.result) {
                             app.set_status(summary, false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, false);
+                            }
                         } else {
                             // Built here, outside the window's language scope: in the language
                             // chosen, as the other statuses of this file are.
@@ -2960,6 +2991,9 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                                 "file_load.opened"
                             };
                             app.set_localized_status(language.format(key, &[("name", &name)]), false);
+                            if let Some(text) = left_out {
+                                crate::print_face_ui::say_left_out(app, text, true);
+                            }
                         }
                         if !request.insert() {
                             app.say_newer_file();
@@ -4264,7 +4298,7 @@ M30
             .enumerate()
             .map(|(i, sheet)| (sheet.id, folder.join(format!("{}.{}", i + 1, format)).to_string_lossy().into_owned()))
             .collect();
-        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None };
+        let batch = SheetBatch { drawing: drawing.id, format, files, stamp: None, lines: Default::default() };
         (session, batch)
     }
 
@@ -4318,7 +4352,8 @@ M30
     /// Exercise the real response and status landing without starting another worker.
     #[cfg(not(target_arch = "wasm32"))]
     fn land_batch_for_test(h: &mut crate::scenario::Harness, batch: &SheetBatch, job: Job, progress: Arc<Progress>) -> Value {
-        let mut request = Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp);
+        let mut request =
+            Request::sheet_batch(&h.dir.to_string_lossy(), batch.drawing, batch.format, batch.files.clone(), batch.stamp, batch.lines.clone());
         let (sender, response) = std::sync::mpsc::channel();
         request.reply = Some(sender);
         let before = h.app.session.doc.clone();
@@ -4402,7 +4437,13 @@ M30
             assert!(std::fs::read_to_string(h.dir.join("1.svg")).unwrap().contains("<svg"));
             assert!(!h.dir.join("2.svg").exists());
             assert!(!h.dir.join("3.svg").exists());
-            let written = SheetBatch { drawing: batch.drawing, format: batch.format, files: batch.files[..1].to_vec(), stamp: batch.stamp };
+            let written = SheetBatch {
+                drawing: batch.drawing,
+                format: batch.format,
+                files: batch.files[..1].to_vec(),
+                stamp: batch.stamp,
+                lines: batch.lines.clone(),
+            };
             assert_batch_replies(failure.partial_result.as_ref().unwrap(), &written, &findings);
             let original_error = failure.text.clone();
             let response = land_batch_for_test(&mut h, &batch, Err(failure), progress);

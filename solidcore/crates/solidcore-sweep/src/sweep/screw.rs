@@ -2065,6 +2065,117 @@ mod tests {
     use super::*;
 
     #[test]
+    fn screw_section_follows_the_cylinder_extension_in_both_orders() {
+        use crate::math::Point2;
+        use crate::surface::cone::Cone;
+        use crate::surface::extend::Continuity;
+        use crate::surface::side::BoxSide;
+
+        let k = Kernel::default();
+        let tolerance = 2.5e-6;
+        let points = [Vec3::new(4.0, 0.0, -0.5), Vec3::new(6.0, 0.0, 0.5)];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 2.5, None).unwrap();
+        let definition = ProceduralSweep::create(&profile, motion, &[0.0, 0.25], &[0.125]).unwrap();
+        let wall = offset_screw_support(&k, &definition, -0.2, tolerance).unwrap();
+        let wall_domain = wall.natural_uv_domain_with_nurb(&k).unwrap();
+
+        let cylinder = |radius| {
+            Surface::from(Cone::new_cylinder_bounded(
+                Vec3::new(0.0, 0.0, -0.1),
+                -Vec3::X,
+                -Vec3::Y,
+                radius,
+                0.0,
+                360.0,
+                2.0,
+                false,
+                false,
+                false,
+            ))
+        };
+        let source = cylinder(5.0);
+        let extension = source
+            .extended_sides_keeping_parameters(&k, &BoxSide::ALL, Continuity::Natural, 0.5)
+            .unwrap()
+            .surface;
+        assert!(matches!(extension.kind(), SurfaceKind::BSpline(_)));
+        let cylinder_domain = extension.natural_uv_domain_with_nurb(&k).unwrap();
+
+        for wall_first in [true, false] {
+            let section = wall
+                .offset_screw_cylinder_section(
+                    &k,
+                    &wall_domain,
+                    &source,
+                    &extension,
+                    &cylinder_domain,
+                    tolerance,
+                    wall_first,
+                )
+                .unwrap()
+                .unwrap();
+            let [curve] = section.curves_3d.as_slice() else {
+                panic!("expected one section inside the cylinder's seam and ends");
+            };
+            let [deviation] = section.deviations.as_slice() else {
+                panic!("expected a deviation bound for the section");
+            };
+            assert!(*deviation <= tolerance);
+            let (surfaces, trims) = if wall_first {
+                (
+                    [&wall, &extension],
+                    [section.surface1_uv_curves, section.surface2_uv_curves],
+                )
+            } else {
+                (
+                    [&extension, &wall],
+                    [section.surface1_uv_curves, section.surface2_uv_curves],
+                )
+            };
+            let interval = curve.natural_interval();
+            for (surface, trims) in surfaces.into_iter().zip(trims) {
+                let [Some(trim)] = trims.as_slice() else {
+                    panic!("expected a trim on each surface");
+                };
+                assert_eq!(trim.natural_interval(), interval);
+                for fraction in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                    let t = interval.evaluate(fraction);
+                    let p = curve.evaluate_point(&k, t).unwrap();
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let q = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    assert!(p.distance(q) <= *deviation + 1e-12);
+                    assert!((det::hypot(p.x, p.y) - 5.0).abs() <= tolerance);
+                }
+            }
+        }
+
+        assert!(wall
+            .offset_screw_cylinder_section(
+                &k,
+                &wall_domain,
+                &cylinder(5.1),
+                &extension,
+                &cylinder_domain,
+                tolerance,
+                true,
+            )
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
     fn neighboring_offset_flanks_keep_their_shared_physical_meridian() {
         use crate::math::Point2;
         use solidcore_kernel::surface::procedural_sweep::meridian_separator::build_meridian_separator;

@@ -1845,3 +1845,92 @@ fn an_inward_offset_keeps_the_exact_flanks_at_the_m20_caps() {
         .count();
     assert_eq!(moved, flanks);
 }
+
+/// A rod of radius 5 and height 6 with an M10x1.5 groove cut along `axis` (a unit vector),
+/// one flank offset by `distance`: the body's volume before and after, and the moved
+/// flank's area.
+fn m10_rod_flank_offset(axis: Vec3, distance: f64) -> solidcore::Result<(f64, f64, f64)> {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::mass::integrator::properties::face_area;
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let p = 1.5;
+    // a radial direction square to the axis, and the third of the rod's frame
+    let x = if axis.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let x = x - axis * x.dot(axis);
+    let x = x * (1.0 / x.length());
+    let y = axis.cross(x);
+    let stock = create_cylinder_on(&mut k, &Axis2Placement::new(O, x, y), 5.0, 6.0)?;
+    let Meridian::Polygon(section) = m10_groove(p) else {
+        unreachable!("the groove is a polygon")
+    };
+    let corners: Vec<Point3> = section.iter().map(|&(r, z)| O + x * r + axis * z).collect();
+    let curves = corners
+        .iter()
+        .zip(corners.iter().cycle().skip(1))
+        .map(|(&a, &b)| create_line_segment(a, b).map(Curve::from))
+        .collect::<solidcore::Result<Vec<_>>>()?;
+    // from a pitch below the base to past the top
+    let tool = screw_sweep_with(
+        &mut k,
+        &curves,
+        O,
+        axis,
+        p,
+        6.0,
+        None,
+        p * 1e-4,
+        Walls::Joined,
+    )?;
+    let mut body = boolean_difference(&mut k, stock, tool)?;
+    let before = volume(&k, &mut body);
+    let flank = body
+        .faces()
+        .iter()
+        .find(|(_, face)| {
+            face.surface
+                .as_ref()
+                .is_some_and(|s| s.kept_sweep().is_some())
+        })
+        .map(|(id, _)| id)
+        .expect("the groove has flanks");
+    let area = face_area(&k, &mut body, flank, 1e-6)?;
+    OffsetFacesExecutive::new().offset_faces(&mut k, &mut body, &[flank], distance)?;
+    let check = check_brep(&mut k, &mut body, CheckLevel::Level2)?;
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    assert!(p2::is_manifold_solid(&body)?);
+    Ok((before, volume(&k, &mut body), area))
+}
+
+/// tangency-labs/solidcraft#30105: a thread flank on a rod turned off the world axes is
+/// moved as on the same rod along Z. The groove's root cylinder comes in pieces whose axes,
+/// computed apart, are a few roundings apart; at the corners where the flank meets two of
+/// them they are one surface (near-parallel, as the edges and the corners of quadrics alone
+/// take them), not refused as two quadrics with no certified meeting with the flank.
+#[test]
+fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
+    // the axis SolidCraft's cylinder along (0, 1, 1) carries, a few roundings off the unit
+    // vector
+    let tilted = Vec3::new(
+        -1.387_778_780_781_445_7e-16,
+        0.707_106_781_186_547_7,
+        0.707_106_781_186_547_5,
+    );
+    let (z_before, z_after, z_area) = m10_rod_flank_offset(Z, -0.05).unwrap();
+    let (before, after, area) = m10_rod_flank_offset(tilted, -0.05).unwrap();
+    // a rigid motion keeps volumes and areas: the rods agree within the rig's relative 1e-3
+    // (`tests/kernel_cases/README.md`), far below the 0.05 x 108 = 5.4 mm³ the flank takes
+    for (tilted, along_z) in [(before, z_before), (area, z_area), (after, z_after)] {
+        assert!(
+            (tilted - along_z).abs() <= 1e-3 * along_z,
+            "tilted {tilted} against {along_z} along Z"
+        );
+    }
+    // moved into the material by 0.05, the flank takes about 0.05 times its area
+    assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
+}

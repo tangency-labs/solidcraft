@@ -153,11 +153,21 @@ fn no_english_is_painted_where_the_language_has_a_translation() {
     let mut h = sample();
     let names = design_names(&h.app);
     assert!(names.contains("Boss") && names.len() > 5, "{names:?}");
+    // The Shortcuts page draws each key of a shortcut as a key of its own ("Ctrl", "Z"), and keys
+    // are named as printed on them there; elsewhere a lone "Ctrl" is an option's label.
+    let mut with_keys = names.clone();
+    for c in solidcraft_engine::command_specs() {
+        if let Some(key) = crate::keymap::effective(&h.app, c.id) {
+            with_keys.extend(crate::ui_kit::chord_label(&key).split('+').map(str::to_string));
+        }
+    }
+    let shortcuts = crate::prefs::PAGES[crate::prefs::PAGE_SHORTCUTS];
     let mut leaks = Vec::new();
     for catalog in crate::i18n::LOCALES.iter().filter(|c| c.id != "en") {
         for (surface, texts) in sweep(&mut h, catalog.id) {
             assert!(texts.len() > 20, "{} {surface}: only {} texts painted", catalog.id, texts.len());
-            for text in english_leaks(catalog.id, &texts, &english, &names) {
+            let names = if surface == shortcuts { &with_keys } else { &names };
+            for text in english_leaks(catalog.id, &texts, &english, names) {
                 leaks.push(format!("{} {surface}: {text:?}", catalog.id));
             }
         }
