@@ -1703,7 +1703,9 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
             Some(point(*q, axis) - point(*p, axis))
         }
         // Two circles measured along x or y: where their centres line up across the axis, open
-        // towards the second centre being past the first along it, as for two points.
+        // towards the second centre being past the first along it, as for two points. The gap
+        // between crossing or nested circles shrinks as their centres move apart, so its slope
+        // that way is negative. Only the centres need this: a radius keeps its own slope.
         Block::User(_, ConstraintKind::CircleCircleDistance { a, b, value, circles, axis }) => {
             let dir = axis.dir()?;
             let centre = |c: usize| match s.sk.curves.get(c).map(|x| &x.kind) {
@@ -1712,10 +1714,12 @@ fn distance_opening_slope(s: &State, b: &Block, v: usize) -> Option<f64> {
             };
             let (p, q) = (centre(*a)?, centre(*b)?);
             let apart = circles.centres_apart(*value, s.round(*a).1, s.round(*b).1);
-            if apart <= TOL || cad_geom::sketch::apart_along(s.p(p), s.p(q), Some(dir)).0 > TOL {
+            let moves = |c: usize| matches!(s.lay.pvar.get(c).copied().flatten(), Some(first) if v == first || v == first + 1);
+            if apart <= TOL || !(moves(p) || moves(q)) || cad_geom::sketch::apart_along(s.p(p), s.p(q), Some(dir)).0 > TOL {
                 return None;
             }
-            Some(point(q, dir) - point(p, dir))
+            let shrinks = matches!(circles, TwoCircles::Crossing | TwoCircles::Nested);
+            Some(if shrinks { -1.0 } else { 1.0 } * (point(q, dir) - point(p, dir)))
         }
         Block::User(_, ConstraintKind::PointLineDistance { p, l, value }) if *value > TOL => {
             let (a, b) = s.line(*l);

@@ -446,31 +446,52 @@ fn a_horizontal_gap_between_circles_moves_one_along_x_and_keeps_its_side() {
 }
 
 /// A dimension along x between two circles whose centres line up across it still moves them:
-/// the solver opens the centres along x, as for two points. Radii 5 and 3, the first fixed at
-/// (0, 0), the second 12 above it: along x the second lies within the first, 5 − 3 − 0 = 2 from
-/// its edge; a value of 1 moves the second centre 1 along x. Started 0.5 along x, it keeps that
-/// side.
+/// the solver opens the centres along x, as for two points, the second centre past the first.
+/// Radii 5 and 3, the first fixed at (0, 0), the second 12 above it: along x the second lies
+/// within the first, 5 − 3 − 0 = 2 from its edge, and the two cross by 5 + 3 − 0 = 8. A nested
+/// value of 1 or a crossing one of 7 moves the second centre to x = 1, past the first (both
+/// gaps shrink as the centres move apart). Started 0.5 along x, it keeps that side.
 #[test]
 fn a_dimension_along_x_opens_circles_whose_centres_line_up() {
-    for (start, moved) in [(0.0, None), (0.5, Some(1.0))] {
-        let mut sk = Sketch::new();
-        let (a, ca) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
-        let (b, cb) = circle(&mut sk, v(start, 12.0), 3.0, false);
-        sk.add_constraint(ConstraintKind::DistanceY { p: ca, q: cb, value: 12.0 }, None).unwrap();
-        let k = sk.constraints.len();
-        let kind = ConstraintKind::CircleCircleDistance { a, b, value: 2.0 - start, circles: TwoCircles::Nested, axis: LinearAxis::Horizontal };
-        sk.add_constraint(kind, None).unwrap();
-        assert!(solve(&mut sk).ok());
-        sk.constraints[k].kind.set_value(1.0);
-        let rep = solve(&mut sk);
-        assert!(rep.ok() && rep.dof == 0, "{start}: {rep:?}");
-        let x = sk.points[cb].pos.x;
-        match moved {
-            Some(want) => assert!((x - want).abs() < 1e-7, "{start}: {:?}", sk.points[cb].pos),
-            None => assert!((x.abs() - 1.0).abs() < 1e-7, "{start}: {:?}", sk.points[cb].pos),
+    for (circles, from, to) in [(TwoCircles::Nested, 2.0, 1.0), (TwoCircles::Crossing, 8.0, 7.0)] {
+        for start in [0.0, 0.5] {
+            let mut sk = Sketch::new();
+            let (a, ca) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+            let (b, cb) = circle(&mut sk, v(start, 12.0), 3.0, false);
+            sk.add_constraint(ConstraintKind::DistanceY { p: ca, q: cb, value: 12.0 }, None).unwrap();
+            let k = sk.constraints.len();
+            let kind = ConstraintKind::CircleCircleDistance { a, b, value: from - start, circles, axis: LinearAxis::Horizontal };
+            sk.add_constraint(kind, None).unwrap();
+            assert!(solve(&mut sk).ok());
+            sk.constraints[k].kind.set_value(to);
+            let rep = solve(&mut sk);
+            assert!(rep.ok() && rep.dof == 0, "{circles:?} {start}: {rep:?}");
+            assert!((sk.points[cb].pos.x - 1.0).abs() < 1e-7, "{circles:?} {start}: {:?}", sk.points[cb].pos);
+            assert!((sk.points[cb].pos.y - 12.0).abs() < 1e-7);
         }
-        assert!((sk.points[cb].pos.y - 12.0).abs() < 1e-7);
     }
+}
+
+/// With both centres fixed and lined up across the axis, a dimension along x between the
+/// circles changes the free radius instead: radii 5 and 3 at (0, 0) and (0, 12), nested 2 apart
+/// along x; a value of 1 makes the second radius 4.
+#[test]
+fn a_dimension_along_x_between_fixed_centres_changes_the_free_radius() {
+    let mut sk = Sketch::new();
+    let (a, _) = circle(&mut sk, v(0.0, 0.0), 5.0, true);
+    let b = sk.add_circle(v(0.0, 12.0), 3.0, None, None).unwrap();
+    let CurveKind::Circle { c: cb, .. } = sk.curves[b].kind else { panic!("not a circle") };
+    sk.add_constraint(ConstraintKind::Fix { p: cb }, None).unwrap();
+    let k = sk.constraints.len();
+    let kind = ConstraintKind::CircleCircleDistance { a, b, value: 2.0, circles: TwoCircles::Nested, axis: LinearAxis::Horizontal };
+    sk.add_constraint(kind, None).unwrap();
+    assert!(solve(&mut sk).ok());
+    sk.constraints[k].kind.set_value(1.0);
+    let rep = solve(&mut sk);
+    assert!(rep.ok(), "{rep:?}");
+    let CurveKind::Circle { r, .. } = sk.curves[b].kind else { panic!("not a circle") };
+    assert!((r - 4.0).abs() < 1e-7, "{r}");
+    assert!(sk.points[cb].pos.dist(v(0.0, 12.0)) < 1e-9);
 }
 
 /// The text of a dimension between two circles chooses its axis as for two points, with the
