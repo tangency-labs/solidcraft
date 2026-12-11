@@ -431,7 +431,11 @@ pub(crate) fn ends_on_axis(
         }
         _ => return Ok(None),
     };
-    let points = spline.nurb_ref()?.cpts();
+    let net = spline.nurb_ref()?;
+    if circle_normal.is_some() && !crate::nurbs::nurbs_crv::is_clamped(net.knots(), net.degree()) {
+        return Ok(None);
+    }
+    let points = net.cpts();
     let form = if points
         .first()
         .is_some_and(|c| c.w != crate::nurbs::math::NOW)
