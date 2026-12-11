@@ -1,1 +1,0 @@
-boolean: a vertex the intersector solved onto a seam on a large part is no near miss of it (#30000)

@@ -9295,6 +9295,37 @@ fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
     assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
 }
 
+/// Refs #1865: a quarter annulus shares both cylindrical walls with a tube.
+/// The union keeps 20 mm of the full annulus and 10 mm of the quarter:
+/// V = π (20² − 15²) (20 + 10/4), with no faceted approximation.
+#[test]
+fn combine_tube_and_overlapping_quarter_sector() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "profiles": [{"point": [17.5, 0]}], "distance": 20, "body_name": "Tube"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [20, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 15]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [15, 0], "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "profiles": [{"point": [12.374, 12.374]}], "distance": 20, "operation": "new_body", "body_name": "Sector"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Sector"], "operation": "join"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let want = PI * (20.0 * 20.0 - 15.0 * 15.0) * (20.0 + 10.0 / 4.0);
+    let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume, want) < 1e-9, "{volume} vs {want}");
+}
+
 /// Combine keeps its tools on request and can put its result in a new component.
 #[test]
 fn combine_keep_tools_and_new_component() {

@@ -403,6 +403,14 @@ pub(crate) fn extra(extra: &mut serde_json::Map<String, serde_json::Value>, mut 
             }
         }
     }
+    // The field's text an edited feature's kept values go with, reworded as the field is.
+    for (key, field) in [("kept_edge_radii", "radius"), ("kept_margins", "margin")] {
+        if let Some(value) = extra.get_mut(key).and_then(|kept| kept.get_mut(field))
+            && let Some(text) = value.as_str()
+        {
+            *value = json!(convert(text));
+        }
+    }
     if let Some(Value::Array(radii)) = extra.get_mut("radii") {
         for value in radii {
             if let Some(text) = value.as_str() {

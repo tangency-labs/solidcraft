@@ -5875,3 +5875,27 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
         assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
     }
 }
+
+/// Refs #8305: the M8 groove must stop at the head, including when the head is above
+/// the shaft. Removing the shaft leaves the whole cylindrical head: π * 6.5² * 8.
+#[test]
+fn m8_thread_below_a_screw_head_keeps_the_head_whole() {
+    for length in [None, Some("12 mm")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":4,"height":30,"body_name":"Screw","operation":"new"}));
+        run(&mut s, "solid.cylinder", json!({"radius":6.5,"height":8,"base":[0,0,30],"operation":"join","targets":["Screw"]}));
+        let mut params = json!({"face":[4,0,15],"designation":"M8x1.25","modeled":true});
+        if let Some(length) = length {
+            params["length"] = json!(length);
+        }
+        run(&mut s, "solid.thread", params);
+        assert!(s.model.state().body("Screw").unwrap().body.validity().is_empty());
+        let threaded = exact_volume(&s, "Screw");
+        let stock = PI * (4.0 * 4.0 * 30.0 + 6.5 * 6.5 * 8.0);
+        assert!(threaded < stock, "the thread must remove material");
+        run(&mut s, "solid.box", json!({"length":40,"width":40,"height":31,"corner":[-20,-20,-1],"operation":"cut","targets":["Screw"]}));
+        assert!(s.model.state().body("Screw").unwrap().body.validity().is_empty());
+        let want = PI * 6.5 * 6.5 * 8.0;
+        assert!((exact_volume(&s, "Screw") - want).abs() < 1e-6, "the head must remain whole: {length:?}");
+    }
+}
