@@ -132,64 +132,77 @@ const OP_CACHES: &str = "intersect::surface_intersector::p5::intersection_surfac
 
 /// A cylinder crossing can reach one domain side while grazing another, even
 /// when those sides belong to different surfaces. The boundary corrector is
-/// poorly conditioned in the grazing coordinate. Start at the solved point so the trace leaves that
-/// boundary instead of asking the corrector to find the corner again.
-fn prioritize_grazing_cylinder_starts(intersector: &mut SurfaceIntersector<'_>) {
+/// poorly conditioned in the grazing coordinate. Start at the solved point so the
+/// trace leaves that boundary instead of asking the corrector to find it again.
+fn prioritize_grazing_cylinder_starts(
+    k: &Kernel,
+    intersector: &mut SurfaceIntersector<'_>,
+) -> Result<()> {
     let first = intersector.surface(SrfIndex::First);
     let second = intersector.surface(SrfIndex::Second);
     if !matches!((first.kind(), second.kind()), (SurfaceKind::Cone(a), SurfaceKind::Cone(b))
         if a.is_cylinder() && b.is_cylinder())
     {
-        return;
+        return Ok(());
     }
 
-    let boundary = |kind| matches!(kind, ExtentPointType::Start | ExtentPointType::End);
-    let mut starts = core::mem::take(&mut intersector.start_points);
     // The march pops from the end. Preserve discovery order within each group.
-    starts.sort_by_key(|&id| {
-        intersector.point(id).is_ok_and(|point| {
-            if point.point_type != IntersectionPointType::Crossing {
-                return false;
-            }
-            let a = point.srf_pos(SrfIndex::First);
-            let b = point.srf_pos(SrfIndex::Second);
-            // Starting a trace clears its seed's deviation. Only promote a seed
-            // whose residual is within rounding of the position comparison.
-            let rounding = gamma(16) * a.max_dimension().max(b.max_dimension());
-            if !rounding.is_finite() || !(point.deviation <= rounding && a.distance(b) <= rounding)
-            {
-                return false;
-            }
-            let Ok(tangent) = point.crv_deriv().unitize() else {
-                return false;
-            };
-            let mut grazes = false;
-            let mut crosses = false;
-            for side in [SrfIndex::First, SrfIndex::Second] {
-                for (kind, direction) in [
-                    (point.u_param_type(side), point.srf_dv(side)),
-                    (point.v_param_type(side), point.srf_du(side)),
-                ] {
-                    if boundary(kind) {
-                        let Ok(direction) = direction.unitize() else {
-                            return false;
-                        };
-                        let sine = tangent.cross(direction).length();
-                        if !sine.is_finite() {
-                            return false;
-                        }
-                        // Compare unit directions in model space. The two normalizations,
-                        // cross product and norm can round a zero sine by at most gamma(32).
-                        let along = sine <= gamma(32);
-                        grazes |= along;
-                        crosses |= !along;
-                    }
+    let mut starts = Vec::with_capacity(intersector.start_points.len());
+    let mut grazing = Vec::new();
+    for &id in &intersector.start_points {
+        k.check_cancelled(OP_DI)?;
+        if grazing_boundary_crossing(intersector.point(id)?) {
+            grazing.push(id);
+        } else {
+            starts.push(id);
+        }
+    }
+    if !grazing.is_empty() {
+        starts.append(&mut grazing);
+        intersector.start_points = starts;
+    }
+    Ok(())
+}
+
+fn grazing_boundary_crossing(point: &TsectPnt) -> bool {
+    if point.point_type != IntersectionPointType::Crossing {
+        return false;
+    }
+    let a = point.srf_pos(SrfIndex::First);
+    let b = point.srf_pos(SrfIndex::Second);
+    // Starting a trace clears its seed's deviation. Only promote a seed
+    // whose residual is within rounding of the position comparison.
+    let rounding = gamma(16) * a.max_dimension().max(b.max_dimension());
+    if !rounding.is_finite() || !(point.deviation <= rounding && a.distance(b) <= rounding) {
+        return false;
+    }
+    let Ok(tangent) = point.crv_deriv().unitize() else {
+        return false;
+    };
+    let mut grazes = false;
+    let mut crosses = false;
+    for side in [SrfIndex::First, SrfIndex::Second] {
+        for (kind, direction) in [
+            (point.u_param_type(side), point.srf_dv(side)),
+            (point.v_param_type(side), point.srf_du(side)),
+        ] {
+            if matches!(kind, ExtentPointType::Start | ExtentPointType::End) {
+                let Ok(direction) = direction.unitize() else {
+                    return false;
+                };
+                let sine = tangent.cross(direction).length();
+                if !sine.is_finite() {
+                    return false;
                 }
+                // Compare unit directions in model space. The two normalizations,
+                // cross product and norm can round a zero sine by at most gamma(32).
+                let along = sine <= gamma(32);
+                grazes |= along;
+                crosses |= !along;
             }
-            grazes && crosses
-        })
-    });
-    intersector.start_points = starts;
+        }
+    }
+    grazes && crosses
 }
 
 /// The point intersection [`SurfaceIntersector::grazing_box_process`] found: a
@@ -984,7 +997,7 @@ impl<'t, O: SolutionObject + Copy + PartialEq + 't> AdvSurfaceIntersector<'_, 't
         // while there are boundaryCurve/Surface xsect startPoints, use them to trace
         // out intersection curves (each pass pops one; none adds any)
         // (not upstream: one bound on the trace steps of all the start points, HANG-52)
-        prioritize_grazing_cylinder_starts(&mut self.base);
+        prioritize_grazing_cylinder_starts(k, &mut self.base)?;
         self.base.set_trace_budget(true);
         while let Some(&start) = self.base.start_points.last() {
             k.check_cancelled(OP_DI)?;
@@ -1396,6 +1409,28 @@ mod tests {
 
     fn unit() -> Extent2d {
         Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0)
+    }
+
+    #[test]
+    fn ordering_cylinder_starts_stops_on_cancellation() {
+        use crate::kernel::CancelToken;
+        use crate::surface::cone::Cone;
+
+        let mut k = Kernel::default();
+        let cylinder = Surface::from(
+            Cone::create_canonical_cylinder(&k, &Axis2Placement::IDENTITY, 2.0).unwrap(),
+        );
+        let mut intersector =
+            SurfaceIntersector::new(&k, &cylinder, &unit(), &cylinder, &unit(), false).unwrap();
+        let first = intersector.alloc_point(TsectPnt::new());
+        let second = intersector.alloc_point(TsectPnt::new());
+        intersector.start_points.extend([first, second]);
+        k.set_cancel_token(CancelToken::after_polls(2));
+
+        let error = prioritize_grazing_cylinder_starts(&k, &mut intersector).unwrap_err();
+
+        assert!(error.is_cancelled());
+        assert_eq!(intersector.start_points(), &[first, second]);
     }
 
     fn corner(u: f64, v: f64) -> Extent2d {
