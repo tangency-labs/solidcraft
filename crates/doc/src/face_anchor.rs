@@ -470,6 +470,7 @@ impl Document {
     fn old_cap_plane(
         &self,
         anchor: &FaceAnchor,
+        author: u64,
         name: Option<&str>,
         at: cad_values::Vec3,
         saved: &Plane,
@@ -486,7 +487,7 @@ impl Document {
         ) {
             return None;
         }
-        if !anchor.path.is_empty() || !anchor.author_path.is_empty() || anchor.placement.is_some() {
+        if anchor.path != anchor.author_path || anchor.placement.is_some() {
             return None;
         }
         let name = name.filter(|n| crate::persistent_name::made_by(crate::naming::strip_piece(n)) == Some(target.origin_feature))?;
@@ -495,6 +496,11 @@ impl Document {
         // its own stays lost, as an attachment that still has its mark does
         // ([`FaceAnchor::source_to_author`]).
         if self.model_body_component(body) != anchor.component {
+            return None;
+        }
+        // Same-occurrence attachments use definition coordinates too. Resolve both paths
+        // to reject deleted or reparented occurrences before comparing saved geometry.
+        if anchor.source_to_author(self, author, body).ok()? != crate::IDENTITY {
             return None;
         }
         // The feature the certificate names is still of the kind that makes such a face.
@@ -573,7 +579,7 @@ impl Document {
                 PlaneRef::Face { anchor: Some(anchor), name, at, plane: saved, centred } => {
                     let found = match doc.resolve_face_anchor_saved(anchor, author, state, Some(saved)) {
                         Ok(found) => found,
-                        Err(error) => doc.old_cap_plane(anchor, name.as_deref(), *at, saved, state).ok_or(error)?,
+                        Err(error) => doc.old_cap_plane(anchor, author, name.as_deref(), *at, saved, state).ok_or(error)?,
                     };
                     let (mut resolved, note) = found;
                     // The middle of the face as it is now, on the face's plane.
