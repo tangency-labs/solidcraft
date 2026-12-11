@@ -1,0 +1,1 @@
+exchange: a nearly straight arc's extruded NURBS form read back from flat arrays is recognised as its cylinder instead of refused (#14685)

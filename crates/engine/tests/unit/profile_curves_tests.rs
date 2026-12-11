@@ -27,7 +27,7 @@ fn last_error(s: &Session) -> Option<String> {
 /// A 60 × 20 tray split in two by a divider `split` mm from its left side: the left bay is
 /// bounded by the left side, the divider and the pieces of the bottom and top the divider cuts.
 fn tray() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.change", json!({"name": "split", "expression": "30 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Tray"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0], [60, 20], [0, 20]], "closed": true, "ids": ["bottom", "right", "top", "left"]}));
@@ -97,7 +97,7 @@ fn a_point_pick_is_stored_by_curves() {
 /// meeting at (0, -36)), fixed, and a chord across it `h` above its vertex: the region between
 /// them has the area 4/3 h^(3/2), and the chord uses a part of the conic only.
 fn parabola_and_chord() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bowl"}));
     run(&mut s, "sketch.conic", json!({"start": [-6, 36], "end": [6, 36], "apex": [0, -36], "rho": 0.5, "connect": false}));
@@ -190,7 +190,7 @@ fn a_point_pick_bounded_by_part_of_a_conic_falls_back_when_a_line_cuts_it() {
 /// region a fresh pick by point finds.
 #[test]
 fn a_point_pick_bounded_by_part_of_a_spline_follows_a_parameter_change() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Bowl"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[-6, 36], [-3, 9], [0, 0], [3, 9], [6, 36]]}));
@@ -246,7 +246,7 @@ fn a_pick_saved_span_by_span_keeps_its_exact_meaning() {
 /// A curve the sketch does not have is no such span, and stays an error.
 #[test]
 fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Quarter"}));
     run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
@@ -286,7 +286,7 @@ fn a_span_pick_saved_with_a_hairline_spline_span_falls_back_without_it() {
 /// keeps its saved form: an analytic loop is read as its curves whatever the pieces already.
 #[test]
 fn an_analytic_pick_is_saved_piece_by_piece_as_before() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Band"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
     run(&mut s, "sketch.line", json!({"points": [[-20, -3], [20, -3]], "ids": ["low"]}));
@@ -303,7 +303,7 @@ fn an_analytic_pick_is_saved_piece_by_piece_as_before() {
 /// offset 1 mm inside, and two lines across both bound a strip, picked by a point in it.
 #[test]
 fn a_pick_with_an_offset_output_is_saved_span_by_span_as_before() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 8], [0, 10], [5, 8], [10, 0]]}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
@@ -322,7 +322,7 @@ fn a_pick_with_an_offset_output_is_saved_span_by_span_as_before() {
 /// offset 1 mm above bound a strip, picked by a point in it; the arch stays span by span.
 #[test]
 fn a_pick_with_an_analytic_offset_output_is_saved_span_by_span_as_before() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arch"}));
     run(&mut s, "sketch.spline.fit_point", json!({"points": [[-10, 0], [-5, 8], [0, 10], [5, 8], [10, 0]]}));
     run(&mut s, "sketch.constraint.fix", json!({"entities": ["s1"]}));
@@ -336,11 +336,12 @@ fn a_pick_with_an_analytic_offset_output_is_saved_span_by_span_as_before() {
     assert!(saved.iter().any(|id| !["s1", "base"].contains(&id.as_str())), "with the offset output: {saved:?}");
 }
 
-/// Two regions bounded by the same curves are told apart by their span counts only, so the pick
-/// keeps them. When the counts move, neither region is the saved one for sure, and the pick is an
-/// error, not a guess (as it was before picks were saved by their curves alone).
+/// Two regions bounded by the same curves are told apart by their span counts, so the pick keeps
+/// them. When the counts move, the order of the curves round each region still tells them apart:
+/// the left side runs conic, wall, chord and the right side conic, chord, wall. The pick follows
+/// the left side, no guess.
 #[test]
-fn a_span_pick_between_two_regions_of_the_same_curves_is_not_guessed() {
+fn a_span_pick_between_two_regions_of_the_same_curves_follows_their_order() {
     let mut s = parabola_chord_and_wall();
     run(&mut s, "solid.extrude", json!({"sketch": "Bowl", "profiles": [{"point": [-1, 3]}], "distance": 3}));
     let saved = saved_loop(&s);
@@ -351,8 +352,10 @@ fn a_span_pick_between_two_regions_of_the_same_curves_is_not_guessed() {
     run(&mut s, "parameters.change", json!({"name": "h", "expression": "25 mm"}));
     let now = spans(&s, "n1");
     assert!(!now.contains(&saved.iter().filter(|id| *id == "n1").count()), "no region has the saved spans: {now:?}");
-    let error = last_error(&s).expect("two regions share the curves, and neither has the saved spans");
-    assert!(error.contains("no profile of Bowl is bounded by exactly"), "{error}");
+    assert_eq!(last_error(&s), None, "the left side is the one region with the saved order");
+    // The integral of 25 - x² from -5 to 1 is 108.
+    let v = exact_volumes(&s);
+    assert!((v[0] - 324.0).abs() < 1e-3, "{v:?}");
 }
 
 /// Of two regions bounded by the same curves, the one picked is cut by a new line: the other is
@@ -385,7 +388,7 @@ fn explicit_curve_pick_normalizes_repeats_before_save_and_parameter_edit() {
     run(&mut s, "solid.extrude", json!({"sketch":"Tray","profiles":[{"curves":["top","bottom","div","left","bottom","top"]}],"distance":10}));
     let ProfileSel::Curves { loops, .. } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
     assert_eq!(loops, vec![vec!["top", "bottom", "div", "left"]]);
-    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     run(&mut reopened, "parameters.change", json!({"name":"split","expression":"20 mm"}));
     assert_eq!(last_error(&reopened), None);
     assert!((volumes(&reopened)[0] - 4000.0).abs() < 1.0);
@@ -393,7 +396,7 @@ fn explicit_curve_pick_normalizes_repeats_before_save_and_parameter_edit() {
 
 #[test]
 fn repeated_explicit_curve_ids_do_not_count_split_graph_spans() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
     run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10],[0,10]],"closed":true,"ids":["a","b","c","d"]}));
     run(&mut s, "sketch.line", json!({"points":[[5,-5],[5,0]],"ids":["stub"]}));
@@ -402,7 +405,7 @@ fn repeated_explicit_curve_ids_do_not_count_split_graph_spans() {
     run(&mut s, "solid.extrude", json!({"sketch":"S","profiles":[{"curves":["d","a","a","a","c","b"]}],"distance":2}));
     let ProfileSel::Curves { loops, .. } = extrude_kind(&s) else { panic!("{:?}", extrude_kind(&s)) };
     assert_eq!(loops, vec![vec!["d", "a", "c", "b"]]);
-    let reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     assert_eq!(last_error(&reopened), None);
     assert!((volumes(&reopened)[0] - 200.0).abs() < 1e-3);
 }
@@ -411,7 +414,7 @@ fn repeated_explicit_curve_ids_do_not_count_split_graph_spans() {
 /// bottom from outside cuts the bottom in two, both pieces on the square's loop.
 #[test]
 fn a_curve_cut_into_pieces_still_names_its_profile() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true, "ids": ["a", "b", "c", "d"]}));
     run(&mut s, "sketch.line", json!({"points": [[5, -5], [5, 0]], "ids": ["stub"]}));
@@ -428,7 +431,7 @@ fn a_curve_cut_into_pieces_still_names_its_profile() {
 /// of them. A list no profile matches is an error too.
 #[test]
 fn ambiguous_and_missing_curve_picks_are_errors() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10, "id": "ring"}));
     run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]], "ids": ["cut"]}));
@@ -450,7 +453,7 @@ fn ambiguous_and_missing_curve_picks_are_errors() {
 /// profile of its own, picked by its curve.
 #[test]
 fn a_curve_pick_keeps_islands_as_holes() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
     run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20], [0, 20]], "closed": true, "ids": ["a", "b", "c", "d"]}));
     run(&mut s, "sketch.circle.center", json!({"center": [10, 10], "radius": 5, "id": "hole"}));
@@ -474,7 +477,7 @@ fn curve_picks_save_load_and_edit() {
     );
     let text = serde_json::to_string(&*s.doc).unwrap();
     let doc = solidcraft_doc::format::read(&text).unwrap();
-    let mut t = Session::new(doc);
+    let mut t = crate::session_new(doc);
     assert_eq!(extrude_kind(&t), extrude_kind(&s));
     run(&mut t, "parameters.change", json!({"name": "split", "expression": "20 mm"}));
     assert!((volumes(&t)[0] - 4000.0).abs() < 1.0, "{:?}", volumes(&t));
@@ -488,7 +491,7 @@ fn curve_picks_save_load_and_edit() {
     let saved = serde_json::to_string(&extrude_kind(&s)).unwrap();
     let old = text.replace(&saved, r#"{"type":"points","points":[[25.0,10.0]]}"#);
     assert_ne!(old, text);
-    let t = Session::new(solidcraft_doc::format::read(&old).unwrap());
+    let t = crate::session_new(solidcraft_doc::format::read(&old).unwrap());
     assert!((volumes(&t)[0] - 6000.0).abs() < 1.0, "{:?}", volumes(&t));
 }
 

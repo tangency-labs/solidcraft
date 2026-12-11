@@ -1,6 +1,7 @@
 //! Involute spur gears (#6796): a tooth outline from `gear_profile`, sketched and extruded like
 //! any other feature, so the gear stays an ordinary component.
 
+use cad_geom::det::DetMath;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -58,7 +59,7 @@ struct Extent {
 
 /// How far a helical gear's profile turns over `length` along its axis (degrees).
 fn twist_over(g: &GearSpec, helix_deg: f64, length: f64) -> f64 {
-    (length * helix_deg.to_radians().tan() / g.pitch_radius()).to_degrees()
+    (length * helix_deg.to_radians().det_tan() / g.pitch_radius()).to_degrees()
 }
 
 fn spec(p: &Value, cmd: &str) -> Result<(GearSpec, Extent)> {

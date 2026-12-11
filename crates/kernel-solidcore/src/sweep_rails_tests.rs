@@ -6,6 +6,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -82,7 +83,7 @@ fn a_helical_rail_twists_a_square() {
         .map(|i| {
             let u = i as f64 / 200.0;
             let a = PI / 4.0 + u * PI / 2.0;
-            Vec3::new(r * a.cos(), r * a.sin(), 40.0 * u)
+            Vec3::new(r * a.det_cos(), r * a.det_sin(), 40.0 * u)
         })
         .collect();
     let b = sweep_path_with(&Plane::XY, &square(5.0), &up(), &railed(vec![rail], RailFit::Scale)).unwrap();
@@ -111,7 +112,7 @@ fn a_parallel_rail_along_a_curved_path_keeps_the_section() {
     let rail: Vec<Vec3> = (0..=180)
         .map(|i| {
             let a = PI / 2.0 * i as f64 / 180.0;
-            Vec3::new(30.0 - 35.0 * a.cos(), 0.0, 35.0 * a.sin())
+            Vec3::new(30.0 - 35.0 * a.det_cos(), 0.0, 35.0 * a.det_sin())
         })
         .collect();
     let b = sweep_with(&Plane::XY, &circle(5.0), &path, &railed(vec![rail], RailFit::Scale)).unwrap();
@@ -132,15 +133,15 @@ fn a_parallel_rail_along_a_polyline_turns_with_its_corners() {
         (0..=n)
             .map(|i| {
                 let a = PI / 2.0 * f64::from(i) / f64::from(n);
-                Vec3::new(30.0 - radius * a.cos(), 0.0, radius * a.sin())
+                Vec3::new(30.0 - radius * a.det_cos(), 0.0, radius * a.det_sin())
             })
             .collect()
     };
     let b = sweep_path_with(&Plane::XY, &circle(5.0), &arc(30.0), &railed(vec![arc(35.0)], RailFit::Scale)).unwrap();
     let m = measure(&b).unwrap();
     let d = PI / 2.0 / f64::from(n);
-    let length = f64::from(n) * 60.0 * (d / 2.0).sin();
-    let volume = PI * 25.0 * length * (d / 2.0).cos();
+    let length = f64::from(n) * 60.0 * (d / 2.0).det_sin();
+    let volume = PI * 25.0 * length * (d / 2.0).det_cos();
     assert!(close(m.volume, volume, 1e-6), "volume {} vs {volume}", m.volume);
 }
 
@@ -156,7 +157,7 @@ fn a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union() {
         (0..=n)
             .map(|i| {
                 let a = PI / 2.0 * f64::from(i) / f64::from(n);
-                Vec3::new(30.0 - radius * a.cos(), 0.0, radius * a.sin())
+                Vec3::new(30.0 - radius * a.det_cos(), 0.0, radius * a.det_sin())
             })
             .collect()
     };
@@ -166,8 +167,8 @@ fn a_rail_along_a_dense_polyline_joins_its_runs_in_a_balanced_union() {
     assert_eq!(load, 32 * 5, "union operands, in runs' pieces");
     let m = measure(&b).unwrap();
     let d = PI / 2.0 / f64::from(n);
-    let length = f64::from(n) * 60.0 * (d / 2.0).sin();
-    let volume = PI * 25.0 * length * (d / 2.0).cos();
+    let length = f64::from(n) * 60.0 * (d / 2.0).det_sin();
+    let volume = PI * 25.0 * length * (d / 2.0).det_cos();
     assert!(close(m.volume, volume, 1e-6), "volume {} vs {volume}", m.volume);
 }
 
@@ -190,7 +191,7 @@ fn two_rails_carry_a_line_between_arcs() {
         let ctl = railed(vec![arc(-1.0), arc(1.0)], fit);
         let b = crate::sweep_sheet_points_with(&Plane::XY, &line, &up(), &ctl).unwrap();
         let m = measure(&b).unwrap();
-        let area = 2.0 * (20.0 * 15.0 + 625.0 * (0.8f64).asin()) - 400.0;
+        let area = 2.0 * (20.0 * 15.0 + 625.0 * (0.8f64).det_asin()) - 400.0;
         assert!(close(m.area, area, 1e-3), "{fit:?}: area {} vs {area}", m.area);
         assert!(m.bbox.min.y.abs() < 1e-6 && m.bbox.max.y.abs() < 1e-6, "{fit:?}: {:?}", m.bbox);
     }

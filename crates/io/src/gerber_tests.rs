@@ -2,6 +2,7 @@
 //! own board outline in `tests/fixtures/pcb/`; expected values are worked out by hand.
 
 use super::*;
+use cad_geom::det::DetMath;
 
 fn p(x: f64, y: f64) -> Vec2 {
     Vec2::new(x, y)
@@ -612,9 +613,9 @@ fn loop_area(l: &[Geom2]) -> f64 {
         let (a, b, bulge_area) = match *g {
             Geom2::Line(a, b) => (a, b, 0.0),
             Geom2::Arc { c, a, b } => {
-                let r = (a.x - c.x).hypot(a.y - c.y);
-                let sweep = ((b.y - c.y).atan2(b.x - c.x) - (a.y - c.y).atan2(a.x - c.x)).rem_euclid(std::f64::consts::TAU);
-                (a, b, r * r / 2.0 * (sweep - sweep.sin()))
+                let r = (a.x - c.x).det_hypot(a.y - c.y);
+                let sweep = ((b.y - c.y).det_atan2(b.x - c.x) - (a.y - c.y).det_atan2(a.x - c.x)).rem_euclid(std::f64::consts::TAU);
+                (a, b, r * r / 2.0 * (sweep - sweep.det_sin()))
             }
             _ => continue,
         };
@@ -680,7 +681,7 @@ fn an_aperture_macro_with_expressions_and_an_erasing_primitive() {
 fn a_circle_drawn_with_a_round_aperture_is_a_ring() {
     let l = layer("%ADD10C,0.2*%D10*X2000000Y0D02*G03*X2000000Y0I-2000000J0D01*");
     assert_eq!(l.loops.len(), 2, "{:?}", l.loops);
-    let want = std::f64::consts::PI * (2.1f64.powi(2) - 1.9f64.powi(2));
+    let want = std::f64::consts::PI * (2.1f64.det_powi(2) - 1.9f64.det_powi(2));
     assert!((covered(&l) - want).abs() < 1e-9, "{} vs {want}", covered(&l));
 }
 
@@ -702,10 +703,25 @@ fn polygon_macro(n: usize) -> String {
     let mut m = format!("%AMPOLY*4,1,{n}");
     for k in 0..=n {
         let t = std::f64::consts::TAU * (k % n) as f64 / n as f64;
-        m.push_str(&format!(",{:.6},{:.6}", t.cos(), t.sin()));
+        m.push_str(&format!(",{:.6},{:.6}", t.det_cos(), t.det_sin()));
     }
     m.push_str(",0*%");
     m
+}
+
+#[test]
+fn a_macro_outline_that_gives_fewer_points_than_it_claims_is_skipped() {
+    // A triangle claiming 10,000 points: building the 9,997 it leaves out took half a second per
+    // definition for 4,000 such primitives, whatever the file's size.
+    let l = layer("%AMT*4,1,10000,0,0,1,0,1,1,0*%%ADD10T*%D10*X0Y0D03*");
+    assert!(l.loops.is_empty(), "{:?}", l.loops);
+    assert!(l.warnings.iter().any(|w| w.contains("outline needs 10001 points and lists 3")), "{:?}", l.warnings);
+    // The same triangle listing all its points, with and without its rotation, is drawn.
+    for outline in ["4,1,3,0,0,1,0,1,1,0,0,0", "4,1,3,0,0,1,0,1,1,0,0"] {
+        let l = layer(&format!("%AMT*{outline}*%%ADD10T*%D10*X0Y0D03*"));
+        assert_eq!(l.loops.len(), 1, "{outline}: {:?}", l.warnings);
+        assert!((covered(&l) - 0.5).abs() < 1e-9, "{outline}: {}", covered(&l));
+    }
 }
 
 #[test]

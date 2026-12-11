@@ -204,10 +204,27 @@ fn should_try_next_go(status: u16, body: &Value) -> bool {
     false
 }
 
+/// Normalize a tool's top-level JSON schema so strict OpenAI-compatible,
+/// Anthropic/Messages, and Responses endpoints always see an object schema
+/// with a `"properties"` object (for example, when a parameterless plugin or
+/// app tool has `{"type": "object"}` without `"properties"`).
+fn normalize_tool_schema(schema: Option<&Value>) -> Value {
+    let Some(mut obj) = schema.and_then(Value::as_object).cloned() else {
+        return json!({"type": "object", "properties": {}});
+    };
+    if obj.get("type").is_none() {
+        obj.insert("type".to_string(), Value::String("object".to_string()));
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("object") && !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".to_string(), Value::Object(Map::new()));
+    }
+    Value::Object(obj)
+}
+
 /// The shared `(name, description, params)` of one OpenAI function tool, if it has one.
 fn go_fn_parts(t: &Value) -> Option<(&Value, &str, Value)> {
     let f = t.get("function")?;
-    let params = f.get("parameters").cloned().unwrap_or(json!({"type": "object"}));
+    let params = normalize_tool_schema(f.get("parameters"));
     Some((f.get("name")?, f.get("description").and_then(Value::as_str).unwrap_or(""), params))
 }
 
@@ -973,7 +990,7 @@ impl ApiBackend {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
-        std::thread::spawn(move || {
+        let conversation = crate::worker::spawn("agent conversation", move || {
             let mut w = Worker {
                 cfg,
                 mcp,
@@ -994,6 +1011,9 @@ impl ApiBackend {
             };
             w.run(cmd_rx);
         });
+        // No thread for the conversation (#26214): the start fails with the system's reason. The
+        // refused work is dropped with the MCP server it was given, which ends that server.
+        conversation.map_err(|e| e.to_string())?;
         Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
     }
 }
@@ -2867,7 +2887,7 @@ pub fn openai_tools(list: &Value) -> Vec<Value> {
                     if HIDDEN_TOOLS.contains(&name.as_str()) {
                         return None;
                     }
-                    let params = t.get("inputSchema").cloned().filter(Value::is_object).unwrap_or(json!({"type": "object", "properties": {}}));
+                    let params = normalize_tool_schema(t.get("inputSchema"));
                     Some(json!({"type": "function", "function": {
                         "name": name,
                         "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -2891,7 +2911,7 @@ pub fn anthropic_tools(list: &Value) -> Vec<Value> {
                     if HIDDEN_TOOLS.contains(&name.as_str()) {
                         return None;
                     }
-                    let schema = t.get("inputSchema").cloned().filter(Value::is_object).unwrap_or(json!({"type": "object", "properties": {}}));
+                    let schema = normalize_tool_schema(t.get("inputSchema"));
                     Some(json!({
                         "name": name,
                         "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -4663,6 +4683,17 @@ mod tests {
         assert!(seen.lock().unwrap().is_empty(), "no request was sent");
     }
 
+    /// #26214: an endpoint's conversation runs on a thread of its own. When the operating system
+    /// has none, connecting fails with that reason. Started with `std::thread::spawn`, it ended
+    /// the app.
+    #[test]
+    fn a_conversation_without_a_thread_does_not_start_and_says_why() {
+        let cfg = scripted_worker(Vec::new()).0.cfg;
+        let ctx = StartContext { cwd: std::env::temp_dir(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let started = crate::worker::refused(|| ApiBackend::start(cfg, ctx));
+        assert!(started.is_err_and(|e| e.contains("failed to spawn thread")));
+    }
+
     #[test]
     fn native_responses_replays_reasoning_and_tool_results_in_order() {
         let reasoning = json!({"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"});
@@ -4867,6 +4898,54 @@ mod tests {
         assert_eq!(t[0]["input_schema"]["properties"]["commands"]["type"], "array");
         assert_eq!(t[1]["input_schema"]["type"], "object");
         assert_eq!(tool_names(&list), ["batch", "measure"]);
+    }
+
+    #[test]
+    fn parameterless_object_tool_schemas_always_include_properties_in_all_shapes() {
+        let list = json!({"tools": [
+            {"name": "gridfinity.info", "description": "Parameterless plugin tool", "inputSchema": {"type": "object"}},
+            {"name": "strict.empty", "inputSchema": {"type": "object", "additionalProperties": false}},
+            {"name": "null.props", "inputSchema": {"type": "object", "properties": null}},
+            {"name": "missing.schema"},
+            {"name": "with.props", "inputSchema": {"type": "object", "properties": {"teeth": {"type": "integer"}}}},
+        ]});
+
+        let oai = openai_tools(&list);
+        assert_eq!(oai.len(), 5);
+        assert_eq!(oai[0]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[1]["function"]["parameters"], json!({"type": "object", "additionalProperties": false, "properties": {}}));
+        assert_eq!(oai[2]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[3]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[4]["function"]["parameters"]["properties"]["teeth"]["type"], "integer");
+
+        let ant = anthropic_tools(&list);
+        assert_eq!(ant.len(), 5);
+        assert_eq!(ant[0]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[1]["input_schema"], json!({"type": "object", "additionalProperties": false, "properties": {}}));
+        assert_eq!(ant[2]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[3]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[4]["input_schema"]["properties"]["teeth"]["type"], "integer");
+
+        // Go/Responses/Messages/Gemini converters must also fill `"properties": {}` when given
+        // OpenAI function tools whose `parameters` is `{"type": "object"}` or omitted.
+        let raw_fn_tools = vec![
+            json!({"type": "function", "function": {"name": "gridfinity__info", "description": "d", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "no__params"}}),
+        ];
+        let msg_tools = go_anthropic_tools(&raw_fn_tools);
+        assert_eq!(msg_tools.len(), 2);
+        assert_eq!(msg_tools[0]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(msg_tools[1]["input_schema"], json!({"type": "object", "properties": {}}));
+
+        let resp_tools = responses_tools(&raw_fn_tools);
+        assert_eq!(resp_tools.len(), 2);
+        assert_eq!(resp_tools[0]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(resp_tools[1]["parameters"], json!({"type": "object", "properties": {}}));
+
+        let gem_tools = go_gemini_tools(&raw_fn_tools);
+        assert_eq!(gem_tools.len(), 2);
+        assert_eq!(gem_tools[0]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(gem_tools[1]["parameters"], json!({"type": "object", "properties": {}}));
     }
 
     #[test]

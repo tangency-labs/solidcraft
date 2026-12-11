@@ -1588,3 +1588,260 @@ fn issue_22576_every_trimmed_wall_reports_its_profile_curve() {
         }
     }
 }
+
+/// A coaxial cylinder whose radius stays strictly off a multi-turn screw wall's profile certifies
+/// disjointness on the net's control grid without running general SSI starts,
+/// while an intersecting cylinder still produces the exact crossing helix with zero SSI starts.
+#[test]
+fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
+    use solidcore::surface::cone::Cone;
+
+    let mut k = Kernel::default();
+    let (p, turns) = (1.5, 3.0);
+    let tol = p * 1e-4;
+    let m = m10_groove(p);
+    let b = screw_sweep_with(
+        &mut k,
+        &m.curves(),
+        O,
+        Z,
+        p,
+        turns,
+        None,
+        tol,
+        Walls::Joined,
+    )
+    .unwrap();
+    let flanks = walls(&b);
+    assert_eq!(flanks.len(), 2, "expected two joined flank walls");
+    let wall = &flanks[0];
+    let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+
+    // Disjoint cylinders strictly inside (r = 2.0, 4.15) and strictly outside (r = 5.10, 8.0) the
+    // groove profile's radial span [4.188, 5.075] — including radii whose boxes overlap the NURBS
+    // control polygon's bulge/chord: both surface orders must certify empty with 0 SSI work.
+    for radius in [2.0, 4.15, 5.10, 8.0] {
+        let cyl = Surface::from(Cone::new_cylinder_bounded(
+            Vec3::new(0.0, 0.0, -2.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            radius,
+            0.0,
+            360.0,
+            10.0,
+            false,
+            false,
+            false,
+        ));
+        let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+
+        for (first, d1, second, d2) in [
+            (wall, &wall_dom, &cyl, &cyl_dom),
+            (&cyl, &cyl_dom, wall, &wall_dom),
+        ] {
+            k.work_counters.reset();
+            let (out, status) = first.global_surface_intersect_with_partial(
+                &k,
+                d1,
+                second,
+                d2,
+                [true, true],
+                None,
+                None,
+            );
+            assert!(status.is_ok(), "radius {radius}: {status:?}");
+            assert!(
+                out.curves_3d.is_empty(),
+                "radius {radius}: expected empty intersection, got {} curves",
+                out.curves_3d.len()
+            );
+            assert_eq!(
+                k.work_counters.ssi_starts_solved(),
+                0,
+                "radius {radius}: disjoint coaxial cylinder should not invoke general SSI"
+            );
+            assert_eq!(
+                k.work_counters.line_scratch_boxes(),
+                0,
+                "radius {radius}: disjoint coaxial cylinder should not walk SSI boxes"
+            );
+        }
+    }
+
+    // A cylinder just outside the profile's outer radius: farther than the intersection's
+    // tolerance (`zone_tol_3d`), so the profile does not cross or touch it, but closer than the
+    // tolerance plus the certificate's rounding margin, so the certificate declines and the general
+    // intersection runs (a certificate that always said "empty" would do no SSI work here).
+    let r_outer = 5.0 + 0.05 * p;
+    let gap = k.tolerances.zone_tol_3d + 1e-13;
+    let near = Surface::from(Cone::new_cylinder_bounded(
+        Vec3::new(0.0, 0.0, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        r_outer + gap,
+        0.0,
+        360.0,
+        10.0,
+        false,
+        false,
+        false,
+    ));
+    let near_dom = near.natural_uv_domain_with_nurb(&k).unwrap();
+    k.work_counters.reset();
+    let (_, status) = wall.global_surface_intersect_with_partial(
+        &k,
+        &wall_dom,
+        &near,
+        &near_dom,
+        [true, true],
+        None,
+        None,
+    );
+    assert!(status.is_ok(), "{status:?}");
+    let c = &k.work_counters;
+    let work = [
+        c.ssi_starts_solved(),
+        c.ssi_starts_skipped(),
+        c.ssi_leaf_pairs_apart(),
+        c.line_scratch_boxes(),
+    ];
+    assert!(
+        work.iter().sum::<u64>() > 0,
+        "a cylinder inside the certificate's margin must go the general way, work {work:?}"
+    );
+
+    // Crossing cylinder at r = 4.5 (strictly inside [4.0, 5.0]) still returns the exact helix.
+    let cross_cyl = Surface::from(Cone::new_cylinder_bounded(
+        Vec3::new(0.0, 0.0, -2.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        4.5,
+        0.0,
+        360.0,
+        10.0,
+        false,
+        false,
+        false,
+    ));
+    let cross_dom = cross_cyl.natural_uv_domain_with_nurb(&k).unwrap();
+    k.work_counters.reset();
+    let (out, status) = wall.global_surface_intersect_with_partial(
+        &k,
+        &wall_dom,
+        &cross_cyl,
+        &cross_dom,
+        [true, true],
+        None,
+        None,
+    );
+    assert!(status.is_ok(), "{status:?}");
+    // The profile lies in the xz-plane, so the wall starts and ends on the cylinder's seam (its
+    // x-axis); the seam cuts the three-turn helix once per turn, into three pieces that each run
+    // from the seam to the seam.
+    assert_eq!(
+        out.curves_3d.len(),
+        3,
+        "crossing cylinder at r=4.5: one helix piece per turn"
+    );
+    assert_eq!(k.work_counters.ssi_starts_solved(), 0);
+    for crv in &out.curves_3d {
+        let ivl = crv.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let end = crv.evaluate_point(&k, t).unwrap();
+            assert!(
+                end.y.abs() <= 1e-5 && end.x > 0.0,
+                "helix piece ends off the seam at {end:?}"
+            );
+        }
+        for i in 0..=8 {
+            let t = ivl.min() + ivl.length() * f64::from(i) / 8.0;
+            let pt = crv.evaluate_point(&k, t).unwrap();
+            let r = det::hypot(pt.x, pt.y);
+            assert!((r - 4.5).abs() <= 1e-5, "point radius {r} off 4.5");
+        }
+    }
+}
+
+/// A normal offset of an M20 thread and its lands has shallow cap intersections.
+/// A coarse cap–flank rail can miss the land's corner even when its fit passes
+/// the face tolerance, leaving the exact attempt to fall back to spline faces.
+#[test]
+fn an_inward_offset_keeps_the_exact_flanks_at_the_m20_caps() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::geom::tol::{brep_approx_tol_3d, SmallTopoType};
+    use solidcore::offset::offset_faces::OffsetFacesExecutive;
+    use solidcore::primitive::api_primitives::create_cylinder;
+    use solidcore::sweep::screw::verified_screw_definition;
+
+    let mut k = Kernel {
+        fixes: solidcore::kernel::UpstreamFixes::all(),
+        ..Kernel::default()
+    };
+    let axis_origin = Point3::new(-1.0, -64.0, 0.0);
+    let pitch = 2.5;
+    let crest = 10.0;
+    let root = crest - 5.0 * pitch * 3.0_f64.sqrt() / 16.0;
+    let outer = crest + pitch / 20.0;
+    let root_half_width = pitch / 8.0;
+    let outer_half_width = root_half_width + (outer - root) / 3.0_f64.sqrt();
+    let profile = [
+        (root, -pitch - root_half_width),
+        (outer, -pitch - outer_half_width),
+        (outer, -pitch + outer_half_width),
+        (root, -pitch + root_half_width),
+    ]
+    .map(|(radius, z)| axis_origin + Vec3::new(radius, 0.0, z));
+    let curves = profile
+        .iter()
+        .zip(profile.iter().cycle().skip(1))
+        .map(|(&a, &b)| Curve::from(create_line_segment(a, b).unwrap()))
+        .collect::<Vec<_>>();
+    let stock = create_cylinder(&mut k, axis_origin, crest, 20.0).unwrap();
+    let tolerance = brep_approx_tol_3d(&k, &stock, SmallTopoType::NormalSize);
+    let tool = screw_sweep_with(
+        &mut k,
+        &curves,
+        axis_origin,
+        Z,
+        pitch,
+        10.0,
+        None,
+        tolerance,
+        Walls::Joined,
+    )
+    .unwrap();
+    let mut body = boolean_difference(&mut k, stock, tool).unwrap();
+    let mut flanks = 0;
+    let mut selected = Vec::new();
+    for (id, face) in body.faces().iter() {
+        let surface = face.surface.as_ref().unwrap();
+        if surface.kept_sweep().is_some() {
+            flanks += 1;
+            selected.push(id);
+        } else if matches!(surface.kind_with_nurb(&k).unwrap(), SurfaceKind::Cone(c) if c.is_cylinder())
+        {
+            selected.push(id);
+        }
+    }
+    assert_eq!(flanks, 2);
+    assert!(selected.len() > flanks);
+
+    OffsetFacesExecutive::new()
+        .offset_faces(&mut k, &mut body, &selected, -0.1)
+        .unwrap();
+    let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+    assert!(check.lines().is_empty(), "{:?}", check.lines());
+    let moved = body
+        .faces()
+        .iter()
+        .filter(|(_, face)| {
+            let surface = face.surface.as_ref().unwrap();
+            surface
+                .kept_sweep()
+                .and_then(ProceduralSweep::normal_offset_source)
+                .is_some_and(|source| source.distance.abs() == 0.1)
+                && verified_screw_definition(&k, surface).unwrap().is_some()
+        })
+        .count();
+    assert_eq!(moved, flanks);
+}

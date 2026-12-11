@@ -234,16 +234,25 @@ jobs:
       - name: Build without the compiler cache if it could not be set up
         if: steps.sccache.outcome == 'failure'
         run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
+      # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
+      # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
+      # results were the same as the release build's, with 2 percent more instructions.
+      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
+        run: |
+          cargo build --profile profiling --locked -p solidcraft-cli
+          cargo build --locked -p xtask
       # The result-number check's base: what main recorded for the cases on its own rig run of the
       # main commit this change is merged onto (a pull request's merge HEAD~1, a merge group's base,
       # a batch's base). Nothing is built for it: each main run keeps its results.json (90 days). If
       # main has no finished run of that commit (a newer push cancelled it, or it is still running), a
       # main run counts when nothing that makes main run the rig (this workflow's push paths) changed
       # between its commit and the base, so its results are what the base's would be. Failing that,
-      # main's last finished run before the base is compared in report-only mode (the shards get
-      # KERNEL_PERF_GATE=older): kernel code changed on main since, so a finding may be main's own and
-      # is shown, not failed. Without any run, the check is left out with a warning; the change is
-      # never failed or slowed down for it.
+      # main's last finished run before the base is compared (the shards get KERNEL_PERF_GATE=older,
+      # which only adds a note): main's changes since passed this check in the merge queue, so a
+      # finding is the change's, and failing it here keeps it out of the queue, where it would fail
+      # a whole batch. This runs after the build, so main's run of the base, if it was still running
+      # when this run started, has had the build's time to finish. Without any run, the check is left
+      # out with a warning; the change is never failed or slowed down for it.
       - name: Fetch main's recorded results, for the result-number check
         id: base_results
         if: needs.plan.outputs.shards != '[]' && (github.event_name == 'pull_request' || github.event_name == 'merge_group' || inputs.batch_base != '')
@@ -301,7 +310,7 @@ jobs:
           rm -rf "$out/download"
           compgen -G "$out/results/*" > /dev/null || warn "main's run $id kept no results."
           if [ -f "$out/OLDER" ]; then
-            echo "::notice::Result-number check, report only: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since, so what it finds is shown and does not fail this change."
+            echo "::notice::Result-number check against an older run: main's last finished rig run before $BASE_SHA is run $id (commit $sha), and kernel code changed on main since; main's changes passed this check in the merge queue, so what it finds fails this change as it would fail the merge queue."
           else
             echo "::notice::Result-number check: comparing with main's recorded run $id (commit $sha) for main at $BASE_SHA."
           fi
@@ -311,13 +320,6 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/bin/base"
           echo "::warning::The result-number check is left out of this run: main's recorded results could not be fetched (see the step above). The cases still run and are graded as usual."
-      # The profiling profile is the release profile without LTO: the same opt-level 3 code, and
-      # the thin-LTO link alone took about 11 minutes and 10.8 GB (#25070). On all 1044 cases the
-      # results were the same as the release build's, with 2 percent more instructions.
-      - name: "Build the CLI (profiling: release without LTO) and the rig's runner"
-        run: |
-          cargo build --profile profiling --locked -p solidcraft-cli
-          cargo build --locked -p xtask
       # A tar keeps the executable bits, which an artifact drops. xtask finds the repository from
       # the path it was built in (CARGO_MANIFEST_DIR), which is the same checkout path in every
       # job of this workflow.
@@ -395,7 +397,7 @@ jobs:
             perf=()
             if [ -f "target/base/results/$area/results.json" ]; then
               perf=(--base-results "target/base/results/$area/results.json" --versions-only)
-              # An older main run (kernel code changed since): report only, unless already warn.
+              # An older main run (kernel code changed since): it still fails, with a note saying so.
               if [ -f target/base/OLDER ] && [ "${KERNEL_PERF_GATE:-}" != warn ]; then export KERNEL_PERF_GATE=older; fi
             fi
             if [ "$area" = ladder ]; then

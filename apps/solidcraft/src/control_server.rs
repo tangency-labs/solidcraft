@@ -301,6 +301,7 @@ mod tests {
     /// listed until the app answers it, and an idle app lists nothing.
     #[test]
     fn every_connection_sees_what_the_app_is_running() {
+        solidcraft_engine_app::install();
         let token = "0123456789abcdef0123456789abcdef";
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -406,6 +407,7 @@ mod tests {
     /// writes a file (an export, #1989); a change is, by name.
     #[test]
     fn timeout_text_tells_reads_from_changes() {
+        solidcraft_engine_app::install();
         let says =
             |method: &str, p: Value| server::timeout_message(&control_pending::describe(method, &p), control_pending::effect(method, &p), "design");
         let read = says("ui.inspect", json!({}));

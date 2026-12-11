@@ -86,7 +86,10 @@ pub(crate) fn edit(app: &mut SolveApp, note: u64) {
 fn point_of(app: &SolveApp, sel: &Sel) -> Option<[f64; 3]> {
     let p = match sel {
         Sel::Face { point, .. } | Sel::Edge { point, .. } | Sel::Vertex { point, .. } => *point,
-        Sel::ConstructionPoint { name } => app
+        Sel::ConstructionPoint { feature: Some(id), .. } => {
+            solidcraft_engine::view::construction_points(&app.session).into_iter().find(|(f, ..)| f == id).map(|(_, _, p)| p)?
+        }
+        Sel::ConstructionPoint { name, .. } => app
             .session
             .origin_point(name)
             .or_else(|| solidcraft_engine::view::construction_points(&app.session).into_iter().find(|(_, n, _)| n == name).map(|(_, _, p)| p))?,
