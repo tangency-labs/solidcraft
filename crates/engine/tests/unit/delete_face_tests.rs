@@ -207,6 +207,33 @@ fn deleting_a_blind_holes_wall_from_the_selection_takes_its_floor() {
     assert_eq!(r["warnings"], json!(["Delete Face: also removed 1 face (the face closed in by the pick)"]), "{r}");
 }
 
+/// A 10 mm box whose top a STEP file holds as two triangles on one plane, as exporters that
+/// triangulate faces write it: a pick on one triangle takes the other too (the rest of its
+/// surface), and the whole top cannot close between parallel sides. The refusal names the triangle
+/// the pick took, so the plane beside the picked one is seen to go with it.
+#[test]
+fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
+    let path = std::env::temp_dir().join(format!("solidcraft-delete-face-triangles-{}.step", std::process::id()));
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    run(&mut s, "solid.split_face", json!({"faces": [[7, 3, 10]], "plane": {"origin": [5, 5, 0], "normal": [1, -1, 0]}}));
+    run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "bodies": ["B"]}));
+    let mut s = crate::session();
+    run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(faces(&s, "B"), 7, "the top is two faces");
+    let at = |s: &Session, p: [f64; 3]| {
+        s.model.state().body("B").and_then(|b| solidcraft_doc::appearance::face_index_at(b, cad_values::Vec3::new(p[0], p[1], p[2])))
+    };
+    let (picked, other) = (at(&s, [7.0, 3.0, 10.0]).unwrap(), at(&s, [3.0, 7.0, 10.0]).unwrap());
+    assert_ne!(picked, other);
+    let n = s.doc.features.len();
+    let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B"})).unwrap_err().to_string();
+    assert!(e.contains("cannot close: no neighbouring plane extends across it"), "{e}");
+    assert!(e.ends_with(&format!("(the pick also takes face {other}, which continues a picked face on its surface)")), "{e}");
+    assert_eq!(s.doc.features.len(), n);
+}
+
 /// A pick that heals on its own deletes nothing more and says nothing of it.
 #[test]
 fn a_pick_that_heals_alone_adds_no_faces() {
