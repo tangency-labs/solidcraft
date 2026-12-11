@@ -307,6 +307,85 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// The rule a sheet metal feature names; `None` inside: the design's own default.
+fn sheet_rule_pick(kind: &FeatureKind) -> Option<&Option<String>> {
+    match kind {
+        FeatureKind::SheetBase { rule, .. }
+        | FeatureKind::SheetContour { rule, .. }
+        | FeatureKind::SheetConvert { rule, .. }
+        | FeatureKind::SheetSurfaceConvert { rule, .. }
+        | FeatureKind::SheetRecognize { rule, .. } => Some(rule),
+        _ => None,
+    }
+}
+
+/// Another design's sheet metal features keep their rule: where this design would give them a
+/// different one, the source's rule comes along and the copied feature names it. This design's
+/// rules and default stay as they are.
+fn bring_sheet_rules(
+    scratch: &mut Session,
+    source: &Document,
+    feats: &[Feature],
+    features: &BTreeMap<u64, u64>,
+    parameters: &BTreeMap<String, String>,
+) -> Result<()> {
+    for old in feats {
+        let Some(pick) = sheet_rule_pick(&old.kind) else { continue };
+        let mut rule = source.sheet_rule(pick.as_deref());
+        for (field, expr) in rule.fields_mut() {
+            let mut map = parameters.clone();
+            if field != "thickness" {
+                // Outside the thickness itself, `Thickness` is the rule's own.
+                map.remove("Thickness");
+            }
+            *expr = solidcraft_doc::clone_expression(expr, &map);
+        }
+        if scratch.doc.sheet_rule(pick.as_deref()) == rule {
+            continue;
+        }
+        // `name (2)` as `copy_name` spells it: no space after a name ending in `)`.
+        let numbered = format!("{}{}(", rule.name, if rule.name.ends_with(')') { "" } else { " " });
+        let is_numbered = |name: &str| {
+            name.strip_prefix(&numbered)
+                .and_then(|rest| rest.strip_suffix(')'))
+                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+        };
+        let same = scratch.doc.sheet.rules.iter().find(|r| {
+            let mut renamed = (*r).clone();
+            renamed.name.clone_from(&rule.name);
+            (r.name == rule.name || is_numbered(&r.name)) && renamed == rule
+        });
+        let name = match same {
+            Some(same) => same.name.clone(),
+            None => {
+                let doc = scratch.doc_mut();
+                // The first rule is the default of a design with no active one: keep it so.
+                if doc.sheet.rules.is_empty() {
+                    doc.sheet.rules.push(solidcraft_doc::sheet::SheetRule::steel());
+                }
+                if doc.sheet.rules.iter().any(|r| r.name == rule.name) {
+                    rule.name = solidcraft_doc::copy_name(&rule.name, |name| doc.sheet.rules.iter().any(|r| r.name == name));
+                }
+                let name = rule.name.clone();
+                doc.sheet.rules.push(rule);
+                name
+            }
+        };
+        let id = features.get(&old.id).copied().ok_or_else(|| bad(CMD, "missing feature mapping"))?;
+        if let Some(
+            FeatureKind::SheetBase { rule, .. }
+            | FeatureKind::SheetContour { rule, .. }
+            | FeatureKind::SheetConvert { rule, .. }
+            | FeatureKind::SheetSurfaceConvert { rule, .. }
+            | FeatureKind::SheetRecognize { rule, .. },
+        ) = scratch.doc_mut().feature_mut(id).map(|f| &mut f.kind)
+        {
+            *rule = Some(name);
+        }
+    }
+    Ok(())
+}
+
 /// An independent copy of `component` (and what it holds), from the session's own design, into
 /// `parent`.
 pub(super) fn paste(
@@ -879,6 +958,9 @@ fn build_to(
             }
         }
     }
+    if origin.other_design {
+        bring_sheet_rules(&mut scratch, source, &feats, &features, &parameters)?;
+    }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.
         if into == Some(*new) {
@@ -1422,6 +1504,11 @@ fn copy_user_parameters(scratch: &mut Session, source: &Document, feats: &[Featu
             .flatten(),
     );
     pending.extend(parameters.keys().filter_map(|old| source.params.iter().find(|p| p.model && p.name == *old)).map(|p| p.expr.clone()));
+    // The parameters read by the sheet metal rules that come along.
+    for pick in feats.iter().filter_map(|f| sheet_rule_pick(&f.kind)) {
+        let rule = source.sheet_rule(pick.as_deref());
+        pending.extend(rule.fields().into_iter().flat_map(|(field, e, _)| solidcraft_doc::sheet::rule_references(field, e)));
+    }
     let mut used: BTreeSet<&str> = BTreeSet::new();
     let mut work = 0usize;
     while let Some(expr) = pending.pop() {
