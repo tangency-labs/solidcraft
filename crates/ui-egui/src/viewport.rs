@@ -12148,9 +12148,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 } else if let Some((hit, Some(sel))) = cand {
                     // Ctrl+click on a point of Frame Member's path takes out its last occurrence.
-                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, add && allow_toggle) {
+                    if !(held_mods.primary && crate::dialogs_frame::take_out(app, &sel)) && !mark_picked_row(app, &sel, key_add && key_toggle) {
                         // Ctrl/Shift+click: one more face for Thread, as a box with the add key.
-                        if add
+                        if key_add
                             && app.applying.is_none()
                             && let Some(d) = app.dialog.as_mut()
                         {
@@ -12158,7 +12158,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                         }
                         dialog_pick(app, &hit, sel);
                     }
-                } else if body_row_click(app, add && allow_toggle) {
+                } else if body_row_click(app, key_add && key_toggle) {
                     // A member or plate with a row in the list: the row is marked, or taken out.
                 } else if let Some(mut dialog) = app.dialog.take() {
                     // A pick field clicked into says what it is for when the click is not one (#10428).

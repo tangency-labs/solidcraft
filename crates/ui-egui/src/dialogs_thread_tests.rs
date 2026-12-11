@@ -727,6 +727,26 @@ fn a_face_added_from_select_other_joins_the_threads_faces() {
     crate::dialogs::cancel(&mut h.app);
 }
 
+/// Add mode is for the model's selection: with it on, a plain click in the view and a plain pick
+/// from the Select Other list still replace Thread's one face, and do not turn the input into a
+/// multi-face one (review of #29725). Before, both took Add mode's add and kept First beside the
+/// new face.
+#[test]
+fn in_add_mode_a_plain_pick_still_replaces_the_threads_one_face() {
+    let mut h = three_shafts_thread();
+    h.app.preferences.selection_click_adds = true;
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false), "a plain click in the view");
+    h.step(&json!({"hold": {"world": [60.0, -4.0, 5.0]}})).unwrap();
+    let rows = crate::select_other::describe(&h.app)["rows"].clone();
+    let row =
+        rows.as_array().unwrap().iter().position(|r| r["sel"]["type"] == "face" && r["sel"]["body"] == "Third").unwrap_or_else(|| panic!("{rows}"));
+    crate::select_other::choose(&mut h.app, row, false, false).unwrap();
+    assert_eq!(thread_faces(&h), (names(&["Third"]), false), "a plain pick from Select Other");
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Third", "First"]), true), "Ctrl still adds");
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// A Ø150 shaft, past ISO metric coarse's last size, takes the size the thread service fits to it
 /// automatically, as any face does: ISO 261's 150 mm size at its coarsest pitch, 8 mm (ISO 261
 /// lists 8, 6, 4, 3 and 2 mm at 150 mm), M150x8. The next face's automatic size replaces it, while
