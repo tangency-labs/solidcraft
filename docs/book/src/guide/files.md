@@ -208,6 +208,13 @@ with a `slicer`, which sends without a dialog. They can start only the slicers i
 list and programs you added under **Custom…**; any other program path is refused, and an AI agent's
 request to save a mesh or send it to a slicer asks first and names the slicer.
 
+**The Linux Flatpak can't open slicers installed on your computer.** It runs in a sandbox, and a
+program added with **Custom…** is started inside that sandbox too. An AppImage slicer doesn't open
+there, because the sandbox has no FUSE, even though SolidCraft says the file was sent
+([#30786](https://github.com/tangency-labs/solidcraft/issues/30786)). Save the file with
+**File → Export 3MF…** instead, and open it from your slicer. Export 3MF saves each body as it
+lies, not turned onto its print face (below), so orient those bodies in the slicer.
+
 A body can have a **print face**: the flat face it should lie on in the slicer. Select the face
 and press **Ctrl+B** (or **Print Face** in the face's right-click menu); press it again to clear
 it. The Send to Slicer window shows the print face of each body being sent in its **Print
