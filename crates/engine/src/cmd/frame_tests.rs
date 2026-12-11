@@ -11133,6 +11133,7 @@ fn joint_plate_rules_round_trip_into_the_command() {
         holes: HoleMaking::Drilled,
         exposed: true,
         steel: joint_rules::SteelGrade::S355,
+        edge_cut: joint_rules::EdgeCut::Sheared,
     };
     assert_eq!(**rules, want);
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
@@ -11365,6 +11366,12 @@ fn joint_plate_rules_refuse_hostile_values() {
         ("`extra`", with(&|p| p["rules"]["extra"] = json!(1))),
         ("`hole_diameter`", with(&|p| p["hole_diameter"] = json!("22 mm"))),
         ("`edge_distance` is required with `rules.preset` custom", with(&|p| p["rules"]["preset"] = json!("custom"))),
+        // Under AISC: a 5000-character bolt, shown cut short, and a grade no set has.
+        (
+            "unknown bolt `nnnnnnnnnnnnnnnnnnnn` in `rules.bolt`: the AISC rule set takes",
+            with(&|p| p["rules"] = json!({"set": "aisc", "bolt": "n".repeat(5000)})),
+        ),
+        ("`a999`", with(&|p| p["rules"] = json!({"set": "aisc", "bolt": "M20", "bolt_grade": "a999"}))),
     ];
     for (name, p) in cases {
         let (before, steps) = (s.doc.to_json(), s.undo.len());
@@ -11382,6 +11389,112 @@ fn joint_plate_rules_refuse_hostile_values() {
         }
     });
     run(&mut s, "frame.joint_plate", p);
+}
+
+/// AISC and AS through the command, each building on the K joint: a 3/4 in plate at AISC's
+/// Minimum takes Table J3.3's 13/16 in hole (20.6375 mm), Table J3.4's 1 in edge and end and
+/// 2⅔ d = 50.8 mm spacings; an AS M20 plate with machine-cut edges takes d + 2 = 22 mm and
+/// Typical's 1.5 d edge and end (30 → 40) and 2.5 d spacings (50 → 65). Grade and steel left out
+/// are the set's (ruling 13). A company set on an AISC base listing only 3/4 in makes a 3/4 in
+/// plate and refuses M20, naming its list.
+#[test]
+fn joint_plate_takes_aisc_and_as() {
+    use solidcraft_doc::joint_rules::{BoltGrade, EdgeCut, Set, SteelGrade};
+    let cases = [
+        (
+            json!({"set": "aisc", "bolt": "3/4 in", "preset": "minimum"}),
+            ["20.6375 mm", "25.4 mm", "50.8 mm", "50.8 mm", "25.4 mm"],
+            (Set::Aisc, BoltGrade::A325, SteelGrade::A500C, EdgeCut::Sheared),
+        ),
+        (
+            json!({"set": "as", "bolt": "M20", "edge_cut": "machine"}),
+            ["22 mm", "40 mm", "65 mm", "65 mm", "40 mm"],
+            (Set::As, BoltGrade::G8_8S, SteelGrade::C350L0, EdgeCut::Machine),
+        ),
+    ];
+    for (rules, want, (set, grade, steel, cut)) in cases {
+        let (mut s, members) = joint_plate_k("SHS 100x100x5");
+        let mut p = joint_plate_args(&s, &members);
+        p["lines"] = json!("one");
+        p["rules"] = rules;
+        let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+        assert_eq!(joint_plate_bodies(&s, id).len(), 1, "{set:?}");
+        let Some(solidcraft_doc::FeatureKind::FrameJointPlate {
+            hole_diameter, edge_distance, pitch, gauge, end_clearance, rules: Some(rules), ..
+        }) = s.doc.feature(id).map(|f| &f.kind)
+        else {
+            panic!("a joint plate with rules")
+        };
+        let lengths = [hole_diameter, edge_distance, pitch, gauge, end_clearance].map(|e| e.as_ref());
+        assert_eq!(lengths, want, "{set:?}");
+        assert_eq!((rules.snapshot.set, rules.bolt_grade, rules.steel, rules.edge_cut), (set, grade, steel, cut));
+    }
+    let company = |bolt: &str| {
+        let (s, members) = joint_plate_k("SHS 100x100x5");
+        let mut p = joint_plate_args(&s, &members);
+        p["lines"] = json!("one");
+        let shop =
+            json!({"name": "Shop", "base": "aisc", "edge_factor": 1, "pitch_factor": 1, "bolts": ["3/4 in"], "thicknesses": [], "punching": true});
+        p["rules"] = json!({"set": "aisc", "bolt": bolt, "company": shop});
+        (s, p)
+    };
+    let (mut s, p) = company("3/4 in");
+    let id = run(&mut s, "frame.joint_plate", p)["feature"].as_u64().unwrap();
+    assert_eq!(joint_plate_bodies(&s, id).len(), 1);
+    let (mut s, p) = company("M20");
+    let e = s.execute("frame.joint_plate", &p).unwrap_err().to_string();
+    assert!(e.contains("bolt M20 isn't one of Shop's bolt sizes (3/4 in); pick one of them"), "{e}");
+}
+
+/// A grade, steel or bolt from another set, an inch setscrew (ruling 11), a company bolt its base
+/// doesn't take and an edge cutting that isn't one are refused by name, by the command and by its
+/// check of the same parameters, and change nothing.
+#[test]
+fn joint_plate_rules_refuse_values_from_another_set() {
+    let (mut s, members) = joint_plate_k("SHS 100x100x5");
+    let mut good = joint_plate_args(&s, &members);
+    good["lines"] = json!("one");
+    let with = |rules: Value, setscrew: bool| {
+        let mut p = good.clone();
+        p["rules"] = rules;
+        if setscrew {
+            p["fixing"] = json!("setscrew");
+        }
+        p
+    };
+    let shop = json!({"name": "Shop", "base": "aisc", "edge_factor": 1, "pitch_factor": 1, "bolts": ["M14"], "thicknesses": [], "punching": true});
+    let inch_shop =
+        json!({"name": "Inch Shop", "base": "aisc", "edge_factor": 1, "pitch_factor": 1, "bolts": ["3/4 in"], "thicknesses": [], "punching": true});
+    let cases = [
+        (
+            "`rules.bolt_grade` 8.8 belongs to the Eurocode rule set, not AISC: one of a307, a325, a490",
+            with(json!({"set": "aisc", "bolt": "M20", "bolt_grade": "8.8"}), false),
+        ),
+        (
+            "`rules.steel` a847 belongs to the AISC rule set, not AS: one of c250l0, c350l0, c450l0",
+            with(json!({"set": "as", "bolt": "M20", "steel": "a847"}), false),
+        ),
+        ("unknown bolt `M14` in `rules.bolt`: the AISC rule set takes M12, M16, M20", with(json!({"set": "aisc", "bolt": "M14"}), false)),
+        ("unknown bolt `3/4 in` in `rules.bolt`: the Eurocode rule set takes M12, M14", with(json!({"set": "eurocode", "bolt": "3/4 in"}), false)),
+        (
+            "`rules.bolt` 3/4 in: a setscrew takes a metric bolt: one of M12, M16, M20, M22, M24, M27, M30, M36",
+            with(json!({"set": "aisc", "bolt": "3/4 in"}), true),
+        ),
+        (
+            "`rules.bolt` 3/4 in: a setscrew takes a metric bolt, and company set Inch Shop allows none",
+            with(json!({"set": "aisc", "bolt": "3/4 in", "company": inch_shop}), true),
+        ),
+        (r#"1-1/2 in, not \"M14\""#, with(json!({"set": "aisc", "bolt": "M20", "company": shop}), false)),
+        ("`lasered`", with(json!({"set": "as", "bolt": "M20", "edge_cut": "lasered"}), false)),
+    ];
+    for (name, p) in cases {
+        let (before, steps) = (s.doc.to_json(), s.undo.len());
+        for (command, params) in [("frame.joint_plate", p.clone()), ("frame.joint_plate.check", json!({ "params": p }))] {
+            let r = s.execute(command, &params);
+            assert!(matches!(&r, Err(crate::EngineError::BadParams { .. })) && format!("{r:?}").contains(name), "{command} {name}: {r:?}");
+            assert_eq!((s.doc.to_json(), s.undo.len()), (before.clone(), steps), "{command} {name}");
+        }
+    }
 }
 
 /// The K joint's plate with one hole line, `fixing`, and `extra`'s keys set over it.
@@ -11567,12 +11680,14 @@ fn stored_weld(s: &Session, id: u64) -> (solidcraft_doc::joint_plate::Weld, soli
 /// What a joint plate's stored weld and hole chamfer work out to with the design's values.
 fn weld_sizes(s: &Session, id: u64) -> solidcraft_doc::joint_plate::WeldSizes {
     let (weld, chamfer) = stored_weld(s, id);
-    weld.sizes(&s.doc.evaluation_values(), &chamfer).unwrap()
+    // The leg's default only reads the set: the plates read here have a leg or no rule set.
+    weld.sizes(&s.doc.evaluation_values(), &chamfer, solidcraft_doc::joint_rules::Set::None).unwrap()
 }
 
 /// Every weld key set is stored as typed and works out in mm and radians (a leg kept with a
 /// bevel, which doesn't use it), through a reopen and an edit with the same parameters; a leg
-/// left out stays out, following min(6 mm, t); a bare-number angle is degrees.
+/// left out stays out, following the set's default
+/// ([`default_leg`](solidcraft_doc::joint_plate::default_leg)); a bare-number angle is degrees.
 #[test]
 fn joint_plate_weld_round_trips() {
     use solidcraft_doc::joint_plate::{Finish, Overhang, Prep, Process, Weld, WeldSizes};
@@ -11602,6 +11717,7 @@ fn joint_plate_weld_round_trips() {
         overhang: Overhang::None,
         process: Process::Smaw,
         finish: Finish::Galvanized,
+        set: solidcraft_doc::joint_rules::Set::None,
     };
     let got = weld_sizes(&s, id);
     assert!(rel(got.angle, want.angle) < 1e-12, "{got:?}");

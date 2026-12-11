@@ -5,7 +5,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use solidcraft_doc::joint_plate::{Finish, Fixing, Overhang, Prep, Process};
-use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set, SteelGrade};
+use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeCut, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set, SteelGrade};
 
 /// A member meeting at a joint.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -129,10 +129,10 @@ pub struct JointPlateRules {
     #[serde(default)]
     #[schemars(schema_with = "preset_schema")]
     pub preset: Option<Preset>,
-    /// M12…M36; required with a rule set.
+    /// One of the set's bolts (M12…M36; AISC also 1/2 in…1-1/2 in); required with a rule set.
     #[serde(default)]
     pub bolt: Option<String>,
-    /// Default 8.8.
+    /// One of the set's grades. Default the set's: 8.8 (Eurocode), a325 (AISC), 8.8/s (AS).
     #[serde(default)]
     #[schemars(schema_with = "bolt_grade_schema")]
     pub bolt_grade: Option<BoltGrade>,
@@ -151,10 +151,16 @@ pub struct JointPlateRules {
     /// Default true.
     #[serde(default)]
     pub exposed: Option<bool>,
-    /// The members' steel. Default s355.
+    /// The members' steel, one of the set's. Default the set's: s355 (Eurocode), a500c (AISC),
+    /// c350l0 (AS).
     #[serde(default)]
     #[schemars(schema_with = "steel_schema")]
     pub steel: Option<SteelGrade>,
+    /// How the plate's edges are cut, which sets AS 4100 9.5.2's least edge distance (kept, with
+    /// no effect, under the other sets). Default sheared.
+    #[serde(default)]
+    #[schemars(schema_with = "edge_cut_schema")]
+    pub edge_cut: Option<EdgeCut>,
     /// A company set made from `set`, only stricter, in full: the engine never reads preferences.
     #[serde(default)]
     #[schemars(schema_with = "company_schema")]
@@ -170,7 +176,8 @@ pub struct JointPlateWeld {
     #[serde(default)]
     #[schemars(schema_with = "prep_schema")]
     pub prep: Option<Prep>,
-    /// The fillet's leg, with `square`: 2 mm to the plate's thickness t. Default min(6 mm, t).
+    /// The fillet's leg, with `square`: 2 mm to the plate's thickness t. Default the set's default:
+    /// min(6 mm, t), under AISC min(6 mm, J2.2b's t − 2 mm from 6 mm).
     #[serde(default)]
     pub leg: Option<LengthExpr>,
     /// The bevel's angle from the plate's normal: over 0° to 70°. Default 45°.
@@ -209,7 +216,7 @@ fn finish_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["paint", "galvanized", null]})
 }
 fn set_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"enum": ["none", "eurocode"]})
+    json_schema!({"enum": ["none", "eurocode", "aisc", "as"]})
 }
 fn mode_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["enforce", "warn", null]})
@@ -218,7 +225,7 @@ fn preset_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["minimum", "typical", "custom", null]})
 }
 fn bolt_grade_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"enum": ["4.6", "5.6", "8.8", "10.9", null]})
+    json_schema!({"enum": ["4.6", "5.6", "8.8", "10.9", "a307", "a325", "a490", "4.6/s", "8.8/s", "8.8/tb", "8.8/tf", null]})
 }
 fn exc_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["exc1", "exc2", "exc3", "exc4", null]})
@@ -233,21 +240,24 @@ fn fixing_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["bolt", "rivet", "setscrew", "plug_weld"]})
 }
 fn steel_schema(_: &mut SchemaGenerator) -> Schema {
-    json_schema!({"enum": ["s235", "s275", "s355", "s420", "s460", null]})
+    json_schema!({"enum": ["s235", "s275", "s355", "s420", "s460", "a500c", "a1085", "a847", "c250l0", "c350l0", "c450l0", null]})
+}
+fn edge_cut_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["sheared", "machine", "rolled", null]})
 }
 fn confidence_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"enum": ["checked", "unconfirmed", null]})
 }
 fn company_schema(_: &mut SchemaGenerator) -> Schema {
     let factor = json!({"type": "number", "minimum": 1, "maximum": 5});
-    let bolts: Vec<&str> = joint_rules::BOLTS.iter().map(|(n, _)| *n).collect();
+    let bolts = joint_rules::bolt_names();
     json_schema!({"anyOf": [{
         "type": "object",
         "additionalProperties": false,
         "required": ["name", "base", "edge_factor", "pitch_factor", "bolts", "thicknesses", "punching"],
         "properties": {
             "name": {"type": "string", "minLength": 1, "maxLength": joint_rules::MAX_NAME_CHARS},
-            "base": {"enum": ["eurocode"]},
+            "base": {"enum": ["eurocode", "aisc", "as"]},
             "edge_factor": factor,
             "pitch_factor": factor,
             "bolts": {"type": "array", "uniqueItems": true, "items": {"enum": bolts}},

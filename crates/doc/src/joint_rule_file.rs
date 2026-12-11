@@ -143,8 +143,8 @@ mod tests {
         }
     }
 
-    /// Two sets written and read back are equal; the file carries the format, version and each
-    /// set's base edition.
+    /// Sets of each base written and read back are equal; the file carries the format, version and
+    /// each set's base edition.
     #[test]
     fn joint_rule_file_round_trips() {
         let sets = vec![
@@ -158,12 +158,16 @@ mod tests {
                 punching: true,
                 ..acme()
             },
+            Company { name: "Gamma".into(), base: Set::Aisc, bolts: vec!["3/4 in".into(), "M20".into()], ..acme() },
+            Company { name: "Delta".into(), base: Set::As, bolts: vec!["M14".into()], ..acme() },
         ];
         let text = write_file(&sets);
         let json: Value = serde_json::from_str(&text).expect("JSON");
         assert_eq!(json["format"], FORMAT);
         assert_eq!(json["version"], 1);
         assert_eq!(json["sets"][1]["edition"], "EN 1993-1-8:2005 + EN 1090-2:2018");
+        assert_eq!((&json["sets"][2]["base"], &json["sets"][2]["edition"]), (&"aisc".into(), &"AISC 360-22 + AWS D1.1:2025".into()));
+        assert_eq!((&json["sets"][3]["base"], &json["sets"][3]["edition"]), (&"as".into(), &"AS 4100:2020 + AS/NZS 5131".into()));
         assert_eq!(read_file(text.as_bytes()), Ok(sets));
         // Version left out means 1; the edition is optional and ignored; a byte order mark is skipped.
         let bare = r#"{"format": "solidcraft-joint-rules", "sets": [{"name": "Acme", "base": "eurocode", "edge_factor": 1.1, "pitch_factor": 1.25, "bolts": ["M16", "M20"], "thicknesses": [8, 10, 12.5], "punching": false, "edition": "EN 1993-1-8:1992"}]}"#;
@@ -192,6 +196,16 @@ mod tests {
             (file(vec![set("edge_factor", Value::Null)]), format!("{acme1}edge_factor")),
             (file(vec![set("bolts", serde_json::json!(["M99"]))]), format!("{acme1}bolts")),
             (file(vec![set("base", "none".into())]), format!("{acme1}base")),
+            // An AISC set takes Table J3.3M's bolts, which don't include M14; Eurocode takes no inch bolt.
+            (
+                file(vec![{
+                    let mut s = set("base", "aisc".into());
+                    s["bolts"] = serde_json::json!(["M16", "M14"]);
+                    s
+                }]),
+                format!("{acme1}bolts"),
+            ),
+            (file(vec![set("bolts", serde_json::json!(["7/8 in"]))]), format!("{acme1}bolts")),
             (file(vec![set("bogus", 1.into())]), format!("{acme1}unknown field \"bogus\"")),
             (file(vec![set("edition", "A\u{1}".into())]), format!("{acme1}edition")),
             (file(vec![set("thicknesses", serde_json::json!([8, 8]))]), format!("{acme1}thicknesses")),

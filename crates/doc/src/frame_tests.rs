@@ -3094,3 +3094,370 @@ fn none_checks_only_geometry() {
     let bevel = weld_checks_of(serde_json::json!({"weld": {"prep": "bevel_top", "angle": "0.3 rad"}}));
     assert!(bevel.iter().all(|c| c.clause.is_none()), "{bevel:?}");
 }
+
+/// Built-in set `set` in `mode` with bolt `bolt`, the set's own default grade and steel, for the
+/// K joint.
+fn set_rules(set: crate::joint_rules::Set, mode: &str, bolt: &str) -> serde_json::Value {
+    use crate::joint_rules::{BoltGrade, SteelGrade, snapshot};
+    serde_json::json!({"snapshot": snapshot(set).unwrap(), "mode": mode, "preset": "custom", "bolt": bolt,
+        "bolt_grade": BoltGrade::default_for(set), "exc": "exc2", "edge_grade": "p1", "holes": "drilled", "exposed": true,
+        "steel": SteelGrade::default_for(set)})
+}
+
+/// The K joint (plate 10 on SHS 100×100×5) with one hole line of `bolt` under `set` in `mode`:
+/// its normal hole, edge 35, pitch `pitch`, end clearance 35, set-back 20 (the fillet's toe on
+/// the flat).
+fn set_k_joint(set: crate::joint_rules::Set, mode: &str, bolt: &str, pitch: &str) -> serde_json::Value {
+    let hole = crate::joint_rules::snapshot(set).unwrap().hole(bolt).unwrap();
+    serde_json::json!({"lines": "one", "hole_diameter": crate::frame::short(hole), "edge_distance": "35", "pitch": pitch,
+        "end_clearance": "35", "setback": "20", "rules": set_rules(set, mode, bolt)})
+}
+
+/// Review Focus 1: an AISC plate at the Minimum preset (two lines, Enforce) passes its own checks
+/// for M20 (Table J3.4M's 26 mm edge, 2⅔ d = 53.4 mm pitch and gauge) and for 3/4 in (Table J3.4's
+/// 1 in edge, the 13/16 in hole): every check is met or an Info, the end clearance an unconfirmed
+/// one, and the texts use d and the table rows.
+#[test]
+fn aisc_minimum_preset_plate_passes() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::{EdgeCut, Preset, Set, preset, snapshot};
+    let s = snapshot(Set::Aisc).unwrap();
+    let mm = crate::frame::short;
+    for (bolt, texts) in [
+        (
+            "M20",
+            [
+                "hole 22 mm = M20 + 2 mm",
+                "edge distance 26 mm ≥ Table J3.4M's 26 mm for M20",
+                "pitch 53.4 mm ≥ 2.67 d = 53.4 mm",
+                "gauge 53.4 mm ≥ 2.67 d = 53.4 mm",
+            ],
+        ),
+        (
+            "3/4 in",
+            [
+                "hole 20.6375 mm = 3/4 in + 1.5875 mm",
+                "edge distance 25.4 mm ≥ Table J3.4's 25.4 mm for 3/4 in",
+                "pitch 50.8 mm ≥ 2.67 d = 50.8 mm",
+                "gauge 50.8 mm ≥ 2.67 d = 50.8 mm",
+            ],
+        ),
+    ] {
+        let row = s.bolt(bolt).unwrap();
+        let sp = preset(&s, row, Preset::Minimum, false, EdgeCut::Sheared).unwrap();
+        let mut extra = set_k_joint(Set::Aisc, "enforce", bolt, &mm(sp.pitch));
+        for (k, v) in [
+            ("lines", "two".into()),
+            ("hole_diameter", mm(row.hole.value)),
+            ("edge_distance", mm(sp.edge)),
+            ("gauge", mm(sp.gauge)),
+            ("end_clearance", mm(sp.end)),
+        ] {
+            extra[k] = v.into();
+        }
+        // A 160 mm chord: two lines at the Minimum gauge keep the edge distance on it (on SHS 100
+        // they can't), so every member has holes, as Enforce asks; the set-back keeps the weld's
+        // toe off its corner radius.
+        let chord = vec![("chord", (-500.0, 0.0), (500.0, 0.0))];
+        let braces = vec![("b1", (0.0, 0.0), (400.0, 400.0)), ("b2", (0.0, 0.0), (-400.0, 400.0))];
+        let frame = [(shs("SHS 160x160x6.3"), "XY", chord), (shs("SHS 100x100x5"), "XY", braces)];
+        extra["reach"] = "360".into();
+        extra["setback"] = "25".into();
+        let (doc, model, id) = joint_design(&frame, &["chord", "b1", "b2"], extra);
+        assert_eq!(error_of(&model, id), "", "{bolt}");
+        assert!(!joint_plate_bodies(&model, id).is_empty());
+        let checks = plate_checks(&doc, &model, id);
+        assert_eq!(checks[0].text, "AISC rules, AISC 360-22 + AWS D1.1:2025 (draft: not yet signed off against the standards)");
+        assert!(checks.iter().all(|c| matches!(c.level, Level::Ok | Level::Info)), "{bolt}: {checks:?}");
+        for t in texts {
+            assert!(checks.iter().any(|c| c.level == Level::Ok && c.text == t), "{t} in {checks:?}");
+        }
+        let end = checks.iter().find(|c| c.text.starts_with("end clearance")).unwrap();
+        assert_eq!((end.level, end.confidence), (Level::Info, Some(crate::joint_rules::Confidence::Unconfirmed)), "{end:?}");
+        // A tabulated edge cites its table; the spacings cite J3.4.
+        let edge = checks.iter().find(|c| c.text.starts_with("edge distance") && c.text.contains("Table")).unwrap();
+        assert!(edge.clause.as_deref().unwrap().starts_with("AISC 360-22 Table J3.4"), "{edge:?}");
+        assert!(!checks.iter().any(|c| c.text.contains("d₀")), "{checks:?}");
+    }
+    // 7/8 in's 28.575 mm is held at 28.6 mm, as the preset stores it: the text shows both.
+    let mut extra = set_k_joint(Set::Aisc, "warn", "7/8 in", "65");
+    extra["edge_distance"] = "28.58".into();
+    let checks = k_joint_rule_checks(extra);
+    let text = "edge distance 28.58 mm is under Table J3.4's 28.575 mm for 7/8 in → 28.6 mm (AISC 360-22 Table J3.4); make it at least 28.6 mm";
+    assert!(checks.contains(&(Level::Warn, text.into(), "AISC 360-22 Table J3.4".into())), "{checks:?}");
+}
+
+/// The default fillet leg follows the set: under AISC a 6 mm plate takes J2.2b's 6 − 2 = 4 mm,
+/// so leaving the leg out never breaks it; under Eurocode it stays min(6 mm, t) = 6 mm.
+#[test]
+fn default_leg_follows_the_set() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Set;
+    for (set, want) in
+        [(Set::Aisc, "fillet leg 4 mm ≤ 6 − 2 = 4 mm along the plate's edge"), (Set::Eurocode, "fillet leg 6 mm: throat 4.2 mm ≥ 3 mm")]
+    {
+        let mut extra = set_k_joint(set, "enforce", "M20", "65");
+        // Room for the 35 mm edge distance on the chord's centre line: Enforce refuses a member without holes.
+        extra["setback"] = "10".into();
+        extra["thickness"] = "6".into();
+        let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+        assert_eq!(error_of(&model, id), "", "{set:?}");
+        assert!(!joint_plate_bodies(&model, id).is_empty(), "{set:?}");
+        let checks = plate_checks(&doc, &model, id);
+        assert!(checks.iter().any(|c| c.level == Level::Ok && c.text == want), "{want} in {checks:?}");
+        assert!(!checks.iter().any(|c| c.level == Level::Error), "{checks:?}");
+    }
+}
+
+/// AS 4100 9.5.2: an M20 edge distance of 32 mm breaks 1.75 d = 35 for sheared edges, and passes
+/// 1.5 d (machine-cut) and 1.25 d (rolled); each check names the cutting.
+#[test]
+fn as_edge_distance_follows_the_cutting() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Set;
+    let clause = "AS 4100 9.5.2".to_string();
+    for (cut, want) in [
+        (
+            "sheared",
+            (Level::Warn, "edge distance 32 mm is under 1.75 d = 35 mm for sheared or hand flame-cut edges (AS 4100 9.5.2); make it at least 35 mm"),
+        ),
+        ("machine", (Level::Ok, "edge distance 32 mm ≥ 1.5 d = 30 mm for machine flame-cut, sawn or planed edges")),
+        ("rolled", (Level::Ok, "edge distance 32 mm ≥ 1.25 d = 25 mm for rolled edges")),
+    ] {
+        let mut extra = set_k_joint(Set::As, "warn", "M20", "65");
+        extra["edge_distance"] = "32".into();
+        extra["rules"]["edge_cut"] = cut.into();
+        let checks = k_joint_rule_checks(extra);
+        assert!(checks.contains(&(want.0, want.1.to_string(), clause.clone())), "{cut}: {checks:?}");
+        assert!(checks.iter().any(|c| c.1 == "edge distance 32 mm ≤ min(12t, 150) = 60 mm for t = 5 mm"), "{checks:?}");
+    }
+}
+
+/// An unconfirmed limit (AISC's end distance, the edge rule applied to the member's end) is an
+/// Info saying so, never a break: an end clearance of 5 mm builds under Enforce.
+#[test]
+fn unconfirmed_limits_are_info_only() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::{Confidence, Set};
+    let mut extra = set_k_joint(Set::Aisc, "enforce", "M20", "65");
+    // Room for the 35 mm edge distance on the chord's centre line: Enforce refuses a member without holes.
+    extra["setback"] = "10".into();
+    extra["end_clearance"] = "5".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    assert_eq!(error_of(&model, id), "");
+    assert!(!joint_plate_bodies(&model, id).is_empty());
+    let checks = plate_checks(&doc, &model, id);
+    let end = checks.iter().find(|c| c.text.starts_with("end clearance")).unwrap_or_else(|| panic!("{checks:?}"));
+    let text = "end clearance 5 mm is under Table J3.4M's 26 mm for M20 (AISC 360-22 Table J3.4M, unconfirmed: check by hand)";
+    assert_eq!((end.level, end.text.as_str(), end.confidence), (Level::Info, text, Some(Confidence::Unconfirmed)));
+    assert!(checks.iter().filter(|c| c.confidence == Some(Confidence::Unconfirmed)).all(|c| c.level == Level::Info), "{checks:?}");
+}
+
+/// Review Focus 4: AISC on SHS 50×50×3 with a 10 mm plate. Table J2.4's least leg comes from the
+/// thinner part (3 mm: 3 mm), J2.2b's greatest from the plate's edge (10 − 2 = 8 mm), each an error
+/// under Enforce; the flare's throat is AISC's rule, and R = 6 mm under 10 warns it is a
+/// reinforcing fillet only.
+#[test]
+fn aisc_weld_limits_follow_the_thinner_part() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Set;
+    let thin =
+        serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "50", "height": "50", "wall": "3", "outer_radius": "6"}});
+    let lines = vec![("chord", (-500.0, 0.0), (500.0, 0.0)), ("b1", (0.0, 0.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let plate = |leg: &str| {
+        let extra = serde_json::json!({"setback": "10", "weld": {"leg": leg}, "rules": set_rules(Set::Aisc, "enforce", "M20")});
+        let (doc, model, id) = joint_design(&[(thin.clone(), "XY", lines.clone())], &["chord", "b1", "b2"], extra);
+        (plate_checks(&doc, &model, id), error_of(&model, id))
+    };
+    let (checks, error) = plate("6");
+    assert_eq!(error, "");
+    for (level, text, clause) in [
+        (Level::Ok, "fillet leg 6 mm ≥ 3 mm for a thinner part of 3 mm at chord", "AISC 360-22 Table J2.4"),
+        (Level::Ok, "fillet leg 6 mm ≤ 10 − 2 = 8 mm along the plate's edge", "AISC 360-22 J2.2b"),
+        (Level::Info, "flare-bevel weld along chord: throat 5/8 R = 3.75 mm, R = 2 × its 3 mm wall", "AISC 360-22 Table J2.2"),
+        (
+            Level::Warn,
+            "flare-bevel weld along chord: R = 6 mm is under 10 mm, so it is a reinforcing fillet only, not counted as carrying load",
+            "AISC 360-22 J2.1a",
+        ),
+    ] {
+        assert!(checks.iter().any(|c| c.level == level && c.text == text && c.clause.as_deref() == Some(clause)), "{text} in {checks:?}");
+    }
+    assert!(!checks.iter().any(|c| c.text.contains("EN 1993-1-8")), "{checks:?}");
+    let over = "fillet leg 9 mm is over 10 − 2 = 8 mm along the plate's edge (AISC 360-22 J2.2b); make it at most 8 mm";
+    let (checks, error) = plate("9");
+    assert!(checks.iter().any(|c| c.level == Level::Error && c.text == over), "{checks:?}");
+    assert!(error.contains(over), "{error}");
+    let under = "fillet leg 2 mm is under 3 mm for a thinner part of 3 mm at chord (AISC 360-22 Table J2.4); make the leg at least 3 mm";
+    let (checks, error) = plate("2");
+    assert!(checks.iter().any(|c| c.level == Level::Error && c.text == under), "{checks:?}");
+    assert!(error.contains(under), "{error}");
+    // A 6.5 mm plate on 8 mm walls: J2.4 asks 5 mm and J2.2b allows 4.5 mm, so no leg meets both;
+    // both checks say so instead of "at least 5" against "at most 4.5".
+    let thick =
+        serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "50", "height": "50", "wall": "8", "outer_radius": "16"}});
+    let extra = serde_json::json!({"thickness": "6.5", "setback": "10", "weld": {"leg": "4.7"}, "rules": set_rules(Set::Aisc, "enforce", "M20")});
+    let (doc, model, id) = joint_design(&[(thick, "XY", lines.clone())], &["chord", "b1", "b2"], extra);
+    let checks = plate_checks(&doc, &model, id);
+    let clash = "AISC 360-22 J2.2b's 4.5 mm along this plate's edge is under AISC 360-22 Table J2.4's 5 mm: use a bevel or a thicker plate";
+    for text in [
+        format!("fillet leg 4.7 mm is under 5 mm for a thinner part of 6.5 mm at chord (AISC 360-22 Table J2.4); {clash}"),
+        format!("fillet leg 4.7 mm is over 6.5 − 2 = 4.5 mm along the plate's edge (AISC 360-22 J2.2b); {clash}"),
+    ] {
+        assert!(checks.iter().any(|c| c.level == Level::Error && c.text == text), "{text} in {checks:?}");
+    }
+    assert!(!checks.iter().any(|c| c.text.contains("make the leg at least") || c.text.contains("make it at most")), "{checks:?}");
+}
+
+/// Table J2.4's least leg is each weld's own: on a 10 mm plate, 3 mm at the chord's 5 mm wall but
+/// 5 mm at the braces' 8 mm walls, so a 4 mm leg is under it there, naming the brace. With every
+/// wall 5 mm it passes.
+#[test]
+fn aisc_least_leg_is_the_thickest_welded_members() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Set;
+    let extra = || serde_json::json!({"setback": "10", "weld": {"leg": "4"}, "rules": set_rules(Set::Aisc, "warn", "M20")});
+    let thick = serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "100", "height": "100", "wall": "8"}});
+    let leg = |braces: Option<(serde_json::Value, &str)>| {
+        let (doc, model, id) = weld_k_joint(braces, extra());
+        let checks = plate_checks(&doc, &model, id);
+        let c = checks.iter().find(|c| c.text.starts_with("fillet leg 4 mm ") && c.clause.as_deref() == Some("AISC 360-22 Table J2.4"));
+        c.map(|c| (c.level, c.text.clone())).unwrap_or_else(|| panic!("{checks:?}"))
+    };
+    let under = "fillet leg 4 mm is under 5 mm for a thinner part of 8 mm at b1 (AISC 360-22 Table J2.4); make the leg at least 5 mm";
+    assert_eq!(leg(Some((thick, "XY"))), (Level::Warn, under.to_string()));
+    assert_eq!(leg(None), (Level::Ok, "fillet leg 4 mm ≥ 3 mm for a thinner part of 5 mm at chord".to_string()));
+}
+
+/// AWS D1.1 BTC-P4's land is at least 3 mm: the default 2 mm land is an error under Enforce, 3 mm
+/// is met; the angle is within 45°–55° and no plate thickness range applies.
+#[test]
+fn aisc_bevel_land_under_3_breaks() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Set;
+    let bevel = |land: &str| {
+        let extra = serde_json::json!({"weld": {"prep": "bevel_top", "land": land}, "rules": set_rules(Set::Aisc, "enforce", "M20")});
+        let (doc, model, id) = weld_k_joint(None, extra);
+        (plate_checks(&doc, &model, id), error_of(&model, id))
+    };
+    let btc = Some("AWS D1.1 Figure 5.2 BTC-P4");
+    let text = "bevel land 2 mm is under 3 mm (AWS D1.1 Figure 5.2 BTC-P4); make it at least 3 mm";
+    let (checks, error) = bevel("2");
+    let c = checks.iter().find(|c| c.text == text).unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!((c.level, c.clause.as_deref(), c.edition.as_deref()), (Level::Error, btc, Some("AWS D1.1:2025")));
+    assert!(error.contains(text), "{error}");
+    let (checks, error) = bevel("3");
+    assert_eq!(error, "");
+    for t in ["bevel land 3 mm ≥ 3 mm", "bevel angle 45° is within 45°–55°"] {
+        assert!(checks.iter().any(|c| c.level == Level::Ok && c.text == t && c.clause.as_deref() == btc), "{t} in {checks:?}");
+    }
+    assert!(!checks.iter().any(|c| c.text.starts_with("plate thickness")), "{checks:?}");
+}
+
+/// Review Focus 2: a stored plate with a bolt grade, steel or bolt from another set fails on
+/// rebuild, naming the value and the sets.
+#[test]
+fn a_stored_grade_from_another_set_is_refused() {
+    use crate::joint_rules::Set;
+    for (set, key, value, want) in [
+        (Set::Aisc, "bolt_grade", "8.8", "bolt grade 8.8 belongs to the Eurocode rule set, not AISC"),
+        (Set::Aisc, "steel", "s355", "steel S355 belongs to the Eurocode rule set, not AISC"),
+        (Set::Aisc, "bolt", "M14", "unknown bolt `M14`: the AISC rule set takes M12, M16, M20, M22, M24, M27, M30, M36, 1/2 in, "),
+        (Set::As, "steel", "a847", "steel A847 belongs to the AISC rule set, not AS"),
+        (Set::Eurocode, "bolt_grade", "a325", "bolt grade A325 belongs to the AISC rule set, not Eurocode"),
+    ] {
+        let mut extra = set_k_joint(set, "warn", "M20", "65");
+        extra["rules"][key] = value.into();
+        let (_, model, id) = k_joint(None, (0.0, 0.0), extra);
+        assert!(error_of(&model, id).contains(want), "{want} in {}", error_of(&model, id));
+        assert!(!model.state().bodies.iter().any(|b| b.feature == id));
+    }
+    // A hand-edited empty bolt table says so, not "takes " and nothing.
+    let mut extra = set_k_joint(Set::Aisc, "warn", "M20", "65");
+    extra["rules"]["snapshot"]["bolts"] = serde_json::json!([]);
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra);
+    assert!(error_of(&model, id).contains("unknown bolt `M20`: the AISC rule set takes no bolts"), "{}", error_of(&model, id));
+}
+
+/// Ruling 8 under AS: punching, the setscrew's engagement, the weld limits and P3's radius have no
+/// confirmed value, so each is one unconfirmed Info naming its clause; no EN note or limit shows.
+#[test]
+fn as_plate_lists_the_missing_rules_as_info() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::{Confidence, Set};
+    let mut extra = set_k_joint(Set::As, "enforce", "M20", "65");
+    extra["fixing"] = "setscrew".into();
+    extra["rules"]["holes"] = "punched".into();
+    extra["rules"]["edge_grade"] = "p3".into();
+    // The toe on the corner radius and open laps: ruling 9's checks, which run under AS too.
+    extra["setback"] = "0".into();
+    extra["weld"] = serde_json::json!({"overhang": "none"});
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert_eq!(error_of(&model, id), "");
+    assert!(!joint_plate_bodies(&model, id).is_empty());
+    let checks = plate_checks(&doc, &model, id);
+    for clause in ["EN 10219-2 Table 3", "ISO 12944-3 5.3"] {
+        assert!(checks.iter().any(|c| c.level == Level::Warn && c.clause.as_deref() == Some(clause)), "{clause} in {checks:?}");
+    }
+    extra["weld"]["finish"] = "galvanized".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    let galvanized = plate_checks(&doc, &model, id);
+    assert!(galvanized.iter().any(|c| c.level == Level::Warn && c.text.starts_with("galvanizing: ")), "{galvanized:?}");
+    for word in ["AS/NZS 5131 6.7", "setscrew: no AS value", "AS/NZS 1554.1", "AS/NZS 5131 9.8.4"] {
+        let found: Vec<_> = checks.iter().filter(|c| c.text.contains(word)).collect();
+        let [c] = found[..] else { panic!("{word} once in {checks:?}") };
+        assert_eq!((c.level, c.confidence), (Level::Info, Some(Confidence::Unconfirmed)), "{c:?}");
+        assert!(c.text.ends_with("(unconfirmed: check by hand)"), "{c:?}");
+    }
+    for word in ["EXC", "Table 5.10", "ISO 8501-3", "top edge chamfer", "throat", "d₀"] {
+        assert!(!checks.iter().any(|c| c.text.contains(word)), "{word}: {checks:?}");
+    }
+}
+
+/// Ruling 8 under AISC: punching has no thickness limit (✓, an Info citing M2.5 and RCSC 3.3), P3
+/// is left to the specification and the setscrew's engagement has no value (unconfirmed). Ruling
+/// 11: a stored AISC setscrew plate with an inch bolt fails its rebuild, naming the fix.
+#[test]
+fn aisc_plate_lists_its_notes_and_refuses_an_inch_setscrew() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::{Confidence, Set};
+    let mut extra = set_k_joint(Set::Aisc, "enforce", "M20", "65");
+    // Room for the 35 mm edge distance on the chord's centre line: Enforce refuses a member without holes.
+    extra["setback"] = "10".into();
+    extra["fixing"] = "setscrew".into();
+    extra["rules"]["holes"] = "punched".into();
+    extra["rules"]["edge_grade"] = "p3".into();
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra.clone());
+    assert_eq!(error_of(&model, id), "");
+    let checks = plate_checks(&doc, &model, id);
+    let punch = checks.iter().find(|c| c.text.starts_with("punched holes")).unwrap_or_else(|| panic!("{checks:?}"));
+    let want = (Level::Info, "punched holes: no thickness limit (AISC 360-22 M2.5, RCSC 3.3)", Some(Confidence::Checked));
+    assert_eq!((punch.level, punch.text.as_str(), punch.confidence), want);
+    let p3 = "edge grade P3: AISC leaves edges for coating to the specification; check the edge radius by hand";
+    assert!(checks.iter().any(|c| c.level == Level::Info && c.text == p3), "{checks:?}");
+    let setscrew = "setscrew: no AISC value for the thread's engagement in the tapped wall (unconfirmed: check by hand)";
+    let c = checks.iter().find(|c| c.text == setscrew).unwrap_or_else(|| panic!("{checks:?}"));
+    assert_eq!((c.level, c.confidence), (Level::Info, Some(Confidence::Unconfirmed)));
+    extra["rules"]["bolt"] = "3/4 in".into();
+    extra["hole_diameter"] = "20.6375".into();
+    let (_, model, id) = k_joint(None, (0.0, 0.0), extra);
+    let want = "bolt \"3/4 in\": a setscrew takes a metric bolt (an ISO metric coarse thread); pick a metric bolt such as M20";
+    assert!(error_of(&model, id).contains(want), "{}", error_of(&model, id));
+    assert!(!model.state().bodies.iter().any(|b| b.feature == id));
+}
+
+/// Ruling 6: A847 (bare weathering steel) holds the pitch to 14t ≤ 180 mm, the other AISC steels
+/// to 24t ≤ 300: on the K joint (t = 5) a pitch of 100 passes on A500C and breaks on A847.
+#[test]
+fn a847_tightens_the_pitch() {
+    use crate::joint_plate::Level;
+    use crate::joint_rules::Set;
+    let j3_6 = "AISC 360-22 J3.6".to_string();
+    let mut extra = set_k_joint(Set::Aisc, "warn", "M20", "100");
+    let checks = k_joint_rule_checks(extra.clone());
+    assert!(checks.contains(&(Level::Ok, "pitch 100 mm ≤ min(24t, 300) = 120 mm for t = 5 mm".into(), j3_6.clone())), "{checks:?}");
+    extra["rules"]["steel"] = "a847".into();
+    let checks = k_joint_rule_checks(extra);
+    let broken = "pitch 100 mm is over min(14t, 180) = 70 mm for t = 5 mm (AISC 360-22 J3.6); make it at most 70 mm";
+    assert!(checks.contains(&(Level::Warn, broken.into(), j3_6)), "{checks:?}");
+}

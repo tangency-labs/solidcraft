@@ -1,15 +1,15 @@
 //! Joint Plate (`frame.joint_plate`, #21885): plates over frame members meeting at joints. Picking
 //! a face lists the joints in its plane (`frame.joint_plate.joints`), the nearest ticked; joints of
 //! picked members are added by hand. The preview's checks (`dialogs_frame::joint_plate_checks`)
-//! show under the settings. A rule set (`joint_rules`), built in or a company set from preferences
-//! (`joint_rule_sets`), fills the spacings from its presets and, under Enforce, moves them up to a
-//! bigger bolt's or a stricter set's minimums. Edges and Weld sets the edge preparation, chamfers
-//! and welds; under Enforce a set change moves the fillet leg up to EN's least, and P3 the top
-//! edge chamfer up to 2 mm.
+//! show under the settings. A rule set (`joint_rules`: Eurocode, AISC or AS, built in or a company
+//! set from preferences, `joint_rule_sets`) fills the spacings from its presets and, under Enforce,
+//! moves them up to a bigger bolt's or a stricter set's minimums. Edges and Weld sets the edge
+//! preparation, chamfers and welds; under Enforce a set change moves the fillet leg up to the set's
+//! least, and P3 the top edge chamfer up to 2 mm where the set has P3's radius.
 use crate::{
     SolveApp,
     dialogs::{Dialog, Kind, input_rows_range, shown_expr},
-    dialogs_fabrication_rules::Shown,
+    dialogs_fabrication_rules::{BUILT_IN, Shown},
     selection::{BODIES, PLANAR_FACES, SelInput, items},
     ui_kit::{
         self, BackingTooltipExt as _, Button, Count, StatusTone, action_row, choice_row, count_row, expr_row, hint_row, row, section, status_line,
@@ -25,7 +25,7 @@ use solidcraft_engine::{
         face_anchor,
         frame::short,
         joint_plate::{self, Edges, Level, Lines, MAX_JOINTS, MAX_MEMBERS, Pattern, Sides},
-        joint_rules::{self, BOLTS, Company, Confidence, MAX_NAME_CHARS, Preset, Set, Snapshot, SteelGrade},
+        joint_rules::{self, BOLTS, BoltGrade, BoltRow, Company, Confidence, EdgeCut, MAX_NAME_CHARS, Preset, Set, Snapshot, SteelGrade},
         series_sizes, tapped_thread,
         thread_forms::ThreadItem,
     },
@@ -37,10 +37,9 @@ const SIDES: [&str; 2] = ["one", "both"];
 const LINES: [&str; 3] = ["none", "one", "two"];
 const PATTERNS: [&str; 2] = ["opposite", "staggered"];
 // The rule set's choices as the command takes them, in the dialog's order.
-const SETS: [&str; 2] = ["none", "eurocode"];
 const MODES: [&str; 2] = ["enforce", "warn"];
 const PRESETS: [&str; 3] = ["minimum", "typical", "custom"];
-const BOLT_GRADES: [&str; 4] = ["4.6", "5.6", "8.8", "10.9"];
+const EDGE_CUTS: [EdgeCut; 3] = [EdgeCut::Sheared, EdgeCut::Machine, EdgeCut::Rolled];
 const EXCS: [&str; 4] = ["exc1", "exc2", "exc3", "exc4"];
 const EDGE_GRADES: [&str; 3] = ["p1", "p2", "p3"];
 const HOLE_MAKING: [&str; 2] = ["drilled", "punched"];
@@ -50,7 +49,6 @@ const FIXINGS: [&str; 4] = ["bolt", "rivet", "setscrew", "plug_weld"];
 const RIVET: usize = 1;
 const SETSCREW: usize = 2;
 const PLUG_WELD: usize = 3;
-const STEELS: [SteelGrade; 5] = [SteelGrade::S235, SteelGrade::S275, SteelGrade::S355, SteelGrade::S420, SteelGrade::S460];
 // The weld settings as the command takes them, in the dialog's order.
 const PREPS: [&str; 3] = ["square", "bevel_top", "bevel_under"];
 const SQUARE: usize = 0;
@@ -93,7 +91,8 @@ pub struct JointPlate {
     pub thread: usize,
     /// The edge preparation, an index into [`PREPS`].
     pub prep: usize,
-    /// The fillet leg; empty: min(6 mm, t), left out of the command.
+    /// The fillet leg; empty: the set's default ([`joint_plate::default_leg`]), left out of the
+    /// command.
     pub leg: String,
     pub angle: String,
     pub land: String,
@@ -113,13 +112,14 @@ pub struct JointPlate {
     pub step: Option<u64>,
 }
 
-/// The rule set and its choices, each an index into its word list (`SETS`, `MODES`…; `bolt` into
-/// [`BOLTS`]).
+/// The rule set and its choices, each an index into its list (`set` into [`BUILT_IN`], `mode` into
+/// `MODES`…; `bolt` into [`joint_rules::bolt_names`], `bolt_grade` into [`BoltGrade::ALL`] and
+/// `steel` into [`SteelGrade::ALL`], every set's, as each row shows only the chosen set's).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Rules {
     pub set: usize,
-    /// The company set chosen, as its definition (`set` is then its base, Eurocode): copied from
-    /// preferences when picked, or the one an edited plate stores.
+    /// The company set chosen, as its definition (`set` is then its base): copied from preferences
+    /// when picked, or the one an edited plate stores.
     pub company: Option<Company>,
     pub mode: usize,
     pub bolt: usize,
@@ -129,33 +129,61 @@ pub struct Rules {
     pub edge_grade: usize,
     pub holes: usize,
     pub exposed: bool,
-    /// The members' steel, an index into [`STEELS`].
     pub steel: usize,
+    /// How the plate's edges are cut (AS 4100 9.5.2), an index into `EDGE_CUTS`.
+    pub edge_cut: usize,
     /// The company set was picked from preferences in this dialog, so it follows the Fabrication
     /// Rules window's saves; an edited plate's own stored set doesn't.
     pub from_library: bool,
 }
 
 impl Default for Rules {
-    /// None; once a set is chosen, Enforce, M20, Typical, 8.8, EXC2, P1, drilled, exposed and S355,
-    /// as the command defaults them.
+    /// None; once a set is chosen, Enforce, M20, Typical, 8.8, EXC2, P1, drilled, exposed, S355 and
+    /// sheared, as the command defaults them under Eurocode.
     fn default() -> Self {
-        let bolt = BOLTS.iter().position(|(n, _)| *n == "M20").unwrap_or_default();
         Rules {
             set: 0,
             company: None,
             mode: 0,
-            bolt,
+            bolt: bolt_index("M20").unwrap_or_default(),
             preset: 1,
-            bolt_grade: 2,
+            bolt_grade: grade_index(BoltGrade::G8_8),
             exc: 1,
             edge_grade: 0,
             holes: 0,
             exposed: true,
-            steel: 2,
+            steel: steel_index(SteelGrade::S355),
+            edge_cut: 0,
             from_library: false,
         }
     }
+}
+
+/// The built-in set `r` follows: the one chosen, or a company set's base.
+fn set_of(r: &Rules) -> Set {
+    BUILT_IN.get(r.set).map_or(Set::None, |b| b.0)
+}
+
+/// Bolt `i` of [`joint_rules::bolt_names`]; empty past its end.
+fn bolt_name(i: usize) -> &'static str {
+    joint_rules::bolt_names().get(i).copied().unwrap_or_default()
+}
+
+fn bolt_index(name: &str) -> Option<usize> {
+    joint_rules::bolt_names().iter().position(|n| *n == name)
+}
+
+fn grade_index(g: BoltGrade) -> usize {
+    BoltGrade::ALL.iter().position(|x| *x == g).unwrap_or_default()
+}
+
+fn steel_index(s: SteelGrade) -> usize {
+    SteelGrade::ALL.iter().position(|x| *x == s).unwrap_or_default()
+}
+
+/// How the edges of `r` are cut.
+fn edge_cut(r: &Rules) -> EdgeCut {
+    EDGE_CUTS.get(r.edge_cut).copied().unwrap_or_default()
 }
 
 /// One joint in the list.
@@ -337,17 +365,18 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind, component: u64, 
         rules: rules.as_ref().map_or_else(Rules::default, |r| {
             let d = Rules::default();
             Rules {
-                set: at(&SETS, &r.snapshot.set, d.set),
+                set: BUILT_IN.iter().position(|b| b.0 == r.snapshot.set).unwrap_or(d.set),
                 company: r.snapshot.company.clone(),
                 mode: at(&MODES, &r.mode, d.mode),
-                bolt: BOLTS.iter().position(|(n, _)| *n == r.bolt).unwrap_or(d.bolt),
+                bolt: bolt_index(&r.bolt).unwrap_or(d.bolt),
                 preset: at(&PRESETS, &r.preset, d.preset),
-                bolt_grade: at(&BOLT_GRADES, &r.bolt_grade, d.bolt_grade),
+                bolt_grade: grade_index(r.bolt_grade),
                 exc: at(&EXCS, &r.exc, d.exc),
                 edge_grade: at(&EDGE_GRADES, &r.edge_grade, d.edge_grade),
                 holes: at(&HOLE_MAKING, &r.holes, d.holes),
                 exposed: r.exposed,
-                steel: STEELS.iter().position(|s| *s == r.steel).unwrap_or(d.steel),
+                steel: steel_index(r.steel),
+                edge_cut: EDGE_CUTS.iter().position(|c| *c == r.edge_cut).unwrap_or(d.edge_cut),
                 from_library: false,
             }
         }),
@@ -524,7 +553,7 @@ fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate) -> bool {
     // Ruling 6: named from each plate's outer face, not world up.
     status_line(ui, tr!(app, "ui.joint_plate.prep_hint"), StatusTone::Dim);
     let mut enter = if k.prep == SQUARE {
-        hint_row(ui, tr!(app, "ui.joint_plate.leg"), &mut k.leg, tr!(app, "ui.joint_plate.leg_hint"))
+        hint_row(ui, tr!(app, "ui.joint_plate.leg"), &mut k.leg, app.tr(leg_hint(&k.rules)))
     } else {
         expr_row(ui, tr!(app, "ui.joint_plate.bevel_angle"), &mut k.angle) | expr_row(ui, tr!(app, "ui.joint_plate.land"), &mut k.land)
     };
@@ -541,6 +570,11 @@ fn weld_rows(app: &SolveApp, ui: &mut egui::Ui, k: &mut JointPlate) -> bool {
         status_line(ui, note, StatusTone::Dim);
     }
     enter
+}
+
+/// The empty leg's hint, the set's default: AISC J2.2b can hold it under 6 mm along a plate's edge.
+pub(crate) fn leg_hint(r: &Rules) -> &'static str {
+    if set_of(r) == Set::Aisc { "ui.joint_plate.leg_hint_aisc" } else { "ui.joint_plate.leg_hint" }
 }
 
 /// The Checks section: the previewed plate's checks or the preview's error; "…" while the preview
@@ -573,8 +607,10 @@ pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, StatusTone)> {
 }
 
 /// The Rules section's rows: the set, and with one its mode, bolt, preset, fabrication choices and
-/// steel. The bolt list is the company set's when it has one; a rivet or plug weld (`fixing`) has
-/// no bolt, bolt grade or preset (the command takes them as Custom).
+/// steel, the bolts, grades and steels the set's own. The bolt list is the company set's when it
+/// has one; a rivet or plug weld (`fixing`) has no bolt, bolt grade or preset (the command takes
+/// them as Custom). Execution Class shows under Eurocode only (ruling 12), Edge Cutting under AS
+/// only.
 fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fixing: usize) {
     let (sets, mut pick) = set_choices(app, r, editing);
     let was = pick;
@@ -587,7 +623,7 @@ fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fi
         let library = &app.preferences.joint_rule_sets;
         let shown = match &r.company {
             Some(c) if library.get(&c.name) == Some(c) => Shown::Company(c.name.clone()),
-            _ => Shown::Builtin(if r.set == 0 { Set::None } else { Set::Eurocode }),
+            _ => Shown::Builtin(set_of(r)),
         };
         crate::dialogs_fabrication_rules::open(ui.ctx(), library, shown);
     }
@@ -596,33 +632,58 @@ fn rule_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, editing: bool, fi
     }
     let modes = [tr!(app, "ui.joint_plate.enforce"), tr!(app, "ui.joint_plate.warn_only")];
     choice_row(ui, tr!(app, "ui.joint_plate.mode"), "joint_plate_mode", &mut r.mode, &modes);
+    let set = set_of(r);
     if takes_bolt(fixing) {
-        bolt_rows(app, ui, r);
-        choice_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &BOLT_GRADES);
+        bolt_rows(app, ui, r, fixing);
+        let grades = BoltGrade::ALL.iter().map(|g| g.name()).collect::<Vec<_>>();
+        let listed = |i: usize| BoltGrade::ALL.get(i).is_some_and(|g| g.set() == set);
+        subset_row(ui, tr!(app, "ui.joint_plate.bolt_grade"), "joint_plate_bolt_grade", &mut r.bolt_grade, &grades, listed);
     }
-    choice_row(ui, tr!(app, "ui.joint_plate.steel"), "joint_plate_steel", &mut r.steel, &STEELS.map(SteelGrade::name));
-    let excs = [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
-    choice_row(ui, tr!(app, "ui.joint_plate.exc"), "joint_plate_exc", &mut r.exc, &excs);
+    let steels = SteelGrade::ALL.iter().map(|s| s.name()).collect::<Vec<_>>();
+    let listed = |i: usize| SteelGrade::ALL.get(i).is_some_and(|s| s.set() == set);
+    subset_row(ui, tr!(app, "ui.joint_plate.steel"), "joint_plate_steel", &mut r.steel, &steels, listed);
+    if set == Set::Eurocode {
+        let excs =
+            [tr!(app, "ui.joint_plate.exc1"), tr!(app, "ui.joint_plate.exc2"), tr!(app, "ui.joint_plate.exc3"), tr!(app, "ui.joint_plate.exc4")];
+        choice_row(ui, tr!(app, "ui.joint_plate.exc"), "joint_plate_exc", &mut r.exc, &excs);
+    }
     let grades = [tr!(app, "ui.joint_plate.p1"), tr!(app, "ui.joint_plate.p2"), tr!(app, "ui.joint_plate.p3")];
     choice_row(ui, tr!(app, "ui.joint_plate.edge_grade"), "joint_plate_edge_grade", &mut r.edge_grade, &grades);
     let making = [tr!(app, "ui.joint_plate.drilled"), tr!(app, "ui.joint_plate.punched")];
     choice_row(ui, tr!(app, "ui.joint_plate.hole_making"), "joint_plate_hole_making", &mut r.holes, &making);
-    row(ui, tr!(app, "ui.joint_plate.exposed"), |ui| {
-        ui_kit::checkbox(ui, "", &mut r.exposed);
-    });
+    if set == Set::As {
+        let cuts = [tr!(app, "ui.joint_plate.sheared"), tr!(app, "ui.joint_plate.machine_cut"), tr!(app, "ui.joint_plate.rolled")];
+        choice_row(ui, tr!(app, "ui.joint_plate.edge_cut"), "joint_plate_edge_cut", &mut r.edge_cut, &cuts);
+    }
+    // Exposed changes only a set whose greatest edge distance holds for exposed plates alone
+    // (Eurocode); the command keeps it under the others.
+    if joint_rules::snapshot(set).is_some_and(|s| s.edge_max_exposed_only) {
+        row(ui, tr!(app, "ui.joint_plate.exposed"), |ui| {
+            ui_kit::checkbox(ui, "", &mut r.exposed);
+        });
+    }
 }
 
-/// The Rules rows of a fixing with a bolt: the bolt and the preset.
-fn bolt_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules) {
-    // A stored bolt the set doesn't list still shows, so the row never reads as another bolt.
-    let snapshot = rule_bolt(r).map(|(s, _)| s);
-    let shown: Vec<usize> = (0..BOLTS.len()).filter(|&i| i == r.bolt || bolt_in(snapshot.as_ref(), i)).collect();
-    let bolts: Vec<&str> = shown.iter().filter_map(|&i| BOLTS.get(i).map(|b| b.0)).collect();
-    let mut bolt = shown.iter().position(|&i| i == r.bolt).unwrap_or_default();
-    choice_row(ui, tr!(app, "ui.joint_plate.bolt"), "joint_plate_bolt", &mut bolt, &bolts);
-    if let Some(&i) = shown.get(bolt) {
-        r.bolt = i;
+/// A choice row over the entries of `names` that `listed` takes, `i` the one chosen (an index into
+/// `names`). The one chosen shows even when it isn't listed (a stored value from another set), so
+/// the row never reads as another entry.
+fn subset_row(ui: &mut egui::Ui, label: &str, id: &str, i: &mut usize, names: &[&str], listed: impl Fn(usize) -> bool) {
+    let shown: Vec<usize> = (0..names.len()).filter(|&j| j == *i || listed(j)).collect();
+    let labels: Vec<&str> = shown.iter().filter_map(|&j| names.get(j).copied()).collect();
+    let mut pick = shown.iter().position(|&j| j == *i).unwrap_or_default();
+    choice_row(ui, label, id, &mut pick, &labels);
+    if let Some(&j) = shown.get(pick) {
+        *i = j;
     }
+}
+
+/// The Rules rows of a fixing with a bolt: the bolt, from the set's list (a setscrew's metric only,
+/// ruling 11), and the preset.
+fn bolt_rows(app: &SolveApp, ui: &mut egui::Ui, r: &mut Rules, fixing: usize) {
+    let s = rule_set(r);
+    let names = joint_rules::bolt_names();
+    let listed = |i: usize| bolt_in(s.as_ref(), i) && (fixing != SETSCREW || i < BOLTS.len());
+    subset_row(ui, tr!(app, "ui.joint_plate.bolt"), "joint_plate_bolt", &mut r.bolt, &names, listed);
     let presets = [tr!(app, "ui.joint_plate.minimum"), tr!(app, "ui.joint_plate.typical"), tr!(app, "ui.joint_plate.custom")];
     choice_row(ui, tr!(app, "ui.joint_plate.preset"), "joint_plate_preset", &mut r.preset, &presets);
 }
@@ -655,17 +716,17 @@ pub(crate) fn fixing_changed(app: &SolveApp, k: &mut JointPlate) {
     }
 }
 
-/// The set picker's choices: None, Eurocode, the company sets in preferences, then the company set
-/// the plate stores when preferences don't have it as stored (Review Focus 2: deleted or changed
-/// since), marked as saved in the plate when `editing` one; and the one chosen.
+/// The set picker's choices: the built-in sets ([`BUILT_IN`]), the company sets in preferences,
+/// then the company set the plate stores when preferences don't have it as stored (Review Focus 2:
+/// deleted or changed since), marked as saved in the plate when `editing` one; and the one chosen.
 pub(crate) fn set_choices(app: &SolveApp, r: &Rules, editing: bool) -> (Vec<String>, usize) {
     let library = app.preferences.joint_rule_sets.sets();
-    let mut sets = vec![tr!(app, "ui.joint_plate.set_none").to_string(), tr!(app, "ui.joint_plate.set_eurocode").to_string()];
+    let mut sets: Vec<String> = BUILT_IN.iter().map(|(_, key)| app.tr(*key).to_string()).collect();
     sets.extend(library.iter().map(|c| c.name.clone()));
     let chosen = match &r.company {
-        None => r.set.min(1),
+        None => r.set.min(BUILT_IN.len() - 1),
         Some(c) => match library.iter().position(|s| s == c) {
-            Some(i) => i + 2,
+            Some(i) => i + BUILT_IN.len(),
             None => {
                 // A design file's name is hostile: shown cut to the longest a set takes.
                 let name: String = c.name.chars().take(MAX_NAME_CHARS).collect();
@@ -677,23 +738,26 @@ pub(crate) fn set_choices(app: &SolveApp, r: &Rules, editing: bool) -> (Vec<Stri
     (sets, chosen)
 }
 
-/// Choosing entry `i` of [`set_choices`]: a company set's definition is copied in; the stored one,
-/// listed after the preferences' sets, is kept.
+/// Choosing entry `i` of [`set_choices`]: a company set's definition is copied in, its base the
+/// set; the stored one, listed after the preferences' sets, is kept.
 pub(crate) fn choose_set(app: &SolveApp, r: &mut Rules, i: usize) {
     let library = app.preferences.joint_rule_sets.sets();
-    r.from_library = i >= 2 && library.get(i - 2).is_some();
-    (r.set, r.company) = match i {
-        0 => (0, None),
-        1 => (1, None),
-        i => (1, library.get(i - 2).cloned().or_else(|| r.company.clone())),
+    r.from_library = i.checked_sub(BUILT_IN.len()).is_some_and(|i| library.get(i).is_some());
+    (r.set, r.company) = match i.checked_sub(BUILT_IN.len()) {
+        None => (i, None),
+        Some(i) => {
+            let company = library.get(i).cloned().or_else(|| r.company.clone());
+            let base = company.as_ref().and_then(|c| BUILT_IN.iter().position(|b| b.0 == c.base));
+            (base.unwrap_or(1), company)
+        }
     };
 }
 
 /// The Fabrication Rules window saved, renamed (`new`) or deleted (none) company set `old`. A dialog
 /// that has `old` chosen follows it, as a set change: Ruling 7's bolt move, then the preset or the
-/// bump. Deleted, a new plate falls back to Eurocode with a note; a plate being edited keeps the
-/// copy it stores, and follows a save only of a set picked from preferences in the edit, not of
-/// one that merely equals the set it stores.
+/// bump. Deleted, a new plate falls back to the set's base (Eurocode, AISC or AS), named in a note;
+/// a plate being edited keeps the copy it stores, and follows a save only of a set picked from
+/// preferences in the edit, not of one that merely equals the set it stores.
 pub(crate) fn company_changed(app: &SolveApp, k: &mut JointPlate, old: &Company, new: Option<&Company>) {
     if k.rules.company.as_ref() != Some(old) || (k.step.is_some() && (new.is_none() || !k.rules.from_library)) {
         return;
@@ -702,15 +766,32 @@ pub(crate) fn company_changed(app: &SolveApp, k: &mut JointPlate, old: &Company,
     k.rules.company = new.cloned();
     rules_changed(app, k, &was);
     if new.is_none() {
-        k.moved.push(solidcraft_ui_text::format("ui.joint_plate.set_deleted", &[("name", &old.name)]));
+        let base = set_label(set_of(&k.rules));
+        k.moved.push(solidcraft_ui_text::format("ui.joint_plate.set_deleted", &[("name", &old.name), ("set", base)]));
     }
 }
 
-/// After the Rules rows changed from `was`. Another set first moves a bolt it doesn't list into its
-/// list (Ruling 7). Then choosing a set, a preset or, under a preset, a bolt fills the spacings from
-/// the preset; a bolt or set changed under Custom and Enforce moves each spacing under its new
+/// Built-in set `set`'s name as the set picker shows it ("AISC (draft)").
+fn set_label(set: Set) -> &'static str {
+    BUILT_IN.iter().find(|b| b.0 == set).map_or("", |b| solidcraft_ui_text::tr(b.1))
+}
+
+/// After the Rules rows changed from `was`. Another built-in set takes its own grade and steel
+/// (ruling 13) and moves a bolt it doesn't list into its list (rulings 13 and 7). Then choosing a
+/// set, a preset or, under a preset, a bolt or edge cutting fills the spacings from the preset; a
+/// bolt, set or edge cutting changed under Custom and Enforce moves each spacing under its new
 /// minimum up to it, with a note per value moved; Warn only keeps them.
 pub fn rules_changed(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
+    let set = set_of(&k.rules);
+    if set != set_of(was) && set != Set::None {
+        let r = &mut k.rules;
+        if BoltGrade::ALL.get(r.bolt_grade).is_none_or(|g| g.set() != set) {
+            r.bolt_grade = grade_index(BoltGrade::default_for(set));
+        }
+        if SteelGrade::ALL.get(r.steel).is_none_or(|s| s.set() != set) {
+            r.steel = steel_index(SteelGrade::default_for(set));
+        }
+    }
     weld_bump(app, k, was);
     // A rivet's or plug weld's spacings are typed: no bolt to move, no preset to fill.
     if !takes_bolt(k.fixing) {
@@ -718,7 +799,7 @@ pub fn rules_changed(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
     }
     let r = &k.rules;
     let set_changed = (r.set, &r.company) != (was.set, &was.company);
-    if !set_changed && (r.bolt, r.preset) == (was.bolt, was.preset) {
+    if !set_changed && (r.bolt, r.preset, r.edge_cut) == (was.bolt, was.preset, was.edge_cut) {
         return;
     }
     k.moved.clear();
@@ -728,29 +809,40 @@ pub fn rules_changed(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
     let r = &k.rules;
     if r.preset != CUSTOM {
         fill(k);
-    } else if (set_changed || r.bolt != was.bolt) && r.mode == 0 {
+    } else if (set_changed || r.bolt != was.bolt || r.edge_cut != was.edge_cut) && r.mode == 0 {
         bump(app, k);
     }
 }
 
-/// Whether set `s` takes bolt `i` of [`BOLTS`] (any without a set).
+/// Whether set `s` (with a company set's restrictions) takes bolt `i` of
+/// [`joint_rules::bolt_names`]; any without a set.
 fn bolt_in(s: Option<&Snapshot>, i: usize) -> bool {
-    BOLTS.get(i).is_some_and(|b| s.is_none_or(|s| s.bolt_allowed(b.0)))
+    let name = bolt_name(i);
+    !name.is_empty() && s.is_none_or(|s| s.bolt(name).is_some() && s.bolt_allowed(name))
 }
 
-/// Ruling 7: a bolt the set doesn't list moves to the next size up it lists, or its largest when
-/// none is bigger, noted.
+/// A bolt the built-in set doesn't take becomes M20 (ruling 13); then one a company set doesn't
+/// list moves to the next size up it lists, or its largest when none is bigger (Ruling 7). Each
+/// move is noted.
 fn bolt_into_set(k: &mut JointPlate) {
-    let Some((s, _)) = rule_bolt(&k.rules) else { return };
-    let from = k.rules.bolt;
-    let listed = |i: &usize| bolt_in(Some(&s), *i);
-    if listed(&from) {
-        return;
+    let note = |from: &str, to: &str, set: &str| solidcraft_ui_text::format("ui.joint_plate.moved_bolt", &[("from", from), ("to", to), ("set", set)]);
+    let set = set_of(&k.rules);
+    let from = bolt_name(k.rules.bolt);
+    if let Some(base) = joint_rules::snapshot(set)
+        && base.bolt(from).is_none()
+        && let Some(m20) = bolt_index("M20")
+    {
+        k.moved.push(note(from, "M20", set_label(set)));
+        k.rules.bolt = m20;
     }
-    let Some(to) = (from..BOLTS.len()).find(listed).or_else(|| (0..BOLTS.len()).rev().find(listed)) else { return };
-    let name = |i: usize| BOLTS.get(i).map_or("", |b| b.0);
-    let set = s.company.as_ref().map_or("", |c| c.name.as_str());
-    k.moved.push(solidcraft_ui_text::format("ui.joint_plate.moved_bolt", &[("from", name(from)), ("to", name(to)), ("set", set)]));
+    let Some(s) = rule_set(&k.rules) else { return };
+    let from = bolt_name(k.rules.bolt);
+    let Some(d) = s.bolt(from).map(|b| b.d).filter(|_| !s.bolt_allowed(from)) else { return };
+    let listed = || s.bolts.iter().filter(|b| s.bolt_allowed(&b.name));
+    let bigger = listed().filter(|b| b.d >= d).min_by(|a, b| a.d.total_cmp(&b.d));
+    let Some(to) = bigger.or_else(|| listed().max_by(|a, b| a.d.total_cmp(&b.d))).and_then(|b| bolt_index(&b.name)) else { return };
+    let company = s.company.as_ref().map_or("", |c| c.name.as_str());
+    k.moved.push(note(from, bolt_name(to), company));
     k.rules.bolt = to;
 }
 
@@ -773,17 +865,21 @@ fn spacings(k: &JointPlate) -> [String; 4] {
     [k.edge_distance.clone(), k.pitch.clone(), k.gauge.clone(), k.end_clearance.clone()]
 }
 
-/// The rule set's numbers, a company set's tightened, and the bolt's diameter; none without a set
-/// or with a company set that isn't valid (the command refuses it).
-fn rule_bolt(r: &Rules) -> Option<(Snapshot, f64)> {
-    if SETS.get(r.set) != Some(&"eurocode") {
-        return None;
+/// The rule set's numbers, a company set's tightened; none without a set or with a company set
+/// that isn't valid (the command refuses it).
+fn rule_set(r: &Rules) -> Option<Snapshot> {
+    match (&r.company, set_of(r)) {
+        (_, Set::None) => None,
+        (Some(c), _) => joint_rules::resolve(c).ok(),
+        (None, set) => joint_rules::snapshot(set),
     }
-    let s = match &r.company {
-        Some(c) => joint_rules::resolve(c).ok()?,
-        None => joint_rules::snapshot(Set::Eurocode)?,
-    };
-    Some((s, BOLTS.get(r.bolt)?.1))
+}
+
+/// [`rule_set`] and the bolt, when the set takes it.
+fn rule_bolt(r: &Rules) -> Option<(Snapshot, BoltRow)> {
+    let s = rule_set(r)?;
+    let bolt = s.bolt(bolt_name(r.bolt))?.clone();
+    Some((s, bolt))
 }
 
 fn mm(v: f64) -> String {
@@ -795,54 +891,58 @@ fn fill(k: &mut JointPlate) {
     if !takes_bolt(k.fixing) {
         return;
     }
-    let Some((s, d)) = rule_bolt(&k.rules) else { return };
+    let Some((s, b)) = rule_bolt(&k.rules) else { return };
     let preset = match k.rules.preset {
         0 => Preset::Minimum,
         1 => Preset::Typical,
         _ => return,
     };
-    if let Some(v) = joint_rules::preset(&s, d, preset, k.pattern == 1) {
+    if let Some(v) = joint_rules::preset(&s, &b, preset, k.pattern == 1, edge_cut(&k.rules)) {
         [k.edge_distance, k.pitch, k.gauge, k.end_clearance] = [v.edge, v.pitch, v.gauge, v.end].map(mm);
     }
 }
 
-/// The Enforce bump (spec 6.6): each spacing under the bolt's minimum moves up to it, noted. The
-/// gauge only with two lines (its row is hidden otherwise), and a staggered one's least is for the
-/// pitch as moved.
+/// The Enforce bump (spec 6.6): each spacing under the bolt's minimum as the checks hold it moves
+/// up to it rounded up to 0.1 mm, noted, as the Minimum preset gives it (ruling 4: AISC M20's 2⅔ d
+/// = 53.33 → 53.4, 1/2 in's 19.05 mm edge → 19.1). The gauge only with two lines (its row is hidden
+/// otherwise), and a staggered one's least is for the pitch as moved.
 fn bump(app: &SolveApp, k: &mut JointPlate) {
-    let Some((s, d)) = rule_bolt(&k.rules) else { return };
-    let d0 = s.hole(d);
-    let bolt = BOLTS.get(k.rules.bolt).map_or("", |b| b.0);
+    let Some((s, b)) = rule_bolt(&k.rules) else { return };
+    let (d, d0, cut) = (b.d, b.hole.value, edge_cut(&k.rules));
+    let bolt = bolt_name(k.rules.bolt);
     // A value that doesn't read is the preview's to refuse; a bare number is in the design's units,
     // as OK reads it.
     let read = |value: &str| crate::length_input::eval(&app.session.doc, value, ValueKind::Length).ok().filter(|v| v.is_finite());
     let moved = &mut k.moved;
     let mut raise = |value: &mut String, min: f64, key: &str| {
-        if let Some(v) = read(value).filter(|v| *v < min - 1e-9) {
+        // A value the check passes stays; one it breaks moves to the preset's rounding.
+        if let Some(v) = read(value).filter(|v| *v < joint_rules::least_to_type(min) - 1e-9) {
+            let min = joint_rules::round_up(min, 0.1);
             moved.push(solidcraft_ui_text::format(key, &[("from", &short(v)), ("to", &short(min)), ("bolt", bolt)]));
             *value = mm(min);
         }
     };
-    raise(&mut k.edge_distance, s.edge_min(d0), "ui.joint_plate.moved_edge");
-    raise(&mut k.pitch, s.line_pitch_min(d0, k.lines == 2 && k.pattern == 1), "ui.joint_plate.moved_pitch");
+    raise(&mut k.edge_distance, s.edge_min(&b, d0, cut), "ui.joint_plate.moved_edge");
+    raise(&mut k.pitch, s.line_pitch_min(d, d0, k.lines == 2 && k.pattern == 1), "ui.joint_plate.moved_pitch");
     if k.lines == 2 {
-        let min = if k.pattern == 1 { read(&k.pitch).map(|p| s.stagger_gauge_min(d0, p)) } else { Some(s.gauge_min(d0, false)) };
+        let min = if k.pattern == 1 { read(&k.pitch).map(|p| s.stagger_gauge_min(d, d0, p)) } else { Some(s.gauge_min(d, d0, false)) };
         if let Some(min) = min {
             raise(&mut k.gauge, min, "ui.joint_plate.moved_gauge");
         }
     }
-    raise(&mut k.end_clearance, s.end_min(d0), "ui.joint_plate.moved_end");
+    raise(&mut k.end_clearance, s.end_min(&b, d0, cut), "ui.joint_plate.moved_end");
 }
 
-/// Ruling 11's bump for the welds, after the Rules rows changed from `was`: once Eurocode's Enforce
-/// applies (the set or mode changed to it), a square edge's fillet leg under EN's least moves up
-/// to it; under Enforce with edge grade P3 (newly so), a top edge chamfer under P3's 2 mm moves up
-/// to it. Neither goes past its hard limit (the leg the plate's thickness, the chamfer a third of
-/// it): on a plate too thin to reach the minimum it stops there, and the note says the minimum
-/// needs a thicker plate. Each value moved is noted; Warn only keeps them.
+/// Ruling 11's bump for the welds, after the Rules rows changed from `was`: once a set's Enforce
+/// applies (the set or mode changed to it), a square edge's fillet leg under the set's least moves
+/// up to it; under Enforce with edge grade P3 (newly so) where the set has P3's radius, a top edge
+/// chamfer under P3's 2 mm moves up to it. Neither goes past its hard limit (the leg the plate's
+/// thickness, the chamfer a third of it): on a plate too thin to reach the minimum it stops there,
+/// and the note says the minimum needs a thicker plate. Each value moved is noted; Warn only keeps
+/// them. AS has no weld limits (ruling 8), so no leg moves under it.
 fn weld_bump(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
-    let enforce = |r: &Rules| SETS.get(r.set) == Some(&"eurocode") && r.mode == 0;
-    let p3 = |r: &Rules| EDGE_GRADES.get(r.edge_grade) == Some(&"p3");
+    let enforce = |r: &Rules| set_of(r) != Set::None && r.mode == 0;
+    let p3 = |r: &Rules| EDGE_GRADES.get(r.edge_grade) == Some(&"p3") && joint_rules::snapshot(set_of(r)).is_some_and(|s| s.p3_radius.is_some());
     let r = &k.rules;
     let became = enforce(r) && (!enforce(was) || (r.set, &r.company) != (was.set, &was.company));
     let graded = enforce(r) && p3(r) && (became || !p3(was));
@@ -853,22 +953,31 @@ fn weld_bump(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
     // A value that doesn't read is the preview's to refuse.
     let read = |value: &str| app.session.doc.eval(value, ValueKind::Length).ok().filter(|v| v.is_finite());
     let thickness = read(&k.thickness);
+    let set = set_of(&k.rules);
     if became
         && k.prep == SQUARE
-        && let Some(w) = joint_rules::weld_limits(Set::Eurocode)
+        && let Some(w) = joint_rules::weld_limits(set)
     {
-        let leg = if k.leg.trim().is_empty() { thickness.map(joint_plate::default_leg) } else { read(&k.leg) };
-        let min = w.leg_min();
-        let clause = w.throat_min.clause.as_str();
-        match (leg.filter(|v| *v < min - 1e-9), thickness) {
+        let leg = if k.leg.trim().is_empty() { thickness.map(|t| joint_plate::default_leg(t, set)) } else { read(&k.leg) };
+        // Eurocode's least leg doesn't depend on the thickness. AISC's (Table J2.4) is by the thinner
+        // of the plate and the member walls, which the dialog doesn't see: the plate stands for it,
+        // and the checks read the walls too.
+        let min = w.leg_min(thickness.unwrap_or(0.0));
+        let clause = w.leg_min_limit(thickness.unwrap_or(0.0)).map_or("", |l| l.clause.as_str());
+        // The most the leg can be along the plate's edge: its thickness, or AISC J2.2b's t − 2 mm.
+        let most = thickness.map(|t| (t, w.leg_max(t).unwrap_or(t)));
+        match (leg.filter(|v| *v < min - 1e-9), most) {
             // A plate thinner than the minimum: the leg goes up to its thickness, an empty leg's
-            // default (min(6 mm, t) = t here).
-            (Some(v), Some(t)) if t < min - 1e-9 => {
+            // default (the set's default is t here).
+            (Some(v), Some((t, most))) if most < min - 1e-9 && most >= t - 1e-9 => {
                 let (from, to, need) = (short(v), short(t), short(min));
                 let args: [(&str, &str); 4] = [("from", &from), ("to", &to), ("clause", clause), ("need", &need)];
                 k.weld_moved.push(solidcraft_ui_text::format("ui.joint_plate.moved_leg_short", &args));
                 k.leg.clear();
             }
+            // J2.2b holds the leg under J2.4's least along this plate's edge: nothing to move to;
+            // the checks show the clash.
+            (Some(_), Some((_, most))) if most < min - 1e-9 => {}
             (Some(v), _) => {
                 k.weld_moved
                     .push(solidcraft_ui_text::format("ui.joint_plate.moved_leg", &[("from", &short(v)), ("to", &short(min)), ("clause", clause)]));
@@ -898,9 +1007,9 @@ fn weld_bump(app: &SolveApp, k: &mut JointPlate, was: &Rules) {
 
 /// Under a rule set, the bolt's hole as its row shows it: "22 mm (M20 + 2)".
 fn hole_text(k: &JointPlate) -> Option<String> {
-    let (s, d) = rule_bolt(&k.rules)?;
-    let d0 = s.hole(d);
-    Some(format!("{} mm ({} + {})", short(d0), BOLTS.get(k.rules.bolt)?.0, short(d0 - d)))
+    let (_, b) = rule_bolt(&k.rules)?;
+    let (d, d0) = (b.d, b.hole.value);
+    Some(format!("{} mm ({} + {})", short(d0), b.name, short(d0 - d)))
 }
 
 /// The joints found and added, each ticked or not and removable, with Add Joint under them.
@@ -1096,21 +1205,25 @@ pub fn commands(app: &SolveApp, k: &JointPlate, _inputs: &[SelInput], extra: &Ma
         "fixing": word(&FIXINGS, k.fixing),
     });
     let bolted = takes_bolt(k.fixing);
-    if k.rules.set != 0 {
+    if set_of(&k.rules) != Set::None {
         let r = &k.rules;
-        let steel = STEELS.get(r.steel).copied().unwrap_or_default();
+        let set = set_of(r);
         args["rules"] = json!({
-            "set": word(&SETS, r.set),
+            "set": set,
             "mode": word(&MODES, r.mode),
             "preset": word(&PRESETS, r.preset),
-            "bolt": BOLTS.get(r.bolt).or(BOLTS.first()).map_or("", |b| b.0),
-            "bolt_grade": word(&BOLT_GRADES, r.bolt_grade),
+            "bolt": bolt_name(r.bolt),
+            "bolt_grade": BoltGrade::ALL.get(r.bolt_grade).copied().unwrap_or(BoltGrade::default_for(set)),
             "exc": word(&EXCS, r.exc),
             "edge_grade": word(&EDGE_GRADES, r.edge_grade),
             "holes": word(&HOLE_MAKING, r.holes),
             "exposed": r.exposed,
-            "steel": steel,
+            "steel": SteelGrade::ALL.get(r.steel).copied().unwrap_or(SteelGrade::default_for(set)),
         });
+        // The command's default when left out; kept under the other sets, as the command keeps it.
+        if edge_cut(r) != EdgeCut::Sheared {
+            args["rules"]["edge_cut"] = json!(edge_cut(r));
+        }
         if let Some(c) = &r.company {
             args["rules"]["company"] = serde_json::to_value(c).map_err(|e| e.to_string())?;
         }

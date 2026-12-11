@@ -1,19 +1,34 @@
 //! The Fabrication Rules window (#21885, spec §7.6), opened by Manage… in the Joint Plate dialog's
 //! Rules section: every rule set's limits with their clauses, editions and confidence, and the
-//! company sets in preferences, which it copies from Eurocode (Ruling 3), edits, renames, deletes,
-//! imports and exports. UI only (Ruling 5): a plate stores the set it was made with, so nothing
-//! here changes a plate. A rule set is a fabrication aid, not a design check.
+//! company sets in preferences, which it copies from a built-in set (Ruling 3), edits, renames,
+//! deletes, imports and exports. UI only (Ruling 5): a plate stores the set it was made with, so
+//! nothing here changes a plate. A rule set is a fabrication aid, not a design check.
 use crate::{
     SolveApp,
     joint_rule_sets::Library,
     ui_kit::{self, BackingTooltipExt as _, StatusTone},
 };
 use solidcraft_engine::doc::{
+    frame::short,
     joint_rule_file,
-    joint_rules::{self, BOLTS, Company, Confidence, Limit, MAX_THICKNESSES, Set, Snapshot},
+    joint_rules::{self, Basis, Company, Confidence, Limit, MAX_THICKNESSES, Set, Snapshot},
 };
 use solidcraft_theme::Tokens;
 use solidcraft_ui_text::{format, tr};
+
+/// The built-in sets in the set pickers' order (this window's and the Joint Plate dialog's), with
+/// their names' message ids.
+pub(crate) const BUILT_IN: [(Set, &str); 4] = [
+    (Set::None, "ui.joint_plate.set_none"),
+    (Set::Eurocode, "ui.joint_plate.set_eurocode"),
+    (Set::Aisc, "ui.joint_plate.set_aisc"),
+    (Set::As, "ui.joint_plate.set_as"),
+];
+
+/// The bolts base set `set` takes, as a company set lists them.
+fn base_bolts(set: Set) -> Vec<String> {
+    joint_rules::snapshot(set).map(|s| s.bolts.into_iter().map(|b| b.name).collect()).unwrap_or_default()
+}
 
 /// The set the window shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +50,7 @@ impl Default for Shown {
 pub(crate) struct Draft {
     pub(crate) edge_factor: String,
     pub(crate) pitch_factor: String,
-    /// One per [`BOLTS`].
+    /// One per bolt of the base set ([`base_bolts`]).
     pub(crate) bolts: Vec<bool>,
     /// mm, separated by semicolons or spaces (a comma is a decimal comma).
     pub(crate) thicknesses: String,
@@ -47,7 +62,7 @@ impl Draft {
         Draft {
             edge_factor: c.edge_factor.to_string(),
             pitch_factor: c.pitch_factor.to_string(),
-            bolts: BOLTS.iter().map(|(n, _)| c.bolts.iter().any(|b| b == n)).collect(),
+            bolts: base_bolts(c.base).iter().map(|n| c.bolts.contains(n)).collect(),
             thicknesses: c.thicknesses.iter().map(f64::to_string).collect::<Vec<_>>().join("; "),
             punching: c.punching,
         }
@@ -71,7 +86,7 @@ impl Draft {
         Ok(Company {
             edge_factor: number("ui.joint_rules.edge_factor", &self.edge_factor)?,
             pitch_factor: number("ui.joint_rules.pitch_factor", &self.pitch_factor)?,
-            bolts: BOLTS.iter().zip(&self.bolts).filter(|(_, on)| **on).map(|((n, _), _)| n.to_string()).collect(),
+            bolts: base_bolts(base.base).into_iter().zip(&self.bolts).filter(|(_, on)| **on).map(|(n, _)| n).collect(),
             thicknesses,
             punching: self.punching,
             ..base.clone()
@@ -185,8 +200,8 @@ impl Manager {
         }
     }
 
-    /// Copies the shown set into a new company set named `name` and shows it: Eurocode with factors
-    /// of 1 and no restrictions, or a company set as it is stored. None has nothing to copy.
+    /// Copies the shown set into a new company set named `name` and shows it: a built-in set with
+    /// factors of 1 and no restrictions, or a company set as it is stored. None has nothing to copy.
     pub(crate) fn copy(&mut self, library: &mut Library, name: &str) -> Result<(), String> {
         let name = name.trim().to_string();
         let set = match &self.shown {
@@ -257,27 +272,63 @@ impl Manager {
     }
 }
 
-/// The table's rows: each limit's label key, the limit, and for a company set the factor that
-/// tightens it.
-fn limits(s: &Snapshot) -> [(&'static str, &Limit, Option<f64>); 14] {
+/// The table's rows: each limit's label, its value as shown, and the limit. A limit the set doesn't
+/// have has no row. Eurocode's holes show as the clearances of M12, M16 and M27 (EN 1090-2 Table
+/// 11's three ranges); the other sets' as each bolt's hole, the bolts a company set allows. A
+/// factor shows to 0.01 (ruling 3: AISC's 2⅔ as 2.67), with a company set's factor alongside; a
+/// hole to 0.0001 mm (13/16 in = 20.6375).
+fn limits(s: &Snapshot) -> Vec<(String, String, Limit)> {
     let edge = s.company.as_ref().map(|c| c.edge_factor);
     let pitch = s.company.as_ref().map(|c| c.pitch_factor);
-    [
-        ("ui.joint_rules.clearance_small", &s.clearance_small, None),
-        ("ui.joint_rules.clearance_medium", &s.clearance_medium, None),
-        ("ui.joint_rules.clearance_large", &s.clearance_large, None),
-        ("ui.joint_rules.edge_min", &s.edge_min, edge),
-        ("ui.joint_rules.end_min", &s.end_min, edge),
-        ("ui.joint_rules.pitch_min", &s.pitch_min, pitch),
-        ("ui.joint_rules.gauge_min", &s.gauge_min, pitch),
-        ("ui.joint_rules.stagger_gauge", &s.stagger_gauge, pitch),
-        ("ui.joint_rules.stagger_pair", &s.stagger_pair, pitch),
-        ("ui.joint_rules.pitch_max_factor", &s.pitch_max_factor, None),
-        ("ui.joint_rules.pitch_max_cap", &s.pitch_max_cap, None),
-        ("ui.joint_rules.edge_max_factor", &s.edge_max_factor, None),
-        ("ui.joint_rules.edge_max_add", &s.edge_max_add, None),
-        ("ui.joint_rules.punch", &s.punch, None),
-    ]
+    let factor = |l: &Limit, f: Option<f64>| value_text((l.value * 100.0).round() / 100.0, f);
+    let mut rows: Vec<(String, String, Limit)> = Vec::new();
+    if s.set == Set::Eurocode {
+        let clearance = |name: &str| s.bolt(name).map(|b| Limit { value: b.hole.value - b.d, ..b.hole.clone() });
+        for (key, name) in
+            [("ui.joint_rules.clearance_small", "M12"), ("ui.joint_rules.clearance_medium", "M16"), ("ui.joint_rules.clearance_large", "M27")]
+        {
+            rows.extend(clearance(name).map(|l| (tr(key).to_string(), factor(&l, None), l)));
+        }
+    } else {
+        for b in s.bolts.iter().filter(|b| s.bolt_allowed(&b.name)) {
+            rows.push((format("ui.joint_rules.hole", &[("bolt", &b.name)]), short(b.hole.value), b.hole.clone()));
+            // A tabulated least edge distance (AISC Table J3.4M or J3.4), the rule its bolt is held to.
+            let tabulated = |e: &Limit| value_text((e.value * 1e4).round() / 1e4, edge);
+            rows.extend(b.edge.iter().map(|e| (format("ui.joint_rules.edge_bolt", &[("bolt", &b.name)]), tabulated(e), e.clone())));
+        }
+    }
+    // The labels name Eurocode's basis, d₀; AISC's and AS's factors multiply the bolt's d.
+    let label = |key: &str| if s.basis == Basis::D { tr(key).replace("d₀", "d") } else { tr(key).to_string() };
+    let cut = |i: usize| s.edge_min_cut.as_ref().and_then(|c| c.get(i).cloned());
+    let weathering = |i: usize| s.pitch_max_weathering.as_ref().and_then(|c| c.get(i).cloned());
+    // The plain edge factor is AS's for sheared edges, and AISC's only for bolts past its table.
+    let edge_min = if s.edge_min_cut.is_some() {
+        "ui.joint_rules.edge_min_sheared"
+    } else if s.bolts.iter().any(|b| b.edge.is_some()) {
+        "ui.joint_rules.edge_min_beyond"
+    } else {
+        "ui.joint_rules.edge_min"
+    };
+    let limits = [
+        (edge_min, Some(s.edge_min.clone()), edge),
+        ("ui.joint_rules.edge_min_machine", cut(1), edge),
+        ("ui.joint_rules.edge_min_rolled", cut(2), edge),
+        ("ui.joint_rules.end_min", Some(s.end_min.clone()), edge),
+        ("ui.joint_rules.pitch_min", Some(s.pitch_min.clone()), pitch),
+        ("ui.joint_rules.gauge_min", Some(s.gauge_min.clone()), pitch),
+        ("ui.joint_rules.stagger_gauge", s.stagger_gauge.clone(), pitch),
+        ("ui.joint_rules.stagger_pair", Some(s.stagger_pair.clone()), pitch),
+        ("ui.joint_rules.pitch_max_factor", Some(s.pitch_max_factor.clone()), None),
+        ("ui.joint_rules.pitch_max_cap", Some(s.pitch_max_cap.clone()), None),
+        ("ui.joint_rules.pitch_max_weathering_factor", weathering(0), None),
+        ("ui.joint_rules.pitch_max_weathering_cap", weathering(1), None),
+        ("ui.joint_rules.edge_max_factor", Some(s.edge_max_factor.clone()), None),
+        ("ui.joint_rules.edge_max_add", s.edge_max_add.clone(), None),
+        ("ui.joint_rules.edge_max_cap", s.edge_max_cap.clone(), None),
+        ("ui.joint_rules.punch", s.punch.clone(), None),
+    ];
+    rows.extend(limits.into_iter().filter_map(|(key, l, f)| l.map(|l| (label(key), factor(&l, f), l))));
+    rows
 }
 
 /// A limit's value, with a company set's factor alongside ("1.2 × 1.1").
@@ -291,13 +342,13 @@ pub(crate) fn value_text(value: f64, factor: Option<f64>) -> String {
 /// Each limit of `s` as the table shows it: label, value, clause, edition and confidence.
 pub(crate) fn limit_rows(s: &Snapshot) -> Vec<[String; 5]> {
     limits(s)
-        .iter()
-        .map(|(key, l, factor)| {
+        .into_iter()
+        .map(|(label, value, l)| {
             let confidence = match l.confidence {
                 Confidence::Checked => "ui.joint_plate.checked",
                 Confidence::Unconfirmed => "ui.joint_plate.unconfirmed",
             };
-            [tr(*key).to_string(), value_text(l.value, *factor), l.clause.clone(), l.edition.clone(), tr(confidence).to_string()]
+            [label, value, l.clause, l.edition, tr(confidence).to_string()]
         })
         .collect()
 }
@@ -345,29 +396,28 @@ pub(crate) fn show(ctx: &egui::Context, app: &mut SolveApp) -> (bool, Option<(Co
 }
 
 fn body(ui: &mut egui::Ui, m: &mut Manager, library: &mut Library) {
-    let mut names = vec![tr!("ui.joint_plate.set_none").to_string(), tr!("ui.joint_plate.set_eurocode").to_string()];
+    let mut names: Vec<String> = BUILT_IN.iter().map(|(_, key)| tr(*key).to_string()).collect();
     names.extend(library.sets().iter().map(|c| c.name.clone()));
     let was = match &m.shown {
-        Shown::Builtin(Set::None) => 0,
-        Shown::Builtin(_) => 1,
-        Shown::Company(name) => library.sets().iter().position(|c| &c.name == name).map_or(1, |i| i + 2),
+        Shown::Builtin(set) => BUILT_IN.iter().position(|b| b.0 == *set).unwrap_or(1),
+        Shown::Company(name) => library.sets().iter().position(|c| &c.name == name).map_or(1, |i| i + BUILT_IN.len()),
     };
     let mut pick = was;
     let shown: Vec<&str> = names.iter().map(String::as_str).collect();
     ui_kit::choice_row(ui, tr!("ui.joint_plate.rule_set"), "fabrication_rules_set", &mut pick, &shown);
     if pick != was {
-        let set = match pick {
-            0 => Shown::Builtin(Set::None),
-            1 => Shown::Builtin(Set::Eurocode),
-            i => library.sets().get(i - 2).map_or_else(Shown::default, |c| Shown::Company(c.name.clone())),
+        let set = match pick.checked_sub(BUILT_IN.len()) {
+            None => BUILT_IN.get(pick).map_or_else(Shown::default, |b| Shown::Builtin(b.0)),
+            Some(i) => library.sets().get(i).map_or_else(Shown::default, |c| Shown::Company(c.name.clone())),
         };
         m.select(library, set);
     }
+    let bolts = m.company(library).map(|c| base_bolts(c.base)).unwrap_or_default();
     if let Some(draft) = &mut m.draft {
         ui_kit::text_row(ui, tr!("ui.joint_rules.edge_factor"), &mut draft.edge_factor, "1.0");
         ui_kit::text_row(ui, tr!("ui.joint_rules.pitch_factor"), &mut draft.pitch_factor, "1.0");
         ui_kit::row(ui, tr!("ui.joint_rules.bolts"), |_| {});
-        let mut boxes: Vec<(&str, &mut bool)> = BOLTS.iter().map(|(n, _)| *n).zip(draft.bolts.iter_mut()).collect();
+        let mut boxes: Vec<(&str, &mut bool)> = bolts.iter().map(String::as_str).zip(draft.bolts.iter_mut()).collect();
         ui_kit::checkbox_grid(ui, &mut boxes, 5);
         ui_kit::status_line(ui, tr!("ui.joint_rules.bolts_hint"), StatusTone::Dim);
         ui_kit::text_row(ui, tr!("ui.joint_rules.thicknesses"), &mut draft.thicknesses, tr!("ui.joint_rules.thicknesses_hint"));

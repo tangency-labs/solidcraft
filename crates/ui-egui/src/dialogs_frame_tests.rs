@@ -4355,7 +4355,7 @@ fn preview_carries_the_checks_of_the_previewed_plate() {
 
 /// The position of bolt `name` in the dialog's list.
 fn bolt(name: &str) -> usize {
-    solidcraft_engine::doc::joint_rules::BOLTS.iter().position(|(n, _)| *n == name).unwrap()
+    solidcraft_engine::doc::joint_rules::bolt_names().iter().position(|n| *n == name).unwrap()
 }
 
 /// The K joint's dialog with one hole line, its rule set chosen as the Rules rows choose it.
@@ -4929,8 +4929,8 @@ fn choose_set(app: &SolveApp, k: &mut crate::dialogs_joint_plate::JointPlate, i:
 
 /// Review Focus 4, Ruling 7: a company set chosen under Custom and Enforce whose bolts leave out
 /// M20 moves the bolt to the next size up it lists, noted, and the spacings up to its tightened
-/// minimums (M24, d₀ 26: edge and end 1.2 × 26 × 1.1 = 34.32, pitch 2.2 × 26 × 1.1 = 62.92 under
-/// the 65 typed). With no bigger size listed, the bolt takes the largest.
+/// minimums (M24, d₀ 26: edge and end 1.2 × 26 × 1.1 = 34.32, rounded up to 34.4 (ruling 4), pitch
+/// 2.2 × 26 × 1.1 = 62.92 under the 65 typed). With no bigger size listed, the bolt takes the largest.
 #[test]
 fn company_set_moves_the_bolt_into_its_list() {
     let (mut app, m) = joint_plate_k();
@@ -4940,19 +4940,153 @@ fn company_set_moves_the_bolt_into_its_list() {
     k.rules.preset = 2;
     [k.edge_distance, k.pitch, k.end_clearance] = ["30 mm", "65 mm", "30 mm"].map(String::from);
     let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, k.step.is_some());
-    assert_eq!((sets.as_slice(), chosen), (["None", "Eurocode (draft)", "Acme", "Small"].map(String::from).as_slice(), 1));
-    choose_set(&app, k, 2);
+    assert_eq!(
+        (sets.as_slice(), chosen),
+        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Acme", "Small"].map(String::from).as_slice(), 1)
+    );
+    choose_set(&app, k, 4);
     assert_eq!(k.rules.company, Some(company("Acme", &["M16", "M24"])));
     assert_eq!(k.rules.bolt, bolt("M24"));
-    assert_eq!([&k.edge_distance, &k.pitch, &k.end_clearance], ["34.32 mm", "65 mm", "34.32 mm"]);
-    assert_eq!(k.moved, ["Bolt M20 → M24 for Acme", "Edge distance 30 → 34.32 mm for M24", "End clearance 30 → 34.32 mm for M24"]);
-    choose_set(&app, k, 3);
+    assert_eq!([&k.edge_distance, &k.pitch, &k.end_clearance], ["34.4 mm", "65 mm", "34.4 mm"]);
+    assert_eq!(k.moved, ["Bolt M20 → M24 for Acme", "Edge distance 30 → 34.4 mm for M24", "End clearance 30 → 34.4 mm for M24"]);
+    choose_set(&app, k, 5);
     assert_eq!(k.rules.bolt, bolt("M16"));
     assert_eq!(k.moved, ["Bolt M24 → M16 for Small"]);
     // Back to Eurocode: M16 is taken, nothing moves.
     choose_set(&app, k, 1);
     assert_eq!((k.rules.company.as_ref(), k.rules.bolt), (None, bolt("M16")));
     assert!(k.moved.is_empty(), "{:?}", k.moved);
+}
+
+/// The set picker's built-in sets: None, Eurocode, AISC, AS.
+const AISC: usize = 2;
+const AS: usize = 3;
+
+/// The rules the dialog sends, by key.
+fn sent_rules(app: &SolveApp, d: &Dialog, keys: &[&str]) -> Vec<Value> {
+    let c = apply_commands(app, d).unwrap();
+    keys.iter().map(|key| c[0].1["rules"][key].clone()).collect()
+}
+
+/// Review Focus 5, ruling 13: switching sets keeps the bolt the new set takes (M20 from Eurocode to
+/// AS) and takes M20 for one it doesn't (M14 isn't in AISC's Table J3.3M), noted; the grade and
+/// steel go to the new set's defaults and the preset refills, nothing left blank. The engine makes
+/// each plate the dialog sends.
+#[test]
+fn switching_sets_keeps_or_resets_the_bolt() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = eurocode_dialog(&mut app, &m);
+    // Long enough for a hole on every member: under Enforce one without is refused.
+    joint_plate(&mut d).reach = "260 mm".into();
+    let k = joint_plate(&mut d);
+    choose_set(&app, k, AS);
+    assert_eq!((k.rules.bolt, k.moved.len()), (bolt("M20"), 0), "{:?}", k.moved);
+    // AS Typical, sheared edges: 1.75 × 20 = 35 → 45, 2.5 × 20 = 50 → 65.
+    assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], ["45 mm", "65 mm", "65 mm", "45 mm"]);
+    assert_eq!(sent_rules(&app, &d, &["set", "bolt", "bolt_grade", "steel"]), [json!("as"), json!("M20"), json!("8.8/s"), json!("c350l0")]);
+    let c = apply_commands(&app, &d).unwrap();
+    app.session.scratch().execute(&c[0].0, &c[0].1).unwrap();
+    // M14 under AS, then AISC: M20, A325 and A500C; Typical refills from Table J3.4M's 26 mm edge
+    // and 2⅔ d = 53.33 (→ 35, 70).
+    let k = joint_plate(&mut d);
+    let was = k.rules.clone();
+    k.rules.bolt = bolt("M14");
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    assert_eq!(k.edge_distance, "35 mm", "AS M14: 1.75 × 14 = 24.5 → 35");
+    choose_set(&app, k, AISC);
+    assert_eq!(k.rules.bolt, bolt("M20"));
+    assert_eq!(k.moved, ["Bolt M14 → M20 for AISC (draft)"]);
+    assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], ["35 mm", "70 mm", "70 mm", "35 mm"]);
+    assert_eq!(sent_rules(&app, &d, &["set", "bolt", "bolt_grade", "steel"]), [json!("aisc"), json!("M20"), json!("a325"), json!("a500c")]);
+    let c = apply_commands(&app, &d).unwrap();
+    app.session.scratch().execute(&c[0].0, &c[0].1).unwrap();
+    // Back to Eurocode: 8.8 and S355 again.
+    let k = joint_plate(&mut d);
+    choose_set(&app, k, 1);
+    assert_eq!(sent_rules(&app, &d, &["set", "bolt", "bolt_grade", "steel"]), [json!("eurocode"), json!("M20"), json!("8.8"), json!("s355")]);
+}
+
+/// Edge Cutting shows under AS only and Execution Class under Eurocode only (ruling 12). Machine
+/// cutting refills AS's Typical edge and end (1.5 × 20 = 30 → 40) and is sent.
+#[test]
+fn edge_cutting_row_only_under_as() {
+    let (mut h, m) = weld_harness();
+    for (set, shown) in [(1, [false, true]), (AISC, [false, false]), (AS, [true, false])] {
+        let mut d = eurocode_dialog(&mut h.app, &m);
+        choose_set(&h.app, joint_plate(&mut d), set);
+        assert_eq!(shown_rows(&mut h, d, ["Edge Cutting", "Execution Class", "Steel Grade"]), [shown[0], shown[1], true], "set {set}");
+    }
+    let mut d = eurocode_dialog(&mut h.app, &m);
+    let k = joint_plate(&mut d);
+    choose_set(&h.app, k, AS);
+    assert_eq!(sent_rules(&h.app, &d, &["edge_cut"]), [Value::Null], "sheared is the command's default");
+    let k = joint_plate(&mut d);
+    let was = k.rules.clone();
+    k.rules.edge_cut = 1;
+    crate::dialogs_joint_plate::rules_changed(&h.app, k, &was);
+    assert_eq!([&k.edge_distance, &k.end_clearance], ["40 mm", "40 mm"]);
+    assert_eq!(sent_rules(&h.app, &d, &["edge_cut"]), [json!("machine")]);
+}
+
+/// Ruling 4: under AISC, Custom and Enforce, a 40 mm pitch moves up to 2⅔ × 20 = 53.33, rounded up
+/// to 53.4 mm, with a note, and the plate as moved passes its own checks. 1/2 in's edge (Table
+/// J3.4's 3/4 in = 19.05 mm) is 19.1 mm from the bump and from the Minimum preset alike.
+#[test]
+fn enforce_bump_rounds_up_under_aisc() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = eurocode_dialog(&mut app, &m);
+    // Long enough for a hole on every member: under Enforce one without is refused.
+    joint_plate(&mut d).reach = "260 mm".into();
+    let k = joint_plate(&mut d);
+    k.rules.preset = 2;
+    k.pitch = "40 mm".into();
+    choose_set(&app, k, AISC);
+    assert_eq!(k.pitch, "53.4 mm");
+    assert_eq!(k.moved, ["Pitch 40 → 53.4 mm for M20"]);
+    assert_eq!([&k.edge_distance, &k.end_clearance], ["35 mm", "35 mm"], "over Table J3.4M's 26 mm: kept");
+    let c = apply_commands(&app, &d).unwrap();
+    assert_eq!(c[0].1["rules"]["mode"], json!("enforce"));
+    app.session.scratch().execute(&c[0].0, &c[0].1).unwrap();
+    let k = joint_plate(&mut d);
+    k.edge_distance = "15 mm".into();
+    let was = k.rules.clone();
+    k.rules.bolt = bolt("1/2 in");
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    assert_eq!(k.edge_distance, "19.1 mm");
+    assert!(k.moved.contains(&"Edge distance 15 → 19.1 mm for 1/2 in".to_string()), "{:?}", k.moved);
+    let was = k.rules.clone();
+    k.rules.preset = 0;
+    crate::dialogs_joint_plate::rules_changed(&app, k, &was);
+    assert_eq!(k.edge_distance, "19.1 mm", "Minimum");
+}
+
+/// Ruling 11 under AISC: a 4 mm fillet leg on a 10 mm plate moves up to Table J2.4's 5 mm, noted;
+/// on a 6.5 mm plate J2.2b holds the leg at 4.5 mm, under J2.4's 5, so it is left alone with no
+/// note (the checks say why). The leg's hint is AISC's default. The engine makes each plate.
+#[test]
+fn enforce_bumps_the_leg_under_aisc() {
+    let (mut app, m) = joint_plate_k();
+    let mut d = eurocode_dialog(&mut app, &m);
+    // Long enough for a hole on every member: under Enforce one without is refused.
+    joint_plate(&mut d).reach = "260 mm".into();
+    let change = |app: &SolveApp, k: &mut crate::dialogs_joint_plate::JointPlate, f: &dyn Fn(&mut crate::dialogs_joint_plate::Rules)| {
+        let was = k.rules.clone();
+        f(&mut k.rules);
+        crate::dialogs_joint_plate::rules_changed(app, k, &was);
+    };
+    for (t, leg, notes) in [("10 mm", "5 mm", vec!["Fillet leg 4 → 5 mm for AISC 360-22 Table J2.4"]), ("6.5 mm", "4 mm", vec![])] {
+        let k = joint_plate(&mut d);
+        k.thickness = t.into();
+        k.leg = "4 mm".into();
+        change(&app, k, &|r| r.set = 0);
+        change(&app, k, &|r| (r.set, r.mode) = (AISC, 0));
+        assert_eq!(k.leg, leg, "t {t}");
+        assert_eq!(k.weld_moved, notes, "t {t}");
+        let c = apply_commands(&app, &d).unwrap();
+        app.session.scratch().execute(&c[0].0, &c[0].1).unwrap_or_else(|e| panic!("t {t}: {e}"));
+    }
+    let hint = tr(crate::dialogs_joint_plate::leg_hint(&joint_plate(&mut d).rules));
+    assert_eq!(hint, "6 mm, or J2.2b's greatest along the plate's edge if smaller");
 }
 
 /// Review Focus 2: a plate keeps its company set after preferences change or delete it. The
@@ -4964,7 +5098,7 @@ fn edit_keeps_a_company_set_missing_from_preferences() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 2);
+    choose_set(&app, joint_plate(&mut d), 4);
     // Long enough for a hole on the chord past the braces: under Enforce a member without one is refused.
     joint_plate(&mut d).reach = "260 mm".into();
     let made = apply_commands(&app, &d).unwrap();
@@ -4979,7 +5113,7 @@ fn edit_keeps_a_company_set_missing_from_preferences() {
         let k = joint_plate(&mut e);
         assert_eq!(k.rules.company.as_ref(), Some(&acme));
         let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, k.step.is_some());
-        assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (3 + library.len(), Some("Acme (saved in this plate)")));
+        assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (5 + library.len(), Some("Acme (saved in this plate)")));
         let c = apply_commands(&app, &e).unwrap();
         assert_eq!(c[0].1["params"], made[0].1, "{library:?}");
     }
@@ -5027,7 +5161,7 @@ fn older_settings_load_with_no_company_sets() {
     assert_eq!(older.preferences.length_decimals, 4);
     assert!(older.preferences.joint_rule_sets.sets().is_empty());
     let (sets, _) = crate::dialogs_joint_plate::set_choices(&older, &crate::dialogs_joint_plate::Rules::default(), false);
-    assert_eq!(sets, ["None", "Eurocode (draft)"]);
+    assert_eq!(sets, ["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)"]);
 }
 
 /// A set refused by `add`, `replace` or `import` leaves the library as it was; an import adds the
@@ -5105,6 +5239,52 @@ fn copy_eurocode_makes_an_editable_company_set() {
     assert!(m.copy(library, "shop").unwrap_err().contains("already exists"));
     m.rename(library, "Yard").unwrap();
     assert_eq!(company_names(&app), ["Shop", "Yard"]);
+}
+
+/// The window shows AISC and AS too: AISC's hole per bolt (Table J3.3's 13/16 in = 20.6375 mm for
+/// 3/4 in) in place of Eurocode's three clearances, each bolt's tabulated least edge distance beside
+/// it (Table J3.4M's 26 mm for M20) with 1.25 d labelled as for bolts past the table, its factors × d
+/// to 0.01 (2⅔ as 2.67) and its bare weathering steel pitch; AS's edge factor per cut, the plain one
+/// labelled sheared. Copying AISC makes a company set on an AISC base whose bolts are AISC's, inch
+/// ones included.
+#[test]
+fn fabrication_rules_copy_an_aisc_set() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::{Company, Set};
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let library = &mut app.preferences.joint_rule_sets;
+    let mut m = Manager::default();
+    let row = |rows: &[[String; 5]], label: &str| rows.iter().find(|r| r[0] == label).cloned().unwrap_or_else(|| panic!("{label}: {rows:?}"));
+    m.select(library, Shown::Builtin(Set::As));
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    assert_eq!(row(&rows, "Least edge distance, machine-cut (× d)")[1..3], ["1.5", "AS 4100 9.5.2"]);
+    assert_eq!(row(&rows, "Least edge distance, sheared or hand flame-cut (× d)")[1..3], ["1.75", "AS 4100 9.5.2"]);
+    assert_eq!(row(&rows, "Hole, M24 (mm)")[1], "26");
+    m.select(library, Shown::Builtin(Set::Aisc));
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    // 17 holes, the 15 bolts Table J3.4M or J3.4 lists an edge for, 11 limits.
+    assert_eq!(rows.len(), 17 + 15 + 11, "{rows:?}");
+    assert!(rows.iter().all(|r| !r[0].contains("clearance") && !r[0].contains("d₀")), "{rows:?}");
+    assert_eq!(row(&rows, "Hole, 3/4 in (mm)")[1..4], ["20.6375", "AISC 360-22 Table J3.3", "AISC 360-22"]);
+    assert_eq!(row(&rows, "Least edge distance, M20 (mm)")[1..3], ["26", "AISC 360-22 Table J3.4M"]);
+    assert_eq!(row(&rows, "Least edge distance, 3/4 in (mm)")[1..3], ["25.4", "AISC 360-22 Table J3.4"]);
+    assert!(!rows.iter().any(|r| r[0] == "Least edge distance, 1-3/8 in (mm)"), "past the table: {rows:?}");
+    assert_eq!(row(&rows, "Least edge distance, bolts past the table (× d)")[1..3], ["1.25", "AISC 360-22 Table J3.4"]);
+    assert_eq!(row(&rows, "Least pitch (× d)")[1..3], ["2.67", "AISC 360-22 J3.4"]);
+    assert_eq!(row(&rows, "Greatest pitch, bare weathering steel (× t)")[1], "14");
+    assert_eq!(row(&rows, "Greatest edge distance cap (mm)")[1], "150");
+    m.copy(library, "US Shop").unwrap();
+    let shop = Company { base: Set::Aisc, edge_factor: 1.0, pitch_factor: 1.0, punching: true, ..company("US Shop", &[]) };
+    assert_eq!(library.get("US Shop"), Some(&shop));
+    let draft = m.draft.as_mut().unwrap();
+    assert_eq!(draft.bolts.len(), 17, "AISC's metric and inch bolts");
+    // AISC's eight metric bolts, then 1/2, 5/8 and 3/4 in.
+    draft.bolts[10] = true;
+    m.save(library).unwrap();
+    assert_eq!(library.get("US Shop").map(|c| c.bolts.clone()), Some(vec!["3/4 in".to_string()]));
+    let rows = crate::dialogs_fabrication_rules::limit_rows(&m.snapshot(library).unwrap());
+    let holes: Vec<&str> = rows.iter().filter(|r| r[0].starts_with("Hole")).map(|r| r[0].as_str()).collect();
+    assert_eq!(holes, ["Hole, 3/4 in (mm)"], "the company set's bolts only");
 }
 
 /// An edit that would loosen the set (an edge factor under 1), or that doesn't read, is refused
@@ -5220,7 +5400,7 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 2);
+    choose_set(&app, joint_plate(&mut d), 4);
     let mut w = Manager::default();
     w.select(&app.preferences.joint_rule_sets, Shown::Company("Acme".into()));
     let follow = |app: &SolveApp, d: &mut Dialog, w: &mut Manager| {
@@ -5238,7 +5418,7 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     assert_eq!((k.rules.company.as_ref(), k.rules.bolt), (Some(&stricter), bolt("M24")));
     assert_eq!(k.moved.first().map(String::as_str), Some("Bolt M20 → M24 for Acme"));
     let (sets, chosen) = crate::dialogs_joint_plate::set_choices(&app, &k.rules, false);
-    assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (3, Some("Acme")));
+    assert_eq!((sets.len(), sets.get(chosen).map(String::as_str)), (5, Some("Acme")));
     let made = apply_commands(&app, &d).unwrap();
     assert_eq!(made[0].1["rules"]["company"], serde_json::to_value(&stricter).unwrap());
     app.dialog = Some(d);
@@ -5253,7 +5433,10 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     let yard = Company { name: "Yard".into(), ..stricter.clone() };
     let k = joint_plate(&mut d);
     assert_eq!(k.rules.company.as_ref(), Some(&yard));
-    assert_eq!(crate::dialogs_joint_plate::set_choices(&app, &k.rules, false), (["None", "Eurocode (draft)", "Yard"].map(String::from).to_vec(), 2));
+    assert_eq!(
+        crate::dialogs_joint_plate::set_choices(&app, &k.rules, false),
+        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)", "Yard"].map(String::from).to_vec(), 4)
+    );
     // A set held but missing from preferences: by name, not "saved in this plate".
     let mut held = k.rules.clone();
     held.company = Some(acme.clone());
@@ -5263,10 +5446,36 @@ fn a_new_plate_follows_the_company_set_the_window_changes() {
     follow(&app, &mut d, &mut w);
     let k = joint_plate(&mut d);
     assert_eq!((k.rules.set, k.rules.company.as_ref()), (1, None));
-    assert_eq!(k.moved.last().map(String::as_str), Some("Yard was deleted; Eurocode is used"));
-    assert_eq!(crate::dialogs_joint_plate::set_choices(&app, &k.rules, false), (["None", "Eurocode (draft)"].map(String::from).to_vec(), 1));
+    assert_eq!(k.moved.last().map(String::as_str), Some("Yard was deleted; Eurocode (draft) is used"));
+    assert_eq!(
+        crate::dialogs_joint_plate::set_choices(&app, &k.rules, false),
+        (["None", "Eurocode (draft)", "AISC (draft)", "AS (draft)"].map(String::from).to_vec(), 1)
+    );
     let made = apply_commands(&app, &d).unwrap();
     assert!(made[0].1["rules"].get("company").is_none_or(Value::is_null), "{}", made[0].1["rules"]);
+}
+
+/// A company set copied from AISC, picked for a new plate and then deleted in the window: the plate
+/// stays on AISC, its base, and the note names AISC, not Eurocode.
+#[test]
+fn deleting_an_aisc_company_set_keeps_aisc_and_says_so() {
+    use crate::dialogs_fabrication_rules::{Manager, Shown};
+    use solidcraft_engine::doc::joint_rules::Set;
+    let (mut app, m) = joint_plate_k();
+    company_sets(&mut app, &[]);
+    let mut w = Manager::default();
+    w.select(&app.preferences.joint_rule_sets, Shown::Builtin(Set::Aisc));
+    w.copy(&mut app.preferences.joint_rule_sets, "US Shop").unwrap();
+    let mut d = eurocode_dialog(&mut app, &m);
+    choose_set(&app, joint_plate(&mut d), 4);
+    assert_eq!(joint_plate(&mut d).rules.set, AISC);
+    w.delete(&mut app.preferences.joint_rule_sets);
+    let (old, new) = w.changed.take().unwrap();
+    let k = joint_plate(&mut d);
+    crate::dialogs_joint_plate::company_changed(&app, k, &old, new.as_ref());
+    assert_eq!((k.rules.set, k.rules.company.as_ref()), (AISC, None));
+    assert_eq!(k.moved.last().map(String::as_str), Some("US Shop was deleted; AISC (draft) is used"));
+    assert_eq!(sent_rules(&app, &d, &["set"]), [json!("aisc")]);
 }
 
 /// I1 for an edit: a stored set that merely shares its name with one in preferences doesn't follow
@@ -5280,7 +5489,7 @@ fn an_edited_plate_keeps_its_stored_set_when_the_window_deletes_it() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 2);
+    choose_set(&app, joint_plate(&mut d), 4);
     joint_plate(&mut d).reach = "260 mm".into();
     let made = apply_commands(&app, &d).unwrap();
     run_all(&mut app, made);
@@ -5301,7 +5510,7 @@ fn an_edited_plate_keeps_its_stored_set_when_the_window_deletes_it() {
     assert_eq!(k.rules.company.as_ref(), Some(&acme));
     // Picked from preferences in this edit, it follows a save.
     let was = k.rules.clone();
-    crate::dialogs_joint_plate::choose_set(&app, &mut k.rules, 2);
+    crate::dialogs_joint_plate::choose_set(&app, &mut k.rules, 4);
     crate::dialogs_joint_plate::rules_changed(&app, k, &was);
     let (old, new) = change(&mut app, &mut w, "1.5");
     let k = joint_plate(&mut e);
@@ -5328,7 +5537,7 @@ fn an_edited_plate_keeps_its_stored_set_equal_to_the_librarys() {
     let (mut app, m) = joint_plate_k();
     company_sets(&mut app, std::slice::from_ref(&acme));
     let mut d = eurocode_dialog(&mut app, &m);
-    choose_set(&app, joint_plate(&mut d), 2);
+    choose_set(&app, joint_plate(&mut d), 4);
     joint_plate(&mut d).reach = "260 mm".into();
     let made = apply_commands(&app, &d).unwrap();
     run_all(&mut app, made);

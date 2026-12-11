@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, btree_map};
 use crate::expr::{Kind, Value};
 use crate::frame::{MemberProfile, Profile};
 use crate::gusset::{Member, free_name, length};
-use crate::joint_rules::{self, BoltGrade, Confidence, EdgeGrade, Exc, HoleMaking, Limit, Mode, Set, SteelGrade};
+use crate::joint_rules::{self, Basis, BoltGrade, Confidence, EdgeCut, EdgeGrade, Exc, HoleMaking, Limit, Mode, Set, SteelGrade};
 use crate::lineage::Traced;
 use crate::{DocError, Document, Expr, Feature, FeatureKind, ModelState, PlaneRef, Result, ScrewThread};
 use cad_values::{Loop2, Plane, Region2, Vec2, Vec3};
@@ -161,7 +161,7 @@ pub enum Finish {
 #[serde(default, deny_unknown_fields)]
 pub struct Weld {
     pub prep: Prep,
-    /// The fillet's leg z, with `square`; none: min(6 mm, t) ([`WeldSizes::leg`]).
+    /// The fillet's leg z, with `square`; none: the set's default ([`default_leg`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     #[walk(length = "Fillet Leg")]
     pub leg: Option<Expr>,
@@ -199,9 +199,9 @@ impl Weld {
         *self == Weld::default()
     }
 
-    /// The settings worked out with `vals`, and `hole_chamfer`'s size: a value that doesn't
-    /// evaluate is refused naming it. The limits are [`check_weld`]'s.
-    pub fn sizes(&self, vals: &BTreeMap<String, Value>, hole_chamfer: &Expr) -> Result<WeldSizes> {
+    /// The settings worked out with `vals`, and `hole_chamfer`'s size, on a plate under rule set
+    /// `set`: a value that doesn't evaluate is refused naming it. The limits are [`check_weld`]'s.
+    pub fn sizes(&self, vals: &BTreeMap<String, Value>, hole_chamfer: &Expr, set: Set) -> Result<WeldSizes> {
         let read = |what: &str, e: &Expr, k| crate::eval::val(vals, e, k).map_err(|err| invalid(format!("the joint plate's {what}: {err}")));
         Ok(WeldSizes {
             prep: self.prep,
@@ -213,6 +213,7 @@ impl Weld {
             overhang: self.overhang,
             process: self.process,
             finish: self.finish,
+            set,
         })
     }
 }
@@ -221,7 +222,7 @@ impl Weld {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeldSizes {
     pub prep: Prep,
-    /// The fillet's leg z, as stored; none: min(6 mm, t) ([`WeldSizes::leg`]).
+    /// The fillet's leg z, as stored; none: the set's default ([`default_leg`]).
     pub leg: Option<f64>,
     pub angle: f64,
     pub land: f64,
@@ -231,18 +232,23 @@ pub struct WeldSizes {
     pub overhang: Overhang,
     pub process: Process,
     pub finish: Finish,
+    /// The plate's rule set, which the default leg follows.
+    pub set: Set,
 }
 
 impl WeldSizes {
-    /// The fillet's leg on a plate `t` thick: the one stored, else min(6 mm, t).
+    /// The fillet's leg on a plate `t` thick: the one stored, else the set's default.
     pub fn leg(&self, t: f64) -> f64 {
-        self.leg.unwrap_or_else(|| default_leg(t))
+        self.leg.unwrap_or_else(|| default_leg(t, self.set))
     }
 }
 
-/// The fillet leg of a plate `t` thick that stores none: min(6 mm, t).
-pub fn default_leg(t: f64) -> f64 {
-    6f64.min(t)
+/// The fillet leg of a plate `t` thick under rule set `set` that stores none: min(6 mm, t), or
+/// under a set with a greatest leg along a plate's edge (AISC J2.2b: t − 2 from 6 mm) min(6 mm,
+/// that leg), so the default never breaks it.
+pub fn default_leg(t: f64, set: Set) -> f64 {
+    let most = joint_rules::weld_limits(set).and_then(|w| w.leg_max(t)).unwrap_or(t);
+    6f64.min(most)
 }
 
 /// A chamfer of none, as a new plate stores it.
@@ -330,6 +336,18 @@ impl Check {
     fn rule(level: Level, text: String, limit: &Limit) -> Self {
         Check { level, text, clause: Some(limit.clause.clone()), edition: Some(limit.edition.clone()), confidence: Some(limit.confidence) }
     }
+
+    /// An Info that a rule has no confirmed value (ruling 8), citing `clause` where there is one:
+    /// never passed or failed.
+    fn unconfirmed(text: &str, clause: Option<&str>) -> Self {
+        Check {
+            level: Level::Info,
+            text: format!("{text} (unconfirmed: check by hand)"),
+            clause: clause.map(String::from),
+            edition: None,
+            confidence: Some(Confidence::Unconfirmed),
+        }
+    }
 }
 
 fn invalid(s: impl Into<String>) -> DocError {
@@ -378,7 +396,7 @@ fn laid_out(
         end_clearance,
         fixing: _,
         thread: _,
-        rules: _,
+        rules,
         weld,
         hole_chamfer,
     } = kind
@@ -424,7 +442,7 @@ fn laid_out(
         Some(_) => return Err(invalid(format!("a joint plate fits 1 to {MAX_HOLES_PER_RUN} holes a member"))),
     };
     let t = value(thickness, true)?;
-    let weld = weld.sizes(vals, hole_chamfer)?;
+    let weld = weld.sizes(vals, hole_chamfer, rules.as_ref().map_or(Set::None, |r| r.snapshot.set))?;
     check_weld(&weld, t)?;
     let face = match weld.prep {
         Prep::Square => None,
@@ -897,9 +915,9 @@ pub(crate) fn member_cut_error(what: &str, e: solidcraft_kernel::KernelError) ->
 /// anything but a setscrew, a setscrew without one, or both a rule set's bolt and a thread) fails.
 pub fn fixing_of(kind: &FeatureKind) -> Result<(Fixing, Option<ScrewThread>)> {
     let FeatureKind::FrameJointPlate { fixing, thread, rules, .. } = kind else { return Err(invalid("not a joint plate")) };
-    let name = match (fixing, thread, rules) {
-        (Fixing::Setscrew, None, Some(r)) => r.bolt.as_str(),
-        (Fixing::Setscrew, Some(t), None) => t.as_str(),
+    let (name, ruled) = match (fixing, thread, rules) {
+        (Fixing::Setscrew, None, Some(r)) => (r.bolt.as_str(), true),
+        (Fixing::Setscrew, Some(t), None) => (t.as_str(), false),
         (Fixing::Setscrew, None, None) => return Err(invalid("a setscrew joint plate needs a thread, such as M12")),
         (Fixing::Setscrew, Some(_), Some(_)) => {
             return Err(invalid("a setscrew under a rule set takes the rule set's bolt as its thread: leave out the thread"));
@@ -915,7 +933,12 @@ pub fn fixing_of(kind: &FeatureKind) -> Result<(Fixing, Option<ScrewThread>)> {
         None => {
             // A hostile name is shown cut short.
             let shown: String = name.chars().take(16).collect();
-            Err(invalid(format!("thread {shown:?}: a setscrew takes an ISO metric coarse thread from M3 to M36")))
+            // Ruling 11: the tapped thread is ISO metric coarse only, so no inch setscrews yet.
+            Err(invalid(if ruled {
+                format!("bolt {shown:?}: a setscrew takes a metric bolt (an ISO metric coarse thread); pick a metric bolt such as M20")
+            } else {
+                format!("thread {shown:?}: a setscrew takes an ISO metric coarse thread from M3 to M36")
+            }))
         }
     }
 }
@@ -1132,10 +1155,13 @@ pub fn checks_for(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Feature
     Ok(out)
 }
 
-fn set_name(set: Set) -> &'static str {
+/// A rule set's name, as checks and refusals give it.
+pub fn set_name(set: Set) -> &'static str {
     match set {
         Set::None => "None",
         Set::Eurocode => "Eurocode",
+        Set::Aisc => "AISC",
+        Set::As => "AS",
     }
 }
 
@@ -1145,12 +1171,15 @@ fn rules_name(s: &joint_rules::Snapshot) -> &str {
 }
 
 /// The rule set's checks of joint plate `kind`, laid out as `laid` with `settings` and held by
-/// `fixing`; none without a rule set. First an Info naming the set, then a company set's
-/// restrictions, then each limit (tightened by the company set's factors), `Ok` when met and, when
-/// broken, an `Error` under Enforce or a `Warn` under Warn only. Arithmetic on the stored
-/// dimensions; t is the thinner of the plate and the thinnest tube wall (spec §11). A rivet's
-/// hole is typed, so it isn't held to a bolt's; a plug weld has no limits; a setscrew's thread
-/// engagement is checked where Table 5.10 has a confirmed value. Then P3's top edge chamfer and
+/// `fixing`; none without a rule set. A bolt, bolt grade or steel the set doesn't take fails,
+/// naming it and the set. First an Info naming the set, then a company set's restrictions, then
+/// each limit (tightened by the company set's factors), `Ok` when met and, when broken, an `Error`
+/// under Enforce or a `Warn` under Warn only; an unconfirmed limit is an Info either way. Each
+/// text uses the set's basis (d₀ or d) and names a tabulated edge distance's table and an AS
+/// edge's cutting. Arithmetic on the stored dimensions; t is the thinner of the plate and the
+/// thinnest tube wall (spec §11). A rivet's hole is typed, so it isn't held to a bolt's; a plug
+/// weld has no limits; a setscrew's thread engagement is checked where Table 5.10 has a confirmed
+/// value. A rule the set has no value for is one Info (ruling 8). Then P3's top edge chamfer and
 /// the weld rules ([`weld_rule_checks`]).
 fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, weld: &WeldSizes, fixing: Fixing) -> Result<Vec<Check>> {
     let FeatureKind::FrameJointPlate { rules: Some(rules), .. } = kind else { return Ok(Vec::new()) };
@@ -1163,15 +1192,26 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
             return Err(invalid(format!("company set \"{}\": base {} isn't the stored rule set {}", c.name, set_name(c.base), set_name(s.set))));
         }
     }
+    let set = set_name(s.set);
     // Only bolts and setscrews have a bolt size.
-    let d = match (fixing, joint_rules::bolt(&rules.bolt)) {
+    let bolt_row = match (fixing, s.bolt(&rules.bolt)) {
         (Fixing::Rivet | Fixing::PlugWeld, _) => None,
-        (_, Some(d)) => Some(d),
+        (_, Some(b)) => Some(b),
         (_, None) => {
-            let names: Vec<&str> = joint_rules::BOLTS.iter().map(|(n, _)| *n).collect();
-            return Err(invalid(format!("unknown bolt `{:.20}`: a joint plate's rule set takes {}", rules.bolt, names.join(", "))));
+            // A hostile name is shown cut short.
+            let shown: String = rules.bolt.chars().take(16).collect();
+            // A hand-edited empty table never reads as "takes " and nothing.
+            let takes = if s.bolts.is_empty() { "no bolts".to_string() } else { s.bolt_list() };
+            return Err(invalid(format!("unknown bolt `{shown}`: the {set} rule set takes {takes}")));
         }
     };
+    // A hand-edited grade or steel from another set is refused, naming both sets.
+    for (what, name, of) in [("bolt grade", rules.bolt_grade.name(), rules.bolt_grade.set()), ("steel", rules.steel.name(), rules.steel.set())] {
+        if of != s.set {
+            return Err(invalid(format!("{what} {name} belongs to the {} rule set, not {set}", set_name(of))));
+        }
+    }
+    let d = bolt_row.map(|b| b.d);
     let walls = laid.iter().flat_map(|j| j.walls.iter().copied());
     let thinnest_wall = walls.clone().fold(f64::INFINITY, f64::min);
     let t = walls.clone().fold(settings.thickness, f64::min);
@@ -1220,7 +1260,7 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
         }
     }
     // The hole is the bolt's normal round hole: an edit of the stored hole doesn't loosen the
-    // d₀ limits below.
+    // limits below.
     match (&settings.holes, d) {
         (Some(h), _) if fixing == Fixing::Rivet => {
             out.push(Check::new(Level::Info, format!("rivet hole {} mm: from the rivet maker's data, not checked", mm(h.d0))));
@@ -1228,10 +1268,10 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
         (Some(_), _) if fixing == Fixing::PlugWeld => out.push(Check::new(Level::Info, "no rule-set limits for plug welds")),
         _ => {}
     }
-    if let (Some(h), Some(d)) = (&settings.holes, d) {
-        let (l, hole, bolt) = (s.clearance(d), s.hole(d), &rules.bolt);
+    if let (Some(h), Some(b)) = (&settings.holes, bolt_row) {
+        let (l, hole, bolt) = (&b.hole, b.hole.value, &rules.bolt);
         out.push(if (h.d0 - hole).abs() <= 1e-9 {
-            Check::rule(Level::Ok, format!("hole {} mm = {bolt} + {} mm", mm(h.d0), mm(l.value)), l)
+            Check::rule(Level::Ok, format!("hole {} mm = {bolt} + {} mm", mm(h.d0), mm(hole - b.d)), l)
         } else {
             let text = format!("hole {} mm isn't {bolt}'s normal round hole {} mm ({}); make it {} mm", mm(h.d0), mm(hole), l.clause, mm(hole));
             Check::rule(broken, text, l)
@@ -1241,7 +1281,8 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
     let mut notes = Vec::new();
     // `what` `v` mm against `bound` (its text, such as "1.2 d₀ = 26.4 mm") at least or at most
     // `limit` mm, `l` tightened by the company set's `factor`: met, or broken with the fix. A
-    // tightened limit's clause is "<clause> × <factor>, <company>" (plan Ruling 6).
+    // tightened limit's clause is "<clause> × <factor>, <company>" (plan Ruling 6). An
+    // unconfirmed limit is never passed or failed: an Info saying so.
     let mut check = |what: &str, v: f64, at_least: bool, limit: f64, bound: String, l: &Limit, factor: f64, fix: Option<&str>| {
         // A value typed as the limit itself passes, whatever the last bit of its product.
         let met = if at_least { v >= limit - 1e-9 } else { v <= limit + 1e-9 };
@@ -1250,7 +1291,10 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
             Some(c) if factor > 1.0 => format!("{} × {}, {}", l.clause, mm(factor), c.name),
             _ => l.clause.clone(),
         };
-        let mut c = if met {
+        let mut c = if l.confidence == Confidence::Unconfirmed {
+            let text = if met { format!("{what} {} mm {sign} {bound}", mm(v)) } else { format!("{what} {} mm is {word} {bound}", mm(v)) };
+            Check::rule(Level::Info, format!("{text} ({cite}, unconfirmed: check by hand)"), l)
+        } else if met {
             Check::rule(Level::Ok, format!("{what} {} mm {sign} {bound}", mm(v)), l)
         } else {
             let fix = fix.map_or_else(|| format!("make it at {least} {} mm", mm(limit)), String::from);
@@ -1259,66 +1303,132 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
         c.clause = Some(cite);
         out.push(c);
     };
-    let d0_bound = |l: &Limit, factor: f64, limit: f64| {
-        let factor = if factor > 1.0 { format!(" × {}", mm(factor)) } else { String::new() };
-        format!("{} d₀{factor} = {} mm", mm(l.value), mm(limit))
+    // The set's basis (rule 3): "d₀" (Eurocode) or "d" (AISC, AS); factors are shown to 0.01
+    // (AISC's 2⅔ as 2.67).
+    let sym = match s.basis {
+        Basis::D0 => "d₀",
+        Basis::D => "d",
     };
+    let fx = |f: f64| mm((f * 100.0).round() / 100.0);
+    let times = |factor: f64| if factor > 1.0 { format!(" × {}", mm(factor)) } else { String::new() };
+    let basis_bound = |l: &Limit, factor: f64, limit: f64| format!("{} {sym}{} = {} mm", fx(l.value), times(factor), mm(limit));
+    // A least limit that isn't a whole 0.01 mm (2⅔ d = 53.333…) is held at it rounded up to
+    // 0.1 mm, as the presets store it (rulings 3 and 4): the text gives a value to type.
+    let least = joint_rules::least_to_type;
     let (ef, pf) = (s.edge_factor(), s.pitch_factor());
     // A plug weld has no bolt spacing limits; punching holds for any hole in the plate.
     if let Some(h) = settings.holes.as_ref().filter(|_| fixing != Fixing::PlugWeld) {
         // An edited hole smaller than the bolt's normal one doesn't lower the limits; a rivet's
         // typed hole is its own.
-        let d0 = d.map_or(h.d0, |d| h.d0.max(s.hole(d)));
-        check("edge distance", h.edge, true, s.edge_min(d0), d0_bound(&s.edge_min, ef, s.edge_min(d0)), &s.edge_min, ef, None);
+        let d0 = bolt_row.map_or(h.d0, |b| h.d0.max(b.hole.value));
+        // A rivet's typed hole has no bolt row: its limits take its hole as d (and d₀), with no
+        // tabulated edge distance.
+        let (d, table) = bolt_row.map_or((d0, None), |b| (b.d, b.edge.as_ref()));
+        // The edge or end rule's bound: a tabulated distance ("Table J3.4M's 26 mm for M20"), or
+        // factor × basis, naming the edge cutting where the set has a factor per cut. A tabulated
+        // distance held at another value (tightened, or rounded up to 0.1 mm: 7/8 in's 28.575 mm
+        // → 28.6 mm) shows the value checked.
+        let edge_bound = |l: &Limit, limit: f64| {
+            if table.is_some() {
+                let name = l.clause.strip_prefix(&format!("{} ", l.edition)).unwrap_or(&l.clause);
+                let tightened = if ef > 1.0 {
+                    format!(" × {} = {} mm", mm(ef), mm(limit))
+                } else if (limit - l.value).abs() > 1e-9 {
+                    format!(" → {} mm", mm(limit))
+                } else {
+                    String::new()
+                };
+                format!("{name}'s {} mm for {}{tightened}", mm(l.value), rules.bolt)
+            } else if s.edge_min_cut.is_some() {
+                format!("{} for {}", basis_bound(l, ef, limit), cut_name(rules.edge_cut))
+            } else {
+                basis_bound(l, ef, limit)
+            }
+        };
+        let (edge_min, l) = s.edge_rule(&s.edge_min, table, d, d0, rules.edge_cut);
+        let edge_min = least(edge_min);
+        check("edge distance", h.edge, true, edge_min, edge_bound(l, edge_min), l, ef, None);
         if let Some(max) = s.edge_max(t, rules.exposed) {
-            let bound = format!("{}t + {} = {} mm for t = {} mm", mm(s.edge_max_factor.value), mm(s.edge_max_add.value), mm(max), mm(t));
+            let add = s.edge_max_add.as_ref().map_or_else(String::new, |l| format!(" + {}", mm(l.value)));
+            let rule = format!("{}t{add}", mm(s.edge_max_factor.value));
+            let rule = s.edge_max_cap.as_ref().map_or_else(|| rule.clone(), |c| format!("min({rule}, {})", mm(c.value)));
+            let bound = format!("{rule} = {} mm for t = {} mm", mm(max), mm(t));
             check("edge distance", h.edge, false, max, bound, &s.edge_max_factor, 1.0, None);
         }
-        check("pitch", h.pitch, true, s.pitch_min(d0), d0_bound(&s.pitch_min, pf, s.pitch_min(d0)), &s.pitch_min, pf, None);
-        let max = s.pitch_max(t);
-        let bound = format!("min({}t, {}) = {} mm for t = {} mm", mm(s.pitch_max_factor.value), mm(s.pitch_max_cap.value), mm(max), mm(t));
-        check("pitch", h.pitch, false, max, bound, &s.pitch_max_factor, 1.0, None);
+        let min = least(s.pitch_min(d, d0));
+        check("pitch", h.pitch, true, min, basis_bound(&s.pitch_min, pf, min), &s.pitch_min, pf, None);
+        let max = s.pitch_max(t, rules.steel);
+        let (f, cap) = s.pitch_max_limits(rules.steel);
+        let bound = format!("min({}t, {}) = {} mm for t = {} mm", mm(f.value), mm(cap.value), mm(max), mm(t));
+        check("pitch", h.pitch, false, max, bound, f, 1.0, None);
         if let recipe::Lines::Two { gauge, staggered } = h.lines {
             if staggered {
-                let min = s.gauge_min(d0, true);
-                check("gauge", gauge, true, min, d0_bound(&s.stagger_gauge, pf, min), &s.stagger_gauge, pf, None);
-                // Note 5 holds every pair: two holes of one line, a pitch apart, as well as a
-                // diagonal pair of the two lines.
+                if let Some(l) = &s.stagger_gauge {
+                    let min = least(s.gauge_min(d, d0, true));
+                    check("gauge", gauge, true, min, basis_bound(l, pf, min), l, pf, None);
+                }
+                // The pair limit holds every pair: two holes of one line, a pitch apart, as well as
+                // a diagonal pair of the two lines.
                 let pair = solidcraft_feature_frames::frames_route::joint_plate_stagger_pair(gauge, h.pitch).min(h.pitch);
-                let min = s.stagger_pair_min(d0);
+                let min = least(s.stagger_pair_min(d, d0));
                 let fix = format!("make the gauge or the pitch larger, for at least {} mm", mm(min));
-                check("staggered hole spacing", pair, true, min, d0_bound(&s.stagger_pair, pf, min), &s.stagger_pair, pf, Some(&fix));
+                check("staggered hole spacing", pair, true, min, basis_bound(&s.stagger_pair, pf, min), &s.stagger_pair, pf, Some(&fix));
             } else {
-                let min = s.gauge_min(d0, false);
-                check("gauge", gauge, true, min, d0_bound(&s.gauge_min, pf, min), &s.gauge_min, pf, None);
+                let min = least(s.gauge_min(d, d0, false));
+                check("gauge", gauge, true, min, basis_bound(&s.gauge_min, pf, min), &s.gauge_min, pf, None);
             }
         }
-        check("end clearance", h.end_clear, true, s.end_min(d0), d0_bound(&s.end_min, ef, s.end_min(d0)), &s.end_min, ef, None);
+        // The end takes the edge rule under AISC and AS: its value and clause are the edge's,
+        // its confidence the end rule's where that is the weaker.
+        let (end_min, l) = s.edge_rule(&s.end_min, table, d, d0, rules.edge_cut);
+        let end_min = least(end_min);
+        let confidence = if s.end_min.confidence == Confidence::Unconfirmed { Confidence::Unconfirmed } else { l.confidence };
+        let l = Limit { confidence, ..l.clone() };
+        check("end clearance", h.end_clear, true, end_min, edge_bound(&l, end_min), &l, ef, None);
     }
-    if let Some(h) = &settings.holes {
+    if let Some(h) = &settings.holes
+        && rules.holes == HoleMaking::Punched
+    {
         let d0 = h.d0;
-        if rules.holes == HoleMaking::Punched {
-            let max = s.punch.value * d0;
-            // A plug weld punches the plate only: the members aren't holed.
-            let punched = if fixing == Fixing::PlugWeld { settings.thickness } else { thickest };
-            check("punched holes: thickness", punched, false, max, d0_bound(&s.punch, 1.0, max), &s.punch, 1.0, Some("drill the holes"));
-            // The note is of bolted lap joints: not a rivet's or a plug weld's.
-            if d.is_some() && matches!(rules.bolt_grade, BoltGrade::G8_8 | BoltGrade::G10_9) {
-                let grade = if rules.bolt_grade == BoltGrade::G8_8 { "8.8" } else { "10.9" };
-                let exc = match rules.exc {
-                    Exc::Exc1 => "EXC1",
-                    Exc::Exc2 => "EXC2",
-                    Exc::Exc3 => "EXC3",
-                    Exc::Exc4 => "EXC4",
-                };
-                let text =
-                    format!("Punched holes not reamed don't suit fatigue loading, slip-resistant joints or lap joints with {grade} bolts ({exc})");
-                notes.push(Check::rule(Level::Info, text, &s.punch));
+        match (&s.punch, s.set) {
+            (Some(punch), _) => {
+                let max = punch.value * d0;
+                let bound = format!("{} d₀ = {} mm", fx(punch.value), mm(max));
+                // A plug weld punches the plate only: the members aren't holed.
+                let punched = if fixing == Fixing::PlugWeld { settings.thickness } else { thickest };
+                check("punched holes: thickness", punched, false, max, bound, punch, 1.0, Some("drill the holes"));
+                // The note is EN 1090-2's (ruling 12: execution classes are Eurocode only), of
+                // bolted lap joints: not a rivet's or a plug weld's.
+                if s.set == Set::Eurocode && d.is_some() && matches!(rules.bolt_grade, BoltGrade::G8_8 | BoltGrade::G10_9) {
+                    let grade = if rules.bolt_grade == BoltGrade::G8_8 { "8.8" } else { "10.9" };
+                    let exc = match rules.exc {
+                        Exc::Exc1 => "EXC1",
+                        Exc::Exc2 => "EXC2",
+                        Exc::Exc3 => "EXC3",
+                        Exc::Exc4 => "EXC4",
+                    };
+                    let text = format!(
+                        "Punched holes not reamed don't suit fatigue loading, slip-resistant joints or lap joints with {grade} bolts ({exc})"
+                    );
+                    notes.push(Check::rule(Level::Info, text, punch));
+                }
             }
+            // Ruling 8: AISC has no thickness limit (✓); AS/NZS 5131's isn't confirmed.
+            (None, Set::Aisc) => notes.push(Check {
+                level: Level::Info,
+                text: "punched holes: no thickness limit (AISC 360-22 M2.5, RCSC 3.3)".into(),
+                clause: Some("AISC 360-22 M2.5, RCSC 3.3".into()),
+                edition: Some("AISC 360-22".into()),
+                confidence: Some(Confidence::Checked),
+            }),
+            (None, Set::As) => notes.push(Check::unconfirmed("punched holes: AS/NZS 5131 6.7's limit isn't confirmed", Some("AS/NZS 5131 6.7"))),
+            // Eurocode has a limit; no set, no checks.
+            (None, Set::None | Set::Eurocode) => {}
         }
     }
     // The tapped wall holds the setscrew's thread: Appendix A confirms Table 5.10 for 8.8 in S355
-    // only; any other pair is left to the engineer, never passed or failed.
+    // only; any other pair, and any set without a value (ruling 8), is left to the engineer,
+    // never passed or failed.
     if let (Fixing::Setscrew, Some(d), Some(_)) = (fixing, d, &settings.holes) {
         match (&s.setscrew_engagement, rules.bolt_grade, rules.steel) {
             (Some(l), BoltGrade::G8_8, SteelGrade::S355) => {
@@ -1327,15 +1437,29 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
                 let fix = "use members with a thicker wall, or bolts through them";
                 check("near wall", thinnest_wall, true, min, bound, l, 1.0, Some(fix));
             }
-            (_, grade, steel) => {
+            (_, grade, steel) if s.set == Set::Eurocode => {
                 let text = format!("no confirmed Table 5.10 value for {} in {}: check by hand", grade.name(), steel.name());
                 notes.push(Check::new(Level::Info, text));
             }
+            _ => notes.push(Check::unconfirmed(&format!("setscrew: no {set} value for the thread's engagement in the tapped wall"), None)),
         }
     }
     out.extend(notes);
     // P3 edges are rounded to a radius of at least 2 mm: the top edge chamfer stands for it.
-    if rules.edge_grade == EdgeGrade::P3 {
+    // Where the set gives no radius, one note (ruling 8).
+    if rules.edge_grade == EdgeGrade::P3 && s.p3_radius.is_none() {
+        match s.set {
+            Set::Aisc => {
+                out.push(Check::new(Level::Info, "edge grade P3: AISC leaves edges for coating to the specification; check the edge radius by hand"));
+            }
+            Set::As => out.push(Check::unconfirmed(
+                "edge grade P3: AS/NZS 5131 9.8.4 takes P1–P3, but its edge radius isn't confirmed",
+                Some("AS/NZS 5131 9.8.4"),
+            )),
+            // Eurocode has a radius; no set, no checks.
+            Set::None | Set::Eurocode => {}
+        }
+    } else if rules.edge_grade == EdgeGrade::P3 {
         let c = weld.top_chamfer;
         let (level, text) = if c >= P3_EDGE - 1e-9 {
             (Level::Ok, format!("top edge chamfer {} mm ≥ {} mm for edge grade P3", mm(c), mm(P3_EDGE)))
@@ -1360,10 +1484,17 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
         };
         out.push(Check { level, text, clause: Some("ISO 8501-3 Table 1".into()), edition: None, confidence: Some(Confidence::Checked) });
     }
-    if let Some(w) = joint_rules::weld_limits(s.set) {
-        weld_rule_checks(&mut out, weld, &w, laid, settings, broken);
-    }
+    weld_rule_checks(&mut out, weld, joint_rules::weld_limits(s.set).as_ref(), s.set, laid, settings, broken);
     Ok(out)
+}
+
+/// How a plate's edges are cut, as the AS edge checks name it.
+fn cut_name(cut: EdgeCut) -> &'static str {
+    match cut {
+        EdgeCut::Sheared => "sheared or hand flame-cut edges",
+        EdgeCut::Machine => "machine flame-cut, sawn or planed edges",
+        EdgeCut::Rolled => "rolled edges",
+    }
 }
 
 /// ISO 8501-3 Table 1: grade P3's least edge radius, mm.
@@ -1378,9 +1509,13 @@ const NO_WELD: f64 = 1.0;
 const GALVANIZING: &str = "GAA Design Manual T1, UK galvanizers on ISO 14713-2 (secondary)";
 /// EN 1993-1-8's edition the flare clauses cite.
 const EN_1993_EDITION: &str = "EN 1993-1-8:2005";
+/// AISC 360's edition the flare clauses cite.
+const AISC_EDITION: &str = "AISC 360-22";
+/// AISC 360-22 J2.1a: a flare's radius under this (mm) makes it a reinforcing fillet only.
+const FLARE_R_MIN: f64 = 10.0;
 
 /// The least fillet leg on a plate `t` thick: [`LEG_MIN`], or `t` on a thinner plate, so the
-/// default leg min(6 mm, t) always meets it.
+/// set's default ([`default_leg`]) always meets it.
 pub fn leg_floor(t: f64) -> f64 {
     LEG_MIN.min(t)
 }
@@ -1519,10 +1654,20 @@ pub(crate) fn galvanizing_vents(area: f64) -> Option<&'static str> {
 }
 
 /// The rule set's weld checks of a plate laid out as `laid` with `settings` and welded as `weld`,
-/// against `w`, a limit broken at `broken` (ruling 11): the fillet's least leg and the bevel's
-/// ranges are limits; the run length, the toe and the finish are warnings in every mode, and the
-/// flare throat is a guide.
-fn weld_rule_checks(out: &mut Vec<Check>, weld: &WeldSizes, w: &joint_rules::WeldLimits, laid: &[Laid], settings: &recipe::Settings, broken: Level) {
+/// against `w`, the weld limits of `set` (none: AS, ruling 8, one note), a limit broken at
+/// `broken` (ruling 11): the fillet's least and greatest leg and the bevel's ranges are limits;
+/// the run length, the toe and the finish are warnings in every mode. The flare throat is a guide,
+/// or the set's rule (AISC, ruling 10). The toe and the finish checks run under every set (ruling
+/// 9).
+fn weld_rule_checks(
+    out: &mut Vec<Check>,
+    weld: &WeldSizes,
+    w: Option<&joint_rules::WeldLimits>,
+    set: Set,
+    laid: &[Laid],
+    settings: &recipe::Settings,
+    broken: Level,
+) {
     let mm = crate::frame::short;
     let t = settings.thickness;
     let rule = |level, text: String, clause: &str, edition: Option<&str>, confidence| Check {
@@ -1532,34 +1677,99 @@ fn weld_rule_checks(out: &mut Vec<Check>, weld: &WeldSizes, w: &joint_rules::Wel
         edition: edition.map(String::from),
         confidence: Some(confidence),
     };
+    if w.is_none() && set == Set::As {
+        let text = "weld sizes and preparation: AS/NZS 1554.1 and AS 4100 9.6.3.2's limits aren't confirmed";
+        out.push(Check::unconfirmed(text, Some("AS/NZS 1554.1, AS 4100 9.6.3.2")));
+    }
+    let per_joint: Vec<Vec<MemberWelds>> = laid.iter().map(|j| member_welds(&j.layout, weld)).collect();
+    // Each member of each joint: its name, wall, welds and contact area.
+    let members = || {
+        laid.iter()
+            .zip(&per_joint)
+            .flat_map(|(j, welds)| j.members.iter().zip(&j.walls).zip(welds).zip(&j.layout.contact).map(|(((m, w), ws), a)| (m, *w, ws, *a)))
+    };
     if weld.prep == Prep::Square {
         let z = weld.leg(t);
-        let (a, l) = (joint_rules::THROAT * z, &w.throat_min);
-        out.push(if a >= l.value - 1e-9 {
-            Check::rule(Level::Ok, format!("fillet leg {} mm: throat {} mm ≥ {} mm", mm(z), mm(a), mm(l.value)), l)
-        } else {
+        if let Some(w) = w {
+            // The least leg: by the throat (EN), or by the thinner of the plate and the wall at
+            // each weld (AISC Table J2.4), where the welded member that asks for most governs.
+            let governing = members()
+                .filter(|(_, _, welds, _)| welds.edge + welds.overhang > 0.0)
+                .map(|(m, wall, ..)| (m, t.min(wall)))
+                .reduce(|most, next| if w.leg_min(next.1) > w.leg_min(most.1) { next } else { most });
+            let thinner = governing.map_or(t, |(_, thinner)| thinner);
+            let need = w.leg_min(thinner);
+            // AISC on a plate 6 < t < 7 mm: J2.2b's greatest along its edge (t − 2) is under Table
+            // J2.4's least, so no leg meets both; each check says so rather than contradict the other.
+            let clash = match (w.leg_max(t), &w.leg_max, w.leg_min_limit(thinner)) {
+                (Some(max), Some([_, less]), Some(l)) if max < need - 1e-9 => Some(format!(
+                    "{}'s {} mm along this plate's edge is under {}'s {} mm: use a bevel or a thicker plate",
+                    less.clause,
+                    mm(max),
+                    l.clause,
+                    mm(need)
+                )),
+                _ => None,
+            };
             // The leg can't be more than the plate is thick: a thinner plate can't meet it.
-            let need = w.leg_min();
             let fix = if t < need - 1e-9 {
                 format!("the leg can't be more than the plate's {} mm: it needs a plate at least {} mm thick, or a bevel", mm(t), mm(need))
+            } else if let Some(clash) = &clash {
+                clash.clone()
             } else {
                 format!("make the leg at least {} mm", mm(need))
             };
-            let text = format!("fillet leg {} mm: throat {} mm is under {} mm ({}); {fix}", mm(z), mm(a), mm(l.value), l.clause);
-            Check::rule(broken, text, l)
-        });
-        let shortest = laid.iter().flat_map(|j| &j.layout.edges).map(|r| r.length).fold(f64::INFINITY, f64::min);
-        let least = w.run_min(z);
-        if shortest < least - 1e-9 {
-            let text = format!(
-                "the shortest weld run, {} mm, is under max({} mm, {}a) = {} mm ({}); it shouldn't be counted as carrying load",
-                mm((shortest * 10.0).round() / 10.0),
-                mm(w.length_min.value),
-                mm(w.length_factor.value),
-                mm(least),
-                w.length_min.clause
-            );
-            out.push(Check::rule(Level::Warn, text, &w.length_min));
+            match &w.leg_min {
+                joint_rules::LegMin::Throat(l) => {
+                    let a = joint_rules::THROAT * z;
+                    out.push(if a >= l.value - 1e-9 {
+                        Check::rule(Level::Ok, format!("fillet leg {} mm: throat {} mm ≥ {} mm", mm(z), mm(a), mm(l.value)), l)
+                    } else {
+                        let text = format!("fillet leg {} mm: throat {} mm is under {} mm ({}); {fix}", mm(z), mm(a), mm(l.value), l.clause);
+                        Check::rule(broken, text, l)
+                    });
+                }
+                joint_rules::LegMin::ByThickness(_) => {
+                    if let Some(l) = w.leg_min_limit(thinner) {
+                        let at = governing.map_or(String::new(), |(m, _)| format!(" at {}", m.line));
+                        let of = format!("for a thinner part of {} mm{at}", mm(thinner));
+                        out.push(if z >= need - 1e-9 {
+                            Check::rule(Level::Ok, format!("fillet leg {} mm ≥ {} mm {of}", mm(z), mm(need)), l)
+                        } else {
+                            Check::rule(broken, format!("fillet leg {} mm is under {} mm {of} ({}); {fix}", mm(z), mm(need), l.clause), l)
+                        });
+                    }
+                }
+            }
+            // The greatest leg along the plate's edge (AISC J2.2b).
+            if let (Some(max), Some([under, less])) = (w.leg_max(t), &w.leg_max) {
+                let bound =
+                    if t < under.value { format!("the plate's {} mm", mm(t)) } else { format!("{} − {} = {} mm", mm(t), mm(less.value), mm(max)) };
+                out.push(if z <= max + 1e-9 {
+                    Check::rule(Level::Ok, format!("fillet leg {} mm ≤ {bound} along the plate's edge", mm(z)), less)
+                } else {
+                    let fix = clash.clone().unwrap_or_else(|| format!("make it at most {} mm", mm(max)));
+                    let text = format!("fillet leg {} mm is over {bound} along the plate's edge ({}); {fix}", mm(z), less.clause);
+                    Check::rule(broken, text, less)
+                });
+            }
+            let shortest = laid.iter().flat_map(|j| &j.layout.edges).map(|r| r.length).fold(f64::INFINITY, f64::min);
+            let least = w.run_min(z);
+            if shortest < least - 1e-9 {
+                let size = match w.length_of {
+                    joint_rules::LengthOf::Throat => "a",
+                    joint_rules::LengthOf::Leg => "z",
+                };
+                let factor = format!("{}{size}", mm(w.length_factor.value));
+                let bound = if w.length_min.value > 0.0 { format!("max({} mm, {factor})", mm(w.length_min.value)) } else { factor };
+                let text = format!(
+                    "the shortest weld run, {} mm, is under {bound} = {} mm ({}); it shouldn't be counted as carrying load",
+                    mm((shortest * 10.0).round() / 10.0),
+                    mm(least),
+                    w.length_factor.clause
+                );
+                out.push(Check::rule(Level::Warn, text, &w.length_factor));
+            }
         }
         // Ruling 9: the toe from the set-back s, against the thickest wall's largest radius.
         let r = laid.iter().flat_map(|j| j.walls.iter().copied()).map(corner_radius).fold(0.0, f64::max);
@@ -1573,49 +1783,64 @@ fn weld_rule_checks(out: &mut Vec<Check>, weld: &WeldSizes, w: &joint_rules::Wel
             );
             out.push(rule(Level::Warn, text, "EN 10219-2 Table 3", None, Confidence::Checked));
         }
-    } else {
+    } else if let Some(w) = w {
         let [first, _] = &w.bevel_angle;
         let text = format!("{} is the nearest reference; a plate laid flat on a tube face isn't in its public part", first.clause);
         out.push(rule(Level::Info, text, &first.clause, Some(&first.edition), Confidence::Unconfirmed));
-        // `what` `v` within the limits `lo`–`hi`, shown by `show`: met, or broken with `fix`.
-        let range = |what: &str, v: f64, [lo, hi]: &[Limit; 2], show: fn(f64) -> String, fix: Option<&str>| {
-            let (word, least, l) = if v < lo.value - 1e-9 {
-                ("under", "least", lo)
-            } else if v > hi.value + 1e-9 {
-                ("over", "most", hi)
-            } else {
-                return Check::rule(Level::Ok, format!("{what} {} is within {}–{}", show(v), show(lo.value), show(hi.value)), lo);
+        // `what` `v` within the limits `lo`–`hi` (none: at least `lo`), shown by `show`: met, or
+        // broken with `fix`.
+        let range = |what: &str, v: f64, lo: &Limit, hi: Option<&Limit>, show: fn(f64) -> String, fix: Option<&str>| {
+            let (word, least, l) = match hi {
+                _ if v < lo.value - 1e-9 => ("under", "least", lo),
+                Some(hi) if v > hi.value + 1e-9 => ("over", "most", hi),
+                Some(hi) => return Check::rule(Level::Ok, format!("{what} {} is within {}–{}", show(v), show(lo.value), show(hi.value)), lo),
+                None => return Check::rule(Level::Ok, format!("{what} {} ≥ {}", show(v), show(lo.value)), lo),
             };
             let fix = fix.map_or_else(|| format!("make it at {least} {}", show(l.value)), String::from);
             Check::rule(broken, format!("{what} {} is {word} {} ({}); {fix}", show(v), show(l.value), l.clause), l)
         };
         let length: fn(f64) -> String = |x| format!("{} mm", crate::frame::short(x));
         let degrees: fn(f64) -> String = |x| format!("{}°", crate::frame::short(x.to_degrees()));
-        out.push(range("plate thickness", t, &w.bevel_thickness, length, Some("use a square edge (fillet weld) or a thinner plate")));
-        out.push(range("bevel angle", weld.angle, &w.bevel_angle, degrees, None));
-        out.push(range("bevel land", weld.land, &w.bevel_land, length, None));
+        if let Some([lo, hi]) = &w.bevel_thickness {
+            out.push(range("plate thickness", t, lo, Some(hi), length, Some("use a square edge (fillet weld) or a thinner plate")));
+        }
+        let [lo, hi] = &w.bevel_angle;
+        out.push(range("bevel angle", weld.angle, lo, Some(hi), degrees, None));
+        out.push(range("bevel land", weld.land, &w.bevel_land_min, w.bevel_land_max.as_ref(), length, None));
     }
-    let per_joint: Vec<Vec<MemberWelds>> = laid.iter().map(|j| member_welds(&j.layout, weld)).collect();
-    // Each member of each joint: its name, wall, welds and contact area.
-    let members = || {
-        laid.iter()
-            .zip(&per_joint)
-            .flat_map(|(j, welds)| j.members.iter().zip(&j.walls).zip(welds).zip(&j.layout.contact).map(|(((m, w), ws), a)| (m, *w, ws, *a)))
-    };
-    // The flare throat: AISC 360-22 Table J2.2's, a guide under EN.
+    // The flare throat, AISC 360-22 Table J2.2's: the rule under AISC (ruling 10), a guide under
+    // EN; AS has none (ruling 8's note covers it).
     let (k, name) = match weld.process {
         Process::Gmaw => (5.0 / 8.0, "5/8"),
         Process::Smaw => (5.0 / 16.0, "5/16"),
     };
     for (m, wall, welds, _) in members() {
-        if welds.flare > 0.0 {
-            let text = format!(
-                "flare-bevel weld along {}: throat {name} R = {} mm, R = 2 × its {} mm wall (AISC 360-22 Table J2.2). EN 1993-1-8 Figure 7.5 gives no formula: the throat a is the weld's depth into the groove; the AISC value is a guide only",
-                m.line,
-                mm(k * 2.0 * wall),
-                mm(wall)
-            );
-            out.push(rule(Level::Info, text, "EN 1993-1-8 4.3.6, 7.3.1(7), Figure 7.5", Some(EN_1993_EDITION), Confidence::Checked));
+        if welds.flare <= 0.0 {
+            continue;
+        }
+        let throat = format!("throat {name} R = {} mm, R = 2 × its {} mm wall", mm(k * 2.0 * wall), mm(wall));
+        match w {
+            Some(w) if w.flare_rule => {
+                let text = format!("flare-bevel weld along {}: {throat}", m.line);
+                out.push(rule(Level::Info, text, "AISC 360-22 Table J2.2", Some(AISC_EDITION), Confidence::Checked));
+                if 2.0 * wall < FLARE_R_MIN - 1e-9 {
+                    let text = format!(
+                        "flare-bevel weld along {}: R = {} mm is under {} mm, so it is a reinforcing fillet only, not counted as carrying load",
+                        m.line,
+                        mm(2.0 * wall),
+                        mm(FLARE_R_MIN)
+                    );
+                    out.push(rule(Level::Warn, text, "AISC 360-22 J2.1a", Some(AISC_EDITION), Confidence::Checked));
+                }
+            }
+            Some(_) => {
+                let text = format!(
+                    "flare-bevel weld along {}: {throat} (AISC 360-22 Table J2.2). EN 1993-1-8 Figure 7.5 gives no formula: the throat a is the weld's depth into the groove; the AISC value is a guide only",
+                    m.line
+                );
+                out.push(rule(Level::Info, text, "EN 1993-1-8 4.3.6, 7.3.1(7), Figure 7.5", Some(EN_1993_EDITION), Confidence::Checked));
+            }
+            None => {}
         }
     }
     match weld.finish {

@@ -2,7 +2,7 @@
   "ar": {
     "ui.joint_plate.set_saved": "{name} (محفوظة في هذه الصفيحة)",
     "ui.joint_plate.moved_bolt": "البرغي {from} ← {to} لـ {set}",
-    "ui.joint_plate.set_deleted": "حُذفت {name}؛ تُستخدم Eurocode",
+    "ui.joint_plate.set_deleted": "حُذفت {name}؛ تُستخدم {set}",
     "ui.joint_rules.name_exists": "توجد مجموعة قواعد باسم \"{name}\" بالفعل",
     "ui.joint_rules.full": "تتسع التفضيلات لـ {max} مجموعة قواعد على الأكثر",
     "ui.joint_rules.missing": "لا توجد مجموعة قواعد باسم \"{name}\"",
@@ -59,7 +59,7 @@
   "de": {
     "ui.joint_plate.set_saved": "{name} (in diesem Blech gespeichert)",
     "ui.joint_plate.moved_bolt": "Schraube {from} → {to} für {set}",
-    "ui.joint_plate.set_deleted": "{name} wurde gelöscht; Eurocode wird verwendet",
+    "ui.joint_plate.set_deleted": "{name} wurde gelöscht; {set} wird verwendet",
     "ui.joint_rules.name_exists": "Ein Regelwerk namens „{name}“ gibt es schon",
     "ui.joint_rules.full": "Die Einstellungen fassen höchstens {max} Regelwerke",
     "ui.joint_rules.missing": "Kein Regelwerk namens „{name}“",
@@ -116,7 +116,7 @@
   "en": {
     "ui.joint_plate.set_saved": "{name} (saved in this plate)",
     "ui.joint_plate.moved_bolt": "Bolt {from} → {to} for {set}",
-    "ui.joint_plate.set_deleted": "{name} was deleted; Eurocode is used",
+    "ui.joint_plate.set_deleted": "{name} was deleted; {set} is used",
     "ui.joint_rules.name_exists": "A rule set named \"{name}\" already exists",
     "ui.joint_rules.full": "Preferences hold at most {max} rule sets",
     "ui.joint_rules.missing": "No rule set is named \"{name}\"",
@@ -173,7 +173,7 @@
   "he": {
     "ui.joint_plate.set_saved": "{name} (שמור בפלטה זו)",
     "ui.joint_plate.moved_bolt": "בורג {from} ← {to} עבור {set}",
-    "ui.joint_plate.set_deleted": "{name} נמחקה; נעשה שימוש ב-Eurocode",
+    "ui.joint_plate.set_deleted": "{name} נמחקה; נעשה שימוש ב-{set}",
     "ui.joint_rules.name_exists": "מערכת כללים בשם \"{name}\" כבר קיימת",
     "ui.joint_rules.full": "ההעדפות מכילות לכל היותר {max} מערכות כללים",
     "ui.joint_rules.missing": "אין מערכת כללים בשם \"{name}\"",
@@ -230,7 +230,7 @@
   "ja": {
     "ui.joint_plate.set_saved": "{name}（このプレートに保存）",
     "ui.joint_plate.moved_bolt": "ボルト {from} → {to}（{set}）",
-    "ui.joint_plate.set_deleted": "{name} は削除されました。Eurocode を使用します",
+    "ui.joint_plate.set_deleted": "{name} は削除されました。{set} を使用します",
     "ui.joint_rules.name_exists": "「{name}」という名前の規則セットは既にあります",
     "ui.joint_rules.full": "環境設定に保存できる規則セットは最大 {max} 個です",
     "ui.joint_rules.missing": "「{name}」という名前の規則セットはありません",
@@ -287,7 +287,7 @@
   "ko": {
     "ui.joint_plate.set_saved": "{name} (이 접합판에 저장됨)",
     "ui.joint_plate.moved_bolt": "볼트 {from} → {to} ({set})",
-    "ui.joint_plate.set_deleted": "{name}이(가) 삭제되어 Eurocode를 사용합니다",
+    "ui.joint_plate.set_deleted": "{name}이(가) 삭제되어 {set}를 사용합니다",
     "ui.joint_rules.name_exists": "\"{name}\" 규칙 세트가 이미 있습니다",
     "ui.joint_rules.full": "환경 설정에는 규칙 세트를 최대 {max}개까지 저장할 수 있습니다",
     "ui.joint_rules.missing": "\"{name}\" 규칙 세트가 없습니다",
@@ -344,7 +344,7 @@
   "vi": {
     "ui.joint_plate.set_saved": "{name} (lưu trong tấm này)",
     "ui.joint_plate.moved_bolt": "Bu lông {from} → {to} cho {set}",
-    "ui.joint_plate.set_deleted": "{name} đã bị xóa; dùng Eurocode",
+    "ui.joint_plate.set_deleted": "{name} đã bị xóa; dùng {set}",
     "ui.joint_rules.name_exists": "Đã có bộ quy tắc tên \"{name}\"",
     "ui.joint_rules.full": "Tùy chọn chứa tối đa {max} bộ quy tắc",
     "ui.joint_rules.missing": "Không có bộ quy tắc nào tên \"{name}\"",
@@ -401,7 +401,7 @@
   "zh": {
     "ui.joint_plate.set_saved": "{name}（保存在此节点板中）",
     "ui.joint_plate.moved_bolt": "螺栓 {from} → {to}（{set}）",
-    "ui.joint_plate.set_deleted": "{name} 已删除；改用 Eurocode",
+    "ui.joint_plate.set_deleted": "{name} 已删除；改用 {set}",
     "ui.joint_rules.name_exists": "已有名为“{name}”的规则集",
     "ui.joint_rules.full": "首选项最多保存 {max} 个规则集",
     "ui.joint_rules.missing": "没有名为“{name}”的规则集",
