@@ -110,11 +110,6 @@ impl PaperSize {
     /// The 19 elongated formats in GOST 2.301-68, table 2.
     pub const GOST_EXTENDED: &[Self] = Self::ALL.split_at(20).1;
 
-    /// Whether this is one of ASME Y14.1's ANSI A–F sizes.
-    pub fn is_asme(self) -> bool {
-        matches!(self, Self::AnsiA | Self::AnsiB | Self::AnsiC | Self::AnsiD | Self::AnsiE | Self::AnsiF)
-    }
-
     /// The short and the long side, in millimetres (the US sizes from their inches).
     pub fn sides_mm(self) -> (f64, f64) {
         use PaperSize::*;

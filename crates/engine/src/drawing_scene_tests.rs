@@ -735,7 +735,9 @@ fn a_sheets_frame_prints_its_zone_labels_and_size() {
 
 #[test]
 fn asme_sheet_zones_have_six_millimetre_labels() {
-    for (paper, standard, expected_mm) in [("a3", None, 3.5), ("ansi_b", None, 6.0), ("a3", Some("asme"), 6.0), ("ansi_b", Some("iso"), 3.5)] {
+    for (paper, standard, expected_mm) in
+        [("a3", None, 3.5), ("ansi_b", None, 3.5), ("ansi_b", Some("asme"), 6.0), ("a3", Some("asme"), 6.0), ("ansi_b", Some("iso"), 3.5)]
+    {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 20}));
         run(&mut s, "drawing.create", json!({"first_sheet_paper": {"size": {"standard": paper}}, "omit_first_sheet_title_block": true}));

@@ -178,20 +178,38 @@ fn a_drawing_keeps_its_saved_drafting_profile() {
 }
 
 #[test]
-fn an_explicit_iso_profile_overrides_ansi_paper_for_border_zones() {
+fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
     use crate::drafting_profile::DraftingProfile;
+    use solidcraft_geom::drawing_sheet::LabelAlign;
 
     let mut drawing = bare();
     let sheet = Arc::make_mut(&mut drawing.sheets[0]);
     sheet.sheet = drawing_sheet::Sheet::standard(PaperSize::AnsiB, Orientation::Landscape);
     sheet.border = Some(DrawingBorderProfile::iso());
 
-    assert_eq!(drawing.sheet_border_zones(&drawing.sheets[0]).unwrap().cap_mm, 6.0);
-    drawing.drafting_profile = Some(DraftingProfile::default());
-    assert!(drawing.sheet_border_zones(&drawing.sheets[0]).is_none());
+    let assert_zone_cap = |layout: &SheetLayout, cap_mm| {
+        let labels = layout.frame_labels();
+        assert!(labels.iter().any(|label| label.align == LabelAlign::Centre));
+        assert!(labels.iter().filter(|label| label.align == LabelAlign::Centre).all(|label| label.cap_mm == cap_mm));
+    };
+    let original = sheet.border_layout().unwrap().unwrap();
     let saved = read(&file(&drawing)).unwrap();
     let sheet = &saved.sheets[0];
-    assert_eq!(saved.sheet_border_layout(sheet).unwrap(), Some(DrawingBorderProfile::iso().layout(&sheet.sheet).unwrap()));
+    assert_eq!(saved.sheet_border_layout(sheet).unwrap().as_ref(), Some(&original));
+    assert_eq!(saved.sheet_drawing_space(sheet).unwrap(), original.drawing_border);
+    assert_zone_cap(&original, 3.5);
+
+    drawing.gdt_standard = Some(solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let saved = read(&file(&drawing)).unwrap();
+    let sheet = &saved.sheets[0];
+    let asme = saved.sheet_border_layout(sheet).unwrap().unwrap();
+    assert!(asme.drawing_border.min.x > original.drawing_border.min.x);
+    assert_eq!(asme.grid_border, original.grid_border);
+    assert_zone_cap(&asme, 6.0);
+
+    drawing.drafting_profile = Some(DraftingProfile::default());
+    let saved = read(&file(&drawing)).unwrap();
+    assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
 #[test]

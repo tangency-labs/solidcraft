@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
-use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout, SheetSize};
+use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile, Margins, SheetLayout};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::revision::RevisionRecord;
 use solidcraft_geom::title_block::{TitleBlock, TitleBlockLayout};
@@ -1079,17 +1079,16 @@ impl Drawing {
         self.sources.iter().find(|s| s.path.is_none()).map(|s| s.id)
     }
 
-    /// The zone dimensions supplied by the profile selected for this sheet, if any.
-    pub fn sheet_border_zones(&self, sheet: &Sheet) -> Option<crate::drafting_profile::BorderZones> {
+    /// The zone dimensions supplied by the selected drafting profile, if any.
+    fn sheet_border_zones(&self) -> Option<crate::drafting_profile::BorderZones> {
         use solidcraft_geom::gdt::Standard;
 
         // A saved profile (even one with no zone override) takes precedence. Without it,
-        // honour an explicit standard or infer the built-in per sheet, not from another sheet.
+        // use only an explicitly set standard. Paper size must not move existing borders.
         let [default, _, asme] = DraftingProfile::built_ins();
-        let profile = self.drafting_profile.as_ref().unwrap_or_else(|| match self.gdt_standard {
+        let profile = self.drafting_profile.as_ref().unwrap_or(match self.gdt_standard {
             Some(Standard::AsmeY14_5_2018) => asme,
             Some(Standard::Iso1101_2017Iso5459_2024) => default,
-            None if matches!(sheet.sheet.size, SheetSize::Standard(size) if size.is_asme()) => asme,
             None => default,
         });
         profile.border_zones
@@ -1108,7 +1107,7 @@ impl Drawing {
             return Ok(Cow::Borrowed(sheet));
         }
 
-        let Some(zones) = self.sheet_border_zones(sheet) else { return Ok(Cow::Borrowed(sheet)) };
+        let Some(zones) = self.sheet_border_zones() else { return Ok(Cow::Borrowed(sheet)) };
         zones.validate()?;
         let border = DrawingBorderProfile { zone_label_cap_mm: zones.cap_mm, zone_label_min_cap_mm: zones.min_cap_mm, ..base };
 
