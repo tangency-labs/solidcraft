@@ -4822,7 +4822,16 @@ fn write_export_reply(
 /// A cancelled mesh worker may have produced only some bodies. Check before replacing the file.
 fn write_export_file(path: &str, bytes: &[u8]) -> Result<()> {
     refuse_cancelled_export()?;
-    solidcraft_io::vfs::write(path, bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))
+    solidcraft_io::vfs::check(path).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    solidcraft_io::write_atomic(std::path::Path::new(path), bytes, false).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::Interrupted && solidcraft_kernel::watch::cancelled() {
+            EngineError::Cancelled("export".into())
+        } else if solidcraft_io::safe_write::is_write_denied(&e) {
+            EngineError::Other(e.to_string())
+        } else {
+            EngineError::Other(format!("{path}: {e}"))
+        }
+    })
 }
 
 /// An export cancelled while its files were made writes none of them: the reply says it was
@@ -6615,6 +6624,36 @@ Shape { geometry Box { size 2 2 2 } }",
         other.follow_file_rename("opfs://Plate.solidcraft", "opfs://Bracket.solidcraft");
         assert_eq!(other.path.as_deref(), Some("opfs://Other.solidcraft"));
         assert_eq!(other.doc.name, "Other");
+    }
+
+    /// Stop after the writer has put bytes on disk, before it replaces the old STEP file (#30930).
+    #[test]
+    fn cancelling_a_step_export_during_the_write_preserves_the_previous_file() {
+        use solidcraft_kernel::watch::{Watch, watching};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CancelOnWrite(AtomicBool);
+        impl Watch for CancelOnWrite {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::Relaxed)
+            }
+            fn progress(&self, stage: &'static str, done: usize, _total: usize) {
+                if stage == "writing" && done > 0 {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plate.step");
+        std::fs::write(&path, b"previous export").unwrap();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        let watch = std::sync::Arc::new(CancelOnWrite(AtomicBool::new(false)));
+        let result = watching(watch, || s.execute("file.export", &json!({"path": path})));
+        assert!(matches!(result, Err(EngineError::Cancelled(_))), "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous export");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temporary file remains");
     }
 
     #[test]
