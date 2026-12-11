@@ -2253,9 +2253,9 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
     if q.force {
         if !q.ask {
             // An explicit noninteractive discard also drops the recovery copies at shutdown.
-            app.session.mark_saved();
+            app.session.discard_unsaved();
             for slot in app.docs.background_mut() {
-                slot.session.mark_saved();
+                slot.session.discard_unsaved();
             }
         }
         app.quit_requested = true;
