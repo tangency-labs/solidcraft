@@ -3665,6 +3665,36 @@ fn a_modelled_thread_leaves_the_next_hole_a_cylinder_to_thread() {
     }
 }
 
+/// Refs #4537: threading one hole must leave another hole available for a modelled
+/// thread, including holes drawn together in the plate's original sketch.
+#[test]
+fn two_sketched_holes_accept_successive_modelled_threads() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    for x in [8, 22] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 10], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    for x in [11, 25] {
+        run(&mut s, "solid.thread", json!({"face": [x, 10, 2.5], "designation": "M6x1", "modeled": true}));
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["shells"], 1);
+    let actual = body["volume_mm3"].as_f64().unwrap();
+    // A 30 x 20 x 5 plate minus two through holes. The M6x1 profile fits
+    // between coaxial cylinders of radii 2 and 3.5 mm (allowing for its
+    // crests, roots and end runout). These enclose the answer independently
+    // of the helical faces' integration and exclude a filled or lost plate.
+    let lower = 3000.0 - 2.0 * PI * 3.5 * 3.5 * 5.0;
+    let upper = 3000.0 - 2.0 * PI * 2.0 * 2.0 * 5.0;
+    assert!(actual > lower && actual < upper, "two threaded holes: {actual}, bounds {lower}..{upper}");
+}
+
 #[test]
 fn grouped_thread_faces_keep_automatic_sizes_in_one_feature_through_reopen_and_undo() {
     for level in [crate::schema::ParamCheck::Off, crate::schema::ParamCheck::Strict] {
