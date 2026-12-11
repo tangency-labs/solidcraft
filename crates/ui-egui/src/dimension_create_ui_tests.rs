@@ -563,6 +563,33 @@ fn a_middle_click_during_a_value_drag_does_not_end_it() {
     assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value follows the whole drag: {from:?} -> {to:?}");
 }
 
+/// #29997 review: the value stays where Primary was released when the same frame then moves the
+/// pointer on. egui's pointer ends the frame at the later motion, and the release frame's step
+/// read it: on the old code the value landed 30 px past the release.
+#[test]
+fn a_value_drag_ends_where_primary_was_released() {
+    let (mut h, _) = dimension_tool_beside_d1();
+    let from = h.at(&json!({"dimension": "d1"})).unwrap();
+    let p = |dx: f64, dy: f64| egui::pos2((from[0] + dx) as f32, (from[1] + dy) as f32);
+    let primary = |at: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    h.frame_with(vec![egui::Event::PointerMoved(p(0.0, 0.0))]);
+    h.frame_with(vec![primary(p(0.0, 0.0), true)]);
+    for k in 1..=4 {
+        h.frame_with(vec![egui::Event::PointerMoved(p(5.0 * f64::from(k), 0.0))]);
+    }
+    assert!(crate::dim_view::dragging(), "the value drag is under way");
+    h.frame_with(vec![egui::Event::PointerMoved(p(40.0, 0.0)), primary(p(40.0, 0.0), false), egui::Event::PointerMoved(p(70.0, 0.0))]);
+    h.frames(5);
+    assert!(!crate::dim_view::dragging(), "the release ends it");
+    let to = h.at(&json!({"dimension": "d1"})).unwrap();
+    assert!((to[0] - from[0] - 40.0).abs() < 3.0, "the value stays at the release, not the later motion: {from:?} -> {to:?}");
+}
+
 /// #29994 review: with Automatic placement on, a diagonal line measured in Auto orientation
 /// keeps the measurement the draft showed. The command reads Auto's axis from where the value
 /// goes, so a spot that Automatic placement moves the value to could turn the shown horizontal

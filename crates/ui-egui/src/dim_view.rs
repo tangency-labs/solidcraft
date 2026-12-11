@@ -1631,6 +1631,10 @@ struct Drag {
     /// The view the drag started in and its camera at the drag's last step: a camera that
     /// differs at the next step moved the view, not the value.
     view: Option<(View, solidcraft_viewport::Camera)>,
+    /// The tile of its window the drag started in (`None` in an untiled window, which shows one
+    /// view): what tells the drag's view from the others when a layout change gives it a canvas
+    /// elsewhere (see [`value_drag_in`]).
+    tile: Option<u64>,
     /// The drag's view got a new canvas since its last step (see [`value_drag_in`]): the same
     /// pointer then stands over another sketch point, so the next step rebases, as after a pan.
     relaid: bool,
@@ -1764,21 +1768,22 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
     DRAG.with(|g| {
         if let Some(drag) = g.borrow_mut().as_mut() {
             drag.view = Some((view, app.cam));
+            drag.tile = app.viewport.tile;
         }
     });
     true
 }
 
-/// Whether the value drag under way is `view`'s: another tile or window, painted with its own
-/// camera, must not move it or take its camera for the drag's. A layout change mid-drag (a panel
-/// opened, the window resized) gives the drag's view a new canvas: the view of the same window
-/// whose canvas now covers the middle of the drag's old one is that view, and the drag takes its
-/// canvas. Tiles of one window do not overlap, so no other tile covers that point.
-pub(crate) fn value_drag_in(view: View) -> bool {
+/// Whether the value drag under way is `view`'s, painted as `tile` of its window (`None` when the
+/// window is not tiled): another tile or window, painted with its own camera, must not move it or
+/// take its camera for the drag's. The window and the tile name the view, not its canvas: a layout
+/// change mid-drag (a panel opened, the window resized) gives the drag's view a new canvas,
+/// anywhere and of any size, and the drag takes it.
+pub(crate) fn value_drag_in(view: View, tile: Option<u64>) -> bool {
     DRAG.with(|g| {
         g.borrow_mut().as_mut().is_some_and(|d| match d.view.as_mut() {
             None => true,
-            Some(((owner, canvas), _)) if *owner == view.0 && (*canvas == view.1 || view.1.contains(canvas.center())) => {
+            Some(((owner, canvas), _)) if *owner == view.0 && d.tile == tile => {
                 if *canvas != view.1 {
                     *canvas = view.1;
                     d.relaid = true;
@@ -1820,7 +1825,7 @@ pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, pres
     }
     DRAG.with(|g| {
         *g.borrow_mut() =
-            Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, applied: Vec2::ZERO, view: None, relaid: false })
+            Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO, applied: Vec2::ZERO, view: None, tile: None, relaid: false })
     });
 }
 
@@ -3352,8 +3357,8 @@ mod tests {
     }
 
     /// #29997 review: a layout change mid-drag (the canvas moved or resized) keeps the drag in its
-    /// view: the view of the same window covering the old canvas's middle takes it, and its new
-    /// canvas is the drag's; another tile of that window and another window do not. Before, the
+    /// view: the same tile of the same window takes it, and its new canvas is the drag's; another
+    /// tile of that window and another window do not. Before, the
     /// new canvas no longer matched and the drag stopped following the pointer.
     #[test]
     fn a_value_drag_follows_its_view_through_a_layout_change() {
@@ -3363,12 +3368,41 @@ mod tests {
         let beside = Rect::from_min_size(Pos2::new(800.0, 0.0), egui::vec2(400.0, 600.0));
         let window = egui::ViewportId::ROOT;
         begin_drag(&h.app, Dragged::Sketch("c3".into()), Vec2::ZERO, Vec2::ZERO);
-        DRAG.with(|g| g.borrow_mut().as_mut().unwrap().view = Some(((window, canvas), h.app.cam)));
-        assert!(!value_drag_in((window, beside)), "another tile");
-        assert!(!value_drag_in((egui::ViewportId::from_hash_of("second window"), canvas)), "another window");
-        assert!(value_drag_in((window, resized)), "the same view, resized");
+        DRAG.with(|g| {
+            let mut g = g.borrow_mut();
+            let d = g.as_mut().unwrap();
+            d.view = Some(((window, canvas), h.app.cam));
+            d.tile = Some(7);
+        });
+        assert!(!value_drag_in((window, beside), Some(8)), "another tile");
+        assert!(!value_drag_in((egui::ViewportId::from_hash_of("second window"), canvas), Some(7)), "another window");
+        assert!(value_drag_in((window, resized), Some(7)), "the same view, resized");
         assert_eq!(DRAG.with(|g| g.borrow().as_ref().unwrap().view.map(|(v, _)| v)), Some((window, resized)), "it now holds the new canvas");
         drag_end();
+    }
+
+    /// #29997 review: the window and the tile name the drag's view, not its canvas: a layout change
+    /// that shrinks the canvas past its old middle (800 px wide to 300) keeps the drag in that
+    /// view, and so does an untiled window's canvas moved anywhere. On the old code the view was
+    /// the one covering the old canvas's middle, so such a canvas lost the drag.
+    #[test]
+    fn a_value_drag_keeps_its_view_through_a_canvas_shrunk_past_its_middle() {
+        let h = crate::scenario::Harness::new();
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let shrunk = Rect::from_min_size(Pos2::ZERO, egui::vec2(300.0, 600.0));
+        let window = egui::ViewportId::ROOT;
+        for tile in [Some(7), None] {
+            begin_drag(&h.app, Dragged::Sketch("c3".into()), Vec2::ZERO, Vec2::ZERO);
+            DRAG.with(|g| {
+                let mut g = g.borrow_mut();
+                let d = g.as_mut().unwrap();
+                d.view = Some(((window, canvas), h.app.cam));
+                d.tile = tile;
+            });
+            assert!(value_drag_in((window, shrunk), tile), "{tile:?}: the same view, shrunk");
+            assert_eq!(DRAG.with(|g| g.borrow().as_ref().unwrap().view.map(|(v, _)| v)), Some((window, shrunk)), "{tile:?}");
+            drag_end();
+        }
     }
 
     /// #29997 review: a layout change with the camera unchanged still rebases the drag's next
@@ -3383,7 +3417,7 @@ mod tests {
         begin_drag(&h.app, Dragged::Sketch("c3".into()), Vec2::ZERO, Vec2::ZERO);
         DRAG.with(|g| g.borrow_mut().as_mut().unwrap().view = Some(((window, canvas), h.app.cam)));
         assert!(!drag_view_moved(h.app.cam), "nothing changed");
-        assert!(value_drag_in((window, lower)));
+        assert!(value_drag_in((window, lower), None));
         assert!(drag_view_moved(h.app.cam), "the new canvas rebases the next step");
         assert!(!drag_view_moved(h.app.cam), "and only that one");
         drag_end();
@@ -3455,9 +3489,9 @@ mod tests {
         });
         rebase_drag(Vec2::new(50.0, 5.0));
         assert_eq!(DRAG.with(|g| g.borrow().as_ref().unwrap().press), Vec2::new(40.0, 5.0), "the next step goes on from +10, not from 0");
-        assert!(value_drag_in(view));
-        assert!(!value_drag_in((egui::ViewportId::ROOT, canvas.translate(egui::vec2(900.0, 0.0)))), "another tile is not the drag's");
-        assert!(!value_drag_in((egui::ViewportId::from_hash_of("second window"), canvas)), "nor a canvas at the same place in another window");
+        assert!(value_drag_in(view, None));
+        assert!(!value_drag_in((egui::ViewportId::ROOT, canvas.translate(egui::vec2(900.0, 0.0))), Some(8)), "another tile is not the drag's");
+        assert!(!value_drag_in((egui::ViewportId::from_hash_of("second window"), canvas), None), "nor a canvas at the same place in another window");
         assert!(!drag_view_moved(h.app.cam));
         let mut panned = h.app.cam;
         panned.target.x += 5.0;

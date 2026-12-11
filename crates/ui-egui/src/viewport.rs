@@ -5581,6 +5581,17 @@ pub(crate) fn hovered_hidden_origin(app: &SolveApp) -> Option<(String, HoveredOr
     Some((name.to_string(), hidden))
 }
 
+/// Where Primary was last released this frame, from its release event: egui's pointer position
+/// goes on with any motion later in the same frame. `None` without a release event.
+fn primary_released_at(ui: &egui::Ui) -> Option<Pos2> {
+    ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        })
+    })
+}
+
 /// A placement's origin plane drawn like the design Origin's square: a quarter of it, from its
 /// origin along its own axes. The design Origin's XZ square spans its own +Z (normal -Y); the
 /// sketch plane `XZ` spans -Z (normal +Y). A placement's XZ draws like the design's square, so its
@@ -11883,13 +11894,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
-            let released = ui.input(|i| {
-                i.events.iter().rev().find_map(|e| match e {
-                    egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
-                    _ => None,
-                })
-            });
-            let at = match released {
+            let at = match primary_released_at(ui) {
                 Some(p) => Some(p).filter(|p| rect.contains(*p)),
                 None => at,
             };
@@ -12700,7 +12705,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // step also holds the value, and the drag carries on from the new view; only the view the
         // drag started in takes it)
         if dimension_tool
-            && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect))
+            && crate::dim_view::value_drag_in((ui.ctx().viewport_id(), proj.rect), app.viewport.tile)
             && primary_nav.is_none()
             && mode.is_none()
             // Primary's own state, not egui's drag: egui ends its drag on any button's release
@@ -12708,7 +12713,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && ui.input(|i| i.pointer.primary_down() || i.pointer.primary_released())
             // Over a panel the owned drag reads the pointer itself: after a Middle click egui has
             // dropped its drag response, so `drag_at` has neither hover nor a canvas drag there.
-            && let Some(q) = drag_at.or(pointer.filter(|_| over_panel)).and_then(|p| active_sketch_point(app, &proj, p))
+            // On the release frame the value goes where Primary was released: pointer motion later
+            // in the same frame moves egui's pointer on, but not the value.
+            && let Some(q) = primary_released_at(ui)
+                .or(drag_at)
+                .or(pointer.filter(|_| over_panel))
+                .and_then(|p| active_sketch_point(app, &proj, p))
         {
             if crate::dim_view::drag_view_moved(app.cam) {
                 crate::dim_view::rebase_drag(q);
