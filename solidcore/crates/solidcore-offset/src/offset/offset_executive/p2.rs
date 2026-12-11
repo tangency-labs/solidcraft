@@ -1477,7 +1477,7 @@ impl OffsetExecutive {
         original: &Brep,
         distance: f64,
     ) -> Result<Option<FaceId>> {
-        use crate::surface::surface::SurfaceKind;
+        use crate::surface::surface::{Surface, SurfaceKind};
 
         let shifted = |face| {
             let use_id = select_offset_faceuse(original, face, true, false, OP_OFFSET)?;
@@ -1503,8 +1503,8 @@ impl OffsetExecutive {
                 continue;
             };
             let (plane, cylinder, radius) = match (
-                face::surface(original, a)?.map(|s| s.kind()),
-                face::surface(original, b)?.map(|s| s.kind()),
+                face::surface(original, a)?.map(Surface::kind),
+                face::surface(original, b)?.map(Surface::kind),
             ) {
                 (Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(c))) if c.cylinder => {
                     (a, b, c.base_radius())
