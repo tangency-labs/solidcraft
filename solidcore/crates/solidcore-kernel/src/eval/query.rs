@@ -7,7 +7,7 @@
 //! The record reaches the kernel as plain data ([`Record`]): `solidcore-ops`' `query` copies an
 //! application's record into it through `solidcore-convert`.
 //!
-//! Not upstream: SolidCraft's record queries (`crates/develop/src/query.rs`, from
+//! Not upstream: SolidCraft's record queries (`crates/feature-sheet-metal/src/query.rs`, from
 //! `crates/geom/src/brep/query.rs`, MIT OR Apache-2.0), moved into the kernel with the sheet
 //! development so that the application computes no geometry (docs/layers.md §1). A pcurve's or
 //! edge's Bézier pieces come from the kernel's knot insertion (NLib's segment extraction and
@@ -48,8 +48,9 @@ const MAX_HALVINGS: u32 = 52;
 const MAX_PIECES: usize = 1 << 14;
 /// The highest degree of a spline whose pieces are read.
 const MAX_DEGREE: usize = super::spline::MAX_SPLINE_DEGREE;
-/// The most knots of a spline whose pieces are read, its clamping included.
-const MAX_KNOTS: usize = 1 << 14;
+/// The most knots of a spline whose pieces are read, its clamping included. A record spline of
+/// `131_072` controls has at most degree 16, so at most `131_089` knots; `262_144` covers that.
+const MAX_KNOTS: usize = 1 << 18;
 /// Furthest a control point may be from the origin along any axis (mm) for its spline's pieces
 /// to be read.
 const MAX_COORDINATE: f64 = 1e12;
@@ -761,7 +762,12 @@ pub fn bezier_spans(knots: &[f64], ctrl: &[[f64; 4]], [a, b]: [f64; 2]) -> Optio
 }
 
 /// A Bézier piece split at its middle (de Casteljau): its two halves.
-fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+pub(crate) fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
+    split_at(c, 0.5)
+}
+
+/// Split homogeneous Bernstein controls at a parameter on the unit interval.
+pub(crate) fn split_at(c: &[Hom], fraction: f64) -> (Vec<Hom>, Vec<Hom>) {
     let mut q = c.to_vec();
     let (mut left, mut right) = (Vec::new(), Vec::new());
     while let (Some(&first), Some(&last)) = (q.first(), q.last()) {
@@ -772,10 +778,10 @@ fn halves(c: &[Hom]) -> (Vec<Hom>, Vec<Hom>) {
             .zip(q.iter().skip(1))
             .map(|(a, b)| {
                 [
-                    a[0] * 0.5 + b[0] * 0.5,
-                    a[1] * 0.5 + b[1] * 0.5,
-                    a[2] * 0.5 + b[2] * 0.5,
-                    a[3] * 0.5 + b[3] * 0.5,
+                    a[0] * (1.0 - fraction) + b[0] * fraction,
+                    a[1] * (1.0 - fraction) + b[1] * fraction,
+                    a[2] * (1.0 - fraction) + b[2] * fraction,
+                    a[3] * (1.0 - fraction) + b[3] * fraction,
                 ]
             })
             .collect();

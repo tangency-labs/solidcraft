@@ -3,7 +3,8 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them.
+uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
 name (`d1`, `d2`, …). Double-click another dimension to edit it: the current value is applied,
@@ -55,7 +56,8 @@ you type, in any case. It also finds a name by the starts of its words, in order
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
 
-Press **Enter** in the new parameter's name, expression or comment field to add it.
+Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
+for its Unit and Comment columns, both fields sit below the new row.
 Valid entries return focus to the name field for the next parameter; invalid entries remain
 editable. In expression fields, type a parameter or dimension name for autocomplete,
 or press **Ctrl+Space** to open suggestions, including in an empty field.
@@ -76,18 +78,32 @@ and the preview follows each step. An expression such as `width / 2` is left as 
 
 Expressions are unit-aware: `2 * width + 5 mm`, `angle / 2`, `sqrt(area)`, `1 in + 3 mm`, using
 `+ - * / ^ %`, parentheses, `sin cos tan asin acos atan atan2 sinh cosh tanh asinh acosh atanh sqrt
-abs sign min max floor ceil round trunc mod exp ln log log10 pow hypot` (`log` is base 10) and unit
-conversion. A number and the unit after it are one value: `10 mm / 2 mm` is 5
+abs sign min max floor ceil round trunc mod exp ln log log10 pow hypot if lt le gt ge eq ne` (`log` is base 10;
+`if(condition, then, else)` takes `then` when the condition is not 0, and evaluates both branches; `lt`, `le`,
+`gt`, `ge`, `eq` and `ne` compare two values with the same units and give 1 or 0, so `if(gt(width, 30 mm), 2 mm, 1 mm)`
+is 2 mm when `width` is over 30 mm) and unit conversion. A number and the unit after it are one value: `10 mm / 2 mm` is 5
 and `90 deg / 1 rad` is π/2, and a fraction of numbers before a unit is one value too (`1/2 in`
 is half an inch; after a `/` only written without spaces: `1 in / 1/2 in` is 2, while
 `width / 10 / 2 mm` divides by 10 and then by 2 mm). A decimal comma works too: `2,5 mm` is
 `2.5 mm`, and `-(width-0,5)/2` is `-(width-0.5)/2` (directly in a function's parentheses the
 comma separates its arguments, so write `max(2.5, 3)` there). A mixed number is one value, as imperial sizes are written: `2 1/8"` and
 `3 7/16 in` are 2.125 in and 3.4375 in (a whole number, a space, then a proper fraction of whole
-numbers). A length where an angle is expected, or a mass where a length is (any value of
+numbers). Full-width digits, `．`, `，`, operators and parentheses, as Japanese, Chinese and
+Korean input methods type them, count as their ASCII forms: `１２．５ mm` is `12.5 mm` (units and
+parameter names keep their spelling, so a unit such as `mm` is typed in ASCII letters). A length where an angle is expected, or a mass where a length is (any value of
 another kind), is an error, not a silent conversion. Cycles are reported with their path
 (`a → b → a`), renaming a parameter updates every expression, dimension and feature input that
 uses it, and a parameter in use can't be deleted (the error lists its users).
+
+A text parameter (unit `text`) holds a text, such as a part number. When its expression names a
+parameter and also has a text in quotes or a `number()` in it, the text parameter is built from
+that expression and follows it. With a count `k` of 5, `"STRIP-" + k` reads `STRIP-5`, and so does
+`'STRIP-' + number(k, 0)`. This is the language a sketch text's words use: `+` joins quoted texts
+and parameters, and `number(value, decimals)` shows a number without its unit. `number()` takes
+an expression too, so `'STRIP-' + number(if(gt(k, 9), k, 0), 0)` works. The Parameters list shows
+the expression and the text it reads now, a rename follows into the expression, and a parameter
+it reads can't be deleted. Any other text, a bare name such as `k` included, stays the text as
+typed. To keep a text that looks like an expression, put quotes round all of it (`'"A" + k'`).
 
 Masses, volumes and areas have units too: `50 g`, `0.5 kg`, `1 lb`, `500 ml`, `2 cm³`, `1 m³`,
 `3 mm²`, `1.5 m²` (`cm^3` works as well as `cm³`). A parameter can be a mass, a volume or an
@@ -161,7 +177,10 @@ expressions, patterns, texts and equation curves of the sketch can't use its own
 dimensions.
 
 While a dimension's value is typed, clicking a named driven dimension inserts its name, as it
-does for a driving one.
+does for a driving one. Clicking a driven dimension that has no name yet, in the sketch you are
+editing, asks for a name first, suggesting one from the sketch and what the dimension measures
+(`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
+it, or Esc to go back to the value without it.
 
 ## Checking a design across a parameter's range
 

@@ -34,7 +34,6 @@
   "prefs.context_menu_ring": "컨텍스트 메뉴 · 길게 누르면 방사형 메뉴",
   "prefs.cpu": "CPU (소프트웨어)",
   "prefs.curved_surfaces": "곡면",
-  "prefs.cut_preview_tint_help": "미리보기는 피처가 제거하는 재료와 대체되는 형상을 빨간색 반투명 고스트로 채웁니다. 끄면 이 채움이 완전히 투명해지고 윤곽선만 그려집니다.",
   "prefs.dark_parts_shading_help": "선형 조명과 부드러운 하늘광으로 뷰를 음영 처리하여 어두운 면이 검게 뭉개지지 않고 그라데이션을 유지합니다",
   "prefs.design_reopen_views": "다음에 디자인을 열 때 그 뷰도 다시 열기",
   "prefs.design_reopen_views_note": "디자인은 닫을 때 있던 뷰와 함께 열립니다. 끄면 모델 뷰만 열립니다.",

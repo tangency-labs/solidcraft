@@ -247,11 +247,82 @@ fn batch_explanation(app: &SolveApp, ui: &mut egui::Ui, reason: Option<&str>) {
     ui_kit::text(ui, tr!(app, "render.batch_current_settings_help"), ui_kit::Text::Note("render.batch_current_settings_help"));
 }
 
+const QUICK_ENVIRONMENTS: &[(&str, &str, &str)] = &[
+    ("studio", "render.quick_environment_studio", "NATIVE-STUDIO-001"),
+    ("workbench", "render.quick_environment_workbench", "NATIVE-STUDIO-006"),
+    ("dark", "render.quick_environment_dark", "NATIVE-STUDIO-005"),
+    ("overcast", "render.quick_environment_overcast", "NATIVE-STUDIO-017"),
+];
+
+fn quick_setup(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let title = tr!(app, "render.quick_setup").to_string();
+    ui_kit::section(ui, "render_quick_setup", &title, true, |ui| {
+        ui_kit::text(ui, tr!(app, "render.quick_environment_help"), ui_kit::Text::Note("render.quick_environment_help"));
+        let scene_disabled = (app.render_workspace.view.method == ImageMethod::Raster).then(|| tr!(app, "render.method_limit_raster").to_string());
+        ui_kit::catalog_scope(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for &(key, label, id) in QUICK_ENVIRONMENTS {
+                    let target = format!("render:quick:environment:{key}");
+                    let response =
+                        ui.add_enabled(scene_disabled.is_none(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, &target, app.tr_by_id(label), false));
+                    if let Some(reason) = &scene_disabled {
+                        response.clone().backing_on_disabled_hover_text(reason);
+                    }
+                    crate::scenario::publish_target(&target, response.rect);
+                    if response.clicked()
+                        && let Err(error) = review_scene(app, id)
+                    {
+                        app.set_status(error, true);
+                    }
+                }
+            });
+        });
+        if let Some(reason) = &scene_disabled {
+            ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:environment:unavailable"));
+        }
+        prepare_quality_choices(app);
+        let selected = quality_selection_with_size(app, false);
+        ui_kit::text(ui, tr!(app, "render.quick_quality_help"), ui_kit::Text::Note("render.quick_quality_help"));
+        ui_kit::catalog_scope(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (index, (key, label)) in [
+                    ("quick", "render.quick_quality_quick"),
+                    ("standard", "render.quick_quality_standard"),
+                    ("final", "render.quick_quality_final"),
+                    ("custom", "render.quality_custom"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let target = format!("render:quick:quality:{key}");
+                    let reason = quality_reason(app, index);
+                    let response = ui
+                        .add_enabled(reason.is_none(), |ui: &mut egui::Ui| ui_kit::choice_chip(ui, &target, app.tr_by_id(label), selected == index));
+                    crate::scenario::publish_target(&target, response.rect);
+                    if let Some(reason) = reason {
+                        response.clone().backing_on_disabled_hover_text(reason);
+                    }
+                    if response.clicked()
+                        && let Err(error) = choose_quality_with_size(app, index, false)
+                    {
+                        app.set_status(error, true);
+                    }
+                }
+            });
+        });
+        if let Some(reason) = quality_reason(app, 0) {
+            ui_kit::text(ui, reason, ui_kit::Text::Note("render:quick:quality:unavailable"));
+        }
+        quick_resolution(app, ui);
+    });
+}
+
 pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui_kit::text(ui, tr!(app, "render.scene_preserves_design"), ui_kit::Text::Note("render.scene_preserves_design"));
     let label = tr!(app, "render.children.method").to_string();
     ui_kit::row(ui, &label, |ui| super::method_dropdown(app, ui));
     gpu_status(app, ui);
+    quick_setup(app, ui);
     let title = tr!(app, "render.scene_stages").to_string();
     ui_kit::section(ui, "render_scene_stages", &title, true, |ui| {
         let view = &app.render_workspace.view;
@@ -335,7 +406,7 @@ pub(super) fn scene_controls(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     let title = tr!(app, "render.scene_reminders").to_string();
     ui_kit::section(ui, "render_scene_reminders", &title, true, |ui| {
-        ui_kit::text(ui, tr!(app, "render.scene_reminder"), ui_kit::Text::Note("render.scene_preserves_design"));
+        ui_kit::text(ui, tr!(app, "render.scene_reminder"), ui_kit::Text::Note("render.scene_reminder"));
     });
 }
 
@@ -947,6 +1018,10 @@ fn prepare_quality_choices(app: &mut SolveApp) {
 }
 
 fn quality_selection(app: &SolveApp) -> usize {
+    quality_selection_with_size(app, true)
+}
+
+fn quality_selection_with_size(app: &SolveApp, include_size: bool) -> usize {
     let view = &app.render_workspace.view;
     if view.method == ImageMethod::Raster || (view.method == ImageMethod::CpuRaytrace && view.raytrace.progressive.is_none()) {
         return 3;
@@ -957,8 +1032,9 @@ fn quality_selection(app: &SolveApp) -> usize {
         .and_then(|plans| {
             plans.iter().position(|plan| {
                 plan.as_ref().is_ok_and(|plan| {
-                    plan["settings"]["width"].as_u64() == Some(u64::from(view.draft.width))
-                        && plan["settings"]["height"].as_u64() == Some(u64::from(view.draft.height))
+                    (!include_size
+                        || (plan["settings"]["width"].as_u64() == Some(u64::from(view.draft.width))
+                            && plan["settings"]["height"].as_u64() == Some(u64::from(view.draft.height))))
                         && match view.method {
                             ImageMethod::GpuRaytrace => {
                                 plan["variant"] == "fixed_samples_png"
@@ -1010,6 +1086,10 @@ fn quality_reason(app: &SolveApp, index: usize) -> Option<&str> {
 }
 
 fn choose_quality(app: &mut SolveApp, index: usize) -> Result<(), String> {
+    choose_quality_with_size(app, index, true)
+}
+
+fn choose_quality_with_size(app: &mut SolveApp, index: usize, include_size: bool) -> Result<(), String> {
     if index == 3 {
         return app.run("view.render_select", json!({"kind":"sampling"})).map(|_| ());
     }
@@ -1017,7 +1097,12 @@ fn choose_quality(app: &mut SolveApp, index: usize) -> Result<(), String> {
     let request = quality_request(app, id)?;
     // Canonical chips are reversible numerical presets. Imported library plans keep
     // their separate acknowledged review; comparison caches never author an edit.
-    let plan = app.run("render.quality.prepare", request)?;
+    let mut plan = app.run("render.quality.prepare", request)?;
+    if !include_size {
+        let draft = &app.render_workspace.view.draft;
+        plan["settings"]["width"] = json!(draft.width);
+        plan["settings"]["height"] = json!(draft.height);
+    }
     apply_quality_transaction(app, &plan)
 }
 
@@ -1137,6 +1222,39 @@ const SIZE_PRESETS: [(&str, &str, Option<(u32, u32)>); 6] = [
     ("square", "render.size_square", Some((2048, 2048))),
     ("custom", "render.size_custom", None),
 ];
+/// Keep the same sizes and backend admission checks as Output. Choosing a size
+/// never applies a sampling preset and Custom opens the existing editor.
+fn quick_resolution(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let draft = &app.render_workspace.view.draft;
+    let current = (draft.width, draft.height);
+    let custom = app.render_workspace.view.inspector.resolution.custom;
+    let selected = SIZE_PRESETS.iter().find(|(_, _, size)| !custom && *size == Some(current));
+    let label = selected.map_or("render.size_custom", |(_, label, _)| *label);
+    let dimensions = |(w, h)| format!("{w} × {h}");
+    let caption = format!("{} · {}", app.tr_by_id(label), dimensions(current));
+    ui_kit::section_heading(ui, tr!(app, "render.quick_resolution"));
+    let dropdown = ui_kit::dropdown_menu(ui, "render_quick_resolution", &caption, |ui| {
+        let limits = cpu::size_selection_limits(app);
+        for (key, label, size) in SIZE_PRESETS {
+            let caption = size.map_or_else(|| app.tr_by_id(label).to_owned(), |size| format!("{} · {}", app.tr_by_id(label), dimensions(size)));
+            let active = size.map_or(selected.is_none(), |size| !custom && size == current);
+            let enabled = size.is_none_or(|(w, h)| limits.fit(u64::from(w), u64::from(h), None) == Some((u64::from(w), u64::from(h))));
+            let row = ui.add_enabled_ui(enabled, |ui| ui_kit::list_picker(ui, key, &caption, active)).inner;
+            crate::scenario::publish_target(&format!("render:quick:resolution:{key}"), row.rect);
+            let row = if let Some((w, h)) = size.filter(|_| !enabled) {
+                row.backing_on_disabled_hover_text(size_selection_limit_reason(app, w, h))
+            } else {
+                row
+            };
+            if row.clicked() {
+                choose_size(app, size);
+                ui.close();
+            }
+        }
+    });
+    crate::scenario::publish_target("render:quick:resolution", dropdown.rect);
+}
+
 fn choose_size(app: &mut SolveApp, size: Option<(u32, u32)>) {
     let custom = size.is_none();
     let (width, height) = size.unwrap_or((app.render_workspace.view.draft.width, app.render_workspace.view.draft.height));
@@ -1379,13 +1497,17 @@ fn check_report(app: &SolveApp) -> Option<String> {
     Some(report)
 }
 
+fn review_scene(app: &mut SolveApp, id: &str) -> Result<(), String> {
+    let mut view = library::View::default();
+    library::choose(app, &mut view, "native_scenes", id)?;
+    library::review::light(app, &view, id)
+}
+
 pub(super) fn scene_resource(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {
     if ui_kit::button(ui, tr!(app, "render.scene_review"), ui_kit::Button::Enabled(app.render_workspace.view.method != ImageMethod::Raster)).clicked()
+        && let Err(error) = review_scene(app, id)
     {
-        let mut view = library::View::default();
-        if let Err(error) = library::choose(app, &mut view, "native_scenes", id).and_then(|()| library::review::light(app, &view, id)) {
-            app.set_status(error, true);
-        }
+        app.set_status(error, true);
     }
 }
 pub(super) fn quality_resource(app: &mut SolveApp, ui: &mut egui::Ui, id: &str) {

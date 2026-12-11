@@ -1,0 +1,86 @@
+{
+  "area": "shell",
+  "bodies": {
+    "b22": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b22"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b24"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b24"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b25"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b25"
+      ],
+      "op": "shell",
+      "outputs": [
+        "b26"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "at": [],
+              "index": 4
+            }
+          ]
+        },
+        "thickness": -0.5
+      }
+    }
+  ],
+  "case": "26766-shell-disc-with-slanted-flat-half-mm-wall",
+  "expected": {
+    "body_count": 1,
+    "edges": 24,
+    "faces": 11,
+    "method": "K1(R, top, d, rho): the points with x^2 + y^2 <= R^2, 0 <= z <= top, 2y + z <= 100 - d sqrt 5, the corner between the top and the flat rounded with radius rho about the axis (y, z) = ((75 - 25 sqrt 5)/2, 25). Its volume is the integral over y of the chord 2 sqrt(R^2 - y^2) times the profile's height. The round of radius r removes from it the points p = s(t) + a nP + b nC(t), a, b >= 0, that lie outside the ball of radius r about s(t), where s(t) = (Rs cos t, Rs sin t, hs - 2 Rs sin t), Rs = R - r, hs = 100 - (d + r) sqrt 5 is the curve at r inside both the flat and the cylinder, nP = (0, 2, 1)/sqrt 5 and nC(t) = (cos t, sin t, 0): integrated in (t, a, b) with the Jacobian |(s' + b nC') . (nP x nC)|. Body = K1(100, 50, 0, 25) less its R5 round = 1142525.201 - 106.66 = 1142418.54 (the kernel measures 1142418.53). The wall is every face but the open bottom moved in by w = 0.5: cavity = K1(100 - w, 50 - w, w, 25 - w) less its round of radius 5 - w, on the same curve s. Volume = body - cavity. Midpoint quadrature, 3000 x 240 x 240 cells for each round; halving the cells moves the volume by 0.01. The same calculation gives 49124.37, 73180.20, 120289.91 and 188481.93 for the walls 1, 1.5, 2.5 and 4 mm, which built before the fix with 49124.4, 73180.2, 120289.9 and 188481.9",
+    "source": "analytic",
+    "sources": [
+      "tangency-labs/solidcraft#26766"
+    ],
+    "tolerance": {
+      "abs_mm": 0.5
+    },
+    "valid_after_reimport": true,
+    "vertices": 16,
+    "volume_mm3": 24731.69,
+    "what": "a disc R100 x 50 whose side is cut by a slanted flat (the plane 2y + z = 100, from y = 25 at the top to y = 50 at the bottom), the edge between the top and the flat rounded R25 (axis along x through y = (75 - 25 sqrt 5)/2, z = 25), and one of the two edges where the flat meets the cylinder rounded R5 without its tangent chain; shelled 0.5 mm inward with the bottom face removed. The R5 round ends on the R25 round at the vertex (90.951, 31.910, 36.180), where the flat, the R25 round and the R5 round have one tangent plane. Two of the offset faces that meet at that vertex's image (90.951, 31.463, 35.957) are tangent along a line through it (along x) and cross along two curves that end on it: a junction of three branches. The trace of the cavity's edge there steps past the end of a branch found before it and is cut back to end at that end. A point stepped onto the junction came back as a point of the tangent branch, its tangent 60 degrees from the trace's, and was refused, so the point past the end stayed: the last span, 1.5e-5 long, ended 1.4e-6 beside the trace's line, with a radius of curvature of 2.5e-5 where the validity check asks for 1e-4, and the result was refused as a cusp (\"Bad CurveCusp\") at 0.5 mm, not at 1, 1.5, 2.5 and 4 mm"
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "26766-shell-disc-with-slanted-flat-half-mm-wall.bodies.json.gz",
+  "result": [
+    {
+      "made": "b26"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#26766"
+  ],
+  "ungraded": [],
+  "what": "a disc R100 x 50 whose side is cut by a slanted flat (the plane 2y + z = 100, from y = 25 at the top to y = 50 at the bottom), the edge between the top and the flat rounded R25 (axis along x through y = (75 - 25 sqrt 5)/2, z = 25), and one of the two edges where the flat meets the cylinder rounded R5 without its tangent chain; shelled 0.5 mm inward with the bottom face removed. The R5 round ends on the R25 round at the vertex (90.951, 31.910, 36.180), where the flat, the R25 round and the R5 round have one tangent plane. Two of the offset faces that meet at that vertex's image (90.951, 31.463, 35.957) are tangent along a line through it (along x) and cross along two curves that end on it: a junction of three branches. The trace of the cavity's edge there steps past the end of a branch found before it and is cut back to end at that end. A point stepped onto the junction came back as a point of the tangent branch, its tangent 60 degrees from the trace's, and was refused, so the point past the end stayed: the last span, 1.5e-5 long, ended 1.4e-6 beside the trace's line, with a radius of curvature of 2.5e-5 where the validity check asks for 1e-4, and the result was refused as a cusp (\"Bad CurveCusp\") at 0.5 mm, not at 1, 1.5, 2.5 and 4 mm",
+  "why_not": []
+}

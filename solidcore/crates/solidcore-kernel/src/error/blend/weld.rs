@@ -11,8 +11,7 @@ use super::BlendFailure;
 #[non_exhaustive]
 pub enum WeldGap {
     /// Beads that meet at a vertex in a way their corner is not built for yet (#17916): not two
-    /// beads at an outside corner, beads at a vertex with spans or a shaped end there, faces
-    /// not planar at the vertex, a wall not square to the face both beads lie on, or sections
+    /// beads at an outside corner, faces not planar at the vertex, a wall not square to the face both beads lie on, or sections
     /// that differ at an outside corner; the failure's site names the vertex.
     BeadsMeetAtVertex,
     /// A concave bead (sagitta below 0) on a face where the bound on its sagitta is not proved
@@ -28,8 +27,8 @@ pub enum WeldGap {
     /// names the edge, the face and the toe.
     ConvexNotProved,
     /// A joint that is not a straight edge between two planes for the exact planar bead
-    /// (`solidcraft_features_weld::weld_bead::beads_apart`); the bead on any joint is the foot blend's
-    /// (`solidcraft_features_weld::weld_bead::bead_body`). The failure's site names the edge.
+    /// (`solidcore_blend::blend::weld_bead::beads_apart`); the bead on any joint is the foot blend's
+    /// (`solidcore_blend::blend::weld_bead::bead_body`). The failure's site names the edge.
     CurvedJoint,
     /// A convex bead (sagitta above 0), on a joint that is not a straight edge between two
     /// planes, where another face of the part stands over the bead beyond a toe: it crosses

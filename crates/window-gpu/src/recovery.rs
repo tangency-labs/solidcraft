@@ -194,6 +194,32 @@ mod tests {
         assert_eq!(white, vec![7, 11]);
     }
 
+    #[test]
+    fn surface_configuration_rejects_validation_errors() {
+        use crate::painter::surface_configuration_succeeded;
+
+        assert!(surface_configuration_succeeded(None));
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!surface_configuration_succeeded(Some(error)));
+        assert!(surface_configuration_succeeded(None), "a later successful configure can draw again");
+    }
+
+    /// #25281: a refused configure sets the surface's flag and keeps frames from being taken;
+    /// the next successful configure clears it and drawing resumes.
+    #[test]
+    fn a_refused_configure_skips_frames_until_one_succeeds() {
+        use crate::painter::{record_configure, surface_configuration_succeeded};
+
+        let mut config_failed = false;
+        let description = "Failed to wait for GPU to come idle before reconfiguring the Surface";
+        let error = crate::wgpu::Error::Validation { source: description.into(), description: description.into() };
+        assert!(!record_configure(&mut config_failed, surface_configuration_succeeded(Some(error))), "no frame after a refusal");
+        assert!(config_failed, "the refusal is remembered, so the next frame configures again first");
+        assert!(record_configure(&mut config_failed, surface_configuration_succeeded(None)), "a frame after success");
+        assert!(!config_failed, "success clears the flag");
+    }
+
     /// #25217: the UI's frame uploaded on a lost device skips the frame instead of ending the app
     /// with egui-wgpu's "Failed to create staging buffer". Needs a graphics adapter; skipped
     /// without one.
@@ -224,5 +250,79 @@ mod tests {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
         // egui-wgpu gets no staging buffer on it and panics (renderer.rs, as reported): caught.
         assert!(crate::painter::upload_buffers(&mut renderer, &device, &queue, &mut encoder, &primitives, &screen).is_none());
+    }
+
+    /// #27752: the thread that releases a lost device polls it first. wgpu panics where that poll
+    /// fails with the device lost (Vulkan on Mesa), which ended the thread before it released the
+    /// rest, so no new device was made and the app closed. The panic is survived and the release
+    /// goes on. A driver's loss can't be made in a test (`destroy` loses the device inside wgpu,
+    /// whose poll then returns), so the poll panics as wgpu does.
+    #[test]
+    fn a_lost_device_whose_poll_panics_is_still_released() {
+        use crate::painter::survive_lost_poll;
+        assert!(survive_lost_poll(|| {}), "a poll that returns");
+        let lost = || panic!("Error in Device::poll: Validation Error\n\nCaused by:\n  Parent device is lost\n");
+        let survived = std::panic::catch_unwind(|| survive_lost_poll(lost));
+        assert_eq!(survived.ok(), Some(false), "the panic stays in the poll and the release goes on");
+    }
+
+    /// #28986: the thread that releases a lost device drops its surfaces first. wgpu-hal's Vulkan
+    /// swap chain panics in its destructor while a frame it handed out is still taken (Windows,
+    /// NVIDIA, after a driver reset), which ended the thread as the poll's panic did. The panic is
+    /// survived and the release goes on. A swap chain with a frame still taken can't be made
+    /// without a window, so the drop panics as wgpu-hal does.
+    #[test]
+    fn lost_surfaces_whose_drop_panics_are_still_released() {
+        use crate::painter::survive_lost_release;
+        assert!(survive_lost_release(|| {}), "a release that returns");
+        struct Taken;
+        impl Drop for Taken {
+            fn drop(&mut self) {
+                panic!("Trying to destroy a SwapchainAcquireSemaphore that is still in use by a SurfaceTexture");
+            }
+        }
+        let surfaces = vec![Taken];
+        let survived = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| survive_lost_release(move || drop(surfaces))));
+        assert_eq!(survived.ok(), Some(false), "the panic stays in the release and the rest goes on");
+        // Each surface goes by itself: the ones after a panicking one are still released.
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        enum Surface {
+            Taken(Taken),
+            Free(Arc<AtomicUsize>),
+        }
+        impl Drop for Surface {
+            fn drop(&mut self) {
+                if let Surface::Free(released) = self {
+                    released.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        let released = Arc::new(AtomicUsize::new(0));
+        let surfaces = vec![Surface::Free(released.clone()), Surface::Taken(Taken), Surface::Free(released.clone()), Surface::Free(released.clone())];
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::painter::release_lost_surfaces(surfaces)));
+        assert_eq!(failed.ok(), Some(1), "one drop panicked, inside the release");
+        assert_eq!(released.load(Ordering::SeqCst), 3, "the surfaces after it are released too");
+    }
+
+    /// #14544: a driver reset during a frame is met by a texture upload or the present, where
+    /// wgpu-core unwraps the driver's `Lost` (`PendingWrites::activate`), which ended the app. The
+    /// frame is skipped instead; any other panic still carries on. A driver reset can't be made in
+    /// a test (`destroy` loses the device inside wgpu, which then refuses the write without the
+    /// unwrap), so the frame panics as wgpu-core does.
+    #[test]
+    fn a_frame_that_meets_a_driver_reset_is_skipped_and_other_panics_carry_on() {
+        use crate::painter::survive_device_loss;
+        #[derive(Debug)]
+        struct Lost;
+        #[derive(Debug)]
+        struct OutOfMemory;
+        assert_eq!(survive_device_loss(|| 0.5), Some(0.5));
+        let reset = || -> f32 { std::hint::black_box(Err::<f32, _>(Lost)).unwrap() };
+        assert_eq!(survive_device_loss(reset), None, "the driver reset skips the frame");
+        let other = || -> f32 { std::hint::black_box(Err::<f32, _>(OutOfMemory)).unwrap() };
+        assert!(std::panic::catch_unwind(|| survive_device_loss(other)).is_err(), "another panic carries on");
+        let bug = || -> f32 { panic!("a bug: Lost") };
+        assert!(std::panic::catch_unwind(|| survive_device_loss(bug)).is_err(), "only wgpu's unwrap of Lost is the loss");
     }
 }

@@ -11,6 +11,7 @@
 //! | [`stitch_faces`]           | `SmBrep::StitchFaces`         |
 //! | [`StitchOutcome`]          | its `rlStitchedEdges` .. `rdMaxEdgeFaceTrimCurveGap` outputs |
 //! | [`shrink_geometry`]        | `SmBrep::ShrinkGeometry`      |
+//! | [`shrink_folded_faces`]    | (not upstream)                |
 //! | [`destroy`]                | `SmBrep::~SmBrep`             |
 //! | [`DeleteEnv`]              | the objects' addresses and `SmTopology` members the notifications use |
 //!
@@ -117,7 +118,8 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p2 as query_face2;
-use crate::surface::surface::assert_valid::fails_internal_pole_test;
+use crate::surface::surface::assert_valid::{fails_internal_pole_test, fails_net_fold_test};
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::{self as brep1, LockBrepBox};
 use crate::topology::brep::p2::{self as brep2, NotifyArg};
 use crate::topology::edge::{self, NotifyEnv};
@@ -179,7 +181,7 @@ impl core::fmt::Debug for DeleteEnv<'_> {
 /// [`loopuse::face_notify_edit`] does): the environment of a caller that holds no
 /// notification state (the B-rep keeps no attributes for its records; upstream on
 /// objects without attributes).
-pub(crate) fn with_local_env<T>(f: impl FnOnce(&mut DeleteEnv<'_>) -> Result<T>) -> Result<T> {
+pub fn with_local_env<T>(f: impl FnOnce(&mut DeleteEnv<'_>) -> Result<T>) -> Result<T> {
     let mut records = crate::topology::topology::NotifyRecords::new();
     let mut attributes = AttributeStore::default();
     let mut env = DeleteEnv {
@@ -1897,6 +1899,77 @@ fn delete_vertex_in(
     Ok(())
 }
 
+/// Not upstream: deletes the vertex loops of `v` that lie on a face whose own edge loops
+/// already run through `v`, with their loop uses and vertex uses; `v` and its edges stay.
+/// Such a loop marks a point of the face's boundary, which it adds nothing to (a protrusion
+/// cut off its support where its corner touched the support's edge leaves one there). The
+/// number of loops deleted.
+///
+/// # Errors
+///
+/// `SM_ERR` with [`TopologyFailure::EditingDisabled`] when editing is not enabled; a
+/// [`TopologyFailure::Defect`] where a link of the B-rep's own is missing;
+/// [`SolidError::InvalidInput`] for a vertex loop use without its mate.
+pub fn delete_redundant_vertex_loops(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut DeleteEnv<'_>,
+    v: VertexId,
+) -> Result<usize> {
+    const OP: &str = OP_DELETE_VERTEX;
+    if !b.editing_enabled() {
+        return Err(SolidError::topology(OP, TopologyFailure::EditingDisabled));
+    }
+    // the faces whose edge loops run through `v`
+    let mut edge_faces = Vec::new();
+    for vu in vertex::vertexuses(b, v)? {
+        if let VertexuseOwner::Edgeuse(Some(eu)) = b.vertexuse(vu)?.owner {
+            if let Some(f) = eu1::face(b, eu)? {
+                edge_faces.push(f);
+            }
+        }
+    }
+    let mut deleted = 0;
+    // each vertex loop use found takes its mate with it: look again after each
+    loop {
+        let mut found = None;
+        for vu in vertex::vertexuses(b, v)? {
+            let VertexuseOwner::Loopuse(Some(lu)) = b.vertexuse(vu)?.owner else {
+                continue;
+            };
+            let fu = deref(loopuse::faceuse(b, lu)?, OP)?;
+            let f = broken_link(eu1::faceuse_face(b, fu)?, OP, FU_NO_FACE)?;
+            if edge_faces.contains(&f) {
+                found = Some((vu, lu, fu, f));
+                break;
+            }
+        }
+        let Some((vu1, lu1, fu1, f)) = found else {
+            return Ok(deleted);
+        };
+        let lu2 = loopuse::other_loopuse(b, lu1)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "vertex loop use without its mate"))?;
+        let vu2 = loopuse::vertexuse(b, lu2)?
+            .ok_or_else(|| SolidError::invalid_input(OP, "vertex loop use without its vertex"))?;
+        ignore_status(face_notify(k, b, env, f, NotifyOperation::PreEdit, None))?;
+        faceuse_remove(b, fu1, lu1, OP)?;
+        let fu2 = deref(loopuse::faceuse(b, lu2)?, OP)?;
+        faceuse_remove(b, fu2, lu2, OP)?;
+        if let Some(l) = loopuse::loop_(b, lu1)? {
+            b.remove_loop_record(l)?;
+        }
+        loopuse::set_loop(b, lu1, None)?;
+        b.remove_loopuse_record(lu1)?;
+        b.remove_loopuse_record(lu2)?;
+        vertex_remove(b, v, vu1, OP)?;
+        vertex_remove(b, v, vu2, OP)?;
+        b.remove_vertexuse_record(vu1)?;
+        b.remove_vertexuse_record(vu2)?;
+        ignore_status(face_notify(k, b, env, f, NotifyOperation::PostEdit, None))?;
+        deleted = deleted.saturating_add(1);
+    }
+}
+
 // ---- StitchFaces ---------------------------------------------------------------------------
 
 /// The outputs of [`stitch_faces`].
@@ -2016,7 +2089,7 @@ pub(crate) fn stitch_one_solid_with_identity(
 }
 
 /// Stitch with the actual caller's notification state; no call-local edit stores.
-pub(crate) fn stitch_faces_with_context<'a>(
+pub fn stitch_faces_with_context<'a>(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,
@@ -2043,7 +2116,7 @@ pub(crate) fn stitch_faces_with_context<'a>(
 /// (`Stitch::per_entity_candidate_split`): when `faces` restricts the stitch to newly
 /// merged faces, T-junction vertices on either the target or the candidate faces still
 /// split the mating lamina edges after earlier non-candidate entities are visited.
-pub(crate) fn stitch_faces_splitting_candidates_with_context<'a>(
+pub fn stitch_faces_splitting_candidates_with_context<'a>(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,
@@ -2076,7 +2149,7 @@ pub(crate) fn stitch_faces_splitting_candidates_with_context<'a>(
 ///
 /// Those of [`stitch_faces`] and of `callback`.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn stitch_faces_with_callback<'a, C: StitchCallback>(
+pub fn stitch_faces_with_callback<'a, C: StitchCallback>(
     k: &mut Kernel,
     b: &mut Brep,
     xsect_tol_3d: f64,
@@ -2353,6 +2426,36 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// (not upstream) The faces of `b` whose B-spline surface's control net doubles back on
+/// itself (`SmBSplineSurface` test #5, [`fails_net_fold_test`]) each shrunk to the part of
+/// the surface it uses ([`face1::shrink_geometry`]: the face's domain shrunk to its trim
+/// curves, the surface trimmed to it by knot insertion, so its points on the face do not
+/// move). A wall swept round a bend tighter than its profile folds through itself on the
+/// side towards the bend; where a boolean keeps only the wall's other side (a cut whose fold
+/// lies outside the body it cuts, inside a hole or in open space), the trimmed surface no
+/// longer folds. A face whose
+/// surface passes the test, and every other kind of surface, is left as it is, so a body the
+/// check takes is unchanged; a surface that still folds over its face stays as it was for
+/// the check to refuse. Returns how many faces were shrunk.
+///
+/// # Errors
+///
+/// Those of [`fails_net_fold_test`] and [`face1::shrink_geometry`].
+pub fn shrink_folded_faces(k: &Kernel, b: &mut Brep) -> Result<usize> {
+    let mut shrunk = 0;
+    for f in brep1::faces(b, None)? {
+        let folds = match face2::surface(b, f)? {
+            Some(s) if matches!(s.kind(), SurfaceKind::BSpline(_)) => fails_net_fold_test(k, s)?,
+            _ => false,
+        };
+        if folds {
+            face1::shrink_geometry(k, b, f, &loopuse::notify_ref)?;
+            shrunk += 1;
+        }
+    }
+    Ok(shrunk)
 }
 
 // ---- ~SmBrep -------------------------------------------------------------------------------

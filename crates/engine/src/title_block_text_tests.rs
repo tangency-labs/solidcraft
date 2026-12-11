@@ -2,8 +2,8 @@
 //! typed over its cells so each test knows its text. Places come from the cell text rule
 //! (`geom::cell`), widths from `paper_lines`, which measures what the runs are set from.
 
+use cad_values::Vec2;
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_derive::json;
 use solidcraft_geom::paper::text::TextRun;
 use solidcraft_geom::paper::{Item, ObjectKind};
@@ -103,12 +103,17 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
         assert_eq!(lines.join(" "), cell["text"], "{}", cell["name"]);
         values += lines.len();
     }
-    assert_eq!(drawn.len(), 18 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
+    assert_eq!(drawn.len(), 19 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
     let d = s.drawing("test").unwrap().clone();
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
     let record = &d.sheets[0];
-    let lines = solidcraft_doc::drawing::projection_symbol::title_block_paper(&record.title_block_layout().unwrap().unwrap(), sheet, d.projection);
+    let lines = solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group(
+        &record.title_block_layout().unwrap().unwrap(),
+        sheet,
+        d.projection,
+        Some(d.line_group),
+    );
     assert_eq!(group.items[..lines.items.len()], lines.items[..]);
     assert!(group.items[lines.items.len()..].iter().all(|item| matches!(item, Item::Text(_))));
     // The drawing names no font: all of it in the built-in one, listed once.
@@ -119,6 +124,9 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
 #[test]
 fn text_typed_over_a_cell_replaces_its_value_and_a_field_with_none_shows_nothing() {
     let (mut s, sheet) = drawing();
+    // A new drawing's sheet documents the design (#19009), so its number would show the design's
+    // name: the sheet documents nothing here, so the field has no value.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
     let number = placed(&s, "identification_number").value_box;
     // The runs in the cell's value box: its value.
     let shown = |s: &Session| -> Vec<(String, Vec2)> {
@@ -227,25 +235,27 @@ fn a_wrapped_value_breaks_to_its_box_and_what_doesnt_fit_is_noted() {
     );
     assert_eq!(notes(&mut s, "legal_owner"), json!([{"fit": "height"}]));
     assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 26, "max": 25}]));
-    assert_eq!(notes(&mut s, "identification_number"), json!([{"fit": "chars", "count": 20, "max": 16}, {"fit": "width"}]));
-    assert_eq!(notes(&mut s, "general_tolerances"), json!([{"fit": "width"}]));
+    // A word too wide even at the least size (2.5 mm) is clipped, never set smaller (#25953).
+    assert_eq!(notes(&mut s, "identification_number"), json!([{"fit": "chars", "count": 20, "max": 16}, {"fit": "width"}, {"fit": "clipped"}]));
+    assert_eq!(notes(&mut s, "general_tolerances"), json!([{"fit": "width"}, {"fit": "clipped"}]));
     // Shown whole all the same.
     let drawn = runs(&s, sheet);
-    for text in ["One", "Four", &"i".repeat(26), &"W".repeat(20), &"Supercalifragilistic".repeat(4)] {
+    for text in ["One", "Four", &"i".repeat(26)] {
         find(&drawn, text);
     }
 }
 
 /// A value with a character no font has is left off the sheet, which is drawn all the same, and
-/// `drawing.inspect` says why; a right-to-left one is set as such. The character is a noncharacter,
-/// which no font maps (an installed icon font may fill the private-use area).
+/// `drawing.inspect` says why; a right-to-left one is set as such. The character is U+FFFF, a
+/// noncharacter no font maps: an installed icon font may fill the private-use area, and Unifont draws
+/// even the noncharacters U+FDD0 to U+FDEF (#26297).
 #[test]
 fn a_value_the_font_cant_set_is_left_off_and_noted() {
     let (mut s, sheet) = drawing();
-    typed(&mut s, json!({"title": "A \u{fdd0}", "material": "פלדה 12"}));
+    typed(&mut s, json!({"title": "A \u{FFFF}", "material": "פלדה 12"}));
     let drawn = runs(&s, sheet);
     find(&drawn, "Title");
-    assert!(drawn.iter().all(|r| !r.text.contains('\u{fdd0}')));
+    assert!(drawn.iter().all(|r| !r.text.contains('\u{FFFF}')));
     assert!(drawn.iter().any(|r| r.rtl && r.text.contains("פלדה")));
     let refused = notes(&mut s, "title");
     assert!(refused[0]["refused"].as_str().unwrap().contains("has no glyph for"), "{refused}");
@@ -423,14 +433,15 @@ fn mass_cell_auto_switches_at_one_kilogram() {
     }
 }
 
-/// A mass cell asking for "both" on a 12.4 g PLA part reads "12.4 g (0.0124 kg)" in both
-/// `drawing.inspect` and drawn paper runs, while material remains "PLA".
+/// A mass cell asking for "both" on a 12.4 g PLA part reads "12.4 g (0.0124 kg)" in
+/// `drawing.inspect`, while material remains "PLA". On paper the built-in 30 mm cell holds it only
+/// below 2.5 mm, so it is clipped there (#25953).
 #[test]
 fn mass_cell_both_shows_grams_and_kilograms() {
     let (mut s, _sheet) = mass_drawing(100.0, 10.0, 10.0, Some("PLA"));
     run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block_with_mass_unit(Some("both"))}));
     assert_eq!(inspect_cell_on(&mut s, 0, "mass"), "12.4 g (0.0124 kg)");
-    assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "12.4 g (0.0124 kg)");
+    assert_eq!(paper_cell_runs_on(&s, 0, "mass"), "12.4 g (0.0124...");
     assert_eq!(inspect_cell_on(&mut s, 0, "material"), "PLA");
 }
 
@@ -486,7 +497,7 @@ fn mass_cell_unit_choice_survives_save_and_reopen() {
     assert_eq!(paper_cell_runs_on(&reopened, 0, "mass"), "12.4 g");
     assert_eq!(inspect_cell_on(&mut reopened, 0, "material"), "PLA");
     assert_eq!(inspect_cell_on(&mut reopened, 1, "mass"), "12.4 g (0.0124 kg)");
-    assert_eq!(paper_cell_runs_on(&reopened, 1, "mass"), "12.4 g (0.0124 kg)");
+    assert_eq!(paper_cell_runs_on(&reopened, 1, "mass"), "12.4 g (0.0124...");
     assert_eq!(inspect_cell_on(&mut reopened, 1, "material"), "PLA");
 }
 
@@ -525,4 +536,174 @@ fn a_box_narrower_than_the_ellipsis_draws_nothing_and_notes_it() {
     let (lines, _) = value_lines(text, value_box, &fonts, "WWWWW", &mut notes).unwrap();
     assert!(lines.lines.iter().all(|(t, _)| t.is_empty()), "{:?}", lines.lines);
     assert!(notes.contains(&Note::Fit(Warning::Width)) && notes.contains(&Note::Fit(Warning::Clipped)), "{notes:?}");
+}
+
+/// The cap heights of the runs set in cell `name`'s value box, by their scale against the
+/// `Title` label's, which is set at 2.5 mm in the same font.
+fn value_caps(s: &Session, sheet: u64, name: &str) -> Vec<(TextRun, f64)> {
+    let drawn = runs(s, sheet);
+    let label = find(&drawn, "Title").scale;
+    let value_box = placed(s, name).value_box;
+    drawn
+        .into_iter()
+        .filter(|r| value_box.inflated(1e-9).contains(r.origin))
+        .map(|r| {
+            let cap = r.scale / label * 2.5;
+            (r, cap)
+        })
+        .collect()
+}
+
+/// A part name too long for the Title cell on one line at 2.5 mm (#25953) isn't set any smaller:
+/// it breaks between words onto lines that fit the cell, each at least 2.5 mm high, the largest
+/// size that fits. Nothing is clipped; `drawing.inspect` still notes the name's length.
+#[test]
+fn a_long_part_name_breaks_onto_lines_no_smaller_than_2_5_mm() {
+    let (mut s, sheet) = drawing();
+    let name = "Rotating servo mount bracket, left hand, anodised black, for 3 mm plate";
+    assert!(width(name, 2.5) > placed(&s, "title").value_box.size().x, "the name is too wide on one line at 2.5 mm");
+    typed(&mut s, json!({"title": name}));
+    let value_box = placed(&s, "title").value_box;
+    let set = value_caps(&s, sheet, "title");
+    assert!(set.len() >= 2, "{:?}", set.iter().map(|(r, _)| &r.text).collect::<Vec<_>>());
+    assert_eq!(set.iter().map(|(r, _)| r.text.as_str()).collect::<Vec<_>>().join(" "), name);
+    for (r, cap) in &set {
+        assert!(*cap >= 2.5 - 1e-9, "`{}` is set {cap} mm high", r.text);
+        let end = r.glyphs.last().map_or(r.origin.x, |g| r.origin.x + g.x + g.advance);
+        assert!(end <= value_box.max.x + 1e-6, "`{}` ends at {end}, past {}", r.text, value_box.max.x);
+        assert!(r.origin.y >= value_box.min.y, "`{}` sits below its box", r.text);
+    }
+    let said = notes(&mut s, "title");
+    let said = said.as_array().unwrap();
+    assert_eq!(said[0], json!({"fit": "chars", "count": name.chars().count(), "max": 25}));
+    assert!(!said.contains(&json!({"fit": "clipped"})) && !said.contains(&json!({"fit": "height"})), "{said:?}");
+}
+
+/// A name a little too wide still shrinks on one line as before, while it stays at 2.5 mm or more
+/// (#25953): a 40-character name is set about 14% smaller in the Title cell.
+#[test]
+fn a_name_a_little_too_wide_shrinks_on_one_line() {
+    let (mut s, sheet) = drawing();
+    let name = "Servo mount bracket, left hand, black A1";
+    typed(&mut s, json!({"title": name}));
+    let set = value_caps(&s, sheet, "title");
+    assert_eq!(set.len(), 1, "{:?}", set.iter().map(|(r, _)| &r.text).collect::<Vec<_>>());
+    let (run, cap) = &set[0];
+    assert_eq!(run.text, name);
+    assert!(*cap < 5.0 - 1e-9 && *cap >= 2.5, "set {cap} mm high");
+    assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 40, "max": 25}, {"fit": "width"}]));
+}
+
+/// One word too wide for the Title cell even at 2.5 mm can't break between words, so it is
+/// clipped with an ellipsis at 2.5 mm, never set smaller (#25953).
+#[test]
+fn a_word_too_wide_at_2_5_mm_is_clipped_not_shrunk_further() {
+    let (mut s, sheet) = drawing();
+    let word = "W".repeat(60);
+    typed(&mut s, json!({"title": word}));
+    let value_box = placed(&s, "title").value_box;
+    let set = value_caps(&s, sheet, "title");
+    assert_eq!(set.len(), 1);
+    let (run, cap) = &set[0];
+    assert!((cap - 2.5).abs() < 1e-6, "set {cap} mm high");
+    assert!(run.text.ends_with(ELLIPSIS), "{}", run.text);
+    let end = run.glyphs.last().map_or(run.origin.x, |g| run.origin.x + g.x + g.advance);
+    assert!(end <= value_box.max.x + 1e-6);
+    assert_eq!(notes(&mut s, "title"), json!([{"fit": "chars", "count": 60, "max": 25}, {"fit": "width"}, {"fit": "clipped"}]));
+}
+
+/// The least size a value shrinks to: 2.5 mm, or the cell's own size when smaller, and never under
+/// 40% of it (#25953).
+#[test]
+fn the_least_size_is_2_5_mm_or_the_cells_own() {
+    for (cap, least) in [(5.0, 2.5), (3.5, 2.5), (2.5, 2.5), (1.8, 1.8), (10.0, 4.0)] {
+        assert!((least_cap(cap) - least).abs() < 1e-12, "{cap}: {}", least_cap(cap));
+    }
+}
+
+/// The built-in title block declares the drawing's primary linear dimension units (ASME Y14.5-2018
+/// §1.6 / ISO 129-1) in its `units` cell, following both fixed drawing units and the model's units,
+/// with its label and value fitting inside the cell without warnings.
+#[test]
+fn the_built_in_title_block_declares_the_drawings_primary_units() {
+    let (mut s, sheet) = drawing();
+    // Default model units (mm) with drawing.units = follow_model.
+    let unit_cell = cells(&mut s).into_iter().find(|c| c["name"] == "units").expect("built-in block has a `units` cell");
+    assert_eq!(unit_cell["text"], json!("mm"));
+    assert_eq!(notes(&mut s, "units"), Value::Null);
+    let drawn = runs(&s, sheet);
+    let label = find(&drawn, "Dimensions in");
+    let value = find(&drawn, "mm");
+    let cell_layout = placed(&s, "units");
+    let label_end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
+    assert!(label_end <= cell_layout.value_box.max.x + 1e-6, "label ends at {label_end}, past {}", cell_layout.value_box.max.x);
+    let value_end = value.glyphs.last().map_or(value.origin.x, |g| value.origin.x + g.x + g.advance);
+    assert!(value_end <= cell_layout.value_box.max.x + 1e-6, "value ends at {value_end}, past {}", cell_layout.value_box.max.x);
+
+    // Changing drawing units to inches updates both inspect and the sheet scene.
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_eq!(cells(&mut s).into_iter().find(|c| c["name"] == "units").unwrap()["text"], json!("in"));
+    assert_eq!(notes(&mut s, "units"), Value::Null);
+    find(&runs(&s, sheet), "in");
+
+    // Following the model reflects the design's units when the design is in inches.
+    run(&mut s, "drawing.set", json!({"units": "follow_model"}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "drawing.open", json!({"drawing": "Untitled"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    assert_eq!(cells(&mut s).into_iter().find(|c| c["name"] == "units").unwrap()["text"], json!("in"));
+    find(&runs(&s, sheet), "in");
+}
+
+/// A new drawing from each built-in template (#24621): every label, and every word the template
+/// types over a cell, fits its cell at its own size, so `drawing.inspect` notes no fit on any cell.
+#[test]
+fn every_built_in_word_fits_its_cell() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let mut over = Vec::new();
+    for template in solidcraft_doc::drawing::template::BUILT_INS {
+        run(&mut s, "drawing.create", json!({"template": template}));
+        for cell in cells(&mut s) {
+            let fit: Vec<&Value> = cell["notes"].as_array().into_iter().flatten().filter(|note| note.get("fit").is_some()).collect();
+            if !fit.is_empty() {
+                over.push(format!("{template} {}: {:?} {fit:?}", cell["name"], cell["text"]));
+            }
+        }
+        run(&mut s, "drawing.close", json!({}));
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
+/// A label too wide for its cell (#24621) is set as a value's line is: smaller to fit the width a
+/// value has below it, though never under 2.5 mm (#25953), then clipped with an ellipsis, never
+/// past the cell; `drawing.inspect` notes each.
+#[test]
+fn a_label_too_wide_for_its_cell_stays_inside_it() {
+    let (mut s, sheet) = drawing();
+    let mut block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    let block_cells = block["cells"].as_array_mut().unwrap();
+    let mut relabel = |name: &str, text: &str, cap_mm: f64| {
+        let cell = block_cells.iter_mut().find(|c| c["name"] == name).unwrap();
+        cell["label"] = json!({"text": text, "cap_mm": cap_mm});
+    };
+    // A 3.5 mm label has room to shrink; the built-in 2.5 mm is the least there is, so it clips.
+    relabel("department", "Department", 3.5);
+    relabel("language", "Language code", 2.5);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+    let drawn = runs(&s, sheet);
+    for (name, whole, said) in
+        [("department", Some("Department"), json!([{"fit": "width"}])), ("language", None, json!([{"fit": "width"}, {"fit": "clipped"}]))]
+    {
+        let cell = placed(&s, name);
+        let label = drawn.iter().find(|r| r.origin.dist(cell.label_at.unwrap()) < 1e-9).unwrap_or_else(|| panic!("{name}'s label is drawn"));
+        let end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
+        assert!(end <= cell.value_box.max.x + 1e-6, "{name}'s label `{}` ends at {end}, past {}", label.text, cell.value_box.max.x);
+        match whole {
+            Some(text) => assert_eq!(label.text, text),
+            None => assert!(label.text.starts_with("Lang") && label.text.ends_with(ELLIPSIS), "{}", label.text),
+        }
+        assert_eq!(notes(&mut s, name), said, "{name}");
+    }
 }

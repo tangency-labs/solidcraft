@@ -17,7 +17,6 @@
   "prefs.context_menu_ring": "Helyi menü · tartsa lenyomva a körmenühöz",
   "prefs.cpu": "CPU (szoftveres)",
   "prefs.curved_surfaces": "Görbült felületek",
-  "prefs.cut_preview_tint_help": "Az előnézet az elem által eltávolított anyagot és a lecserélt alakzatot piros, áttetsző szellemképpel tölti ki. Kikapcsolva ezek a kitöltések teljesen átlátszóak, és csak a körvonalaik láthatók.",
   "prefs.dark_parts_shading_help": "A nézet árnyalása lineáris fényben, lágy égbolt-kitöltéssel, hogy a sötét lapokon megmaradjon az átmenet, és ne váljanak feketévé",
   "prefs.dialog_buttons": "Párbeszédpanel-gombok",
   "prefs.dialogs": "Párbeszédpanelek",

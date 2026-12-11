@@ -29,9 +29,9 @@
 //!
 //! Not upstream (solidcore's, #15129). Deviations: none. No recursion.
 
-use crate::blend::fillet_executive::NoRoomReason;
 use crate::error::blend::BlendFailure;
-use crate::error::{Failure, Fit, FitMeasure, Result, SolidError};
+use crate::error::blend::NoRoomReason;
+use crate::error::{Bound, Failure, Fit, FitMeasure, Result, SolidError};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::math::det;
 use crate::math::PI;
@@ -81,7 +81,7 @@ impl BeadDefinition {
                 0.0
             };
             Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::BeadCutsFace))
-                .with_fit(Fit::new(fit, FitMeasure::Sagitta, None))
+                .with_fit(Fit::closed(fit, FitMeasure::Sagitta, Bound::AtMost, None))
                 .into_error()
         })?;
         Ok(bead)
