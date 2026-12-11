@@ -1347,6 +1347,21 @@ fn dimension_tool_dimensions_a_cones_angle_from_its_outlines() {
     }
 }
 
+/// One outline line of a cone with the dimension placed beside it, not past its end, still gives
+/// the cone's included angle: the length a cylinder's line gives there (#23177) is not a cone's.
+/// The tapered cone's upper outline runs from x = 115 to 165 at y = 182.25 on paper.
+#[test]
+fn dimension_tool_gives_a_cones_angle_beside_its_outline() {
+    let tapered = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "body_name": "Cone", "operation": "new"});
+    let mut h = side_on_dimensioning(&[("solid.cone", tapered)], &[(140.0, 182.25)]);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, 140.0, 182.25);
+    click_paper(&mut h, 140.0, 195.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["cone"].is_object(), "{read}");
+    assert_eq!(read["text"], "3.44°", "{read}");
+}
+
 /// The first point along `from` + k·`step` (k = 0..`steps`) where the sheet draws a line `is`
 /// accepts, in paper mm.
 fn first_line(h: &mut Harness, from: (f64, f64), step: (f64, f64), steps: usize, is: impl Fn(&Value) -> bool) -> (f32, f32) {
@@ -1519,15 +1534,17 @@ fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its Ø");
 }
 
-/// A Ø between a cylinder's outline lines goes past one of its ends: with the pointer inside the
-/// rod's length, the tool says so before the click, in the engine's words without the command's
-/// name, rather than showing nothing (#20181).
+/// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the
+/// pointer inside the rod's length, the tool says so before the click, in the engine's words
+/// without the command's name, rather than showing nothing (#20181). One line alone gives its
+/// length there (#23177).
 #[test]
 fn dimension_tool_says_why_it_cannot_place_before_the_click() {
     use crate::drawing_workspace::dimension::refusal;
     let mut h = rod_dimensioning();
     let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     h.step(&json!({"move": [paper.left() + paper.width() * 140.0 / 420.0, paper.bottom() - paper.height() * 190.0 / 297.0]})).unwrap();
     h.frames(2);
@@ -1585,14 +1602,15 @@ fn dimension_tool_enter_places_the_dimension_where_its_preview_is() {
 }
 
 /// Where the engine won't place the dimension, Enter does what a click does: it adds nothing, keeps
-/// the pick and says why in the engine's words (#20181). The rod's outline, with the pointer inside
-/// the rod's length.
+/// the picks and says why in the engine's words (#20181). The rod's two outlines, with the pointer
+/// inside the rod's length.
 #[test]
 fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     use crate::drawing_workspace::dimension::{picked_shapes, refusal};
     let mut h = rod_dimensioning();
     let before = h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
     click_paper(&mut h, 140.0, 183.0);
+    click_paper(&mut h, 140.0, 177.0);
     h.step(&json!({"move": on_screen(140.0, 190.0)})).unwrap();
     h.frames(2);
     assert!(refusal(&h.app).is_some(), "the panel already says why");
@@ -1601,7 +1619,7 @@ fn dimension_tool_enter_where_it_cannot_place_adds_nothing_and_says_why() {
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
-    assert_eq!(picked_shapes(&h.app).len(), 1, "the pick stays");
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the picks stay");
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
     assert!(status.contains("past one of them"), "{status}");
     // The message log holds the reason once: `run` reports it, and nothing writes it again.
