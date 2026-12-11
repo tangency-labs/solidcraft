@@ -1847,3 +1847,31 @@ fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
     assert_eq!(same_pick(&world, on_first, None), (1, 2), "the placed box is far");
     same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()));
 }
+
+#[test]
+fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"body_name":"Pin"}));
+    s.refresh();
+    let saved = "F1:bottom|F1:side#[F1:top]";
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let original = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side", Vec3::new(5., 0., 0.)).unwrap();
+    let recovered = solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 0.)).unwrap();
+    assert_eq!(original.edge, recovered.edge);
+    // The unique name is insufficient: the saved point must lie on its exact curve.
+    assert!(solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 5.)).is_err());
+    assert!(solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side@F9.1#[F1:top]", Vec3::new(5., 0., 0.)).is_err());
+    run(&mut s, "solid.chamfer", json!({"edges":[[5,0,0]],"distance":1}));
+    let mut stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    stored["features"][1]["edge_names"][0] = json!(saved);
+    let mut reopened = Session::new(Document::from_json(&stored.to_string()).unwrap());
+    reopened.refresh();
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+    let state = reopened.model.state();
+    let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+    // Cylinder: pi*5^2*10. A 1 mm bottom chamfer removes the rotated
+    // triangle: integral_0^1 pi*(25 - (4+z)^2) dz = 14*pi/3.
+    let expected = (250. - 14. / 3.) * PI;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
+}
