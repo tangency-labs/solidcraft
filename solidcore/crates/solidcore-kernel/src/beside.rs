@@ -246,10 +246,12 @@ pub fn count_apart<R>(k: &Kernel, work: impl FnOnce(&Kernel) -> R) -> Beside<R> 
     Beside { answer, counted }
 }
 
-/// The items on `workers` threads started for this call ([`solidcore_par::run`]: std threads
-/// on the desktop, the worker pool in the browser build), all finished before it returns:
-/// whether every one finished without a panic. Each worker's kernel is made here, on the
-/// calling thread, from `k`.
+/// The items on `workers` threads started for this call ([`solidcore_par::run_beside`]: std
+/// threads with [`solidcore_par::STACK`] on the desktop, the worker pool in the browser build),
+/// all finished before it returns: whether every one finished without a panic. The calling
+/// thread only waits: it may be a mesher's Rayon thread, whose 8 MiB stack is half a worker's,
+/// and a stack overflow ends the process rather than failing the item. Each worker's kernel is
+/// made here, on the calling thread, from `k`.
 fn on_threads_started_now<T: Send>(
     k: &Kernel,
     workers: usize,
@@ -270,7 +272,8 @@ fn on_threads_started_now<T: Send>(
             take_items(&wk, next, made, work);
         }
     };
-    solidcore_par::run("solidcore-beside", workers, &one)
+    solidcore_par::run_beside("solidcore-beside", workers, &one, || ())
+        .1
         .into_iter()
         .all(|done| done)
 }
@@ -290,6 +293,27 @@ mod tests {
                 return made;
             }
             std::thread::yield_now();
+        }
+    }
+
+    /// Items started for a call work on threads of their own, with a worker's stack, never on
+    /// the calling thread (a mesher's Rayon thread has half that stack).
+    #[test]
+    fn items_started_now_never_run_on_the_calling_thread() {
+        let k = Kernel::default();
+        if solidcore_par::threads() < 2 {
+            return;
+        }
+        let caller = std::thread::current().id();
+        let n = 16;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let made: Vec<std::sync::Mutex<Option<(bool, Counted)>>> =
+            (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+        let work = |_: &Kernel, _: usize| std::thread::current().id() != caller;
+        assert!(on_threads_started_now(&k, 4, &next, &made, &work));
+        for slot in &made {
+            let elsewhere = slot.lock().unwrap().as_ref().map(|(away, _)| *away);
+            assert_eq!(elsewhere, Some(true));
         }
     }
 
