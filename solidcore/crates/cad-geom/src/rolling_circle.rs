@@ -2,10 +2,14 @@
 //! from the point it touches: a roller follower riding one flank of a cam lobe narrower than
 //! itself cuts into the other flank, and the cam's profile crosses itself.
 
-/// Golden-section steps that narrow a bracket: 0.618^60 is 3e-13 of it, and a distance at its
+/// Golden-section steps that narrow a bracket: 0.618^40 is 4e-9 of it, and a distance at its
 /// least changes with the square of a step off it, so the distance found is the least to a
 /// double's resolution.
-const NARROWING_STEPS: usize = 60;
+const NARROWING_STEPS: usize = 40;
+
+/// Squared distances that differ by less than this many units in the last place of the squared
+/// coordinates' size are one value: rounding, not a nearer centre.
+const SQUARED_ROUNDING_ULPS: f64 = 32.0;
 
 /// Where the circle cuts into the curve it traces: centred at `centre(centre_at)`, it holds the
 /// traced point `contact(contact_at)`, `clearance` from its centre, less than its radius.
@@ -34,7 +38,8 @@ pub struct RollingCut {
 /// enough: the narrowing takes the path and the traced curve between neighbouring samples to lie
 /// within their spacing of them, and sees one nearest point in each bracket.
 ///
-/// `None` when nothing is cut, and for fewer than three samples or any point that is not given.
+/// `None` when nothing is cut, and for fewer than three samples or any point that is not given
+/// or not finite.
 #[must_use]
 pub fn rolling_circle_cut(
     centre: &dyn Fn(f64) -> Option<[f64; 2]>,
@@ -56,10 +61,19 @@ pub fn rolling_circle_cut(
     }
     let mut centres = Vec::new();
     let mut traced = Vec::new();
+    let finite = |q: [f64; 2]| q.iter().all(|v| v.is_finite()).then_some(q);
     for &t in params {
-        centres.push(centre(t)?);
-        traced.push(contact(t)?);
+        centres.push(finite(centre(t)?)?);
+        traced.push(finite(contact(t)?)?);
     }
+    // Where neighbouring squared distances are one value to rounding (samples closer than the
+    // coordinates resolve, a circle far larger than the path), a run of them is one run.
+    let size = centres
+        .iter()
+        .chain(&traced)
+        .flatten()
+        .fold(0.0_f64, |m, v| m.max(v.abs()));
+    let tie = SQUARED_ROUNDING_ULPS * f64::EPSILON * size * size;
     let prev = |i: usize| if i == 0 { n - 1 } else { i - 1 };
     let next = |i: usize| if i + 1 == n { 0 } else { i + 1 };
     // A sample's neighbours' parameters, the one across the period's seam shifted by it.
@@ -97,26 +111,32 @@ pub fn rolling_circle_cut(
         d2.extend(centres.iter().map(|c| squared(p, *c)));
         for (i, &here) in d2.iter().enumerate() {
             let c = *centres.get(i)?;
-            let beside = i == j || i == prev(j) || i == next(j) || distance(c, own) <= cut;
+            let beside = i == j || i == prev(j) || i == next(j) || squared(c, own) <= cut * cut;
             if beside {
                 continue;
             }
-            let near = here.sqrt();
-            keep(RollingCut {
-                centre_at: *params.get(i)?,
-                contact_at: *params.get(j)?,
-                clearance: near,
-            });
+            if here < (radius - cut) * (radius - cut) {
+                keep(RollingCut {
+                    centre_at: *params.get(i)?,
+                    contact_at: *params.get(j)?,
+                    clearance: here.sqrt(),
+                });
+            }
             // A run of nearest centres: no farther than either neighbour, and nearer than one of
-            // them (only a run's ends of equal distances, not each of its samples).
+            // them (only a run's ends, of values one to rounding, not each of its samples).
             let (before, after) = (*d2.get(prev(i))?, *d2.get(next(i))?);
-            if here > before || here > after || (here == before && here == after) {
+            let (tied_before, tied_after) =
+                ((here - before).abs() <= tie, (here - after).abs() <= tie);
+            if (here > before && !tied_before)
+                || (here > after && !tied_after)
+                || (tied_before && tied_after)
+            {
                 continue;
             }
             // Between its neighbours the path lies within their spacing of this sample, and the
             // traced curve within its own spacing: farther than both from the circle, no cut.
-            let reach = spacing(&centres, i)? + traced_spacing;
-            if near >= radius + reach {
+            let reach = radius + spacing(&centres, i)? + traced_spacing;
+            if here >= reach * reach {
                 continue;
             }
             let (lo, hi) = bracket(i)?;
@@ -236,8 +256,10 @@ mod tests {
         let cut =
             cut.expect("a circle of radius 3 rolled inside a circle of radius 2 cuts across it");
         assert!((cut.clearance - 1.0).abs() < 1e-9, "{cut:?}");
+        // The distance is flat at its least (1 + d²), so the angle is found only to about the
+        // square root of a double's resolution: half a turn apart to 1e-4 degrees.
         let apart = (cut.centre_at - cut.contact_at).rem_euclid(360.0);
-        assert!((apart - 180.0).abs() < 1e-6, "{cut:?}");
+        assert!((apart - 180.0).abs() < 1e-4, "{cut:?}");
     }
 
     /// Fewer than three samples, or a point the path does not give, give no answer: also a point

@@ -207,16 +207,17 @@ pub enum CamRefusal {
     /// The roller, riding one part of the profile, cuts into another part of it: a lobe narrower
     /// than the roller, which the point-by-point curvature check cannot see.
     #[error(
-        "stage {stage} at {angle_deg:.2} deg: the roller cuts into the cam's profile at {profile_angle_deg:.2} deg, which lies \
-         {clearance:.4} mm from the roller's centre, inside its {roller_radius:.4} mm radius: the lobe is too narrow for this \
-         roller; use a smaller roller or spread the lift over a wider sweep"
+        "stage {stage} at {angle_deg:.2} deg: the roller cuts into the part of the cam's profile it touches at \
+         {profile_angle_deg:.2} deg, which lies {clearance:.4} mm from the roller's centre, inside its {roller_radius:.4} mm \
+         radius: the lobe is too narrow for this roller; use a smaller roller or spread the lift over a wider sweep"
     )]
     RollerCutsProfile {
         /// Zero-based stage index of the roller's position.
         stage: usize,
         /// Angle in degrees of the roller's position.
         angle_deg: f64,
-        /// Angle in degrees of the profile point it cuts into.
+        /// The cam angle at which the roller touches the profile point it cuts into (the point
+        /// itself lies off that angle's radius, where the roller's normal puts it).
         profile_angle_deg: f64,
         /// Distance from the roller's centre to that profile point (mm), less than its radius.
         clearance: f64,
@@ -352,24 +353,22 @@ fn roller_at(spec: &CamSpec, starts: &[f64], turn: f64, deg: f64) -> Option<([f6
 /// profile point must lie at least the roller's radius from every roller centre on the pitch
 /// curve, not only from its own (cad-geom's [`rolling_circle_cut`], at `steps` positions per
 /// stage). A cut within a sample of a profile point's own position is the curvature's, which the
-/// undercut check above has already refused. The margin is the undercut check's, or a thousandth
-/// of a smaller roller's radius, but never under the rounding of the cam's coordinates (64 units
-/// in the last place at its largest pitch radius `reach`): a roller smaller than that is lost in
-/// the rounding, and nothing it could cut is told from it.
+/// undercut check above has already refused. The margin is what the planner already lets pass as
+/// no step: twice the lift tolerance between stages, or the rounding of the cam's coordinates (64
+/// units in the last place at its largest pitch radius `reach`) where that is more. A sound cam's
+/// profile lies the roller's radius from its nearest centre to rounding.
 fn check_roller_clearance(spec: &CamSpec, starts: &[f64], turn: f64, steps: usize, reach: f64) -> Result<(), CamRefusal> {
     let r = spec.roller_radius;
     let mut params = Vec::new();
     for (idx, st) in spec.stages.iter().enumerate() {
         let start = starts.get(idx).copied().unwrap_or(0.0);
         for k in 0..steps {
-            let u = k as f64 / steps as f64;
-            finite_stage(st, idx, u)?;
-            params.push(start + u * st.sweep_deg);
+            params.push(start + k as f64 / steps as f64 * st.sweep_deg);
         }
     }
     let centre = |deg: f64| roller_at(spec, starts, turn, deg).map(|(pitch, _)| pitch);
     let contact = |deg: f64| roller_at(spec, starts, turn, deg).map(|(_, cam)| cam);
-    let margin = UNDERCUT_MARGIN_MM.min(r * 1e-3).max(64.0 * f64::EPSILON * reach.abs());
+    let margin = (2.0 * LIFT_TOL_MM).max(64.0 * f64::EPSILON * reach.abs());
     match rolling_circle_cut(&centre, &contact, turn, &params, r, margin) {
         Some(cut) => {
             let (stage, angle_deg) = stage_at(starts, turn, cut.centre_at);
@@ -385,7 +384,8 @@ fn check_roller_clearance(spec: &CamSpec, starts: &[f64], turn: f64, steps: usiz
 ///
 /// # Errors
 /// Returns [`CamRefusal`] for non-finite or out-of-range inputs, open or mismatched stage sweeps,
-/// C0 lift gaps, non-positive cam radii, or roller undercutting.
+/// C0 lift gaps, non-positive cam radii, roller undercutting, or a roller that cuts into the
+/// profile it rides elsewhere (a lobe narrower than the roller).
 pub fn plan(spec: &CamSpec) -> Result<CamPlan, CamRefusal> {
     if !spec.base_radius.is_finite() || spec.base_radius <= 0.0 || spec.base_radius > MAX_RADIUS {
         return Err(CamRefusal::InvalidBaseRadius(spec.base_radius));
@@ -741,10 +741,14 @@ mod tests {
     /// rise of 150 over 25 degrees and back over 25: at the lobe's top the pitch curve is 170 mm
     /// out, and the lobe's two flanks pass within the roller's 10 mm of each other. Also base 1,
     /// roller 10, harmonic 100 over 50 degrees each way, and the same with a 3.6 mm roller, whose
-    /// cut (the profile near 99.65 degrees about 3.43 mm from the centre near 0.35) falls between
-    /// the samples. Each is refused, the roller on one flank of the lobe and the profile point it
-    /// cuts on the other, less than the roller's radius apart as the profile is generated. The
-    /// same lobes with a knife-edge follower (no roller) have nothing to cut and plan.
+    /// cut (the roller at one end of the lobe within 3.43 mm of the profile it touches at the
+    /// other) falls between the samples. Each is refused, the roller on one flank of the lobe and
+    /// the profile point it cuts on the other, less than the roller's radius apart as the profile
+    /// is generated. The same lobes with a knife-edge follower (no roller) have nothing to cut and
+    /// plan. On the first lobe the flanks first touch at a roller of 6.7326 mm (found on a dense
+    /// grid of roller positions and profile points, apart from this check): a 6.7 mm roller plans,
+    /// a 6.8 mm one is refused, and neither is the curvature check's (its least radius about 10.97
+    /// mm for both).
     #[test]
     fn a_lobe_narrower_than_the_roller_is_refused() {
         let lobe = |base_radius: f64, roller_radius: f64, law: LiftLaw, sweep_deg: f64, lift: f64| CamSpec {
@@ -786,6 +790,10 @@ mod tests {
             let knife = CamSpec { roller_radius: 0.0, ..spec.clone() };
             assert!(plan(&knife).is_ok(), "{knife:?}");
         }
+        let clear = lobe(10.0, 6.7, LiftLaw::Cycloidal, 25.0, 150.0);
+        assert!(plan(&clear).is_ok(), "{clear:?}");
+        let touching = lobe(10.0, 6.8, LiftLaw::Cycloidal, 25.0, 150.0);
+        assert!(matches!(plan(&touching), Err(CamRefusal::RollerCutsProfile { .. })), "{touching:?}");
     }
 
     #[test]
