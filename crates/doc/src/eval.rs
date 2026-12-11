@@ -17003,6 +17003,9 @@ pub(crate) fn hole_to_at(doc: &Document, vals: &BTreeMap<String, Value>, st: &Mo
 /// The frame a hole starts in: the component of its spots' sketch ([`tools_component`]), else,
 /// for a position picked on a face, the component of the body picked there with that body's own
 /// offset (the command keeps such a pick in the body's frame), else the hole's own component.
+/// The body picked is among the hole's targets ([`hole_targets`]): a pick on a body of another
+/// component is stored as the hole's one participant, so two bodies with the same faces in
+/// their own frames are told apart by it.
 fn hole_start_frame(doc: &Document, st: &ModelState, f: &Feature) -> (u64, Option<Mat>) {
     if let Some(c) = tools_component(doc, f) {
         return (c, None);

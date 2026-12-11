@@ -9103,6 +9103,33 @@ fn hole_on_an_offset_body_to_a_sketch_point_reads_it_in_the_bodys_frame() {
     assert!(rel(v0 - alpha(&mut s), PI * 4.0 * 10.0) < 1e-6, "{}", (v0 - alpha(&mut s)) / (4.0 * PI));
 }
 
+/// A hole picked on one of two parts whose boxes are alike in their own frames reads its To
+/// sketch point in the frame of the part picked (#29553): Alpha's part is moved up 100 and
+/// Beta's up 200; a hole on Beta's top (z = 220) to a root sketch point at z = 210 is 10 mm deep,
+/// 4 pi 10 mm³ out of Beta, and Alpha is not cut. In Alpha's frame the point would be 90 mm
+/// behind the start.
+#[test]
+fn hole_on_one_of_two_alike_parts_reads_its_to_point_in_the_part_picked() {
+    let mut s = Session::default();
+    let part = |s: &mut Session, name: &str, body: &str, up: f64| {
+        run(s, "component.create", json!({"name": name}));
+        let occ = s.doc.occurrence_of(s.doc.find_component(name).unwrap()).unwrap().id;
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": body}));
+        run(s, "component.activate", json!({"component": 0}));
+        run(s, "occurrence.move", json!({"occurrence": occ, "translate": [0, 0, up], "move_grounded": true}));
+    };
+    part(&mut s, "A", "Alpha", 100.0);
+    part(&mut s, "B", "Beta", 200.0);
+    let mark = run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Mark"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": [50, -210]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let vol = |s: &mut Session, b: &str| run(s, "inspect.measure", json!({"bodies": [b]}))["total"]["volume_mm3"].as_f64().unwrap();
+    let (a0, b0) = (vol(&mut s, "Alpha"), vol(&mut s, "Beta"));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 220], "diameter": 4, "to": {"sketch": mark, "point": point}}));
+    assert!(rel(b0 - vol(&mut s, "Beta"), PI * 4.0 * 10.0) < 1e-6, "{}", (b0 - vol(&mut s, "Beta")) / (4.0 * PI));
+    assert!((a0 - vol(&mut s, "Alpha")).abs() < 1e-9);
+}
+
 /// Hole To Object on a plane at a slant ends where the hole's axis meets it, as on a slanted face
 /// (#8527): the plane z = 10 + (x - 20) / 2 meets the axis x = 20 at z = 10, 4 pi 10 mm³. A
 /// plane the hole runs along gives no end.
