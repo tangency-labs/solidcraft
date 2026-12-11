@@ -42,8 +42,8 @@ use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFram
 use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
     edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
-    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, Error, FitKind,
-    Order, SetBack, Turn, Unblendable,
+    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, EdgeOverflow,
+    Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
 #[test]
@@ -9799,6 +9799,40 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
             );
         }
     }
+}
+
+/// #17616 rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build): the
+/// R10 round on the tab's top outside edge runs onto the inside face x = 87 and is trimmed at its
+/// crease there, its ball's centre (80, 40) in x, z: it takes off, per unit length, the tab's
+/// 3 x 10 corner less the disc strip under the arc, `30 - I(7, 10; 10)`, over the 35 of the tab.
+#[test]
+fn rolling_past_a_round_overflowing_a_split_flange_s_tab_top_runs_onto_the_inside_face() {
+    rig_fixes();
+    let b = issue_17616_body();
+    let before = volume(&b);
+    let e = edge_at(&b, [90.0, 52.5, 50.0]);
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &b,
+        Blend::Round,
+        &[e],
+        &[10.0],
+        &[],
+        Corners::Filled,
+        rolling,
+    )
+    .unwrap_or_else(|e| panic!("the tab's top edge does not round: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.counts().unwrap(), [45, 93, 50]);
+    let removed = 35.0 * (30.0 - disc_strip(7.0, 10.0, 10.0));
+    let after = volume(&b);
+    assert!(
+        rel(before - after, removed) < 1e-6,
+        "{before} - {after} vs {removed}"
+    );
 }
 
 /// The volume a round of radius `f` adds where a sphere of radius `r` stands with its centre

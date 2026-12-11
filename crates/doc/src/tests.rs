@@ -2548,6 +2548,7 @@ fn box_fillet_cut_timeline() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -2648,6 +2649,7 @@ fn errors_are_reported_not_fatal() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -4389,6 +4391,7 @@ fn fillet_setbacks_default_to_none_and_round_trip() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let back: FeatureKind = serde_json::from_value(serde_json::to_value(&set).unwrap()).unwrap();
     assert_eq!(back, set);
@@ -4486,6 +4489,7 @@ fn fillet_edge_radii_default_to_none_round_trip_and_are_checked() {
         turn: Default::default(),
         tangent_chain,
         edge_radii: radii.iter().map(|r| (*r).into()).collect(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let each = fillet(&["1", "2 mm"], false, Default::default());
     let mut doc = Document::new("edge radii");
@@ -9007,6 +9011,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("Round"),
         )

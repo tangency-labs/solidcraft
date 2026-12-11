@@ -672,6 +672,24 @@ pub fn outline_supports(
     let Some(outline) = decide([l0, l1], c2, radius, [r0, r1], tol) else {
         return Ok(None);
     };
+    // along a straight edge, the ball's contact line on the face it keeps stays on that face
+    // over the whole edge (a face that narrows across it, as a wedge's top does, leaves the
+    // round to the crease trim)
+    if let Section::Straight { x, y, .. } = section {
+        let lines = [l0, l1];
+        for (i, touch) in outline.touches.iter().enumerate() {
+            if touch.is_some() {
+                continue;
+            }
+            let (Some(&face), Some(line)) = (faces.get(i), lines.get(i)) else {
+                continue;
+            };
+            let contact = section.to3(line.foot(outline.centre));
+            if !contact_on_face(k, target, face, filleted, contact, x.cross(y), tol)? {
+                return Ok(None);
+            }
+        }
+    }
     // a turned ball clear of the axis (its round a ring torus)
     let clear = outline.centre.x - radius;
     if matches!(section, Section::Turned { .. }) && (clear.is_nan() || clear <= tol) {
@@ -760,6 +778,85 @@ fn tangent_along_rim(
             )))
         }
     }
+}
+
+/// Whether the line through `contact` along the unit `dir` stays on the planar `face` over the
+/// span of the straight edge `filleted`: no other edge of the face crosses that stretch of it
+/// at a slant inside its ends (an edge that meets it only at an end, where the round's end
+/// faces cut it, or that crosses it square, the side of a notch or an opening the round is
+/// cut by as by its ends, does not count). Every other edge of the face must be a line; any
+/// other edge, or a slanted edge crossing the stretch (the face narrowing across the round, as
+/// a wedge's top does), gives `false`. Exact: lines in one plane, compared at `tol`.
+fn contact_on_face(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    filleted: EdgeId,
+    contact: Point3,
+    dir: Vec3,
+    tol: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::curve(target, filleted)? else {
+        return Ok(false);
+    };
+    let ivl = edge::interval(target, filleted)?;
+    let ends = [
+        curve.evaluate_point(k, ivl.min())?,
+        curve.evaluate_point(k, ivl.max())?,
+    ];
+    let along = |p: Point3| (p - contact).dot(dir);
+    let [a0, a1] = ends.map(along);
+    let (lo, hi) = (a0.min(a1), a0.max(a1));
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if e == filleted {
+            continue;
+        }
+        let Some(c) = edge::curve(target, e)? else {
+            return Ok(false);
+        };
+        let Some((_, edge_dir)) = c.is_line(k, 3, CURVE_TOL)? else {
+            return Ok(false);
+        };
+        // an edge square to the line (a notch's or an opening's side, as the bridge over a
+        // slot has) only cuts the round where the face does: the round is trimmed there by the
+        // faces beyond it, as at its ends
+        if edge_dir
+            .unitize()
+            .is_ok_and(|u| near(u.dot(dir), 0.0, DIR_TOL))
+        {
+            continue;
+        }
+        let iv = edge::interval(target, e)?;
+        let (p, q) = (
+            c.evaluate_point(k, iv.min())?,
+            c.evaluate_point(k, iv.max())?,
+        );
+        // in the face's plane: `t` along the contact line, `w` across it
+        let across = |v: Vec3| across(v, dir);
+        let (wp, wq) = (across(p - contact), across(q - contact));
+        let (sp, sq) = (wp.length(), wq.length());
+        // the edge's points either side of the line (or on it): where it meets the line
+        let meets = if sp <= tol && sq <= tol {
+            // along the line: it overlaps the stretch where its span does
+            let (u, v) = (along(p), along(q));
+            u.max(v) > lo + tol && u.min(v) < hi - tol
+        } else {
+            let opposite = wp.dot(wq) <= 0.0 || sp <= tol || sq <= tol;
+            if opposite {
+                // the crossing's parameter along the edge, then along the line
+                let denom = sp + sq;
+                let f = if denom > 0.0 { sp / denom } else { 0.0 };
+                let t = along(p) + (along(q) - along(p)) * f;
+                t > lo + tol && t < hi - tol
+            } else {
+                false
+            }
+        };
+        if meets {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `surface`'s unit normal at its point nearest `at` is `want`, within [`DIR_TOL`].

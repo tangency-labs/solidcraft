@@ -35,7 +35,9 @@ impl FilletSession<'_> {
     /// # Errors
     /// Those of the topology queries and of [`outline_supports`].
     pub(super) fn end_round_on_outline(&mut self, k: &Kernel) -> Result<()> {
-        let lone = k.fixes.fillet_exact_round_classes && self.executive.solvers.len() == 1;
+        let lone = self.executive.keep_edges
+            && k.fixes.fillet_exact_round_classes
+            && self.executive.solvers.len() == 1;
         if !lone {
             return Ok(());
         }

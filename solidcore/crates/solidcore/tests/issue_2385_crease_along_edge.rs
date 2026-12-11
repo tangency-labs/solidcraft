@@ -31,7 +31,7 @@
     clippy::cast_precision_loss
 )] // test helpers
 
-use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
 use solidcore::kernel::{KernelOptions, UpstreamFixes};
 use solidcore::mass::integrator::properties::{brep_volume, PropertyAttributes};
@@ -143,5 +143,20 @@ fn a_round_clearly_past_its_wall_keeps_the_bottom_rim() {
         let mut b = built.unwrap_or_else(|e| panic!("r {r}: {e}"));
         let v = volume_of(&k, &mut b);
         assert!((v - want).abs() <= 1e-6, "r {r}: {v} vs {want}");
+    }
+}
+
+/// Rolling past (`fillet_edges_rolling_past`, how fillets saved before #30466 build), r 2.02 and
+/// 2.5 build at V(r) to 1e-6 on the wall continued, as before #30466.
+#[test]
+fn rolling_past_a_crease_inside_the_face_is_unchanged() {
+    for r in [2.02, 2.5] {
+        let mut k = kernel();
+        let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), 13.0, 2.0).unwrap();
+        let e = pick(&k, &b, [0.0, 13.0, 2.0]);
+        fillet_edges_rolling_past(&mut k, &mut b, &[e], r, 1, 1, 1.0)
+            .unwrap_or_else(|e| panic!("r {r}: {e}"));
+        let v = volume_of(&k, &mut b);
+        assert!((v - closed_form(r)).abs() <= 1e-6, "r {r}: {v}");
     }
 }

@@ -3004,6 +3004,7 @@ fn a_mirror_of_a_round_with_nothing_placed_measures_no_box() {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let round = doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -3037,6 +3038,7 @@ fn the_first_edit_after_opening_keeps_the_features_of_other_bodies() {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(kind, None).unwrap();
     let mut model = Model::new();
@@ -6732,6 +6734,7 @@ fn round_of_every_edge(doc: &mut Document, body: &kernel::Body, radius: &str) ->
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(kind, None).unwrap()
 }
@@ -6767,6 +6770,7 @@ fn a_round_too_large_is_refused_once_with_certify_geometry_off() {
             turn: Default::default(),
             tangent_chain: true,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         };
         let fillet = doc.add_feature(kind, None).unwrap();
         // Evaluated apart from the preview (no shared cache): the fast run alone.
@@ -6831,6 +6835,7 @@ fn a_refused_round_that_names_no_radius_to_try_does_not_search_for_one() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -6941,6 +6946,7 @@ fn a_round_refused_into_a_hollow_searches_for_the_largest_radius_that_fits() {
         turn: Default::default(),
         tangent_chain: true,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     let fillet = doc.add_feature(kind, None).unwrap();
     let work = counted(|| model.evaluate(&doc));
@@ -7937,6 +7943,7 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("FilletC"),
         )
@@ -9241,6 +9248,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             turn: Default::default(),
             tangent_chain: false,
             edge_radii: Vec::new(),
+            overflow: crate::FilletOverflow::RollPast,
         },
         None,
     )
@@ -10844,6 +10852,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("BaseFillet"),
         )
@@ -10968,6 +10977,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 turn: Default::default(),
                 tangent_chain: false,
                 edge_radii: Vec::new(),
+                overflow: crate::FilletOverflow::RollPast,
             },
             Some("ArmFillet"),
         )
@@ -11275,6 +11285,7 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 None,
             )
@@ -11576,6 +11587,7 @@ fn bench_placement_reuse_parametric() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some(&format!("Fillet{i}")),
             )
@@ -12804,6 +12816,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
                     turn: Default::default(),
                     tangent_chain: false,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some("ArmFillet"),
             )
@@ -14036,6 +14049,7 @@ fn eval_cut_join_and_certified_retry_stay_identical_without_quadratic_body_scans
                     turn: Default::default(),
                     tangent_chain: true,
                     edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
                 },
                 Some("TooLargeFillet"),
             )
@@ -14553,6 +14567,7 @@ fn filleted_plate_with_lugs(lug_centers: &[[f64; 2]]) -> Document {
         turn: Default::default(),
         tangent_chain: false,
         edge_radii: Vec::new(),
+        overflow: crate::FilletOverflow::RollPast,
     };
     doc.add_feature(fillet, Some("CornerFillets")).unwrap();
     for (idx, &[x, y]) in lug_centers.iter().enumerate() {

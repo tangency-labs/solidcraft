@@ -205,6 +205,7 @@ pub use blend::CarryOnOps;
 pub use blend::ChamferCorner;
 pub use blend::ChamferSecond;
 pub use blend::Corners;
+pub use blend::EdgeOverflow;
 pub use blend::EdgeTurn;
 pub use blend::EndRoom;
 pub use blend::FillPastRim;

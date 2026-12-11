@@ -22,7 +22,7 @@
     clippy::indexing_slicing
 )]
 
-use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -356,4 +356,78 @@ fn a_round_ending_on_a_curved_face_is_cut_by_it_continued() {
             check.lines()
         );
     }
+}
+
+/// A round rolling past (`fillet_edges_rolling_past`, how fillets saved before #30466 build) of
+/// the edge through `at`.
+fn round_rolling_past(k: &mut Kernel, b: &mut Brep, at: [f64; 3], r: f64) -> solidcore::Result<()> {
+    let e = pick(k, b, at);
+    fillet_edges_rolling_past(k, b, &[e], r, 1, 1, 1.0)
+}
+
+/// Rolling past, the plate's round is on the wall continued below the plate and trimmed at its
+/// crease with the bottom, swallowing the bottom edge: the section loses
+/// [`lost_on_continued_wall`], the ball of centre (r, t - r) crossing the bottom at
+/// xm = r - sqrt(r² - (r - t)²).
+#[test]
+fn rolling_past_the_plate_round_is_on_the_continued_wall() {
+    for r in [20.0, 50.0, 90.0] {
+        let mut k = kernel();
+        let mut b = plate(&mut k);
+        round_rolling_past(&mut k, &mut b, [0.0, 50.0, T], r).unwrap();
+        holds(
+            &mut k,
+            &mut b,
+            6,
+            L * T * W - W * lost_on_continued_wall(T, r),
+            1e-9,
+        );
+    }
+}
+
+/// Rolling past, #30466's 40 x 30 x 10 box loses [`lost_on_continued_wall`] over the edge's
+/// length, and its bottom edge moves in to xm = r - sqrt(r² - (r - 10)²).
+#[test]
+fn rolling_past_a_box_edge_swallows_the_bottom_edge() {
+    for r in [12.0, 15.0, 20.0] {
+        for (at, along, gone) in [
+            ([20.0, 0.0, 10.0], 40.0, [20.0, 0.0, 0.0]),
+            ([0.0, 15.0, 10.0], 30.0, [0.0, 15.0, 0.0]),
+        ] {
+            let mut k = kernel();
+            let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 40.0, 30.0, 10.0).unwrap();
+            round_rolling_past(&mut k, &mut b, at, r).unwrap();
+            holds(
+                &mut k,
+                &mut b,
+                6,
+                12000.0 - along * lost_on_continued_wall(10.0, r),
+                1e-9,
+            );
+            let xm = r - (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+            let d = to_nearest_edge(&k, &b, Point3::new(gone[0], gone[1], gone[2]));
+            assert!(
+                (d - xm).abs() <= 1e-9,
+                "r {r} at {at:?}: the bottom edge is {d} in, not {xm}"
+            );
+        }
+    }
+}
+
+/// Rolling past, the disc R13 x 2 rounded r 2.5 is the plate's section on the continued wall
+/// turned about the axis (957.6922389452784).
+#[test]
+fn rolling_past_the_disc_round_is_on_the_continued_wall() {
+    let (big, t, r) = (13.0_f64, 2.0_f64, 2.5_f64);
+    let s = 3.125 * PI / 2.0 - (0.5 * 6.0_f64.sqrt() / 2.0 + 3.125 * det::asin(0.2_f64));
+    let removed = PI * (58.75 * 2.0 - 21.0 * s - (12.5 - (15.625 - 0.125) / 3.0));
+    let continued = 338.0 * PI - removed;
+    assert!(
+        (continued - 957.692_238_945_278_4).abs() < 1e-9,
+        "{continued}"
+    );
+    let mut k = kernel();
+    let mut b = create_cylinder(&mut k, Point3::new(0.0, 0.0, 0.0), big, t).unwrap();
+    round_rolling_past(&mut k, &mut b, [0.0, big, t], r).unwrap();
+    holds(&mut k, &mut b, 3, continued, 1e-9);
 }

@@ -874,8 +874,10 @@ end (#24374). Tests: `tangent_rollover.rs` `a_round_wider_than_a_strip_rolls_on_
 `wr696_fit_sizes.rs` `a_concave_round_past_a_wall_rolls_on_its_top_edge_and_ends_on_the_end_faces`.
 A pocket past its walls is still refused (`blend.rs`). Convex overflow still moves the sharp edge.
 
-A convex round bigger than the wall it rolls on keeps the wall's far edge (#2541, #30466; the
-owner's ruling of 2026-12-10, which replaces the crease trim for this case). This applies where the
+A convex round bigger than the wall it rolls on keeps the wall's far edge: the default for new
+fillets, per the owner (2026-12-10, #2541, #30466). It is a per-fillet choice, the blend's
+`EdgeOverflow` (`FilletSession::set_keep_edges`): `KeepEdges`, the default, or `RollPast`, the crease
+trim above, which a design saved before the choice keeps (SolidCraft's Fillet `overflow`). This applies where the
 round on the continued wall would pass inside the wall's far rim, cutting into the material beyond
 the face it leaves and swallowing that edge. The ball then touches the rim and stays tangent to the
 face it keeps, so the round ends on the body's outline and the edge stays where it is. It rolls on

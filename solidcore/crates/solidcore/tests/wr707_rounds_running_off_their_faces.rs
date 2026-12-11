@@ -15,7 +15,7 @@
 )]
 
 use solidcore::blend::definition_check::surface_kind_name;
-use solidcore::blend::fillet_executive::api::fillet_edges;
+use solidcore::blend::fillet_executive::api::{fillet_edges, fillet_edges_rolling_past};
 use solidcore::blend::fillet_executive::NoRoomReason;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::geom::attribute::{AttributeStore, ObjectKey};
@@ -391,6 +391,16 @@ fn arc_area(u: f64) -> f64 {
 /// `scenario_round_over_a_thin_rib_not_a_cut`, tangency-labs/smlib@02b6103). Its top
 /// front edge (y = 0, z = 10) rounded r9.
 fn thin_rib(k: &mut Kernel) -> (Brep, solidcore::Result<()>) {
+    thin_rib_with(k, true)
+}
+
+/// [`thin_rib`] rolling past (how fillets saved before #30466 build).
+fn thin_rib_rolling_past(k: &mut Kernel) -> (Brep, solidcore::Result<()>) {
+    thin_rib_with(k, false)
+}
+
+/// [`thin_rib`], its round keeping the top's back edge as `keep_edges` says.
+fn thin_rib_with(k: &mut Kernel, keep_edges: bool) -> (Brep, solidcore::Result<()>) {
     let block = cuboid(k, [0.0, 0.0, 0.0], [20.0, 4.0, 10.0]);
     let slot = cuboid(k, [8.0, -1.0, -1.0], [4.0, 6.0, 10.0]);
     let bridged = boolean_difference(k, block, slot).unwrap();
@@ -409,7 +419,11 @@ fn thin_rib(k: &mut Kernel) -> (Brep, solidcore::Result<()>) {
     ];
     transform_matrix(k, &mut rib, &m, true).unwrap();
     let mut b = boolean_union(k, bridged, rib).unwrap();
-    let built = blend(k, &mut b, &[[2.0, 0.0, 10.0]], 9.0, 1);
+    let built = if keep_edges {
+        blend(k, &mut b, &[[2.0, 0.0, 10.0]], 9.0, 1)
+    } else {
+        blend_rolling_past(k, &mut b, &[[2.0, 0.0, 10.0]], 9.0)
+    };
     (b, built)
 }
 
@@ -465,4 +479,76 @@ fn hollows_behind_a_wall_stay_refused() {
         };
         assert_eq!(reason, Some(NoRoomReason::BreaksThrough), "{o:?}");
     }
+}
+
+/// [`blend`] rolling past (`fillet_edges_rolling_past`, how fillets saved before #30466 build).
+fn blend_rolling_past(
+    k: &mut Kernel,
+    b: &mut Brep,
+    at: &[[f64; 3]],
+    r: f64,
+) -> solidcore::Result<()> {
+    let edges: Vec<EdgeId> = at.iter().map(|&q| pick(k, b, q)).collect();
+    fillet_edges_rolling_past(k, b, &edges, r, 1, 1, 1.0)
+}
+
+/// Rolling past, the disc rim R2.5: in (rho, z) the section's centre is (10.5, -0.5) and the
+/// round takes `pi int_0.5^2.5 (169 - (10.5 + sqrt(6.25 - w^2))^2) dw` from 338 pi.
+#[test]
+fn rolling_past_a_round_of_a_disc_rim_past_its_wall_builds_on_the_continued_wall() {
+    let s = 3.125 * PI / 2.0 - (0.5 * 6.0_f64.sqrt() / 2.0 + 3.125 * det::asin(0.2_f64));
+    let removed = PI * (58.75 * 2.0 - 21.0 * s - (12.5 - (15.625 - 0.125) / 3.0));
+    let want = 338.0 * PI - removed;
+    assert!(
+        (want - 957.6922389452784).abs() < 1e-10,
+        "closed form {want}"
+    );
+    builds(
+        |k| {
+            let mut b = post(k, [0.0, 0.0, 0.0], 13.0, 2.0);
+            let built = blend_rolling_past(k, &mut b, &[[0.0, 13.0, 2.0]], 2.5);
+            (b, built)
+        },
+        want,
+        1e-9,
+    );
+}
+
+/// Rolling past, the hole rim R12: in (rho, z) the section's centre is (17, -2); the round
+/// takes `pi int_2^12 ((17 - sqrt(144 - w^2))^2 - 25) dw` from 16000 - 250 pi.
+#[test]
+fn rolling_past_a_round_of_a_hole_rim_builds_on_the_continued_wall() {
+    let s = 36.0 * PI - (140.0_f64.sqrt() + 72.0 * det::asin(1.0_f64 / 6.0));
+    let removed = PI * (2640.0 - 34.0 * s + 1440.0 - (1728.0 - 8.0) / 3.0);
+    let want = 16000.0 - 250.0 * PI - removed;
+    assert!(
+        (want - 13726.857966844447).abs() < 1e-9,
+        "closed form {want}"
+    );
+    builds(
+        |k| {
+            let plate = cuboid(k, [0.0, 0.0, 0.0], [40.0, 40.0, 10.0]);
+            let hole = post(k, [20.0, 20.0, -1.0], 5.0, 12.0);
+            let mut b = boolean_difference(k, plate, hole).unwrap();
+            let built = blend_rolling_past(k, &mut b, &[[25.0, 20.0, 10.0]], 12.0);
+            (b, built)
+        },
+        want,
+        1e-9,
+    );
+}
+
+/// Rolling past (#2328, as before #30466): over the slot the section runs void, rib, void, rib,
+/// void, and the round runs past the rib and is trimmed to its faces. Closed form: the bridged
+/// block 656, less the section past the pillars on 16 (40 less the area under the arc from
+/// y = 0 to 4), less the bridge on 4, plus the rib's section inside the ball on 4 (a slab 0.05
+/// about the chord, at 9 cos 5.625 deg from the centre).
+#[test]
+fn rolling_past_a_round_past_a_thin_rib_across_its_slot_builds() {
+    let area = 40.0 - (4.0 + arc_area(9.0) - arc_area(5.0));
+    let d = 9.0 * det::cos(5.625_f64.to_radians());
+    let lens = 2.0 * (arc_area(d + 0.025) - arc_area(d - 0.025));
+    let want = 656.0 - 16.0 * area - 16.0 + 4.0 * lens;
+    assert!((want - 401.198953621465).abs() < 1e-9, "closed form {want}");
+    builds(thin_rib_rolling_past, want, 1e-9);
 }

@@ -159,6 +159,12 @@ type Refused = (Option<NoRoomReason>, f64);
 /// of `xsect` (1 a round, 0 a chamfer), with the fix set of [`kernel`] without the outline
 /// (which ends a round before the strip): `Ok` built and stitched, else the reason and fit.
 fn bridge(size: f64, xsect: u32) -> (Kernel, Brep, Result<(), Refused>) {
+    bridge_keeping(size, xsect, true)
+}
+
+/// [`bridge`], its round keeping the far edges of faces it is bigger than as `keep_edges` says
+/// (off: rolling past, how fillets saved before #30466 build).
+fn bridge_keeping(size: f64, xsect: u32, keep_edges: bool) -> (Kernel, Brep, Result<(), Refused>) {
     let mut k = kernel();
     let block = create_box(&mut k, Point3::ZERO, 20.0, 4.0, 10.0).unwrap();
     let slot = create_box(&mut k, Point3::new(8.0, -1.0, -1.0), 4.0, 6.0, 10.0).unwrap();
@@ -166,6 +172,7 @@ fn bridge(size: f64, xsect: u32) -> (Kernel, Brep, Result<(), Refused>) {
     let e = pick(&k, &b, Point3::new(2.0, 0.0, 10.0));
     let done = {
         let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+        s.set_keep_edges(keep_edges);
         s.prepare_constant_radius_edges(&mut k, &[e], size, xsect, 2, 0.0)
             .unwrap();
         s.do_fillet(&mut k).map_err(|_| {
@@ -243,5 +250,21 @@ fn a_round_near_the_old_strip_bound_keeps_the_top_s_back_edge() {
         let want = 656.0 - 16.0 * (r * xc - q(xc)) - 4.0 * (r * (xc - u0) - (q(xc) - q(u0)));
         let v = volume_of(&k, &mut b);
         assert!((v - want).abs() <= 1e-9 * want, "{under}: {v} vs {want}");
+    }
+}
+
+/// Rolling past (how fillets saved before #30466 build), the round at the sizes of the issue:
+/// 1.2e-4 and 1e-4 under its bound 5 + 2 sqrt 2 (strip heights 4.3e-5, 3.6e-5) and 7e-5 under
+/// are refused naming the strip below resolution; 1.5e-4 under (5.4e-5) builds.
+#[test]
+fn rolling_past_a_round_keeps_the_strip_it_resolves_and_refuses_the_one_it_does_not() {
+    let bound = 5.0 + 2.0 * 2.0_f64.sqrt();
+    let (_, b, done) = bridge_keeping(bound - 1.5e-4, 1, false);
+    done.unwrap();
+    assert_eq!(lumps(&b), 1);
+    for under in [1.2e-4, 1e-4, 7e-5] {
+        let (_, _, done) = bridge_keeping(bound - under, 1, false);
+        let (reason, _) = done.expect_err("refused");
+        assert_eq!(reason, Some(NoRoomReason::StripBelowResolution), "{under}");
     }
 }

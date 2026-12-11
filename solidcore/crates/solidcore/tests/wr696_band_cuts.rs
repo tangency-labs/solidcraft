@@ -70,8 +70,22 @@ struct Refusal {
 /// `xsect`: 1 a round, 0 a chamfer (a linear section); `r` the ball's radius (a chamfer's
 /// setback on this square edge).
 fn blend(k: &mut Kernel, b: &mut Brep, at: Point3, r: f64, xsect: u32) -> Result<(), Refusal> {
+    blend_keeping(k, b, at, r, xsect, true)
+}
+
+/// [`blend`], its lone round keeping the far edges of faces it is bigger than as `keep_edges`
+/// says (off: rolling past, how fillets saved before #30466 build).
+fn blend_keeping(
+    k: &mut Kernel,
+    b: &mut Brep,
+    at: Point3,
+    r: f64,
+    xsect: u32,
+    keep_edges: bool,
+) -> Result<(), Refusal> {
     let e = pick(k, b, at);
     let mut session = FilletSession::new(k, b).unwrap();
+    session.set_keep_edges(keep_edges);
     session
         .prepare_constant_radius_edges(k, &[e], r, xsect, 2, 0.0)
         .unwrap();
@@ -281,4 +295,54 @@ fn rims_that_cannot_cut_or_break_through_run_no_intersection() {
     assert!(blend(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 6.0, 0).is_err());
     assert!(k.work_counters.band_edge_solves() > 0);
     assert!(k.work_counters.band_face_solves() > 0);
+}
+
+/// Rolling past (how fillets saved before #30466 build), the bridged block rounded r9 takes all
+/// of the bridge: refused naming where `d(r) = r - sqrt(2 r - 1) = 4`, `r = 5 + 2 sqrt 2`, the
+/// fit that less a thousand edge tolerances of 1e-5 (the fork's 7.8184271464117412).
+#[test]
+fn rolling_past_a_round_through_a_bridge_is_refused_naming_the_radius_that_keeps_it_whole() {
+    let mut k = kernel();
+    let mut b = bridged_block(&mut k);
+    let refusal = blend_keeping(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 9.0, 1, false)
+        .expect_err("refused");
+    assert_eq!(refusal.reason, Some(NoRoomReason::CutsThePart));
+    let (fit, kind, on_edge) = refusal.fit.expect("a fit");
+    assert_eq!(kind, FitKind::Radius);
+    assert!(on_edge);
+    let closed = 5.0 + 2.0 * 2.0_f64.sqrt() - 0.01;
+    assert!(
+        (fit - closed).abs() <= 1e-8 * closed,
+        "{fit} vs closed form {closed}"
+    );
+    assert!(
+        (fit - 7.8184271464117412).abs() <= 1e-12 * fit,
+        "{fit} vs fork"
+    );
+}
+
+/// Rolling past, rounded r6: the round takes `y < d(z) = 6 - sqrt(36 - (z - 4)^2)`, at most the
+/// depth 4: with `G(t) = 6 t - (t/2) sqrt(36 - t^2) - 18 asin(t/6)` the full section loses
+/// `G(sqrt 32) + 4 (6 - sqrt 32)` and the bridge's that less `G(5)`, over 16 and 4 (fork c1905d0,
+/// to 1e-7).
+#[test]
+fn rolling_past_a_round_past_the_rim_over_the_opening_keeps_a_strip_of_the_bridge() {
+    let g = |t: f64| 6.0 * t - 0.5 * t * (36.0 - t * t).sqrt() - 18.0 * det::asin(t / 6.0);
+    let q = 32.0_f64.sqrt();
+    let full = g(q) + 4.0 * (6.0 - q);
+    let bridge = full - g(5.0);
+    let closed = 656.0 - (16.0 * full + 4.0 * bridge);
+    let mut k = kernel();
+    let mut b = bridged_block(&mut k);
+    if let Err(refusal) = blend_keeping(&mut k, &mut b, Point3::new(2.0, 0.0, 10.0), 6.0, 1, false)
+    {
+        panic!("refused: {}", refusal.comment);
+    }
+    assert!(is_manifold_solid(&b).unwrap());
+    assert_eq!(regions(&b, None).unwrap().len(), 2, "not one piece");
+    let v = volume(&k, &mut b);
+    assert!(
+        (v - closed).abs() <= 1e-7 * closed,
+        "{v} vs closed form {closed}"
+    );
 }

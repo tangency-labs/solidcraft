@@ -3758,6 +3758,15 @@ impl<'target> FilletSession<'target> {
         self.executive.concave_overflow_trim = on;
     }
 
+    /// Whether a lone round bigger than a face beside its edge keeps that face's far edge
+    /// (`true`, the default: the ball touches the edge and stays tangent to the other face,
+    /// [`crate::blend::fillet_outline`]) or rolls past it on the face continued and is trimmed
+    /// at its crease (`false`, how designs saved before #30466 were built). Set it before
+    /// [`Self::create_corners`], which decides it.
+    pub fn set_keep_edges(&mut self, keep: bool) {
+        self.executive.keep_edges = keep;
+    }
+
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
     /// (a rail's run off its face handed to the walls beyond it), whatever the session's
     /// outcome.

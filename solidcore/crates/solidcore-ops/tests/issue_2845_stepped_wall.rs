@@ -23,7 +23,10 @@ use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::BlendRef;
 use solidcore::topology::face;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{blend, make_box, session, Blend, Body, BooleanOp, CheckLevel, Corners};
+use solidcore_ops::{
+    blend, blend_with, make_box, session, Blend, BlendOptions, Body, BooleanOp, CheckLevel,
+    Corners, EdgeOverflow,
+};
 use solidcore_record::brep::Brep as Record;
 use std::io::Read as _;
 
@@ -213,4 +216,29 @@ fn pair_at_the_step_with_only_the_ledge_round_past_its_face() {
 fn pair_at_the_step_with_the_wall_round_reaching_its_rim() {
     // The top section at R4 has four vertices: the back segment vanishes.
     check_pair_at_the_step(4.0, [10, 23, 15]);
+}
+
+/// Rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build), the wall's
+/// round past its 4 mm is trimmed at its crease with the wall's inner face
+/// ([`trimmed_at_its_crease`]), on the boxes and on the record body.
+#[test]
+fn rolling_past_the_wall_alone_past_its_width_is_trimmed_at_its_crease() {
+    all_fixes();
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    for r in [4.5, 5.0, 6.0] {
+        for b in [stepped_wall(), recorded_stepped_wall()] {
+            let e = edge_at(&b, WALL);
+            blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, rolling)
+                .unwrap_or_else(|e| panic!("r {r}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+            let v = volume(&b);
+            assert!(
+                (v - trimmed_at_its_crease(r)).abs() <= 1e-9 * v,
+                "r {r}: {v}"
+            );
+        }
+    }
 }
