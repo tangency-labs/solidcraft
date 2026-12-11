@@ -1122,7 +1122,7 @@ fn tighten_to_proved_widths(k: &mut Kernel, b: &mut Brep) -> Result<Option<(usiz
     }
     let edges = brep1::edges(b, None)?;
     let vertices = brep1::vertices(b, None)?;
-    let mut edge_widths = Vec::with_capacity(edges.len());
+    let mut edge_widths = Vec::new();
     for &e in &edges {
         k.check_cancelled(OP)?;
         let old = b.edge(e)?.tolerance;
@@ -1178,7 +1178,7 @@ fn lower_to_widths(
     for &(e, _, new) in edge_widths {
         edge::set_tolerance(b, e, new, false, false)?;
     }
-    let mut vertex_widths = Vec::with_capacity(vertices.len());
+    let mut vertex_widths = Vec::new();
     for &v in vertices {
         let old = b.vertex(v)?.tolerance;
         let mut width = zone;
@@ -1196,7 +1196,7 @@ fn lower_to_widths(
         vertex::set_tolerance(b, v, new, false, false)?;
         super::tolerance_defects::reset_vertex_gap_caches(b, v)?;
     }
-    let mut face_widths = Vec::with_capacity(faces.len());
+    let mut face_widths = Vec::new();
     for &f in faces {
         // (an edge's width covers its face's, so a face is no wider than its narrowest edge)
         let old = b.face(f)?.tolerance;

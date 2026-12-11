@@ -50,6 +50,7 @@ use super::tolerance_defects::{
     invalid, local_check, midpoint, plane_map, positive, rebind_affected_edges,
     reset_vertex_gap_caches, within, Healed, GAP_SHARE, MAX_EDGES,
 };
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 
 const OP: &str = "heal::partial_coincidence";
 
@@ -332,16 +333,20 @@ where
     let saved_attributes = env.attributes.clone();
     // Observers hear of the candidate only once it is kept: a refused one is rolled back, and
     // a destruction already sent would name an edge the rollback restores.
+    // An unwinding candidate is refused too: a caller that catches the panic and reuses the
+    // context gets its enclosing scope back, not the candidate's held calls.
     let scope = env.context.as_deref_mut().map(Context::open_candidate);
-    let out = try_with_rollback(
-        k,
-        b,
-        extra_edge_tol_cap,
-        extra_vertex_tol_cap,
-        watch_faces,
-        |k, b| op(k, b, &mut *env),
-    );
-    let keep = matches!(out, Ok(true));
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        try_with_rollback(
+            k,
+            b,
+            extra_edge_tol_cap,
+            extra_vertex_tol_cap,
+            watch_faces,
+            |k, b| op(k, b, &mut *env),
+        )
+    }));
+    let keep = matches!(outcome, Ok(Ok(true)));
     if let (Some(scope), Some(context)) = (scope, env.context.as_deref_mut()) {
         context.close_candidate(scope, keep);
     }
@@ -349,7 +354,10 @@ where
         *env.records = saved_records;
         *env.attributes = saved_attributes;
     }
-    out
+    match outcome {
+        Ok(out) => out,
+        Err(panic) => resume_unwind(panic),
+    }
 }
 
 /// Converts a curve's parameter interval `[a, b]`, in the parameters the curve evaluates in
@@ -3422,6 +3430,81 @@ mod tests {
         assert!(
             !events.lock().unwrap().is_empty(),
             "a kept candidate's calls were dropped"
+        );
+    }
+
+    /// A candidate that unwinds is refused like one that fails: its observer calls are dropped,
+    /// the records come back, and the context delivers again once the panic is caught.
+    #[test]
+    fn an_unwinding_candidate_leaves_the_context_delivering() {
+        use crate::geom::attribute::AttributeStore;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::context::Context;
+        use crate::geom::object::{notify, NotifyOperation, ObjectRef};
+        use crate::topology::edge::notification_test_support as callbacks;
+        use crate::topology::edge::NotifyEnv;
+        use crate::topology::topology::NotifyRecords;
+        use crate::topology::Brep;
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+
+        let mut k = Kernel::default();
+        let mut b = Brep::new();
+        let mut context = Context::default();
+        let events = callbacks::install(&mut context);
+        let mut records = NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let key_of = |_: crate::error::EntityRef| ObjectRef {
+            type_code: crate::topology::edge::TYPE,
+            key: ObjectKey(7),
+        };
+        let edge_ref = key_of(crate::error::EntityRef::Edge(crate::EdgeId::from_index(0)));
+        {
+            let mut env = NotifyEnv {
+                records: &mut records,
+                attributes: &mut attributes,
+                context: Some(&mut context),
+                key_of: &key_of,
+            };
+            let caught = catch_unwind(AssertUnwindSafe(|| {
+                super::try_with_rollback_env(
+                    &mut k,
+                    &mut b,
+                    &mut env,
+                    0.0,
+                    0.0,
+                    &[],
+                    |_, _, env| {
+                        notify(
+                            env.context.as_deref_mut(),
+                            NotifyOperation::Destruction,
+                            edge_ref,
+                            None,
+                            None,
+                            None,
+                        );
+                        panic!("candidate unwinds");
+                    },
+                )
+            }));
+            assert!(caught.is_err());
+        }
+        assert_eq!(
+            events.lock().unwrap().len(),
+            0,
+            "an unwound candidate reached observers"
+        );
+        // No scope is left open: the next call goes straight to the observers.
+        notify(
+            Some(&mut context),
+            NotifyOperation::Destruction,
+            edge_ref,
+            None,
+            None,
+            None,
+        );
+        assert!(
+            !events.lock().unwrap().is_empty(),
+            "the context still holds calls back after the unwind"
         );
     }
 
