@@ -276,6 +276,94 @@ fn a_scale_typed_as_a_number_or_a_fraction_reads_as_paper_to_model() {
     assert!(message.contains("1:2") && message.contains("1/4") && message.contains("3 is 3:1"), "{message}");
 }
 
+/// A scale may be typed as a length on paper for one of the model, inches to the foot as drawings in
+/// feet and inches write it: `1/2" = 1'-0"` is 1:24. It is saved as paper:model, in the smallest
+/// whole numbers.
+#[test]
+fn a_scale_typed_as_inches_to_the_foot_reads_as_paper_to_model() {
+    let typed = [
+        ("1/2\" = 1'-0\"", "1:24"),
+        ("1/2\"=1'-0\"", "1:24"),
+        ("1/2 = 1'", "1:24"),
+        ("1/4\" = 1'-0\"", "1:48"),
+        ("3/4\" = 1'-0\"", "1:16"),
+        ("1\" = 1'-0\"", "1:12"),
+        ("1-1/2\" = 1'-0\"", "1:8"),
+        ("1 1/2\" = 1'", "1:8"),
+        ("3\" = 1'-0\"", "1:4"),
+        ("6\" = 1'-0\"", "1:2"),
+        ("1/8\" = 12\"", "1:96"),
+        ("0.75\" = 1'", "1:16"),
+        ("1\" = 10'", "1:120"),
+        ("3/16\" = 1' 0\"", "1:64"),
+        ("1\" = 1'-6\"", "1:18"),
+        ("12\" = 1'-0\"", "1:1"),
+        ("2\" = 1\"", "2:1"),
+    ];
+    for (typed, written) in typed {
+        let s: Scale = typed.parse().unwrap_or_else(|e| panic!("{typed:?}: {e}"));
+        assert_eq!(s.to_string(), written, "{typed:?}");
+        assert_eq!(serde_json::to_value(s).unwrap(), serde_json::json!(written), "{typed:?} is saved as paper:model");
+    }
+    // No length either side, a model length with no mark, zero, signs, two equals signs, and a
+    // denominator of zero.
+    let refused =
+        ["=", "1/2\" =", "= 1'", "1/2\" = 1", "0\" = 1'", "1/2\" = 0'", "-1/2\" = 1'", "1/2\" = 1' = 2'", "1/0\" = 1'", "1/2\" = x'", "½\" = 1'"];
+    for text in refused {
+        assert!(text.parse::<Scale>().is_err(), "{text:?}");
+    }
+    let message = "x".parse::<Scale>().unwrap_err().to_string();
+    assert!(message.contains("1'-0"), "{message}");
+}
+
+/// In the architectural notation a reduction of a whole number of 64ths of an inch to the foot is
+/// written as inches to the foot; anything else, full size and enlargements among them, as a ratio.
+#[test]
+fn a_scale_writes_as_inches_to_the_foot_in_the_architectural_notation() {
+    let written = [
+        ("1:2", "6\" = 1'-0\""),
+        ("1:4", "3\" = 1'-0\""),
+        ("1:8", "1-1/2\" = 1'-0\""),
+        ("1:12", "1\" = 1'-0\""),
+        ("1:16", "3/4\" = 1'-0\""),
+        ("1:24", "1/2\" = 1'-0\""),
+        ("1:32", "3/8\" = 1'-0\""),
+        ("1:48", "1/4\" = 1'-0\""),
+        ("1:64", "3/16\" = 1'-0\""),
+        ("1:96", "1/8\" = 1'-0\""),
+        ("1:192", "1/16\" = 1'-0\""),
+        ("1:768", "1/64\" = 1'-0\""),
+        ("2:3", "8\" = 1'-0\""),
+        // Not a whole number of 64ths, full size or larger: a ratio.
+        ("1:5", "1:5"),
+        ("1:10", "1:10"),
+        ("1:1000", "1:1000"),
+        ("1:1", "1:1"),
+        ("2:1", "2:1"),
+    ];
+    for (scale, text) in written {
+        let s: Scale = scale.parse().unwrap();
+        assert_eq!(s.written(ScaleNotation::Architectural), text, "{scale}");
+        assert_eq!(s.written(ScaleNotation::Ratio), scale, "{scale}");
+        // What it writes reads back as the same scale.
+        assert_eq!(text.parse::<Scale>().unwrap(), s, "{text}");
+    }
+    // The architectural presets each write as inches to the foot, largest first.
+    assert!(ARCHITECTURAL.iter().all(|s| s.architectural().is_some()));
+    assert!(ARCHITECTURAL.windows(2).all(|w| w[0].factor() > w[1].factor()));
+    let fitted: Vec<String> = ScaleNotation::Architectural.presets().iter().map(ToString::to_string).collect();
+    assert_eq!(fitted[..8], ["50:1", "20:1", "10:1", "5:1", "2:1", "1.5:1", "1:1", "1:2"]);
+    assert_eq!(fitted.last().map(String::as_str), Some("1:192"));
+    assert_eq!(ScaleNotation::Ratio.presets(), PRESETS);
+    // A view too wide for 1:1 on A3 takes 6" = 1'-0", one too wide for 1:10 takes 1/16" = 1'-0" before nothing.
+    let a3 = Vec2::new(400.0, 277.0);
+    let architectural = ScaleNotation::Architectural.presets();
+    assert_eq!(Scale::fit_among(Vec2::new(401.0, 10.0), a3, &architectural).map(|s| s.to_string()), Some("1:2".into()));
+    assert_eq!(Scale::fit_among(Vec2::new(4000.0, 10.0), a3, &architectural).map(|s| s.to_string()), Some("1:12".into()));
+    assert_eq!(Scale::fit_among(Vec2::new(400.0 * 192.0, 10.0), a3, &architectural).map(|s| s.to_string()), Some("1:192".into()));
+    assert_eq!(Scale::fit_among(Vec2::new(400.0 * 193.0, 10.0), a3, &architectural), None);
+}
+
 /// The presets are ISO 5455's recommended scales with 1.5:1, 1:3, 1:4, 1:6 and 1:8 added: between 2:1 and 1:10
 /// ISO 5455's steps halve or more, and a view would jump past the size that fits. Nothing else is added.
 #[test]

@@ -374,11 +374,11 @@ fn anywhere(room: Room, at: impl Fn(f64) -> Grid) -> impl FnMut(Scale, [Vec2; 4]
 fn standard_views_keep_a_row_of_room_down_to_two_thirds_of_the_packed_scale() {
     let at = small_four();
     let shrunk = room((400.0, 150.0), None);
-    let (scale, middles) = self_scaled(&at, shrunk, 1000.0, anywhere(shrunk, small_four())).unwrap().unwrap();
+    let (scale, middles) = self_scaled(&at, shrunk, 1000.0, PRESETS, anywhere(shrunk, small_four())).unwrap().unwrap();
     assert_eq!(scale.to_string(), "1.5:1");
     assert_eq!(Some(middles), spread(&at(1.5), shrunk, ROW_MM).map(|(m, _)| m), "a row of room round them");
     let tight = room((200.0, 100.0), None);
-    let (scale, middles) = self_scaled(&at, tight, 1000.0, anywhere(tight, small_four())).unwrap().unwrap();
+    let (scale, middles) = self_scaled(&at, tight, 1000.0, PRESETS, anywhere(tight, small_four())).unwrap().unwrap();
     assert_eq!(scale.to_string(), "1:1");
     assert!(spread(&at(1.0), tight, ROW_MM).is_none());
     assert_eq!(Some(middles), packed(&at(1.0), tight, DEFAULT_GAP_MM), "packed, as before they kept room");
@@ -386,7 +386,7 @@ fn standard_views_keep_a_row_of_room_down_to_two_thirds_of_the_packed_scale() {
     assert!((apart(&b[0], &b[1]) - DEFAULT_GAP_MM).abs() < 1e-9 && (apart(&b[0], &b[2]) - DEFAULT_GAP_MM).abs() < 1e-9, "{b:?}");
     // The cap: on a sheet 300 mm wide the 100 mm main view may be 100 mm at most, so 1:1, not 2:1.
     let wide = room((400.0, 150.0), None);
-    let (scale, _) = self_scaled(&at, wide, 300.0, anywhere(wide, small_four())).unwrap().unwrap();
+    let (scale, _) = self_scaled(&at, wide, 300.0, PRESETS, anywhere(wide, small_four())).unwrap().unwrap();
     assert_eq!(scale.to_string(), "1:1");
 }
 
@@ -403,8 +403,8 @@ fn packed_views_go_beside_the_title_block_and_nothing_fits_nowhere() {
     let tall = room((400.0, 200.0), Some(((100.0, 0.0), (400.0, 200.0))));
     assert_eq!(packed(&g, tall, 20.0), None);
     let none = room((0.0, 0.0), None);
-    assert!(self_scaled(small_four(), none, 1000.0, anywhere(none, small_four())).unwrap().is_none());
-    let refused = self_scaled(small_four(), room((400.0, 150.0), None), 1000.0, |_, _| -> Result<Option<()>> { Err(bad(STANDARD, "no")) });
+    assert!(self_scaled(small_four(), none, 1000.0, PRESETS, anywhere(none, small_four())).unwrap().is_none());
+    let refused = self_scaled(small_four(), room((400.0, 150.0), None), 1000.0, PRESETS, |_, _| -> Result<Option<()>> { Err(bad(STANDARD, "no")) });
     assert!(refused.is_err());
 }
 
@@ -918,7 +918,7 @@ fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     let extents = Extents { model, error_mm: 0.0, bodies: 1 };
     let space = Aabb2 { min: Vec2::new(20.0, 10.0), max: Vec2::new(410.0, 287.0) };
     let middle = Vec2::new(210.0, 148.5);
-    let scaled = |block: Option<Aabb2>| fit(&extents, model, middle, Room { space, block }, BASE).map(|scale| scale.to_string());
+    let scaled = |block: Option<Aabb2>| fit(&extents, model, middle, Room { space, block }, PRESETS, BASE).map(|scale| scale.to_string());
     assert_eq!(scaled(None).unwrap(), "2:1");
     let at = |x0: f64, y0: f64, x1: f64, y1: f64| Some(Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x1, y1) });
     // The box at 2:1 is 110 to 310 across and 48.5 to 248.5 up.
@@ -936,7 +936,7 @@ fn a_fitted_view_keeps_off_a_block_in_any_corner() {
     // A view of a point has no box to keep off anything clear of the middle.
     let point = Aabb2 { min: Vec2::ZERO, max: Vec2::ZERO };
     let dot = Extents { model: point, ..extents };
-    assert_eq!(fit(&dot, point, middle, Room { space, block: corners[0] }, BASE).unwrap().to_string(), "50:1");
+    assert_eq!(fit(&dot, point, middle, Room { space, block: corners[0] }, PRESETS, BASE).unwrap().to_string(), "50:1");
 }
 
 /// With no block the fit is what the border alone gives, a band in, scale for scale, at every size and place.
@@ -949,7 +949,7 @@ fn a_fit_with_no_block_is_the_borders() {
         let model = Aabb2 { min: Vec2::ZERO, max: Vec2::new(w, h) };
         let extents = Extents { model, error_mm: 0.0, bodies: 1 };
         let at = Vec2::new(x, y);
-        let got = fit(&extents, model, at, Room { space, block: None }, BASE).ok();
+        let got = fit(&extents, model, at, Room { space, block: None }, PRESETS, BASE).ok();
         let inner = space.inflated(-BAND_MM);
         let within = Vec2::new(2.0 * (at.x - inner.min.x).min(inner.max.x - at.x), 2.0 * (at.y - inner.min.y).min(inner.max.y - at.y));
         assert_eq!(got, Scale::fit(model.size(), within), "{w} x {h} at {at:?}");
@@ -1072,18 +1072,19 @@ fn a_view_given_no_place_goes_beside_a_block_in_any_corner() {
     let middle = Vec2::new(148.5, 105.0);
     let at = |x0: f64, y0: f64| Some(Aabb2 { min: Vec2::new(x0, y0), max: Vec2::new(x0 + 180.0, y0 + 61.0) });
     for (block, x) in [(at(107.0, 10.0), 58.5), (at(10.0, 10.0), 238.5), (at(107.0, 139.0), 58.5), (at(10.0, 139.0), 238.5)] {
-        let (scale, place) = fit_unplaced(&extents, shaft, middle, Room { space, block }, BASE).unwrap();
+        let (scale, place) = fit_unplaced(&extents, shaft, middle, Room { space, block }, PRESETS, BASE).unwrap();
         assert_eq!((scale.to_string(), place), ("1:1".to_string(), Vec2::new(x, 105.0)), "{block:?}");
-        assert!(fit(&extents, shaft, middle, Room { space, block }, BASE).unwrap().factor() <= 0.25, "{block:?}");
+        assert!(fit(&extents, shaft, middle, Room { space, block }, PRESETS, BASE).unwrap().factor() <= 0.25, "{block:?}");
     }
     let tall = Room { space, block: Some(Aabb2 { min: Vec2::new(107.0, 10.0), max: Vec2::new(287.0, 90.0) }) };
-    assert!(fit(&extents, shaft, middle, tall, BASE).is_err(), "nothing fits at the middle");
-    let (scale, place) = fit_unplaced(&extents, shaft, middle, tall, BASE).unwrap();
+    assert!(fit(&extents, shaft, middle, tall, PRESETS, BASE).is_err(), "nothing fits at the middle");
+    let (scale, place) = fit_unplaced(&extents, shaft, middle, tall, PRESETS, BASE).unwrap();
     assert_eq!((scale.to_string(), place), ("1:1".to_string(), Vec2::new(58.5, 105.0)));
     let short = Aabb2 { min: Vec2::ZERO, max: Vec2::new(40.0, 80.0) };
-    let (scale, place) = fit_unplaced(&Extents { model: short, ..extents }, short, middle, Room { space, block: at(107.0, 10.0) }, BASE).unwrap();
+    let (scale, place) =
+        fit_unplaced(&Extents { model: short, ..extents }, short, middle, Room { space, block: at(107.0, 10.0) }, PRESETS, BASE).unwrap();
     assert_eq!((scale.to_string(), place), ("1:1".to_string(), Vec2::new(148.5, 135.5)), "a tie goes to the room above");
-    let (scale, place) = fit_unplaced(&extents, shaft, middle, Room { space, block: None }, BASE).unwrap();
+    let (scale, place) = fit_unplaced(&extents, shaft, middle, Room { space, block: None }, PRESETS, BASE).unwrap();
     assert_eq!((scale.to_string(), place), ("1:1".to_string(), middle));
     let bar = Aabb2 { min: Vec2::ZERO, max: Vec2::new(100.0, 20.0) };
     let a3 = Room {
@@ -1091,10 +1092,10 @@ fn a_view_given_no_place_goes_beside_a_block_in_any_corner() {
         block: Some(Aabb2 { min: Vec2::new(230.0, 10.0), max: Vec2::new(410.0, 71.0) }),
     };
     let a3_middle = Vec2::new(210.0, 148.5);
-    let (scale, place) = fit_unplaced(&Extents { model: bar, ..extents }, bar, a3_middle, a3, BASE).unwrap();
+    let (scale, place) = fit_unplaced(&Extents { model: bar, ..extents }, bar, a3_middle, a3, PRESETS, BASE).unwrap();
     assert_eq!((scale.to_string(), place), ("2:1".to_string(), a3_middle));
     let huge = Aabb2 { min: Vec2::ZERO, max: Vec2::new(1e9, 1e9) };
-    let refusal = fit_unplaced(&Extents { model: huge, ..extents }, huge, middle, Room { space, block: at(107.0, 10.0) }, BASE).unwrap_err();
+    let refusal = fit_unplaced(&Extents { model: huge, ..extents }, huge, middle, Room { space, block: at(107.0, 10.0) }, PRESETS, BASE).unwrap_err();
     assert!(refusal.to_string().contains("at no preset scale"), "{refusal}");
 }
 

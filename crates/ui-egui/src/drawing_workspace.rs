@@ -1623,7 +1623,7 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let Some(mut placement) = app.drawing_workspace.placement.take() {
         let mut picked = None;
         let finished = inset(ui, |ui| {
-            picked = placement.fields(ui, &app.session.doc);
+            picked = placement.fields(ui, &app.session.doc, app.session.drawing("drawing.view.base").ok().map(AsRef::as_ref));
             panels::finish_placement(ui)
         });
         if let Some((parent, named, degrees)) = picked {

@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::{SetBy, ViewKind};
+use solidcraft_engine::doc::drawing::view::{SetBy, ViewKind, same_scale};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
@@ -13,7 +13,7 @@ use super::view_bodies::{Bodies, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
-    drawing_view::{NamedView, Scale},
+    drawing_view::{NamedView, Scale, ScaleNotation},
     title_block::{self, TitleBlock},
 };
 use solidcraft_engine::render::VisualStyle;
@@ -206,6 +206,17 @@ fn scale(ui: &mut egui::Ui, scale: Option<String>) {
     } else {
         choice(ui, tr!("ui.scale"), 0, &[shown]);
     }
+}
+
+/// The scales offered wherever one is chosen ([`Drawing::scale_choices`]), each labelled as the
+/// drawing writes it, with its ratio when that differs: `1/2" = 1'-0" (1:24)`, `HALF SIZE (1:2)`.
+pub(super) fn scale_choices(drawing: Option<&Drawing>) -> Vec<(Scale, String)> {
+    let Some(drawing) = drawing else { return Vec::new() };
+    let label = |scale: Scale| {
+        let (written, ratio) = (drawing.write_scale(scale), scale.to_string());
+        if written == ratio { ratio } else { format!("{written} ({ratio})") }
+    };
+    drawing.scale_choices().into_iter().map(|scale| (scale, label(scale))).collect()
 }
 
 fn visual_style_labels() -> [&'static str; VisualStyle::ALL.len()] {
@@ -422,6 +433,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut orient_apply = false;
     let mut current_direction = base_direction;
     let read = (scale, style, tangent, exploded, base_direction);
+    let scale_list = scale_choices(app.session.drawing("drawing.inspect").ok().map(AsRef::as_ref));
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -486,6 +498,20 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
         ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
+        // A preset or one of the drawing's own scales, chosen, is typed in for Apply; "As typed" for any other.
+        if !scale_list.is_empty() {
+            let typed = edit.scale.trim().parse::<Scale>().ok();
+            let current = typed.and_then(|typed| scale_list.iter().position(|(scale, _)| same_scale(*scale, typed))).map_or(0, |at| at + 1);
+            let labels: Vec<&str> =
+                std::iter::once(tr!("ui.drawing_panel.scale_typed")).chain(scale_list.iter().map(|(_, label)| label.as_str())).collect();
+            let mut chosen = current;
+            ui_kit::choice_row(ui, tr!("ui.drawing_panel.scale_preset"), "drawing:edit:scale_preset", &mut chosen, &labels);
+            if chosen != current
+                && let Some((scale, _)) = chosen.checked_sub(1).and_then(|at| scale_list.get(at))
+            {
+                edit.scale = scale.to_string();
+            }
+        }
         let scale_read = edit.scale.trim().parse::<Scale>().is_ok();
         valid &= scale_read;
         // Say why Apply is greyed out, as the bodies checks below do.
@@ -1186,6 +1212,7 @@ pub(super) fn sheet_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             sheet_notice(app, ui, &drawing, sheet);
             sheet_fields(app, ui, sheet);
             length_format_fields(app, ui, &drawing);
+            scale_fields(app, ui, &drawing);
             tangent_edges_field(app, ui, &drawing);
             title_block_design_field(app, ui, &drawing, sheet);
 
@@ -1267,6 +1294,63 @@ fn length_format_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing
         }
     }
     settings_note(ui, "ui.drawing_settings.length_format_help");
+}
+
+/// How the drawing writes its scales (`1:24` or `1/2" = 1'-0"`), and its own scales, offered with the
+/// presets and written by their names: the drawing's own settings, which a template carries.
+/// `drawing.set`, one undo step each.
+fn scale_fields(app: &mut SolveApp, ui: &mut egui::Ui, drawing: &Drawing) {
+    next_sheet_section(ui, "ui.drawing_panel.scales");
+    let mut architectural = usize::from(drawing.scale_notation == ScaleNotation::Architectural);
+    let changed = ui_kit::row(ui, tr!("ui.drawing_panel.scale_notation"), |ui| {
+        ui_kit::segmented(
+            ui,
+            &mut architectural,
+            &[tr!("ui.drawing_panel.scale_ratio"), tr!("ui.drawing_panel.scale_architectural")],
+            ui_kit::Segments {
+                workspace_accent: true,
+                targets: &["drawing:settings:scale:ratio", "drawing:settings:scale:architectural"],
+                ..Default::default()
+            },
+        )
+    });
+    if changed {
+        change_drawing(app, "scale_notation", json!(if architectural == 1 { "architectural" } else { "ratio" }));
+    }
+    settings_note(ui, "ui.drawing_settings.scale_notation_help");
+    let mut scales: Vec<Value> = drawing.scales.iter().map(|own| json!({"scale": own.scale, "name": own.name})).collect();
+    let mut changed = false;
+    for (at, own) in drawing.scales.iter().enumerate() {
+        let (written, ratio) = (drawing.write_scale(own.scale), own.scale.to_string());
+        let label = if written == ratio { ratio } else { format!("{written} ({ratio})") };
+        ui.push_id(("drawing:settings:own_scale", at), |ui| {
+            ui_kit::row(ui, &label, |ui| {
+                if ui_kit::button(ui, tr!("ui.delete"), Button::Small).clicked() {
+                    scales.remove(at);
+                    changed = true;
+                }
+            });
+        });
+    }
+    // What is typed for the next scale stays while the settings are open.
+    let id = ui.make_persistent_id("drawing:settings:new_scale");
+    let (mut typed, mut name): (String, String) = ui.data_mut(|data| data.get_temp(id)).unwrap_or_default();
+    ui_kit::text_row(ui, tr!("ui.scale"), &mut typed, "1/2\" = 1'-0\"");
+    ui_kit::text_row(ui, tr!("ui.drawing_panel.scale_name"), &mut name, "");
+    let read = typed.trim().parse::<Scale>().ok();
+    let add =
+        ui.add_enabled_ui(read.is_some() && !changed, |ui| ui_kit::button(ui, tr!("ui.drawing_panel.add_scale"), Button::Normal)).inner.clicked();
+    if add && let Some(scale) = read {
+        scales.push(json!({"scale": scale, "name": name.trim()}));
+        changed = true;
+        typed.clear();
+        name.clear();
+    }
+    ui.data_mut(|data| data.insert_temp(id, (typed, name)));
+    if changed {
+        change_drawing(app, "scales", Value::Array(scales));
+    }
+    settings_note(ui, "ui.drawing_settings.own_scales_help");
 }
 
 /// Whether the drawing's views draw tangent edges unless a view chooses: the drawing's own setting,
