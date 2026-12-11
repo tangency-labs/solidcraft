@@ -25,7 +25,8 @@ use serde_json::{Value, json};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, ModelBody, ModelState};
 
 use super::{
-    absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, session_bodies, stored,
+    absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
+    session_bodies, stored,
 };
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
@@ -1163,6 +1164,21 @@ impl Session {
     }
 }
 
+/// Why `file` can't hold a new part: it is this design's own file, or one a link here reads,
+/// under that path or another name for it. A link the design-path rule refuses (a network
+/// location, a device) is compared by its text alone, so nothing connects to it.
+pub(in crate::cmd) fn file_in_use(s: &Session, file: &Path) -> Option<String> {
+    let own = s.path.as_deref();
+    if own.is_some_and(|own| same_file(Path::new(own), file)) {
+        return Some("choose another file than this design's own".to_string());
+    }
+    let link = s.doc.links.values().find(|link| {
+        let source = resolve(own, &link.path);
+        absolute(&source) == absolute(file) || (link_refused(own, &link.path).is_ok() && same_file(&source, file))
+    })?;
+    Some(format!("{} is a file this design links ({}): choose another file", file.display(), link.path))
+}
+
 /// `component.extract`, as the module comment describes it. The new design's file is written
 /// last, once this design is found to look as it did before.
 pub(in crate::cmd) fn extract(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1183,8 +1199,8 @@ fn extract_finding_copies(s: &mut Session, p: &Value, find_copies: bool) -> Resu
     if !solidcraft_io::is_design_container_path(&file) {
         return Err(bad(CMD, "the new design must be a design file: .sc, .scprt or .scasm"));
     }
-    if s.path.as_deref().is_some_and(|own| absolute(Path::new(own)) == file) {
-        return Err(bad(CMD, "choose another file than this design's own"));
+    if let Some(why) = file_in_use(s, &file) {
+        return Err(bad(CMD, why));
     }
     let stem = crate::cmd::file::import::file_stem_name(&file).unwrap_or_else(|| sc.name.clone());
     let (mut part, notices, last) = part_design(s, &sc, &stem, CMD)?;
@@ -3589,6 +3605,78 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "doc.open", json!({"path": dir.join("Plate.scprt")}));
         assert!(part.doc.param("plate_h").is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save as Part File with no path names the file itself, so a file already under that name
+    /// stays as it was.
+    #[test]
+    fn save_part_default_name_never_replaces_a_file() {
+        let dir = folder("save-part-taken");
+        let (mut s, plate, _) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        std::fs::write(dir.join("Plate.scprt"), b"another part").unwrap();
+        let e = s.execute("component.save_part", &json!({"component": "Plate"})).unwrap_err().to_string();
+        assert!(e.contains("already there"), "{e}");
+        assert_eq!(std::fs::read(dir.join("Plate.scprt")).unwrap(), b"another part");
+        assert!(!s.doc.links.contains_key(&plate));
+        // A path of the caller's own choosing is written, as Save As writes it.
+        run(&mut s, "component.save_part", json!({"component": "Plate", "path": dir.join("Plate.scprt")}));
+        assert!(s.doc.links.contains_key(&plate));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A part file the design links is another component's source: a new part is never written
+    /// over it, and Split into Part Files gives the new part a name of its own.
+    #[test]
+    fn a_linked_part_file_is_never_written_over() {
+        let dir = folder("linked-taken");
+        let (mut s, _, other) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        run(&mut s, "component.save_part", json!({"component": "Plate"}));
+        let part = std::fs::read(dir.join("Plate.scprt")).unwrap();
+        for command in ["component.extract", "component.save_part"] {
+            let e = s.execute(command, &json!({"component": other, "path": dir.join("Plate.scprt")})).unwrap_err().to_string();
+            assert!(e.contains("a file this design links"), "{command}: {e}");
+        }
+        assert_eq!(std::fs::read(dir.join("Plate.scprt")).unwrap(), part);
+
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "NewBody"}));
+        let out = run(&mut s, "component.split_all", json!({"overwrite": true}));
+        assert_eq!(out["parts"][1]["path"], dir.join("Plate (2).scprt").to_str().unwrap(), "{out}");
+        assert_eq!(std::fs::read(dir.join("Plate.scprt")).unwrap(), part);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A link to the design's own file is that file under another name.
+    #[cfg(unix)]
+    #[test]
+    fn a_part_is_never_written_over_the_design_through_a_link() {
+        let dir = folder("own-alias");
+        let (mut s, plate, _) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let design = std::fs::read(dir.join("asm.sc")).unwrap();
+        std::os::unix::fs::symlink(dir.join("asm.sc"), dir.join("alias.sc")).unwrap();
+        let e = s.execute("component.extract", &json!({"component": plate, "path": dir.join("alias.sc")})).unwrap_err().to_string();
+        assert!(e.contains("this design's own"), "{e}");
+        assert_eq!(std::fs::read(dir.join("asm.sc")).unwrap(), design);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dangling link is something already there too: Split into Part Files does not write
+    /// through it unasked.
+    #[cfg(unix)]
+    #[test]
+    fn split_all_does_not_write_through_a_dangling_link() {
+        let dir = folder("split-dangling");
+        let (mut s, _, _) = assembly();
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        std::os::unix::fs::symlink(dir.join("elsewhere.scprt"), dir.join("Plate.scprt")).unwrap();
+        let e = s.execute("component.split_all", &json!({})).unwrap_err().to_string();
+        assert!(e.contains("already there"), "{e}");
+        assert!(!dir.join("elsewhere.scprt").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
