@@ -914,6 +914,35 @@ fn dialog_layout_annotations_are_checked_at_load() {
 }
 
 #[test]
+fn list_annotations_are_checked_at_load() {
+    let with = |extra: Value| {
+        let mut sections = json!({"type":"array","items":{"type":"object","properties":{
+            "kind":{"type":"string","enum":["pivot","shaft"]},
+            "length":{"type":"number"}
+        }}});
+        for (key, value) in extra.as_object().unwrap() {
+            sections[key] = value.clone();
+        }
+        let mut value = manifest();
+        value["runtime"]["entries"] =
+            json!([{"name":"make","input_schema":{"type":"object","properties":{"sections":sections,"width":{"type":"number"}}}}]);
+        parse(&value)
+    };
+    assert!(with(json!({"x-solidcraft-item-title":"{kind} {length}","x-solidcraft-item-kind":"kind"})).is_ok());
+    let refused = |extra: Value, key: &str| matches!(with(extra), Err(HostError::InvalidManifest { field, .. }) if field.ends_with(key));
+    assert!(refused(json!({"x-solidcraft-item-title":7}), "x-solidcraft-item-title"));
+    assert!(refused(json!({"x-solidcraft-item-title":"x".repeat(201)}), "x-solidcraft-item-title"));
+    for kind in [json!("length"), json!("missing"), json!(1)] {
+        assert!(refused(json!({"x-solidcraft-item-kind":kind}), "x-solidcraft-item-kind"), "{kind}");
+    }
+    // Only on a list.
+    let mut value = manifest();
+    value["runtime"]["entries"] =
+        json!([{"name":"make","input_schema":{"type":"object","properties":{"width":{"type":"number","x-solidcraft-item-title":"{width}"}}}}]);
+    assert!(matches!(parse(&value), Err(HostError::InvalidManifest { field, .. }) if field.ends_with("x-solidcraft-item-title")));
+}
+
+#[test]
 fn host_limits_have_typed_failures() {
     let limits = HostLimits::default();
     assert!(limits.check(&Limits::default()).is_ok());

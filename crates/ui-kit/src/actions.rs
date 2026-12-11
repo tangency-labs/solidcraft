@@ -204,6 +204,12 @@ fn icon_button_presentation(
     icon_button_with_id(ui, id, rect, icon, label, ink, presentation)
 }
 
+/// [`icon_button_colored`] under the caller's id, for one of several buttons with the same icon
+/// and label (each card's bin): under a shared id the last one drawn takes every click and hover.
+pub(super) fn colored_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str, ink: Option<egui::Color32>) -> Response {
+    icon_button_with_id(ui, id, rect, icon, label, ink, IconPresentation::Normal)
+}
+
 pub(super) fn quiet_icon_button_with_id(ui: &mut Ui, id: egui::Id, rect: egui::Rect, icon: &str, label: &str) -> Response {
     icon_button_with_id(ui, id, rect, icon, label, None, IconPresentation::Quiet)
 }

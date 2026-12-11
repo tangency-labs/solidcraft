@@ -28,3 +28,10 @@ pub fn drop_index(x: f32, centres: impl IntoIterator<Item = f32>) -> usize {
     }
     count
 }
+
+/// Where a dragged item of a vertical list lands: a line across the list at `y`.
+pub fn insertion_line(painter: &egui::Painter, y: f32, left: f32, right: f32) -> egui::Rect {
+    let rect = egui::Rect::from_min_max(egui::pos2(left, y - 1.0), egui::pos2(right, y + 1.0));
+    painter.rect_filled(rect, 1, Tokens::get().accent);
+    rect
+}

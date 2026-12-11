@@ -776,6 +776,43 @@ The manifest is refused when a heading is not text or is longer than 80 characte
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
 
+### List fields
+
+An array of objects (`items` with `properties`) is a list the person edits in the dialog: a box per
+item, folded until opened, each holding that item's fields. A box's bin removes the item, its header
+drags it to another place in the list, and Move up and Move down inside an open box do the same
+from the keyboard. Add comes after the last box; a box added there opens. The plugin receives the
+items in the order the person left them.
+
+```json
+"sections": {"type": "array", "title": "Sections", "minItems": 1, "maxItems": 12,
+  "x-solidcraft-item-kind": "kind", "x-solidcraft-item-title": "{kind} {length}",
+  "items": {"type": "object", "required": ["kind"], "properties": {
+    "kind": {"type": "string", "default": "shaft", "oneOf": [
+      {"const": "shaft", "title": "Shaft"}, {"const": "pivot", "title": "Pivot"}]},
+    "length": {"type": "number", "title": "Length", "default": 1, "minimum": 0.01, "unit": "mm"},
+    "tip": {"type": "string", "title": "End", "enum": ["rounded", "flat"], "default": "rounded",
+            "x-solidcraft-visible-when": {"field": "kind", "eq": "pivot"}}
+  }},
+  "default": [{"kind": "pivot", "length": 0.5}, {"kind": "shaft"}, {"kind": "pivot", "length": 0.5}]}
+```
+
+- Each item is a form of its own: number, whole number, checkbox, dropdown and text fields, with
+  their defaults, limits, conditions and conditional defaults. A condition inside `items` names a
+  field of the same item. Picks and lists inside an item are not drawn.
+- `default` gives the items the dialog starts with; without it the list starts with `minItems` new
+  items. `minItems` and `maxItems` are the counts Run checks: the bin hides at `minItems` and Add
+  turns off at `maxItems`.
+- `x-solidcraft-item-kind` names a string choice of the items. Add is then a dropdown of its values,
+  and the new item starts as the kind chosen there, with that kind's conditional defaults.
+- `x-solidcraft-item-title` is each box's title after its number, with `{key}` replaced by that
+  field's shown value: a choice's title, a number with its unit. A hidden field shows nothing.
+  Without it, a box shows the item's kind, or only its number.
+- A problem in an item is said with the list's title and the item's number ("Sections 2: Length").
+
+The manifest is refused when `x-solidcraft-item-title` is not text of at most 200 characters or is
+not on a list, or when `x-solidcraft-item-kind` does not name a string choice of the list's items.
+
 ### Font fields
 
 Mark a string property with `"x-solidcraft-font": true` to offer installed font families in the
