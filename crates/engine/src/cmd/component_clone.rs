@@ -307,6 +307,50 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// The physical materials the source design defines come with the copied bodies that use them:
+/// this design's of that name where its values are the same, else a copy, numbered where the
+/// name is taken.
+fn bring_materials(scratch: &mut Session, source: &Document, bodies: &BTreeMap<String, String>) -> Result<()> {
+    let mut brought: BTreeMap<&str, String> = BTreeMap::new();
+    for (old, new) in bodies {
+        let Some(used) = source.materials.get(old) else { continue };
+        let Some(definition) = source.user_materials.iter().find(|m| m.name.eq_ignore_ascii_case(used)) else { continue };
+        let name = match brought.get(definition.name.as_str()) {
+            Some(name) => name.clone(),
+            None => {
+                // Short enough that a number keeps it within a material name's 128 characters.
+                let stem: String = definition.name.chars().take(120).collect();
+                let numbered = format!("{stem} (");
+                let same = scratch.doc.user_materials.iter().find(|m| {
+                    (m.name.eq_ignore_ascii_case(&definition.name) || m.name.starts_with(&numbered))
+                        && m.density == definition.density
+                        && m.appearance == definition.appearance
+                        && m.physical_card == definition.physical_card
+                });
+                let name = match same {
+                    Some(material) => material.name.clone(),
+                    None => {
+                        if scratch.doc.user_materials.len() >= solidcraft_doc::MAX_USER_MATERIALS {
+                            return Err(bad(CMD, format!("a design defines at most {} materials", solidcraft_doc::MAX_USER_MATERIALS)));
+                        }
+                        let mut material = definition.clone();
+                        if scratch.doc.material_name(&material.name).is_some() {
+                            material.name = solidcraft_doc::copy_name(&stem, |name| scratch.doc.material_name(name).is_some());
+                        }
+                        let name = material.name.clone();
+                        scratch.doc_mut().user_materials.push(material);
+                        name
+                    }
+                };
+                brought.insert(definition.name.as_str(), name.clone());
+                name
+            }
+        };
+        scratch.doc_mut().materials.insert(new.clone(), name);
+    }
+    Ok(())
+}
+
 /// An independent copy of `component` (and what it holds), from the session's own design, into
 /// `parent`.
 pub(super) fn paste(
@@ -878,6 +922,9 @@ fn build_to(
                 scratch.doc_mut().body_offsets.insert(new.clone(), *offset);
             }
         }
+    }
+    if origin.other_design {
+        bring_materials(&mut scratch, source, &bodies)?;
     }
     for (old, new) in &components {
         // A component copied into keeps its own part record and look.

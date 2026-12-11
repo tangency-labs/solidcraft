@@ -301,3 +301,38 @@ fn components_pasted_at_the_origin_keep_their_own_origins() {
     assert!(is_a.min.dist(was_a.min + shift) < 1e-6 && is_a.max.dist(was_a.max + shift) < 1e-6, "{was_a:?} vs {is_a:?}");
     assert!(is_b.min.dist(was_b.min + shift) < 1e-6 && is_b.max.dist(was_b.max + shift) < 1e-6, "{was_b:?} vs {is_b:?}");
 }
+
+/// A physical material the copied design defines comes along with the bodies made of it, so
+/// they weigh what they did. A different material of that name here stays as it is.
+#[test]
+fn a_material_the_source_design_defines_comes_along() {
+    let mut source = design("Bracket");
+    let (part, at) = created(&mut source, "Part");
+    run(&mut source, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Cube"}));
+    run(&mut source, "material.create", json!({"name": "Alloy", "density_g_cm3": 20.0}));
+    run(&mut source, "material.assign", json!({"bodies": ["Cube"], "material": "Alloy"}));
+    run(&mut source, "component.activate", json!({"component": 0}));
+    let mass = |s: &mut Session, name: &str| {
+        let id = s.doc.components.iter().find(|c| c.name == name).unwrap().id;
+        run(s, "component.properties", json!({"component": id}))["total"]["mass_g"].as_f64().unwrap()
+    };
+    assert!((mass(&mut source, "Part") - 20.0).abs() < 1e-6, "{part}");
+
+    let mut s = design("Frame");
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert!((mass(&mut s, "Part") - 20.0).abs() < 1e-6);
+    // Pasted again, it is the same material, not a second one of the same values.
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.user_materials.len(), 1);
+
+    let mut s = design("Other");
+    run(&mut s, "material.create", json!({"name": "Alloy", "density_g_cm3": 2.0}));
+    s.foreign_copy = copied(&source, vec![at]);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert!((mass(&mut s, "Part") - 20.0).abs() < 1e-6);
+    assert_eq!(s.doc.materials["Cube"], "Alloy (2)");
+    assert_eq!(s.doc.user_materials[0].density, 2.0);
+    run(&mut s, "component.paste_from_design", json!({}));
+    assert_eq!(s.doc.user_materials.len(), 2);
+}
