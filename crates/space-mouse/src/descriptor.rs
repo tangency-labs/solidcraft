@@ -231,10 +231,12 @@ impl Descriptor {
         let mut controller: Option<u32> = None;
         // The next free input bit of each report id.
         let mut offsets: Vec<(u8, u32)> = Vec::new();
-        // Local items belong to the next main item only.
-        let mut usages: Vec<u32> = Vec::new();
+        // Local items belong to the next main item only. Usages are kept as declared, each a
+        // Usage or a Usage Minimum and Maximum, and take their page when that main item comes.
+        let mut declared: Vec<(Item, Item)> = Vec::new();
         let mut usage_min = None;
         for item in items(descriptor) {
+            let usages = if item.kind == 0 { main_item_usages(globals.page, &declared) } else { Vec::new() };
             match (item.kind, item.tag) {
                 // Global: usage page, logical extent, report size, id and count, push, pop.
                 (1, 0) => globals.page = item.value,
@@ -253,13 +255,11 @@ impl Descriptor {
                     }
                 }
                 // Local: usage, usage minimum, usage maximum.
-                (2, 0) => usages.push(full_usage(globals.page, item)),
-                (2, 1) => usage_min = Some(full_usage(globals.page, item)),
+                (2, 0) => declared.push((item, item)),
+                (2, 1) => usage_min = Some(item),
                 (2, 2) => {
                     if let Some(min) = usage_min.take() {
-                        let max = full_usage(globals.page, item);
-                        let count = max.saturating_sub(min).min(MAX_USAGES_PER_ITEM - 1);
-                        usages.extend((0..=count).map(|offset| min.saturating_add(offset)));
+                        declared.push((min, item));
                     }
                 }
                 // Main: input, collection, end collection.
@@ -297,7 +297,7 @@ impl Descriptor {
                 _ => {}
             }
             if item.kind == 0 {
-                usages.clear();
+                declared.clear();
                 usage_min = None;
             }
         }
@@ -364,6 +364,20 @@ impl Descriptor {
 /// Usage items of up to two bytes name a usage on the current page, four bytes carry the page.
 fn full_usage(page: u32, item: Item) -> u32 {
     if item.size == 4 { item.value } else { (page << 16) | item.value }
+}
+
+/// The usages a main item takes, from its usages and usage ranges as declared. A usage of up to
+/// two bytes takes the usage page in force at the main item, not the one in force where the usage
+/// was declared: "When the parser encounters a main item it concatenates the last declared Usage
+/// Page with a Usage to form a complete usage value" (HID 1.11, 6.2.2.8).
+fn main_item_usages(page: u32, declared: &[(Item, Item)]) -> Vec<u32> {
+    let mut usages = Vec::new();
+    for &(min, max) in declared {
+        let (min, max) = (full_usage(page, min), full_usage(page, max));
+        let count = max.saturating_sub(min).min(MAX_USAGES_PER_ITEM - 1);
+        usages.extend((0..=count).map(|offset| min.saturating_add(offset)));
+    }
+    usages
 }
 
 #[cfg(test)]
@@ -556,6 +570,29 @@ mod tests {
             0x81, 0x02, // input: data, variable, absolute
         ]));
         assert_eq!(layout.axes[0], field(1, 0, 16, (-350, 350), false));
+    }
+
+    #[test]
+    fn a_usage_takes_the_usage_page_in_force_at_its_main_item() {
+        // HID 1.11, 6.2.2.8: the parser joins the last declared Usage Page to a usage when it
+        // reaches the main item, so a Usage Page between the usages and their main item applies.
+        let bytes = [
+            &[0x09, 0x08, 0x05, 0x01, 0xA1, 0x01][..], // usage multi-axis controller, then its page, collection
+            &[0x85, 0x01, 0x05, 0x09],                 // report id 1, usage page: button
+            &[0x09, 0x30, 0x09, 0x31, 0x05, 0x01],     // usages 0x30 and 0x31, then usage page: generic desktop
+            &[0x16, 0xA2, 0xFE, 0x26, 0x5E, 0x01, 0x75, 0x10, 0x95, 0x02, 0x81, 0x02], // 2 x 16 bit: X and Y
+            &[0x19, 0x01, 0x29, 0x02, 0x05, 0x09],     // usages 1 to 2, then usage page: button
+            &[0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x03], // buttons 1 and 2, padding
+            &[0xC0],
+        ]
+        .concat();
+        assert!(Descriptor::parse(&bytes).is_multi_axis_controller());
+        let layout = layout(&bytes);
+        assert_eq!(layout.axes[0], field(1, 0, 16, (-350, 350), false));
+        assert_eq!(layout.axes[1], field(1, 16, 16, (-350, 350), false));
+        assert_eq!(layout.buttons[0], field(1, 32, 1, (0, 1), false));
+        assert_eq!(layout.buttons[1], field(1, 33, 1, (0, 1), false));
+        assert_eq!(layout.decode(&[1, 100, 0, 200, 0, 0b10]), Some(Report { axes: axes(&[(0, 100), (1, 200)]), buttons: Some(0b10) }));
     }
 
     #[test]

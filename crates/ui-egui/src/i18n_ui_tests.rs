@@ -216,7 +216,7 @@ fn home_page_renders_in_the_active_language() {
         ),
         (
             "ja",
-            ["新しいデザイン", "開く…", "キーボードショートカット", "設定", "最近使用した項目", "サンプル", "サンプル プレート"],
+            ["新しいデザイン", "開く…", "キーボードショートカット", "環境設定", "最近使用した項目", "サンプル", "サンプル プレート"],
             "見つかりません\n2 時間前",
         ),
         ("zh", ["新建设计", "打开…", "键盘快捷键", "设置", "最近使用", "示例", "示例板"], "文件不存在\n2 小时前"),
@@ -359,6 +359,39 @@ fn tab_menu_close_is_not_the_close_clearance_fit() {
     assert!(h.widget(&fit).is_none(), "{fit:?} is the clearance fit, not the button");
 }
 
+/// The Jog dialog's "Measure" row (how the offset is measured) has its own id, read by id
+/// only, so its translation ("measurement reference") is not what the Measure command and
+/// its menu entries show (#28027). The same holds for the model dimension's "Measure" row
+/// ("what is measured").
+#[test]
+fn the_measure_command_is_not_labelled_as_the_jogs_measure_row() {
+    // The harness installs the catalogs.
+    let _h = Harness::new();
+    for language in ["ja", "zh", "ar", "he", "vi"] {
+        let locale = solidcraft_ui_text::Locale::for_language(language);
+        let jog = locale.text("ui.sheet_jog.measure");
+        assert_ne!(jog, "ui.sheet_jog.measure", "{language}: the Jog row is translated");
+        assert_ne!(jog, "Measure", "{language}: the Jog row is translated");
+        for shown in [locale.label("Measure"), locale.command("inspect.measure", "Measure")] {
+            assert_eq!(shown, locale.text("ui.measure"), "{language}: Measure reads as the Measure tool");
+            assert_ne!(shown, jog, "{language}");
+        }
+    }
+    assert_eq!(solidcraft_ui_text::Locale::for_language("en").label("ui.sheet_jog.measure"), "Measure");
+    // The row's id by language: its own where the language has a text for it (and in English);
+    // a language without one keeps its word for Measure instead of the English one.
+    for (language, id) in [("en", "ui.sheet_jog.measure"), ("ja", "ui.sheet_jog.measure"), ("de", "ui.measure"), ("fr", "ui.measure")] {
+        let _language = solidcraft_ui_text::scope(language);
+        assert_eq!(crate::dialogs_sheet::jog_measure_label(), id, "{language}");
+        assert_ne!(solidcraft_ui_text::tr_label(id), id, "{language}");
+    }
+    let _german = solidcraft_ui_text::scope("de");
+    assert_ne!(solidcraft_ui_text::tr_label(crate::dialogs_sheet::jog_measure_label()), "Measure", "German has its own word");
+    // Japanese words the three differently; the command must not take the model dimension's.
+    let ja = solidcraft_ui_text::Locale::for_language("ja");
+    assert_ne!(ja.label("Measure"), ja.text("ui.model_gdt.measure"));
+}
+
 /// The continuity legend's Gap (an opening between faces) and the sheet-metal hem's gap are
 /// different words in some languages, so each has its own message.
 #[test]
@@ -372,7 +405,8 @@ fn continuity_gap_and_sheet_metal_gap_are_separate_messages() {
 }
 
 /// The reference labels of the cataloguing fix: a label passed as text (`Cylindrical face`) and an
-/// id (`thread.iso_metric`).
+/// id (`thread.series.iso_metric_coarse`, the Series row's choice, which took the place of the
+/// form's `thread.iso_metric`).
 #[test]
 fn newly_catalogued_dialog_labels_show_in_german() {
     let mut h = Harness::new();
@@ -381,8 +415,8 @@ fn newly_catalogued_dialog_labels_show_in_german() {
     h.call("ui.start", json!({"command":"solid.thread"}));
     h.frames(3);
     assert!(h.widget("Zylindrische Fläche").is_some(), "the Cylindrical face row must be translated");
-    assert!(h.widget("ISO metrisch").is_some(), "the thread.iso_metric label must be translated");
-    assert!(h.widget("ISO metric").is_none(), "the label must not fall back to English");
+    assert!(h.widget("ISO metrisch, Regelgewinde (M)").is_some(), "the thread.series.iso_metric_coarse label must be translated");
+    assert!(h.widget("ISO metric coarse (M)").is_none(), "the label must not fall back to English");
 }
 
 /// The kit's widgets in SolidCraft's languages: they translate labels once, show options in the

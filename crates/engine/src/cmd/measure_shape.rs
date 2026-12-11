@@ -3,8 +3,9 @@
 //! sketch's own geometry. Round items report their diameter and radius, and a pair with a
 //! round item measures from its centre or axis, with the closest and farthest distances too.
 
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_geom::UnitVec3;
 use solidcraft_geom::prelude::*;
 
@@ -113,7 +114,7 @@ pub(crate) fn coverage(center: Vec3, axis: UnitVec3, pts: &[Vec3]) -> f64 {
         .filter_map(|p| {
             let d = *p - center;
             let r = d - axis * d.dot(axis);
-            (r.len() > 1e-12).then(|| r.dot(y).atan2(r.dot(x)))
+            (r.len() > 1e-12).then(|| r.dot(y).det_atan2(r.dot(x)))
         })
         .collect();
     if angles.len() < 2 {
@@ -214,8 +215,8 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                     let gap = (loa.max(b0) - hia.min(b1)).max(0.0);
                     let reach = (hia - b0).abs().max((b1 - loa).abs());
                     let (near, far) = rims(d, ra, rb);
-                    min = Some(near.hypot(gap));
-                    max = Some(far.hypot(reach));
+                    min = Some(near.det_hypot(gap));
+                    max = Some(far.det_hypot(reach));
                 }
             }
             Centre { distance: from.dist(to), from, to, min, max }
@@ -245,7 +246,7 @@ fn from_round(a: &Shape, b: &Shape) -> Option<Centre> {
                 let offset = to - ca;
                 let height = offset.dot(na);
                 let radial = (offset - na * height).len();
-                let min = (full_a && across && radial >= ra).then(|| (radial - ra).hypot(height));
+                let min = (full_a && across && radial >= ra).then(|| (radial - ra).det_hypot(height));
                 Centre { distance: ca.dist(to), from: ca, to, min, max: None }
             } else {
                 let (p, q) = line_line(ca, na, la, dir);
@@ -316,9 +317,9 @@ impl Slot {
 /// sides. `arcs` are (centre, radius, swept angle) with pieces of one end already merged,
 /// `lines` the straight pieces (2D, in the sketch plane).
 pub(crate) fn slot_outline(
-    arcs: &[(solidcore_record::Vec2, f64, f64)],
-    lines: &[(solidcore_record::Vec2, solidcore_record::Vec2)],
-) -> Option<(solidcore_record::Vec2, solidcore_record::Vec2, f64)> {
+    arcs: &[(cad_values::Vec2, f64, f64)],
+    lines: &[(cad_values::Vec2, cad_values::Vec2)],
+) -> Option<(cad_values::Vec2, cad_values::Vec2, f64)> {
     let [(c1, r1, s1), (c2, r2, s2)] = arcs else { return None };
     let tol = 1e-6 * (1.0 + r1.abs() + c1.dist(*c2));
     if (r1 - r2).abs() > tol || (s1.abs() - PI).abs() > 1e-4 || (s2.abs() - PI).abs() > 1e-4 || c1.dist(*c2) <= tol || lines.is_empty() {
@@ -326,7 +327,7 @@ pub(crate) fn slot_outline(
     }
     let along = (*c2 - *c1).normalized()?;
     // Every straight piece runs along the slot, `r` to one side of the centre line.
-    let side = |p: solidcore_record::Vec2| (p - *c1).cross(along);
+    let side = |p: cad_values::Vec2| (p - *c1).cross(along);
     let ok = lines.iter().all(|(a, b)| {
         let d = *b - *a;
         d.cross(along).abs() <= tol * (1.0 + d.len()) && (side(*a).abs() - r1).abs() <= tol && (side(*b).abs() - r1).abs() <= tol
@@ -387,7 +388,8 @@ pub(crate) fn slot_from_faces(picked: &Shape, picked_pts: &[Vec3], faces: &[(sol
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec2;
+    use cad_geom::det::DetMath;
+    use cad_values::Vec2;
 
     fn circle(c: Vec3, r: f64) -> Shape {
         Shape::Round { center: c, axis: UnitVec3::Z, radius: r, angle: TAU, planar: true, lo: 0.0, hi: 0.0 }
@@ -407,8 +409,8 @@ mod tests {
         let c = centre(&circle(a, 4.0), &circle(b, 4.0)).unwrap();
         assert_eq!((c.from, c.to), (a, b));
         assert!((c.distance - 2001_f64.sqrt()).abs() < 1e-12);
-        assert!((c.min.unwrap() - (1517_f64.sqrt() - 8.0).hypot(22.0)).abs() < 1e-12);
-        assert!((c.max.unwrap() - (1517_f64.sqrt() + 8.0).hypot(22.0)).abs() < 1e-12);
+        assert!((c.min.unwrap() - (1517_f64.sqrt() - 8.0).det_hypot(22.0)).abs() < 1e-12);
+        assert!((c.max.unwrap() - (1517_f64.sqrt() + 8.0).det_hypot(22.0)).abs() < 1e-12);
         let swapped = centre(&circle(b, 4.0), &circle(a, 4.0)).unwrap();
         assert_eq!((swapped.from, swapped.to, swapped.distance), (b, a, c.distance));
     }
@@ -476,9 +478,9 @@ mod tests {
             let round = Shape::Round { center: Vec3::new(34.0, 25.0, 20.0), axis: UnitVec3::Z, radius: 12.0, angle, planar: true, lo: 0.0, hi: 0.0 };
             let c = centre(&round, &edge).unwrap();
             assert_eq!((c.from, c.to), (Vec3::new(34.0, 25.0, 20.0), Vec3::new(34.0, 0.0, 6.0)));
-            assert!((c.distance - 25_f64.hypot(14.0)).abs() < 1e-12);
+            assert!((c.distance - 25_f64.det_hypot(14.0)).abs() < 1e-12);
             if angle == TAU {
-                assert!((c.min.unwrap() - 13_f64.hypot(14.0)).abs() < 1e-12);
+                assert!((c.min.unwrap() - 13_f64.det_hypot(14.0)).abs() < 1e-12);
             } else {
                 assert!(c.min.is_none());
             }
@@ -514,7 +516,7 @@ mod tests {
     #[test]
     fn coverage_of_a_half_and_a_whole_ring() {
         let ring = |n: usize, span: f64| -> Vec<Vec3> {
-            (0..=n).map(|i| Vec3::new((span * i as f64 / n as f64).cos(), (span * i as f64 / n as f64).sin(), 0.0)).collect()
+            (0..=n).map(|i| Vec3::new((span * i as f64 / n as f64).det_cos(), (span * i as f64 / n as f64).det_sin(), 0.0)).collect()
         };
         assert!((coverage(Vec3::ZERO, UnitVec3::Z, &ring(32, PI)) - PI).abs() < 1e-9);
         assert_eq!(coverage(Vec3::ZERO, UnitVec3::Z, &ring(32, TAU)), TAU);

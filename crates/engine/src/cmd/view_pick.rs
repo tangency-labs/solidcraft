@@ -4,8 +4,8 @@
 //! (its pixels need its camera and pick index) and never reaches this command.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 
 use super::CommandSpec;
 use crate::params::{bad, string_list};
@@ -28,7 +28,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("view.pick", "Pick by R
         "rays: [{origin: [x,y,z], dir: [x,y,z]}] (at most 1024); all?: bool (every body and point cloud each ray meets, nearest first); \
          bodies?: [names] (only these of the shown bodies; default every shown body; a name that is no body is refused; [] meets no body; the running app takes it too); \
          clouds?: bool (pick visible point-cloud points too; default: only when cloud_radius or point_px is given), \
-         cloud_radius?: mm (default 1.0, 0 disables point-cloud picks on rays) → frame: \"rays\", \
+         cloud_radius?: mm (default 1.0, 0 disables point-cloud picks on rays), \
+         sketch?: id (each point-cloud hit also gets sketch_point [x, y], where it projects straight onto that sketch's plane, and off_plane mm) → frame: \"rays\", \
          hits: one per ray, null where it meets nothing, else for a body {pixel (the ray, echoed as the app echoes it), body, face, point, normal, depth} with edge or vertex (record index) where \
          the ray passes through one and occurrence, occurrence_name, component for a placed part's body, or for a point cloud {pixel, body: null, face: null, cloud, cloud_name, point_index, point, depth, distance_mm}; warnings?: [string] (bodies skipped when ray casting fails on them; without all, a body behind a ray's nearest hit is not tried, so its failure does not warn); decided on exact geometry, the same \
          answer headless as with the app. pixels, frame, width, height, edges, edge_px, point_px, include_ghosted: answered only by the running app",
@@ -70,6 +71,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let st = s.world_state()?;
+    let sketch_plane = crate::point_cloud_pick::requested_sketch_plane(&st, p).map_err(|e| bad(ID, e))?;
     // `bodies`: only these of the shown bodies, as `inspect.clearance` names them (a name or a
     // list of names; one that is no body is refused). Absent or `null`: every shown body; an
     // empty list names none, so the rays meet no body.
@@ -152,7 +154,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 let shown_from = if s.section.is_empty() {
                     Some(h.depth)
                 } else {
-                    match kept_material_from(&b.body, o, d, h.depth, &s.section) {
+                    match kept_material_from(&b.body, o, d, h.depth, &s.section_cuts()) {
                         Ok(t) => t,
                         Err(e) => {
                             if warned.insert(b.name.as_str()) {
@@ -174,10 +176,10 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         // The nearest cloud point no kept body stands in front of.
         let mut front_cloud: Option<(f64, Value)> = None;
         for (c, index) in clouds.iter().zip(&cloud_indexes) {
-            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section) else {
+            let Some(h) = crate::point_cloud_pick::pick_cloud_ray(c, index.as_ref(), o, d, cloud_radius, 0.0, max_depth, &s.section_cuts()) else {
                 continue;
             };
-            let j = json!({
+            let mut j = json!({
                 "pixel": raw,
                 "body": null,
                 "face": null,
@@ -188,6 +190,7 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
                 "depth": h.depth,
                 "distance_mm": h.ray_dist,
             });
+            crate::point_cloud_pick::add_sketch_projection(&mut j, h.point, sketch_plane.as_ref());
             if !all {
                 // A body at the same depth keeps the pick, as before clouds could be picked.
                 if cover.is_none_or(|c| h.depth < c) && front_cloud.as_ref().is_none_or(|(t, _)| h.depth < *t) {
@@ -324,7 +327,7 @@ fn component_names(s: &Session) -> BTreeMap<String, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use serde_json::{Value, json};
 
     use crate::Session;
@@ -410,7 +413,7 @@ mod tests {
     /// occlusion, `cloud_radius`, and `all` (#8933).
     #[test]
     fn a_ray_picks_visible_point_cloud_points_and_respects_filters_sections_and_occlusion() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Filter, Floats, Keep, On, PointCloud, Points};
         let mut s = Session::default();
         // Cloud with origin (100, 0, 0) and a +90° rotation about Z + translation (0, 10, 0):
@@ -561,7 +564,7 @@ mod tests {
     /// the near edge of the pick cylinder; integer label `Values` filters are respected too.
     #[test]
     fn slanted_front_surface_beats_back_wall_and_label_value_filters_hide_points() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_doc::point_cloud::{ColorBy, Colors, Column, Complex, Filter, Floats, Keep, Names, On, PointCloud, Points};
         let mut s = Session::default();
         // Slanted front surface z = 20 + x (45° slope):
@@ -612,16 +615,16 @@ mod tests {
 
     /// Build a body at `[0..10, 0..10, 15..25]` whose portable B-rep record is structurally valid
     /// but refused by `solidcore-ops`, so `Body::fire_ray` surfaces that conversion refusal.
-    fn body_without_solidcore_form() -> solidcraft_kernel::Body {
-        use solidcore_record::Vec3;
+    pub(crate) fn body_without_solidcore_form() -> solidcraft_kernel::Body {
+        use cad_values::Vec3;
 
         let base = solidcraft_kernel::box_solid(Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 10.0, 25.0)).unwrap();
         let bytes = solidcraft_kernel::encode_native_body(&base).unwrap();
-        let mut saved = solidcore_record::native::decode(&bytes).unwrap();
+        let mut saved = solidcraft_kernel::api::record::native::decode(&bytes).unwrap();
         // Edge tolerances up to 1000 mm pass portable record validation, while solidcore-ops
         // caps edge tolerance at 1.0 mm, leaving this body without a solidcore form.
         saved.solid.edges[0].tolerance = 2.0;
-        let edited = solidcore_record::native::encode(&saved).unwrap();
+        let edited = solidcraft_kernel::api::record::native::encode(&saved).unwrap();
         let body = solidcraft_kernel::decode_native_body(&edited).unwrap();
         let err = body.fire_ray(Vec3::new(5.0, 5.0, 45.0), Vec3::new(0.0, 0.0, -1.0)).unwrap_err().to_string();
         assert!(err.contains("edge tolerance over the kernel's limit"), "expected solidcore conversion refusal, got: {err}");

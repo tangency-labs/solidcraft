@@ -32,7 +32,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::check::whole;
-use super::render_jobs::JobState;
+use super::render_jobs::{Job, JobState};
 
 /// The keys only the GPU form takes. The runtime form refuses them.
 pub(crate) const GPU_ONLY: &[&str] = &[
@@ -41,6 +41,7 @@ pub(crate) const GPU_ONLY: &[&str] = &[
     "caustics",
     "denoise_diagnostics",
     "denoise_settings",
+    "experimental_executor",
     "finishing",
     "lens",
     "lighting",
@@ -83,7 +84,11 @@ fn read(params: &Value) -> Result<(), String> {
     if let Some(message) = crate::cmd::render_saved_job_refusal(params) {
         return Err(message);
     }
-    let progressive = params.get("progressive").and_then(Value::as_bool) == Some(true);
+    // A named saved job's kind is known only at execution. Inline jobs are
+    // checked above. Lowering still rejects any non-GPU or absent saved job.
+    let saved_selector = params.get("experimental_executor").and_then(Value::as_str) == Some("wavefront_v2")
+        && (params.get("setup").is_some_and(|v| !v.is_null()) || params.get("settings").and_then(|v| v.get("job")).is_some_and(|v| !v.is_null()));
+    let progressive = saved_selector || params.get("progressive").and_then(Value::as_bool) == Some(true);
     if let Some(message) = crate::cmd::render_form_refusal(params, progressive) {
         return Err(message.into());
     }
@@ -168,6 +173,11 @@ impl JsonSchema for RenderRequest {
             json!({"description": "`true`: the GPU form, rendered progressively by the GPU path tracer; the keys \
             marked GPU apply. `false` or left out: the runtime form, for the raster executor or, with `integrator: raytrace`, \
             the CPU ray tracer. Default: false.", "type": "boolean", "default": false}),
+        );
+        put(
+            "experimental_executor",
+            json!({"description": "Explicitly select the experimental Wavefront V2 image executor for a progressive request or saved gpu_path job. Saved options are authoritative. Never saved; no fallback.",
+            "type": ["string", "null"], "enum": ["wavefront_v2", null]}),
         );
         put(
             "integrator",
@@ -356,6 +366,9 @@ impl JsonSchema for RenderRequest {
 pub struct RenderStarted {
     #[serde(flatten)]
     pub state: JobState,
+    /// Jobs cancelled by this start's replacement request. Omitted if none were replaced.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaced: Vec<Job>,
     /// For a runtime request: the setup's controls the raster image executor leaves out
     /// (`exposure_ev`, `environment_rotation`, `environment_intensity`, those not at their neutral
     /// value), as in Check Render Request. Left out for a GPU request.
@@ -377,9 +390,9 @@ pub enum RenderChecked {
 pub struct RuntimeChecked {
     #[serde(flatten)]
     pub checked: Checked,
-    /// Advisory messages about the captured scene and lighting.
+    /// Advisory messages about the captured scene, lighting and estimated CPU work.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<&'static str>,
+    pub warnings: Vec<String>,
     /// The setup's controls the raster image executor leaves out: `exposure_ev`,
     /// `environment_rotation` and `environment_intensity`, those not at their neutral value. Empty
     /// for CPU ray tracing, which refuses them.

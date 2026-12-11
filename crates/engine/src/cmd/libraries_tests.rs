@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_io::catalog::{Definition, Entry, FORMAT, LibraryLook, LibraryMaterial, Provenance};
 use std::sync::{
@@ -88,7 +89,7 @@ fn catalog_world_instance_targets_map_once_and_invalid_targets_are_atomic() {
     assert_eq!(s.doc.appearances.bodies[&source], look.to_look());
     let face = &s.doc.appearances.faces[0];
     assert_eq!(face.body, source);
-    assert!(face.point.dist(solidcore_record::Vec3::new(1., 1., 2.)) < 1e-9);
+    assert!(face.point.dist(cad_values::Vec3::new(1., 1., 2.)) < 1e-9);
     assert_eq!(face.look, look.to_look());
     assert_eq!(s.undo.len(), history.0 + 1);
     let world = s.world_state().unwrap();
@@ -406,6 +407,22 @@ fn explicit_v1_export_refuses_richer_data_before_overwriting_and_scalar_v1_still
     assert_eq!(history, (s.undo.len(), s.redo.len(), s.revision));
 }
 
+/// An appearance applied to a component replies as Assign Appearance does, with the component by
+/// id, and the reply matches the published output schema.
+#[test]
+fn an_appearance_applied_to_a_component_replies_as_its_schema_says() {
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    let file = File::new();
+    let c = catalog();
+    file.write(&c);
+    let reply = apply_entry(&mut s, &file, &c.entries[0], json!({"components":["Part"]})).unwrap();
+    assert_eq!(reply["result"]["components"], json!([component]), "{reply}");
+    let output = crate::find_command("library.apply").and_then(|spec| spec.output).unwrap();
+    let schema = crate::schema::published_output_schema("library.apply", output);
+    assert!(crate::schema::tests::conforms(&schema, &schema, &reply), "{reply} doesn't match {schema}");
+}
+
 #[test]
 fn catalog_labels_matching_starter_ids_are_inert_and_scalar_copies_clear_pbr_on_all_targets() {
     for format in [solidcraft_io::catalog::V1_FORMAT, FORMAT] {
@@ -469,4 +486,47 @@ fn physical_catalog_import_respects_design_cap_and_builtin_names_without_partial
     assert!(s.execute("library.apply", &json!({"path":file.0,"entry":entry.id,"revision":entry.revision,"name":"Steel"})).is_err());
     assert_eq!(s.doc, before);
     assert_eq!((s.undo.len(), s.redo.len(), s.revision), history);
+}
+
+/// `appearance.assign` finds a look of the kept local library by its name or entry ID, as the
+/// built-in library's (#23643); a name two of its looks share is refused, not guessed.
+#[test]
+fn assign_finds_a_kept_library_look_by_name_and_refuses_a_shared_name() {
+    let look = |name: &str, color| Definition::Appearance(LibraryLook { name: name.into(), color, opacity: 1.0, pbr: None });
+    let mut c = catalog();
+    for (name, color) in [("PETG Orange", [240, 120, 20]), ("Twin", [10, 20, 30]), ("Twin", [30, 20, 10])] {
+        c.entries.push(Entry::new("user.test", look(name, color), Provenance::default()).unwrap());
+    }
+    let file = File::new();
+    file.write(&c);
+    let mut s = session();
+    let body = "Body1";
+    let assign = |s: &mut Session, appearance: &str| s.execute("appearance.assign", &json!({"bodies":[body],"appearance":appearance}));
+
+    // Without a kept library the name is unknown, as before.
+    let unknown = assign(&mut s, "PETG Orange").unwrap_err().to_string();
+    assert!(unknown.contains("no appearance `PETG Orange` in the library"), "{unknown}");
+
+    s.appearance_library = Some(file.0.clone());
+    let reply = assign(&mut s, "PETG Orange").unwrap();
+    assert_eq!(reply["appearance"]["name"], "PETG Orange", "{reply}");
+    assert_eq!(reply["appearance"]["color"], "#f07814", "{reply}");
+    let oak = c.entries.iter().find(|e| e.definition.name() == "Warm oak colour").unwrap();
+    let reply = assign(&mut s, &oak.id).unwrap();
+    assert_eq!(reply["appearance"]["name"], "Warm oak colour", "an entry ID selects its look: {reply}");
+    // A material's name is not a look.
+    assert!(assign(&mut s, "Timber density").is_err());
+
+    let before = s.doc.clone();
+    let shared = assign(&mut s, "Twin").unwrap_err().to_string();
+    let twins: Vec<_> = c.entries.iter().filter(|e| e.definition.name() == "Twin").map(|e| e.id.clone()).collect();
+    assert!(shared.contains("2 looks") && twins.iter().all(|id| shared.contains(id.as_str())), "{shared}");
+    assert!(Arc::ptr_eq(&before, &s.doc), "a refused name changes nothing");
+    let twin = assign(&mut s, &twins[1]).unwrap();
+    assert_eq!(twin["appearance"]["color"], "#1e140a", "one of the twins by its entry ID: {twin}");
+
+    // A kept library that no longer reads says so.
+    s.appearance_library = Some(format!("{}.missing", file.0));
+    let gone = assign(&mut s, "PETG Orange").unwrap_err().to_string();
+    assert!(gone.contains("could not be read"), "{gone}");
 }

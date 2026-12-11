@@ -1,8 +1,10 @@
 //! `joint.reach`: inverse kinematics against closed-form answers (planar arms), the nearest pose
 //! out of reach, limits, and a four-bar reached through its rocker.
 
-use serde_json::{Value, json};
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
+use serde_json::Value;
+use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 
 use super::tests::{cube_ring, four_bar, meet, occ, part, pin, place, run};
@@ -55,8 +57,8 @@ fn got(r: &Value) -> Vec3 {
 /// shoulder and elbow angles in degrees.
 fn two_link(x: f64, y: f64, l1: f64, l2: f64) -> (f64, f64) {
     let c2 = (x * x + y * y - l1 * l1 - l2 * l2) / (2.0 * l1 * l2);
-    let t2 = c2.acos();
-    let t1 = y.atan2(x) - (l2 * t2.sin()).atan2(l1 + l2 * t2.cos());
+    let t2 = c2.det_acos();
+    let t1 = y.det_atan2(x) - (l2 * t2.det_sin()).det_atan2(l1 + l2 * t2.det_cos());
     (t1.to_degrees(), t2.to_degrees())
 }
 
@@ -189,7 +191,7 @@ fn a_hinge_follows_a_pointer_far_from_its_axis_frame_by_frame() {
     let at = |degrees: f64| Reach {
         occurrence: upper,
         point: Vec3::new(20.0, 0.0, 0.0),
-        to: Vec3::new(60.0 * degrees.to_radians().cos(), 60.0 * degrees.to_radians().sin(), 0.0),
+        to: Vec3::new(60.0 * degrees.to_radians().det_cos(), 60.0 * degrees.to_radians().det_sin(), 0.0),
         axis: None,
         joints: None,
         path: Vec::new(),
@@ -289,13 +291,13 @@ fn a_limited_elbow_stops_the_reach_and_says_so() {
     assert_eq!(r["reached"], false, "{r}");
     assert_eq!(r["stopped_by_limit"], json!([{"joint": "Elbow", "value": "angle", "limit": "max"}]), "{r}");
     assert!((value(&mut s, "Elbow") - 30.0).abs() < 1e-9, "{r}");
-    let span = (60f64.powi(2) + 40f64.powi(2) + 2.0 * 60.0 * 40.0 * 30f64.to_radians().cos()).sqrt();
+    let span = (60f64.det_powi(2) + 40f64.det_powi(2) + 2.0 * 60.0 * 40.0 * 30f64.to_radians().det_cos()).sqrt();
     let d = 50.0 * 2f64.sqrt();
     assert!(r["error_mm"].as_f64().is_some_and(|e| (e - (span - d)).abs() < 1e-4), "{r}");
     // Only the shoulder moves when only it is given: the tip swings on its circle.
     let mut s = arm(false, 30.0);
     let r = reach(&mut s, "Fore", tip, json!({"point": [0, 100, 0], "joints": ["Shoulder"]}));
-    let span = (60f64.powi(2) + 40f64.powi(2) + 2.0 * 60.0 * 40.0 * 30f64.to_radians().cos()).sqrt();
+    let span = (60f64.det_powi(2) + 40f64.det_powi(2) + 2.0 * 60.0 * 40.0 * 30f64.to_radians().det_cos()).sqrt();
     assert!(r["error_mm"].as_f64().is_some_and(|e| (e - (100.0 - span)).abs() < 1e-4), "{r}");
     assert!((value(&mut s, "Elbow") - 30.0).abs() < 1e-12, "{r}");
 }
@@ -335,7 +337,7 @@ fn a_linked_joint_follows_the_reach() {
     let mut s = arm(false, 0.0);
     run(&mut s, "joint.motion_link", json!({"a": "Shoulder", "b": "Elbow", "ratio": -1}));
     let th = 40f64.to_radians();
-    let to = json!([40.0 + 60.0 * th.cos(), 60.0 * th.sin(), 0.0]);
+    let to = json!([40.0 + 60.0 * th.det_cos(), 60.0 * th.det_sin(), 0.0]);
     let r = reach(&mut s, "Fore", tip, json!({"point": to}));
     assert_eq!(r["reached"], true, "{r}");
     assert!((value(&mut s, "Shoulder") - 40.0).abs() < 1e-6 && (value(&mut s, "Elbow") + 40.0).abs() < 1e-6, "{r}");
@@ -469,11 +471,64 @@ fn a_ball_joint_at_rest_tilts_every_way() {
     pin(&mut s, "ball", "Ball", "Socket", "Stick", Vec3::ZERO, Vec3::Z);
     run(&mut s, "joint.limits", json!({"joint": "Ball", "index": 1, "min": -10, "max": 10}));
     let a = 30f64.to_radians();
-    let r = reach(&mut s, "Stick", tip, json!({"point": [21.0 * a.sin(), 0.0, 21.0 * a.cos()]}));
+    let r = reach(&mut s, "Stick", tip, json!({"point": [21.0 * a.det_sin(), 0.0, 21.0 * a.det_cos()]}));
     assert_eq!(r["reached"], false, "{r}");
     let at = place(&s, "Stick", tip);
-    assert!((at.z / 21.0).acos().to_degrees() - 10.0 < 1e-6 && at.x > 0.0 && at.y.abs() < 1e-6, "{at:?} {r}");
+    assert!((at.z / 21.0).det_acos().to_degrees() - 10.0 < 1e-6 && at.x > 0.0 && at.y.abs() < 1e-6, "{at:?} {r}");
     assert_eq!(r["stopped_by_limit"][0]["joint"], "Ball", "{r}");
+}
+
+/// #25705: a ball joint dragged along its pitch cone limit must not creep with the pointer still,
+/// must keep solver damping modest, must land where a full reach agrees on release, and must leave
+/// the cone cleanly when the pointer pulls back inside.
+#[test]
+fn a_ball_held_on_its_cone_follows_the_pointer_and_stops_with_it() {
+    use solidcraft_doc::joints::{FrameCarry, Reach, reach as full};
+
+    let mut s = Session::default();
+    part(&mut s, "Socket", [-1.0, -1.0, -3.0]);
+    part(&mut s, "Stick", [-1.0, -1.0, 20.0]);
+    let socket = occ(&s, "Socket");
+    run(&mut s, "occurrence.ground", json!({"occurrence": socket, "grounded": true}));
+    pin(&mut s, "ball", "Ball", "Socket", "Stick", Vec3::ZERO, Vec3::Z);
+    run(&mut s, "joint.limits", json!({"joint": "Ball", "index": 1, "min": -28, "max": 28}));
+    let st = s.model.state();
+    let stick = occ(&s, "Stick");
+    let grab = Vec3::new(-4.0, -10.0, 3.0);
+    let at = |t: f64| Reach { occurrence: stick, point: grab, to: grab + Vec3::new(15.0, 0.0, 15.0) * t, axis: None, joints: None, path: Vec::new() };
+    let held = |doc: &solidcraft_doc::Document| solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, stick), grab);
+    let pitch = |doc: &solidcraft_doc::Document| doc.assembly.joints.iter().find(|j| j.name == "Ball").map_or(f64::NAN, |j| j.values[1].to_degrees());
+
+    let (mut pose, mut carry) = ((*s.doc).clone(), FrameCarry::default());
+    let (mut crept, mut on_edge) = (Vec::new(), 0);
+    for k in 1..=40 {
+        let r = at(f64::from(k) / 40.0);
+        for _ in 0..4 {
+            super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        }
+        let before = held(&pose);
+        super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+        let moved = held(&pose).dist(before);
+        if moved > 1e-6 {
+            crept.push((k, moved));
+        }
+        if (pitch(&pose).abs() - 28.0).abs() < 1e-9 {
+            on_edge += 1;
+        }
+    }
+    assert!(on_edge > 10, "the drag must run along the cone's edge: {on_edge} frames there");
+    assert!(crept.is_empty(), "with the pointer still the part crept on (pointer step, mm): {crept:?}");
+    let told = full(&pose, &st, &at(1.0)).unwrap();
+    let shown = pose.assembly.joints.iter().find(|j| j.name == "Ball").map(|j| j.values.clone()).unwrap_or_default();
+    let off = told.values.values().flat_map(|q| q.iter().zip(&shown).map(|(a, b)| (a - b).abs().to_degrees())).fold(0.0, f64::max);
+    assert!(off < 1e-3, "the full reach moves the ball {off}° further than the frames");
+
+    // Pulling back to the original point must release from the cone cleanly.
+    let home = at(0.0);
+    for _ in 0..10 {
+        super::reach_preview(&mut pose, &st, &home, &mut carry).unwrap();
+    }
+    assert!(pitch(&pose).abs() < 20.0, "ball stayed stuck on cone after pulling back inside: {}°", pitch(&pose));
 }
 
 /// The four-bar's rocker reaches a point on its swing, the crank and coupler following with the
@@ -482,15 +537,15 @@ fn a_ball_joint_at_rest_tilts_every_way() {
 fn a_four_bar_reaches_with_its_rocker() {
     let (mut s, _, q0) = four_bar();
     let o4 = Vec3::new(45.0, 0.0, 0.0);
-    let start = q0.y.atan2(q0.x - 45.0);
-    let swing = |deg: f64| o4 + Vec3::new((start + deg.to_radians()).cos(), (start + deg.to_radians()).sin(), 0.0) * 40.0;
+    let start = q0.y.det_atan2(q0.x - 45.0);
+    let swing = |deg: f64| o4 + Vec3::new((start + deg.to_radians()).det_cos(), (start + deg.to_radians()).det_sin(), 0.0) * 40.0;
     let r = run(&mut s, "joint.reach", json!({"occurrence": "Rocker", "at": pt(q0), "point": pt(swing(-10.0))}));
     assert_eq!((&r["reached"], &r["stopped_by_loop"]), (&json!(true), &Value::Null), "{r}");
     assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
     assert!(place(&s, "Rocker", q0).dist(swing(-10.0)) < 1e-6 && place(&s, "Coupler", q0).dist(swing(-10.0)) < 1e-6, "{r}");
     // The crank turned to where the loop closes with the rocker there (its pin on the coupler's circle).
     let th = (90.0 + value(&mut s, "Crank")).to_radians();
-    let crank_pin = Vec3::new(20.0 * th.cos(), 20.0 * th.sin(), 0.0);
+    let crank_pin = Vec3::new(20.0 * th.det_cos(), 20.0 * th.det_sin(), 0.0);
     assert!((crank_pin.dist(swing(-10.0)) - 50.0).abs() < 1e-6 && place(&s, "Coupler", Vec3::new(0.0, 20.0, 0.0)).dist(crank_pin) < 1e-6, "{r}");
     // Past its toggle position (|Q| = 30) the loop stops it there.
     let (mut s, _, q0) = four_bar();
@@ -499,7 +554,7 @@ fn a_four_bar_reaches_with_its_rocker() {
     // Its joints have no limits, so none is named.
     assert_eq!(r["stopped_by_limit"], Value::Null, "{r}");
     assert_eq!(r["conflicts"].as_array().map(Vec::len), Some(0), "{r}");
-    let limit = ((900.0f64 - 3625.0) / 3600.0).acos().to_degrees() - start.to_degrees();
+    let limit = ((900.0f64 - 3625.0) / 3600.0).det_acos().to_degrees() - start.to_degrees();
     let at = value(&mut s, "Rocker");
     assert!(at > limit - 0.5 && at <= limit + 1e-6, "stopped at {at}°, the toggle is at {limit}°: {r}");
     let [m1, m2] = meet(o4, 40.0, Vec3::ZERO, 30.0);
@@ -549,10 +604,10 @@ fn reach_refuses_bad_params_and_says_why_nothing_moves() {
 fn reach_preserves_full_diagnostics_without_repeating_dof_analysis() {
     let (mut s, _, q0) = four_bar();
     let o4 = Vec3::new(45.0, 0.0, 0.0);
-    let start = q0.y.atan2(q0.x - 45.0);
+    let start = q0.y.det_atan2(q0.x - 45.0);
     for (angle, quiet) in [(-10.0_f64, false), (-5.0, true), (-5.0, true), (100.0, false)] {
         let a = start + angle.to_radians();
-        let to = o4 + Vec3::new(40.0 * a.cos(), 40.0 * a.sin(), 0.0);
+        let to = o4 + Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 0.0);
         super::solve_counts::take();
         let r = reach(&mut s, "Rocker", q0, json!({"point":pt(to), "continuous":true, "quiet":quiet}));
         assert_eq!(super::solve_counts::take().1, usize::from(!quiet));
@@ -584,11 +639,11 @@ fn reach_preserves_full_diagnostics_without_repeating_dof_analysis() {
 fn reach_frames_solve_once_and_skip_body_name_pinning() {
     let (mut s, _, q0) = four_bar();
     let o4 = Vec3::new(45.0, 0.0, 0.0);
-    let start = q0.y.atan2(q0.x - 45.0);
+    let start = q0.y.det_atan2(q0.x - 45.0);
     let passes = s.body_name_passes;
     for angle in [-4.0_f64, -8.0, -12.0] {
         let a = start + angle.to_radians();
-        let to = o4 + Vec3::new(40.0 * a.cos(), 40.0 * a.sin(), 0.0);
+        let to = o4 + Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 0.0);
         let evaluations = s.evaluations;
         super::solve_counts::take();
         let r = reach(&mut s, "Rocker", q0, json!({"point":pt(to), "continuous":true, "quiet":true}));
@@ -622,7 +677,7 @@ fn a_drag_frame_past_a_limit_on_a_closed_loop_ends_on_the_limit() {
     let (mut s, _, q0) = four_bar();
     run(&mut s, "joint.limits", json!({"joint": "Rocker", "min": -12, "max": 12}));
     let o4 = Vec3::new(45.0, 0.0, 0.0);
-    let start = q0.y.atan2(q0.x - 45.0);
+    let start = q0.y.det_atan2(q0.x - 45.0);
     let rocker = occ(&s, "Rocker");
     let local = solidcraft_doc::apply_point(&solidcraft_doc::mat_inverse(&solidcraft_doc::joints::occurrence_world(&s.doc, rocker)).unwrap(), q0);
     let st = s.model.state();
@@ -630,7 +685,7 @@ fn a_drag_frame_past_a_limit_on_a_closed_loop_ends_on_the_limit() {
     let mut carry = solidcraft_doc::joints::FrameCarry::default();
     for angle in [-6.0_f64, -40.0, -40.0] {
         let a = start + angle.to_radians();
-        let to = o4 + Vec3::new(40.0 * a.cos(), 40.0 * a.sin(), 0.0);
+        let to = o4 + Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 0.0);
         let r = solidcraft_doc::joints::Reach { occurrence: rocker, point: local, to, axis: None, joints: None, path: Vec::new() };
         assert!(super::reach_preview(&mut pose, &st, &r, &mut carry).is_ok());
     }
@@ -645,7 +700,7 @@ fn a_drag_frame_past_a_limit_on_a_closed_loop_ends_on_the_limit() {
 fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
     let (mut s, _, q0) = four_bar();
     let o4 = Vec3::new(45.0, 0.0, 0.0);
-    let start = q0.y.atan2(q0.x - 45.0);
+    let start = q0.y.det_atan2(q0.x - 45.0);
     let design = s.doc.clone();
     let rocker = occ(&s, "Rocker");
     let local = solidcraft_doc::apply_point(&solidcraft_doc::mat_inverse(&solidcraft_doc::joints::occurrence_world(&s.doc, rocker)).unwrap(), q0);
@@ -654,7 +709,7 @@ fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
     let mut last = None;
     for angle in [-6.0_f64, -12.0, -18.0] {
         let a = start + angle.to_radians();
-        let to = o4 + Vec3::new(40.0 * a.cos(), 40.0 * a.sin(), 0.0);
+        let to = o4 + Vec3::new(40.0 * a.det_cos(), 40.0 * a.det_sin(), 0.0);
         let before = pose.assembly.joints.iter().map(|j| (j.id, j.values.clone())).collect();
         let r = solidcraft_doc::joints::Reach { occurrence: rocker, point: local, to, axis: None, joints: None, path: Vec::new() };
         assert!(super::reach_preview(&mut pose, &s.model.state(), &r, &mut carry).is_ok());
@@ -676,6 +731,46 @@ fn a_reach_from_the_last_frames_start_ends_where_the_frames_showed() {
         let shown = pose.assembly.joints.iter().find(|k| k.id == j.id).map(|k| k.values.clone()).unwrap_or_default();
         assert!(j.values.iter().zip(&shown).all(|(a, b)| (a - b).abs() < 1e-6), "{}: {:?} vs {shown:?}", j.name, j.values);
     }
+}
+
+/// A part kept at the mirror image of a dragged part follows it in the drag's shown frames, as it
+/// does when the drag is let go: the hinge's part turns a quarter turn, and its image across YZ
+/// turns with it in the frame a joint drag shows (`reach_preview`) and in the one a joint handle
+/// drag shows (`drive_preview`). The frames used to leave the image where it was, and the release
+/// then jumped it to the other side.
+#[test]
+fn a_mirror_image_follows_its_part_in_a_joint_drags_frames() {
+    let mut s = hinge();
+    let r = run(&mut s, "component.mirror", json!({"components": ["Upper"], "plane": "YZ"}));
+    let image = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let st = s.model.state();
+    let (upper, shoulder) = (occ(&s, "Upper"), s.doc.assembly.joints[0].id);
+    // The image's corner, (-31, 1, 1) before the turn: the part's (31, 1, 1) reflected.
+    let corner = |doc: &solidcraft_doc::Document| place_in(doc, image, Vec3::new(31.0, 1.0, 1.0));
+    let start = corner(&s.doc);
+    let to = Vec3::new(0.0, 20.0, 0.0);
+    let mut pose = (*s.doc).clone();
+    let mut carry = solidcraft_doc::joints::FrameCarry::default();
+    let r = solidcraft_doc::joints::Reach { occurrence: upper, point: Vec3::new(20.0, 0.0, 0.0), to, axis: None, joints: None, path: Vec::new() };
+    for _ in 0..60 {
+        super::reach_preview(&mut pose, &st, &r, &mut carry).unwrap();
+    }
+    let mut driven = (*s.doc).clone();
+    super::drive_preview(&mut driven, &st, shoulder, 0, std::f64::consts::FRAC_PI_2);
+    // Let go: the design turns as each drag's frames showed it.
+    let mut handle = s.scratch();
+    run(&mut handle, "joint.drive", json!({"joint": shoulder, "value": 90}));
+    reach(&mut s, "Upper", Vec3::new(20.0, 0.0, 0.0), json!({"point": pt(to)}));
+    for (what, shown, design) in [("joint drag", corner(&pose), &s.doc), ("joint handle drag", corner(&driven), &handle.doc)] {
+        let applied = corner(design);
+        assert!(applied.dist(start) > 10.0, "{what}: the image moved on the design, {start:?} to {applied:?}");
+        assert!(shown.dist(applied) < 1e-3, "{what}: the frame shows the image at {shown:?}, the design has it at {applied:?}");
+    }
+}
+
+/// Where the occurrence `id` of `doc` puts its own point `local`.
+fn place_in(doc: &solidcraft_doc::Document, id: u64, local: Vec3) -> Vec3 {
+    solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(doc, id), local)
 }
 
 /// Successive large pointer goals must use the new joint values at every perturbation and
@@ -765,6 +860,122 @@ fn a_reach_stops_where_a_contact_set_touches() {
     assert!(r["stopped_by_limit"].is_array(), "{r}");
     let x = place(&s, "B", near_face).x;
     assert!(x.abs() < 1e-6, "B's face at x = {x}, not at the limit, 0");
+}
+
+/// [`blocks_on_a_rail`] with contact sets on and a block C on B: a second slider, "Cross", square
+/// to the rail, with C 10 mm off B. C is in no contact set.
+fn blocks_on_a_rail_with_a_cross_slide() -> Session {
+    let mut s = blocks_on_a_rail(true);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 20, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": [25, 10, 5]}, "b": {"face": [25, 20, 5]}, "name": "Cross"}));
+    run(&mut s, "joint.drive", json!({"joint": "Cross", "value": 10}));
+    s
+}
+
+/// A reach moves every joint of the chain along one path, and a contact stops them all where two
+/// parts meet. C is dragged 25 mm toward A and 30 mm along the cross slide: A stops B after
+/// 10 mm, as before, and the cross slide, which moves neither A nor B, goes on until C is level
+/// with the point. It used to stay where the rail was stopped, half way along, on that reach and
+/// on every one after it (#26340).
+#[test]
+fn a_reach_a_contact_stops_goes_on_with_the_joints_that_move_neither_part() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let near_face = Vec3::new(20.0, 5.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let from = place(&s, "C", centre);
+    let b = place(&s, "B", near_face).x;
+    assert!(
+        (from.x - 25.0).abs() < 1e-6 && (from.y - 25.0).abs() < 1e-6 && (b - 20.0).abs() < 1e-6,
+        "C starts 10 mm off B, and B 10 mm clear of A: {from:?}, {b}"
+    );
+    let to = from + Vec3::new(-25.0, 30.0, 0.0);
+    for frame in 1..=2 {
+        let r = reach(&mut s, "C", centre, json!({"point": pt(to), "continuous": frame > 1}));
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: A still holds B: {r}");
+        let x = place(&s, "B", near_face).x;
+        assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "frame {frame}: B stops touching A, not through it: its face at x = {x}");
+        let c = place(&s, "C", centre);
+        assert!((c.y - to.y).abs() < 1e-3, "frame {frame}: C is level with the point along the cross slide: {c:?}");
+        assert!((c.x - 15.0).abs() < 1e-3, "frame {frame}: and 10 mm along the rail, where A stopped B: {c:?}");
+        assert!(
+            r["error_mm"].as_f64().is_some_and(|e| (e - 15.0).abs() < 1e-3),
+            "frame {frame}: 15 mm short of the point, all of it along the rail: {r}"
+        );
+    }
+    let collisions = run(&mut s, "contact.check", json!({}));
+    assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+    // A reach of B itself stops as it did: the rail is its only joint, and it moves B.
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let at = place(&s, "B", Vec3::new(25.0, 5.0, 5.0));
+    let r = reach(&mut s, "B", Vec3::new(25.0, 5.0, 5.0), json!({"point": pt(at - Vec3::new(25.0, 0.0, 0.0))}));
+    assert!(r["stopped_by_contact"].is_object(), "{r}");
+    let x = place(&s, "B", near_face).x;
+    assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "B's face at x = {x}");
+    assert!((place(&s, "C", centre).y - 25.0).abs() < 1e-6, "and C rides along with B, no further along the cross slide");
+}
+
+/// The joints that go on are checked for contact as well: C meets a block D in its way, in a set of
+/// its own, after 18 mm of the 30. A stops B when C has gone 15 mm, so only the cross slide going on
+/// brings C to D. The whole reach is one undo step.
+#[test]
+fn a_joint_that_goes_on_past_a_contact_stops_at_the_next() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "component.create", json!({"name": "D"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "corner": [0, 48, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let d = occ(&s, "D");
+    run(&mut s, "occurrence.ground", json!({"occurrence": d, "grounded": true}));
+    run(&mut s, "contact.create", json!({"occurrences": ["C", "D"]}));
+    let from = place(&s, "C", centre);
+    let steps = s.undo.len();
+    for frame in 1..=3 {
+        let r = reach(&mut s, "C", centre, json!({"point": pt(from + Vec3::new(-25.0, 30.0, 0.0)), "continuous": true}));
+        let c = place(&s, "C", centre);
+        assert!(c.y > 43.0 - 1e-2 && c.y <= 43.0 + 1e-6 && (c.x - 15.0).abs() < 1e-2, "frame {frame}: C rests on D, with B on A: {c:?} {r}");
+    }
+    let collisions = run(&mut s, "contact.check", json!({}));
+    assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+    while s.undo.len() > steps {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(place(&s, "C", centre).dist(from) < 1e-6, "undone, both slides are back: {:?}", place(&s, "C", centre));
+}
+
+/// A subassembly in a set is one of the two parts that touch, with all that is inside it: a slide
+/// within it stays where the contact stopped it, as the subassembly does.
+#[test]
+fn a_joint_inside_a_touching_subassembly_stays_where_the_contact_stopped_it() {
+    let mut s = Session::default();
+    let block = |s: &mut Session, name: &str, corner: [f64; 3]| {
+        run(s, "component.create", json!({"name": name}));
+        run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner}));
+    };
+    block(&mut s, "A", [0.0, 0.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    // Slide is made while Unit is active, so inside it.
+    block(&mut s, "Unit", [20.0, 0.0, 0.0]);
+    block(&mut s, "Slide", [20.0, 20.0, 0.0]);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let a = occ(&s, "A");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    for (from, to, name) in [([10, 5, 5], [20, 5, 5], "Rail"), ([25, 10, 5], [25, 20, 5], "Inner")] {
+        run(&mut s, "joint.create", json!({"type": "slider", "a": {"face": from}, "b": {"face": to}, "name": name}));
+        run(&mut s, "joint.drive", json!({"joint": name, "value": 10}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["A", "Unit"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let to = place(&s, "Slide", centre) + Vec3::new(-25.0, 30.0, 0.0);
+    for frame in 1..=2 {
+        // Stopped 10 mm along the rail, 10/25 of the way, and so 12 of the 30 mm along the slide.
+        let r = reach(&mut s, "Slide", centre, json!({"point": pt(to), "continuous": true}));
+        let c = place(&s, "Slide", centre);
+        assert!(r["stopped_by_contact"].is_object() && c.dist(Vec3::new(15.0, 37.0, 5.0)) < 1e-2, "frame {frame}: {c:?} {r}");
+    }
 }
 
 #[test]

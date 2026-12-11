@@ -18,6 +18,19 @@ use solidcraft_engine::doc::Document;
 use solidcraft_theme::Tokens;
 use std::sync::Arc;
 
+/// Whether the History timeline bar is open now. The panel layout holds the effective state (a
+/// panel closed from its host menu keeps its instance with `requested_open` false), and the
+/// window's flag is the fallback for a layout without a History instance yet. While History is
+/// shown inside the Browser, the separate timeline bar is hidden.
+pub(crate) fn panel_open(app: &SolveApp) -> bool {
+    if app.preferences.history_in_browser {
+        return false;
+    }
+    app.panel_runtime()
+        .and_then(|runtime| runtime.layout().layout().instances.iter().find(|panel| panel.id.0 == "history").map(|panel| panel.requested_open))
+        .unwrap_or(app.ui.show_timeline)
+}
+
 /// Apply transport actions from the current marker; endpoints stay bounded, including an
 /// empty design. All orientations reach the same rollback command.
 pub(crate) fn run_transport(app: &mut SolveApp, control: crate::ui_kit::HistoryTransport) {
@@ -146,8 +159,7 @@ fn transport_view(app: &SolveApp) -> crate::timeline_fold::View {
     if side_history {
         return crate::timeline_fold::View::of(doc, None, app.tree.history_show_hidden);
     }
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden)
+    crate::timeline_fold::component_view(app)
 }
 
 /// The History controls' menu: shows or hides the Play button, and — when the design marks any
@@ -174,10 +186,11 @@ pub(crate) fn transport_items(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
 /// components marked out of it, keeps the folders, which can hold features it does not show
 /// (#15969). The features are those the bar draws, not the stepping view ([`transport_view`]),
 /// which with `history_steps_component` off also lists the components marked out of the bar.
+/// A cut another component owns that the bar lists because it changed one of this component's
+/// bodies stays: it belongs to that component's history (#25288).
 pub(crate) fn clear_targets(app: &SolveApp) -> (Vec<u64>, Vec<u64>) {
     let doc = &app.session.doc;
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    let view = crate::timeline_fold::owned_view(app);
     match view.shown() {
         None => {
             let features = doc.features.iter().map(|f| f.id).collect();
@@ -219,20 +232,69 @@ fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u
     face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
 }
 
-/// The feature of the face, edge or vertex under the pointer in the view.
+/// The sketch feature `id`, when the design has one.
+fn sketch_feature(app: &SolveApp, id: u64) -> Option<u64> {
+    app.session.doc.feature(id).filter(|feature| matches!(feature.kind, FeatureKind::Sketch { .. })).map(|feature| feature.id)
+}
+
+/// The construction plane, axis or point feature named `name`; an origin plane or axis has none.
+fn construction_feature(app: &SolveApp, name: &str) -> Option<u64> {
+    app.session
+        .doc
+        .features
+        .iter()
+        .find(|feature| {
+            feature.name == name
+                && matches!(
+                    feature.kind,
+                    FeatureKind::ConstructionPlane { .. } | FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { .. }
+                )
+        })
+        .map(|feature| feature.id)
+}
+
+/// The feature of what is under the pointer in the view: the feature that made a face, edge or
+/// vertex, the sketch of a sketch curve, point or profile, or a construction plane, axis or point.
 pub(crate) fn hovered_feature(app: &SolveApp) -> Option<u64> {
+    use crate::viewport::Hit;
     match &app.viewport.hover {
-        Some(crate::viewport::Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
-        Some(crate::viewport::Hit::Edge { body, .. } | crate::viewport::Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(Hit::Face { body, index, .. }) => geometry_feature(app, body, Some(*index)),
+        Some(Hit::Edge { body, .. } | Hit::Vertex { body, .. }) => geometry_feature(app, body, None),
+        Some(
+            Hit::SketchPoint { sketch, .. }
+            | Hit::SketchPoint3d { sketch, .. }
+            | Hit::PlacedSketchPoint { sketch, .. }
+            | Hit::SketchMidpoint { sketch, .. }
+            | Hit::SketchCurve { sketch, .. }
+            | Hit::Profile { sketch, .. },
+        ) => sketch_feature(app, *sketch),
+        Some(Hit::Plane { name, .. } | Hit::Axis { name, .. } | Hit::ConstructionPoint { name, .. }) => construction_feature(app, name),
         _ => None,
     }
 }
 
-/// The feature of the first face or edge picked in the view.
+/// The feature of the first face, edge, sketch profile, curve or point, or construction plane,
+/// axis or point picked in the view. A curve, point, midpoint or dimension picked in the open
+/// sketch names no sketch: it lights the open one.
 pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
+    use solidcraft_engine::Sel;
     app.session.selection.iter().find_map(|selection| match selection {
-        solidcraft_engine::Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
-        solidcraft_engine::Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Face { body, index, .. } => geometry_feature(app, body, Some(*index)),
+        Sel::Edge { body, .. } => geometry_feature(app, body, None),
+        Sel::Profile { sketch, .. }
+        | Sel::ExternalSketchCurve { sketch, .. }
+        | Sel::ExternalSketchPoint { sketch, .. }
+        | Sel::PlacedSketchPoint { sketch, .. }
+        | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        item if of_open_sketch(item) => app
+            .tree
+            .open_sketch_pick
+            .as_ref()
+            .filter(|(sketch, _)| app.session.active_sketch == Some(*sketch))
+            .and_then(|(sketch, _)| sketch_feature(app, *sketch)),
+        // The picked feature itself when the pick carries its id: another can share its name (#28984).
+        Sel::Plane { feature: Some(id), .. } | Sel::Axis { feature: Some(id), .. } | Sel::ConstructionPoint { feature: Some(id), .. } => Some(*id),
+        Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => construction_feature(app, name),
         _ => None,
     })
 }
@@ -242,10 +304,30 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
     [hovered_feature(app).or(app.viewport.hover_feature), picked_feature(app)]
 }
 
+/// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
+/// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
+/// started from it takes it).
+fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
+    use solidcraft_engine::Sel;
+    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+}
+
+/// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
+/// still selected when the next sketch opens were made in the last one, and light nothing.
+fn note_open_sketch_pick(app: &mut SolveApp) {
+    let picks: Vec<_> = app.session.selection.iter().filter(|item| of_open_sketch(item)).cloned().collect();
+    if picks.is_empty() {
+        app.tree.open_sketch_pick = None;
+    } else if app.tree.open_sketch_pick.as_ref().is_none_or(|(_, seen)| *seen != picks) {
+        app.tree.open_sketch_pick = app.session.active_sketch.map(|sketch| (sketch, picks));
+    }
+}
+
 /// A new face or edge picked in the view scrolls the history shown to the feature that made it,
 /// once per pick; the history stays where it is while the pick does not change.
 pub(crate) fn follow_view_pick(app: &mut SolveApp) {
     crate::browser::sync_reveals(app);
+    note_open_sketch_pick(app);
     let picked = picked_feature(app);
     if picked == app.tree.view_pick {
         return;
@@ -277,6 +359,9 @@ impl TimelineKind {
             | FeatureKind::Coil { sketch: Some(sketch), .. } => Self::Profile(*sketch),
             // Sheet metal drawn from a sketch: the base flange's outline and the contour flange's chain.
             FeatureKind::SheetBase { sketch, .. } | FeatureKind::SheetContour { sketch, .. } => Self::Profile(*sketch),
+            // An edge flange made from a profile sketch (#3516): the sketch is where its outline
+            // is edited, so its menus offer Edit Profile Sketch as an extrude's do.
+            FeatureKind::SheetFlange { profile: Some(sketch), .. } => Self::Profile(*sketch),
             _ => Self::Other,
         }
     }
@@ -294,6 +379,13 @@ impl TimelineKind {
 pub(crate) fn profile_sketch_tip(app: &SolveApp, sketch: u64) -> Option<String> {
     let name = crate::i18n::tr_name(&app.session.doc.feature(sketch)?.name);
     Some(tr!("browser.edit_profile_sketch_of", sketch = &name))
+}
+
+/// The features built from `sketch` (its profiles, paths or points), in timeline order (#20405).
+/// Read from the features' inputs, with no evaluation, so it is quick on a long history; unlike
+/// Dependents, it doesn't say what else would fail without the sketch.
+pub(crate) fn sketch_users(app: &SolveApp, sketch: u64) -> Vec<u64> {
+    app.session.doc.features.iter().filter(|f| f.id != sketch && f.kind.input_sketches().contains(&sketch)).map(|f| f.id).collect()
 }
 
 /// An Edit Profile Sketch entry that names its sketch on hover. A reason the entry is off, set
@@ -314,6 +406,8 @@ pub(crate) fn edit_label(kind: TimelineKind) -> (&'static str, &'static str) {
 pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
     match k {
         FeatureKind::Sketch { .. } => "sketch",
+        // A cut reads apart from a join in History (#16273).
+        FeatureKind::Extrude { operation: solidcraft_engine::doc::Operation::Cut, .. } => "extrude_cut",
         FeatureKind::Extrude { .. } => "extrude",
         FeatureKind::SurfaceExtrude { .. } => "surface_extrude",
         FeatureKind::Unstitch { .. } => "surface_unstitch",
@@ -340,6 +434,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Sphere { .. } => "sphere",
         FeatureKind::Torus { .. } => "torus",
         FeatureKind::Cone { .. } => "cone",
+        FeatureKind::Wedge { .. } => "wedge",
         FeatureKind::Combine { .. } => "combine",
         FeatureKind::FingerJoint { .. } => "finger_joint",
         FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Rectangular { .. }, .. } => "pattern_rect",
@@ -384,7 +479,10 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Remove { .. } => "delete",
         FeatureKind::BoundingSolid { .. } => "bounding_solid",
         FeatureKind::Pipe { .. } => "pipe",
+        // No artwork of its own yet: the pipe it sweeps like.
+        FeatureKind::CableBody { .. } => "pipe",
         FeatureKind::FrameEndCap { .. } => "end_cap",
+        FeatureKind::FrameEndPlate { .. } => "end_plate",
         FeatureKind::FrameGusset { .. } => "gusset",
         FeatureKind::FrameMember { .. } => "frame_member",
         FeatureKind::FrameCope { .. } => "frame_cope",
@@ -518,14 +616,23 @@ pub(crate) fn delete_params(features: &[u64], groups: &[u64]) -> Value {
 
 /// The feature a selection item stands for in the Features list and the History: a picked
 /// feature itself, or the construction plane, axis or point the 3D view or the Construction
-/// folder picked by name. One mapping for both directions with [`viewport_sel_of_feature`], so
+/// folder picked. One mapping for both directions with [`viewport_sel_of_feature`], so
 /// the lists, the History and the 3D view agree on a construction feature (#17000).
 pub(crate) fn feature_of_sel(doc: &Document, sel: &solidcraft_engine::Sel) -> Option<u64> {
     use solidcraft_engine::Sel;
     match sel {
         Sel::Feature { id } => Some(*id),
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } => {
-            doc.features.iter().find(|f| f.kind.is_construction() && solidcraft_engine::browser_find::construction_sel(f) == *sel).map(|f| f.id)
+        Sel::Plane { name, feature } | Sel::Axis { name, feature } | Sel::ConstructionPoint { name, feature } => {
+            let same_kind = |f: &solidcraft_engine::doc::Feature| {
+                f.kind.is_construction()
+                    && std::mem::discriminant(&solidcraft_engine::browser_find::construction_sel(f)) == std::mem::discriminant(sel)
+            };
+            match feature {
+                // The picked feature by its id (#28984).
+                Some(id) => doc.feature(*id).filter(|f| same_kind(f)).map(|f| f.id),
+                // A pick that names it (`select.set`): the first of its kind with that name.
+                None => doc.features.iter().find(|f| f.name == *name && same_kind(f)).map(|f| f.id),
+            }
         }
         _ => None,
     }
@@ -648,10 +755,12 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(rule.one(Item::action("ui.editFeature", edit, icon).with(json!({ "feature": id }))));
     }
     if matches!(feature.kind, FeatureKind::Sketch { .. }) {
-        let redefine =
-            crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id }).into_iter().filter(|item| item.id == "ui.redefineSketch");
-        // The sketch's own menu already has the rule on it.
-        v.extend(redefine);
+        // Redefine Sketch Plane and the sketch's own colour (#18115), from the sketch's own menu,
+        // which already has the rule on it.
+        let from_sketch = crate::context_menu::items(app, &crate::context_menu::Target::Sketch { id })
+            .into_iter()
+            .filter(|item| item.id == "ui.redefineSketch" || item.id == "sketch.set_color");
+        v.extend(from_sketch);
     }
     if let Some(sketch) = TimelineKind::of(&feature.kind).profile_sketch() {
         let item = Item::action("ui.editSketch", "Edit Profile Sketch", "sketch").with(json!({ "sketch": sketch.0 }));
@@ -681,8 +790,11 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     v.push(rule.one(Item::action("timeline.roll_to", "Roll History Marker Here", "rollback").with(json!({ "feature": id }))));
     // What every selected feature made, under the rule.
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
+    v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
+    if !rule.many {
+        v.extend(transfer_items(&feature.kind, id));
+    }
     v.extend([
-        Item::action("ui.findBrowser", "Find in Browser", "list").with(find),
         Item::sep(),
         Item::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),
         Item::action("timeline.paste", "Paste", "paste").with(json!({})).on_if(!app.session.clipboard.is_empty()),
@@ -700,9 +812,8 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         v.push(Item::action("ui.deleteFeatures", &delete_label(targets.len()), "delete").with(json!({ "features": targets })));
     }
     let marker = doc.marker.unwrap_or(doc.features.len());
-    // The features the bar shows (`timeline_scope`), as it draws them.
-    let within = crate::timeline_scope::shown(app).map(|c| crate::timeline_scope::components_within(app, c));
-    let view = crate::timeline_fold::View::of(doc, within.as_ref(), app.tree.history_show_hidden);
+    // The features the bar shows (`timeline_scope`), less those another component owns (#25288).
+    let view = crate::timeline_fold::owned_view(app);
     if let Some((label, ids)) = after_marker(app, id, index, marker, view.shown()) {
         // Its own id, so `ui.menuPick` can tell it from Delete.
         v.push(Item::action("ui.deleteAfterMarker", &label, "delete").with(json!({ "features": ids })));
@@ -735,23 +846,56 @@ pub(crate) fn result_index(results: &[solidcraft_engine::doc::FeatureResult]) ->
 /// then its error and its warning, each labelled.
 pub(crate) fn status_tip(name: &str, ty: &str, error: Option<&str>, warning: Option<&str>) -> StatusTip {
     let line = |key: &str, message: &str| solidcraft_ui_text::format(key, &[("message", &crate::i18n::tr_diagnostic(message))]);
+    let display_name = crate::i18n::tr_name(name);
     StatusTip {
-        head: format!("{name}  ({ty})"),
+        head: format!("{display_name}  ({ty})"),
         error: error.map(|error| line("timeline.feature_error", error)),
         warning: warning.map(|warning| line("timeline.feature_warning", warning)),
         tail: String::new(),
     }
 }
 
+/// What a body transfer does, in words (#26732): the bodies it moves and the components it moves
+/// them from and to, by name, as `timeline.inspect` gives only their ids. `None` for any other
+/// feature.
+pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String> {
+    let FeatureKind::BodyTransfer { bodies, from, to, .. } = kind else { return None };
+    let component = |id: u64| {
+        if id == 0 {
+            return tr!("timeline.body_transfer_design").to_string();
+        }
+        doc.components.iter().find(|c| c.id == id).map_or_else(|| id.to_string(), |c| crate::i18n::tr_name(&c.name))
+    };
+    let bodies = bodies.iter().map(|b| crate::i18n::tr_name(&b.0)).collect::<Vec<_>>().join(", ");
+    let (from, to) = (component(*from), component(*to));
+    Some(solidcraft_ui_text::format("timeline.body_transfer_moves", &[("bodies", &bodies), ("from", &from), ("to", &to)]))
+}
+
+/// A body transfer's menu items, in the History and in the Browser (#26732): Find in Browser for
+/// the component it took its bodies from (none for the design itself, whose row is always open),
+/// and Find in Timeline for the features that built them, which sit in that component's history.
+/// None for any other feature.
+pub(crate) fn transfer_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+    let FeatureKind::BodyTransfer { from, .. } = kind else { return Vec::new() };
+    let mut v = Vec::new();
+    if *from != 0 {
+        v.push(Item::action("ui.findBrowser", "Find Source Component in Browser", "list").with(json!({ "component": from })));
+    }
+    v.push(Item::action("ui.findTimeline", "Find Body Features in Timeline", "rollback").with(json!({ "transfer": id })));
+    v
+}
+
 /// A feature's tooltip in the bottom and the left History: its name and type, its error and
-/// warning, then why a rolled-back feature isn't shown, a sketch's state, the time it took and
-/// the edit hint. Both Histories show this one, so the two stay identical (#14027).
+/// warning, then why a rolled-back feature isn't shown, what a body transfer moves, a sketch's
+/// state, the time it took and the edit hint. Both Histories show this one, so the two stay
+/// identical (#14027).
 pub(crate) fn feature_tooltip(
     name: &str,
     ty: &str,
     result: Option<&FeatureResult>,
     rolled: bool,
     sketch_state: Option<crate::sketch_state::SketchState>,
+    transfer: Option<String>,
 ) -> StatusTip {
     // The type as a user reads it, translated, without the programmatic `Feature` suffix: a
     // user sees "Fillet", not "FilletFeature".
@@ -765,7 +909,12 @@ pub(crate) fn feature_tooltip(
     if rolled {
         lines.push(tr!("timeline.feature_rolled_back").to_string());
     }
+    lines.extend(transfer);
     lines.extend(sketch_state.map(|state| state.text()));
+    if let Some(distance) = result.and_then(FeatureResult::hole_start_distance) {
+        let distance = format!("{distance:.6}");
+        lines.push(solidcraft_ui_text::format("timeline.hole_start_moved", &[("distance", distance.trim_end_matches('0').trim_end_matches('.'))]));
+    }
     lines.extend(result.map(|r| format!("{:.1} ms", r.ms)));
     lines.push(tr!("timeline.feature_hint").to_string());
     StatusTip { tail: lines.join("\n"), ..feature_status_tip(name, kind, result) }
@@ -878,9 +1027,24 @@ pub(crate) fn import_status(app: &SolveApp, reply: &Value) -> Option<String> {
 /// ([`import_status`]), else how many warnings the reply has and the first of them. `None` without
 /// warnings. The desktop's open, the web's open and an insert all say it the same way.
 pub(crate) fn import_warning_status(app: &SolveApp, reply: &Value) -> Option<String> {
+    use crate::i18n::LocaleNames as _;
+
+    if reply.get("link_warning").is_some() {
+        return None;
+    }
+    // Both the report and the fallback are built from the thread's locale. The direct command
+    // paths (`open_path`, `insert_path_with`) call us outside the frame's language scope, so enter
+    // it here to keep every sentence in the app's language.
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     import_status(app, reply).or_else(|| {
         let w = reply.get("warnings").and_then(Value::as_array).filter(|w| !w.is_empty())?;
-        Some(format!("imported with {} warning(s): {}", w.len(), w.first().and_then(Value::as_str).unwrap_or("")))
+        Some(tr!(
+            language,
+            "ui.import_warning_status",
+            count = &w.len().to_string(),
+            warning = &language.diagnostic(w.first().and_then(Value::as_str).unwrap_or(""))
+        ))
     })
 }
 
@@ -894,6 +1058,62 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
     app.session.settle_feature_checks(false);
     if app.session.model.checking_features() {
         ctx.request_repaint_after(std::time::Duration::from_millis(16));
+    }
+}
+
+/// How long the window must go without input before a design that opened as another build's
+/// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
+const OPEN_REBUILD_IDLE: f32 = 1.5;
+
+/// A design that opened as another build's saved model is the user's at once, while this build
+/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
+/// the window has been idle a moment (no input, no file being read or saved, no feature editor
+/// open), so it never competes with what the user does first, and taken on an idle frame too.
+/// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
+/// came out differently is said on the status line with the feature that made it.
+pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
+    // Idle: no input of any kind (keys too, not only the pointer) and no file being read or
+    // written, for OPEN_REBUILD_IDLE since the last of them.
+    let (now, active) =
+        ctx.input(|i| (i.time, !i.events.is_empty() || i.pointer.any_down() || i.pointer.time_since_last_movement() < OPEN_REBUILD_IDLE));
+    let busy = active || app.file_load.busy() || app.saving.is_some();
+    // A feature editor (opening, open, or computing its OK) holds the design rolled back to its
+    // feature, and its OK and Cancel refuse a design that changed under it: taking the rebuild
+    // then would change it (#29683). The window is not idle while one is open.
+    let editing = app.pending_feature_edit.is_some()
+        || app.editing_state.is_some()
+        || app.applying.is_some()
+        || app.dialog.as_ref().is_some_and(|d| d.editing.is_some());
+    let last = egui::Id::unique("sc_open_rebuild_last_activity");
+    if busy || editing {
+        ctx.data_mut(|d| d.insert_temp(last, now));
+    }
+    // Stamped while nothing rebuilds too: the frame a file finished loading in is not idle.
+    if !app.session.rechecking() {
+        return;
+    }
+    if editing {
+        // Looked at again once the editor has closed, without asking for frames meanwhile: the
+        // click or key that closes it asks for the next frame, which waits out the idle time.
+        return;
+    }
+    let since = now - ctx.data(|d| d.get_temp::<f64>(last)).unwrap_or(f64::NEG_INFINITY);
+    if busy || since < f64::from(OPEN_REBUILD_IDLE) {
+        // Looked at again once the window could be idle.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
+        return;
+    }
+    app.session.begin_recheck();
+    let wake = ctx.clone();
+    app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
+    let said = app.session.settle_recheck(false);
+    if !said.is_empty() {
+        app.set_status(said.join(" "), false);
+    }
+    if app.session.recheck_waiting() {
+        // A design edited while it rebuilt is rebuilt again from a later idle frame, which nothing
+        // else asks for.
+        ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
     }
 }
 
@@ -989,6 +1209,45 @@ pub(crate) fn pick_feature_into_dialog(app: &mut SolveApp, id: u64, modifiers: e
     // The chat's picker takes the step into Features whichever list is active (#11318).
     if let Some(d) = app.dialog.as_mut() {
         d.activate_input_taking(crate::selection::FEATURES);
+    }
+    // A construction plane, axis or point clicked in History or Browser Features stands for its
+    // construction geometry for non-Chat dialogs (#25338): route it through `Dialog::candidate`
+    // like a Browser Construction click, and never put it in a pattern/mirror's Features list.
+    if app.dialog.as_ref().is_some_and(|d| !matches!(d.kind, crate::dialogs::Kind::ChatContext))
+        && let Some(construction) = viewport_sel_of_feature(&app.session.doc, id)
+    {
+        let hit = match &construction {
+            solidcraft_engine::Sel::Plane { name, feature } => {
+                Some(crate::viewport::Hit::Plane { name: name.clone(), point: Default::default(), feature: *feature })
+            }
+            solidcraft_engine::Sel::Axis { name, feature } => Some(crate::viewport::Hit::Axis { name: name.clone(), feature: *feature }),
+            solidcraft_engine::Sel::ConstructionPoint { name, feature } => {
+                Some(crate::viewport::Hit::ConstructionPoint { name: name.clone(), feature: *feature })
+            }
+            _ => None,
+        };
+        if let Some(sel) = app.dialog.as_ref().zip(hit.as_ref()).and_then(|(d, hit)| d.candidate(&app.session, hit)) {
+            if matches!(sel, solidcraft_engine::Sel::Plane { .. })
+                && app.dialog.as_ref().is_some_and(crate::command_sketch::plane_starts_sketch)
+                && let Some(d) = app.dialog.take()
+            {
+                crate::command_sketch::begin(app, d, Some(sel));
+                return true;
+            }
+            if let Some(d) = app.dialog.as_mut() {
+                let toggle = modifiers.command || modifiers.ctrl;
+                if toggle || !d.active_input().is_some_and(|i| i.items.contains(&sel)) {
+                    d.pick(&app.session, sel);
+                }
+            }
+            return true;
+        }
+        return app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::FEATURES != 0);
+    }
+    // A pattern or Mirror opened at Bodies (or Components) switches to Features when a feature is
+    // picked in History or Browser Features, instead of silently ignoring the pick (#28549).
+    if let Some(d) = app.dialog.as_mut() {
+        d.switch_pattern_to_features(&app.session, id);
     }
     let Some(d) = app.dialog.as_mut().filter(|d| d.active_input().is_some_and(|i| i.accept & crate::selection::FEATURES != 0)) else {
         return false;
@@ -1558,11 +1817,13 @@ impl history_bar::Contents for BarSteps<'_> {
             let sketch_state = matches!(kind, TimelineKind::Sketch).then(|| sketch_states.get(*id)).flatten();
             let res = results.get(&app.session.model, at, *id);
             let rolled = i >= self.marker_view;
-            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state);
+            let transfer = || app.session.doc.feature(*id).and_then(|f| transfer_tip(&app.session.doc, &f.kind));
+            let tip = || feature_tooltip(name, ty, res, rolled, sketch_state, transfer());
+            let display_name = crate::i18n::tr_name(name);
             let rect = s.step(&history_bar::Step {
                 id: *id,
                 slot: i,
-                label: name,
+                label: &display_name,
                 icon,
                 icon_accent: self.rows.accents.get(at).copied().flatten(),
                 state: history_bar::StepState {
@@ -1574,7 +1835,7 @@ impl history_bar::Contents for BarSteps<'_> {
                 },
                 error: res.is_some_and(|r| r.error.is_some()),
                 warning: res.is_some_and(has_warning),
-                ink: sketch_state.and_then(|state| state.ink(&t)),
+                ink: matches!(kind, TimelineKind::Sketch).then(|| sketch_states.ink(app, *id, &t)).flatten(),
                 tip: &tip,
                 handle: self.rows.handles.get(at),
             });
@@ -1846,6 +2107,93 @@ mod tests {
         assert_eq!(names(View::of(doc, Some(&within), true)), ["CopyBox", "InnerBox"], "Copy owns CopyBox and InnerBox");
     }
 
+    /// Parts A and B, each with a box, and a cut `CutBoth` made while A was active that changes
+    /// both boxes (#25288). Returns the cut's id and A's id.
+    fn two_parts_one_cut(h: &mut Harness) -> (u64, u64) {
+        h.app.run("component.create", json!({ "name": "A" })).unwrap();
+        h.app.run("solid.box", json!({ "length": 10, "width": 10, "height": 10, "name": "BoxA", "body_name": "BoxA" })).unwrap();
+        h.app.run("component.activate", json!({ "component": "root" })).unwrap();
+        h.app.run("component.create", json!({ "name": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "name": "BoxB", "body_name": "BoxB" }))
+            .unwrap();
+        h.app.run("component.activate", json!({ "component": "A" })).unwrap();
+        h.app
+            .run(
+                "solid.box",
+                json!({
+                    "corner": [-1, -1, 4],
+                    "length": 40,
+                    "width": 14,
+                    "height": 2,
+                    "operation": "cut",
+                    "targets": ["BoxA", "BoxB"],
+                    "name": "CutBoth"
+                }),
+            )
+            .unwrap();
+        let doc = &h.app.session.doc;
+        let cut = doc.features.iter().find(|f| f.name == "CutBoth").expect("the cut is a feature");
+        let a = doc.components.iter().find(|c| c.name == "A").expect("part A").id;
+        (cut.id, a)
+    }
+
+    /// A cut made while one component is active still shows in the other component's History
+    /// when that cut changed its body (#25288). The cut stays owned by the component that was
+    /// active.
+    #[test]
+    fn a_cut_that_changes_another_components_body_shows_in_that_components_history() {
+        let mut h = Harness::new();
+        let (cut_id, a) = two_parts_one_cut(&mut h);
+        let cut_owner = h.app.session.doc.feature(cut_id).map(|f| f.component);
+        assert_eq!(cut_owner, Some(a), "the cut stays on the component that was active");
+        let names = |app: &crate::SolveApp| {
+            let view = crate::timeline_fold::component_view(app);
+            view.indices(0, view.len()).iter().map(|i| app.session.doc.features[*i].name.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&h.app), ["BoxA", "CutBoth"], "A's history lists the cut it owns");
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        assert_eq!(names(&h.app), ["BoxB", "CutBoth"], "B's history lists the cut that changed BoxB");
+        let built = h.app.session.body_features();
+        assert!(built.get("BoxB").is_some_and(|ids| ids.contains(&cut_id)), "the cut did change BoxB");
+    }
+
+    /// Clearing B's History, or deleting after the marker in it, leaves A's cut in the design and
+    /// owned by A, though B's History lists it (#25288).
+    #[test]
+    fn clearing_a_components_history_keeps_another_components_cut() {
+        let mut h = Harness::new();
+        let (cut_id, a) = two_parts_one_cut(&mut h);
+        h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+        h.app
+            .run("solid.box", json!({ "corner": [20, 20, 0], "length": 5, "width": 5, "height": 5, "name": "BoxB2", "body_name": "BoxB2" }))
+            .unwrap();
+        let id = |app: &crate::SolveApp, name: &str| app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id).expect("feature");
+        let (box_b, box_b2) = (id(&h.app, "BoxB"), id(&h.app, "BoxB2"));
+        let (features, groups) = crate::timeline::clear_targets(&h.app);
+        assert_eq!((features, groups), (vec![box_b, box_b2], vec![]), "Clear History on B deletes only B's own features");
+
+        // The marker before BoxB: Delete after marker on BoxB2 offers B's features, not A's cut.
+        h.app.run("timeline.roll_to", json!({ "position": 1 })).unwrap();
+        let offered =
+            crate::timeline::feature_items(&h.app, box_b2).into_iter().find(|item| item.id == "ui.deleteAfterMarker").and_then(|item| item.params);
+        assert_eq!(offered, Some(json!({ "features": [box_b, box_b2] })), "Delete after marker on B leaves A's cut");
+        h.app.run("timeline.roll_to", json!({ "position": 4 })).unwrap();
+
+        // Clear History asks first, naming A's cut, which works on BoxB too, and offers to delete
+        // only B's features; Delete there deletes those.
+        crate::timeline::clear_history(&mut h.app);
+        let asked = h.app.dialog.take().map(|dialog| dialog.kind);
+        let Some(crate::dialogs::Kind::ConfirmDelete { features, groups, with, fail }) = asked else {
+            panic!("Clear History asks before deleting a feature A's cut works on");
+        };
+        assert_eq!((features.as_slice(), with.as_slice(), fail.as_slice()), (&[box_b, box_b2][..], &[][..], &["CutBoth".to_string()][..]));
+        h.app.run("timeline.delete", crate::timeline::delete_params(&features, &groups)).unwrap();
+        let doc = &h.app.session.doc;
+        assert!(doc.feature(box_b).is_none() && doc.feature(box_b2).is_none(), "B's features are gone");
+        assert_eq!(doc.feature(cut_id).map(|f| f.component), Some(a), "A's cut is still in the design and still A's");
+    }
+
     #[test]
     fn history_status_translates_prefixes_and_both_diagnostics() {
         crate::i18n::install();
@@ -1989,7 +2337,7 @@ mod tests {
 
     #[test]
     fn construction_history_matches_the_tool_that_created_it() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         use solidcraft_engine::doc::{
             FeatureKind, PlaneRef,
             construct::{AxisDef, GeoRef, PointDef},
@@ -2012,7 +2360,7 @@ mod tests {
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
             ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point() }),
-            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into() }),
+            ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
             cases.push((format!("construct.point.{id}"), FeatureKind::ConstructionPoint { def }));
@@ -2023,13 +2371,13 @@ mod tests {
             ("two_edges", PlaneRef::TwoEdges { a: reference(), b: reference() }),
             ("three_points", PlaneRef::ThreePoints { a: reference(), b: reference(), c: reference() }),
             ("tangent", PlaneRef::Tangent { face: reference(), at: Vec3::ZERO, reference: None, angle: None }),
-            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into() }),
+            ("along_path", PlaneRef::AlongPath { path: reference(), t: "0.5".into(), chain: false, lie_along: false }),
             ("perpendicular", PlaneRef::Perpendicular { plane: reference(), line: reference() }),
         ] {
             cases.push((format!("construct.plane.{id}"), FeatureKind::ConstructionPlane { plane }));
         }
         for (id, feature) in cases {
-            let command = solidcraft_engine::find_command(&id).unwrap();
+            let command = solidcraft_engine_app::find_command(&id).unwrap();
             let icon = super::icon_of(&feature);
             assert_eq!(icon, command.icon, "{id}: history and toolbar disagree");
             assert!(!crate::icon_svg::resolve(icon).placeholder, "{id}");
@@ -2054,7 +2402,7 @@ mod tests {
         ];
         for (id, definition) in cases {
             let feature: solidcraft_engine::doc::FeatureKind = serde_json::from_value(definition).unwrap();
-            let command = solidcraft_engine::find_command(id).unwrap();
+            let command = solidcraft_engine_app::find_command(id).unwrap();
             assert_eq!(super::icon_of(&feature), command.icon, "{id}: history and toolbar disagree");
         }
     }
@@ -2064,12 +2412,14 @@ mod tests {
         use solidcraft_engine::doc::{FeatureKind, PatternKind};
         let feature = FeatureKind::Pattern {
             body_name_template: None,
+            body_name_start: None,
             features: Vec::new(),
             bodies: Vec::new(),
             placements: Vec::new(),
             components: Vec::new(),
             occurrences: Vec::new(),
             join: false,
+            blend_copies_together: false,
             pattern: PatternKind::Path {
                 path_sketch: solidcraft_engine::doc::SketchId(0),
                 path: Vec::new(),
@@ -2083,9 +2433,31 @@ mod tests {
                 start: None,
                 start_fraction: None,
                 follow_frame: true,
+                from_seed: true,
+                skip: Vec::new(),
+                skip_members: Vec::new(),
             },
         };
-        assert_eq!(super::icon_of(&feature), solidcraft_engine::find_command("solid.pattern.path").unwrap().icon);
+        assert_eq!(super::icon_of(&feature), solidcraft_engine_app::find_command("solid.pattern.path").unwrap().icon);
+    }
+
+    /// #16273: a cut Extrude has its own History icon, so it no longer reads as a join; a new
+    /// body, a join and an intersect keep the Extrude command's.
+    #[test]
+    fn a_cut_extrude_has_its_own_history_icon() {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        for (name, operation, distance) in [("Pad", "new", 10), ("Boss", "join", 5), ("Pocket", "cut", -3), ("Keep", "intersect", 8)] {
+            h.app.run("solid.extrude", json!({"sketch": "Base", "distance": distance, "operation": operation, "name": name})).unwrap();
+        }
+        let feature = |name: &str| h.app.session.doc.find_feature(name).unwrap();
+        let extrude = solidcraft_engine_app::find_command("solid.extrude").unwrap().icon;
+        assert_eq!(["Pad", "Boss", "Keep"].map(|name| super::icon_of(&feature(name).kind)), [extrude; 3]);
+        // The History bar reads the same icon for the row it draws.
+        assert_eq!(super::bar_feature(feature("Pocket")).2, "extrude_cut");
+        assert!(!crate::icon_svg::resolve("extrude_cut").placeholder);
     }
 
     #[test]
@@ -2093,19 +2465,19 @@ mod tests {
         crate::i18n::install();
         use solidcraft_engine::doc::FeatureKind;
         let feature = FeatureKind::CapturePosition { moves: Vec::new(), joints: Vec::new() };
-        let cmd = solidcraft_engine::find_command("component.capture_position").unwrap();
+        let cmd = solidcraft_engine_app::find_command("component.capture_position").unwrap();
         let icon = super::icon_of(&feature);
         assert_eq!(icon, "capture");
         assert_eq!(icon, cmd.icon);
         assert!(!crate::icon_svg::resolve(icon).placeholder);
 
         let _en = solidcraft_ui_text::scope("en");
-        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let en_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         assert!(en_tip.head.contains("Capture Position"), "en head: {:?}", en_tip.head);
         assert!(!en_tip.head.contains("CapturePositionFeature"), "en head: {:?}", en_tip.head);
 
         let _ja = solidcraft_ui_text::scope("ja");
-        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None);
+        let ja_tip = super::feature_tooltip("CapturePosition1", "CapturePositionFeature", None, false, None, None);
         let ja_expected = solidcraft_ui_text::Locale::for_language("ja").text("cmd.component_capture_position");
         assert!(ja_tip.head.contains(ja_expected), "ja head: {:?}, expected: {ja_expected}", ja_tip.head);
     }
@@ -2178,7 +2550,7 @@ mod tests {
         h.app.ui.tab = "INSPECT".into();
         h.frames(3);
         assert!(crate::scenario::handle_at("history:play").is_some(), "Play sits in the History controls by default");
-        let command = solidcraft_engine::find_command("timeline.play").unwrap();
+        let command = solidcraft_engine_app::find_command("timeline.play").unwrap();
         let info = crate::render_workspace::interactive_command_info(&h.app, command);
         assert!(info.enabled);
         assert_eq!((info.label, info.icon), ("Play History", "timeline_play"));
@@ -3072,6 +3444,67 @@ mod tests {
         }
     }
 
+    /// A sketch or construction plane under the pointer or picked in the view lights its own
+    /// timeline item, as a face lights the feature that made it (#25290); an origin plane has none.
+    #[test]
+    fn a_sketch_or_construction_plane_hovered_or_picked_in_the_view_lights_its_timeline_item() {
+        use crate::viewport::Hit;
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Outline"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.session.doc.find_feature("Outline").unwrap().id;
+        let shelf = h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Shelf"})).unwrap()["feature"].as_u64().unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.viewport.hover_feature = None;
+
+        h.app.viewport.hover = Some(Hit::Profile { sketch, index: 0 });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered profile lights its sketch");
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: "x".into(), straight: true, point: Default::default(), ink_frame: None });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(sketch), "a hovered curve lights its sketch");
+        h.app.viewport.hover = Some(Hit::Plane { name: "Shelf".into(), point: Default::default(), feature: None });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), Some(shelf), "a hovered construction plane lights itself");
+        h.app.viewport.hover = Some(Hit::Plane { name: "XY".into(), point: Default::default(), feature: None });
+        assert_eq!(crate::timeline::hovered_feature(&h.app), None, "an origin plane is in no timeline");
+        h.app.viewport.hover = None;
+
+        h.app.run("select.set", json!({"items": [{"type": "profile", "sketch": sketch, "index": 0}]})).unwrap();
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a picked profile lights its sketch");
+        h.app.run("select.set", json!({"items": [{"type": "plane", "name": "Shelf"}]})).unwrap();
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(shelf), "a picked construction plane lights itself");
+
+        // In the open sketch, a point lights the sketch when hovered or picked, and so does a
+        // curve or point picked there, which names no sketch.
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        let point = h.app.run("sketch.point", json!({"point": [20, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+        h.app.viewport.hover = Some(Hit::SketchPoint { sketch, id: point.clone(), at: Default::default() });
+        assert_eq!(crate::timeline::from_view(&h.app), [Some(sketch), None], "a hovered sketch point lights its sketch");
+        h.app.viewport.hover = None;
+        h.app.run("select.set", json!({"items": [{"type": "sketch_point", "id": point}]})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::from_view(&h.app), [None, Some(sketch)], "a point picked in the open sketch lights it");
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "x".into(), sketch: None }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(sketch), "a curve picked in the open sketch lights it");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: "x".into() }];
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "with no sketch open, a bare point lights nothing");
+
+        // A point picked in the last sketch of the timeline stays picked after Finish Sketch (a
+        // command started from it takes it), but the next sketch opened is not lit for it.
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": "Side"})).unwrap();
+        let side_point = h.app.run("sketch.point", json!({"point": [5, 5]})).unwrap()["point"].as_str().unwrap().to_string();
+        h.app.run("select.set", json!({"items": [{"type": "sketch_point", "id": side_point}]})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        h.app.run("sketch.create", json!({"plane": "YZ", "name": "End"})).unwrap();
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert!(!h.app.session.selection.is_empty(), "the old point is still picked");
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "the next sketch is not lit for the last one's pick");
+    }
+
     /// A face picked in the view lights the feature that made it, the hole rather than the block
     /// it was cut into, and scrolls both timelines to it once; hovering finds the same feature.
     #[test]
@@ -3103,9 +3536,9 @@ mod tests {
             let names = solidcraft_engine::doc::naming::face_names(body);
             let index = names.iter().position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(hole)).unwrap();
             let plate = body.name.clone();
-            h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: plate.clone(), index, point: solidcore_record::Vec3::ZERO });
+            h.app.viewport.hover = Some(crate::viewport::Hit::Face { body: plate.clone(), index, point: cad_values::Vec3::ZERO });
             assert_eq!(crate::timeline::hovered_feature(&h.app), Some(hole), "left={left}: hovering the hole's face finds the hole");
-            h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: plate.clone(), point: solidcore_record::Vec3::ZERO });
+            h.app.viewport.hover = Some(crate::viewport::Hit::Vertex { body: plate.clone(), point: cad_values::Vec3::ZERO });
             assert_eq!(crate::timeline::hovered_feature(&h.app), Some(block), "left={left}: a vertex finds the feature that made its body");
             h.app.viewport.hover = None;
 
@@ -3129,12 +3562,13 @@ mod tests {
             triangles: [0, 1, 2].into(),
             color: None,
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
         };
         let imported = doc.add_feature(FeatureKind::MeshImport { file: "scan.stl".into(), meshes: vec![mesh] }, Some("Import Scan")).unwrap();
         let mut app = crate::SolveApp::new(solidcraft_engine::Session::new(doc), crate::Services::default());
         let world = crate::open_meshing::session_world(&app.session);
         let body = world.bodies.first().unwrap().name.clone();
-        let point = solidcore_record::Vec3::new(0.25, 0.25, 0.0);
+        let point = cad_values::Vec3::new(0.25, 0.25, 0.0);
         app.viewport.hover = Some(crate::viewport::Hit::Face { body: body.clone(), index: 0, point });
         assert_eq!(super::hovered_feature(&app), Some(imported));
         app.session.selection = vec![solidcraft_engine::Sel::Face { body, index: 0, point }];
@@ -3962,6 +4396,46 @@ mod tests {
             let names: Vec<_> = h.app.session.doc.features.iter().map(|feature| feature.name.as_str()).collect();
             assert_eq!(names, ["First", "Second"], "left={left}: crossing the marker keeps the order");
         }
+    }
+
+    /// #28536: a feature dragged to an end of a long history and held there scrolls it, so it can
+    /// be dropped where it was out of view.
+    #[test]
+    fn a_drag_held_at_an_end_of_the_history_scrolls_it() {
+        use crate::scenario::{handle_at, rect_of};
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        for i in 0..80 {
+            h.app.run("construct.plane.offset", json!({"base": "XY", "offset": i + 1, "name": format!("P{i}")})).unwrap();
+        }
+        h.settle();
+        // The bar starts at its end: the wheel brings it back to the start.
+        let marker = rect_of("history:marker").unwrap();
+        for _ in 0..4 {
+            h.frame_with(vec![
+                egui::Event::PointerMoved(egui::pos2(600.0, marker.center().y)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 10000.0),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Default::default(),
+                },
+            ]);
+            h.frames(8);
+        }
+        let first = handle_at("timeline:P0").unwrap();
+        let start = egui::pos2(first.x, first.y);
+        let end = egui::pos2(h.ctx.content_rect().right() - 2.0, first.y);
+        let button = |pressed, pos| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(start), button(true, start)]);
+        h.frame_with(vec![egui::Event::PointerMoved(start + egui::vec2(20.0, 0.0))]);
+        h.frame_with(vec![egui::Event::PointerMoved(end)]);
+        h.frames(240);
+        h.frame_with(vec![button(false, end)]);
+        h.settle();
+        let at = h.app.session.doc.features.iter().position(|f| f.name == "P0").unwrap();
+        assert_eq!(at, 79, "held at the end, the bar scrolls to its end and the drop lands there");
     }
 
     #[test]
@@ -4930,5 +5404,101 @@ mod tests {
         assert_eq!(cp.component, frame_comp, "CapturePosition belongs to active subcomponent");
         let names = shown(&mut h);
         assert!(names.contains(&"timeline:CapturePosition1".to_string()), "CapturePosition1 visible in active subcomponent timeline: {names:?}");
+    }
+
+    /// The walk behind the features other components made to a component's bodies runs when the
+    /// design or the model changes, not for a selection.
+    mod shared_walk {
+        use super::*;
+        use std::collections::HashSet;
+
+        fn walks() -> usize {
+            crate::timeline_scope::TOUCH_WALKS.with(std::cell::Cell::get)
+        }
+
+        /// The walk done again at every call, as before.
+        fn fresh(app: &crate::SolveApp, within: &HashSet<u64>) -> HashSet<u64> {
+            let doc = &app.session.doc;
+            let by_body = app.session.body_features();
+            let state = app.session.model.state();
+            let owners = doc.model_body_components(&state);
+            let mut out = HashSet::new();
+            for (body, owner) in state.bodies.iter().zip(&owners) {
+                if within.contains(owner) {
+                    for id in by_body.get(&body.name).into_iter().flatten() {
+                        if doc.feature(*id).is_some_and(|f| !within.contains(&f.component)) {
+                            out.insert(*id);
+                        }
+                    }
+                }
+            }
+            out
+        }
+
+        /// Does `act`, then asks for B's shared features: the walk runs once if `walked`, else not
+        /// at all, and the answer is the fresh walk's. A second ask walks nothing.
+        fn check(h: &mut Harness, b: u64, what: &str, walked: bool, act: impl FnOnce(&mut Harness)) -> HashSet<u64> {
+            act(h);
+            let within = crate::timeline_scope::components_within(&h.app, b);
+            let before = walks();
+            let kept = crate::timeline_scope::shared_feature_ids(&h.app, &within);
+            assert_eq!(walks() - before, usize::from(walked), "{what}: walks");
+            assert_eq!(kept, fresh(&h.app, &within), "{what}: the shared features");
+            assert_eq!(crate::timeline_scope::shared_feature_ids(&h.app, &within), kept, "{what}: asked again");
+            assert_eq!(walks() - before, usize::from(walked), "{what}: asked again, no walk");
+            kept
+        }
+
+        #[test]
+        fn the_walk_follows_the_design_and_the_model_not_a_selection() {
+            let mut h = Harness::new();
+            let (cut, a) = two_parts_one_cut(&mut h);
+            h.app.run("component.activate", json!({ "component": "B" })).unwrap();
+            let b = h.app.session.doc.components.iter().find(|c| c.name == "B").expect("part B").id;
+            let shared = check(&mut h, b, "first ask", true, |_| {});
+            assert!(shared.contains(&cut), "A's cut shows in B's history");
+
+            let revision = h.app.session.revision;
+            for (what, item) in [("a feature", json!({"type": "feature", "id": cut})), ("a body", json!({"type": "body", "name": "BoxB"}))] {
+                check(&mut h, b, what, false, |h| {
+                    h.app.run("select.set", json!({"items": [item]})).unwrap();
+                });
+            }
+            assert!(h.app.session.revision > revision, "a selection does count the session's revision up");
+            let model_revision = h.app.session.model_revision();
+            for visible in [false, true] {
+                check(&mut h, b, "hiding or showing a body", false, |h| {
+                    h.app.run("browser.visibility", json!({"items": ["BoxB"], "visible": visible})).unwrap();
+                });
+            }
+            assert_eq!(h.app.session.model_revision(), model_revision, "visibility leaves the model's revision alone");
+
+            check(&mut h, b, "a new feature", true, |h| {
+                h.app
+                    .run("solid.box", json!({ "corner": [20, 20, 0], "length": 5, "width": 5, "height": 5, "name": "BoxB2", "body_name": "BoxB2" }))
+                    .unwrap();
+            });
+            check(&mut h, b, "the marker moved back", true, |h| {
+                h.app.run("timeline.roll_to", json!({ "position": 1 })).unwrap();
+            });
+            check(&mut h, b, "the marker moved forward", true, |h| {
+                h.app.run("timeline.roll_to", json!({ "position": 4 })).unwrap();
+            });
+            check(&mut h, b, "undo", true, |h| {
+                h.app.run("edit.undo", json!({})).unwrap();
+            });
+            // The first edit copies the shared document; the second changes that copy in place,
+            // at the same address and with the model untouched.
+            check(&mut h, b, "a document edit", true, |h| {
+                h.app.session.doc_mut();
+            });
+            check(&mut h, b, "an edit in place", true, |h| {
+                h.app.session.doc_mut().body_components.insert("BoxB".into(), a);
+            });
+            let mut parked = None;
+            let other = solidcraft_engine::Session::new((*h.app.session.doc).clone());
+            check(&mut h, b, "another tab's design", true, |h| parked = Some(std::mem::replace(&mut h.app.session, other)));
+            check(&mut h, b, "back to the first tab", true, |h| h.app.session = parked.take().expect("the first tab"));
+        }
     }
 }

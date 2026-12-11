@@ -3,11 +3,11 @@
 
 use std::borrow::Cow;
 
+use cad_values::Vec2;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
-use solidcore_record::Vec2;
 
 use super::check::whole;
 use super::sketch_ends::SketchTarget;
@@ -238,10 +238,19 @@ impl JsonSchema for PointOrSnap {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DrawId(pub String);
 
-/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named).
-fn id_problem(id: &str) -> Option<String> {
-    (!solidcraft_doc::persistent_name::text_fits_name(id))
-        .then(|| format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"))
+/// `id`, or an entry of `ids`, as `named_id` refuses it (the entry's position is not named): an
+/// id that cannot be written into a face name whole, and an id a design file cannot keep. A
+/// feature that picks a profile by its curves saves their ids, and the file's reader takes no
+/// id there that holds a control character. An id with a line break was taken here, and a
+/// design that extruded its profile could no longer be saved.
+pub(crate) fn id_problem(id: &str) -> Option<String> {
+    if !solidcraft_doc::persistent_name::text_fits_name(id) {
+        return Some(format!("the id `{id}` cannot be written into a name whole; give an id without `|`, `,`, `~`, `#`, `]`, `(` or `)`"));
+    }
+    if id.chars().any(char::is_control) {
+        return Some(format!("the id {id:?} holds a control character (a line break or a tab, say), which a design file cannot keep in an id"));
+    }
+    None
 }
 
 impl<'de> Deserialize<'de> for DrawId {
@@ -405,10 +414,15 @@ pub struct PointParams {
     /// Where the point goes, or the snap that makes it.
     pub point: PointOrSnap,
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
+    /// The point keeps it when it lands on an existing point: it is never merged into that point.
+    /// With `connect` on and a point not placed by expressions, it is made coincident with it.
     #[serde(default)]
     pub id: Option<DrawId>,
-    /// Make the new point coincident with an existing point it lands exactly on (the origin
-    /// too). Default: true. Ignored when `point` is a snap.
+    /// Join the new point to an existing point it lands exactly on (the origin too): merged into
+    /// it when no `id` is given and neither point is special (the origin, linked, fixed, placed
+    /// by or named in expressions, owned by a pattern or offset), otherwise made coincident with
+    /// it. A point placed by expressions is not joined. Default: true. Ignored when `point` is a
+    /// snap.
     #[serde(default)]
     pub connect: Option<bool>,
 }
@@ -453,11 +467,13 @@ pub struct CircleTwoPointParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// One end of the diameter, as [x, y] or {x, y} in mm. An expression, a point's id or a
-    /// snap is not taken.
-    pub p0: PlainPoint,
-    /// The other end of the diameter. Not the same point as `p0`.
-    pub p1: PlainPoint,
+    /// One end of the diameter, as [x, y] or {x, y} in mm. A coordinate typed as an expression
+    /// over the design's parameters makes the ends points of their own on a construction
+    /// diameter, fixed where the parameters put them, so the circle follows them. A point's id or
+    /// a snap is not taken.
+    pub p0: CornerPoint,
+    /// The other end of the diameter, given as `p0` is. Not the same point as `p0`.
+    pub p1: CornerPoint,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -568,15 +584,16 @@ pub struct SlotCenterToCenterParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The centre of one round end, as [x, y] or {x, y} in mm. An expression, a point's id or a
-    /// snap is not taken.
+    /// The centre of one round end, as [x, y] or {x, y} in mm. A coordinate typed as an
+    /// expression over the design's parameters fixes the centre where they put it, so it follows
+    /// them. A point's id or a snap is not taken.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p0: Option<PlainPoint>,
-    /// The centre of the other round end. Not the same point as `p0`.
+    #[schemars(with = "CornerPoint")]
+    pub p0: Option<CornerPoint>,
+    /// The centre of the other round end, given as `p0` is. Not the same point as `p0`.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p1: Option<PlainPoint>,
+    #[schemars(with = "CornerPoint")]
+    pub p1: Option<CornerPoint>,
     /// The width of the slot, in mm: a number, or an expression over the design's parameters,
     /// which makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present")]
@@ -595,15 +612,18 @@ pub struct SlotOverallParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The outer end of one round end, on the slot's axis, as [x, y] or {x, y} in mm. An
-    /// expression, a point's id or a snap is not taken.
+    /// The outer end of one round end, on the slot's axis, as [x, y] or {x, y} in mm. A
+    /// coordinate typed as an expression over the design's parameters adds a point there, on the
+    /// round end and the slot's centre line, fixed where the parameters put it, so the slot
+    /// follows them. A point's id or a snap is not taken.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p0: Option<PlainPoint>,
-    /// The outer end of the other round end. The distance from `p0` must be more than `width`.
+    #[schemars(with = "CornerPoint")]
+    pub p0: Option<CornerPoint>,
+    /// The outer end of the other round end, given as `p0` is. The distance from `p0` must be
+    /// more than `width`.
     #[serde(default, deserialize_with = "present")]
-    #[schemars(with = "PlainPoint")]
-    pub p1: Option<PlainPoint>,
+    #[schemars(with = "CornerPoint")]
+    pub p1: Option<CornerPoint>,
     /// The width of the slot, in mm: a number, or an expression over the design's parameters,
     /// which makes the width a dimension driven by them. Positive.
     #[serde(default, deserialize_with = "present")]
@@ -788,8 +808,14 @@ pub struct RectTwoPointParams {
     /// One corner. A coordinate typed as an expression holds the corner where the parameters put
     /// it; a snap holds it on the curve, midpoint, crossing or model vertex it names.
     pub p0: CornerOrSnap,
-    /// The opposite corner, given as `p0` is. It must differ from `p0` in both x and y.
+    /// The opposite corner, given as `p0` is. It must differ from `p0` in both x and y, or in
+    /// at least one coordinate when `equal` is true.
     pub p1: CornerOrSnap,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger pointer extent sets the square size, retaining its quadrant.
+    /// The equality is retained with either value of `rotatable`.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -817,8 +843,13 @@ pub struct RectThreePointParams {
     /// The other end of the first edge. Not the same point as `p0`.
     pub p1: PlainPoint,
     /// A point on the opposite edge: its distance from the first edge is the rectangle's width.
-    /// Not on the first edge's line.
+    /// Not on the first edge's line, unless `equal` is true (then a point on the line selects
+    /// the left side, looking from `p0` to `p1`).
     pub p2: PlainPoint,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The first edge keeps its length and direction; `p2` chooses the side of that edge.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -840,8 +871,13 @@ pub struct RectCenterParams {
     /// it; a snap holds it on the curve, midpoint, crossing or model vertex it names.
     pub center: CornerOrSnap,
     /// One corner, in any quadrant round the centre, given as `center` is. It must differ from
-    /// `center` in both x and y.
+    /// `center` in both x and y, or in at least one coordinate when `equal` is true.
     pub corner: CornerOrSnap,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger center-to-corner offset sets half the side length, retaining its quadrant.
+    /// The equality is retained with either value of `rotatable`.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -899,12 +935,17 @@ pub struct RectRoundedParams {
     /// One corner of the rectangle before rounding. A coordinate typed as an expression holds the
     /// corner where the parameters put it. A snap is not taken.
     pub p0: CornerPoint,
-    /// The opposite corner. It must differ from `p0` in both x and y.
+    /// The opposite corner. It must differ from `p0` in both x and y, or in at least one
+    /// coordinate when `equal` is true.
     pub p1: CornerPoint,
     /// The corner radius, in mm: a number or an expression over the design's parameters. Positive
     /// and less than half the shorter side. One radius dimension holds it; the other arcs are
     /// equal to it.
     pub radius: LengthExpr,
+    /// Make the initial rectangle square and keep adjacent sides equal. Default: false.
+    /// The larger pointer extent sets the square size, retaining its quadrant.
+    #[serde(default)]
+    pub equal: Option<bool>,
     /// Draw construction geometry, which is not part of a profile. Default: false.
     #[serde(default)]
     pub construction: Option<bool>,
@@ -921,8 +962,10 @@ pub struct PolygonInscribedParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The centre, as [x, y] or {x, y} in mm. An expression, a point's id or a snap is not taken.
-    pub center: PlainPoint,
+    /// The centre, as [x, y] or {x, y} in mm. A coordinate typed as an expression over the
+    /// design's parameters fixes the centre where they put it, so the polygon follows them. A
+    /// point's id or a snap is not taken.
+    pub center: CornerPoint,
     /// The distance from the centre to each corner, in mm. Positive. Wins over `diameter`. Give
     /// one of the two.
     #[serde(default)]
@@ -950,8 +993,10 @@ pub struct PolygonCircumscribedParams {
     /// The sketch to draw in: its feature id or name. Default: the one being edited.
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
-    /// The centre, as [x, y] or {x, y} in mm. An expression, a point's id or a snap is not taken.
-    pub center: PlainPoint,
+    /// The centre, as [x, y] or {x, y} in mm. A coordinate typed as an expression over the
+    /// design's parameters fixes the centre where they put it, so the polygon follows them. A
+    /// point's id or a snap is not taken.
+    pub center: CornerPoint,
     /// The distance from the centre to the middle of each side, in mm: a number, or an
     /// expression over the design's parameters, which makes the size a dimension driven by them
     /// so the polygon follows them. Positive. Wins over `diameter`. Give one of the two.
@@ -1148,7 +1193,3 @@ pub struct PolygonResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "sketch_shapes_tests.rs"]
-mod tests;

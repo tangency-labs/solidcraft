@@ -1,7 +1,8 @@
 //! The Design Properties window (#1015): the design's project, part number, revision, author,
 //! organization, description, material, finish (with a list of common finishes to pick from; a
 //! design that is one part carries them itself, #20114) and licence, and a read-only list of the data other tools keep in
-//! the design. OK applies the edited fields through one `document.metadata.set` (one undo step);
+//! the design, and how hard its saves compress the saved model (#19988). OK applies the edited
+//! fields through one `document.metadata.set` (one undo step);
 //! Cancel and the close button change nothing. File → Design Properties…, the Browser's
 //! Document Settings, the root component's menu and `ui.start` of `document.metadata` or
 //! `document.metadata.set` open it. [`show_object`] draws the Properties card (mass, volume, area,
@@ -10,13 +11,14 @@
 //! about; both are `ui_kit::Window` cards. While the card is open, [`overlay`] marks the centre
 //! of mass in the view with the principal axes standing out of it.
 
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
-use solidcore_record::Vec3;
-use solidcraft_engine::doc::metadata::{DESCRIPTION, FINISH, Owner, keys};
+use solidcraft_engine::doc::metadata::{CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
@@ -35,33 +37,43 @@ pub struct DesignProperties {
     pub opened: Vec<String>,
     /// The fields as edited.
     pub fields: Vec<String>,
+    /// The design's own saved-model level when the window opened; `None` when it has none and
+    /// saves as Preferences says.
+    pub opened_level: Option<u8>,
+    /// The level as picked.
+    pub level: Option<u8>,
     /// The last refusal from `document.metadata.set`.
     pub error: Option<String>,
-    /// What the fields were when OK was refused: `error` stays only while they still are.
-    refused: Option<Vec<String>>,
+    /// What the fields and the level were when OK was refused: `error` stays only while they still are.
+    refused: Option<(Vec<String>, Option<u8>)>,
 }
 
 impl DesignProperties {
     pub fn new(app: &SolveApp) -> Self {
         let m = &app.session.doc.metadata;
         let opened: Vec<String> = keys(Owner::Design).map(|k| m.text(k.name).unwrap_or_default().to_string()).collect();
-        DesignProperties { fields: opened.clone(), opened, error: None, refused: None }
+        let opened_level = m.cache_level();
+        DesignProperties { fields: opened.clone(), opened, opened_level, level: opened_level, error: None, refused: None }
     }
 
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
-        self.refused = Some(self.fields.clone());
+        self.refused = Some((self.fields.clone(), self.level));
         self.error = Some(error);
     }
 
     /// The fields that differ from what the window opened with, as `document.metadata.set`
-    /// takes them (empty text removes the key).
+    /// takes them (empty text removes the key, and so does no level).
     pub fn changes(&self) -> Map<String, Value> {
-        keys(Owner::Design)
+        let mut values: Map<String, Value> = keys(Owner::Design)
             .zip(self.opened.iter().zip(&self.fields))
             .filter(|(_, (was, now))| was != now)
             .map(|(k, (_, now))| (k.name.to_string(), Value::String(now.clone())))
-            .collect()
+            .collect();
+        if self.level != self.opened_level {
+            values.insert(CACHE_LEVEL.to_string(), self.level.map_or(Value::Null, Value::from));
+        }
+        values
     }
 }
 
@@ -91,11 +103,45 @@ fn preview(v: &Value) -> String {
     if text.chars().count() <= PREVIEW_CHARS { text } else { format!("{}…", text.chars().take(PREVIEW_CHARS).collect::<String>()) }
 }
 
+/// The "Saved model compression" row (#19988): the design's own level by the names Preferences
+/// gives the levels, or "Default (…)" naming the Preferences choice a design without one saves
+/// with. A level a script set that has no name is listed as "Level N" while the design has it.
+fn compression_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
+    use crate::prefs::SavedModelCompression as Choice;
+    let name = |choice: Choice| match choice {
+        Choice::Fastest => tr!(app, "prefs.saved_model_compression.fastest").to_string(),
+        Choice::Balanced => tr!(app, "prefs.saved_model_compression.balanced").to_string(),
+        Choice::Smallest => tr!(app, "prefs.saved_model_compression.smallest").to_string(),
+    };
+    let follows = name(app.preferences.saved_model_compression);
+    let mut levels: Vec<Option<u8>> = vec![None];
+    let mut options = vec![tr!("ui.design_properties.compression_default", choice = &follows).to_string()];
+    for choice in Choice::ALL {
+        levels.push(Some(choice.level()));
+        options.push(name(choice));
+    }
+    for level in [d.opened_level, d.level].into_iter().flatten() {
+        if !levels.contains(&Some(level)) {
+            levels.push(Some(level));
+            options.push(tr!("ui.design_properties.compression_level", level = &level.to_string()).to_string());
+        }
+    }
+    let was = levels.iter().position(|level| *level == d.level).unwrap_or(0);
+    let mut selected = was;
+    let labels: Vec<&str> = options.iter().map(String::as_str).collect();
+    let label = tr!(app, "prefs.saved_model_compression").to_string();
+    let tip = tr!(app, "ui.design_properties.compression_tip").to_string();
+    ui_kit::row(ui, &label, |ui| ui_kit::dropdown(ui, "sc_design_properties_compression", &mut selected, &labels)).on_hover_text(tip);
+    if selected != was {
+        d.level = levels.get(selected).copied().flatten();
+    }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.design_properties.take() else { return };
     // A refused OK's message is about the fields it ran with (#641): once they change, it goes.
-    if d.refused.as_ref().is_some_and(|was| *was != d.fields) {
+    if d.refused.as_ref().is_some_and(|(fields, level)| *fields != d.fields || *level != d.level) {
         d.error = None;
         d.refused = None;
     }
@@ -111,9 +157,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if key == DESCRIPTION {
                 ui_kit::multiline_text_field(ui, label, egui::Id::unique(("sc_design_properties", key)), field);
             } else if key == FINISH {
-                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field));
+                ui_kit::row(ui, label, |ui| crate::finish_field::editor(ui, "design_properties", field, ui_kit::scrollable_text_field));
             } else {
-                ui_kit::row(ui, label, |ui| ui_kit::text_field(ui, field, ""));
+                ui_kit::row(ui, label, |ui| ui_kit::scrollable_text_field(ui, field, ""));
             }
             // Saved by another tool as something other than text: kept unless typed over.
             if metadata.get(key).is_some() && metadata.text(key).is_none() && d.opened.get(i).is_some_and(String::is_empty) {
@@ -121,6 +167,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
+        compression_row(app, ui, &mut d);
         let others: Vec<(&String, &Value)> = metadata.others().collect();
         if !others.is_empty() {
             let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
@@ -149,6 +196,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
 pub fn open_object(app: &mut SolveApp, command: &str, params: &Value, fallback: String) {
     close_object(app);
     app.menu.props_follows = Some(app.session.selection.clone());
+    app.menu.props_of = Some(Asked { command: command.to_string(), params: params.clone(), fallback: fallback.clone(), design: design(app) });
     // A large assembly takes seconds to measure, which froze the window (#5203): measured on a
     // copy beside it, the card shows when done. Headless and in tests (no wait set), here.
     // The worker reports how many bodies it has measured, and stops when the card closes (#8706).
@@ -184,6 +232,33 @@ pub fn close_object(app: &mut SolveApp) {
     app.menu.props = None;
     app.menu.props_measuring = None;
     app.menu.props_follows = None;
+    app.menu.props_of = None;
+}
+
+/// What the Properties window measured, and the design it measured.
+pub struct Asked {
+    command: String,
+    params: Value,
+    fallback: String,
+    design: (String, usize, u64),
+}
+
+/// The design as the quick readout keys its measurement: the document, its address and the
+/// model's revision (selecting or hiding an item leaves it).
+fn design(app: &SolveApp) -> (String, usize, u64) {
+    (app.session.document_id.clone(), Arc::as_ptr(&app.session.doc) as usize, app.session.model_revision())
+}
+
+/// The open window follows the design too: a parameter edited, undo, a script or an agent
+/// changing what it measured measures it again, so the card never shows the design as it was.
+fn follow_design(app: &mut SolveApp) {
+    // Closed, or refused: nothing is shown to follow it.
+    if app.menu.props.is_none() && app.menu.props_measuring.is_none() {
+        return;
+    }
+    let Some(asked) = app.menu.props_of.as_ref().filter(|asked| asked.design != design(app)) else { return };
+    let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
+    open_object(app, &command, &params, fallback);
 }
 
 /// What Properties measures for `selection`: the one placement selected, or the bodies when
@@ -357,9 +432,9 @@ fn point(v: &Value) -> Option<Vec3> {
 /// significant digits; never a signed zero.
 fn number_text(app: &SolveApp, x: f64) -> String {
     let decimals = i32::from(app.preferences.length_decimals.min(8));
-    let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().log10().floor() as i32 };
+    let lead = if x == 0.0 || !x.is_finite() { 0 } else { x.abs().det_log10().floor() as i32 };
     let digits = decimals.max(2 - lead).clamp(0, 12);
-    let x = if x.abs() < 0.5 * 10f64.powi(-digits) { 0.0 } else { x };
+    let x = if x.abs() < 0.5 * 10f64.det_powi(-digits) { 0.0 } else { x };
     format!("{x:.*}", digits as usize)
 }
 
@@ -406,8 +481,7 @@ fn inertia_rows(app: &SolveApp, total: &Value) -> Vec<(String, Vec<String>)> {
     }
     for (n, axis) in total["principal_axes"].as_array().into_iter().flatten().enumerate() {
         let Some(e) = point(axis) else { continue };
-        let label = tr!("ui.properties.principal_axis", number = &(n + 1).to_string());
-        rows.push((label, [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
+        rows.push((axis_label(n), [e.x, e.y, e.z].map(|x| format!("{:.4}", if x.abs() < 5e-5 { 0.0 } else { x })).to_vec()));
     }
     rows
 }
@@ -430,27 +504,112 @@ fn centre_and_axes(v: &Value) -> Option<(Vec3, Vec<Vec3>, f64)> {
     Some((centre, axes, reach.filter(|r| r.is_finite() && *r > 0.0).unwrap_or(10.0)))
 }
 
+/// What the view writes at the tip of the `n`th principal axis (from 0): the name of the
+/// window's row for it, so the line cannot be taken for a coordinate axis (#24488).
+fn axis_label(n: usize) -> String {
+    tr!("ui.properties.principal_axis", number = &(n + 1).to_string())
+}
+
 /// While the Properties window is open: its centre of mass, with each principal axis standing
-/// out of it in the X, Y and Z colours in turn and numbered as the window lists them (#8095).
+/// out of it (#8095) in the principal axis colours, never the X, Y and Z ones, and named at its
+/// tip as the window's row names it, "Principal axis 1" (#24488).
 pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let Some((centre, axes, reach)) = app.menu.props.as_ref().and_then(|(_, v)| centre_and_axes(v)) else { return };
     let Some(at) = proj.to_screen(centre) else { return };
     let tk = solidcraft_theme::Tokens::view();
-    for (n, (axis, colour)) in axes.iter().zip(tk.axes()).enumerate() {
+    for (n, (axis, colour)) in axes.iter().zip(tk.principal_axes()).enumerate() {
         let Some(tip) = proj.to_screen(centre + *axis * reach) else { continue };
         painter.line_segment([at, tip], Stroke::new(2.0, colour));
-        painter.text(tip, Align2::LEFT_BOTTOM, (n + 1).to_string(), FontId::proportional(tk.font_small), colour);
+        painter.text(tip, Align2::LEFT_BOTTOM, axis_label(n), FontId::proportional(tk.font_small), colour);
     }
     painter.circle(at, 6.0, tk.panel.gamma_multiply(0.8), Stroke::new(1.6, tk.accent));
     painter.line_segment([at - egui::vec2(10.0, 0.0), at + egui::vec2(10.0, 0.0)], Stroke::new(1.2, tk.accent));
     painter.line_segment([at - egui::vec2(0.0, 10.0), at + egui::vec2(0.0, 10.0)], Stroke::new(1.2, tk.accent));
 }
 
+/// Each item once, in the order first seen, with how many times it came. A properties reply
+/// names a body once per placement, so a part placed 200 times comes 200 times.
+fn counted<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<(&'a str, usize)> {
+    let mut out: Vec<(&str, usize)> = Vec::new();
+    let mut at: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for item in items {
+        match at.get(item).and_then(|&i| out.get_mut(i)) {
+            Some((_, count)) => *count += 1,
+            None => {
+                at.insert(item, out.len());
+                out.push((item, 1));
+            }
+        }
+    }
+    out
+}
+
+/// `text`, with ` ×count` after it when it came more than once.
+fn with_count(text: &str, count: usize) -> String {
+    if count > 1 { format!("{text} ×{count}") } else { text.to_string() }
+}
+
+/// A body a reply left out of every total because it could not be measured (#24263).
+struct Unmeasured {
+    name: String,
+    /// How many placements of it the reply named.
+    count: usize,
+    /// Why, when the reply says.
+    reason: Option<String>,
+}
+
+impl Unmeasured {
+    /// As the window names it: `Sliver ×200 (nonpositive mass or volume)`.
+    fn text(&self) -> String {
+        let named = with_count(&self.name, self.count);
+        match self.reason.as_deref().filter(|r| !r.trim().is_empty()) {
+            Some(reason) => format!("{named} ({})", crate::i18n::tr_diagnostic(reason)),
+            None => named,
+        }
+    }
+}
+
+/// The engine's words for a body it could not measure, in every such warning.
+const NOT_MEASURED: &str = "could not be measured";
+
+/// Why `component.properties` could not measure `name`, read from its warning
+/// "body `name` could not be measured (reason): it adds no mass"; none when no warning says so.
+fn reason_in_warnings<'w>(warnings: &[&'w str], name: &str) -> Option<&'w str> {
+    let head = format!("body `{name}` {NOT_MEASURED} (");
+    warnings.iter().copied().find_map(|w| w.strip_prefix(head.as_str())?.strip_suffix("): it adds no mass"))
+}
+
+/// The bodies a reply left out of every total because they could not be measured, each once:
+/// `component.properties` and `occurrence.properties` name a body once per placement, its reason
+/// in its warning; `inspect.measure` gives each body once as `{body, reason}`.
+fn unmeasured_bodies(v: &Value, warnings: &[&str]) -> Vec<Unmeasured> {
+    let entries: &[Value] = v["unmeasured_bodies"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let names = entries.iter().filter_map(|b| b.as_str().or_else(|| b["body"].as_str()));
+    counted(names)
+        .into_iter()
+        .map(|(name, count)| {
+            let given = entries.iter().find(|b| b["body"].as_str() == Some(name)).and_then(|b| b["reason"].as_str());
+            let reason = given.or_else(|| reason_in_warnings(warnings, name)).map(str::to_string);
+            Unmeasured { name: name.to_string(), count, reason }
+        })
+        .collect()
+}
+
+/// The reply's warnings the window shows, each once: not those that only say a listed body could
+/// not be measured, which the list of such bodies already says, with its reason.
+fn other_warnings(warnings: &[&str], unmeasured: &[Unmeasured]) -> Vec<String> {
+    let about_unmeasured = |w: &str| w.contains(NOT_MEASURED) && unmeasured.iter().any(|u| !u.name.is_empty() && w.contains(u.name.as_str()));
+    let others = warnings.iter().copied().filter(|w| !about_unmeasured(w));
+    counted(others).into_iter().map(|(w, count)| with_count(&crate::i18n::tr_diagnostic(w), count)).collect()
+}
+
 /// Draw the Properties window of the body or component the menu asked about (mass, volume,
 /// area, centre of mass, bounding box and counts; a component's first moments and moment of
-/// inertia; an occurrence's position and rotation), when it is open. Close dismisses it.
+/// inertia; an occurrence's position and rotation), when it is open. Bodies left out of the
+/// totals, and the reply's warnings, are said under them. Close dismisses it.
 pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     follow_selection(app);
+    follow_design(app);
     show_measuring(app, ctx);
     let Some((title, v)) = app.menu.props.clone() else { return };
     let number = |x: &Value, k: &str| x.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
@@ -467,9 +626,10 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     if !bodies.is_empty() && skipped == bodies.len() as u64 {
         rows.push(("", solidcraft_ui_text::tr_label("Open surface — no volume").to_string()));
     } else {
-        rows.push(("Mass", format!("{:.3} g", number(total, "mass_g"))));
+        rows.push(("Mass", crate::prefs::show_mass(app, number(total, "mass_g"))));
         if let Some(mass) = v["physical_override"]["mass"].as_f64() {
-            rows.push(("Mass override", format!("{mass:.3} kg")));
+            // The override is in kilograms; it shows as the Mass row does.
+            rows.push(("Mass override", crate::prefs::show_mass(app, mass * 1000.0)));
         }
         rows.push(("Volume", crate::prefs::show_mm(app, number(total, "volume_mm3"), 3)));
     }
@@ -498,11 +658,28 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         let m: Vec<String> = [m.x, m.y, m.z].iter().map(|x| number_text(app, x * k)).collect();
         format!("({}) g·{unit}", m.join(", "))
     });
+    // #24263: a body that could not be measured is in none of the figures above, which then read
+    // as the whole selection's unless the window says which bodies they leave out, and why.
+    // A body is named once per placement in the reply: listed once here, with the count.
+    let reply_warnings: Vec<&str> = v["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    let unmeasured = unmeasured_bodies(&v, &reply_warnings);
+    let unmeasured_text = (!unmeasured.is_empty()).then(|| {
+        let named: Vec<String> = unmeasured.iter().map(Unmeasured::text).collect();
+        tr!("ui.properties.unmeasured", bodies = &named.join(", "))
+    });
+    let warnings = other_warnings(&reply_warnings, &unmeasured);
+    // The closed bodies whose mesh does not close, which leave the tensor unknown.
+    let omitted: Vec<String> = counted(total["inertia_omitted_bodies"].as_array().into_iter().flatten().filter_map(Value::as_str))
+        .into_iter()
+        .map(|(name, count)| with_count(name, count))
+        .collect();
+    let omitted_text = (!omitted.is_empty()).then(|| tr!("ui.properties.inertia_omitted", bodies = &omitted.join(", ")));
     let inertia = inertia_rows(app, total);
     let note = tr!("ui.properties.inertia_note", unit = unit);
     // A component's closed bodies have mass, but a mesh that would not close gave no tensor.
-    let unavailable =
-        inertia.is_empty() && total["inertia_g_mm2"].is_null() && number(total, "mass_g") > 0.0 && total.get("first_moment_g_mm").is_some();
+    let unavailable = inertia.is_empty()
+        && total["inertia_g_mm2"].is_null()
+        && ((number(total, "mass_g") > 0.0 && total.get("first_moment_g_mm").is_some()) || omitted_text.is_some());
     let (first_label, section, unavailable_text) = (
         tr!(app, "ui.properties.first_moments").to_string(),
         tr!(app, "ui.properties.inertia").to_string(),
@@ -521,6 +698,12 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 let name = format!("{label}: {value}");
                 ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
             }
+            if let Some(text) = &unmeasured_text {
+                ui_kit::text(ui, text, ui_kit::Text::Report("unmeasured_bodies", false));
+            }
+            for (n, warning) in warnings.iter().enumerate() {
+                ui_kit::text(ui, warning, ui_kit::Text::Note(&format!("properties_warning_{n}")));
+            }
             if let Some(placement) = &placement {
                 copied |= show_placement(app, ui, placement, &copy_hint);
             }
@@ -532,6 +715,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
                     if unavailable {
                         ui_kit::text(ui, &unavailable_text, ui_kit::Text::Note("inertia_unavailable"));
+                        if let Some(text) = &omitted_text {
+                            ui_kit::text(ui, text, ui_kit::Text::Note("inertia_omitted_bodies"));
+                        }
                         return;
                     }
                     ui_kit::text(ui, &note, ui_kit::Text::Note("inertia_note"));
@@ -669,6 +855,37 @@ mod tests {
     }
 
     #[test]
+    fn the_mass_follows_the_mass_unit_and_decimals() {
+        let defaults = crate::prefs::Prefs::default();
+        assert_eq!((defaults.mass_unit.as_str(), defaults.mass_decimals), ("kg", 2), "kilograms at 2 decimals by default");
+        let mut h = Harness::new();
+        let measured = |grams: f64| json!({"bodies": [], "total": {"mass_g": grams, "volume_mm3": 1.0, "area_mm2": 1.0}});
+        for (grams, unit, decimals, shown) in [
+            (9420.0, "kg", 2, "9.42 kg"),
+            (9420.0, "g", 1, "9420.0 g"),
+            (9420.0, "lb", 2, "20.77 lb"),
+            (1.29, "kg", 2, "0.0013 kg"),
+            // A saved unit that isn't a mass unit: kilograms, at the decimals chosen. Too many
+            // decimals: 8, as for a length.
+            (9420.0, "mm", 3, "9.420 kg"),
+            (9420.0, "kg", 40, "9.42000000 kg"),
+        ] {
+            (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = (unit.into(), decimals);
+            h.app.menu.props = Some(("Plate".into(), measured(grams)));
+            h.frames(2);
+            assert!(h.widget(shown).is_some(), "{grams} g in {unit} at {decimals} places reads {shown}");
+        }
+        // A component's mass override (kilograms) follows the same setting.
+        (h.app.preferences.mass_unit, h.app.preferences.mass_decimals) = ("g".into(), 1);
+        let mut overridden = measured(9420.0);
+        overridden["physical_override"] = json!({"mass": 2.5});
+        h.app.menu.props = Some(("Motor".into(), overridden));
+        h.frames(2);
+        assert!(h.widget("2500.0 g").is_some(), "the 2.5 kg override in grams");
+        assert_eq!(crate::prefs::show_mass(&h.app, f64::NAN), "—", "a mass that isn't a number");
+    }
+
+    #[test]
     fn active_form_refuses_the_properties_window_without_queuing_it() {
         let mut h = Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"box"})).unwrap();
@@ -776,7 +993,7 @@ mod tests {
     /// its centre of mass with three principal axes a third of the box's diagonal long.
     #[test]
     fn the_measure_panels_properties_button_opens_the_window_with_the_moment_of_inertia() {
-        use solidcore_record::Vec3;
+        use cad_values::Vec3;
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
         h.step(&json!({"start": "component.properties"})).unwrap();
@@ -790,6 +1007,12 @@ mod tests {
         assert!((centre - Vec3::new(5.0, 10.0, 15.0)).len() < 1e-9, "{centre:?}");
         assert_eq!(axes, [Vec3::Z, Vec3::Y, Vec3::X * -1.0]);
         assert!((reach - 1400f64.sqrt() / 3.0).abs() < 1e-9, "{reach}");
+        // #24488: each axis is named as its row and drawn in none of the X, Y and Z colours.
+        assert_eq!(super::axis_label(2), "Principal axis 3");
+        let tk = solidcraft_theme::Tokens::view();
+        for colour in tk.principal_axes() {
+            assert!(!tk.axes().contains(&colour), "{colour:?} is an X, Y or Z colour");
+        }
         assert_eq!(super::window_title("Untitled", &v), "Properties", "the whole design's card has no file name in its title");
 
         // Copy matrix: the shown tensor, three tab-separated rows at full precision.
@@ -814,7 +1037,7 @@ mod tests {
         assert!((rows[0][0] - m * (400.0 + 900.0) / 12.0).abs() < 1e-6 * rows[0][0] && rows[0][1] == 0.0, "{text}");
 
         // #12218: a click on a value copies it as shown, and the status bar says so.
-        let mass = format!("{m:.3} g");
+        let mass = crate::prefs::show_mass(&h.app, m);
         // It reads as what it is and its value.
         let [x, y] = h.widget(&format!("Mass: {mass}")).expect("the mass cell");
         let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));
@@ -845,6 +1068,23 @@ mod tests {
         for (axis, want) in axes.iter().zip([Vec3::Z, Vec3::X, Vec3::Y]) {
             assert!((*axis - want).len() < 1e-9, "a round pin's axes are the world axes: {axes:?}");
         }
+    }
+
+    /// The open card follows the design: a parameter edited (or undo, a script, an agent) under it
+    /// measures the body again, so it never shows the volume the body had.
+    #[test]
+    fn the_open_window_follows_a_design_change() {
+        let mut h = Harness::new();
+        h.app.run("parameters.add", json!({"name":"len","expression":"10 mm"})).unwrap();
+        h.app.run("solid.box", json!({"length": "len", "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::Body { name: "Block".into() }];
+        super::open_object(&mut h.app, "inspect.measure", &json!({"bodies": ["Block"]}), "Block".into());
+        h.frames(2);
+        let volume = |h: &Harness| h.app.menu.props.as_ref().and_then(|(_, v)| v["total"]["volume_mm3"].as_f64());
+        assert!(volume(&h).is_some_and(|v| (v - 1000.0).abs() < 1e-6));
+        h.app.run("parameters.change", json!({"name":"len","expression":"20 mm"})).unwrap();
+        h.frames(3);
+        assert!(volume(&h).is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the body as it is now: {:?}", volume(&h));
     }
 
     /// #5203: Properties on a large assembly took seconds on the window thread, which froze it.
@@ -1100,11 +1340,154 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
     }
 
+    /// #19988: the design's own saved-model level is a row of the window. It reads "Default (…)"
+    /// with the Preferences choice while the design has none; OK sets or removes it with the
+    /// other properties, and a level without a name is shown and kept.
+    #[test]
+    fn the_window_sets_the_designs_saved_model_compression() {
+        let mut h = Harness::new();
+        h.app.preferences.language = "en".into();
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Saved model compression").is_some());
+        assert!(h.widget("Default (Balanced)").is_some(), "a design without a level follows Preferences");
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"widget": "Default (Balanced)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Smallest"})).unwrap();
+        h.frames(2);
+        let d = h.app.design_properties.as_mut().unwrap();
+        assert_eq!((d.opened_level, d.level), (None, Some(9)));
+        d.fields[0] = "ACME enclosures".into();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        let m = &h.app.session.doc.metadata;
+        assert_eq!((m.cache_level(), m.project()), (Some(9), Some("ACME enclosures")));
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step with the other properties");
+
+        // The default entry names the Preferences choice; picking it removes the design's level.
+        h.app.preferences.saved_model_compression = crate::prefs::SavedModelCompression::Fastest;
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Smallest").is_some(), "the design's own level");
+        h.step(&json!({"widget": "Smallest"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Default (Fastest)"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.get("cache_level"), None);
+
+        // A level a script set that has no name: shown as it is, and OK leaves it alone.
+        h.app.run("document.metadata.set", json!({"key": "cache_level", "value": 4})).unwrap();
+        let undo = h.app.session.undo.len();
+        crate::design_properties::open(&mut h.app);
+        h.frames(2);
+        assert!(h.widget("Level 4").is_some());
+        assert!(h.app.design_properties.as_ref().unwrap().changes().is_empty());
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.cache_level(), Some(4));
+        assert_eq!(h.app.session.undo.len(), undo, "nothing changed, no undo step");
+    }
+
+    #[test]
+    fn scrolling_a_long_finish_keeps_its_picker_usable() {
+        let mut h = Harness::new();
+        let long = format!("Start {} End", "0123456789 ".repeat(12));
+        h.app.run("document.metadata.set", json!({"values": {"finish": long}})).unwrap();
+        h.step(&json!({"start": "document.metadata"})).unwrap();
+        h.frames(2);
+
+        let editor = solidcraft_ui_registry::rect_of("dialog:widget:Finish").unwrap();
+        let text_x = |h: &Harness| {
+            h.shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    egui::Shape::Text(text) if text.galley.text() == long => Some(text.pos.x),
+                    _ => None,
+                })
+                .expect("Finish is painted")
+        };
+        let start = text_x(&h);
+        h.frame_with(vec![
+            egui::Event::PointerMoved(editor.center()),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(-200.0, 0.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Unknown,
+            },
+        ]);
+        h.frames(3);
+        assert!(text_x(&h) < start, "the long Finish value scrolls sideways");
+
+        let shown = crate::finish_field::common().next().unwrap();
+        let stored = crate::finish_field::common_values().into_iter().next().unwrap();
+        h.step(&json!({"widget": tr!("ui.finish.pick")})).unwrap();
+        h.step(&json!({"widget": shown})).unwrap();
+        let draft = h.app.design_properties.as_ref().unwrap();
+        assert_eq!(draft.changes().get("finish"), Some(&json!(stored)));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        assert_eq!(h.app.session.doc.metadata.text("finish"), Some(stored.as_str()));
+    }
+
     /// #12218: an inertia cell reads as its entry and value; a row whose label does not name each
     /// cell, as the label and the cell's place.
     #[test]
     fn inertia_cells_read_as_their_entry() {
         assert_eq!(super::cell_name("Ixx, Ixy, Ixz", 3, 1, "4.5"), "Ixy: 4.5");
         assert_eq!(super::cell_name("Principal moments", 3, 2, "7"), "Principal moments 3: 7");
+    }
+
+    /// #24263: a body the kernel could not measure is left out of every total. The window says
+    /// which bodies its totals leave out, each once with how many placements and why, and names
+    /// the bodies whose mesh does not close under the moment of inertia, rather than show totals
+    /// that silently leave them out. Warnings that only say a listed body could not be measured
+    /// are not repeated; any other warning is shown once.
+    #[test]
+    fn properties_name_the_bodies_left_out_of_the_totals() {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"})).unwrap();
+        let mut measured = h.app.run("component.properties", json!({})).unwrap();
+        assert!(measured.get("unmeasured_bodies").is_none() && measured.get("warnings").is_none(), "{measured}");
+        // A reply as component.properties gives it: a body it could not measure placed three
+        // times (named once per placement), another with a reason in brackets, a warning about
+        // something else twice, and a closed body placed twice whose mesh does not close.
+        let sliver = "body `Sliver` could not be measured (nonpositive mass or volume): it adds no mass";
+        let gasket = "body `Gasket` could not be measured (the record is refused (code 2)): it adds no mass";
+        let other = "placement `Arm:1` is scaled: no tensor in its own axes";
+        measured["unmeasured_bodies"] = json!(["Sliver", "Sliver", "Gasket", "Sliver"]);
+        measured["warnings"] = json!([sliver, sliver, gasket, other, sliver, other]);
+        measured["total"]["inertia_g_mm2"] = serde_json::Value::Null;
+        measured["total"]["principal_moments_g_mm2"] = serde_json::Value::Null;
+        measured["total"]["principal_axes"] = serde_json::Value::Null;
+        measured["total"]["inertia_omitted_bodies"] = json!(["Leaky", "Leaky"]);
+        h.app.menu.props = Some(("Block".into(), measured));
+        h.frames(2);
+        assert!(h.widget("Mass").is_some(), "the totals of the bodies measured are still shown");
+        let d = crate::i18n::tr_diagnostic;
+        let named = format!("Sliver ×3 ({}), Gasket ({})", d("nonpositive mass or volume"), d("the record is refused (code 2)"));
+        let unmeasured = tr!("ui.properties.unmeasured", bodies = &named);
+        assert!(h.widget(&unmeasured).is_some(), "{unmeasured}");
+        for said in [sliver, gasket] {
+            assert!(h.widget(&d(said)).is_none(), "the list already says it: {said}");
+        }
+        let once = format!("{} ×2", d(other));
+        assert!(h.widget(&once).is_some(), "{once}");
+        assert!(h.widget(&d(other)).is_none(), "another warning is shown once, with its count");
+        assert!(h.widget("Moment of inertia").is_some());
+        let omitted = tr!("ui.properties.inertia_omitted", bodies = "Leaky ×2");
+        assert!(h.widget(&omitted).is_some(), "{omitted}");
+
+        // inspect.measure gives each body once with its reason, and a warning naming them all.
+        let mut measured = h.app.run("inspect.measure", json!({"bodies": ["Block"]})).unwrap();
+        let summary = "1 of 2 bodies could not be measured and are left out of the totals: Sliver (see unmeasured_bodies for why)";
+        measured["unmeasured_bodies"] = json!([{"body": "Sliver", "reason": "nonpositive mass or volume"}]);
+        measured["warnings"] = json!([summary]);
+        h.app.menu.props = Some(("Block".into(), measured));
+        h.frames(2);
+        let named = format!("Sliver ({})", d("nonpositive mass or volume"));
+        let unmeasured = tr!("ui.properties.unmeasured", bodies = &named);
+        assert!(h.widget(&unmeasured).is_some(), "{unmeasured}");
+        assert!(h.widget(&d(summary)).is_none(), "the list already says it");
     }
 }

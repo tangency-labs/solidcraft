@@ -8,12 +8,12 @@
 //! Bézier pieces of degree 7 elsewhere, such as a slanted edge across a bend, which folds to a
 //! helix.
 
-use solidcraft_develop::prelude::*;
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
-use solidcore_record::{Loop2, Region2, Seg2, Vec2, Vec3};
-use solidcraft_develop::{Bent, Development, Fold, Rigid3};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
+use solidcraft_feature_sheet_metal::{Bent, Development, Fold, Rigid3};
 use solidcraft_geom::LINEAR_TOL;
 use solidcraft_kernel::{self as kernel, Body, EdgeSpec, FaceSpec, SurfSpec};
 
@@ -21,6 +21,7 @@ use crate::sheet::FaceRole;
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface::{ConvertedEdge, Piece, PieceSource, RegionOrigins, charge_sources, split_sources, union_sources};
+use crate::sheet_surface_perforation::ModelledHole;
 use crate::{DocError, Result};
 
 /// How many times along a folded edge it is sampled, to tell a line or an arc.
@@ -109,11 +110,109 @@ struct Cell {
     /// faces.
     open: Vec<Vec<Seg2>>,
     origins: RegionOrigins,
+    /// The holes of perforations cut into the solid through it (#732), by their place in the
+    /// list the solid is built with: each touches nothing else, so it has walls of its own.
+    perforations: Vec<usize>,
 }
 
 impl Cell {
     fn loops(&self) -> impl Iterator<Item = &Vec<Seg2>> {
         std::iter::once(&self.outer).chain(&self.holes).chain(&self.open)
+    }
+}
+
+/// How near (mm) the ends of two twin edges lie, and their middles where the fold puts them (see
+/// [`Twins::shared`]).
+const TWIN_TOL: f64 = 1e-6;
+/// The side (mm) of the squares [`Twins`] files the lines' starts by: 2^-10, about a thousand
+/// times [`TWIN_TOL`], and a power of two, so dividing by it is exact.
+const TWIN_SQUARE: f64 = 1.0 / 1024.0;
+/// How far (mm) from the origin [`Twins`] files a point. Past it, or not finite, the lines are
+/// gone through one by one.
+const TWIN_REACH: f64 = 1e12;
+
+#[cfg(test)]
+thread_local! {
+    /// How many pairs of edges [`Twins::shared`] has tested on this thread.
+    static TWIN_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The square of side [`TWIN_SQUARE`] that `p` lies in, by its place along x and y; `None` past
+/// [`TWIN_REACH`] or not finite.
+fn twin_square(p: Vec2) -> Option<(i64, i64)> {
+    let within = |v: f64| v.abs() <= TWIN_REACH;
+    // Exact: a division by a power of two, under 2^50 in size, so a whole number once floored.
+    (within(p.x) && within(p.y)).then(|| ((p.x / TWIN_SQUARE).floor() as i64, (p.y / TWIN_SQUARE).floor() as i64))
+}
+
+/// The cells' straight edges, each filed by the square its start lies in, so that
+/// [`Twins::shared`] goes through the few that start where an edge ends, not through every edge
+/// of every cell.
+struct Twins<'a> {
+    /// Each straight edge with its cell's place and piece, in the order of the cells and their
+    /// loops.
+    lines: Vec<(usize, Piece, &'a Seg2)>,
+    /// The places in `lines` by the square of their start (see [`twin_square`]), each square's in
+    /// order; `None` where a start lies past [`TWIN_REACH`] or is not finite.
+    starts: Option<std::collections::HashMap<(i64, i64), Vec<usize>>>,
+}
+
+impl<'a> Twins<'a> {
+    fn new(cells: &'a [Cell]) -> Self {
+        let lines: Vec<(usize, Piece, &Seg2)> = cells
+            .iter()
+            .enumerate()
+            .flat_map(|(cj, c)| c.loops().flatten().filter(|g| matches!(g, Seg2::Line { .. })).map(move |g| (cj, c.piece, g)))
+            .collect();
+        let starts = lines.iter().enumerate().try_fold(std::collections::HashMap::<(i64, i64), Vec<usize>>::new(), |mut starts, (k, (_, _, g))| {
+            starts.entry(twin_square(g.start())?).or_default().push(k);
+            Some(starts)
+        });
+        Self { lines, starts }
+    }
+
+    /// Whether the edge `e` of the cell `ci` (`me`) is shared with a neighbor: the same flat line
+    /// the other way, landing in the same place where `at` puts each piece's points (flat
+    /// neighbors from two pieces laid side by side do not).
+    ///
+    /// It answers as going through every edge of every other cell in their order did, bit for
+    /// bit: the same answer, the same calls of `at` in the same order, the same error. Only two
+    /// straight edges are twins, so no other edge is gone through. A twin starts nearer `e`'s end
+    /// than [`TWIN_TOL`]: the `hypot` of the two rounded differences of their coordinates is under
+    /// 1e-6, so each rounded difference is too. Each exact difference is then under
+    /// [`TWIN_SQUARE`]: were it that or more, its rounding would be too (rounding keeps order,
+    /// and [`TWIN_SQUARE`] is a double), and the `hypot` about that, a thousand times 1e-6.
+    /// Divided by [`TWIN_SQUARE`] (exactly), the two differ by less than 1 along each axis, so
+    /// their squares are the same or side by side: the nine squares round the one of `e`'s end
+    /// hold every twin. Their lines go through the same test as before, in the order of `lines`.
+    fn shared(&self, at: impl Fn(Piece, Vec2) -> Result<Vec3>, ci: usize, me: &Cell, e: &Seg2) -> Result<bool> {
+        let here = at(me.piece, e.point_at(0.5))?;
+        if !matches!(e, Seg2::Line { .. }) {
+            return Ok(false);
+        }
+        let near = |p: Vec2, q: Vec2| p.dist(q) < TWIN_TOL;
+        let candidates: Vec<usize> = match (&self.starts, twin_square(e.end())) {
+            (Some(starts), Some((x, y))) => {
+                let mut found: Vec<usize> =
+                    (x - 1..=x + 1).flat_map(|i| (y - 1..=y + 1).map(move |j| (i, j))).filter_map(|s| starts.get(&s)).flatten().copied().collect();
+                found.sort_unstable();
+                found
+            }
+            // A start or this end past the squares' reach, or not finite: every line, in order.
+            _ => (0..self.lines.len()).collect(),
+        };
+        for k in candidates {
+            let Some(&(cj, piece, g)) = self.lines.get(k) else { continue };
+            if cj == ci {
+                continue;
+            }
+            #[cfg(test)]
+            TWIN_PAIRS.set(TWIN_PAIRS.get() + 1);
+            if near(g.start(), e.end()) && near(g.end(), e.start()) && at(piece, g.point_at(0.5))?.dist(here) < TWIN_TOL {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -128,18 +227,21 @@ struct Folded<'a> {
 
 /// The folded solid of a developed sheet `t` thick: each of its flat's `pieces` (see
 /// [`crate::sheet_surface::pieces`]), carried into space by `fold`, with its `forms` (beads):
-/// each one's footprint left open in its panel's cell and its own faces sewn in; and the name
-/// `name` gives each face of it, by the piece and the part of it the face was made for.
+/// each one's footprint left open in its panel's cell and its own faces sewn in; with the holes
+/// of its perforations cut into the solid (`perforations`, #732) through their panels; and the
+/// name `name` gives each face of it, by the piece and the part of it the face was made for.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn solid(
     dev: &Development,
     fold: &Fold,
     t: f64,
     pieces: PieceSource<'_>,
     forms: &[crate::sheet_surface_bead::Form],
+    perforations: &[ModelledHole],
     work: &mut FlatWork,
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
-    solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, work, name)
+    solid_of(&Folded { dev, fold: Some(fold), flat: None, t }, pieces, forms, perforations, work, name)
 }
 
 /// [`solid`] laid flat in the plane of the frame `flat` (the flat's): each piece a face of its own
@@ -152,22 +254,24 @@ pub(crate) fn solid_flat(
     flat: Rigid3,
     t: f64,
     pieces: PieceSource<'_>,
+    perforations: &[ModelledHole],
     work: &mut FlatWork,
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
-    solid_of(&Folded { dev, fold: None, flat: Some(flat), t }, pieces, &[], work, name)
+    solid_of(&Folded { dev, fold: None, flat: Some(flat), t }, pieces, &[], perforations, work, name)
 }
 
-/// The solid of `pieces` where `f` carries them, with `forms` (see [`solid`]).
+/// The solid of `pieces` where `f` carries them, with `forms` and `perforations` (see [`solid`]).
 fn solid_of(
     f: &Folded<'_>,
     pieces: PieceSource<'_>,
     forms: &[crate::sheet_surface_bead::Form],
+    perforations: &[ModelledHole],
     work: &mut FlatWork,
     name: &dyn Fn(Piece, FaceRole) -> Option<String>,
 ) -> Result<(Body, Vec<Option<String>>)> {
     let t = f.t;
-    let mut cells = cells(pieces.geometry.to_vec(), pieces.origins, work)?;
+    let mut cells = cells(f, pieces.geometry.to_vec(), pieces.origins, work)?;
     for form in forms {
         let centre = form.centre;
         let mine = |c: &Cell| {
@@ -178,6 +282,7 @@ fn solid_of(
         let cell = cells.iter_mut().find(|c| mine(c)).ok_or_else(|| DocError::Invalid("a bead lies on no panel of its sheet".into()))?;
         cell.open.push(form.open.clone());
     }
+    attach_perforations(&mut cells, perforations, work)?;
     for c in &mut cells {
         (c.outer, c.origins.outer) = f.split_wide_roll_segs(c.piece, &c.outer, &c.origins.outer, work);
         for (hi, h) in c.holes.iter_mut().enumerate() {
@@ -192,24 +297,7 @@ fn solid_of(
             *o = f.split_wide_roll_segs(c.piece, o, &[], work).0;
         }
     }
-    let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-6;
-    // Shared with a neighbor: the same flat line the other way, landing in the same place
-    // (flat neighbors from two pieces laid side by side do not).
-    let shared = |ci: usize, me: &Cell, e: &Seg2| -> Result<bool> {
-        let here = f.at(me.piece, e.point_at(0.5), 0.0)?;
-        for (cj, c) in cells.iter().enumerate() {
-            if cj == ci {
-                continue;
-            }
-            for g in c.loops().flatten() {
-                let twin = near(g.start(), e.end()) && near(g.end(), e.start()) && matches!((g, e), (Seg2::Line { .. }, Seg2::Line { .. }));
-                if twin && f.at(c.piece, g.point_at(0.5), 0.0)?.dist(here) < 1e-6 {
-                    return Ok(true);
-                }
-            }
-        }
-        Ok(false)
-    };
+    let twins = Twins::new(&cells);
     let mut faces = Vec::new();
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
@@ -221,11 +309,17 @@ fn solid_of(
         let samples: Vec<Vec2> = c.loops().flatten().flat_map(|e| (0..SAMPLES).map(|k| e.point_at(k as f64 / SAMPLES as f64))).collect();
         let curved = c.loops().flatten().any(|e| !matches!(e, Seg2::Line { .. }));
         let center = c.outer.iter().map(Seg2::start).fold(Vec2::ZERO, |a, b| a + b) * (1.0 / c.outer.len().max(1) as f64);
+        // The holes of perforations cut into the solid: their runs and edges at both depths.
+        let holes: Vec<&ModelledHole> = c.perforations.iter().filter_map(|&k| perforations.get(k)).collect();
+        let hole_runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> = holes.iter().map(|h| self::runs(&h.outline.segs, &[], work)).collect();
+        let hole_edges: Vec<Vec<[EdgeSpec; 2]>> =
+            hole_runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
         // The face a thickness into the material (its loops as the flat's, about the normal
         // toward the material), and the surface (the other way round).
         for (side, depth, inside) in [(1, t, t * (1.0 - 1e-3)), (0, 0.0, t * 1e-3)] {
             let loops: Vec<Vec<EdgeSpec>> = edges
                 .iter()
+                .chain(&hole_edges)
                 .map(|l| -> Vec<EdgeSpec> {
                     let v = l.iter().filter_map(|pair| pair.get(side).cloned());
                     if side == 0 { v.rev().map(|e| e.reversed()).collect() } else { v.collect() }
@@ -240,7 +334,7 @@ fn solid_of(
         let walled = 1 + c.holes.len();
         for ((run, source), [bottom, top]) in runs.iter().take(walled).flatten().zip(edges.iter().take(walled).flatten()) {
             if let [e] = run.as_slice()
-                && shared(ci, c, e)?
+                && twins.shared(|piece, p| f.at(piece, p, 0.0), ci, c, e)?
             {
                 continue;
             }
@@ -256,6 +350,23 @@ fn solid_of(
             let outward = pm - f.at(c.piece, within, t / 2.0)?;
             faces.push(FaceSpec { loops: vec![vec![bottom.clone(), up_b, top.reversed(), down_a]], surface, probe: Some((pm, outward)) });
             names.push(name(c.piece, FaceRole::Wall { a, b, mid, source: source.clone() }));
+        }
+        // A perforation's hole touches nothing else: each of its runs has a wall.
+        for ((hole, runs), edges) in holes.iter().zip(&hole_runs).zip(&hole_edges) {
+            for (k, ((run, _), [bottom, top])) in runs.iter().zip(edges).enumerate() {
+                let (a, b) = (run_at(run, 0.0), run_at(run, 1.0));
+                let up_b = EdgeSpec::Line { a: f.at(c.piece, b, 0.0)?, b: f.at(c.piece, b, t)? };
+                let down_a = EdgeSpec::Line { a: f.at(c.piece, a, t)?, b: f.at(c.piece, a, 0.0)? };
+                let pm = f.at(c.piece, run_at(run, 0.5), t / 2.0)?;
+                // Out of the material is into the hole, toward its centre.
+                let outward = f.at(c.piece, hole.centre, t / 2.0)? - pm;
+                faces.push(FaceSpec {
+                    loops: vec![vec![bottom.clone(), up_b, top.reversed(), down_a]],
+                    surface: wall(bottom, top)?,
+                    probe: Some((pm, outward)),
+                });
+                names.push(name(c.piece, FaceRole::Perforation { feature: hole.feature, hole: hole.index, wall: k }));
+            }
         }
     }
     for form in forms {
@@ -274,6 +385,32 @@ fn solid_of(
     Ok((body, names))
 }
 
+/// Each hole of a perforation cut into the solid (#732) into the cell of its panel that holds its
+/// centre, by its place in `holes`. The field keeps its holes clear of the flat's edges, cut-outs
+/// and bends, and solidcore keeps them clear of the beads' footprints, so a hole touches nothing
+/// else of its cell. Work linear in the holes' edges.
+fn attach_perforations(cells: &mut [Cell], holes: &[ModelledHole], work: &mut FlatWork) -> Result<()> {
+    if holes.is_empty() {
+        return Ok(());
+    }
+    work.charge(holes.iter().map(|h| h.outline.segs.len()).sum::<usize>().saturating_mul(64))?;
+    // Each cell's outline and cut-outs once.
+    let outers: Vec<Loop2> = cells.iter().map(|c| Loop2 { segs: c.outer.clone() }).collect();
+    let cuts: Vec<Vec<Loop2>> = cells.iter().map(|c| c.holes.iter().map(|h| Loop2 { segs: h.clone() }).collect()).collect();
+    for (k, h) in holes.iter().enumerate() {
+        let on = |i: usize| cells.get(i).is_some_and(|c| c.piece == Piece::Panel(h.panel)) && outers.get(i).is_some_and(|o| o.contains(h.centre));
+        let found: Vec<usize> = (0..cells.len()).filter(|&i| on(i)).collect();
+        // Two cells of one panel: the one whose cut-outs leave the centre in its material.
+        let at = match found.as_slice() {
+            [i] => Some(*i),
+            _ => found.iter().copied().find(|&i| cuts.get(i).is_some_and(|g| !g.iter().any(|g| g.contains(h.centre)))),
+        };
+        let cell = at.and_then(|i| cells.get_mut(i)).ok_or_else(|| DocError::Invalid("a perforation hole lies on no panel of its sheet".into()))?;
+        cell.perforations.push(k);
+    }
+    Ok(())
+}
+
 /// The pieces as cells: edges shorter than the model's tolerance dropped (the sew welds their
 /// ends), and straight edges split where other cells' corners touch them, so that neighbors share
 /// whole edges. An arc of more than three quarters of a turn comes halved in the pieces
@@ -283,7 +420,7 @@ fn solid_of(
 /// Until the kernel (solidcore, #1597) sews edges that share only part of their length: keep
 /// every edge whole. That split is the kernel's limit, not the sheet's: it makes one edge of the
 /// flat two edges of the solid.
-fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
+fn cells(f: &Folded<'_>, pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut FlatWork) -> Result<Vec<Cell>> {
     let origins =
         if charge_sources(work, origins.iter().flat_map(|r| r.outer.iter().chain(r.holes.iter().flatten())), 3, false) { origins } else { &[] };
     let clean = |l: Loop2, tags: &[Option<Vec<ConvertedEdge>>]| {
@@ -307,7 +444,14 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
             let source = origins.get(ri).cloned().unwrap_or_else(|| RegionOrigins::unknown(&r));
             let (outer, outer_tags) = clean(r.outer, &source.outer);
             (!outer.is_empty())
-                .then(|| Cell { piece, outer, holes: Vec::new(), open: Vec::new(), origins: RegionOrigins { outer: outer_tags, holes: Vec::new() } })
+                .then(|| Cell {
+                    piece,
+                    outer,
+                    holes: Vec::new(),
+                    open: Vec::new(),
+                    origins: RegionOrigins { outer: outer_tags, holes: Vec::new() },
+                    perforations: Vec::new(),
+                })
                 .map(|mut cell| {
                     for (hi, h) in r.holes.into_iter().enumerate() {
                         let (h, tags) = clean(h, source.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]));
@@ -323,7 +467,25 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
     let edges = raw.iter().map(|c| c.loops().map(Vec::len).sum::<usize>()).sum::<usize>();
     work.charge(edges.saturating_mul(edges).saturating_mul(4))?;
     let corners: Vec<Vec2> = raw.iter().flat_map(|c| c.loops().flatten().map(Seg2::start)).collect();
-    let mut split = |segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
+    // Match each surviving zone edge to the tangent line on the panel it joins. A panel may
+    // run past the zone end, with its edge rounded away from the tangent line by less than
+    // the model's resolution. Split that panel at the bend's endpoints to expose the seam.
+    let mut bend_seams = std::collections::HashMap::<usize, Vec<(usize, [Vec2; 2])>>::new();
+    if let Some(fold) = f.fold {
+        for cell in &raw {
+            let Piece::Zone(z) = cell.piece else { continue };
+            let Some(zone) = f.dev.zones.get(z) else { continue };
+            for (panel, tangent) in zone.panels.into_iter().zip([zone.near, zone.far]) {
+                for edge in cell.loops().flatten() {
+                    let Seg2::Line { a, b } = *edge else { continue };
+                    if fold.panel_bend_tangent_contains(panel, tangent, [a, b], LINEAR_TOL) {
+                        bend_seams.entry(panel).or_default().push((zone.joint, [a, b]));
+                    }
+                }
+            }
+        }
+    }
+    let mut split = |piece: Piece, segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>]| {
         let mut v = Vec::with_capacity(segs.len());
         let mut tags = Vec::new();
         for (k, e) in segs.iter().enumerate() {
@@ -336,13 +498,24 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
             let d = b - a;
             let (l2, l) = (d.len2(), d.len());
             // Not within the model's tolerance of an end or of each other.
+            let inside = |t: f64| t * l > LINEAR_TOL && (1.0 - t) * l > LINEAR_TOL;
             let mut ts: Vec<f64> = corners
                 .iter()
                 .filter_map(|p| {
                     let t = (*p - a).dot(d) / l2.max(1e-30);
-                    (t * l > LINEAR_TOL && (1.0 - t) * l > LINEAR_TOL && (a + d * t).dist(*p) < 1e-7).then_some(t)
+                    (inside(t) && (a + d * t).dist(*p) < 1e-7).then_some(t)
                 })
                 .collect();
+            if let Piece::Panel(panel) = piece
+                && let Some(fold) = f.fold
+                && let Some(seams) = bend_seams.get(&panel)
+            {
+                for &(joint, bend_edge) in seams {
+                    if let Some(params) = fold.panel_bend_seam_splits((panel, [a, b]), (joint, bend_edge), &ts, f.t, LINEAR_TOL) {
+                        ts.extend(params.into_iter().flatten());
+                    }
+                }
+            }
             ts.sort_by(|x, y| x.total_cmp(y));
             ts.dedup_by(|x, y| (*x - *y).abs() * l < LINEAR_TOL);
             if !ts.is_empty() {
@@ -363,10 +536,17 @@ fn cells(pieces: Vec<(Piece, Region2)>, origins: &[RegionOrigins], work: &mut Fl
     Ok(raw
         .iter()
         .map(|c| {
-            let (outer, outer_tags) = split(&c.outer, &c.origins.outer);
+            let (outer, outer_tags) = split(c.piece, &c.outer, &c.origins.outer);
             let (holes, hole_tags) =
-                c.holes.iter().enumerate().map(|(hi, h)| split(h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
-            Cell { piece: c.piece, outer, holes, open: Vec::new(), origins: RegionOrigins { outer: outer_tags, holes: hole_tags } }
+                c.holes.iter().enumerate().map(|(hi, h)| split(c.piece, h, c.origins.holes.get(hi).map(Vec::as_slice).unwrap_or(&[]))).unzip();
+            Cell {
+                piece: c.piece,
+                outer,
+                holes,
+                open: Vec::new(),
+                origins: RegionOrigins { outer: outer_tags, holes: hole_tags },
+                perforations: Vec::new(),
+            }
         })
         .collect())
 }
@@ -494,7 +674,7 @@ impl Folded<'_> {
                 return Err(too_bent());
             }
             // The distance falls as the eighth power of the pieces' length.
-            let guess = if off.is_finite() { (each as f64 * (off / CHAIN_TOL).powf(1.0 / 8.0)).ceil() as usize } else { each * 2 };
+            let guess = if off.is_finite() { (each as f64 * (off / CHAIN_TOL).det_powf(1.0 / 8.0)).ceil() as usize } else { each * 2 };
             each = guess.clamp(each + 1, (MAX_CHAIN_PIECES / segs).max(each + 1));
         }
     }
@@ -628,7 +808,7 @@ fn fit_piece((p0, w0): (Vec3, Vec3), (p1, w1): (Vec3, Vec3), points: &[(f64, Vec
     let (mut m, mut rhs) = ([[0.0f64; N]; N], [0.0f64; N]);
     let end = p1 - p0;
     for &(u, q) in points {
-        let b: Vec<f64> = (0..=D).map(|k| binomial(k) * u.powi(k as i32) * (1.0 - u).powi((D - k) as i32)).collect();
+        let b: Vec<f64> = (0..=D).map(|k| binomial(k) * u.det_powi(k as i32) * (1.0 - u).det_powi((D - k) as i32)).collect();
         let (b1, b6, b7) = (b.get(1).copied()?, b.get(D - 1).copied()?, b.get(D).copied()?);
         let target = (q - p0) - end * (b6 + b7);
         for c in 0..3 {
@@ -708,7 +888,7 @@ fn wall(bottom: &EdgeSpec, top: &EdgeSpec) -> Result<SurfSpec> {
             }
             // Round the same axis: a circle round a cone, its wall a cone of its own.
             let (e1, e2) = ((a - c).normalized().unwrap_or(Vec3::X), n.cross((a - c).normalized().unwrap_or(Vec3::X)));
-            let angle = (b - c).dot(e2).atan2((b - c).dot(e1)).rem_euclid(std::f64::consts::TAU);
+            let angle = (b - c).dot(e2).det_atan2((b - c).dot(e1)).rem_euclid(std::f64::consts::TAU);
             Ok(SurfSpec::Revolved { a, b: ta, axis_origin: c, axis: n, angle })
         }
         (EdgeSpec::Chain { .. }, EdgeSpec::Chain { .. }) => Ok(SurfSpec::Ruled { a: bottom.clone(), b: top.clone() }),
@@ -719,7 +899,9 @@ fn wall(bottom: &EdgeSpec, top: &EdgeSpec) -> Result<SurfSpec> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcraft_develop::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid3, Sheet, Tail, ZoneEnds, develop, fold};
+    use solidcraft_feature_sheet_metal::{Anchor, Bend, Datum, Joint, JointKind, Panel, Relief, Rigid3, Sheet, Tail, ZoneEnds, develop, fold};
+    use std::cell::RefCell;
+    use std::time::Instant;
 
     fn rect(x0: f64, y0: f64, x1: f64, y1: f64) -> Region2 {
         let pts = [Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)];
@@ -763,7 +945,7 @@ mod tests {
     #[test]
     fn a_slanted_edge_across_a_bend_folds_to_two_pieces_of_its_helix() {
         let sheet = bracket();
-        let dev = develop(&sheet, &[(0, solidcraft_develop::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
         let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
         let line = Seg2::Line { a: zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, b: zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35 };
@@ -800,7 +982,7 @@ mod tests {
     #[test]
     fn a_run_of_more_segments_than_a_chain_has_pieces_is_refused() {
         let sheet = bracket();
-        let dev = develop(&sheet, &[(0, solidcraft_develop::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
         let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
         let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
         let (a, b) = (zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35);
@@ -808,5 +990,329 @@ mod tests {
         let f = Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 };
         let e = f.edges(Piece::Zone(0), &run).err().map(|e| e.to_string()).unwrap_or_default();
         assert_eq!(e, "an edge of the folded sheet bends too much to follow");
+    }
+
+    // Finding a cell edge's twin (#28138): [`Twins::shared`] goes through the lines that start in
+    // the nine squares round the edge's end, where `solid_of` went through every edge of every
+    // other cell. The old closure is kept here as the reference: both give the same answers, ask
+    // `at` for the same points in the same order and fail alike, on random flats, on edges at the
+    // tolerance, across the squares' sides, past their reach and not finite, and on a folded
+    // bracket.
+
+    thread_local! {
+        /// How many pairs of edges [`shared_before`] has tested on this thread.
+        static PAIRS_BEFORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// The `shared` closure of `solid_of` before #28138, as it was, with `f.at(piece, p, 0.0)` as
+    /// `at`, counting the pairs of edges it tests.
+    fn shared_before(cells: &[Cell], at: impl Fn(Piece, Vec2) -> Result<Vec3>, ci: usize, me: &Cell, e: &Seg2) -> Result<bool> {
+        let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-6;
+        let here = at(me.piece, e.point_at(0.5))?;
+        for (cj, c) in cells.iter().enumerate() {
+            if cj == ci {
+                continue;
+            }
+            for g in c.loops().flatten() {
+                PAIRS_BEFORE.set(PAIRS_BEFORE.get() + 1);
+                let twin = near(g.start(), e.end()) && near(g.end(), e.start()) && matches!((g, e), (Seg2::Line { .. }, Seg2::Line { .. }));
+                if twin && at(c.piece, g.point_at(0.5))?.dist(here) < 1e-6 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// For every edge of every cell, in order: the answer (an error by its message) and the points
+    /// `at` was asked for, by their bits.
+    type Answers = Vec<(std::result::Result<bool, String>, Vec<(Piece, [u64; 2])>)>;
+
+    /// The answers of the reference (`after` false) or of [`Twins::shared`] (`after` true).
+    fn answers(cells: &[Cell], at: &dyn Fn(Piece, Vec2) -> Result<Vec3>, after: bool) -> Answers {
+        let twins = Twins::new(cells);
+        let mut out = Vec::new();
+        for (ci, me) in cells.iter().enumerate() {
+            for e in me.loops().flatten() {
+                let asked = RefCell::new(Vec::new());
+                let logged = |piece: Piece, p: Vec2| {
+                    asked.borrow_mut().push((piece, [p.x.to_bits(), p.y.to_bits()]));
+                    at(piece, p)
+                };
+                let got = if after { twins.shared(logged, ci, me, e) } else { shared_before(cells, logged, ci, me, e) };
+                out.push((got.map_err(|e| e.to_string()), asked.into_inner()));
+            }
+        }
+        out
+    }
+
+    /// Both ways' answers, checked equal; the first edge's answer.
+    fn first(cells: &[Cell]) -> std::result::Result<bool, String> {
+        let (before, after) = (answers(cells, &place, false), answers(cells, &place, true));
+        assert_eq!(before, after);
+        after.first().map(|(got, _)| got.clone()).expect("an edge")
+    }
+
+    /// Where the test flats' pieces land: a panel and zone 0 where the flat has them, a tab 1 mm
+    /// along x per its panel, zone 1 exactly [`TWIN_TOL`] above the flat (its twins with a panel land
+    /// just too far apart), and the other zones nowhere.
+    fn place(piece: Piece, p: Vec2) -> Result<Vec3> {
+        match piece {
+            Piece::Panel(_) | Piece::Zone(0) => Ok(Vec3::new(p.x, p.y, 0.0)),
+            Piece::Zone(1) => Ok(Vec3::new(p.x, p.y, 1e-6)),
+            Piece::Tab(_, i) => Ok(Vec3::new(p.x + i as f64, p.y, 0.0)),
+            Piece::Zone(_) => Err(DocError::Invalid("a piece of the flat pattern has no place on the folded sheet".into())),
+        }
+    }
+
+    fn cell(piece: Piece, outer: Vec<Seg2>, holes: Vec<Vec<Seg2>>, open: Vec<Vec<Seg2>>) -> Cell {
+        Cell { piece, outer, holes, open, origins: RegionOrigins { outer: Vec::new(), holes: Vec::new() }, perforations: Vec::new() }
+    }
+
+    fn line(a: [f64; 2], b: [f64; 2]) -> Seg2 {
+        Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }
+    }
+
+    /// Cells of one line each: the first `e`, on panel 0, then each of `others` on its piece.
+    fn flat(e: Seg2, others: &[(Piece, Seg2)]) -> Vec<Cell> {
+        std::iter::once(cell(Piece::Panel(0), vec![e], Vec::new(), Vec::new()))
+            .chain(others.iter().map(|&(piece, g)| cell(piece, vec![g], Vec::new(), Vec::new())))
+            .collect()
+    }
+
+    /// An `n` × `n` grid of 1 mm square panels, each its own cell, its outline counter-clockwise from
+    /// its lower left corner: each inner side is two twins.
+    fn squares(n: usize) -> Vec<Cell> {
+        (0..n * n)
+            .map(|k| {
+                let (x, y) = ((k % n) as f64, (k / n) as f64);
+                let pts = [[x, y], [x + 1.0, y], [x + 1.0, y + 1.0], [x, y + 1.0]];
+                let outer = (0..4).map(|i| line(pts[i], pts[(i + 1) % 4])).collect();
+                cell(Piece::Panel(k), outer, Vec::new(), Vec::new())
+            })
+            .collect()
+    }
+
+    /// SplitMix64: random flats from a fixed seed, with no dependency.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            (self.next_u64() % n.max(1) as u64) as usize
+        }
+
+        fn pick(&mut self, from: &[f64]) -> f64 {
+            from[self.below(from.len())]
+        }
+    }
+
+    /// A point of a 4 × 4 lattice 0.5 mm apart (its points on the squares' sides), moved by up to
+    /// about the tolerance, either way; `wild`, one coordinate in six far off or not finite.
+    fn point(rng: &mut Rng, wild: bool) -> Vec2 {
+        fn coord(rng: &mut Rng, wild: bool) -> f64 {
+            const MOVES: [f64; 9] = [0.0, 0.0, 0.0, 1e-6, -1e-6, 9.99e-7, -5e-7, -1e-7, 1.0 / 1024.0];
+            const WILD: [f64; 8] = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, 1e12, -1e12, 2e12];
+            if wild && rng.below(6) == 0 { rng.pick(&WILD) } else { rng.below(4) as f64 * 0.5 + rng.pick(&MOVES) }
+        }
+        let x = coord(rng, wild);
+        Vec2::new(x, coord(rng, wild))
+    }
+
+    /// A line (mostly), an arc or a cubic, its start or its end `wild` (see [`point`]).
+    fn seg(rng: &mut Rng, wild_start: bool, wild_end: bool) -> Seg2 {
+        match rng.below(10) {
+            0 | 1 => Seg2::Arc { center: point(rng, false), radius: 0.5, start: rng.pick(&[0.0, 1.0, 3.0]), sweep: rng.pick(&[1.5, -1.5]) },
+            2 => Seg2::Cubic { p0: point(rng, wild_start), p1: point(rng, false), p2: point(rng, false), p3: point(rng, wild_end) },
+            _ => Seg2::Line { a: point(rng, wild_start), b: point(rng, wild_end) },
+        }
+    }
+
+    /// Up to eight cells of random pieces and loops, some of their lines other cells' lines the other
+    /// way, their start moved by up to about the tolerance. One flat in four has far or not finite
+    /// starts (the lines are gone through one by one), one in four far or not finite ends only.
+    fn random_flat(seed: u64) -> Vec<Cell> {
+        const JITTER: [f64; 6] = [0.0, 0.0, 5e-7, 7e-7, -7.1e-7, 1e-6];
+        let mut rng = Rng(seed);
+        let (wild_start, wild_end) = (seed.is_multiple_of(4), seed % 4 == 1);
+        let mut cells: Vec<Cell> = Vec::new();
+        for _ in 0..1 + rng.below(8) {
+            let piece = match rng.below(4) {
+                0 | 1 => Piece::Panel(rng.below(2)),
+                2 => Piece::Zone(rng.below(3)),
+                _ => Piece::Tab(0, rng.below(2)),
+            };
+            let mut loops: Vec<Vec<Seg2>> = Vec::new();
+            for _ in 0..1 + rng.below(4) {
+                let mut l = Vec::new();
+                for _ in 0..1 + rng.below(4) {
+                    l.push(seg(&mut rng, wild_start, wild_end));
+                }
+                loops.push(l);
+            }
+            let earlier: Vec<Seg2> = cells.iter().flat_map(|c| c.loops().flatten().copied()).filter(|g| matches!(g, Seg2::Line { .. })).collect();
+            for _ in 0..rng.below(4) {
+                if let Some(&Seg2::Line { a, b }) = earlier.get(rng.below(earlier.len())) {
+                    let d = rng.pick(&JITTER);
+                    let k = rng.below(loops.len());
+                    loops[k].push(Seg2::Line { a: b + Vec2::new(d, -d), b: a });
+                }
+            }
+            let outer = loops.remove(0);
+            let open = if rng.below(2) == 0 { loops.pop().into_iter().collect() } else { Vec::new() };
+            cells.push(cell(piece, outer, loops, open));
+        }
+        cells
+    }
+
+    #[test]
+    fn random_flats_find_the_same_twins_with_the_same_calls() {
+        let (mut twins, mut refused, mut scanned, mut filed) = (0, 0, 0, 0);
+        for seed in 0..400u64 {
+            let cells = random_flat(seed);
+            let (before, after) = (answers(&cells, &place, false), answers(&cells, &place, true));
+            assert_eq!(before, after, "seed {seed}");
+            twins += after.iter().filter(|(got, _)| *got == Ok(true)).count();
+            refused += after.iter().filter(|(got, _)| got.is_err()).count();
+            if Twins::new(&cells).starts.is_some() {
+                filed += 1;
+            } else {
+                scanned += 1;
+            }
+        }
+        // The flats reach every way through: twins found and refused, squares and the plain scan.
+        assert!(twins > 50 && refused > 50 && scanned > 10 && filed >= 200, "{twins} twins, {refused} refused, {scanned} scanned, {filed} filed");
+    }
+
+    #[test]
+    fn ends_at_the_tolerance_are_twins_only_under_it() {
+        let e = line([0.0, 0.0], [1.0, 0.0]);
+        assert_eq!(first(&flat(e, &[(Piece::Panel(1), line([1.0, 1e-6], [0.0, 0.0]))])), Ok(false));
+        assert_eq!(first(&flat(e, &[(Piece::Panel(1), line([1.0, 0.0], [0.0, -1e-6]))])), Ok(false));
+        assert_eq!(first(&flat(e, &[(Piece::Panel(1), line([1.0, 9.99e-7], [0.0, 0.0]))])), Ok(true));
+        assert_eq!(first(&flat(e, &[(Piece::Panel(1), line([1.0, 0.0], [0.0, 0.0]))])), Ok(true));
+        // Landing exactly the tolerance apart (zone 1), or 1 mm (a tab), is not landing together.
+        assert_eq!(first(&flat(e, &[(Piece::Zone(1), line([1.0, 0.0], [0.0, 0.0]))])), Ok(false));
+        assert_eq!(first(&flat(e, &[(Piece::Tab(0, 1), line([1.0, 0.0], [0.0, 0.0]))])), Ok(false));
+        // A twin of its own cell does not count, nor a curve with the same ends.
+        let own = [cell(Piece::Panel(0), vec![e, line([1.0, 0.0], [0.0, 0.0])], Vec::new(), Vec::new())];
+        assert_eq!(first(&own), Ok(false));
+        let cubic = Seg2::Cubic { p0: Vec2::new(1.0, 0.0), p1: Vec2::new(0.6, 0.0), p2: Vec2::new(0.3, 0.0), p3: Vec2::ZERO };
+        assert_eq!(first(&flat(e, &[(Piece::Panel(1), cubic)])), Ok(false));
+        // Lines of no length at one point are twins.
+        assert_eq!(first(&flat(line([1.0, 1.0], [1.0, 1.0]), &[(Piece::Panel(1), line([1.0, 1.0], [1.0, 1.0]))])), Ok(true));
+    }
+
+    #[test]
+    fn twins_across_the_side_or_the_corner_of_a_square_are_found() {
+        let side = 3.0 / 1024.0;
+        let e = line([0.0, 0.0], [side, 0.0]);
+        for start in [[side - 5e-7, 0.0], [side, -5e-7], [side - 5e-7, -5e-7], [side + 7e-7, 7e-7]] {
+            assert!(twin_square(Vec2::new(start[0], start[1])).is_some());
+            assert_eq!(first(&flat(e, &[(Piece::Panel(1), line(start, [0.0, 0.0]))])), Ok(true), "{start:?}");
+        }
+        assert_eq!(twin_square(Vec2::new(side - 5e-7, -5e-7)), Some((2, -1)));
+        assert_eq!(twin_square(Vec2::new(side, 0.0)), Some((3, 0)));
+    }
+
+    #[test]
+    fn the_first_twin_in_the_cells_order_answers_even_from_another_square() {
+        let side = 3.0 / 1024.0;
+        let e = line([0.0, 0.0], [side, 0.0]);
+        // The square of the second cell's twin comes first, but its cell does not.
+        let (later, sooner) = (line([side + 5e-7, 0.0], [0.0, 0.0]), line([side - 5e-7, 0.0], [0.0, 0.0]));
+        let refused = "a piece of the flat pattern has no place on the folded sheet".to_string();
+        assert_eq!(first(&flat(e, &[(Piece::Zone(2), later), (Piece::Panel(1), sooner)])), Err(refused.clone()));
+        assert_eq!(first(&flat(e, &[(Piece::Panel(1), later), (Piece::Zone(2), sooner)])), Ok(true));
+        assert_eq!(first(&flat(e, &[(Piece::Tab(0, 1), later), (Piece::Panel(1), sooner)])), Ok(true));
+        // Where the edge itself has no place it is refused first, line or not.
+        let nowhere = [cell(Piece::Zone(2), vec![e], Vec::new(), Vec::new()), cell(Piece::Panel(1), vec![later], Vec::new(), Vec::new())];
+        assert_eq!(first(&nowhere), Err(refused.clone()));
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 1.0, start: 0.0, sweep: 1.0 };
+        let nowhere = [cell(Piece::Zone(2), vec![arc], Vec::new(), Vec::new())];
+        assert_eq!(first(&nowhere), Err(refused));
+    }
+
+    #[test]
+    fn far_and_not_finite_ends_are_gone_through_one_by_one() {
+        let e = line([0.0, 0.0], [1.0, 0.0]);
+        for wild in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, 2e12] {
+            // A start out of reach: no squares at all.
+            let cells = flat(e, &[(Piece::Panel(1), line([wild, 0.0], [5.0, 5.0])), (Piece::Panel(2), line([1.0, 0.0], [0.0, 0.0]))]);
+            assert!(Twins::new(&cells).starts.is_none(), "{wild}");
+            assert_eq!(first(&cells), Ok(true), "{wild}");
+            // Only an end out of reach: the squares, and that end's edge gone through one by one.
+            let ends_only = flat(line([0.0, 0.0], [wild, 1.0]), &[(Piece::Panel(1), line([3.0, 3.0], [wild, 0.0]))]);
+            assert!(Twins::new(&ends_only).starts.is_some(), "{wild}");
+            assert_eq!(first(&ends_only), Ok(false), "{wild}");
+            // A twin out of reach is found where its ends are equal and finite.
+            let cells = flat(line([0.0, 0.0], [wild, 1.0]), &[(Piece::Panel(1), line([wild, 1.0], [0.0, 0.0]))]);
+            assert!(Twins::new(&cells).starts.is_none(), "{wild}");
+            assert_eq!(first(&cells), Ok(wild.is_finite()), "{wild}");
+        }
+        // The reach itself is still filed.
+        assert_eq!(twin_square(Vec2::new(1e12, -1e12)), Some((1_024_000_000_000_000, -1_024_000_000_000_000)));
+        assert_eq!(twin_square(Vec2::new(2e12, 0.0)), None);
+        assert!(Twins::new(&[]).lines.is_empty());
+    }
+
+    #[test]
+    fn a_grid_of_panels_tests_a_few_pairs_per_edge_instead_of_every_edge() {
+        let cells = squares(12);
+        PAIRS_BEFORE.set(0);
+        TWIN_PAIRS.set(0);
+        let (before, after) = (answers(&cells, &place, false), answers(&cells, &place, true));
+        assert_eq!(before, after);
+        // Each of the 2 x 12 x 11 inner sides is two twins.
+        assert_eq!(after.iter().filter(|(got, _)| *got == Ok(true)).count(), 528);
+        assert_eq!((PAIRS_BEFORE.get(), TWIN_PAIRS.get()), (178_728, 1_056));
+    }
+
+    #[test]
+    fn the_folded_brackets_cells_share_the_same_edges() {
+        let sheet = bracket();
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut FlatWork::new()).expect("the bracket's flat has pieces");
+        for f in
+            [Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 }, Folded { dev: &dev, fold: None, flat: Some(Rigid3::IDENTITY), t: 2.0 }]
+        {
+            let cells = cells(&f, pieces.geometry.clone(), &pieces.origins, &mut FlatWork::new()).expect("the bracket's cells");
+            let at = |piece: Piece, p: Vec2| f.at(piece, p, 0.0);
+            let (before, after) = (answers(&cells, &at, false), answers(&cells, &at, true));
+            assert_eq!(before, after);
+            // The zone's sides along the base and the flange, each from both sides.
+            let shared = after.iter().filter(|(got, _)| *got == Ok(true)).count();
+            assert!(shared >= 4, "{shared} shared edges");
+        }
+    }
+
+    #[test]
+    #[ignore = "bench: prints the pairs of edges tested before and after #28138"]
+    fn bench_twins_pairs_tested() {
+        println!("| Scenario | Before | After | Speedup |");
+        println!("|---|---|---|---|");
+        for n in [10, 20, 40] {
+            let cells = squares(n);
+            PAIRS_BEFORE.set(0);
+            TWIN_PAIRS.set(0);
+            let start = Instant::now();
+            let before = answers(&cells, &place, false);
+            let slow = start.elapsed();
+            let start = Instant::now();
+            let after = answers(&cells, &place, true);
+            let quick = start.elapsed();
+            assert_eq!(before, after);
+            let (b, a) = (PAIRS_BEFORE.get(), TWIN_PAIRS.get());
+            println!("| {n} x {n} panels, pairs of edges tested | {b} | {a} | {:.1}x |", b as f64 / a.max(1) as f64);
+            println!("| {n} x {n} panels, time (indicative) | {slow:?} | {quick:?} | {:.1}x |", slow.as_secs_f64() / quick.as_secs_f64().max(1e-9));
+        }
     }
 }
