@@ -125,6 +125,7 @@ impl Renderer {
             ao_radius: 0.0,
             ao_samples: crate::view::AO_SAMPLES,
             occlusion: false,
+            coarse_lod_px: None,
             edge_px: crate::view::EDGE_PX,
             sky: [0.0; 4],
             ssaa: 1.0,

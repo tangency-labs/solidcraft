@@ -960,6 +960,7 @@ fn offscreen_layers(
         ao_radius,
         ao_samples,
         occlusion: false,
+        coarse_lod_px: None,
         edge_px: solidcraft_viewport_gpu::view::EDGE_PX,
         ssaa,
         sky: [0.0; 4],
