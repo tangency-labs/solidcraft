@@ -39,14 +39,16 @@ export default {
     const byHash = parts.includes("by-hash");
     const upstream = await fetch(`${RAW}/${parts.join("/")}`, {
       method: request.method,
-      // by-hash files never change; everything else is re-read within a minute.
-      cf: { cacheTtl: byHash ? 86400 : 60, cacheEverything: true },
+      // by-hash files never change; everything else is re-read within a minute. Errors (a
+      // missing file, GitHub's rate limit or an outage) are never cached.
+      cf: { cacheTtlByStatus: { "200-299": byHash ? 86400 : 60, "300-599": 0 }, cacheEverything: true },
     });
-    if (upstream.status === 404) {
-      return new Response("not found\n", { status: 404 });
-    }
     if (!upstream.ok) {
-      return new Response("upstream error\n", { status: 502 });
+      // Passed through with its status (404, 429, 5xx), so apt reports what happened and retries.
+      const headers = { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" };
+      const retry = upstream.headers.get("Retry-After");
+      if (retry) headers["Retry-After"] = retry;
+      return new Response(upstream.status === 404 ? "not found\n" : "upstream error\n", { status: upstream.status, headers });
     }
     const name = parts[parts.length - 1];
     let type = "text/plain; charset=utf-8";
