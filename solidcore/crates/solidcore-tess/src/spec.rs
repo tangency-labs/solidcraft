@@ -105,17 +105,53 @@ pub enum PlanarFaces {
     Compact,
 }
 
-/// [`mesh()`], with its faces on a plane meshed as `planar` says.
+/// How the mesh path ([`mesh_with_planar`]) meshes a face that does not lie on a plane (#25950).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CurvedFaces {
+    /// As [`mesh()`]: refined to the chord and the size asked, then shaped to the smallest angle.
+    #[default]
+    Shaped,
+    /// Refined to the chord and the size asked alone, with no shaping to an angle: no point is
+    /// added for a triangle only because it is sharp, nor a side split because a point would
+    /// stand too near it. The facets stand off the surface no more than with `Shaped`, in far
+    /// fewer triangles on a narrow or long face (a 0.75 mm sheet 900 mm long, bent 60 degrees:
+    /// 934 instead of 4,714). For print exports, where the count matters more than the
+    /// triangles' shape.
+    Chord,
+}
+
+/// How the mesh path meshes each kind of face: those on a plane ([`PlanarFaces`]) and the
+/// curved ones ([`CurvedFaces`]). A [`PlanarFaces`] alone leaves the curved faces shaped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FaceModes {
+    /// How a face on a plane is meshed.
+    pub planar: PlanarFaces,
+    /// How a curved face is meshed.
+    pub curved: CurvedFaces,
+}
+
+impl From<PlanarFaces> for FaceModes {
+    fn from(planar: PlanarFaces) -> Self {
+        FaceModes {
+            planar,
+            curved: CurvedFaces::Shaped,
+        }
+    }
+}
+
+/// [`mesh()`], with its faces on a plane and its curved faces meshed as `faces` says (a
+/// [`PlanarFaces`] alone: the curved faces shaped).
 ///
 /// # Errors
 /// As [`mesh()`].
 pub fn mesh_with_planar(
     b: &brep::Brep,
     spec: &MeshSpec,
-    planar: PlanarFaces,
+    faces: impl Into<FaceModes>,
     size: f64,
     size_at: Option<&(dyn Fn(Vec3) -> f64 + Sync)>,
 ) -> Result<(TessPlan, PlanStats)> {
+    let FaceModes { planar, curved } = faces.into();
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(spec.chord) {
         return Err(TessError::Invalid(format!(
@@ -145,6 +181,7 @@ pub fn mesh_with_planar(
             PlanarFaces::Shaped => Planar::Shaped,
             PlanarFaces::Compact => Planar::Compact,
         },
+        curved,
         size_at: field
             .as_ref()
             .map(|f| f as &(dyn Fn(solidcore::Vec3) -> f64 + Sync)),

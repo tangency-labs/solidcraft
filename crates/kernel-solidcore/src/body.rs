@@ -690,11 +690,11 @@ type FaceSources = std::sync::Arc<Vec<Option<FaceSource>>>;
 pub use solidcraft_kernel_api::body_values::{EdgeInfo, FaceInfo};
 pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_name};
 
+/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
+pub use solidcore_tess::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 /// How closely [`Body::mesh`] follows the exact surfaces, and the facet angle a viewport draws
 /// at: the mesher's own (solidcore-tess).
 pub use solidcore_tess::{DISPLAY_ANGLE, MeshTolerance};
-/// How [`Body::export_mesh`] meshes (the mesh path's spec and its default smallest angle), and what it reports.
-pub use solidcore_tess::{MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
 
 pub(crate) fn v3(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -3471,15 +3471,17 @@ impl Body {
         self.export_mesh_with(spec, PlanarFaces::Shaped)
     }
 
-    /// [`Body::export_mesh`], with the faces on a plane meshed as `planar` says
-    /// ([`PlanarFaces::Compact`]: from their boundary alone, a box as 12 triangles; #24520).
-    pub fn export_mesh_with(&self, spec: &MeshSpec, planar: PlanarFaces) -> Result<(Mesh, PlanStats)> {
+    /// [`Body::export_mesh`], with the faces on a plane and the curved faces meshed as `faces`
+    /// says ([`PlanarFaces::Compact`]: flat faces from their boundary alone, a box as 12
+    /// triangles, #24520; [`CurvedFaces::Chord`]: curved faces to the chord alone, #25950).
+    pub fn export_mesh_with(&self, spec: &MeshSpec, faces: impl Into<FaceModes>) -> Result<(Mesh, PlanStats)> {
+        let faces = faces.into();
         crate::profile::timed(crate::profile::Kind::Tessellate, "export_mesh", || {
             if let Some(m) = &self.mesh {
                 return Ok((m.to_mesh(), PlanStats::default()));
             }
             let (plan, stats) =
-                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, planar, self.size(), None).map_err(crate::tess_error))?;
+                guard("export mesh", || solidcore_tess::mesh_with_planar(&self.record, spec, faces, self.size(), None).map_err(crate::tess_error))?;
             let (mesh, refused) = plan.evaluate();
             match refused.first() {
                 Some(f) => Err(KernelError::Failed(format!("mesh: face {}: {}", f.face, f.reason))),

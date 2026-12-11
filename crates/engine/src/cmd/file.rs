@@ -4636,19 +4636,35 @@ fn flat_faces(p: &Value, cmd: &str) -> Result<solidcraft_kernel::PlanarFaces> {
     }
 }
 
-/// `flat_faces: compact` refused by an export that does not write that mesh, rather than ignored
-/// (#24520): `file.export` for formats other than STL, 3MF and OBJ, and the SDF and URDF exports,
-/// which `file.export_sdf` and `file.export_urdf` also reach.
+/// A mesh export's `curved_faces`: `shaped` (the default, as every export was) or `chord`, each
+/// curved face refined to the chord alone, with no shaping to an angle (#25950).
+fn curved_faces(p: &Value, cmd: &str) -> Result<solidcraft_kernel::CurvedFaces> {
+    match p.get("curved_faces") {
+        None | Some(Value::Null) => Ok(solidcraft_kernel::CurvedFaces::Shaped),
+        Some(v) => match v.as_str() {
+            Some("shaped") => Ok(solidcraft_kernel::CurvedFaces::Shaped),
+            Some("chord") => Ok(solidcraft_kernel::CurvedFaces::Chord),
+            _ => Err(bad(cmd, format!("`curved_faces` must be shaped or chord, not {v}"))),
+        },
+    }
+}
+
+/// `flat_faces: compact` and `curved_faces: chord` refused by an export that does not write that
+/// mesh, rather than ignored (#24520, #25950): `file.export` for formats other than STL, 3MF and
+/// OBJ, and the SDF and URDF exports, which `file.export_sdf` and `file.export_urdf` also reach.
 fn refuse_compact(p: &Value, cmd: &str) -> Result<()> {
     if flat_faces(p, cmd)? == solidcraft_kernel::PlanarFaces::Compact {
         return Err(bad(cmd, "`flat_faces: compact` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
     }
+    if curved_faces(p, cmd)? == solidcraft_kernel::CurvedFaces::Chord {
+        return Err(bad(cmd, "`curved_faces: chord` is for STL, 3MF and OBJ: the other formats do not write this mesh"));
+    }
     Ok(())
 }
 
-/// A mesh export's [`chord_quality`] and [`flat_faces`].
+/// A mesh export's [`chord_quality`], [`flat_faces`] and [`curved_faces`].
 fn mesh_quality(p: &Value, cmd: &str) -> Result<solidcraft_io::MeshOptions> {
-    Ok(solidcraft_io::MeshOptions { quality: chord_quality(p, cmd)?, planar: flat_faces(p, cmd)? })
+    Ok(solidcraft_io::MeshOptions { quality: chord_quality(p, cmd)?, planar: flat_faces(p, cmd)?, curved: curved_faces(p, cmd)? })
 }
 
 /// The 3MF parts a mesh export's `objects` asks for (#8139): none for `body` (the default, one

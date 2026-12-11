@@ -10,7 +10,7 @@ use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus}
 use solidcore_record::Vec3 as P;
 use solidcore_record::brep;
 
-use crate::{Mesh, MeshSpec, PlanStats, PlanarFaces, TessError, TessPlan, WeldedMesh};
+use crate::{CurvedFaces, FaceModes, Mesh, MeshSpec, PlanStats, PlanarFaces, TessError, TessPlan, WeldedMesh};
 
 use solidcore::Vec3;
 
@@ -770,7 +770,7 @@ fn a_loop_collapsed_at_a_pole_bounds_no_area_on_the_mesh_path() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let Ok(Planned::Face(fp)) = plan else { panic!("the collapsed loop is left out") };
@@ -790,7 +790,7 @@ fn a_loop_collapsed_at_a_pole_with_the_patch_on_its_left_is_refused() {
     let collapsed = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.05, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Split, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(3, "rational spline", &face, std::slice::from_ref(&collapsed), &rules, (h, speed), 1e-6, &mut stats, Lenient::No, Purpose::Mesh(shape));
     match plan {
@@ -949,7 +949,7 @@ fn a_cusp_at_a_pole_is_fanned_on_the_mesh_path() {
     let face = poles::Face::new(s.clone(), 0.0);
     let rules = size::Rules::new(3.6e-3, 18.0, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     for (before, after) in [(true, false), (false, true), (true, true)] {
         let l = cusp_loop(&s, 0.0, before, after);
         let mut stats = PlanStats::default();
@@ -999,7 +999,7 @@ fn a_sliver_narrower_than_the_reach_is_meshed_by_its_boundary_nodes() {
     let sliver = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(7, "spline", &face, std::slice::from_ref(&sliver), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     let fp = match plan {
@@ -1026,7 +1026,7 @@ fn a_tiny_open_patch_within_the_reach_is_never_given_an_empty_plan() {
     let tiny = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&tiny), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1048,7 +1048,7 @@ fn an_open_patch_with_a_span_under_a_billionth_of_its_domain_is_never_given_an_e
     let thin = seam::Loop { uv: nodes, pts };
     let rules = size::Rules::new(0.001, 22.9, None);
     let (h, speed) = size::face_size(&s, &uv::domain(&s), &rules);
-    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped };
+    let shape = Shape { min_angle: 20.0, side: None, size_at: None, sides: Sides::Kept, planar: Planar::Shaped, curved: CurvedFaces::Shaped };
     let mut stats = PlanStats::default();
     let plan = plan_face(9, "spline", &face, std::slice::from_ref(&thin), &rules, (h, speed), 1e-3, &mut stats, Lenient::No, Purpose::Mesh(shape));
     if let Ok(Planned::Face(fp)) = plan {
@@ -1541,4 +1541,55 @@ fn a_slit_inside_a_face_needs_its_triangles() {
         let ranges = [std::ops::Range { start: 0, end: uvs.len() }];
         assert_eq!(super::closed_boundary(&ranges, &fixed(&uvs), &uvs, &[[0, 3, 4], [0, 4, 5]]), follows, "a slit to {tip:?}");
     }
+}
+
+/// #25950: `CurvedFaces::Chord` meshes a curved face to the chord alone. A sheet 0.75 mm thick
+/// bent about 10 degrees at radius 600, 90 long (the reporter's roof sheet, smaller): its long
+/// planar sides are strips 0.75 wide, sharp triangles on boundary nodes alone, which make the
+/// shaping split the sides they share with the walls round after round, and the walls take every
+/// node. To the chord alone the walls take under half those triangles, each facet no farther
+/// off its cylinder than the shaped mesh's or the chord, the planar faces the same count as
+/// shaped, the mesh closed and of the same volume within the chord's band.
+#[test]
+fn curved_faces_to_the_chord_alone_take_far_fewer_triangles_no_farther_off() {
+    let outer = make_cylinder([0.0; 3], 600.75, 90.0).expect("outer");
+    let inner = make_cylinder([0.0, 0.0, -1.0], 600.0, 92.0).expect("inner");
+    let tube = boolean(outer, inner, BooleanOp::Subtract).expect("cut").expect("a tube");
+    let wedge = make_box([0.0, 0.0, 0.0], [601.0, 104.0, 90.0]).expect("wedge");
+    let sheet = boolean(tube, wedge, BooleanOp::Intersect).expect("cut").expect("a sheet");
+    let b = record(&sheet);
+    let size = (det::powi(10.0f64, 2) + det::powi(104.0f64, 2) + det::powi(90.0f64, 2)).sqrt();
+    let spec = MeshSpec::chord(size * 2e-4);
+    let (shaped, _) = meshed(&b, &spec, size, None);
+    let faces = FaceModes { planar: PlanarFaces::Shaped, curved: CurvedFaces::Chord };
+    let (chord, _) = crate::mesh_with_planar(&b, &spec, faces, size, None).expect("chord");
+    let (wc, refused) = chord.welded().expect("welded");
+    assert!(refused.is_empty(), "{refused:?}");
+    assert_closed(&wc, "chord-only sheet");
+    let (ws, _) = shaped.welded().expect("welded");
+    let walls: Vec<u32> = (0..b.faces.len() as u32).filter(|&f| !matches!(b.faces[f as usize].surface, brep::Surface::Plane { .. })).collect();
+    assert_eq!(walls.len(), 2, "the tube's two walls");
+    let count = |w: &WeldedMesh, curved: bool| w.tri_face.iter().filter(|f| walls.contains(f) == curved).count();
+    // the farthest a wall facet's centroid stands off its cylinder
+    let off = |w: &WeldedMesh| {
+        w.triangles
+            .iter()
+            .zip(&w.tri_face)
+            .filter(|(_, f)| walls.contains(f))
+            .map(|(t, _)| {
+                let [a, b, c] = t.map(|i| w.positions[i as usize]);
+                let (x, y) = ((a.x + b.x + c.x) / 3.0, (a.y + b.y + c.y) / 3.0);
+                let r = (x * x + y * y).sqrt();
+                (r - 600.0).abs().min((r - 600.75).abs())
+            })
+            .fold(0.0_f64, f64::max)
+    };
+    let (walls_chord, walls_shaped) = (count(&wc, true), count(&ws, true));
+    // measured: 1410 to the chord against 3878 shaped, the same farthest facet (0.0222)
+    assert!(2 * walls_chord <= walls_shaped, "walls: {walls_chord} to the chord against {walls_shaped} shaped");
+    assert_eq!(count(&wc, false), count(&ws, false), "the planar faces are meshed as shaped");
+    assert!(off(&wc) <= off(&ws).max(spec.chord) * 1.0001, "{} against {} (chord {})", off(&wc), off(&ws), spec.chord);
+    let (vc, vs) = (enclosed_volume(&wc), enclosed_volume(&ws));
+    // each wall's facets stand within the chord of it: the volumes differ by less than that band
+    assert!((vc - vs).abs() < spec.chord * 2.0 * 105.0 * 90.0, "{vc} against {vs}");
 }

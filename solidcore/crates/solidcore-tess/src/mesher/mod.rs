@@ -152,6 +152,8 @@ pub(crate) struct Shape<'a> {
     pub(crate) sides: Sides,
     /// How a face on a plane is meshed ([`crate::PlanarFaces`]).
     pub(crate) planar: Planar,
+    /// How a curved face is meshed ([`crate::CurvedFaces`]).
+    pub(crate) curved: crate::CurvedFaces,
 }
 
 /// How the mesh path meshes a face that lies on a plane.
@@ -3369,8 +3371,11 @@ fn plan_face(
             Sides::Exhausted => Some(crate::ShapeLimit::Rounds),
             Sides::EdgeNodes => Some(crate::ShapeLimit::EdgeNodes),
         };
+        // A curved face refined to the chord alone (#25950): no angle to reach, so no triangle
+        // is split for being sharp and no side for being encroached on.
+        let chord_only = !planar && shape.curved == crate::CurvedFaces::Chord;
         let shaping = shape::Rules {
-            min_angle: shape.min_angle.to_radians(),
+            min_angle: if chord_only { 0.0 } else { shape.min_angle.to_radians() },
             tol,
             h,
             size_at: shape.size_at,
