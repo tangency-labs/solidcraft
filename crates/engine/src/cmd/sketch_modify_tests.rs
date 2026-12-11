@@ -10015,3 +10015,46 @@ fn bench_offset_leaves_out_corner_tests() {
         println!("| {name} | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+/// The issue's dimensioned ellipse and chord must stay driven after both cap trims.
+#[test]
+fn trimmed_dimensioned_ellipse_keeps_its_shape_constraints() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor": [0, 10]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "width = 30"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "height = 20"}));
+    run(&mut s, "sketch.line", json!({"points": [[-10, 7.453559925], [10, 7.453559925]], "ids": ["chord"]}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "chord"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.start", "b": "e1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.end", "b": "e1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["chord"], "type": "length", "value": "20"}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "before trim");
+    run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [5, 9.43]}));
+    run(&mut s, "sketch.trim", json!({"curve": "s1", "at": [-5, 9.43]}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after both cap trims");
+    run(&mut s, "parameters.change", json!({"name": "width", "value": "35"}));
+    assert_eq!(run(&mut s, "sketch.inspect", json!({}))["dof"], 0, "after width edit");
+    let sk = sketch(&s);
+    // The kept lower interval includes the negative major-axis extremum. Ellipse
+    // quarters meet there, so this checks exact span endpoints rather than a mesh.
+    let left = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.construction && c.id != "chord")
+        .flat_map(|(i, _)| sk.segs(i))
+        .flat_map(|seg| [seg.start().x, seg.end().x])
+        .fold(f64::INFINITY, f64::min);
+    assert!((left + 17.5).abs() < 1e-6, "semi-major axis: {}", -left);
+    let chord = &sk.curves[sk.curve_index("chord").unwrap()];
+    let (a, b) = chord.kind.ends().unwrap();
+    for p in [a, b] {
+        let q = sk.point(p).unwrap();
+        // Width 35, height 20: x²/17.5² + y²/10² = 1.
+        let residual = q.x * q.x / (17.5 * 17.5) + q.y * q.y / 100.0 - 1.0;
+        assert!(residual.abs() < 1e-6, "chord endpoint {q:?}: {residual}");
+    }
+}
