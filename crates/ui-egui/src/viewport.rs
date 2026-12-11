@@ -12274,13 +12274,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 || crate::sketch_group_canvas::double_click(app, p)
                 || crate::dim_view::model_double_click(app, p));
         // Double-click a text (an outline or inside a letter; the first click selected it): edit it.
+        // A mouse double-click takes the text it clicked, which in Add mode may join an earlier
+        // selection. A pen double-tap keeps its own dispatch: it has just selected the whole sketch
+        // under it, and opens a text only when that selection is the text alone, as before.
         if resp.double_clicked()
             && hover_glyph.is_none()
             && !held
             && !dim_edit
             && app.tool.is_none()
             && app.dialog.is_none()
-            && let Some(entity) = clicked.as_ref().and_then(|sel| crate::sketch_text::text_entity(app, sel))
+            && let Some(entity) = if pen_select {
+                crate::sketch_text::selected_entity(app)
+            } else {
+                clicked.as_ref().and_then(|sel| crate::sketch_text::text_entity(app, sel))
+            }
         {
             crate::sketch_text::open(app, &entity);
         }
