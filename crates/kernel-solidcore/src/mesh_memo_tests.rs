@@ -92,6 +92,25 @@ fn a_placed_copy_is_planned_as_its_original_moved() {
     assert_eq!(share.0.plans.lock().unwrap().len(), 1, "planned once for both copies");
 }
 
+/// The mesh made with a body's display plan is the one [`Body::mesh`] plans afresh, to the bit: for
+/// the body (another body made the same way, so that no kept mesh answers), and for a placed copy,
+/// which shows its original's mesh moved whatever plan it is given.
+#[test]
+fn a_mesh_made_with_the_plan_is_the_mesh_planned_afresh() {
+    let (planned, afresh) = (plate(), plate());
+    let t = display_tolerance(planned.size());
+    let plan = planned.mesh_plan_shared(&t).unwrap();
+    let mesh = planned.mesh_with_plan(&t, &plan).unwrap();
+    assert!(same_mesh(&mesh, &afresh.mesh(&t).unwrap()));
+    assert!(same_mesh(&mesh, &planned.mesh(&t).unwrap()), "kept by record, as Body::mesh keeps it");
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let placed = crate::transform(&afresh, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+    let copy = || placed.clone().with_display_share(&DisplayShare::new(afresh.clone()), at);
+    let (a, b) = (copy(), copy());
+    let plan = a.mesh_plan_shared(&t).unwrap();
+    assert!(same_mesh(&a.mesh_with_plan(&t, &plan).unwrap(), &b.mesh(&t).unwrap()));
+}
+
 /// The mesh path is strict about its spec (an angle past the shaping's bound is refused, never
 /// clamped), and a mesh body gives its own triangles with nothing to report.
 #[test]
@@ -140,4 +159,56 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     let other = box_solid(Vec3::ZERO, Vec3::new(300.0, 200.0, 3.0)).unwrap();
     let ot = crate::MeshTolerance::chord((other.size() * 2e-3).max(1e-3));
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
+}
+
+/// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
+/// triangles of its six rectangles; `export_mesh` is `export_mesh_with` shaped, bit for bit, and
+/// gives more.
+#[test]
+fn a_box_exported_with_compact_planar_faces_is_twelve_triangles() {
+    let part = box_solid(Vec3::ZERO, Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let spec = MeshSpec::chord(part.size() * 2e-4);
+    let (compact, _) = part.export_mesh_with(&spec, crate::PlanarFaces::Compact).unwrap();
+    assert_eq!(compact.triangles.len(), 12);
+    let (default, _) = part.export_mesh(&spec).unwrap();
+    let (shaped, _) = part.export_mesh_with(&spec, crate::PlanarFaces::Shaped).unwrap();
+    assert!(same_mesh(&default, &shaped), "export_mesh is the shaped mode");
+    assert!(default.triangles.len() > 12, "{}", default.triangles.len());
+}
+
+/// #24520: a plate with a hole through it, exported with its flat faces compact: the hole's wall
+/// has the same triangles as by default, the flat faces fewer, and the volume the triangles
+/// enclose is the default's.
+#[test]
+fn compact_planar_faces_leave_a_curved_wall_as_it_was() {
+    let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 6.0)).unwrap();
+    let pin = cylinder(Vec3::new(20.0, 15.0, -1.0), Vec3::Z, 5.0, 8.0).unwrap();
+    let part = boolean(&plate, &pin, BoolOp::Cut).unwrap().expect("a body");
+    let spec = MeshSpec::chord(part.size() * 2e-4);
+    let (compact, _) = part.export_mesh_with(&spec, crate::PlanarFaces::Compact).unwrap();
+    let (default, _) = part.export_mesh(&spec).unwrap();
+    assert!(compact.triangles.len() < default.triangles.len(), "{} against {}", compact.triangles.len(), default.triangles.len());
+    let per_face = |m: &Mesh| {
+        let mut n = std::collections::BTreeMap::<u32, usize>::new();
+        for f in &m.tri_face {
+            *n.entry(*f).or_default() += 1;
+        }
+        n
+    };
+    let (nc, nd) = (per_face(&compact), per_face(&default));
+    let changed: Vec<u32> = nd.keys().copied().filter(|f| nc.get(f) != nd.get(f)).collect();
+    // Only flat faces change: a box minus a cylinder has 7 flat faces (6, the top and bottom holed)
+    // and the hole's wall.
+    assert!(changed.len() <= 6 + 1 && changed.len() < nd.len(), "{changed:?} of {nd:?}");
+    let volume = |m: &Mesh| -> f64 {
+        m.triangles
+            .iter()
+            .map(|t| {
+                let [a, b, c] = t.map(|i| m.positions[i as usize]);
+                a.dot(b.cross(c)) / 6.0
+            })
+            .sum()
+    };
+    let (vc, vd) = (volume(&compact), volume(&default));
+    assert!((vc - vd).abs() < 1e-6 * vd.abs(), "{vc} against {vd}");
 }

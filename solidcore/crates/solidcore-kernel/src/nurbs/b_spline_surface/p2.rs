@@ -107,7 +107,7 @@ use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::object::NotifyOperation;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::kernel::Kernel;
+use crate::kernel::{Kernel, WorkCounters};
 use crate::math::{EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{
     BSplineCurve, ControlPointForm, CurveCanonical, NurbCircleParam,
@@ -1089,13 +1089,14 @@ impl BSplineSurface {
                 let x_unit = x_vec / radius;
                 let y_vec = axis_dir.cross(x_unit);
                 let ref_frame = Axis2Placement::new(center, x_unit, y_vec);
-                let mut cir = BSplineCurve::create_circle_segment(
+                let mut cir = BSplineCurve::create_circle_segment_tol(
                     3,
                     &ref_frame,
                     radius,
                     0.0,
                     angle_span_deg,
                     NurbCircleParam::Quadratic,
+                    crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
                 )?;
 
                 // If we have a cylinder, reparametrize it with arc length
@@ -1207,13 +1208,14 @@ impl BSplineSurface {
                     .unitize()
                     .map_err(|_| unitize_status())?;
                 let ref_frame = Axis2Placement::new(center, x_vec, y_vec);
-                let cir = BSplineCurve::create_circle_segment(
+                let cir = BSplineCurve::create_circle_segment_tol(
                     3,
                     &ref_frame,
                     radius,
                     0.0,
                     angle_span_deg,
                     NurbCircleParam::Quadratic,
+                    crate::nurbs::crv_basic::CONIC_ANGLE_TOL_DEG,
                 )?;
                 cir.polygon(&cir.natural_interval())?
             };
@@ -1670,10 +1672,58 @@ impl BSplineSurface {
         control_point: Point3,
         weight: f64,
     ) -> Result<()> {
+        self.edit_control_points(None).set_control_point(
+            form,
+            u_index,
+            v_index,
+            control_point,
+            weight,
+        )
+    }
+
+    /// Holds the net for a sequence of point edits, remembering when it has weights.
+    pub(crate) fn edit_control_points<'a>(
+        &'a mut self,
+        work_counters: Option<&'a WorkCounters>,
+    ) -> ControlPointEdit<'a> {
+        ControlPointEdit {
+            surface: self,
+            all_weights_present: false,
+            work_counters,
+        }
+    }
+}
+
+/// A point edit that holds the sole mutable borrow of its surface between writes.
+pub(crate) struct ControlPointEdit<'a> {
+    surface: &'a mut BSplineSurface,
+    all_weights_present: bool,
+    work_counters: Option<&'a WorkCounters>,
+}
+
+impl ControlPointEdit<'_> {
+    pub(crate) fn control_point(
+        &self,
+        form: ControlPointForm,
+        u_index: usize,
+        v_index: usize,
+    ) -> Result<(Point3, f64)> {
+        self.surface.control_point(form, u_index, v_index)
+    }
+
+    pub(crate) fn set_control_point(
+        &mut self,
+        form: ControlPointForm,
+        u_index: usize,
+        v_index: usize,
+        control_point: Point3,
+        weight: f64,
+    ) -> Result<()> {
         // (analytic surfaces refuse control point moves: never here)
         let mut control_point = control_point;
         let mut weight = weight;
         let sur = self
+            .surface
             .nurb
             .as_mut()
             .ok_or_else(|| SolidError::b_spline(OP_SET_CP, BSplineFailure::NoNurbsForm))?;
@@ -1697,14 +1747,19 @@ impl BSplineSurface {
             control_point.y *= weight;
             control_point.z *= weight;
 
-            // make sure all the other control points are also rational
-            for i in 0..=sur.n() {
-                for j in 0..=sur.m() {
-                    let cpti = sur.cpt_mut(i, j)?;
-                    if cpti.w == NOW {
-                        cpti.w = 1.0;
+            if !self.all_weights_present {
+                if let Some(counters) = self.work_counters {
+                    counters.add_surface_control_net_weight_pass();
+                }
+                for i in 0..=sur.n() {
+                    for j in 0..=sur.m() {
+                        let cpti = sur.cpt_mut(i, j)?;
+                        if cpti.w == NOW {
+                            cpti.w = 1.0;
+                        }
                     }
                 }
+                self.all_weights_present = true;
             }
         } else if form == ControlPointForm::NonRational {
             weight = 1.0;
@@ -1720,10 +1775,14 @@ impl BSplineSurface {
         }
         if is_rational {
             cpt.w = weight;
+            // A write may put the missing-weight marker back into the net.
+            self.all_weights_present &= weight != NOW;
         }
         Ok(())
     }
+}
 
+impl BSplineSurface {
     /// The part of the surface over `uv_domain` intersected with the natural domain
     /// (`CopySubPatch`, through `N_SrfExtractPatch`, which snaps the bounds to knots
     /// within `1e-8`).
@@ -2493,6 +2552,31 @@ mod tests {
     }
 
     #[test]
+    fn editing_control_points_scans_again_if_a_weight_is_cleared() {
+        let counters = WorkCounters::default();
+        let mut batched = patch(false);
+        let mut single = batched.clone();
+        let mut edit = batched.edit_control_points(Some(&counters));
+        let euclidean = ControlPointForm::EuclideanRational;
+        let homogeneous = ControlPointForm::HomogeneousRational;
+        let point = Point3::new(1.0, 2.0, 3.0);
+        for (form, i, j, weight) in [
+            (euclidean, 0, 0, 0.5),
+            (homogeneous, 1, 1, NOW),
+            (euclidean, 0, 1, 0.25),
+            (euclidean, 1, 2, 0.75),
+        ] {
+            edit.set_control_point(form, i, j, point, weight).unwrap();
+            single.set_control_point(form, i, j, point, weight).unwrap();
+        }
+        assert_eq!(counters.surface_control_net_weight_passes(), 2);
+        assert_eq!(
+            batched.control_point_net().unwrap(),
+            single.control_point_net().unwrap()
+        );
+    }
+
+    #[test]
     fn swap_uv_transposes() {
         let mut s = patch(true);
         let before = s.control_point(ControlPointForm::EuclideanRational, 1, 2);
@@ -2860,6 +2944,55 @@ mod tests {
         let t = r.expect("plane");
         assert!(t.plane.is_bilinear());
         assert!(t.trimming_curves.is_empty());
+    }
+
+    /// Regression for #30054: revolving a generator by 359.995..359.9999 deg must keep the
+    /// end meridian open at the requested angle rather than snapping it onto the start
+    /// meridian via `DEFAULT_ANGLE_TOL = 0.01` deg, while 360 deg still closes exactly.
+    #[test]
+    fn revolved_surface_keeps_near_full_turn_open() {
+        let k = Kernel::default();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(30.0, 0.0, -5.0),
+            Point3::new(30.0, 0.0, 5.0),
+        )
+        .unwrap();
+        for angle_deg in [359.995_f64, 359.999, 359.9999] {
+            let rev = BSplineSurface::create_surf_of_revolution(
+                &k,
+                &line,
+                Point3::ZERO,
+                Vec3::Z,
+                angle_deg,
+                false,
+                None,
+            )
+            .unwrap();
+            let dom = rev.natural_uv_domain();
+            let p_start = rev.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
+            let p_end = rev.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
+            let want_slit = 2.0 * 30.0 * det::sin((360.0 - angle_deg).to_radians() * 0.5);
+            let got_slit = p_start.distance(p_end);
+            assert!(
+                (got_slit - want_slit).abs() < 1e-10,
+                "angle {angle_deg}: slit {got_slit:e} != expected {want_slit:e}"
+            );
+        }
+        let full = BSplineSurface::create_surf_of_revolution(
+            &k,
+            &line,
+            Point3::ZERO,
+            Vec3::Z,
+            360.0,
+            false,
+            None,
+        )
+        .unwrap();
+        let dom = full.natural_uv_domain();
+        let p_start = full.evaluate_point(dom.evaluate(0.0, 0.5)).unwrap();
+        let p_end = full.evaluate_point(dom.evaluate(1.0, 0.5)).unwrap();
+        assert_eq!(p_start, p_end, "360 deg revolution must close exactly");
     }
 
     /// #30032: revolving a large semicircle whose south pole sits at the world origin (radius at

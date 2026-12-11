@@ -11051,6 +11051,57 @@ fn a_drafted_spline_extrusion_shells_closed_to_its_offset_family() {
     }
 }
 
+/// #29728: #25014's ellipse drafted 3 degrees and scaled 40 times (semi-axes 1200 and 800,
+/// 1000 tall), shelled closed at 76, 40 times the 1.9 that builds at full size. A shape and
+/// its wall scaled by s give s^3 the volume, so the shell is 40^3 times
+/// [`drafted_ellipse_shell`] at 3 degrees and 1.9: 64000 x 12769.641556909555 =
+/// 817257059.6422115 mm^3 (the deepest inward offset, 1000 tan 3 + 76 / cos 3 = 128.5, is far
+/// inside the least radius of curvature, 800^2 / 1200 = 533.3). The drafted side is built of
+/// pieces that met only in position, and at this wall the shell refused their joints as
+/// creases ("a crease inside the face"); 38 built.
+#[test]
+fn a_large_drafted_spline_extrusion_shells_past_its_pieces_joints() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let r = std::f64::consts::FRAC_1_SQRT_2;
+    let (a, b) = (1200.0, 800.0);
+    let ellipse = Curve::Nurbs {
+        degree: 2,
+        points: vec![
+            [a, 0.0, 0.0, 1.0],
+            [a, b, 0.0, r],
+            [0.0, b, 0.0, 1.0],
+            [-a, b, 0.0, r],
+            [-a, 0.0, 0.0, 1.0],
+            [-a, -b, 0.0, r],
+            [0.0, -b, 0.0, 1.0],
+            [a, -b, 0.0, r],
+            [a, 0.0, 0.0, 1.0],
+        ],
+        knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+    };
+    let z = [0.0, 0.0, 1.0];
+    let draft = 3.0 * PI / 180.0;
+    let part = extrude(
+        std::slice::from_ref(&ellipse),
+        z,
+        1000.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let o = part.own_order();
+    let side = face(&part, &o, |bx| bx.max().z - bx.min().z > 1.0);
+    crate::offset::draft(&part, &o, &[side], [0.0; 3], z, z, draft).unwrap();
+    let o = part.own_order();
+    shell(&part, &o, &[], -76.0).unwrap_or_else(|e| panic!("wall 76: {e:?}"));
+    let want = 64000.0 * drafted_ellipse_shell(draft, 1.9);
+    let got = volume(&part);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
 /// #25333: #25014's ellipse extruded 25 with the draft in the extrusion itself (the taper
 /// extrusion, one step), shelled closed. The side at height z is the outline offset inward by
 /// z tan(draft), as the Draft about the bottom makes it, so the shell is the same closed form
