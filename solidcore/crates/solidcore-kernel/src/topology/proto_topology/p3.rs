@@ -1510,13 +1510,50 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 let (t11, t12) = (sol.start.param(0)?, sol.end.param(0)?);
                 let (t21, t22) = (sol.start.param(1)?, sol.end.param(1)?);
 
-                // Not upstream (#30355): when one proto edge is a self-loop whose entire curve
-                // is certified inside its single proto vertex's tolerance ball (`speck_on_vertex`)
-                // and the other is not, their range overlap is geometrically a single-point
-                // contact at that vertex. Split the longer edge once at the overlap midpoint,
-                // combine that vertex with the speck's proto vertex (widened to cover the speck),
-                // and remove the redundant self-loop speck so it neither fails with
-                // `OverlapBelowSplitResolution` nor combines a full edge into a collapsed loop.
+                let collapses = self.overlap_collapses_to_an_end(k, &*geometry, pe1, t11, t12)?
+                    || self.overlap_collapses_to_an_end(k, &*geometry, pe2, t21, t22)?;
+                // Not upstream (#22813): two proto edges that meet at a proto vertex are
+                // within the tolerance of each other next to it; an overlap no longer
+                // than that is where they meet, not one to combine.
+                if folds && collapses {
+                    continue;
+                }
+                // Not upstream (#22813): of two proto edges that meet at a proto vertex, one
+                // folding back along the other is a copy of a piece of it when the overlap
+                // takes all of it, and is combined into that piece; a partial overlap from
+                // the proto vertex they share is left as upstream leaves it.
+                if let Some(at) = fold {
+                    let whole2 = self.overlap_is_whole_edge(k, &*geometry, pe2, t21, t22)?;
+                    if whole2 || self.overlap_is_whole_edge(k, &*geometry, pe1, t11, t12)? {
+                        let (copy, other, other_at_start, ta, tb) = if whole2 {
+                            (pe2, pe1, at.0, t11, t12)
+                        } else {
+                            (pe1, pe2, at.1, t21, t22)
+                        };
+                        if let Some(gone) = self.combine_folded_copy(
+                            k,
+                            geometry,
+                            copy,
+                            other,
+                            other_at_start,
+                            [ta, tb],
+                            copy == pe1,
+                        )? {
+                            deleted.extend(gone);
+                            // (the copy is gone: the other solutions name it)
+                            return Ok(deleted);
+                        }
+                    }
+                    continue;
+                }
+                // Not upstream (#30355): when one disjoint proto edge is a self-loop whose
+                // entire curve is certified inside its single proto vertex's tolerance ball
+                // (`speck_on_vertex`) and the other is not, their range overlap is
+                // geometrically a single-point contact at that vertex. Split the longer edge
+                // once at the overlap midpoint, combine that vertex with the speck's proto
+                // vertex (widened to cover the speck), and remove the redundant self-loop
+                // speck so it neither fails with `OverlapBelowSplitResolution` nor combines
+                // a full edge into a collapsed loop.
                 let speck_info =
                     |pe: ProtoEdgeId| -> Result<Option<(ProtoVertexId, f64, Point3, Point3)>> {
                         let e = self
@@ -1556,6 +1593,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         if let Some(pv_mut) = self.proto_vertex_mut(spv) {
                             pv_mut.absorb(&[p0, p1], true);
                             pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
+                            pv_mut.set_position(pv_mut.position());
                         }
                         self.remove_proto_edge(pe1)?;
                         self.forget_proto_edge(pe1);
@@ -1570,6 +1608,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         if let Some(pv_mut) = self.proto_vertex_mut(spv) {
                             pv_mut.absorb(&[p0, p1], true);
                             pv_mut.set_raw_tolerance(max2(pv_mut.raw_tolerance(), gap));
+                            pv_mut.set_position(pv_mut.position());
                         }
                         self.remove_proto_edge(pe2)?;
                         self.forget_proto_edge(pe2);
@@ -1577,43 +1616,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                         return Ok(deleted);
                     }
                     _ => {}
-                }
-
-                let collapses = self.overlap_collapses_to_an_end(k, &*geometry, pe1, t11, t12)?
-                    || self.overlap_collapses_to_an_end(k, &*geometry, pe2, t21, t22)?;
-                // Not upstream (#22813): two proto edges that meet at a proto vertex are
-                // within the tolerance of each other next to it; an overlap no longer
-                // than that is where they meet, not one to combine.
-                if folds && collapses {
-                    continue;
-                }
-                // Not upstream (#22813): of two proto edges that meet at a proto vertex, one
-                // folding back along the other is a copy of a piece of it when the overlap
-                // takes all of it, and is combined into that piece; a partial overlap from
-                // the proto vertex they share is left as upstream leaves it.
-                if let Some(at) = fold {
-                    let whole2 = self.overlap_is_whole_edge(k, &*geometry, pe2, t21, t22)?;
-                    if whole2 || self.overlap_is_whole_edge(k, &*geometry, pe1, t11, t12)? {
-                        let (copy, other, other_at_start, ta, tb) = if whole2 {
-                            (pe2, pe1, at.0, t11, t12)
-                        } else {
-                            (pe1, pe2, at.1, t21, t22)
-                        };
-                        if let Some(gone) = self.combine_folded_copy(
-                            k,
-                            geometry,
-                            copy,
-                            other,
-                            other_at_start,
-                            [ta, tb],
-                            copy == pe1,
-                        )? {
-                            deleted.extend(gone);
-                            // (the copy is gone: the other solutions name it)
-                            return Ok(deleted);
-                        }
-                    }
-                    continue;
                 }
                 if collapses {
                     return Err(SolidError::topology(

@@ -1993,10 +1993,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // `coincident_copy_run`).
         drop_runs_along_coincident_copies(k, &*brep, &mut intersections, approx_tol)?;
 
-        // Not upstream (tangency-labs/solidcraft#30355): a tangential grazing stub along a
-        // boundary edge E entering E's zone from outside the face right before E's vertex V,
+        // Not upstream (tangency-labs/solidcraft#30355): a grazing stub along a boundary edge E
+        // whose UV piece is certified outside E's trim on the face right before E's vertex V,
         // unsupported by E's other faces Z or any other event at its free end, is no edge.
-        drop_grazing_edge_spurs(k, &*brep, &mut intersections)?;
+        drop_grazing_edge_spurs(k, brep, &mut intersections)?;
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
