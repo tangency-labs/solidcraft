@@ -1065,8 +1065,9 @@ pub fn label_actions(ui: &mut Ui, text: &str, add: impl FnOnce(&mut Ui)) {
     add(ui);
 }
 
-/// Table heading text. Tokens: font_small, form_dim.
-fn header_label(ui: &mut Ui, label: &str) {
+/// Table heading text, for a custom heading that keeps the column's label beside its own
+/// controls. Tokens: font_small, form_dim.
+pub fn header_label(ui: &mut Ui, label: &str) {
     let t = Tokens::get();
     ui.add(
         egui::Label::new(egui::RichText::new(solidcraft_ui_text::tr_label(label)).font(crate::type_face::semibold(t.font_small)).color(t.form_dim))

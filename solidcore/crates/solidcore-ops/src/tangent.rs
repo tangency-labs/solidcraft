@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::query::edge_turn::{convex_at, turn_at};
+use solidcore::query::edge_turn::{convex_at, crease_closings, turn_at};
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
 use solidcore::topology::VertexId;
@@ -49,7 +49,39 @@ pub struct Chain {
     /// The picks (each once, in order), then what joined them, in the order it joined.
     pub members: Vec<usize>,
     /// Edges the walk met whose smoothness the kernel left undecided: they joined nothing.
+    /// A face walk asks only the edges that could join a face (one across them not yet a
+    /// member), so an edge between two members is not listed.
     pub undecided: Vec<usize>,
+}
+
+/// The tolerances of a tangent chain walk ([`crate::blend::tangent_chain_with`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChainAngles {
+    /// Edges meeting at less than this (radians) at a shared vertex continue one another.
+    pub join: f64,
+    /// Faces meeting at less than this (radians) all along an edge make it smooth, with
+    /// nothing to round; it also decides each edge's convexity at the vertex. SolidCraft
+    /// passes its shaded view's half a degree, so an edge the view draws can be rounded.
+    pub smooth: f64,
+    /// Whether the chain stops at a vertex where the crease of two curved faces closes
+    /// ([`solidcore::query::edge_turn::crease_closings`]): two tubes mitred meet along an
+    /// ellipse whose crease closes where they are tangent, and the edges on either side of
+    /// that point are blended apart (a round narrows to nothing there, and no blend corner
+    /// joins two such rounds).
+    pub stop_where_creases_close: bool,
+}
+
+impl ChainAngles {
+    /// One angle for joining and for smoothness, no stop at closing creases: the walk of
+    /// [`crate::blend::tangent_chain`].
+    #[must_use]
+    pub const fn one(angle: f64) -> Self {
+        Self {
+            join: angle,
+            smooth: angle,
+            stop_where_creases_close: false,
+        }
+    }
 }
 
 /// A kernel edge's smoothness, decided once.
@@ -68,6 +100,8 @@ impl Smooth {
         if let Some(t) = self.known.get(&e) {
             return Ok(*t);
         }
+        #[cfg(test)]
+        tests::DECIDED.with(|n| n.set(n.get() + 1));
         give_trims(k, b, e)?;
         let t = tangent_all_along(k, b, e, angle)?;
         self.known.insert(e, t);
@@ -92,6 +126,34 @@ fn give_trims(k: &Kernel, b: &mut Brep, e: EdgeId) -> solidcore::Result<()> {
     Ok(())
 }
 
+/// Whether edges `e` and `f` lie between the same two faces.
+fn same_faces(b: &Brep, e: EdgeId, f: EdgeId) -> solidcore::Result<bool> {
+    let (mut fe, mut ff) = (edge::faces(b, e, None)?, edge::faces(b, f, None)?);
+    fe.sort_unstable();
+    fe.dedup();
+    ff.sort_unstable();
+    ff.dedup();
+    Ok(fe.len() == 2 && fe == ff)
+}
+
+/// Whether edge `e` lies between two faces, neither of them a plane: where a crease can close
+/// (two planes meet at one angle all along their line, and a plane with a curved face does not
+/// come to touch it at a point of their edge).
+fn between_curved(b: &Brep, e: EdgeId) -> solidcore::Result<bool> {
+    let mut faces = edge::faces(b, e, None)?;
+    faces.sort_unstable();
+    faces.dedup();
+    let [a, c] = *faces.as_slice() else {
+        return Ok(false);
+    };
+    let curved = |f: FaceId| -> solidcore::Result<bool> {
+        Ok(face::p2::surface(b, f)?.is_some_and(|s| {
+            !matches!(s.kind(), solidcore::surface::surface::SurfaceKind::Plane(_))
+        }))
+    };
+    Ok(curved(a)? && curved(c)?)
+}
+
 /// An angle a chain takes: finite, strictly between 0 and a right angle.
 fn angle_ok(angle: f64) -> bool {
     angle > 0.0 && angle < std::f64::consts::FRAC_PI_2
@@ -108,9 +170,9 @@ pub(crate) fn edge_walk(
     list: &[EdgeId],
     edges: &[usize],
     passed_over: &[usize],
-    angle: f64,
+    angles: ChainAngles,
 ) -> solidcore::Result<Result<Chain>> {
-    if edges.is_empty() || !angle_ok(angle) {
+    if edges.is_empty() || !angle_ok(angles.join) || !angle_ok(angles.smooth) {
         return Ok(Err(Error::Argument));
     }
     let mut chain: Vec<EdgeId> = Vec::new();
@@ -139,6 +201,8 @@ pub(crate) fn edge_walk(
         known: BTreeMap::new(),
     };
     let mut undecided: Vec<EdgeId> = Vec::new();
+    // the vertices where a crease closes, found the first time a walk asks
+    let mut closings: Option<Vec<VertexId>> = None;
     let mut next = 0;
     while let Some(&e) = chain.get(next) {
         next += 1;
@@ -154,19 +218,29 @@ pub(crate) fn edge_walk(
                 }
                 // the cheap questions first: does it continue this edge, and on the same
                 // side; only then is its smoothness certified
-                if !turn_at(k, b, e, f, v)?.is_some_and(|turn| turn < angle) {
+                if !turn_at(k, b, e, f, v)?.is_some_and(|turn| turn < angles.join) {
                     continue;
+                }
+                // the same two faces past a point where they touch: the crease closes there
+                if angles.stop_where_creases_close && same_faces(b, e, f)? && between_curved(b, e)?
+                {
+                    if closings.is_none() {
+                        closings = Some(crease_closings(k, b, angles.smooth)?);
+                    }
+                    if closings.as_ref().is_some_and(|c| c.contains(&v)) {
+                        continue;
+                    }
                 }
                 give_trims(k, b, e)?;
                 give_trims(k, b, f)?;
                 let turns_over = matches!(
-                    (convex_at(k, b, e, v, angle)?, convex_at(k, b, f, v, angle)?),
+                    (convex_at(k, b, e, v, angles.smooth)?, convex_at(k, b, f, v, angles.smooth)?),
                     (Some(a), Some(c)) if a != c
                 );
                 if turns_over {
                     continue;
                 }
-                match smooth.of(k, b, f, angle)? {
+                match smooth.of(k, b, f, angles.smooth)? {
                     Some(Tangency::NotTangent) => chain.push(f),
                     Some(Tangency::Undecided { .. }) => {
                         if !undecided.contains(&f) {
@@ -438,6 +512,11 @@ pub fn tangent_face_chain_ordered(
             around.dedup();
             for e in around {
                 let across = solidcore::query::edge::edge_faces(b, e)?;
+                if across.iter().all(|g| chain.contains(g)) {
+                    // every face across it has joined already (a one-face edge's only face
+                    // too): smooth or not it adds none, and deciding it is the walk's cost
+                    continue;
+                }
                 match smooth.of(k, b, e, angle)? {
                     Some(Tangency::Tangent) => {}
                     Some(Tangency::Undecided { .. }) => {
@@ -463,4 +542,76 @@ pub fn tangent_face_chain_ordered(
             _ => Err(Error::Exception),
         })
     })?
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
+mod tests {
+    use std::cell::Cell;
+
+    use super::tangent_face_chain_ordered;
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    thread_local! {
+        /// Edges [`super::Smooth::of`] decided on this thread (not those it already knew).
+        pub(super) static DECIDED: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A stadium's four walls as a sheet (extruded without caps): two flats and two half
+    /// cylinders, each meeting the next across a smooth vertical edge, and eight one-face
+    /// edges top and bottom. A pick of one wall joins the other three, and three faces join
+    /// across three edges: the fourth vertical edge lies between two walls that have both
+    /// joined, and a one-face edge has no face across it, so deciding any of those nine
+    /// changes nothing. The walk once decided all twelve.
+    #[test]
+    fn a_face_walk_decides_only_the_edges_that_can_join_a_face() {
+        let half_turn = std::f64::consts::FRAC_PI_2;
+        let profile = [
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [20.0, 0.0, 0.0],
+            },
+            Curve::Arc {
+                center: [20.0, 5.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: -half_turn,
+                end: half_turn,
+            },
+            Curve::Line {
+                start: [20.0, 10.0, 0.0],
+                end: [0.0, 10.0, 0.0],
+            },
+            Curve::Arc {
+                center: [0.0, 5.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 5.0,
+                start: half_turn,
+                end: 3.0 * half_turn,
+            },
+        ];
+        let sheet = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            4.0,
+            0.0,
+            DraftCorner::default(),
+            false,
+        )
+        .unwrap();
+        let (record, order) = sheet.to_record().unwrap();
+        assert_eq!(record.faces.len(), 4);
+        // SolidCraft's smooth-edge angle: half a degree
+        let angle = 0.008_726_646_259_971_648;
+        DECIDED.with(|n| n.set(0));
+        let chain = tangent_face_chain_ordered(&sheet, &order, &[0], angle).unwrap();
+        let decided = DECIDED.with(Cell::get);
+        let mut members = chain.members.clone();
+        members.sort_unstable();
+        assert_eq!(members, vec![0, 1, 2, 3], "{chain:?}");
+        assert!(chain.undecided.is_empty(), "{chain:?}");
+        assert_eq!(decided, 3, "{chain:?}");
+    }
 }

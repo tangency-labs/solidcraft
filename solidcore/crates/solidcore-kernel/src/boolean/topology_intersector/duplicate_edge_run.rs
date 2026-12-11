@@ -57,18 +57,62 @@
 //! face, the vertex it ends at is still a point inside E and a `RelateConflict` can
 //! remain; no case is known.
 //!
+//! ## A run read on a neighbour edge
+//!
+//! Not upstream (tangency-labs/solidcraft#29265): a face B with two edges E and G that
+//! meet at a vertex V and run within G's zone tolerance of each other near V (a sliver
+//! face a full-depth chamfer leaves between the rim and its setback, whose setback edge G
+//! comes back to the rim edge E at V) meets the other face A of a pair along E. The
+//! surface/surface curve is E from end to end, but B's classification reads it on E only
+//! until it enters G's zone at a point P, and on G from P to V: it splits the run at P
+//! into an interval with middle E and one with middle G. The interval read on G then
+//! makes an edge on A that is E's piece from P to V a second time (E itself being
+//! imprinted on A whole, here by a coincident pair), and it ends at P inside A, where
+//! nothing else meets it: a spur in A's loop that the merge cannot place among the faces
+//! around E (`make_faceuse`: "no radial sector lies between the faces").
+//!
+//! The two intervals are one run along E, and are merged into one before any edge or
+//! vertex definition is made ([`merge_runs_read_on_neighbour_edges`]) when all of these
+//! hold:
+//! - the pair is not coincident, and the intervals are adjacent ones of one curve;
+//! - on B, their middles are classified to two different edges E and G of one B-rep, and
+//!   their common end P to one object, which is G, E or one of E's vertices;
+//! - the interval read on G ends away from P on E or one of E's two vertices;
+//! - every test point of the curve over the interval read on G (its two ends and the
+//!   ends of 16 equal parameter pieces) lies within E's zone tolerance of E over E's own
+//!   interval (the distance to E's point at the closest parameter clamped to E's
+//!   interval, an upper bound of the distance to E's trimmed curve);
+//! - on A, both middles and the common end are classified to one class and object, so P
+//!   is no event of A.
+//!
+//! The merged interval runs from the first one's start to the second one's end; its
+//! middle on B is the middle of the interval read on E (a point of the merged run, read
+//! on E) and its middle on A the first interval's. P is then no event on either face, the
+//! curve makes E on A once, and G is left whole on B. Within the tolerance that is the
+//! intersection: the curve over the interval read on G lies within E's zone of E, as the
+//! interval read on E does by its classification. ARGUED, not proven: between test points
+//! the curve is assumed to stay within E's zone (the same assumption the classification
+//! makes between its samples; no certified curve/curve bound covers a rational E, see
+//! above). Where any test point is farther, or a classification differs, the intervals
+//! stay as they were.
+//!
 //! | Rust | Upstream |
 //! |------|----------|
 //! | [`drop_duplicate_edge_runs`] (super) | none (own design) |
+//! | [`merge_runs_read_on_neighbour_edges`] (super) | none (own design) |
 //!
 //! Deviations: not upstream at all; always on. No recursion.
 
 use crate::error::boolean::BooleanStage;
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
-use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
+use crate::intersect::point_class::{
+    ClassGeometry, ClassObject, PointClassType, PointClassification,
+};
 use crate::kernel::Kernel;
 use crate::math::Point3;
+use crate::query::api_queries::curve_closest_point;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{edge, vertexuse, Brep, EdgeId, VertexId};
 use crate::EntityRef;
@@ -76,9 +120,11 @@ use crate::EntityRef;
 use super::coincident_strip::FacePairIntersection;
 
 const OP: &str = "boolean::topology_intersector::duplicate_edge_run::drop_duplicate_edge_runs";
+const OP_MERGE: &str =
+    "boolean::topology_intersector::duplicate_edge_run::merge_runs_read_on_neighbour_edges";
 
 /// The edge a classification object names (an edge or its use), with its B-rep.
-fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
+pub(super) fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, EdgeId)> {
     match g.topology_entity(o)? {
         (b, EntityRef::Edge(e)) => Some((b, e)),
         (b, EntityRef::Edgeuse(eu)) => Some((b, eu1::edge(b, eu).ok()??)),
@@ -87,7 +133,11 @@ fn edge_of<O: ClassObject>(g: &impl ClassGeometry<O>, o: O) -> Option<(&Brep, Ed
 }
 
 /// The vertex a classification object of B-rep `b` names (a vertex or its use).
-fn vertex_of<O: ClassObject>(g: &impl ClassGeometry<O>, b: &Brep, o: O) -> Option<VertexId> {
+pub(super) fn vertex_of<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    b: &Brep,
+    o: O,
+) -> Option<VertexId> {
     match g.topology_entity(o)? {
         (ob, EntityRef::Vertex(v)) if core::ptr::eq(ob, b) => Some(v),
         (ob, EntityRef::Vertexuse(vu)) if core::ptr::eq(ob, b) => vertexuse::vertex(b, vu).ok()?,
@@ -96,7 +146,7 @@ fn vertex_of<O: ClassObject>(g: &impl ClassGeometry<O>, b: &Brep, o: O) -> Optio
 }
 
 /// The two vertices of the edge `o` names, with its B-rep and the edge.
-fn edge_ends<O: ClassObject>(
+pub(super) fn edge_ends<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     o: O,
 ) -> Option<(&Brep, EdgeId, VertexId, VertexId)> {
@@ -108,7 +158,7 @@ fn edge_ends<O: ClassObject>(
 
 /// Whether the end classified `class` to `object` lies on the edge `ends` names: it is
 /// classified to that edge itself or to one of its two vertices.
-fn end_on_edge<O: ClassObject>(
+pub(super) fn end_on_edge<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     ends: (&Brep, EdgeId, VertexId, VertexId),
     class: PointClassType,
@@ -147,7 +197,7 @@ fn partial_edge_run<'g, O: ClassObject>(
 
 /// Whether `ivl` is the whole of the edge `ends` names: its middle is that edge and its
 /// ends are the edge's own two vertices.
-fn is_whole_edge<O: ClassObject>(
+pub(super) fn is_whole_edge<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     ivl: &CurveInterval<O>,
     ends: (&Brep, EdgeId, VertexId, VertexId),
@@ -172,7 +222,7 @@ fn is_whole_edge<O: ClassObject>(
 
 /// The 3D point of curve classification `cc` at parameter `t`, `None` when its curve is
 /// not there.
-fn point_of<O: ClassObject>(
+pub(super) fn point_of<O: ClassObject>(
     k: &Kernel,
     g: &impl ClassGeometry<O>,
     cc: &CurveClassification<O>,
@@ -359,4 +409,175 @@ pub(super) fn drop_duplicate_edge_runs<O: ClassObject>(
         }
     }
     Ok(dropped.len())
+}
+
+/// Pieces a run is cut into to test that it lies within an edge's zone: each piece end
+/// is tested (module docs).
+const RUN_PIECES: u32 = 16;
+
+/// Whether every test point of `cc`'s curve over `ivl` (its ends and the ends of
+/// [`RUN_PIECES`] equal pieces) lies within `tol` of the edge `e` of `b` over the edge's
+/// own interval: each point's distance to the edge curve's point at the closest parameter,
+/// clamped to that interval, is at most `tol`. A curve that is not there, or a closest
+/// point solve that fails, gives `false` (the run is kept as it is).
+fn run_within_edge<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    cc: &CurveClassification<O>,
+    ivl: Extent1d,
+    (b, e): (&Brep, EdgeId),
+    tol: f64,
+) -> Result<bool> {
+    let Some(edge_curve) = edge::evaluation_curve(b, e)? else {
+        return Ok(false);
+    };
+    let range = edge::interval(b, e)?;
+    for i in 0..=RUN_PIECES {
+        k.check_cancelled(OP_MERGE)?;
+        let t = ivl.min() + ivl.length() * f64::from(i) / f64::from(RUN_PIECES);
+        let Some(p) = point_of(k, g, cc, t)? else {
+            return Ok(false);
+        };
+        let Ok(near) = curve_closest_point(k, &edge_curve, p) else {
+            return Ok(false);
+        };
+        let q = edge_curve.evaluate_point(k, range.clamp_value(near.parameter))?;
+        // A NaN distance or tolerance refuses the merge rather than passing it.
+        let d = (p - q).length();
+        if d.is_nan() || tol.is_nan() || d > tol {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The edge, with its B-rep, that classification `pc` names when it is an edge.
+fn edge_class<'g, O: ClassObject>(
+    g: &'g impl ClassGeometry<O>,
+    pc: &PointClassification<O>,
+) -> Option<(&'g Brep, EdgeId)> {
+    if pc.point_class() != PointClassType::Edge {
+        return None;
+    }
+    edge_of(g, pc.object()?)
+}
+
+/// Whether `a` and `b` name the same class and object.
+fn same_class<O: ClassObject>(a: &PointClassification<O>, b: &PointClassification<O>) -> bool {
+    a.point_class() == b.point_class() && a.object() == b.object()
+}
+
+/// When the adjacent intervals `ll` and `ll + 1` of one curve are one run along an edge
+/// E of face B that the classification on B splits where the curve enters the zone of a
+/// neighbour edge G (module docs, "A run read on a neighbour edge"), the middle of the
+/// interval read on E. `on_b` and `on_a` are the curve's classifications on B and on the
+/// pair's other face A.
+fn run_read_on_neighbour<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    on_b: &CurveClassification<O>,
+    on_a: &CurveClassification<O>,
+    ll: usize,
+) -> Result<Option<PointClassification<O>>> {
+    let (b0, b1) = (on_b.at(ll)?, on_b.at(ll + 1)?);
+    let (a0, a1) = (on_a.at(ll)?, on_a.at(ll + 1)?);
+    // (on A the split point is no event: one class and object over both intervals)
+    if !(same_class(&a0.mid, &a1.mid)
+        && same_class(&a0.end, &a0.mid)
+        && same_class(&a1.start, &a0.mid))
+    {
+        return Ok(None);
+    }
+    let (Some(m0), Some(m1)) = (edge_class(g, &b0.mid), edge_class(g, &b1.mid)) else {
+        return Ok(None);
+    };
+    // (two different edges of one B-rep, and one split point read alike on both sides)
+    if !core::ptr::eq(m0.0, m1.0) || m0.1 == m1.1 || !same_class(&b0.end, &b1.start) {
+        return Ok(None);
+    }
+    let split = &b0.end;
+    // Either interval may be the one read on E; the other, read on G, ends away from the
+    // split point on E or one of E's vertices.
+    for (on_e, on_g, g_far) in [(b0, b1, &b1.end), (b1, b0, &b0.start)] {
+        let (Some(e_obj), Some(g_obj)) = (on_e.mid.object(), on_g.mid.object()) else {
+            continue;
+        };
+        let Some(ends) = edge_ends(g, e_obj) else {
+            continue;
+        };
+        // (the split point is read on G or on E)
+        let split_on = end_on_edge(g, ends, split.point_class(), split.object())
+            || (split.point_class() == PointClassType::Edge && split.object() == Some(g_obj));
+        if !split_on || !end_on_edge(g, ends, g_far.point_class(), g_far.object()) {
+            continue;
+        }
+        let tol = on_e.mid.obj_zone_tol_3d(k, g)?;
+        if run_within_edge(k, g, on_b, on_g.interval, (ends.0, ends.1), tol)? {
+            return Ok(Some(on_e.mid));
+        }
+    }
+    Ok(None)
+}
+
+/// Merges, in each face pair that is not coincident, two adjacent intervals of one curve
+/// that are one run along an edge E of a face B, which the classification on B splits
+/// where the run enters the zone of a neighbour edge G of B (module docs, "A run read on
+/// a neighbour edge"). The merged interval spans both and its ends are their outer ends;
+/// its middle on B is the middle of the interval read on E (a point of the merged run on
+/// E), and on the other face A the first interval's middle (both read alike there).
+/// Runs before [`drop_duplicate_edge_runs`], which then judges the merged run.
+///
+/// Returns the number of merges.
+///
+/// # Errors
+///
+/// Cancellation; a curve whose two classifications differ in length (a defect: every
+/// caller homogenizes them first); those of the curve evaluations and the zone
+/// tolerances.
+pub(super) fn merge_runs_read_on_neighbour_edges<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    intersections: &mut [FacePairIntersection<O>],
+) -> Result<usize> {
+    let mut merged = 0;
+    for (_, _, are_coincident, fi, _) in intersections.iter_mut() {
+        if *are_coincident {
+            continue;
+        }
+        for (c1, c2) in fi.cc1.iter_mut().zip(fi.cc2.iter_mut()) {
+            if c1.size() != c2.size() {
+                return Err(SolidError::boolean_defect(
+                    OP_MERGE,
+                    BooleanStage::Intersect,
+                    "the two classifications of one curve differ in length, though the \
+                     intersection homogenizes them first",
+                ));
+            }
+            let mut ll = 0;
+            while ll + 1 < c1.size() {
+                k.check_cancelled(OP_MERGE)?;
+                // (B is the face whose classification reads the two edges)
+                let found = match run_read_on_neighbour(k, g, c2, c1, ll)? {
+                    Some(m) => Some((m, false)),
+                    None => run_read_on_neighbour(k, g, c1, c2, ll)?.map(|m| (m, true)),
+                };
+                let Some((e_mid, b_is_1)) = found else {
+                    ll += 1;
+                    continue;
+                };
+                for (cc, on_b) in [(&mut *c1, b_is_1), (&mut *c2, !b_is_1)] {
+                    let next = *cc.at(ll + 1)?;
+                    let ivl = cc.at_mut(ll)?;
+                    ivl.end = next.end;
+                    ivl.interval = Extent1d::from_min_max(ivl.interval.min(), next.interval.max());
+                    if on_b {
+                        ivl.mid = e_mid;
+                    }
+                    cc.remove_at(ll + 1)?;
+                }
+                merged += 1;
+            }
+        }
+    }
+    Ok(merged)
 }

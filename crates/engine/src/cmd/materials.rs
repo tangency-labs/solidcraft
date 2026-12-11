@@ -61,10 +61,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     ),
 ];
 
-#[cfg(test)]
-#[path = "material_card_persistence_tests.rs"]
-mod persistence_tests;
-
 fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
@@ -76,7 +72,7 @@ fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<
     if name.is_empty() || name.chars().count() > 128 {
         return Err(bad(cmd, "`name` must have 1–128 characters"));
     }
-    if MATERIALS.iter().any(|(n, _)| n.eq_ignore_ascii_case(name)) {
+    if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
         return Err(bad(cmd, format!("`{name}` is a built-in material (material.list)")));
     }
     let taken = |m: &&UserMaterial| m.name.eq_ignore_ascii_case(name) && except.is_none_or(|e| !m.name.eq_ignore_ascii_case(e));
@@ -199,8 +195,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let density = MATERIALS
             .iter()
-            .find(|(n, _)| *n == canonical.as_str())
-            .map(|(_, density)| *density)
+            .find(|(n, ..)| *n == canonical.as_str())
+            .map(|(_, density, _)| *density)
             .ok_or_else(|| bad(cmd, "material is unavailable"))?;
         MaterialInspected {
             name: canonical,
@@ -272,7 +268,12 @@ fn move_uses(s: &mut Session, from: &str, to: &str) {
             d.materials.insert(b, to.to_string());
         }
     }
+    // Rows another snapshot shares are copied only when one of their cells names `from`.
     for row in &mut d.configs.rows {
+        if !row.cells.iter().zip(&columns).any(|(cell, material)| *material && cell.trim().eq_ignore_ascii_case(from)) {
+            continue;
+        }
+        let row = std::sync::Arc::make_mut(row);
         for (cell, material) in row.cells.iter_mut().zip(&columns) {
             if *material && cell.trim().eq_ignore_ascii_case(from) {
                 *cell = to.to_string();

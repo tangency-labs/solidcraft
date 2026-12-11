@@ -8,6 +8,7 @@
 //! dropped when pasting into another sketch or design, or if the referenced curve no longer
 //! exists.
 
+use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
@@ -35,20 +36,21 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&COPY_CONTRACT)
         .output(output_schema_for::<Copied>)
-        .params("entities?: [curve or point ids] (default: the selected sketch geometry); the constraints and dimensions among them (and `Equal` constraints to other curves in the same sketch) come along"),
+        .params(concat!("entities?: [curve or point ids] (default: the selected sketch geometry); the constraints and dimensions among them (and `Equal` constraints to other curves in the same sketch) come along", sketch_target_doc!())),
     CommandSpec::new("sketch.cut", "Cut Sketch Entities", crate::checked!("sketch.cut", cut)).icon("cut")
         .enabled(in_sketch)
         .contract(&CUT_CONTRACT)
         .output(output_schema_for::<Copied>)
-        .params("entities?: [curve or point ids] (default: the selected sketch geometry): copies them as sketch.copy does, then deletes them (one undo step)"),
+        .params(concat!("entities?: [curve or point ids] (default: the selected sketch geometry): copies them as sketch.copy does, then deletes them (one undo step)", sketch_target_doc!())),
     CommandSpec::new("sketch.paste", "Paste Sketch Entities", crate::checked!("sketch.paste", paste))
         .icon("paste")
         .enabled(in_sketch)
         .contract(&PASTE_CONTRACT)
         .output(output_schema_for::<Pasted>)
-        .params(
-        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another; sketch?: target (default: the active sketch)",
-    ),
+        .params(concat!(
+        "at?: [x, y] (sketch point the copy's centre goes to) | translate?: [x, y]; without either, offset from the original in its own sketch and at the same coordinates in another",
+        sketch_target_doc!(),
+    )),
     CommandSpec::new("sketch.replace", "Replace Sketch", crate::checked!("sketch.replace", replace))
         .icon("sketch")
         .contract(&REPLACE_CONTRACT)
@@ -440,7 +442,7 @@ fn cut(s: &mut Session, p: &Value) -> Result<Value> {
 /// or 5 times a power of ten (at least 1 mm).
 fn paste_step(extent: f64) -> f64 {
     let want = (extent * 0.1).max(1.0);
-    let mag = 10f64.powf(want.log10().floor());
+    let mag = 10f64.det_powf(want.det_log10().floor());
     [1.0, 2.0, 5.0, 10.0].iter().map(|k| k * mag).find(|x| *x >= want - 1e-9).unwrap_or(want)
 }
 
@@ -488,14 +490,29 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The feature id of the sketch `key` (an id or a name, as [`sketch_store::target`] reads them)
-/// in `doc`.
-fn sketch_in(doc: &Document, key: &Value, cmd: &str) -> Result<u64> {
+/// in `doc`. A name is found as [`super::features::find_sketch`] finds one: `component`'s own sketch
+/// first, and a name several sketches share is refused with their ids.
+fn sketch_in(doc: &Document, key: &Value, component: Option<u64>, cmd: &str) -> Result<u64> {
+    let is_sketch = |f: &solidcraft_doc::Feature| matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. });
     let (name, found) = match key {
         Value::Number(n) => {
             let id = n.as_u64().ok_or_else(|| bad(cmd, "`from` must be a sketch id or name"))?;
             (id.to_string(), doc.feature(id))
         }
-        Value::String(x) => (x.clone(), doc.find_feature(x)),
+        Value::String(x) => {
+            let by_id = x.parse::<u64>().ok().and_then(|id| doc.feature(id)).filter(|f| is_sketch(f));
+            let named = || {
+                doc.find_one_feature_in(x, component, is_sketch).map_err(|ids| {
+                    let ids = ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                    bad(cmd, format!("several sketches are called `{x}` (ids {ids}): give the sketch's id"))
+                })
+            };
+            let found = match by_id {
+                Some(f) => Some(f),
+                None => named()?,
+            };
+            (x.clone(), found.or_else(|| doc.find_feature(x)))
+        }
         _ => return Err(bad(cmd, "`from` must be a sketch id or name")),
     };
     let f = found.ok_or_else(|| bad(cmd, format!("no sketch `{name}`")))?;
@@ -539,11 +556,11 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => {
             let (other, _) =
                 solidcraft_io::read_design_file(path, None::<fn(solidcraft_io::DesignPreview)>).map_err(|e| bad(cmd, format!("{path}: {e}")))?;
-            let source = sketch_in(&other, from, cmd)?;
+            let source = sketch_in(&other, from, Some(0), cmd)?;
             whole_clip(&other, source, cmd)?.for_another_design()
         }
         None => {
-            let source = sketch_in(&s.doc, from, cmd)?;
+            let source = sketch_in(&s.doc, from, Some(s.active_component), cmd)?;
             if source == target {
                 return Err(bad(cmd, "a sketch can't be replaced by itself"));
             }
@@ -603,13 +620,19 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
     }
     let mut pts = Vec::with_capacity(clip.points.len());
     let origin = sk.points.iter().position(|q| q.id == ORIGIN);
+    // The points and curves go in through a batch (#28130): it lists the sketch's ids once, so
+    // each new id is one lookup in that list instead of a search of the whole sketch, and it
+    // gives the same ids and makes the same checks as `add_point` and `add_curve`.
+    #[cfg(test)]
+    paste_perf_tests::count_id_search(sk);
+    let mut batch = sk.batch();
     for (i, q) in clip.points.iter().enumerate() {
         match origin.filter(|_| clip.origin == Some(i)) {
             Some(o) => pts.push(o),
             None => {
                 let wanted = clip.point_ids.get(i).filter(|_| keep_ids).map(String::as_str).filter(|x| !x.is_empty());
-                let n = match sk.add_point(*q + t, wanted) {
-                    Err(solidcraft_sketch::SketchError::Duplicate(_)) => sk.add_point(*q + t, None)?,
+                let n = match batch.add_point(*q + t, wanted) {
+                    Err(solidcraft_sketch::SketchError::Duplicate(_)) => batch.add_point(*q + t, None)?,
                     other => other?,
                 };
                 pts.push(n);
@@ -621,19 +644,17 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         let mut kind = c.kind.clone();
         kind.map_points(&|q| pts.get(q).copied().unwrap_or(usize::MAX));
         let wanted = Some(c.id.as_str()).filter(|x| keep_ids && !x.is_empty());
-        let i = match sk.add_curve(kind.clone(), wanted) {
-            Err(solidcraft_sketch::SketchError::Duplicate(_)) => sk.add_curve(kind, None)?,
+        let i = match batch.add_curve(kind.clone(), wanted) {
+            Err(solidcraft_sketch::SketchError::Duplicate(_)) => batch.add_curve(kind, None)?,
             other => other?,
         };
-        if let Some(cu) = sk.curves.get_mut(i) {
-            cu.construction = c.construction;
-            cu.centerline = c.centerline;
-            cu.reversed = c.reversed;
-            cu.infinite = c.infinite;
-        }
         made.push(i);
     }
-    // Resolve owners after all curves exist: paste may have assigned new ids.
+    // Each curve's flags, and its owners resolved after all curves exist (paste may have
+    // assigned new ids). No insert reads the flags (it checks the points, the shape, the room
+    // and the id), so setting them once every curve is in leaves the sketch as setting each one
+    // straight after its insert did; an insert that fails fails the whole edit, which works on
+    // a copy of the sketch.
     for (c, &i) in clip.curves.iter().zip(&made) {
         let owner = |id: &Option<String>| {
             let at = clip.curves.iter().position(|c| Some(&c.id) == id.as_ref())?;
@@ -642,6 +663,10 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         let tangent = owner(&c.spline_handle_of);
         let polygon = owner(&c.spline_control_polygon_of);
         if let Some(curve) = sk.curves.get_mut(i) {
+            curve.construction = c.construction;
+            curve.centerline = c.centerline;
+            curve.reversed = c.reversed;
+            curve.infinite = c.infinite;
             curve.spline_handle_of = tangent;
             curve.spline_control_polygon_of = polygon;
         }
@@ -718,5 +743,5 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
 }
 
 #[cfg(test)]
-#[path = "sketch_clipboard_tests.rs"]
-mod tests;
+#[path = "sketch_clipboard_paste_perf_tests.rs"]
+mod paste_perf_tests;

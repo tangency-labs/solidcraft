@@ -168,7 +168,8 @@ fn dashed(points: &[egui::Pos2], stroke: Stroke, pattern: &Dashes) -> Vec<Shape>
             }
             remaining -= end - along;
             along = end;
-            if remaining <= 0.0 {
+            // A rounding remainder too small to move `along` ends the dash: kept, it never would.
+            if remaining <= 0.0 || along + remaining <= along {
                 index = (index + 1) % lengths.len();
                 remaining = lengths[index];
             }

@@ -471,7 +471,7 @@ fn warm_active_design(s: &mut Session, validation: solidcraft_kernel::Validation
         push_outcome(shown, skip, msg, state);
         return;
     }
-    forget_file_digests();
+    forget_file_digests(None);
     s.disk = solidcraft_io::design_lock::stamp(&active_raw);
     state.cached.push(shown);
 }
@@ -642,7 +642,7 @@ fn warm_waves(
             }
         }
         if wave_cached {
-            forget_file_digests();
+            forget_file_digests(None);
         }
         if cancelled_any.load(Ordering::Relaxed) {
             break;

@@ -13,7 +13,15 @@ use crate::ui_kit::BackingTooltipExt as _;
 
 /// The commands that have help text. Each one needs a `help.<id>` message in the catalogs.
 pub const DOCUMENTED: &[&str] = &[
+    "annotation.cancel",
+    "annotation.datum.add",
+    "annotation.finish",
+    "annotation.frame.add",
+    "annotation.plane.add",
     "appearance.assign",
+    "assemble.begin",
+    "assemble.cancel",
+    "assemble.finish",
     "assembly.bom",
     "assembly.constraint.create",
     "canvas.decal",
@@ -72,6 +80,7 @@ pub const DOCUMENTED: &[&str] = &[
     "drawing.print",
     "drawing.sketch.create",
     "drawing.table.edit",
+    "drawing.view.break",
     "drawing.view.detail",
     "edit.checkpoint",
     "edit.restore_checkpoint",
@@ -81,6 +90,7 @@ pub const DOCUMENTED: &[&str] = &[
     "file.insert_mesh",
     "file.insert_step",
     "file.save_mesh",
+    "file.send_to_app",
     "file.send_to_slicer",
     "form.blend.export",
     "form.blend.import",
@@ -117,6 +127,7 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.overhang",
     "inspect.section",
     "inspect.socket_reach",
+    "inspect.surface_types",
     "inspect.thickness",
     "inspect.zebra",
     "joint.as_built",
@@ -148,6 +159,7 @@ pub const DOCUMENTED: &[&str] = &[
     "motion.study",
     "motion.trace",
     "note.add",
+    "occurrence.align",
     "occurrence.ground",
     "occurrence.move",
     "panel.activate",
@@ -362,6 +374,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.transform_face",
     "solid.vertex_chamfer",
     "solid.web",
+    "solid.wedge",
     "surface.blend",
     "surface.boundary",
     "surface.chamfer",
@@ -402,6 +415,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.navigation_bar",
     "view.parts_library",
     "view.rename",
+    "view.review",
     "view.ribbon_tabs_only",
     "view.save",
     "view.spin",
@@ -525,7 +539,7 @@ mod tests {
     /// Every command the ribbon offers people, gathered the way the toolbar lays out its panels. A
     /// planned command only says "not supported yet"; it gets its help when it is built.
     fn toolbar_commands() -> BTreeSet<&'static str> {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let mut ids = BTreeSet::new();
         for section in crate::workspace::SECTIONS {
             if let Some((commands, _)) = crate::workspace::layout(section.tab, section.panel, &specs) {
@@ -556,7 +570,7 @@ mod tests {
     #[test]
     fn every_documented_id_is_a_real_command() {
         for id in DOCUMENTED {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is not a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is not a command");
         }
         assert!(DOCUMENTED.is_sorted());
     }
@@ -568,7 +582,7 @@ mod tests {
         assert_eq!(english, wanted);
         for key in &english {
             let id = key.trim_start_matches("help.");
-            assert!(solidcraft_engine::find_command(id).is_some(), "{key} names no command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{key} names no command");
         }
     }
 

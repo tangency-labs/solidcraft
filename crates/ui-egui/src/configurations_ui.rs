@@ -25,10 +25,13 @@ pub(super) fn configurations_rows(
     // The table and its cells are made once per design revision: a table of hundreds of rows
     // costs too much to rebuild every frame.
     let revision = app.session.revision;
-    if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != revision) {
+    // ... and when what the configurations' last rebuilds left wrong changes, which leaves the
+    // revision as it was: Rebuild All, also when it finishes in the background (#28994).
+    let shown_at = (revision, app.session.config_problems_stamp());
+    if rule_editor.table.as_ref().is_none_or(|shown| shown.0 != shown_at) {
         let value = app.session.execute("config.table", &json!({})).unwrap_or(Value::Null);
         let tb = with_units(app, table(&value));
-        rule_editor.table = Some(std::sync::Arc::new((revision, value, tb)));
+        rule_editor.table = Some(std::sync::Arc::new((shown_at, value, tb)));
     }
     let Some(shown) = rule_editor.table.clone() else { return };
     let (_, v, tb) = &*shown;
@@ -48,7 +51,16 @@ pub(super) fn configurations_rows(
                 .unwrap_or_else(|| match kind {
                     "material" => format!("{}: {name}", solidcraft_ui_text::tr_label("Material")),
                     "appearance" => format!("{}: {name}", solidcraft_ui_text::tr_label("Appearance")),
-                    "suppress" => format!("{}: {name}", solidcraft_ui_text::tr_label("Suppress")),
+                    "suppress" => {
+                        // A feature that shares its name is keyed by its id: show the name with it.
+                        let feature_name = v["targets"]
+                            .as_array()
+                            .and_then(|targets| targets.iter().find(|target| target["key"].as_str() == Some(c)))
+                            .and_then(|target| target["target"]["suppress"].as_u64())
+                            .and_then(|id| app.session.doc.feature(id).filter(|f| f.name != name).map(|f| format!("{} (#{id})", f.name)))
+                            .unwrap_or_else(|| name.to_owned());
+                        format!("{}: {feature_name}", solidcraft_ui_text::tr_label("Suppress"))
+                    }
                     "suppress_joint" => {
                         let joint_name = v["targets"]
                             .as_array()
@@ -183,7 +195,9 @@ pub(super) fn configurations_rows(
                     }
                     true
                 } else {
-                    false
+                    ui_kit::header_label(ui, labels.first().map_or("", String::as_str));
+                    rebuild_all_button(app, ui, error, rule_editor);
+                    true
                 }
             });
             let matches = v.get("matches").and_then(Value::as_bool) != Some(false);
@@ -198,30 +212,9 @@ pub(super) fn configurations_rows(
                         ui.allocate_ui_with_layout(
                             egui::vec2(name_width, ui_kit::row_height()),
                             egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| match &mut rule_editor.renaming {
-                                Some((old, new)) if old == name => {
-                                    let id = ui.make_persistent_id(("configuration_rename", name));
-                                    let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
-                                    let response = ui_kit::cell_editor(ui, id, new, "Name", false);
-                                    crate::scenario::publish_handle(&format!("config:rename:{name}"), response.rect.center());
-                                    let entered = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-                                    if response.lost_focus() || entered {
-                                        let (old, new) = (old.clone(), new.trim().to_owned());
-                                        if !new.is_empty() && new != old {
-                                            run(app, error, "config.row", json!({"name":old,"rename":new}));
-                                        }
-                                        rule_editor.renaming = None;
-                                    } else if !response.has_focus() {
-                                        response.request_focus();
-                                    }
-                                }
-                                _ => {
-                                    let response =
-                                        ui_kit::name_cell_with_hint(ui, name, true, solidcraft_ui_text::tr_label("Double-click to rename"));
-                                    crate::scenario::publish_handle(&format!("config:name:{name}"), response.rect.center());
-                                    if response.double_clicked() {
-                                        rule_editor.renaming = Some((name.clone(), name.clone()));
-                                    }
+                            |ui| {
+                                if let Some((old, new)) = config_name_cell(app, ui, name, rule_editor) {
+                                    run(app, error, "config.row", json!({"name":old,"rename":new}));
                                 }
                             },
                         );
@@ -260,6 +253,16 @@ pub(super) fn configurations_rows(
                         });
                     });
                 });
+                // Under its Activate button: what its last rebuild left wrong (#28994).
+                for (kind, line) in PROBLEM_KINDS.iter().zip(problem_lines(v, name)) {
+                    let Some(line) = line else { continue };
+                    table.row(ui, &format!("{name}:problem:{kind}"), false, |row| {
+                        row.cell(|ui| problem_line(ui, name, kind, &line));
+                        for _ in 0..=tb.columns.len() {
+                            row.cell(|_| {});
+                        }
+                    });
+                }
             }
             if rule_editor.adding_row {
                 let menu_was_open = egui::Popup::is_any_open(ui.ctx()) || crate::ui_kit::Menu::any_open(ui.ctx());
@@ -454,8 +457,23 @@ fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
         *error = app.run("config.column", json!({"folder": id, "delete": true})).err();
         return;
     }
+    if kind == "suppress" {
+        // By id: the name may be shared by another feature, and then the key holds the id.
+        let id = app
+            .session
+            .doc
+            .configs
+            .columns
+            .iter()
+            .find_map(|c| match c {
+                solidcraft_engine::doc::config::Column::Suppress(id) if app.session.doc.config_key(c) == column => Some(json!(*id)),
+                _ => None,
+            })
+            .unwrap_or_else(|| json!(name));
+        *error = app.run("config.column", json!({"feature": id, "delete": true})).err();
+        return;
+    }
     let (key, value) = match kind {
-        "suppress" => ("feature", name),
         "suppress_joint" => ("joint", column),
         "face_appearance" => (kind, column),
         _ => (kind, name),
@@ -530,8 +548,12 @@ fn column_menu(
         }
     }
     for f in &app.session.doc.features {
-        if !columns.contains(&format!("suppress:{}", f.name)) {
-            options.push((format!("Suppress {}", f.name), json!({ "feature": f.name })));
+        let key = app.session.doc.config_key(&solidcraft_engine::doc::config::Column::Suppress(f.id));
+        if !columns.contains(&key) {
+            // Two features may share a name: the id tells them apart, as the column key does.
+            let label =
+                if key == format!("suppress:{}", f.name) { format!("Suppress {}", f.name) } else { format!("Suppress {} (#{})", f.name, f.id) };
+            options.push((label, json!({ "feature": f.id })));
         }
     }
     for j in &app.session.doc.assembly.joints {
@@ -776,6 +798,59 @@ fn value_control(ui: &mut egui::Ui, id: egui::Id, text: &mut String, kind: &str,
     (response, choice)
 }
 
+/// Rebuild All, in the heading of the configurations' column (#28994): builds every
+/// configuration and marks what each one's rebuild left wrong. The design doesn't change, so the
+/// table is read again for what it found.
+fn rebuild_all_button(app: &mut SolveApp, ui: &mut egui::Ui, error: &mut Option<String>, rule_editor: &mut configuration_rules_ui::Editor) {
+    // A regular action button with an icon, so it doesn't read as one of the rows' Activate
+    // buttons, with a gap that keeps it apart from the column's heading (#28994 review).
+    ui.add_space(solidcraft_theme::Tokens::get().space_16);
+    let rebuild =
+        ui_kit::icon_label_button(ui, tr!("config.rebuild_all"), "refresh", true, false).backing_on_hover_text(tr!("config.rebuild_all_tip"));
+    crate::scenario::publish_handle("config:rebuild_all", rebuild.rect.center());
+    if rebuild.clicked() {
+        *error = app.run_heavy("config.rebuild_all", json!({})).err();
+        rule_editor.table = None;
+    }
+}
+
+/// The kinds of problem a configuration's last rebuild can leave, as the table lists them
+/// (#28994), in the order their lines show.
+const PROBLEM_KINDS: [&str; 3] = ["failures", "warnings", "sketches"];
+
+/// One line of what configuration `name` had wrong the last time it was built: its mark (×
+/// for a feature, ! for a sketch, so it reads in any theme and without colour), what kind of
+/// problem by feature or sketch name, and each one's message on hover.
+struct ProblemLine {
+    status: ui_kit::CheckStatus,
+    text: String,
+    messages: String,
+}
+
+/// Configuration `name`'s problem line of each kind ([`PROBLEM_KINDS`]), `None` for a kind it
+/// hasn't got.
+fn problem_lines(v: &Value, name: &str) -> [Option<ProblemLine>; 3] {
+    let row = v["rows"].as_array().into_iter().flatten().find(|r| r["name"].as_str() == Some(name));
+    PROBLEM_KINDS.map(|kind| {
+        let messages: Vec<&str> = row.and_then(|r| r[kind].as_array()).into_iter().flatten().filter_map(Value::as_str).collect();
+        if messages.is_empty() {
+            return None;
+        }
+        let names = messages.iter().map(|m| m.split_once(": ").map_or(*m, |(named, _)| named)).collect::<Vec<_>>().join(", ");
+        let (status, text) = match kind {
+            "failures" => (ui_kit::CheckStatus::Error, tr!("config.fails_to_rebuild", features = &names)),
+            "warnings" => (ui_kit::CheckStatus::Error, tr!("config.rebuilt_with_warnings", features = &names)),
+            _ => (ui_kit::CheckStatus::Warning, tr!("config.sketches_not_solved", sketches = &names)),
+        };
+        Some(ProblemLine { status, text, messages: messages.join("\n") })
+    })
+}
+
+/// Draw configuration `name`'s problem line of kind `kind`.
+fn problem_line(ui: &mut egui::Ui, name: &str, kind: &str, line: &ProblemLine) {
+    ui_kit::check_status_line(ui, &format!("config:problem:{name}:{kind}"), &line.text, line.status).backing_on_hover_text(line.messages.as_str());
+}
+
 /// A configuration's status: the Active pill with Apply and Update while the design no longer
 /// matches it, or Activate for another configuration.
 fn status_controls(
@@ -905,6 +980,42 @@ fn value_cell(
     }
 }
 
+/// Configuration name label with double-click-to-rename inline editor, shared between the
+/// rows table and the columns table header. Returns `Some((old, new))` when a rename commits.
+fn config_name_cell(app: &mut SolveApp, ui: &mut egui::Ui, name: &str, rule_editor: &mut configuration_rules_ui::Editor) -> Option<(String, String)> {
+    match &mut rule_editor.renaming {
+        Some((old, new)) if old == name => {
+            let id = ui.make_persistent_id(("configuration_rename", name));
+            let focused = ui.memory(|m| m.has_focus(id) || m.had_focus_last_frame(id));
+            let response = ui_kit::cell_editor(ui, id, new, "Name", false);
+            crate::scenario::publish_handle(&format!("config:rename:{name}"), response.rect.center());
+            if ui_kit::text_edit_escape_owner(ui.ctx()) == Some(response.id) {
+                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                app.esc_handled = true;
+                rule_editor.renaming = None;
+                return None;
+            }
+            let entered = focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+            if response.lost_focus() || entered {
+                let rename = (old.clone(), new.trim().to_owned());
+                rule_editor.renaming = None;
+                return (!rename.1.is_empty() && rename.1 != rename.0).then_some(rename);
+            } else if !response.has_focus() {
+                response.request_focus();
+            }
+            None
+        }
+        _ => {
+            let response = ui_kit::name_cell_with_hint(ui, name, true, solidcraft_ui_text::tr_label("Double-click to rename"));
+            crate::scenario::publish_handle(&format!("config:name:{name}"), response.rect.center());
+            if response.double_clicked() {
+                rule_editor.renaming = Some((name.to_owned(), name.to_owned()));
+            }
+            None
+        }
+    }
+}
+
 /// What the swapped table shows: the table, `config.table`'s answer, each column's heading
 /// (`labels[0]` is the Configuration heading, the last the actions') and the materials offered.
 struct Shown<'a> {
@@ -941,10 +1052,12 @@ fn swapped_table(
         + t.control_height
         // The Active pill's own padding, beyond its label.
         + t.space_24 * 2.0;
-    let keys: Vec<String> =
+    let mut keys: Vec<String> =
         std::iter::once(SWAPPED_ITEM_KEY.to_owned()).chain(tb.rows.iter().map(|(name, _)| format!("{SWAPPED_ROW_KEY}{name}"))).collect();
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let dragged = column_widths(ui.ctx(), &key_refs);
+    let dragged = {
+        let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        column_widths(ui.ctx(), &key_refs)
+    };
     let mut columns = vec![
         ui_kit::Column::new("", 1.2).flex().min_content_width(item_width + t.space_24).manual_width(dragged.first().copied().flatten()).frozen(),
     ];
@@ -971,9 +1084,14 @@ fn swapped_table(
     let landing = names.iter().any(|name| ui_kit::landing_in_row(ui.ctx(), cells, name));
     ui_kit::table_custom(ui, "configuration_table_swapped", &columns, tr!("manage.empty"), |ui, table| {
         let mut add_config = false;
+        let mut pending_rename = None;
         table.headers_resizable(ui, widths_by_index(), |ui, index| {
             if let Some(name) = names.get(index.wrapping_sub(1)) {
-                ui_kit::text(ui, name, ui_kit::Text::NameCell(true));
+                if let Some(rename) = config_name_cell(app, ui, name, rule_editor) {
+                    pending_rename = Some(rename);
+                }
+            } else if index == 0 {
+                rebuild_all_button(app, ui, error, rule_editor);
             } else if index == names.len() + 1 {
                 let add = ui_kit::plus_button(ui, "Add configuration");
                 crate::scenario::publish_handle("dialog:table:configuration_table_swapped:add", add.rect.center());
@@ -994,12 +1112,37 @@ fn swapped_table(
                         // Its cells are drawn after this one: an edit in one of them goes with it,
                         // rather than making the configuration again as the cell is left.
                         rule_editor.drafts.retain(|(row, _), _| row.as_str() != *name);
+                        if rule_editor.renaming.as_ref().is_some_and(|(old, _)| old.as_str() == *name) {
+                            rule_editor.renaming = None;
+                        }
+                        if pending_rename.as_ref().is_some_and(|(old, _)| old.as_str() == *name) {
+                            pending_rename = None;
+                        }
                         *error = app.run("config.row", json!({"name":name,"delete":true})).err();
                     }
                 });
             }
             row.cell(|_| {});
         });
+        // Under each Activate button: what that configuration's last rebuild left wrong, a row
+        // per kind of problem any of them has (#28994).
+        let lines: Vec<[Option<ProblemLine>; 3]> = names.iter().map(|name| problem_lines(v, name)).collect();
+        for (index, kind) in PROBLEM_KINDS.iter().enumerate() {
+            if lines.iter().all(|of| of[index].is_none()) {
+                continue;
+            }
+            table.row(ui, &format!("problem:{kind}"), false, |row| {
+                row.cell(|_| {});
+                for (name, of) in names.iter().zip(&lines) {
+                    row.cell(|ui| {
+                        if let Some(line) = &of[index] {
+                            problem_line(ui, name, kind, line);
+                        }
+                    });
+                }
+                row.cell(|_| {});
+            });
+        }
         for (item, column) in tb.columns.iter().enumerate() {
             let editing = landing || rule_editor.drafts.keys().any(|(_, at)| at == column);
             table.row_visible(ui, column, false, editing, |row| {
@@ -1020,16 +1163,31 @@ fn swapped_table(
                 });
             });
         }
-        // Run after value cells so a same-frame click commits any focused draft before copying.
+        // Run after value cells so a same-frame click commits any focused draft before renaming or copying.
+        let mut active_name = tb.active.clone();
+        if let Some((old, new)) = pending_rename {
+            let old_key = format!("{SWAPPED_ROW_KEY}{old}");
+            let new_key = format!("{SWAPPED_ROW_KEY}{new}");
+            *error = app.run("config.row", json!({"name":old,"rename":new})).err();
+            if error.is_none() {
+                if active_name.as_deref() == Some(old.as_str()) {
+                    active_name = Some(new);
+                }
+                if let Some(slot) = keys.iter_mut().find(|k| *k == &old_key) {
+                    *slot = new_key;
+                }
+            }
+        }
         if add_config {
             let name = (tb.rows.len() + 1..).map(|k| format!("Configuration{k}")).find(|n| !tb.rows.iter().any(|r| &r.0 == n)).unwrap_or_default();
             let mut params = json!({"name":name});
-            if let Some(active) = &tb.active {
+            if let Some(active) = &active_name {
                 params["from"] = json!(active);
             }
             *error = app.run("config.row", params).err();
         }
     });
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     remember_column_widths(ui.ctx(), &key_refs);
 }
 

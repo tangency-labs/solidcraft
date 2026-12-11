@@ -1,4 +1,5 @@
 mod command_catalog;
+pub(crate) mod command_search;
 mod status_line;
 
 use crate::SolveApp;
@@ -11,6 +12,12 @@ pub(super) fn runtime() -> Runtime<SolveApp> {
             runtime.register(Box::new(catalog));
         }
         Err(error) => log::error!("Invalid catalog module ID: {error}"),
+    }
+    match command_search::CommandSearch::new() {
+        Ok(search) => {
+            runtime.register(Box::new(search));
+        }
+        Err(error) => log::error!("Invalid search module ID: {error}"),
     }
     match status_line::StatusLine::new() {
         Ok(status) => {

@@ -292,12 +292,24 @@ pub(crate) fn lit_ends(app: &SolveApp) -> Vec<LitEnd> {
 
 /// The plate of the Member Ends row under the pointer, by its body's name: the face plate's on
 /// the Face Plate tab. The view lights it (`viewport::build_highlight`), as the plate covers the
-/// end face the row lights. None for an end left out or skipped (its end face stays lit), and
-/// while the reply is from before the last pick.
+/// end face the row lights; so is the plate of the row a click marked. None for an end left out
+/// or skipped (its end face stays lit), and while the reply is from before the last pick.
 pub(crate) fn hovered_plate(app: &SolveApp) -> Option<&str> {
     let d = app.dialog.as_ref()?;
-    let (Kind::EndPlate(EndPlate { inspect: Some(inspect), face, .. }), Some((0, hovered))) = (&d.kind, &d.list_hover) else { return None };
+    let (Kind::EndPlate(EndPlate { inspect: Some(inspect), face, .. }), Some((0, hovered))) = (&d.kind, d.list_hover.as_ref().or(d.marked.as_ref()))
+    else {
+        return None;
+    };
     plate_of(inspect, crate::selection::items(&d.inputs, 0), hovered, *face)
+}
+
+/// The Member Ends pick whose end has the plate `body` (its end plate or face plate): the row lit
+/// when the pointer is on that plate in the view.
+pub(crate) fn row_of_plate(app: &SolveApp, body: &str) -> Option<Sel> {
+    let d = app.dialog.as_ref()?;
+    let Kind::EndPlate(EndPlate { inspect: Some(inspect), .. }) = &d.kind else { return None };
+    let picked = crate::selection::items(&d.inputs, 0);
+    picked.iter().find(|s| [false, true].into_iter().any(|face| plate_of(inspect, picked, s, face) == Some(body))).cloned()
 }
 
 /// The plate of the pick `hovered` in an inspect reply: the picks the feature left out have no
@@ -467,8 +479,11 @@ pub(crate) fn rows(
     let face = k.face;
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
     enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "top");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "bottom");
+    // Top Chamfer first: Top is the member side, the face welded to the member, which the stored
+    // `bottom` (z = 0) chamfers. Bottom Chamfer, away from the member, is the stored `top` (z = t).
+    // The stored names stay as they are for files.
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "top");
     host.show([Field::content("end_plate_holes", Content::Heading("ui.end_plate.holes"))]);
     if face {
         enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole"), "hole");
@@ -505,8 +520,9 @@ pub(crate) fn rows(
         k.canvas.vertical = dir == 1;
         set_field(&mut k.params, face, "vertical", json!(dir == 1));
     }
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_top");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_bottom");
+    // The holes the same way: Hole Top Chamfer (member side) is the stored `hole_bottom`.
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_bottom");
+    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_top");
     if let Some(inspect) = &k.inspect {
         host.show([Field::content("end_plate_checks", Content::Heading("ui.end_plate.checks"))]);
         for (i, (level, text)) in shown_checks(inspect).iter().enumerate() {

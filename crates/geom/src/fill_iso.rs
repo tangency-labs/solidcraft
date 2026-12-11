@@ -116,6 +116,7 @@ use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
 use crate::prelude::*;
 use crate::spline_space::{Cond, Interpolant, Space};
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 /// Most spans of the fill's space.
@@ -475,7 +476,7 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
         .map(|k| {
             let (Some(a), Some(b)) = (edges.get((k + n - 1) % n), edges.get(k)) else { return true };
             match (a.tangent(a.domain()[1]), b.tangent(b.domain()[0])) {
-                (Some(x), Some(y)) => x.dot(y) < corner_turn.cos(),
+                (Some(x), Some(y)) => x.dot(y) < corner_turn.det_cos(),
                 _ => true,
             }
         })
@@ -601,7 +602,7 @@ fn on_side(side: &[SidePiece], g: f64) -> Option<(usize, f64)> {
 struct Patch {
     spaces: [Space; 2],
     net: Vec<Vec3>,
-    basis: solidcraft_kernel_services::form_fill::TensorBasis,
+    basis: solidcore_nurbs::form_fill::basis::TensorBasis,
     rational: bool,
     /// The patch collapses along `u = 0` (a three-sided patch).
     pole: bool,
@@ -638,11 +639,14 @@ impl Patch {
         self.basis.row([u, v], [du, dv], left).map_err(|e| SplineError::Invalid(e.to_string()))
     }
     fn eval(&self, u: f64, v: f64, du: usize, dv: usize) -> SplineResult<Vec3> {
-        self.basis.apply(&self.net, &self.row(u, v, du, dv)?).map_err(|e| SplineError::Invalid(e.to_string()))
+        self.basis
+            .apply(&self.net, &self.row(u, v, du, dv)?, |p| [p.x, p.y, p.z])
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .map_err(|e| SplineError::Invalid(e.to_string()))
     }
 
     fn normal(&self, u: f64, v: f64) -> Option<Vec3> {
-        self.basis.normal(&self.net, [u, v])
+        self.basis.normal(&self.net, [u, v], |p| [p.x, p.y, p.z]).map(|[x, y, z]| Vec3::new(x, y, z))
     }
     fn surface(&self) -> SplineResult<NurbsSurface> {
         let [cu, cv] = self.counts();
@@ -767,7 +771,7 @@ fn along_side(s: usize) -> (usize, usize, f64) {
 /// the regular characteristic map meets there, `2·cos(2π/m)` with the seam's parameter running
 /// towards the vertex (`towards`), its opposite running away (module docs).
 fn characteristic(valence: usize, towards: bool) -> f64 {
-    let a = 2.0 * (std::f64::consts::TAU / valence.max(1) as f64).cos();
+    let a = 2.0 * (std::f64::consts::TAU / valence.max(1) as f64).det_cos();
     if towards { a } else { -a }
 }
 
@@ -1144,19 +1148,16 @@ impl Quilt {
 fn coons(spaces: [Space; 2], c0: &[HPoint], c1: &[HPoint], d0: &[HPoint], d1: &[HPoint], pole: bool) -> SplineResult<Patch> {
     let sides = [c0, c1, d0, d1].map(|row| row.iter().map(|p| [p.x, p.y, p.z, p.w]).collect::<Vec<_>>());
     let [c0, c1, d0, d1] = &sides;
-    let net = solidcraft_kernel_services::form_fill::coons(
-        [spaces[0].degree(), spaces[1].degree()],
-        [spaces[0].knots(), spaces[1].knots()],
-        [c0, c1, d0, d1],
-    )
-    .map_err(|e| SplineError::Unsupported(e.to_string()))?;
-    let basis = solidcraft_kernel_services::form_fill::TensorBasis::new(
+    let net = solidcore_nurbs::form_fill::coons([spaces[0].degree(), spaces[1].degree()], [spaces[0].knots(), spaces[1].knots()], [c0, c1, d0, d1])
+        .map_err(|e| SplineError::Unsupported(e.to_string()))?;
+    let basis = solidcore_nurbs::form_fill::basis::TensorBasis::new(
         [spaces[0].degree(), spaces[1].degree()],
         [spaces[0].knots().to_vec(), spaces[1].knots().to_vec()],
         net.weights,
     )
     .map_err(|e| SplineError::Invalid(e.to_string()))?;
-    Ok(Patch { spaces, net: net.points, basis, rational: net.rational, pole })
+    let points = net.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect();
+    Ok(Patch { spaces, net: points, basis, rational: net.rational, pole })
 }
 /// One condition row: `Σ along·P = value` over its terms' control points, and its weight.
 #[derive(Clone)]
@@ -1263,7 +1264,7 @@ impl Asked {
 /// across its edge into the patch: the iso-parameter curve, σ growing into the patch.
 fn linkage(patch: &Patch, s: &Station, order: usize) -> SplineResult<Vec<Vec3>> {
     let (uv, (du, dv, sign)) = station_on(s.side, s.t);
-    (1..=order).map(|k| Ok(patch.eval(uv[0], uv[1], k * du, k * dv)? * sign.powi(k as i32))).collect()
+    (1..=order).map(|k| Ok(patch.eval(uv[0], uv[1], k * du, k * dv)? * sign.det_powi(k as i32))).collect()
 }
 
 /// What orders 2 … n ask of `n·c⁽ᵏ⁾` at a station ([`crate::linkage::Jet::targets`]), read
@@ -1317,10 +1318,10 @@ fn corner_orders(
 pub fn corner_agreement(before: &Across, after: &Across, directions: [Vec3; 2], size: f64, angle_tol: f64) -> usize {
     let cos = before.normal.dot(after.normal);
     let tangent = match directions[0].cross(directions[1]).normalized() {
-        Some(corner) if directions[0].dot(directions[1]) < (2.0 * angle_tol).cos() => {
-            [before.normal, after.normal].iter().all(|n| n.dot(corner).abs() >= angle_tol.cos())
+        Some(corner) if directions[0].dot(directions[1]) < (2.0 * angle_tol).det_cos() => {
+            [before.normal, after.normal].iter().all(|n| n.dot(corner).abs() >= angle_tol.det_cos())
         }
-        _ => cos.abs() >= (2.0 * angle_tol).cos(),
+        _ => cos.abs() >= (2.0 * angle_tol).det_cos(),
     };
     if !tangent {
         return 0;
@@ -1532,7 +1533,7 @@ pub fn within_order(jumps: &[f64; MAX_CONTINUITY + 1], order: usize, size: f64, 
 /// ([`within_order`]).
 pub fn turn(jump: f64, k: usize, size: f64) -> f64 {
     let factorial: f64 = (1..k).map(|i| i as f64).product();
-    jump * (0.5 * size).powi(k as i32 - 1) / factorial
+    jump * (0.5 * size).det_powi(k as i32 - 1) / factorial
 }
 
 /// The patches, their sides and the spokes.
@@ -1630,7 +1631,7 @@ fn stations(
             let d = p.eval(uv[0], uv[1], du, dv)? * sign;
             let slide = d.dot(c.normal.cross(c.leave));
             let speed = (d.dot(d) - slide * slide).max(0.0).sqrt();
-            let tilt = edges.get(k).and_then(|e| e.tangent(param)).map_or(0.0, |d| d.dot(c.normal).abs().clamp(0.0, 1.0).asin());
+            let tilt = edges.get(k).and_then(|e| e.tangent(param)).map_or(0.0, |d| d.dot(c.normal).abs().clamp(0.0, 1.0).det_asin());
             out.push(Station {
                 patch,
                 side,
@@ -1677,7 +1678,11 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
     // smaller than the requested guide accuracy, including on large parts or at
     // tighter tolerances; refining the same biased problem cannot fix that bias.
     let controls = quilt.patches.iter().flat_map(|patch| patch.net.iter().copied());
-    let regularization = solidcraft_kernel_services::form_fill::guide_regularization(controls, spec.points, spec.tol);
+    let regularization =
+        solidcore_nurbs::form_fill::guide_regularization(controls.map(|p| [p.x, p.y, p.z]), spec.points.iter().map(|p| [p.x, p.y, p.z]), spec.tol);
+    // The free points are solved for as offsets from a point of the fill, so a fill far from
+    // the origin is the one near it moved (see [`least_squares`]).
+    let origin = quilt.patches.first().and_then(|p| p.net.first()).copied().unwrap_or(Vec3::ZERO);
     for round in 0..rounds {
         let mut rows: Vec<Row> = smooth.clone();
         for s in stations {
@@ -1712,10 +1717,10 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec) -> SplineResult
         }
         for (p, (patch, uv)) in spec.points.iter().zip(&located) {
             let Some(on) = quilt.patches.get(*patch) else { continue };
-            on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p, 1.0);
+            on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let solved = least_squares(&quilt, &rows, &energy, regularization)?;
+        let solved = least_squares(&quilt, &rows, &energy, regularization, origin)?;
         quilt.set(&solved);
         located = spec.points.iter().map(|p| nearest(&quilt, *p)).collect();
         (report, along) = measure(&quilt, stations, spec.points, &located, spoke_count)?;
@@ -1758,7 +1763,7 @@ fn knot_line_rows(quilt: &Quilt, angle_tol: f64) -> SplineResult<Vec<Row>> {
                     if !(la > 0.0 && lb > 0.0) {
                         return Ok(None);
                     }
-                    Ok((a.dot(b) / (la * lb) >= angle_tol.cos()).then_some(lb / la))
+                    Ok((a.dot(b) / (la * lb) >= angle_tol.det_cos()).then_some(lb / la))
                 };
                 let ends = [ratio(0.0)?, ratio(1.0)?];
                 let (r0, r1) = match ends {
@@ -1796,7 +1801,7 @@ fn linkage_rows(rows: &mut Vec<Row>, patch: &Patch, s: &Station, span: f64) -> S
     // The coefficients of c′ … c⁽ⁿ⁾ on the control points.
     let derivative: Vec<Vec<(usize, usize, f64)>> = (1..=order)
         .map(|k| {
-            let sign_k = sign.powi(k as i32);
+            let sign_k = sign.det_powi(k as i32);
             Ok(patch.row(uv[0], uv[1], k * du, k * dv)?.into_iter().map(|(i, j, c)| (i, j, c * sign_k)).collect())
         })
         .collect::<SplineResult<_>>()?;
@@ -1820,7 +1825,7 @@ fn linkage_rows(rows: &mut Vec<Row>, patch: &Patch, s: &Station, span: f64) -> S
             value -= g[0] * x[0] + g[1] * x[1];
         }
         let fade = if k <= s.full { 1.0 } else { s.fade };
-        rows.push(Row { terms, value, weight: fade * span.powi(k as i32 - 1) });
+        rows.push(Row { terms, value, weight: fade * span.det_powi(k as i32 - 1) });
     }
     Ok(())
 }
@@ -1896,12 +1901,18 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 
 /// The free points minimising the weighted rows' squares plus a vanishing multiple of the
 /// patches' energy, the loop's rows held: the normal equations, solved by Cholesky.
-fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64) -> SplineResult<Vec<Vec3>> {
+///
+/// The points are taken as offsets from `origin`, a point of the fill: rows of a position give
+/// theirs from it, and the other rows (of derivatives) and the energy do not change when every
+/// point moves alike. Solved about the world origin instead, a fill a metre from it came out
+/// microns from the same fill near it, and millimetres off a kilometre out (the energy that
+/// decides the free points is weak against the rounding of coordinates that large).
+fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64, origin: Vec3) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let slot = |p: usize, flat: usize| quilt.slots.get(p).and_then(|s| s.get(flat)).copied().flatten();
     let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
     let mut b = vec![0.0; dim];
-    let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO);
+    let value = |p: usize, flat: usize| quilt.patches.get(p).and_then(|x| x.net.get(flat)).copied().unwrap_or(Vec3::ZERO) - origin;
     let mut condition_trace = 0.0;
     for r in rows {
         let mut unknown: Vec<(usize, f64)> = Vec::new();
@@ -1957,7 +1968,10 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
     }
     let x = a.solve(b)?;
     Ok((0..quilt.unknowns)
-        .map(|i| Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0)))
+        .map(|i| {
+            origin
+                + Vec3::new(x.get(3 * i).copied().unwrap_or(0.0), x.get(3 * i + 1).copied().unwrap_or(0.0), x.get(3 * i + 2).copied().unwrap_or(0.0))
+        })
         .collect())
 }
 
@@ -2017,7 +2031,7 @@ fn measure(
         let Some(patch) = quilt.patches.get(s.patch) else { continue };
         let (uv, _) = station_on(s.side, s.t);
         let Some(normal) = patch.normal(uv[0], uv[1]) else { continue };
-        let a = normal.dot(s.across.normal).abs().clamp(0.0, 1.0).acos();
+        let a = normal.dot(s.across.normal).abs().clamp(0.0, 1.0).det_acos();
         r.normal_deviation_all = r.normal_deviation_all.max(a);
         let d = s.side % 2;
         if s.held {
@@ -2037,7 +2051,7 @@ fn measure(
         let foot = (*first - n * first.dot(n)).len().max(1e-300);
         for (k, want) in (2..).zip(targets(s, &c)) {
             let (Some(ck), Some(jump)) = (c.get(k - 1), jumps.get_mut(k)) else { continue };
-            let here = ((n.dot(*ck) - want) / foot.powi(k as i32)).abs();
+            let here = ((n.dot(*ck) - want) / foot.det_powi(k as i32)).abs();
             *jump = jump.max(here);
             if let Some(x) = along.jumps.get_mut(d).and_then(|j| j.get_mut(k)) {
                 *x = x.max(here);
@@ -2051,7 +2065,7 @@ fn measure(
             let t = (i as f64 + 0.5) / spoke_count as f64;
             let (ua, ub) = seam.at(t);
             if let (Some(na), Some(nb)) = (a.normal(ua[0], ua[1]), b.normal(ub[0], ub[1])) {
-                let a = na.dot(nb).clamp(-1.0, 1.0).acos();
+                let a = na.dot(nb).clamp(-1.0, 1.0).det_acos();
                 r.normal_deviation_all = r.normal_deviation_all.max(a);
                 if !seam.near_inner(t, CLASH_SHARE) {
                     r.normal_deviation = r.normal_deviation.max(a);

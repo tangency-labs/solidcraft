@@ -2,10 +2,10 @@
 //! result has it: into the face that was picked (also the underside of a thin plate on XY, and a
 //! round face), and, at sketch points, into the part unless Flip is on.
 
+use cad_values::Vec3;
 use serde_json::json;
 use solidcraft_engine::doc::FeatureKind;
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::scenario::Harness;
 

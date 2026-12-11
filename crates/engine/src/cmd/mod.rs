@@ -9,6 +9,13 @@ macro_rules! created_doc {
     };
 }
 
+/// The params-doc note of a sketch tool that takes `sketch` (see `CommandSpec::allowed_for`).
+macro_rules! sketch_target_doc {
+    () => {
+        "; sketch?: id or name (the sketch to work in; with it the command works with no sketch open; default: the sketch being edited). A snap (\"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", a model vertex or edge) is taken only in the sketch being edited, so give [x,y] in another sketch. While a drawing's sheet sketch is edited, `sketch` may only be that sketch's exact id. `enabled` in engine.commands describes the window's state: it is false while no sketch is open, and a call that names `sketch` still works"
+    };
+}
+
 /// A command that is designed and registered (id, toolbar place, icon, params doc) but not built
 /// yet. It is disabled with the reason, so the toolbar greys it and says why, and its `run`
 /// refuses too, however it is reached. `$issue` is the GitHub issue that tracks building it.
@@ -21,14 +28,16 @@ macro_rules! planned {
 }
 
 pub(crate) mod annotation;
+pub(crate) mod annotation_check;
+pub(crate) mod annotation_mode;
+pub(crate) mod assemble_mode;
 pub mod assembly_stability;
+mod bend_notes;
 mod board_import;
 mod board_layers;
 mod bom;
 pub(crate) mod browser;
-mod cam;
-#[cfg(test)]
-mod cam_tests;
+pub use browser::camera_of as named_view_camera;
 mod cell_grid;
 pub(crate) mod clearance;
 mod clipboard;
@@ -38,6 +47,7 @@ mod compare_picture;
 #[cfg(test)]
 mod compare_picture_tests;
 mod component;
+pub(crate) use component::mirror::{MirrorAs, follow as follow_mirrors, mirror_as_form, mirror_symmetry_form};
 pub(crate) mod component_clone;
 mod component_clone_assembly;
 mod construct;
@@ -69,6 +79,7 @@ mod drawing_sheet;
 mod drawing_sketch;
 mod drawing_symbol;
 mod drawing_table;
+mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
@@ -85,6 +96,9 @@ mod join_pieces;
 mod loft_handles;
 mod tab_slot;
 mod thread_engagement;
+pub use annotation::PlaneNow;
+pub use annotation::plane_now as annotation_plane_now;
+pub use annotation::view_plane as annotation_view_plane;
 pub(crate) use bom::SAME_AS_COMPONENT;
 pub(crate) use bom::occurrence_bom_type;
 pub(crate) use bom::record_item_numbers;
@@ -95,7 +109,7 @@ pub use canvas_sketch::TracePlacement;
 pub(crate) use component::follow_expressed_moves;
 pub(crate) use component::path_ids;
 pub(crate) use component::refuse_filled_virtual;
-pub(crate) use config::put_row;
+pub(crate) use config::{Failures, put_row};
 pub(crate) use construct::GeoForm;
 pub(crate) use construct::GeoFormError;
 pub(crate) use construct::REF as GEO_REF_FORMS;
@@ -104,8 +118,12 @@ pub(crate) use construct::SketchPart;
 pub(crate) use construct::geo_form;
 pub(crate) use construct::is_model_axis;
 pub(crate) use construct::is_sketch_curve_ref;
+pub(crate) use construct::picked_axis;
+pub use construct::picked_axis_refs;
 pub(crate) use construct::picked_plane;
 pub use construct::picked_plane_refs;
+pub(crate) use construct::picked_point_in;
+pub use construct::picked_point_refs;
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;
@@ -114,11 +132,11 @@ pub use design_link::LinkProblem;
 pub use design_link::LinkState;
 pub use design_link::component_link_open_warning;
 pub use drawing_dimension::Outline as DrawingOutline;
-pub use drawing_dimension::outline as drawing_outline;
+pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
-pub use drawing_ui::pending_icon as drawing_pending_icon;
+pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};
 pub(crate) use edit::pick_mode;
 pub(crate) use face::FaceRefForm;
 pub(crate) use face::face_ref_form;
@@ -142,6 +160,7 @@ pub(crate) use features::edge_ref_form;
 pub(crate) use features::explicit_plane;
 pub use features::extrude_reach;
 pub use features::feature_to_object_target;
+pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
 pub use features::head_countersink;
 pub use features::joinable_body;
@@ -149,6 +168,7 @@ pub(crate) use features::loft_connectors_form;
 pub(crate) use features::loft_handles;
 pub(crate) use features::loft_handles_of;
 pub(crate) use features::loft_leave_form;
+pub(crate) use features::mixed_picks as mixed_profile_picks;
 pub(crate) use features::move_matrix_params;
 pub(crate) use features::plane_name_problem;
 pub(crate) use features::profiles as feature_profiles;
@@ -156,7 +176,9 @@ pub use features::shown_scope;
 pub use features::shown_scope_for;
 pub use features::sketch_join_target;
 pub(crate) use features::sketch_key;
-pub(crate) use features::sweep_orientation;
+pub(crate) use features::sketch_profiles as feature_sketch_profiles;
+#[doc(hidden)]
+pub use features::sweep_orientation;
 pub(crate) use features::transform_face_motion;
 pub(crate) use features::{rail_curves_form, rail_fit_form};
 pub(crate) use features_more::MAX_SKETCH_ID;
@@ -180,11 +202,12 @@ pub use file::staged_step_body_index;
 pub(crate) use file::up_form;
 pub(crate) use file::usable_path;
 pub use file::use_import_cache_dir;
-pub use file::use_step_import_store;
+pub use file::{use_step_import_store, wait_for_kept_designs};
 pub use frame::member_section_view;
 pub use frame_end_plate::{MemberEndFace, end_plate_refusal, end_plate_refusals, member_end_faces};
 pub use gears::gear_diameters;
-pub(crate) use inspect::color_param;
+#[doc(hidden)]
+pub use inspect::color_param;
 pub use join_pieces::Addition;
 pub use join_pieces::addition;
 pub use joints::MAX_REACH_JOINTS;
@@ -215,6 +238,7 @@ pub use sketch_construction::construction_line_takes_length;
 pub use sketch_construction::construction_segment;
 pub use sketch_create::tangent_arc_preview;
 pub use sketch_create::tangent_arc_starts_at;
+pub use sketch_extend_freeform::{extend_conic_preview, extend_spline_preview};
 pub(crate) use sketch_group::close_unedited;
 pub use sketch_import::drawing_import_command;
 pub use sketch_modify::TrimHover;
@@ -226,13 +250,15 @@ pub use sketch_modify::offset_leaves_out;
 pub use sketch_modify::trim_hover;
 pub use sketch_modify::trim_piece;
 pub use view_dxf::sketch::exportable as view_dxf_exportable;
-pub(crate) use view_navigation::camera_form;
+#[doc(hidden)]
+pub use view_navigation::camera_form;
 pub use view_navigation::standard_view;
 mod component_link;
 pub(crate) use component_link::kept_changed;
 pub use component_link::{
     LinkedCacheSummary, inspect_linked_caches, inspect_linked_caches_from_links, resolve_design_links, warm_linked_caches_silently,
 };
+pub use design_link::resolve as resolve_design_link_path;
 mod config;
 mod design_link;
 mod documents;
@@ -253,15 +279,14 @@ mod free_occurrences;
 mod gear_profile;
 mod gears;
 mod generator;
-#[cfg(test)]
-mod generator_tests;
 mod hole_callout;
 pub(crate) mod inspect;
-mod interference;
+pub(crate) mod interference;
 pub(crate) mod joints;
 mod libraries;
 mod limit_warnings;
 mod machinability;
+mod markups;
 pub mod mass_properties;
 mod material_properties;
 mod materials;
@@ -270,12 +295,14 @@ pub(crate) mod measure_sel;
 mod measure_shape;
 mod mesh;
 mod metadata;
+pub mod mode;
 mod model_selection;
 pub(crate) mod motion;
 mod motion_simulate;
+pub mod motion_warm;
 mod named_selection;
 mod notes;
-mod open_saved_model;
+pub(crate) mod open_saved_model;
 mod parts;
 mod plugin;
 #[cfg(test)]
@@ -304,10 +331,6 @@ pub(crate) use measure_sel::shape_of;
 pub(crate) use measure_shape::Shape;
 pub(crate) use point_cloud::filters as point_cloud_filters;
 pub(crate) use script::step_params;
-#[cfg(test)]
-mod gears_tests;
-#[cfg(test)]
-mod kernel_heal_tests;
 mod package_flatten;
 mod panels;
 mod parameter_sweep;
@@ -343,7 +366,10 @@ pub(crate) use sheet::flange_edge;
 pub(crate) use sheet::flange_edge_list;
 pub(crate) use sheet::flange_position;
 pub(crate) use sheet::flange_type;
+pub(crate) use sheet::flat_hardware;
 pub(crate) use sheet::flat_reply;
+#[cfg(test)]
+pub(crate) use sheet::flats_worked_out;
 pub(crate) use sheet::fold_points;
 pub(crate) use sheet::fold_position;
 pub(crate) use sheet::fold_stays;
@@ -376,11 +402,13 @@ mod sketch_construction;
 mod sketch_corner_freeform;
 mod sketch_create;
 mod sketch_group;
-pub(crate) use sketch_create::AT_MUST;
+#[doc(hidden)]
+pub use sketch_create::AT_MUST;
 pub(crate) use sketch_create::MAX_TEXT_EDITS;
 mod sketch_divide;
 mod sketch_ends;
 mod sketch_equation;
+mod sketch_extend_freeform;
 mod sketch_freeform;
 mod sketch_import;
 mod sketch_inspect;
@@ -396,6 +424,13 @@ pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
 pub mod sketch_selection;
 mod sketch_store;
+/// What the command family crates (crates/engine-*) use from this module's private ones. Not
+/// API: it grows and shrinks as families move.
+#[doc(hidden)]
+pub mod family_support {
+    pub use super::sketch::edit as sketch_edit;
+    pub use super::sketch_store::{active as active_sketch, read as read_sketch};
+}
 mod socket_reach;
 mod split_files;
 pub mod state;
@@ -416,6 +451,8 @@ mod view_dxf;
 mod view_navigation;
 mod view_pick;
 mod weld;
+mod weld_export;
+mod weld_import;
 mod where_used;
 
 use serde::Serialize;
@@ -650,7 +687,8 @@ impl CommandSpec {
                 Err("not available on a sheet sketch".into())
             }
             (Part::Drawing, false) => Err("open a drawing first (drawing.open, or drawing.create)".into()),
-            _ => (self.enabled)(s),
+            // A mode open (Assemble) refuses the commands its row blocks (`mode.rs`).
+            _ => mode::gate(s, self).and_then(|()| (self.enabled)(s)),
         }
     }
     /// [`CommandSpec::allowed`] for one call: a model sketch tool whose `sketch` parameter names
@@ -670,7 +708,8 @@ impl CommandSpec {
     }
     /// Run inside another command: when it is allowed, its `run` (the caller's command owns the
     /// undo step and the evaluation).
-    pub(crate) fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
+    #[doc(hidden)]
+    pub fn run_nested(&self, s: &mut Session, p: &Value) -> Result<Value> {
         s.run_nested_edit(self, p, false)
     }
     /// Rebuild/continue an existing operation without entering another edit mode.
@@ -762,6 +801,54 @@ fn all_command_specs() -> &'static [&'static CommandSpec] {
     ALL.get_or_init(gather_command_specs)
 }
 
+/// The command families that live in crates of their own (crates/engine-*), as `solidcraft_engine_app::install`
+/// hands them over: each family's key and its commands. Set once, before the first lookup.
+static FAMILIES: std::sync::OnceLock<Vec<(&'static str, &'static [CommandSpec])>> = std::sync::OnceLock::new();
+
+/// The keys of the families [`gather_command_specs`] reads, in toolbar order. `install` must
+/// hand over exactly these.
+const FAMILY_KEYS: &[&str] = &["cam"];
+
+/// Hands the engine the commands of the families that live in crates of their own. Call it
+/// through `solidcraft_engine_app::install()`, first thing in every program: the engine can't
+/// name those crates. Test binaries get the call when they load, from engine-app's `test-support`
+/// feature (dev-dependencies only). A second call with the same families does nothing.
+///
+/// # Panics
+///
+/// When `families` doesn't name exactly the keys the registry reads, or a second call hands
+/// over different commands.
+#[doc(hidden)]
+pub fn install(families: &[(&'static str, &'static [CommandSpec])]) {
+    let mut keys: Vec<&str> = families.iter().map(|(k, _)| *k).collect();
+    keys.sort_unstable();
+    let mut want = FAMILY_KEYS.to_vec();
+    want.sort_unstable();
+    assert_eq!(keys, want, "install(): the command families handed over are not the ones the registry reads");
+    let installed = FAMILIES.get_or_init(|| families.to_vec());
+    let same = installed.len() == families.len() && installed.iter().zip(families).all(|((a, ac), (b, bc))| a == b && std::ptr::eq(*ac, *bc));
+    assert!(same, "install(): called again with different commands");
+}
+
+/// The commands of family `key`, installed by [`install`].
+///
+/// # Panics
+///
+/// When nothing was installed, in every build but this crate's own unit tests (which can't see
+/// the family crates, and run without their commands). The panic is deliberate: a program that
+/// skipped the install would otherwise run without those commands and nothing would say so.
+#[allow(clippy::panic)]
+fn family(key: &str) -> &'static [CommandSpec] {
+    match FAMILIES.get() {
+        Some(families) => families.iter().find(|(k, _)| *k == key).map(|(_, c)| *c).unwrap_or(&[]),
+        None if cfg!(test) => &[],
+        None => panic!(
+            "solidcraft_engine_app::install() was not called before the first command lookup \
+             (a test binary gets it by listing solidcraft-engine-app under [dev-dependencies] with the `test-support` feature)"
+        ),
+    }
+}
+
 fn gather_command_specs() -> Vec<&'static CommandSpec> {
     let mut v: Vec<&'static CommandSpec> = Vec::new();
     v.extend(sketch::COMMANDS.iter());
@@ -796,7 +883,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
-    v.extend(cam::COMMANDS.iter());
+    v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
@@ -814,6 +901,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_gusset::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
+    v.extend(weld_export::COMMANDS.iter());
+    v.extend(weld_import::COMMANDS.iter());
     v.extend(component::COMMANDS.iter());
     v.extend(component_link::COMMANDS.iter());
     v.extend(where_used::COMMANDS.iter());
@@ -844,7 +933,12 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(browser::COMMANDS.iter());
     v.extend(remove_history::COMMANDS.iter());
     v.extend(notes::COMMANDS.iter());
+    v.extend(bend_notes::COMMANDS.iter());
     v.extend(annotation::COMMANDS.iter());
+    v.extend(annotation_check::COMMANDS.iter());
+    v.extend(annotation_mode::COMMANDS.iter());
+    v.extend(assemble_mode::COMMANDS.iter());
+    v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(selection::COMMANDS.iter());
@@ -898,6 +992,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing_fill::COMMANDS.iter());
     v.extend(drawing_revision::COMMANDS.iter());
     v.extend(drawing_table::COMMANDS.iter());
+    v.extend(drawing_template_import::COMMANDS.iter());
     v.extend(drawing_scene::COMMANDS.iter());
     v.extend(drawing_sheet::COMMANDS.iter());
     v.extend(drawing_sketch::COMMANDS.iter());

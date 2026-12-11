@@ -43,6 +43,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.merge_lines", "
         "curves: [line ids] (at least two, joined end to end on one straight line). The first keeps its id and runs from one outer end of the run to the other; the others go. ",
         "Direction relations of the pieces move onto it, their lengths go, and a point between pieces that another curve or a constraint uses stays on it. ",
         "Frame Members built on the sketch name it in place of the lines that went, and Rotate steps on those lines turn it. Returns line: the merged line's id, removed: [ids], frames: [Frame Members and Rotate steps changed]",
+        sketch_target_doc!(),
         created_doc!()
     ))];
 
@@ -243,19 +244,22 @@ fn merge(sk: &mut Sketch, ids: &[String], cmd: &str) -> Result<(String, Vec<Stri
 
 /// Frame Members built on sketch `sketch` that listed, named or finished a corner of a line that
 /// went: the line list names the merged line `kept` in its place, and its names and corner
-/// overrides go. A Rotate step on a line that went turns the merged line. The names of the
+/// overrides go. A Rotate step, or a member's own turn, on a line that went turns the merged line. The names of the
 /// features changed.
 fn follow_frames(doc: &mut solidcraft_doc::Document, sketch: u64, kept: &str, removed: &[String]) -> Vec<String> {
     let gone = |l: &str| removed.iter().any(|r| r == l);
     let mut changed = Vec::new();
     let mut frames = Vec::new();
     for f in &mut doc.features {
-        let FeatureKind::FrameMember { path_sketch: Some(SketchId(id)), lines, names, corners, .. } = &mut f.kind else { continue };
+        let FeatureKind::FrameMember { path_sketch: Some(SketchId(id)), lines, names, corners, turns, .. } = &mut f.kind else { continue };
         if *id != sketch {
             continue;
         }
         frames.push(f.id);
-        let touched = lines.iter().any(|l| gone(l)) || names.keys().any(|n| gone(n)) || corners.iter().any(|c| c.lines().any(gone));
+        let touched = lines.iter().any(|l| gone(l))
+            || names.keys().any(|n| gone(n))
+            || corners.iter().any(|c| c.lines().any(gone))
+            || turns.keys().any(|l| gone(l));
         if !touched {
             continue;
         }
@@ -269,6 +273,12 @@ fn follow_frames(doc: &mut solidcraft_doc::Document, sketch: u64, kept: &str, re
         *lines = follow;
         names.retain(|n, _| !gone(n));
         corners.retain(|c| !c.lines().any(gone));
+        // A turn of a line that went turns the merged line, unless that has one of its own (the first kept).
+        let moved = removed.iter().find_map(|r| turns.get(r).copied());
+        turns.retain(|l, _| !gone(l));
+        if let Some(t) = moved {
+            turns.entry(kept.to_string()).or_insert(t);
+        }
         changed.push(f.name.clone());
     }
     for f in &mut doc.features {

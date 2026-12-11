@@ -7,6 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use egui::{ColorImage, TextureHandle};
+use solidcraft_ui_text::tr_label;
 
 use crate::{SolveApp, dialogs, help};
 
@@ -105,6 +106,8 @@ impl Drop for CadInput {
 #[derive(Default)]
 pub struct ReportState {
     pub draft: Option<Draft>,
+    /// The report Retake set aside while the person sets up the view (#27496).
+    aside: Option<Draft>,
     /// Only typed answers, kept in memory until restored, discarded or the app exits.
     earlier: Option<Answers>,
     pending: Option<Pending>,
@@ -117,6 +120,13 @@ pub struct ReportState {
     cad_focus: Option<egui::Id>,
     /// The commands run this session, for a report's recent steps (`ticket::record_step`).
     pub(crate) steps: std::collections::VecDeque<serde_json::Value>,
+}
+
+impl ReportState {
+    /// A report is being written: shown, or set aside for a new screenshot.
+    pub(crate) fn is_open(&self) -> bool {
+        self.draft.is_some() || self.aside.is_some()
+    }
 }
 
 /// How long a screenshot waits for a preview being computed before it shows it unfinished.
@@ -453,12 +463,38 @@ fn home_text() -> Option<String> {
     (home.chars().count() > 1).then_some(home)
 }
 
+/// `text` with the home folder `home` shown as `~`. Windows paths ignore case and scripts often
+/// write them with forward slashes (`C:/Users/name`), so the match ignores ASCII case and treats
+/// `/` and `\` alike, as the crash report does. A match followed by a letter or digit is another
+/// folder (`C:\Users\sam` in `C:\Users\samuel`) and is kept.
+fn hide_home(text: &str, home: &str) -> String {
+    // Both changes keep every byte's position, so indices found in `seen` fit `text`.
+    let fold = |s: &str| s.to_ascii_lowercase().replace('\\', "/");
+    let (seen, wanted) = (fold(text), fold(home.trim_end_matches(['/', '\\'])));
+    if wanted.chars().count() < 2 {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0;
+    for (at, _) in seen.match_indices(&wanted) {
+        let end = at + wanted.len();
+        if seen.get(end..).and_then(|rest| rest.chars().next()).is_some_and(char::is_alphanumeric) {
+            continue;
+        }
+        out.push_str(text.get(copied..at).unwrap_or_default());
+        out.push('~');
+        copied = end;
+    }
+    out.push_str(text.get(copied..).unwrap_or_default());
+    out
+}
+
 /// Untrusted text (messages, feature errors) as one quoted line: the home folder shown as `~`,
 /// cut to `MAX_ENTRY_CHARS` characters.
 fn report_text(text: &str, home: Option<&str>) -> String {
     let mut text = limited(text, MAX_ENTRY_CHARS * 8);
     if let Some(home) = home.filter(|h| h.chars().count() > 1) {
-        text = text.replace(home, "~");
+        text = hide_home(&text, home);
     }
     if text.chars().count() > MAX_ENTRY_CHARS {
         text = format!("{}…", text.chars().take(MAX_ENTRY_CHARS).collect::<String>());
@@ -600,6 +636,9 @@ pub fn draft_for(app: &SolveApp, dialog: Option<&dialogs::Dialog>, error: Option
 /// A draft from a crash report (`solidcraft_engine::crash`): what happened, where, the command
 /// and how to replay it. The design stays on this computer; the draft says how to share it.
 pub fn crash_draft(report: &serde_json::Value) -> Draft {
+    use serde::Deserialize as _;
+    use solidcraft_engine::crash::ProcessExit;
+
     let s = |k: &str| report.get(k).and_then(serde_json::Value::as_str).unwrap_or("?").to_string();
     let kind = report.get("kind").and_then(serde_json::Value::as_str);
     let what = match kind {
@@ -667,8 +706,15 @@ pub fn crash_draft(report: &serde_json::Value) -> Draft {
     let title = ticket::readable(&format!("Crash: {headline}"), 160);
     let mut draft = Draft::new(title, body, 0);
     draft.origin = Origin::Crash;
-    draft.description =
-        limited(&format!("{what}{}.", command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default()), MAX_ANSWER);
+    let while_running = command.map(|c| format!(" while running `{}`", limited(c, 160))).unwrap_or_default();
+    let mut description = format!("{what}{while_running}");
+    if kind == Some("unclean_exit")
+        && let Some(exit) = report.get("exit_status").and_then(|v| ProcessExit::deserialize(v).ok())
+    {
+        let _ = write!(description, " ({exit})");
+    }
+    description.push('.');
+    draft.description = limited(&description, MAX_ANSWER);
     draft.opened_with.description.clone_from(&draft.description);
     draft
 }
@@ -760,6 +806,9 @@ pub fn toast_offers_report(app: &SolveApp) -> bool {
 /// Reopening must not replace the reviewed context or the typing waiting for its screenshot.
 fn keep_open_draft(app: &mut SolveApp, new_context: bool) -> bool {
     let state = &mut app.issue_report;
+    if let Some(draft) = state.aside.take() {
+        state.draft = Some(draft);
+    }
     let Some(draft) = state.draft.as_mut() else { return false };
     if new_context {
         draft.note = tr!("ui.report_finish_current").to_string();
@@ -783,15 +832,15 @@ fn window_draft(app: &SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Di
     draft
 }
 
-/// Retake: a draft whose design, dialog, selection or preview changed since it was made gets its
-/// technical details rebuilt for the current view first, and keeps what was typed (#7350). Edited
-/// details stay as edited; a crash draft's come from its crash report and stay too.
+/// Retake: the technical details are rebuilt for the current view first, camera included
+/// (#27496), and what was typed is kept (#7350). Edited details stay as edited; a crash draft's
+/// come from its crash report and stay too.
 fn retake(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dialog>) {
     let current = source_signature(app, dialog);
     let Some(draft) = app.issue_report.draft.as_ref() else { return };
     let changed = draft.source_signature != current;
     let fresh = match &draft.origin {
-        Origin::View { error } if changed => Some(window_draft(app, ctx, dialog, error.as_deref())),
+        Origin::View { error } => Some(window_draft(app, ctx, dialog, error.as_deref())),
         _ => None,
     };
     let Some(draft) = app.issue_report.draft.as_mut() else { return };
@@ -799,7 +848,7 @@ fn retake(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dial
     if changed {
         draft.source_signature = current;
     }
-    if let Some(fresh) = fresh {
+    if let Some(fresh) = fresh.filter(|fresh| fresh.body != draft.built_body) {
         if draft.body == draft.built_body {
             draft.body.clone_from(&fresh.body);
             draft.rebuilt = Some(NOTE_DETAILS_UPDATED);
@@ -810,6 +859,47 @@ fn retake(app: &mut SolveApp, ctx: &egui::Context, dialog: Option<&dialogs::Dial
         draft.title_prefix = fresh.title_prefix;
     }
     capture(app, ctx, dialog);
+}
+
+/// Retake: the report steps aside so the view can be changed, until Take screenshot or Cancel on
+/// the bar that stands in for it (#27496).
+fn set_aside(app: &mut SolveApp, ctx: &egui::Context) {
+    cancel_capture(app);
+    app.issue_report.aside = app.issue_report.draft.take();
+    if let Some(focus) = app.issue_report.cad_focus {
+        ctx.memory_mut(|m| m.request_focus(focus));
+    }
+}
+
+fn retake_bar(app: &mut SolveApp, ctx: &egui::Context) {
+    let view = app.viewport.rect.unwrap_or_else(|| ctx.content_rect());
+    // The view reaches up behind a floating toolbar: the bar starts where the panels' room does.
+    let top = app.universal_panel_frame().map_or(view.top(), |panels| view.top().max(crate::panel_runtime::egui_rect(panels.layout.capacity).top()));
+    let anchor = egui::pos2(view.center().x, top + solidcraft_theme::Tokens::get().space_8);
+    let id = egui::Id::unique("sc_report_retake");
+    let (take, cancel) = crate::ui_kit::Container::navigation_card(ctx, id, anchor, egui::Align2::CENTER_TOP, |ui| {
+        ui.horizontal(|ui| {
+            let take = crate::ui_kit::button(ui, tr!("report.take_screenshot"), crate::ui_kit::Button::Primary);
+            crate::scenario::publish_target("report:take_screenshot", take.rect);
+            let cancel = crate::ui_kit::button(ui, tr_label("Cancel"), crate::ui_kit::Button::Normal);
+            (take.clicked(), cancel.clicked())
+        })
+        .inner
+    })
+    .inner;
+    if !take && !cancel {
+        return;
+    }
+    let Some(mut draft) = app.issue_report.aside.take() else { return };
+    if take {
+        ticket::refresh_evidence(app, &mut draft, ctx);
+    }
+    app.issue_report.cad_focus = ctx.memory(|m| m.focused());
+    app.issue_report.draft = Some(draft);
+    if take {
+        let dialog = app.dialog.clone();
+        retake(app, ctx, dialog.as_ref());
+    }
 }
 
 fn cancel_capture(app: &mut SolveApp) {
@@ -1053,6 +1143,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if pending(app) {
         return;
     }
+    if app.issue_report.aside.is_some() {
+        retake_bar(app, ctx);
+        return;
+    }
     if let Some(id) = app.issue_report.refocus.take() {
         ctx.memory_mut(|m| m.request_focus(id));
     }
@@ -1061,8 +1155,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !close {
         app.issue_report.draft = Some(draft);
         if retake {
-            let dialog = app.dialog.clone();
-            self::retake(app, ctx, dialog.as_ref());
+            set_aside(app, ctx);
         }
     } else {
         if let Some(answers) = Answers::edited(&draft) {
@@ -1686,6 +1779,7 @@ mod tests {
 
     #[test]
     fn public_crash_draft_does_not_print_private_paths_or_names() {
+        solidcraft_engine_app::install();
         let marker = "Batch21PrivatePart";
         let path = format!("/Users/Example/Design Work/{marker}.sc");
         let report = json!({
@@ -1731,6 +1825,24 @@ mod tests {
     }
 
     #[test]
+    fn the_filed_crash_description_keeps_the_exit_status_when_the_title_is_cut_short() {
+        let (mut app, _, _, _) = ticket_app(true, None);
+        let ctx = crate::fonts::test_context();
+        for (status, suffix) in [(Some(json!({"signal": 9})), " (signal 9)"), (Some(json!({"code": 42})), " (exit code 42)"), (None, "")] {
+            let mut report = json!({"id":"c1", "kind":"unclean_exit", "message": format!("{}{}", "long command name ".repeat(16), suffix)});
+            if let Some(status) = status {
+                report["exit_status"] = status;
+            }
+            begin_crash(&mut app, &ctx, &report);
+            let draft = app.issue_report.draft.take().unwrap();
+            let ticket = ticket::new_ticket(&mut app, &draft, None);
+            let out = ticket::outgoing(&draft, &ticket);
+            assert!(ticket.form.title.ends_with('…'));
+            assert_eq!(out.ticket["body"], format!("An earlier SolidCraft session ended without recording a clean exit{suffix}."));
+        }
+    }
+
+    #[test]
     fn issue_report_actual_pending_boolean_settings_and_failure_are_read_only() {
         let mut app = app();
         combine(&mut app);
@@ -1746,7 +1858,7 @@ mod tests {
 
     /// The sample with Fillet1 failing (the plate made narrower than its fillets).
     fn failing_sample() -> SolveApp {
-        let mut s = Session::default();
+        let mut s = solidcraft_engine_app::session();
         s.run_script(&solidcraft_engine::sample::script()).unwrap();
         s.execute("parameters.change", &json!({"name": "width", "expression": "5 mm"})).unwrap();
         SolveApp::new(s, Default::default())
@@ -1783,6 +1895,17 @@ mod tests {
     fn issue_report_messages_and_feature_errors_hide_the_home_folder_and_stay_bounded() {
         assert_eq!(report_text("Could not write /home/sample/Designs/part.step", Some("/home/sample")), "\"Could not write ~/Designs/part.step\"");
         assert_eq!(report_text("/home/sample", Some("/")), "\"/home/sample\"", "a bare root is never replaced");
+        // A Windows home folder written with forward slashes or in another case (script and agent
+        // parameters, errors that quote them) is hidden too; a longer folder name is not cut.
+        let home = Some(r"C:\Users\Sample");
+        for written in [r"C:\Users\Sample", "C:/Users/Sample", r"c:\users\sample", "C:/USERS/SAMPLE"] {
+            assert_eq!(report_text(&format!("Could not write {written}/part.step"), home), "\"Could not write ~/part.step\"", "{written}");
+        }
+        assert_eq!(report_text("Could not write C:/Users/Sample/part.step", Some(r"C:\Users\Sample\")), "\"Could not write ~/part.step\"");
+        assert_eq!(report_text("C:/Users/Sampler/part.step", home), "\"C:/Users/Sampler/part.step\"");
+        assert_eq!(report_text("Folder C:/Users/Sample.", home), "\"Folder ~.\"");
+        let step = ticket::step("solid.box", Some(&json!({"note": "C:/Users/Sample/x"})), Some("C:/users/sample/x is locked"), home);
+        assert!(!step.to_string().to_lowercase().contains("sample"), "the home folder leaks: {step}");
         let mut app = app();
         if let Some(home) = home_text() {
             app.messages.push(&format!("Export failed: {home}/Designs/part.step is read-only"), true, crate::now_ms());
@@ -1900,7 +2023,7 @@ mod tests {
         help::run(&mut app, &ctx, "report");
         let draft = app.issue_report.draft.as_ref().unwrap();
         assert!(draft.description.is_empty(), "user answers start empty, without template instructions");
-        assert!(draft.body.contains(help::COMMIT));
+        assert!(draft.body.contains(help::commit()));
         assert!(draft.body.contains("combine") && draft.body.contains("keep_tools") && draft.body.contains("Cutter"));
         assert!(pending(&app), "Help must request real evidence, not just copy generic text");
         assert_eq!(before, (app.session.doc.to_json(), app.session.undo.len(), app.session.redo.len(), app.cam));
@@ -2000,7 +2123,7 @@ mod tests {
         click_commands(&mut h, "Save design…");
         assert!(h.widget("Design saved. Drag the .json file into the GitHub draft to attach it.").is_some());
         assert_eq!((h.app.session.path.clone(), h.app.session.undo.len()), before, "a copy: the design keeps its file");
-        let mut reopened = Session::default();
+        let mut reopened = solidcraft_engine_app::session();
         reopened.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
         assert!(reopened.model.state().body("Stock").is_some(), "the saved design holds the body");
         let volume = reopened.execute("inspect.measure", &json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
@@ -2600,6 +2723,11 @@ mod tests {
         h.app.run("solid.box", json!({"length":5,"width":5,"height":5,"name":"SecondBox"})).unwrap();
         h.frames(16);
         h.step(&json!({"widget":"Retake screenshot"})).unwrap();
+        h.frames(4);
+        // The report is out of the way until the person has set up the view (#27496).
+        assert!(h.app.issue_report.draft.is_none() && h.app.issue_report.is_open() && !pending(&h.app));
+        assert!(CadInput::begin(&h.app, &h.ctx).is_none());
+        h.step(&json!({"widget":"Take screenshot"})).unwrap();
         assert!(pending(&h.app), "{}", h.app.issue_report.draft.as_ref().unwrap().note);
         let draft = h.app.issue_report.draft.as_ref().unwrap();
         assert!(draft.body.contains("SecondBox") && draft.body.contains(&format!("Revision: {}", h.app.session.revision)), "{}", draft.body);
@@ -2615,6 +2743,11 @@ mod tests {
         let (ctx, dialog) = (h.ctx.clone(), h.app.dialog.clone());
         retake(&mut h.app, &ctx, dialog.as_ref());
         assert!(pending(&h.app) && h.app.issue_report.draft.as_ref().unwrap().body.contains("ThirdBox"));
+        // A view-only change reaches the details too (#27496).
+        h.app.cam.yaw += 0.5;
+        retake(&mut h.app, &ctx, dialog.as_ref());
+        let camera = block(&debug(&h.app.cam, 1500));
+        assert!(h.app.issue_report.draft.as_ref().unwrap().body.contains(&camera), "{camera}");
     }
 
     /// Technical details edited by hand are the user's: Retake keeps them, and says so.
@@ -3471,7 +3604,7 @@ mod tests {
     #[test]
     fn a_failed_fillets_report_carries_its_kernel_code() {
         let wall = || {
-            let mut s = Session::default();
+            let mut s = solidcraft_engine_app::session();
             for (c, p) in [
                 ("parameters.change", json!({"name":"top_radius", "expression":"0.5 mm"})),
                 ("sketch.create", json!({"plane":"XY", "name":"Wall"})),
@@ -3671,7 +3804,7 @@ mod tests {
         let (mut app, _, _, _) = ticket_app(true, None);
         let dir = temp_dir("crash-design");
         std::fs::create_dir_all(&dir).unwrap();
-        let mut crashed = Session::default();
+        let mut crashed = solidcraft_engine_app::session();
         crashed.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let bytes = solidcraft_engine::io::write_design(&crashed.doc).unwrap();
         let design = dir.join("design.sc");
@@ -3726,7 +3859,7 @@ mod tests {
     fn ticket_report_in_an_empty_design_attaches_the_design_left_for_recovery() {
         let (mut app, _, _, _) = ticket_app(true, None);
         let dir = temp_dir("recovery");
-        let mut left = Session::default();
+        let mut left = solidcraft_engine_app::session();
         left.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         std::sync::Arc::make_mut(&mut left.doc).name = "Light Switch".into();
         let mut saver = solidcraft_engine::recovery::Autosaver::new(&dir, std::time::Duration::from_secs(1)).unwrap();
