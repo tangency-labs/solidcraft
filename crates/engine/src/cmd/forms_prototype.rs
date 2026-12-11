@@ -2785,7 +2785,8 @@ mod tests {
         let finish = session.execute("form.prototype.commit", &json!({"operation":"cut","targets":["Stock"],"tolerance":0.05})).unwrap();
         let id = finish["feature"].as_u64().unwrap();
         let result = session.model.result(id).unwrap();
-        assert!(result.error.is_none() && result.warning.is_none(), "{:?}", result.warning);
+        assert!(result.error.is_none(), "{:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some("the cut removes all of `Stock`"));
         assert!(result.state.bodies.is_empty());
         session.execute("edit.undo", &json!({})).unwrap();
         assert!(session.model.state().body("Stock").is_some());
