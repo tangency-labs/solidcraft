@@ -279,6 +279,18 @@ fn cut_earlier(body: &Body, rec: &Brep, later: &BTreeSet<usize>, radius: f64, ea
         hi = Vec3::new(hi.x.max(b.max.x), hi.y.max(b.max.y), hi.z.max(b.max.z));
     }
     let grow = Vec3::new(width, width, width);
+    let tol = crate::body::round_edge_tolerance_at(body.size());
+    // Points of the round's faces (the middles of their edges): a piece the round bounds has
+    // them on its boundary.
+    let mut touch = Vec::new();
+    for &f in later {
+        for (e, _) in across(rec, f) {
+            if let Some(c) = body.edge_curve(e) {
+                let [t0, t1] = c.interval();
+                touch.extend(c.point(0.5 * (t0 + t1)));
+            }
+        }
+    }
     let Ok(near) = crate::box_solid(lo - grow, hi + grow) else { return Ok(None) };
     let mut cut = body.clone();
     let mut steps = Vec::new();
@@ -288,10 +300,19 @@ fn cut_earlier(body: &Body, rec: &Brep, later: &BTreeSet<usize>, radius: f64, ea
         let Some(diff) = diff else { continue };
         let Some(part) = boolean(&diff, &near, crate::BoolOp::Intersect)? else { return Ok(None) };
         let Some(part) = part else { continue };
-        let Some(Some(next)) = boolean(&cut, &part, op)? else { return Ok(None) };
-        let Some(h) = next.history().cloned() else { return Ok(None) };
-        steps.push(h);
-        cut = next;
+        // Only the pieces the round bounds: a feature after the round may have changed the
+        // body nearby too, and that change stays.
+        let Ok(pieces) = part.lumps() else { return Ok(None) };
+        for piece in pieces {
+            let bounded = touch.iter().any(|&p| piece.nearest_face(p).is_some_and(|(d, _)| d <= tol));
+            if !bounded {
+                continue;
+            }
+            let Some(Some(next)) = boolean(&cut, &piece, op)? else { return Ok(None) };
+            let Some(h) = next.history().cloned() else { return Ok(None) };
+            steps.push(h);
+            cut = next;
+        }
     }
     // The edges the cuts split along one curve joined again (a rail the round ran along, now
     // the sharp edge, in one piece as before the round).
