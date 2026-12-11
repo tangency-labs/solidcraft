@@ -100,10 +100,12 @@ fn honeycomb_6_by_4_plate_cuts_at_and_away_from_origin() {
                         .map(|i| {
                             let angle = (30.0 + 60.0 * f64::from(i)).to_radians();
                             Point3::new(
-                                ox + cx + 8.5 * f64::from(column) + radius * angle.cos(),
+                                ox + cx
+                                    + 8.5 * f64::from(column)
+                                    + radius * solidcore::math::det::cos(angle),
                                 oy + cy
                                     + 14.722431864335457 * f64::from(row)
-                                    + radius * angle.sin(),
+                                    + radius * solidcore::math::det::sin(angle),
                                 -1.0,
                             )
                         })
