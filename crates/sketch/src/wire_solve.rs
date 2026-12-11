@@ -1451,6 +1451,39 @@ impl Sketch {
         k.resolved() && self.operand_positions(ids, k).is_some_and(|at| k.residuals_at(&at).iter().all(|v| v.abs() <= ACCEPT))
     }
 
+    /// Apply move targets, then solve the design equations, as for planar move/copy.
+    /// Targets are an initial pose, not additional constraints. Commit only a feasible
+    /// pose that moves the selection towards its targets; failures leave the sketch intact.
+    pub fn move_drawn_points_towards(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+        let mut candidate = self.clone();
+        let moved = candidate.move_drawn_points(moves)?;
+        if self.wire_constraints.iter().all(|c| c.driven) {
+            *self = candidate;
+            return Ok(moved);
+        }
+        let report = candidate.solve_wires_with(None, false);
+        if !report.ok {
+            return Err(SketchError::Invalid(report.failure(|ids| format!("the 3D constraints cannot hold the requested move: {ids}"))));
+        }
+        let requested = moves
+            .iter()
+            .any(|(wire, index, target)| self.wire_point_at(&WirePoint { wire: wire.clone(), index: *index }).is_some_and(|at| at != *target));
+        let progress = constraint::target_progress(
+            moves.iter().filter_map(|(wire, index, target)| {
+                let point = WirePoint { wire: wire.clone(), index: *index };
+                Some((dual::of(self.wire_point_at(&point)?), dual::of(candidate.wire_point_at(&point)?), dual::of(*target)))
+            }),
+            ACCEPT,
+        );
+        if requested && !progress {
+            return Err(SketchError::Invalid(
+                "the selection is fixed in the requested direction; its constraints cannot hold a move towards that target".into(),
+            ));
+        }
+        *self = candidate;
+        Ok(moved)
+    }
+
     /// [`Sketch::solve_wires_with`], counting the freedoms left.
     pub fn solve_wires(&mut self, hold: Option<&WirePoint>) -> WireReport {
         self.solve_wires_with(hold, true)
