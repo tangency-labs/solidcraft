@@ -87,6 +87,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
         })]);
     }
     d.validate().unwrap();
@@ -107,6 +108,30 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     let mut v = file(d);
     edit(&mut v);
     Drawing::from_json(&v.to_string()).map_or_else(|e| e.to_string(), |_| "read".into())
+}
+
+/// A dimension saves its text height only when it sets one of its own; otherwise it follows the
+/// drawing's, an older dimension having no key reads the same, and anything but a height in 1 to
+/// 50 mm is refused.
+#[test]
+fn a_dimensions_text_height_is_saved_only_when_it_sets_one() {
+    let (d, added) = measured();
+    let id = ids::encode(added[0]);
+    let v = file(&d);
+    assert!(v["dimensions"][0].get("text_height").is_none(), "unset keeps the drawing's");
+    let mut taller = d.clone();
+    Arc::make_mut(&mut taller.dimensions[0]).text_height = Some(7.0);
+    let mut v = file(&taller);
+    dim(&mut v, &id)["text_height"] = json!(7.0);
+    assert_eq!(Drawing::from_json(&v.to_string()).unwrap().dimensions[0].text_height, Some(7.0));
+    for hostile in [json!(0.5), json!(50.5)] {
+        let why = refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone());
+        assert_ne!(why, "read", "{hostile}");
+        assert!(why.contains("1 to 50"), "{why}");
+    }
+    for hostile in [json!("7"), json!([7.0])] {
+        assert_ne!(refused(&d, |v| dim(v, &id)["text_height"] = hostile.clone()), "read", "{hostile}");
+    }
 }
 
 #[test]
@@ -329,6 +354,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -370,6 +396,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -425,6 +452,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -485,6 +513,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -536,6 +565,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             tolerance: None,
             last_good: None,
             from_model: None,
+            text_height: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -690,6 +720,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1335,6 +1366,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         tolerance: None,
         last_good: None,
         from_model: None,
+        text_height: None,
     })]);
     d.validate().unwrap();
     let dim_id = ids::encode(id);
