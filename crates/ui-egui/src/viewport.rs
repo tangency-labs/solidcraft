@@ -17617,6 +17617,20 @@ mod tests {
         assert!(ready(&app, "Box0") && !ready(&app, "Box1"));
     }
 
+    /// The point at a cone's tip is a vertex a pick finds, though only a seam edge ends there.
+    #[test]
+    fn a_cones_tip_is_a_vertex_a_pick_finds() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cone", &json!({"radius": 10.0, "height": 20.0, "body_name": "Cone"})).unwrap();
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.fit_view();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let proj = projection(&app, rect);
+        let tip = Vec3::new(0.0, 0.0, 20.0);
+        let hits = pick(&app, &proj, proj.to_screen(tip).unwrap());
+        assert!(hits.iter().any(|h| matches!(h, Hit::Vertex { body, point } if body == "Cone" && point.dist(tip) < 1e-6)), "{hits:?}");
+    }
+
     /// `pick_hits` accelerated by `BodyTree` returns 100% identical face, edge, and vertex hits
     /// (and tie-breaking) to a brute-force linear scan across many bodies, including overlapping
     /// bodies, bodies behind the camera eye, and both perspective and orthographic views.
