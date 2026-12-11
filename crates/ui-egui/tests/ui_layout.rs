@@ -231,9 +231,33 @@ fn placed_sheet_image_interactions(width: u32, height: u32) {
     solidcraft_theme::apply(&h.ctx);
     h.ctx.enable_accesskit();
     let size = egui::vec2(width as f32, height as f32);
+    let image_ready = |page: &Value| {
+        page["pictures"].as_array().is_some_and(|pictures| {
+            pictures.iter().any(|picture| {
+                picture["source"].as_u64() == Some(image)
+                    && picture["shown"] == "pixels"
+                    && picture["tiles"].as_u64().is_some_and(|tiles| tiles > 0)
+                    && picture["stale"] == false
+                    && picture["why"].is_null()
+            })
+        })
+    };
     let mut textures = std::collections::HashMap::new();
     let mut frame = |h: &mut Harness, events, picture: Option<&str>| {
-        let out = crate::raster::paint_at(h, &mut textures, events, size);
+        let mut out = crate::raster::paint_at(h, &mut textures, events, size);
+        // Both evidence states require the placed image's pixels, including after its grid moves.
+        if picture.is_some() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let page = drawing_sheet_page::inspect(&h.app);
+                if image_ready(&page) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the image pixels did not become ready: {page}");
+                std::thread::yield_now();
+                out = crate::raster::paint_at(h, &mut textures, vec![], size);
+            }
+        }
         if let (Some(name), Some(dir)) = (picture, std::env::var_os("SOLIDCRAFT_SHEET_IMAGE_CAPTURE")) {
             let dir = std::path::PathBuf::from(dir);
             std::fs::create_dir_all(&dir).unwrap();
@@ -247,6 +271,7 @@ fn placed_sheet_image_interactions(width: u32, height: u32) {
         if page["working"] == false
             && page["views"][0]["status"] == "drawn"
             && page["views"][0]["out_of_date"] == false
+            && image_ready(&page)
             && rect_of("sheet:paper").is_some()
         {
             break;
