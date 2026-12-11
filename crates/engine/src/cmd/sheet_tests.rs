@@ -649,6 +649,51 @@ fn a_refused_rule_names_the_value_at_fault() {
     assert!(e.contains("the bend radius must be more than 0") && !e.contains("negative"), "{e}");
 }
 
+/// A rule a sheet metal feature uses is not deleted: the feature would quietly take another
+/// rule's thickness. A feature uses the rule it names, or the active rule when it names none.
+/// An 80 x 50 base flange is 80 · 50 · T: 4000 mm³ at 1 mm, 12000 mm³ at 3 mm.
+#[test]
+fn a_rule_a_sheet_feature_uses_is_not_deleted() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thin", "thickness": "1 mm"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "thickness": "3 mm", "active": true}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Spare", "thickness": "2 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "rule": "Thin", "name": "Named"}));
+    assert!(rel(volume(&mut s), 4000.0) < 1e-9, "{}", volume(&mut s));
+    let refused = |s: &mut Session, name: &str| {
+        s.execute("sheet.manage_rules", &json!({"name": name, "delete": true}))
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| panic!("deleting {name} was accepted"))
+    };
+    // The rule a feature names.
+    let e = refused(&mut s, "Thin");
+    assert!(e.contains("`Thin`") && e.contains("Named"), "{e}");
+    assert!(rel(volume(&mut s), 4000.0) < 1e-9, "the part kept its rule: {}", volume(&mut s));
+    // A rule nothing uses is deleted.
+    run(&mut s, "sheet.manage_rules", json!({"name": "Spare", "delete": true}));
+    // The active rule, which a feature that names no rule follows.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [180, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Second", "name": "Following"}));
+    assert!(rel(volume(&mut s), 16000.0) < 1e-9, "{}", volume(&mut s));
+    let e = refused(&mut s, "Thick");
+    assert!(e.contains("`Thick`") && e.contains("Following") && !e.contains("Named"), "{e}");
+    assert!(rel(volume(&mut s), 16000.0) < 1e-9, "{}", volume(&mut s));
+    let listed = run(&mut s, "sheet.rules", json!({}));
+    assert_eq!(listed["active"], "Thick", "{listed}");
+    // Once no feature uses it, the rule is deleted.
+    run(&mut s, "timeline.delete", json!({"feature": "Following"}));
+    run(&mut s, "sheet.manage_rules", json!({"name": "Thick", "delete": true}));
+    let listed = run(&mut s, "sheet.rules", json!({}));
+    let names: Vec<&str> = listed["rules"].as_array().into_iter().flatten().filter_map(|r| r["rule"]["name"].as_str()).collect();
+    assert_eq!(names, ["Thin"], "{listed}");
+}
+
 /// A rule made from the standard library (#18304) takes the gauge's thickness and keeps its own
 /// working radius; its K-factor is the bend model's estimate at that R/T, said so in the reply.
 /// An edge flange's flat is then the closed form: the base and the leg, each short of the outer
