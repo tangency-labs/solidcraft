@@ -9,7 +9,7 @@
 
 use core::cmp::Ordering;
 
-use cad_geom::interval::Ivl;
+use cad_geom::interval::{next_down, next_up, norm3_upper, Ivl};
 
 use super::exact_rat::ExactRat;
 use super::{
@@ -1632,39 +1632,20 @@ fn cell_peel_apart_exact(diff: &ExactCrossDiff, dom_k: usize, peel_orders: [usiz
     saw_strict
 }
 
-/// Rigorous outward interval arithmetic helpers for derivative-hull global univalence proofs.
-fn r_dn(x: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x - 2.0 * f64::EPSILON * x.abs() - f64::MIN_POSITIVE
-    }
-}
-
-fn r_up(x: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x + 2.0 * f64::EPSILON * x.abs() + f64::MIN_POSITIVE
-    }
-}
-
+/// Tuple adapters for the derivative hull's shared outward arithmetic.
 fn ivl_add((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
-    (r_dn(a0 + b0), r_up(a1 + b1))
+    let sum = Ivl::new(a0, a1).add_ulp(Ivl::new(b0, b1));
+    (sum.lo, sum.hi)
 }
 
 fn ivl_sub((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
-    (r_dn(a0 - b1), r_up(a1 - b0))
+    let diff = Ivl::new(a0, a1).sub_ulp(Ivl::new(b0, b1));
+    (diff.lo, diff.hi)
 }
 
 fn ivl_mul((a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> (f64, f64) {
-    if (a0 == 0.0 && a1 == 0.0) || (b0 == 0.0 && b1 == 0.0) {
-        return (0.0, 0.0);
-    }
-    let p = [a0 * b0, a0 * b1, a1 * b0, a1 * b1];
-    let lo = p[0].min(p[1]).min(p[2]).min(p[3]);
-    let hi = p[0].max(p[1]).max(p[2]).max(p[3]);
-    (r_dn(lo) - f64::MIN_POSITIVE, r_up(hi) + f64::MIN_POSITIVE)
+    let prod = Ivl::new(a0, a1).mul_ulp(Ivl::new(b0, b1));
+    (prod.lo, prod.hi)
 }
 
 /// Outward `f64` interval enclosing an `ExactRat` (guaranteed `lo <= exact <= hi`).
@@ -1677,7 +1658,7 @@ fn exact_to_ivl(r: &ExactRat) -> Option<(f64, f64)> {
         return None;
     }
     let pad = 8.0 * f64::EPSILON * f.abs() + f64::MIN_POSITIVE;
-    Some((r_dn(f - pad), r_up(f + pad)))
+    Some((next_down(f - pad), next_up(f + pad)))
 }
 
 /// Outward 3D interval vectors enclosing every positive conical-hull generator of `dS/ds`
@@ -1770,14 +1751,14 @@ fn outward_derivative_hull_exact(cell: &ExactBezCell, dir: usize) -> Option<Vec<
     let mut acc = vec![[(0.0_f64, 0.0_f64); 3]; (out_du + 1).checked_mul(out_dv + 1)?];
     for i in 0..=cell.du {
         for m in 0..=n_du {
-            let fu = *ru.get(i * (n_du + 1) + m)?;
-            let fu_i = (r_dn(fu), r_up(fu));
+            let fu = ru.get(i * (n_du + 1) + m)?.bound;
             for j in 0..=cell.dv {
                 let h = shifted.get(i * (cell.dv + 1) + j)?;
                 for n in 0..=n_dv {
                     let d = dh.get(m * (n_dv + 1) + n)?;
-                    let fv = *rv.get(j * (n_dv + 1) + n)?;
-                    let fac = ivl_mul(fu_i, (r_dn(fv), r_up(fv)));
+                    let fv = rv.get(j * (n_dv + 1) + n)?.bound;
+                    let fac = fu.mul_ulp(fv);
+                    let fac = (fac.lo, fac.hi);
                     let idx = (i + m) * (out_dv + 1) + (j + n);
                     let slot = acc.get_mut(idx)?;
                     for ((s, &dv), &hv) in
@@ -2491,34 +2472,6 @@ fn exact_cell_edge_hom(
     Some(pts)
 }
 
-/// Scale-safe outward upper bound on `||v||_2` (no squaring underflow/overflow, no `libm`).
-fn norm_up_exact(v: [f64; 3]) -> f64 {
-    let ax = v[0].abs();
-    let ay = v[1].abs();
-    let az = v[2].abs();
-    let m = ax.max(ay).max(az);
-    if !m.is_finite() {
-        return f64::INFINITY;
-    }
-    if m == 0.0 {
-        return 0.0;
-    }
-    let sx = ax / m;
-    let sy = ay / m;
-    let sz = az / m;
-    let raw = m * (sx * sx + sy * sy + sz * sz).sqrt();
-    if raw.is_finite() {
-        let up = raw * (1.0 + 16.0 * f64::EPSILON);
-        if up > raw {
-            up
-        } else {
-            raw + f64::MIN_POSITIVE
-        }
-    } else {
-        f64::INFINITY
-    }
-}
-
 /// Outward upper bound on a non-negative `f64` value (safe down to subnormals).
 fn bump_up_f64(x: f64) -> f64 {
     if !x.is_finite() {
@@ -2605,7 +2558,7 @@ fn exact_edge_to_span_curve(edge: &[[ExactRat; 4]]) -> Option<ExactSpanCurve> {
             let err_ex = rf_r.div(&w_f_r)?.sub(&rel_cart_ex)?;
             *pe_slot = err_ex.to_f64_upper_mag()?;
         }
-        max_pole_err = max_pole_err.max(norm_up_exact(pole_err_comp));
+        max_pole_err = max_pole_err.max(norm3_upper(pole_err_comp));
         if pole_rad_l1.cmp_val(&max_rel_rad_l1_ex)? == Ordering::Greater {
             max_rel_rad_l1_ex = pole_rad_l1;
         }
@@ -3416,7 +3369,7 @@ mod tests {
     /// exact L1 radius INSIDE `ExactRat` before upward conversion guarantees `conv_err > 0.0`
     /// (never underflowing `(2^-100) * (2^-1040)` to `0.0`).
     #[test]
-    fn doot_r7h_weight_error_product_underflow_never_reports_zero_conv_err() {
+    fn weight_error_product_underflow_never_reports_zero_conv_err() {
         let half = ExactRat::from_f64(0.5).unwrap();
         let eps_w = ExactRat::from_f64(crate::math::det::powi(2.0, -100)).unwrap();
         let w = half.add(&eps_w).unwrap();

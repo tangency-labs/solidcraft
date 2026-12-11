@@ -1388,7 +1388,7 @@ mod tests {
     /// `q` vs `q'` and `w = 3.0` through `global_surface_intersect` MUST inspect the untouched
     /// homogeneous nets in `ExactRat` and NOT certify exact coincidence!
     #[test]
-    fn doot_r7c_non_injective_hom_roundtrip_distinct_planes_not_coincident() {
+    fn non_injective_hom_roundtrip_distinct_planes_not_coincident() {
         use solidcore::nurbs::b_spline_surface::BSplineSurface;
         use solidcore::nurbs::math::CPoint;
         use solidcore::nurbs::srf_basic::Surface as NurbSurface;
@@ -1557,7 +1557,7 @@ mod tests {
     /// whose endpoints `(0, 0, 0)`, `(2^-42, 0, 0)` and midpoint `(2^-43, 0, 0)` all lie within `2^-42`
     /// while hitting `z = +-3/64` at `u = 1/4, 3/4` MUST NOT be omitted as collapsed!
     #[test]
-    fn doot_r7c_cubic_wave_edge_not_omitted_as_collapsed() {
+    fn cubic_wave_edge_not_omitted_as_collapsed() {
         use solidcore::math::det;
 
         let eps = det::powi(2.0, -42);
@@ -1628,7 +1628,7 @@ mod tests {
     /// Exact topological stitching MUST preserve BOTH long rims intact (never letting
     /// 3D-proximity twin deduplication delete one rim).
     #[test]
-    fn doot_r7d_thin_patch_2_pow_neg_25_keeps_both_long_rims() {
+    fn thin_patch_2_pow_neg_25_keeps_both_long_rims() {
         let w = solidcore::math::det::powi(2.0, -25);
         // z(v) = v^3 in degree-3 Bernstein on [0, 1]: control values [0, 0, 0, 1].
         // y(v) = v in degree-3 Bernstein on [0, 1]: control values [0, 1/3, 2/3, 1].
@@ -1684,7 +1684,7 @@ mod tests {
     /// (closed along u with exact equal one-sided seam edges) MUST cancel the identified
     /// periodic seam in `ExactRat` and emit ONLY the two closed end rims (`v = 0` and `v = 1`).
     #[test]
-    fn doot_r7d_periodic_coincident_tube_cancels_seam() {
+    fn periodic_coincident_tube_cancels_seam() {
         // Exact closed 4-segment piecewise-linear square tube (closed in u: first and last
         // u-rows are identical, 4 spans in u ∈ [0, 1], 1 span in v ∈ [0, 1]).
         let ring = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
@@ -1735,7 +1735,7 @@ mod tests {
     /// other rows `[1, 1]` has projectively identical first and last U edges. Raw weight
     /// comparison MUST NOT veto periodic seam cancellation: must emit ONLY the 2 end rims.
     #[test]
-    fn doot_r7e_weighted_periodic_tube_cancels_seam() {
+    fn weighted_periodic_tube_cancels_seam() {
         let ring = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0], [1.0, 0.0]];
         let mut poles = Vec::with_capacity(10);
         for [x, y] in ring {
@@ -1806,7 +1806,7 @@ mod tests {
     /// orientations of a 1×1 grid (emitting only the 2 end rims), while `Patch::closed()` MUST
     /// return `false` on underflowing unequal weight rows `[2^-600, 2^-600]` vs `[2^-600, 2^-599]`.
     #[test]
-    fn doot_r7f_single_span_nonproportional_periodic_tube_and_subnormal_closed() {
+    fn single_span_nonproportional_periodic_tube_and_subnormal_closed() {
         let xy_rows = [[0.0_f64, 0.0], [1.0, 0.0], [0.0, 1.0], [0.0, 0.0]];
         let z_rows = [
             [0.0_f64, 0.5, 1.0],
@@ -2073,7 +2073,7 @@ mod tests {
     /// (v∈[1,2]), meeting ONLY at `(3, 1)`. Sector-paired stitching MUST emit TWO separate simple
     /// closed `RegionBoundary` loops (neither visiting `(3, 1)` twice), NOT one figure-eight walk!
     #[test]
-    fn doot_r7e_four_valent_pinch_vertex_emits_two_separate_loops() {
+    fn four_valent_pinch_vertex_emits_two_separate_loops() {
         let lift_rows = [
             [0.0, 0.0, 1.0, 0.0, 0.0], // v = 0
             [0.0, 0.0, 0.0, 0.0, 0.0], // v = 1
@@ -2137,7 +2137,7 @@ mod tests {
     /// silently drop the rim: BOTH untranslated and `2^50`-translated squares MUST emit all 4
     /// exact `RegionBoundary` edges through `global_surface_intersect`.
     #[test]
-    fn doot_r7k_translated_2_pow_50_small_square_preserves_rim_through_global_surface_intersect() {
+    fn translated_2_pow_50_small_square_preserves_rim_through_global_surface_intersect() {
         use solidcore::math::det;
         use solidcore::nurbs::b_spline_surface::BSplineSurface;
 

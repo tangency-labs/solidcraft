@@ -28,6 +28,8 @@
 mod exact_rat;
 mod exact_verify;
 
+use cad_geom::interval::{next_down, next_up, norm3_upper, Ivl};
+
 use crate::nurbs::math::NOW;
 use crate::nurbs::srf_basic::Surface as NurbSurface;
 use crate::surface::offset_definition::OffsetDefinition;
@@ -1889,117 +1891,27 @@ fn certify_directed_proximity(
     Some(certified_max)
 }
 
-/// Rigorous outward rounding down for a single IEEE-754 operation.
-fn r_dn(x: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x - 2.0 * f64::EPSILON * x.abs() - f64::MIN_POSITIVE
-    }
+/// The callers accumulate strictly non-negative error bounds. Reject non-finite or
+/// invalid inputs before applying the shared outward interval operations.
+fn add_bound(x: f64, y: f64) -> Option<f64> {
+    nonnegative_bound(x, y, Ivl::add_ulp)
 }
 
-/// Rigorous outward rounding up for a single IEEE-754 operation.
-fn r_up(x: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x + 2.0 * f64::EPSILON * x.abs() + f64::MIN_POSITIVE
-    }
+fn div_bound(x: f64, y: f64) -> Option<f64> {
+    nonnegative_bound(x, y, Ivl::div_ulp)
 }
 
-/// Exact IEEE-754 next representable `f64` upward for finite `x >= 0.0` (MSRV 1.85 compatible).
-fn next_up_nonneg(x: f64) -> f64 {
-    if x == 0.0 {
-        f64::from_bits(1)
-    } else {
-        f64::from_bits(x.to_bits() + 1)
-    }
+fn finite_norm3_upper(v: [f64; 3]) -> Option<f64> {
+    let hi = norm3_upper(v);
+    hi.is_finite().then_some(hi)
 }
 
-/// Exact outward-rounded non-negative sum `>= x + y` (`x >= 0, y >= 0`), never underflowing.
-fn r_up_add_nonneg(x: f64, y: f64) -> Option<f64> {
+fn nonnegative_bound(x: f64, y: f64, op: fn(Ivl, Ivl) -> Ivl) -> Option<f64> {
     if !(x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0) {
         return None;
     }
-    if x == 0.0 {
-        return Some(y);
-    }
-    if y == 0.0 {
-        return Some(x);
-    }
-    let s = x + y;
-    if !s.is_finite() {
-        return None;
-    }
-    let hi = next_up_nonneg(s);
+    let hi = op(Ivl::from(x), Ivl::from(y)).hi;
     hi.is_finite().then_some(hi)
-}
-
-/// Exact outward-rounded non-negative product `>= x * y` (`x >= 0, y >= 0`), never underflowing
-/// a strictly positive product to `0.0`.
-fn r_up_mul_nonneg(x: f64, y: f64) -> Option<f64> {
-    if !(x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0) {
-        return None;
-    }
-    if x == 0.0 || y == 0.0 {
-        return Some(0.0);
-    }
-    let p = x * y;
-    if !p.is_finite() {
-        return None;
-    }
-    let hi = next_up_nonneg(p);
-    hi.is_finite().then_some(hi)
-}
-
-/// Exact outward-rounded non-negative quotient `>= num / den` (`num >= 0, den > 0`), never
-/// underflowing a strictly positive quotient to `0.0`.
-fn r_up_div_nonneg(num: f64, den: f64) -> Option<f64> {
-    if !(num.is_finite() && den.is_finite() && num >= 0.0 && den > 0.0) {
-        return None;
-    }
-    if num == 0.0 {
-        return Some(0.0);
-    }
-    let q = num / den;
-    if !q.is_finite() {
-        return None;
-    }
-    let hi = next_up_nonneg(q);
-    hi.is_finite().then_some(hi)
-}
-
-/// Exact outward-rounded non-negative square root `>= sqrt(x)` (`x >= 0`).
-fn r_up_sqrt_nonneg(x: f64) -> Option<f64> {
-    if !(x.is_finite() && x >= 0.0) {
-        return None;
-    }
-    if x == 0.0 {
-        return Some(0.0);
-    }
-    let hi = next_up_nonneg(x.sqrt());
-    hi.is_finite().then_some(hi)
-}
-
-/// Overflow- and underflow-free outward-rounded Euclidean norm `>= sqrt(a^2 + b^2 + c^2)` for
-/// `a, b, c >= 0` (scales by `max(a, b, c)` so tiny vectors like `2^-600` never square to `0.0`).
-fn norm3_upper(a: f64, b: f64, c: f64) -> Option<f64> {
-    if !(a.is_finite() && b.is_finite() && c.is_finite() && a >= 0.0 && b >= 0.0 && c >= 0.0) {
-        return None;
-    }
-    let m = a.max(b).max(c);
-    if m == 0.0 {
-        return Some(0.0);
-    }
-    let ra = r_up_div_nonneg(a, m)?;
-    let rb = r_up_div_nonneg(b, m)?;
-    let rc = r_up_div_nonneg(c, m)?;
-    let s = r_up_add_nonneg(
-        r_up_add_nonneg(r_up_mul_nonneg(ra, ra)?, r_up_mul_nonneg(rb, rb)?)?,
-        r_up_mul_nonneg(rc, rc)?,
-    )?;
-    let rn = r_up_sqrt_nonneg(s)?;
-    r_up_mul_nonneg(m, rn)
 }
 
 /// Exact outward-rounded Bernstein convex-hull upper bound on
@@ -2063,15 +1975,15 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
                 let div_err_a = if av == 0.0 || wa0 == 1.0 {
                     0.0
                 } else {
-                    next_up_nonneg(pa.abs()) - pa.abs()
+                    next_up(pa.abs()) - pa.abs()
                 };
                 let div_err_b = if bv == 0.0 || wb0 == 1.0 {
                     0.0
                 } else {
-                    next_up_nonneg(pb.abs()) - pb.abs()
+                    next_up(pb.abs()) - pb.abs()
                 };
-                let err_pa = r_up_add_nonneg(r_up_div_nonneg(ra.err_xyz, wa0)?, div_err_a)?;
-                let err_pb = r_up_add_nonneg(r_up_div_nonneg(rb.err_xyz, wb0)?, div_err_b)?;
+                let err_pa = add_bound(div_bound(ra.err_xyz, wa0)?, div_err_a)?;
+                let err_pb = add_bound(div_bound(rb.err_xyz, wb0)?, div_err_b)?;
                 let diff_raw = (pa - pb).abs();
                 if !diff_raw.is_finite() {
                     return None;
@@ -2079,14 +1991,11 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
                 let sub_err = if pa == pb {
                     0.0
                 } else {
-                    next_up_nonneg(diff_raw) - diff_raw
+                    next_up(diff_raw) - diff_raw
                 };
-                *slot = r_up_add_nonneg(
-                    r_up_add_nonneg(diff_raw, sub_err)?,
-                    r_up_add_nonneg(err_pa, err_pb)?,
-                )?;
+                *slot = add_bound(add_bound(diff_raw, sub_err)?, add_bound(err_pa, err_pb)?)?;
             }
-            let d = norm3_upper(comps[0], comps[1], comps[2])?;
+            let d = finite_norm3_upper(comps)?;
             max_d = max_d.max(d);
         }
         return max_d.is_finite().then_some(max_d);
@@ -2101,12 +2010,12 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
     {
         return None;
     }
-    let min_wa_lo = r_dn(min_wa - ra.err_w);
-    let min_wb_lo = r_dn(min_wb - rb.err_w);
+    let min_wa_lo = next_down(min_wa - ra.err_w);
+    let min_wb_lo = next_down(min_wb - rb.err_w);
     if !(min_wa_lo > 0.0 && min_wb_lo > 0.0) {
         return None;
     }
-    let denom_lo = r_dn(min_wa_lo * min_wb_lo);
+    let denom_lo = next_down(min_wa_lo * min_wb_lo);
     if !(denom_lo.is_finite() && denom_lo > 0.0) {
         return None;
     }
@@ -2131,9 +2040,9 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
             {
                 let ow = ok * w;
                 let s = hk - ow;
-                let e_shift = r_up(
-                    r_up(cell.err_xyz + r_up(ok.abs() * cell.err_w))
-                        + r_up(4.0 * f64::EPSILON * (hk.abs() + ow.abs()) + f64::MIN_POSITIVE),
+                let e_shift = next_up(
+                    next_up(cell.err_xyz + next_up(ok.abs() * cell.err_w))
+                        + next_up(4.0 * f64::EPSILON * (hk.abs() + ow.abs()) + f64::MIN_POSITIVE),
                 );
                 if !(s.is_finite() && e_shift.is_finite()) {
                     return None;
@@ -2177,8 +2086,11 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
                     let hb = *xb.get(idx_b)?;
                     let ehb = *eb.get(idx_b)?;
                     let fac_v = *rv.get(j * (rb.dv + 1) + n)?;
-                    let fac = fac_u * fac_v;
-                    let fac_hi = r_up_mul_nonneg(next_up_nonneg(fac_u), next_up_nonneg(fac_v))?;
+                    let fac = fac_u.nearest * fac_v.nearest;
+                    let fac_hi = fac_u.bound.mul_ulp(fac_v.bound).hi;
+                    if !fac_hi.is_finite() {
+                        return None;
+                    }
                     let out_idx = out_i * (dv + 1) + (j + n);
                     for (((c_vec, e_vec), (&hak, &ehak)), (&hbk, &ehbk)) in comp
                         .iter_mut()
@@ -2191,33 +2103,35 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
                         let diff = p1 - p2;
                         let term = fac * diff;
                         // Propagate input errors `|a| e_b + |b| e_a + e_a e_b` + local roundoff.
-                        let e_p1 = r_up(
-                            r_up(hak.abs() * rb.err_w)
-                                + r_up(hb[3].abs() * ehak)
-                                + r_up(ehak * rb.err_w)
-                                + r_up(2.0 * f64::EPSILON * p1.abs() + f64::MIN_POSITIVE),
+                        let e_p1 = next_up(
+                            next_up(
+                                next_up(
+                                    next_up(hak.abs() * rb.err_w) + next_up(hb[3].abs() * ehak),
+                                ) + next_up(ehak * rb.err_w),
+                            ) + next_up(2.0 * f64::EPSILON * p1.abs() + f64::MIN_POSITIVE),
                         );
-                        let e_p2 = r_up(
-                            r_up(hbk.abs() * ra.err_w)
-                                + r_up(ha[3].abs() * ehbk)
-                                + r_up(ehbk * ra.err_w)
-                                + r_up(2.0 * f64::EPSILON * p2.abs() + f64::MIN_POSITIVE),
+                        let e_p2 = next_up(
+                            next_up(
+                                next_up(
+                                    next_up(hbk.abs() * ra.err_w) + next_up(ha[3].abs() * ehbk),
+                                ) + next_up(ehbk * ra.err_w),
+                            ) + next_up(2.0 * f64::EPSILON * p2.abs() + f64::MIN_POSITIVE),
                         );
-                        let e_diff = r_up(
-                            r_up(e_p1 + e_p2)
-                                + r_up(2.0 * f64::EPSILON * diff.abs() + f64::MIN_POSITIVE),
+                        let e_diff = next_up(
+                            next_up(e_p1 + e_p2)
+                                + next_up(2.0 * f64::EPSILON * diff.abs() + f64::MIN_POSITIVE),
                         );
-                        let e_term = r_up(
-                            r_up(fac_hi * e_diff)
-                                + r_up(6.0 * f64::EPSILON * term.abs() + f64::MIN_POSITIVE),
+                        let e_term = next_up(
+                            next_up(fac_hi * e_diff)
+                                + next_up(6.0 * f64::EPSILON * term.abs() + f64::MIN_POSITIVE),
                         );
                         let slot = c_vec.get_mut(out_idx)?;
                         let next = *slot + term;
                         *slot = next;
                         let eslot = e_vec.get_mut(out_idx)?;
-                        *eslot = r_up(
-                            r_up(*eslot + e_term)
-                                + r_up(2.0 * f64::EPSILON * next.abs() + f64::MIN_POSITIVE),
+                        *eslot = next_up(
+                            next_up(*eslot + e_term)
+                                + next_up(2.0 * f64::EPSILON * next.abs() + f64::MIN_POSITIVE),
                         );
                     }
                 }
@@ -2231,12 +2145,12 @@ fn bezier_distance_upper_bound(ra: &BezCell, rb: &BezCell) -> Option<f64> {
         for (slot, (c_vec, e_vec)) in hi.iter_mut().zip(comp.iter().zip(comp_err.iter())) {
             let v = c_vec.get(idx).copied()?;
             let ev = e_vec.get(idx).copied()?;
-            *slot = r_up_add_nonneg(v.abs(), ev)?;
+            *slot = add_bound(v.abs(), ev)?;
         }
-        let d = norm3_upper(hi[0], hi[1], hi[2])?;
+        let d = finite_norm3_upper(hi)?;
         max_num = max_num.max(d);
     }
-    r_up_div_nonneg(max_num, denom_lo)
+    div_bound(max_num, denom_lo)
 }
 
 /// Reorients a Bézier cell's control net `(swap_uv, flip_u, flip_v)` with zero arithmetic.
@@ -2415,9 +2329,15 @@ pub fn exact_bezier_identical(a: &BezCell, b: &BezCell) -> bool {
     exact_bezier_identical_exact(a, b)
 }
 
-/// Exact table of Bernstein product ratios `C(p1, i) * C(p2, m) / C(p1 + p2, i + m)` in `(0, 1]`,
-/// computed via exact `u128` Pascal rows (overflow-free up to `p1 + p2 <= 62`).
-fn bern_product_ratios(p1: usize, p2: usize) -> Option<Vec<f64>> {
+/// A Bernstein product ratio, with a nearest estimate and an outward enclosure.
+#[derive(Clone, Copy)]
+struct BernRatio {
+    nearest: f64,
+    bound: Ivl,
+}
+
+/// Bernstein product ratios with integer casts and division each enclosed.
+fn bern_product_ratios(p1: usize, p2: usize) -> Option<Vec<BernRatio>> {
     let total = p1.checked_add(p2)?;
     if total > 2 * MAX_PATCH_DEGREE {
         return None;
@@ -2434,7 +2354,21 @@ fn bern_product_ratios(p1: usize, p2: usize) -> Option<Vec<f64>> {
             let ct = *rt.get(i + m)?;
             let num = c1.checked_mul(c2)?;
             #[allow(clippy::cast_precision_loss)]
-            out.push((num as f64) / (ct as f64));
+            let to_f64 = |n: u128| {
+                let f = n as f64;
+                let bound = if n <= 1 << 53 {
+                    Ivl::from(f)
+                } else {
+                    Ivl::outward_ulp(f, f)
+                };
+                (f, bound)
+            };
+            let (numerator, num_bound) = to_f64(num);
+            let (denominator, den_bound) = to_f64(ct);
+            out.push(BernRatio {
+                nearest: numerator / denominator,
+                bound: num_bound.div_ulp(den_bound),
+            });
         }
     }
     Some(out)
@@ -2536,12 +2470,12 @@ fn derivative_hull_vectors(cell: &BezCell, dir: usize) -> Option<Vec<[f64; 3]>> 
     let mut acc = vec![[0.0_f64; 3]; (out_du + 1).checked_mul(out_dv + 1)?];
     for i in 0..=cell.du {
         for m in 0..=n_du {
-            let fac_u = *ru.get(i * (n_du + 1) + m)?;
+            let fac_u = ru.get(i * (n_du + 1) + m)?.nearest;
             for j in 0..=cell.dv {
                 let h = *shifted.get(i * (cell.dv + 1) + j)?;
                 for n in 0..=n_dv {
                     let d = *dh.get(m * (n_dv + 1) + n)?;
-                    let fac = fac_u * *rv.get(j * (n_dv + 1) + n)?;
+                    let fac = fac_u * rv.get(j * (n_dv + 1) + n)?.nearest;
                     let idx = (i + m) * (out_dv + 1) + (j + n);
                     if let Some(slot) = acc.get_mut(idx) {
                         slot[0] += fac * (h[3] * d[0] - d[3] * h[0]);
@@ -3256,8 +3190,8 @@ fn restrict_cell_mode(
         }
         let raw = (c - a) / span;
         let adj = match mode.cmp(&0) {
-            std::cmp::Ordering::Greater => r_dn(r_dn(c - a) / r_up(span)),
-            std::cmp::Ordering::Less => r_up(r_up(c - a) / r_dn(span)),
+            std::cmp::Ordering::Greater => next_down(next_down(c - a) / next_up(span)),
+            std::cmp::Ordering::Less => next_up(next_up(c - a) / next_down(span)),
             std::cmp::Ordering::Equal => raw,
         };
         clamp_bounds(adj, 0.0, 1.0)
@@ -3268,8 +3202,8 @@ fn restrict_cell_mode(
         }
         let raw = (c - a) / span;
         let adj = match mode.cmp(&0) {
-            std::cmp::Ordering::Greater => r_up(r_up(c - a) / r_dn(span)),
-            std::cmp::Ordering::Less => r_dn(r_dn(c - a) / r_up(span)),
+            std::cmp::Ordering::Greater => next_up(next_up(c - a) / next_down(span)),
+            std::cmp::Ordering::Less => next_down(next_down(c - a) / next_up(span)),
             std::cmp::Ordering::Equal => raw,
         };
         clamp_bounds(adj, 0.0, 1.0)
@@ -3355,9 +3289,9 @@ fn split_cell_dir(cell: &BezCell, dir: usize, x: f64) -> Option<(BezCell, BezCel
     let mut err_xyz = cell.err_xyz;
     let mut err_w = cell.err_w;
     for _ in 0..n {
-        err_xyz = r_up(err_xyz + r_up(8.0 * f64::EPSILON * max_xyz + f64::MIN_POSITIVE));
+        err_xyz = next_up(err_xyz + next_up(8.0 * f64::EPSILON * max_xyz + f64::MIN_POSITIVE));
         if !unit_w {
-            err_w = r_up(err_w + r_up(8.0 * f64::EPSILON * max_w + f64::MIN_POSITIVE));
+            err_w = next_up(err_w + next_up(8.0 * f64::EPSILON * max_w + f64::MIN_POSITIVE));
         }
     }
     for j in 0..=m {
@@ -3546,13 +3480,15 @@ impl AxisExtraction {
                 } else {
                     (1.0 - alpha) * a[3] + alpha * b[3]
                 };
-                let ex = r_up(ea_x.max(eb_x) + r_up(12.0 * f64::EPSILON * mag + f64::MIN_POSITIVE));
+                let ex = next_up(
+                    ea_x.max(eb_x) + next_up(12.0 * f64::EPSILON * mag + f64::MIN_POSITIVE),
+                );
                 let ew = if unit {
                     0.0
                 } else {
-                    r_up(
+                    next_up(
                         ea_w.max(eb_w)
-                            + r_up(
+                            + next_up(
                                 12.0 * f64::EPSILON * (a[3].abs() + b[3].abs()) + f64::MIN_POSITIVE,
                             ),
                     )
@@ -4321,12 +4257,29 @@ mod tests {
         }
     }
 
-    /// Doot Round 7b P0 #1: floating-point bounds must NEVER certify exact zero!
+    #[test]
+    fn bernstein_ratios_enclose_exact_high_degree_coefficients() {
+        let rows = pascal_u128(62).unwrap();
+        let ratios = bern_product_ratios(31, 31).unwrap();
+        for i in 0..=31 {
+            for j in 0..=31 {
+                let num = ExactRat::from_u128(rows[31][i] * rows[31][j]);
+                let den = ExactRat::from_u128(rows[62][i + j]);
+                let enclosure = ratios[i * 32 + j].bound;
+                let lo = ExactRat::from_f64(enclosure.lo).unwrap().mul(&den).unwrap();
+                let hi = ExactRat::from_f64(enclosure.hi).unwrap().mul(&den).unwrap();
+                assert!(num.sub(&lo).unwrap().signum() >= 0);
+                assert!(hi.sub(&num).unwrap().signum() >= 0);
+            }
+        }
+    }
+
+    /// A small floating-point bound does not certify exact coincidence.
     /// - Fast path: `A_ij = (1000 + i, j, 0)` vs `B = A + (2^-38, 0, 0)` -> REJECTED.
     /// - General path: `A = (16384 + 3u, 3v, 0)` deg (1,1) vs `B = A + (2^-30, 0, 0)` deg (3,3) -> REJECTED.
     /// - Extreme gauges: identical bilinear patches with weights `2^600` and `2^-600` -> CERTIFIED!
     #[test]
-    fn doot_r7b_p0_tier1_exact_identity_and_extreme_gauges() {
+    fn p0_tier1_exact_identity_and_extreme_gauges() {
         let k1 = vec![0.0, 0.0, 1.0, 1.0];
         let shift_38 = det::powi(2.0, -38);
         let pts_a1 = vec![
@@ -4391,7 +4344,7 @@ mod tests {
     ///   peeling with `z = (u - 1)(u - 1 - 2^-39)` on `[1, 1.5]` (crossing at `u_B = 1 + 2^-39`)
     ///   MUST NOT certify exact identity or global projection.
     #[test]
-    fn doot_r7b_p0_peel_and_overhang_crossings_are_never_lost() {
+    fn p0_peel_and_overhang_crossings_are_never_lost() {
         // 1. C^2 peel counterexample.
         let uk = vec![-1.0, -1.0, -1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         let vk = vec![0.0, 0.0, 1.0, 1.0];
@@ -4566,7 +4519,7 @@ mod tests {
     /// Doot Round 7b P0 #3: a positive-width sliver `[1, 1 + 2^-48]` whose outer edge sits `0.5`
     /// away from `B` MUST NOT be omitted by `restrict_to_domain` / Tier 2 proximity.
     #[test]
-    fn doot_r7b_p0_narrow_sliver_2_pow_neg_48_is_never_omitted() {
+    fn p0_narrow_sliver_2_pow_neg_48_is_never_omitted() {
         let delta = det::powi(2.0, -48);
         let uk_a = vec![0.0, 0.0, 1.0, 1.0 + 2.0 * delta, 1.0 + 2.0 * delta];
         let vk = vec![0.0, 0.0, 1.0, 1.0];
@@ -4623,7 +4576,7 @@ mod tests {
     /// Doot Round 7c numerical fix: `bezier_distance_upper_bound` and `certify_nurbs_within_tolerance`
     /// must NOT underflow squared differences to `0.0` at `s = 2^-600` (`tol = s / 2`).
     #[test]
-    fn doot_r7c_bezier_distance_upper_bound_no_underflow_at_two_to_minus_600() {
+    fn bezier_distance_upper_bound_no_underflow_at_two_to_minus_600() {
         let s = det::powi(2.0, -600);
         let tol = 0.5 * s;
         let k1 = vec![0.0, 0.0, 1.0, 1.0];
@@ -4722,7 +4675,7 @@ mod tests {
     /// jump knot `[0, 0, 1/2, 1/2, 1, 1]` and discontinuous x-values `[0, 1, 10, 11]` MUST
     /// be refused (`None`), never canceling the interface between `x = 1` and `x = 10`.
     #[test]
-    fn doot_r7d_discontinuous_full_multiplicity_knot_refused() {
+    fn discontinuous_full_multiplicity_knot_refused() {
         let poles = vec![
             [0.0, 0.0, 0.0],
             [0.0, 1.0, 0.0],
@@ -4806,7 +4759,7 @@ mod tests {
     /// prefilter `fp_map_definitely_not_identical`; `ExactRat` must certify the exact
     /// `[0, 2^-48]` strip!
     #[test]
-    fn doot_r7d_narrow_2_pow_neg_48_knot_not_erased_by_fp_prefilter() {
+    fn narrow_2_pow_neg_48_knot_not_erased_by_fp_prefilter() {
         let w = det::powi(2.0, -48);
         let a = make_nurb(
             1,

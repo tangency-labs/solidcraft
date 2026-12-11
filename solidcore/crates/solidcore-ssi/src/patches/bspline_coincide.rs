@@ -7,6 +7,8 @@
 
 use std::collections::{HashMap, HashSet};
 
+use cad_geom::interval::{norm3_upper, Ivl};
+use solidcore::geom::expansion::two_sum;
 use solidcore::surface::bspline_coincide::{
     certify_bspline_coincidence_exact, BezCell, CertifiedCoincidence, ExactBoundarySegment,
     ExactSpanCurve, SurfaceNet,
@@ -595,57 +597,24 @@ fn piece_to_bez(p: &Piece) -> BezCell {
     }
 }
 
-/// Error-free transformation `a + b = s + e` (`s = fl(a + b)`, `e = exact rounding remainder`).
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let z = s - a;
-    (s, (a - (s - z)) + (b - z))
-}
-
-/// Scale-safe outward upper bound on `||v||_2` that never underflows to `0.0` for tiny
-/// non-zero vectors (e.g. `2^-600`) and never overflows for huge vectors (e.g. `2^600`),
-/// without calling `f64::hypot` or platform `libm`.
+/// The shared norm encloses the supplied vector. Keep the rim's relative
+/// allowance for the rounded differences and projections that formed it.
 fn norm_up(v: V3) -> f64 {
-    let ax = v[0].abs();
-    let ay = v[1].abs();
-    let az = v[2].abs();
-    let m = ax.max(ay).max(az);
-    if !m.is_finite() {
-        return f64::INFINITY;
-    }
-    if m == 0.0 {
-        return 0.0;
-    }
-    let sx = ax / m;
-    let sy = ay / m;
-    let sz = az / m;
-    let raw = m * (sx * sx + sy * sy + sz * sz).sqrt();
-    if raw.is_finite() {
-        let up = raw * (1.0 + 16.0 * f64::EPSILON);
-        if up > raw {
-            up
-        } else {
-            raw + f64::MIN_POSITIVE
-        }
-    } else {
-        f64::INFINITY
-    }
+    let upper = norm3_upper(v);
+    Ivl::from(upper)
+        .add_ulp(Ivl::from(16.0 * f64::EPSILON * upper))
+        .hi
 }
 
 /// Outward-rounded upper bound for non-negative values in the Bézier sag prover (scale-safe
 /// across normal and subnormal magnitudes without inflating tiny tolerances).
 fn sag_up(x: f64) -> f64 {
-    if !x.is_finite() {
-        f64::INFINITY
-    } else if x == 0.0 {
+    if x == 0.0 {
         0.0
     } else {
-        let up = x + 8.0 * f64::EPSILON * x.abs();
-        if up > x {
-            up
-        } else {
-            x + f64::MIN_POSITIVE
-        }
+        Ivl::from(x)
+            .add_ulp(Ivl::from(8.0 * f64::EPSILON * x.abs()))
+            .hi
     }
 }
 
@@ -1025,7 +994,7 @@ mod tests {
     /// Calling `sample_exact_segment` and `bspline_coincide::check` DIRECTLY MUST refuse (`None`)
     /// rather than emitting `z = 0` everywhere from collapsed `f64` UV samples.
     #[test]
-    fn doot_r7d_narrow_ulp_uv_span_sampler_refuses_not_z_zero() {
+    fn narrow_ulp_uv_span_sampler_refuses_not_z_zero() {
         let u0 = 1.0_f64;
         let u1 = 1.0_f64 + f64::EPSILON;
         let patch = Patch {
@@ -1098,7 +1067,7 @@ mod tests {
     /// adaptive subdivision emits `s = 1/6` and `s = 5/24` which BOTH round to `1 + 2^-52`
     /// while disagreeing in z by ~0.146. `sample_exact_segment` and `check` MUST refuse!
     #[test]
-    fn doot_r7e_translated_2_pow_40_adaptive_duplicate_uv_refused() {
+    fn translated_2_pow_40_adaptive_duplicate_uv_refused() {
         let base = solidcore::math::det::powi(2.0, 40);
         let u0 = 1.0_f64;
         let u1 = 1.0_f64 + 4.0 * f64::EPSILON;
@@ -1174,7 +1143,7 @@ mod tests {
     /// `z(0) = z(1/16) = z(1/8) = 0`. Certified Bézier convex-hull sampling MUST resolve the
     /// lobe so EVERY point on `u ∈ [0, 1/8]` lies within `max_sag = 1/8` of the emitted polyline!
     #[test]
-    fn doot_r7f_cubic_lobe_certified_bezier_sag_never_misses_peak() {
+    fn cubic_lobe_certified_bezier_sag_never_misses_peak() {
         let xs = [0.0_f64, 0.25, 0.5, 0.75];
         let zs = [0.0_f64, 64.0, -1408.0, 20160.0];
         let mut poles = Vec::with_capacity(8);
@@ -1255,7 +1224,7 @@ mod tests {
     /// `(1, 1)` twice. `bspline_coincide::check` MUST validate cycle vertex simplicity and refuse
     /// (`None`) rather than emitting a non-simple figure-eight loop!
     #[test]
-    fn doot_r7f_pinched_annulus_non_simple_cycle_refused() {
+    fn pinched_annulus_non_simple_cycle_refused() {
         let coords = [0.0_f64, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0];
         let mut poles_a = Vec::with_capacity(49);
         let mut poles_b = Vec::with_capacity(49);
@@ -1308,7 +1277,7 @@ mod tests {
     /// validating emitted UV points independently on the untouched `ExactRat` nets — MUST preserve
     /// the true rim at `x = 1/64` (never underflowing `X = 2^-1076 -> 0`!).
     #[test]
-    fn doot_r7g_subnormal_weight_2_pow_neg1070_preserves_true_rim() {
+    fn subnormal_weight_2_pow_neg1070_preserves_true_rim() {
         let w = f64::from_bits(1u64 << 4); // 2^-1070 (subnormal)
         let patch = Patch {
             u_degree: 1,
@@ -1362,7 +1331,7 @@ mod tests {
     /// `max_step = max_sag = 2^-602`. Scale-safe `norm_up` MUST NOT underflow `d^2 = 2^-1200`
     /// to `0.0`: every emitted chord must be subdivided so `norm_up(p_{i+1} - p_i) <= 2^-602`.
     #[test]
-    fn doot_r7g_underflowing_chord_2_pow_neg600_respects_max_step() {
+    fn underflowing_chord_2_pow_neg600_respects_max_step() {
         let d = solidcore::math::det::powi(2.0, -600);
         let max_step = solidcore::math::det::powi(2.0, -602);
         let patch = Patch {
@@ -1413,7 +1382,7 @@ mod tests {
     /// re-certification MUST either subdivide or refuse (`None`) — never emit a chord exceeding
     /// `max_step`!
     #[test]
-    fn doot_r7h_span_join_replaced_endpoint_never_exceeds_max_step() {
+    fn span_join_replaced_endpoint_never_exceeds_max_step() {
         let t = solidcore::math::det::powi(2.0, 50);
         let l = solidcore::math::det::powi(2.0, 40);
         let j = 1.0 / 16.0;
@@ -1466,7 +1435,7 @@ mod tests {
     /// `s = 1` MUST preserve the exact representable corner UV `(δ, 0)` (never cancelling
     /// `-1 + (δ - (-1))` to `0.0` and distorting the right edge into a diagonal in UV space!).
     #[test]
-    fn doot_r7i_exact_uv_endpoint_preserved_at_small_delta() {
+    fn exact_uv_endpoint_preserved_at_small_delta() {
         let delta = solidcore::math::det::powi(2.0, -60);
         let patch = Patch {
             u_degree: 1,
