@@ -733,13 +733,27 @@ pub(crate) fn evaluate(
         // build leaves on the feature (`body_names`, one per body it made, in order) then
         // read back side by side on the next build.
         let names = [named(0, format!("{} (pos)", mb.name)), named(1, format!("{} (neg)", mb.name))];
+        // A body moved into its component the older way is shown through an offset saved under
+        // its name, which the sides don't have: they take it into their geometry, as Split
+        // Body's pieces do.
+        let offset = doc.model_body_offset(&mb).filter(|m| !crate::is_identity(m)).copied();
+        let placed = |side: Traced| -> Result<Traced> {
+            Ok(match offset {
+                Some(m) => Traced::step(kernel::transform_matrix(&side.body, m)?, &[&side]),
+                None => side,
+            })
+        };
+        let sides = [placed(pos.drafted)?.with_pieces(pos_pieces), placed(neg.drafted)?.with_pieces(neg_pieces)];
         // In the body's place in the list, so the Browser keeps its order.
         st.bodies.remove(i);
-        for (k, (want, made)) in names.into_iter().zip([pos.drafted.with_pieces(pos_pieces), neg.drafted.with_pieces(neg_pieces)]).enumerate() {
+        for (k, (want, made)) in names.into_iter().zip(sides).enumerate() {
             let mut side = ModelBody::traced_new(free_name(st, want), made, f.id);
             side.component = mb.component;
             side.transferred = true;
-            side.source_transform = mb.source_transform.clone();
+            side.source_transform = match offset {
+                Some(m) => crate::mat_mul(&m, &mb.source_transform).into(),
+                None => mb.source_transform.clone(),
+            };
             st.bodies.insert((i + k).min(st.bodies.len()), side);
         }
         return Ok(());

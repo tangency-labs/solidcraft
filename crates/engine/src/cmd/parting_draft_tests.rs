@@ -883,3 +883,22 @@ fn an_angle_edit_keeps_the_recorded_normal() {
     run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.parting_draft", "params": {"plane": "XY", "angle": 5, "split": true}}));
     assert_eq!(normal(&s), recorded, "an angle edit keeps the recorded normal");
 }
+
+/// A body moved into its component the older way is shown through an offset saved under its
+/// name. Split body's two sides don't have that offset, so they take it into their geometry, as
+/// Split Body's pieces do: with the block shown 7 mm along y, both sides sit where it was shown.
+#[test]
+fn split_sides_keep_a_saved_body_offset() {
+    let mut s = block(-10.0, 10.0);
+    let mut offset = solidcraft_doc::IDENTITY;
+    offset[3][1] = 7.0;
+    std::sync::Arc::make_mut(&mut s.doc).body_offsets.insert("Part".into(), offset);
+    s.model.evaluate(&s.doc);
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "split": true}));
+    let state = s.model.state();
+    for name in ["Part (pos)", "Part (neg)"] {
+        let b = state.body(name).unwrap_or_else(|| panic!("{name}")).body.exact_bounds().unwrap();
+        let middle = 0.5 * (b.min.y + b.max.y);
+        assert!((middle - 7.0).abs() < 1e-6, "{name}: {b:?}");
+    }
+}
