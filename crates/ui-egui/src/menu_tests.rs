@@ -313,6 +313,33 @@ fn a_selected_face_keeps_the_body_menu_beside_a_sketch_curve() {
     assert!(!items.iter().any(|i| i.label == "Redefine Sketch Plane"), "the face menu, not the sketch menu");
 }
 
+/// With faces or edges of two bodies selected, Properties and Save As Mesh take both bodies, as
+/// Show/Hide and Opacity do.
+#[test]
+fn face_and_edge_menus_take_every_selected_body_for_properties_and_mesh() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    for (name, x) in [("One", 0), ("Two", 20)] {
+        app.run("solid.box", json!({"body_name":name,"length":10,"width":10,"height":10,"corner":[x,0,0],"operation":"new"})).unwrap();
+    }
+    let faces = json!([
+        {"type": "face", "body": "One", "index": 0, "point": [0, 0, 0]},
+        {"type": "face", "body": "Two", "index": 0, "point": [20, 0, 0]},
+    ]);
+    let edges = json!([
+        {"type": "edge", "body": "One", "point": [5, 0, 10]},
+        {"type": "edge", "body": "Two", "point": [25, 0, 10]},
+    ]);
+    let mut seen = Vec::new();
+    for (items, labels) in [(faces, &["Properties", "Save As Mesh"][..]), (edges, &["Save As Mesh"][..])] {
+        app.run("select.set", json!({ "items": items })).unwrap();
+        let menu = context_menu::items(&app, &Target::Viewport);
+        for label in labels {
+            seen.push(find(&menu, label).params.unwrap()["bodies"].clone());
+        }
+    }
+    assert_eq!(seen, vec![json!(["One", "Two"]); 3]);
+}
+
 /// A right-click on a face or edge that is part of a multi-selection keeps the whole selection:
 /// the pick keeps a point of its own, so the face is compared by body and index (#3733).
 #[test]
