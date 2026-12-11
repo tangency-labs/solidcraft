@@ -1150,6 +1150,57 @@ fn finish_leaves(h: &mut Harness, placing: fn(&crate::SolveApp) -> bool) {
     assert!(!placing(&h.app), "Finish leaves the tool");
 }
 
+/// Whether a tool's options show in a tool card of their own (`dialog:card`), as Detail View's do,
+/// and not in the drawing's docked panel (@Nathan-Dane on #25431).
+fn in_a_card(h: &Harness) -> bool {
+    crate::scenario::rect_of("dialog:card").is_some() && !crate::drawing_workspace::inspector_visible(&h.app)
+}
+
+/// The placing tools this branch adds (Center Mark, Insert Image, Balloon, Revision Tag) and a placed
+/// balloon's and revision tag's options open as tool cards. Each placing card ends with Finish (D08),
+/// which puts the tool away; an editor's Cancel closes it.
+#[test]
+fn the_new_drawing_tools_open_as_tool_cards() {
+    let (mut h, [_, newest]) = revised_sheet();
+    h.step(&json!({"make_image": "pic.png"})).unwrap();
+    let placing: [(&str, fn(&crate::SolveApp) -> bool); 4] = [
+        ("drawing.centre_mark", crate::drawing_workspace::placing_centre_mark),
+        ("drawing.image", crate::drawing_workspace::placing_image),
+        ("drawing.balloon", crate::drawing_workspace::placing_balloon),
+        ("drawing.revision.tag.add.planned", crate::drawing_workspace::placing_revision_tag),
+    ];
+    for (command, in_hand) in placing {
+        if command == "drawing.image" {
+            h.step(&json!({"choose_file": "pic.png"})).unwrap();
+        }
+        assert!(crate::drawing_workspace::start(&mut h.app, command), "{command}");
+        h.frames(4);
+        assert!(in_a_card(&h), "{command}: a tool card, not the docked panel");
+        finish_leaves(&mut h, in_hand);
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dialog:card").is_none(), "{command}: Finish takes the card away");
+    }
+
+    tag_at(&mut h, newest, [300.0, 200.0]);
+    h.frames(60);
+    h.step(&json!({"click": on_screen(300.0, 200.0), "double": true})).unwrap();
+    h.frames(3);
+    assert!(in_a_card(&h), "a revision tag's options: a tool card");
+    h.step(&json!({"widget": tr!("ui.cancel")})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("dialog:card").is_none(), "Cancel closes it");
+
+    let (mut h, part) = ballooned_plate();
+    let encode = solidcraft_engine::doc::ids::encode;
+    let view = h.app.session.drawing("drawing.inspect").unwrap().views[0].id;
+    let params = json!({"view": encode(view), "edge": {"point": [50, 0, 0], "path": [part]}, "at": [-40, -30]});
+    h.app.run("drawing.balloon.add", params).unwrap();
+    settle(&mut h);
+    h.step(&json!({"click": on_screen(100.0, 150.0)})).unwrap();
+    h.frames(4);
+    assert!(in_a_card(&h), "a selected balloon's options: a tool card");
+}
+
 /// A click at paper millimetres (`x`, `y`) of the A3 sheet, a frame drawn after it.
 fn click_paper(h: &mut Harness, x: f32, y: f32) {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
@@ -1942,7 +1993,7 @@ fn a_balloons_panel_shows_its_number_and_chooses_its_parts_list() {
 
     h.step(&json!({"click": on_screen(100.0, 150.0)})).unwrap();
     h.frames(4);
-    assert!(crate::drawing_workspace::inspector_visible(&h.app), "the selected balloon's options show");
+    assert!(in_a_card(&h), "the selected balloon's options show, in its card");
     assert_eq!(crate::drawing_workspace::inspector_title(&h.app), "Balloon");
     assert_eq!(number_shown(&h.app), Some(None), "no number to show yet");
     h.step(&json!({"click": {"handle": "drawing:balloon:parts_list"}})).unwrap();
@@ -1955,7 +2006,7 @@ fn a_balloons_panel_shows_its_number_and_chooses_its_parts_list() {
     assert_eq!(named(&h), Some(lists.first().copied()), "OK names the list chosen");
     assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
     assert_eq!(read(&mut h)["item"], "1", "{}", read(&mut h));
-    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "OK closes the panel");
+    assert!(crate::scenario::rect_of("dialog:card").is_none(), "OK closes the card");
 
     h.step(&json!({"click": on_screen(100.0, 150.0), "button": "right"})).unwrap();
     h.frames(3);
@@ -2052,7 +2103,7 @@ fn a_balloons_panel_rereads_its_list_when_the_balloon_changes() {
     // The list changes outside the panel, which stays open on the balloon.
     h.app.run("drawing.balloon.edit", json!({"balloon": encode(balloon), "set": {"parts_list": encode(lists[0])}})).unwrap();
     h.frames(4);
-    assert!(crate::drawing_workspace::inspector_visible(&h.app), "the panel stays open");
+    assert!(in_a_card(&h), "the card stays open");
     let undo = h.app.session.undo.len();
     h.step(&json!({"widget": "OK"})).unwrap();
     h.frames(4);
@@ -2850,7 +2901,7 @@ fn a_revision_tag_takes_the_shared_selection_delete_and_undo() {
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(4);
     assert!(!h.app.session.has_selection(), "Esc clears the selection");
-    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "and its options with it");
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app) && crate::scenario::rect_of("dialog:card").is_none(), "and its options with it");
 
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
     h.frames(2);
@@ -4951,7 +5002,7 @@ fn balloon_circle_and_arrow_tip_drag_independently_and_undo_in_one_step() {
     h.step(&json!({"click": on_screen(&h, moved_tip_paper.x, moved_tip_paper.y), "button": "right"})).unwrap();
     h.frames(3);
     let rows = menu_labels(&h);
-    assert_eq!(&rows[..2], ["Reset Arrow Tip", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..3], ["Edit Balloon", "Reset Arrow Tip", "Delete"], "{rows:?}");
     let undo_before_reset = h.app.session.undo.len();
     crate::context_menu::pick(&mut h.app, "Reset Arrow Tip").unwrap();
     settle(&mut h);

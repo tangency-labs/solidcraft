@@ -12,7 +12,7 @@ use super::close_panel;
 use crate::{
     SolveApp,
     drawing_sheet_page::{Marks, OnScreen},
-    ui_kit::{self, Button},
+    ui_kit::Action,
 };
 
 /// The panel's fields as typed, for the tag they were filled from (none while placing).
@@ -63,11 +63,6 @@ fn add_params(draft: &Draft, row: u64, sheet: u64, point: Vec2) -> Value {
     params
 }
 
-fn field(ui: &mut egui::Ui, label: &str, name: &str, value: &mut String, hint: &str) {
-    let response = ui_kit::row(ui, label, |ui| ui_kit::text_field_reserving(ui, value, hint, 0.0).1);
-    crate::scenario::publish_rect(&format!("drawing:revision_tag:{name}"), response.rect);
-}
-
 /// What the panel says without a revision row to tag: where to add one. The ribbon's own entries
 /// for it are still planned (#4894), so it names Add Revision in command search, each by the label
 /// the app shows.
@@ -77,7 +72,7 @@ pub(crate) fn no_revision_note() -> String {
     tr!("ui.drawing_revision_tag.no_revision", search = &search, command = &command)
 }
 
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) {
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64>) {
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     let tag = selected.and_then(|id| drawing.revision_tag(id).cloned());
     if selected.is_some() && tag.is_none() {
@@ -105,28 +100,14 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
         (None, Some(row)) => tr!("ui.drawing_revision_tag.place", revision = row.revision.as_str()),
         (None, None) => no_revision_note(),
     };
-    let fields = tag.is_some() || newest.is_some();
-    let (close, save) = super::inset(ui, |ui| {
-        ui_kit::text(ui, &note, ui_kit::Text::Note("drawing_revision_tag_note"));
-        if fields && let Some(draft) = app.drawing_workspace.revision_tag.as_mut() {
-            field(ui, tr!("ui.drawing_panel.size"), "size", &mut draft.size, tr!("ui.drawing_panel.default"));
-            // A lost tag shows its lost revision whatever its text says (`RevisionRecord::tag_text`).
-            let lost = tag.as_ref().is_some_and(|tag| tag.lost.is_some());
-            ui.add_enabled_ui(!lost, |ui| field(ui, tr!("ui.drawing_panel.text"), "text", &mut draft.text, ""));
-            if !lost {
-                ui_kit::text(ui, tr!("ui.drawing_revision_tag.text_hint"), ui_kit::Text::Note("drawing_revision_tag_text_hint"));
-            }
-        }
-        // A placing tool ends with Finish (D08); a placed tag's options with Cancel and OK, as a note's do.
-        if tag.is_none() {
-            return (super::panels::finish_placement(ui), false);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            (ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked(), ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal).clicked())
-        })
-        .inner
-    });
+    let lost = tag.as_ref().is_some_and(|tag| tag.lost.is_some());
+    let mut draft = app.drawing_workspace.revision_tag.take().unwrap_or_default();
+    let typed = (tag.is_some() || newest.is_some()).then_some((&mut draft.size, &mut draft.text));
+    let rows = crate::drawing_revision_tag_tool_panel::Rows { note: &note, typed, lost };
+    let answer = crate::drawing_revision_tag_tool_panel::card(app, ctx, tag.is_none(), rows);
+    app.drawing_workspace.revision_tag = Some(draft);
+    // Finish, Cancel, Escape or the close button; OK saves what changed.
+    let (close, save) = (answer == Some(Action::Cancel), answer == Some(Action::Ok));
     if close {
         close_panel(app);
         return;

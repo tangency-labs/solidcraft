@@ -13,7 +13,7 @@ use solidcraft_kernel::api::record::Vec2;
 use solidcraft_theme::Tokens;
 
 use super::close_panel;
-use crate::{SolveApp, drawing_sheet_page::OnScreen, ui_kit};
+use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
 /// The most of the sheet's width or height a picture takes on its way in.
 const FIT: f64 = 0.9;
@@ -49,13 +49,10 @@ fn pixels(file: &str) -> Result<[u32; 2], String> {
     ImageFile::from_file(0, &bytes).map(|image| image.pixels).map_err(|error| format!("{file}: {error}"))
 }
 
-/// The tool's panel: what a click does, then Finish (D08).
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let finished = super::inset(ui, |ui| {
-        ui_kit::text(ui, tr!("ui.drawing_image_tool.place"), ui_kit::Text::Note("ui.drawing_image_tool.place"));
-        super::panels::finish_placement(ui)
-    });
-    if finished {
+/// The tool's card: what a click does, then Finish (D08).
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
+    let title = tr!("ui.drawing_panel.image");
+    if crate::drawing_tool_panel::hint(app, ctx, "drawing:image", "drawing.image", title, "ui.drawing_image_tool.place").is_some() {
         close_panel(app);
     }
 }

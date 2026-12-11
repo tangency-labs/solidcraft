@@ -1482,10 +1482,17 @@ pub fn chrome(app: &mut SolveApp, ui: &mut egui::Ui, domain: Rect) {
     crate::scenario::publish_rect("drawing:sheets", card.response.rect);
 }
 
-/// Detail View's card, while the tool is in hand or a detail view is being edited.
-pub(crate) fn detail_card(app: &mut SolveApp, ctx: &egui::Context) {
-    if let Some(Tool::Detail(view)) = app.drawing_workspace.options.filter(|_| active(app)) {
-        detail::card(app, ctx, view);
+/// The card of the drawing tool in hand, or of the placed object being edited, for each tool drawn
+/// as a card ([`Tool::carded`]) rather than in the drawing's docked panel.
+pub(crate) fn tool_card(app: &mut SolveApp, ctx: &egui::Context) {
+    match app.drawing_workspace.options.filter(|_| active(app)) {
+        Some(Tool::Detail(view)) => detail::card(app, ctx, view),
+        Some(Tool::CentreMark) => centre_mark::card(app, ctx),
+        Some(Tool::Image) => insert_image::card(app, ctx),
+        Some(Tool::Balloon(None)) => balloon::card(app, ctx),
+        Some(Tool::Balloon(Some(placed))) => balloon::editor(app, ctx, placed),
+        Some(Tool::RevisionTag(selected)) => revision_tag::card(app, ctx, selected),
+        _ => {}
     }
 }
 
@@ -1723,8 +1730,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
-    } else if let Some(Tool::RevisionTag(selected)) = app.drawing_workspace.options {
-        revision_tag::panel(app, ui, selected);
     } else if let Some(Tool::Gdt(_) | Tool::Datum(_)) = app.drawing_workspace.options {
         gdt::panel(app, ui);
     } else if let Some(Tool::Edit(view)) = app.drawing_workspace.options {
@@ -1743,16 +1748,6 @@ fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
         dimension::panel(app, ui);
     } else if let Some(Tool::Dimension(Some(placed))) = app.drawing_workspace.options {
         if panels::dimension_editor(app, ui, placed) {
-            close_panel(app);
-        }
-    } else if placing_image(app) {
-        insert_image::panel(app, ui);
-    } else if placing_centre_mark(app) {
-        centre_mark::panel(app, ui);
-    } else if placing_balloon(app) {
-        balloon::panel(app, ui);
-    } else if let Some(Tool::Balloon(Some(placed))) = app.drawing_workspace.options {
-        if balloon::editor(app, ui, placed) {
             close_panel(app);
         }
     } else if let Some(tool) = app.drawing_workspace.options {

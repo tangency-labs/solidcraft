@@ -17,11 +17,7 @@ use solidcraft_engine::doc::{
 use solidcraft_kernel::api::record::Vec2;
 
 use super::{close_panel, edge_pick};
-use crate::{
-    SolveApp,
-    drawing_sheet_page::OnScreen,
-    ui_kit::{self, Button},
-};
+use crate::{SolveApp, drawing_sheet_page::OnScreen, ui_kit::Action};
 
 /// The edge picked for the next balloon, on one sheet as of one revision of the design: a moved
 /// view or an undo drops it.
@@ -53,14 +49,16 @@ pub(crate) fn clear_picks(app: &mut SolveApp) -> bool {
     app.drawing_workspace.balloon.take().is_some()
 }
 
-/// The tool's panel: what the next click does, then Finish (D08).
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let key = if has_pick(app) { "ui.drawing_balloon_tool.place" } else { "ui.drawing_balloon_tool.pick" };
-    let finished = super::inset(ui, |ui| {
-        ui_kit::text(ui, solidcraft_ui_text::tr_by_id(key), ui_kit::Text::Note(key));
-        super::panels::finish_placement(ui)
-    });
-    if finished {
+/// The tool's card: the edge picked, in the shared selector (its clear drops the pick, as the first
+/// Esc does), what the next click does, then Finish (D08).
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context) {
+    let picked = app.drawing_workspace.balloon.as_ref().map(|draft| draft.picked.body.clone());
+    let step = if has_pick(app) { "ui.drawing_balloon_tool.place" } else { "ui.drawing_balloon_tool.pick" };
+    let (clear, answer) = crate::drawing_balloon_tool_panel::placing(app, ctx, picked.as_deref(), step);
+    if clear {
+        clear_picks(app);
+    }
+    if answer.is_some() {
         close_panel(app);
     }
 }
@@ -139,18 +137,17 @@ fn number(app: &mut SolveApp, id: u64) -> Option<String> {
     read["item"].as_str().map(str::to_owned)
 }
 
-/// Balloon `selected`'s panel: its number, read only, and the parts list it reads, ending with
-/// Cancel, Apply and OK. Its number and list are read once for each revision of the design, not
-/// each frame, so after an undo the panel shows the balloon as it is and OK can't redo the change.
-/// Returns whether to close.
-pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bool {
+/// A placed balloon's card: its number, read again whenever the design changes, and the parts list
+/// it reads. Apply and OK send a changed choice through `drawing.balloon.edit`, one undo step; OK and
+/// Cancel close the card, and so does an undo that takes the balloon away.
+pub(super) fn editor(app: &mut SolveApp, ctx: &egui::Context, selected: u64) {
     let placed = app.session.drawing("drawing.inspect").ok().and_then(|drawing| {
         let named = drawing.balloons.by_id(selected)?.parts_list;
         Some((named, parts_lists(drawing)))
     });
     let Some((named, lists)) = placed else {
-        // An undo took the balloon away: nothing to edit.
-        return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
+        close_panel(app);
+        return;
     };
     let mut edit = app.drawing_workspace.balloon_edit.take().filter(|edit| edit.balloon == selected).unwrap_or(Edit {
         balloon: selected,
@@ -169,35 +166,28 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: u64) -> bo
     // The row of each list: 0 is Auto. A chosen list deleted since falls back to the balloon's own.
     let row_of = |id: Option<u64>| id.and_then(|id| lists.iter().position(|(list, _)| *list == id)).map(|at| at + 1);
     let mut row = if edit.list.is_none() { 0 } else { row_of(edit.list).or_else(|| row_of(named)).unwrap_or(0) };
-    let (cancel, apply, ok) = super::inset(ui, |ui| {
-        ui_kit::value_row(ui, tr!("ui.drawing_panel.number"), edit.number.as_deref().unwrap_or(tr!("ui.drawing_panel.none")));
-        let row = ui_kit::choice_row(ui, tr!("ui.drawing_browser_parts_list"), "drawing:balloon:parts_list", &mut row, &labels);
-        crate::scenario::publish_handle("drawing:balloon:parts_list", row.rect.right_center() - egui::vec2(12.0, 0.0));
-        ui.separator();
-        ui.horizontal(|ui| {
-            let cancel = ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
-            let apply = ui_kit::button(ui, tr!("ui.apply"), Button::Normal).clicked();
-            let ok = ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal).clicked();
-            (cancel, apply, ok)
-        })
-        .inner
-    });
-    if cancel {
-        return true;
+    let answer = crate::drawing_balloon_tool_panel::editing(app, ctx, edit.number.as_deref(), &mut row, &labels);
+    if answer == Some(Action::Cancel) {
+        close_panel(app);
+        return;
     }
     let wanted = row.checked_sub(1).and_then(|at| lists.get(at)).map(|(id, _)| *id);
     edit.list = wanted;
     app.drawing_workspace.balloon_edit = Some(edit);
-    if !(apply || ok) || wanted == named {
-        return ok;
+    let ok = answer == Some(Action::Ok);
+    if !matches!(answer, Some(Action::Ok | Action::Apply)) || wanted == named {
+        if ok {
+            close_panel(app);
+        }
+        return;
     }
     match app.run("drawing.balloon.edit", json!({"balloon": ids::encode(selected), "set": {"parts_list": wanted.map(ids::encode)}})) {
         // The number is read again from the balloon as it is now.
-        Ok(_) => ok,
-        Err(error) => {
-            app.set_status(error, true);
-            false
+        Ok(_) if ok => {
+            close_panel(app);
         }
+        Ok(_) => {}
+        Err(error) => app.set_status(error, true),
     }
 }
 
