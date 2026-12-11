@@ -1569,6 +1569,14 @@ in its group or vertical split and scrolls in the height that is left, so a butt
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
 
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
+
 ### Panels from the UI kit's own controls (preview)
 
 With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit

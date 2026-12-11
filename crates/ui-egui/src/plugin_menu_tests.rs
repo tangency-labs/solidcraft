@@ -4066,6 +4066,28 @@ mod native {
         h.frame();
         assert!(has_text(&h.shapes, tr!("report.report_action")), "real plugin trap error toast still offers Report…");
 
+        // #30451: the plugin's own panel shows the failed run in a banner at its top, with Copy and
+        // a close (×), after the toast is gone; closing hides it, and a successful run forgets it.
+        h.app.status = None;
+        let failure = h.app.session.plugin_state.run_failures.get("sample").cloned().expect("the failed run is kept");
+        assert_eq!(failure.entry, "crash");
+        assert!(failure.message.contains("boom"), "{}", failure.message);
+        let banner = tr!("ui.plugin_run_failed", entry = "crash", error = &failure.message);
+        h.frames(2);
+        assert!(has_text(&h.shapes, &banner), "the panel shows the failure: {banner}");
+        assert!(crate::scenario::rect_of("plugin-run-failed:sample:jobs:copy").is_some(), "the banner offers Copy");
+        let close = crate::scenario::rect_of("plugin-run-failed:sample:jobs:close").expect("the banner has a close").center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(close, pressed));
+        }
+        h.frames(2);
+        assert!(!has_text(&h.shapes, &banner), "a closed banner stays closed");
+        assert!(h.app.session.plugin_state.run_failures.get("sample").is_some_and(|f| f.dismissed), "the plugin can still read it");
+        let (again, _) =
+            h.call_queued("engine.execute", json!({"command": "sample.make", "params": {"approval": inspected["approval"], "params": {}}}));
+        assert_eq!(again["ok"], true, "{again}");
+        assert!(h.app.session.plugin_state.run_failures.get("sample").is_none(), "a successful run forgets the failure");
+
         // Unit checks on panel_refusal_reason: unsupported is a plain refusal, blank reasons fall
         // back to error text, and host-internal package/wire fields stay real errors.
         assert_eq!(
