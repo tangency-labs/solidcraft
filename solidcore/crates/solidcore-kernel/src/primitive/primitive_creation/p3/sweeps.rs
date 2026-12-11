@@ -722,14 +722,14 @@ impl PrimitiveCreation {
                     let rev = if let Some(surface) = analytic {
                         Some(surface)
                     } else {
-                        // Not upstream (#17204): a B-spline end within the B-rep's
+                        // Not upstream (#17204): a spline or arc end within the B-rep's
                         // tolerance of the axis is on it for the body, so the surface
                         // of revolution turns the curve with that end's control point
                         // on the axis. A curve the analytic rule above recognised (a
                         // circular arc's sphere) keeps its own ends: its surface puts
                         // its poles on the axis itself
                         let moved = match curve.kind() {
-                            CurveKind::BSpline(_) => {
+                            CurveKind::BSpline(_) | CurveKind::Ellipse(_) => {
                                 ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
                             }
                             _ => None,

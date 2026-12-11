@@ -74,7 +74,7 @@
 //!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
 //! - **A straight edge ending on the axis.** A straight edge with one end within the
 //!   tolerance `eps` of the axis (its vertex sweeps no arc) is revolved from that end moved
-//!   onto the axis (`ends_on_axis`, which the full revolve uses for B-spline ends), so its
+//!   onto the axis (`ends_on_axis`, which the full revolve also uses for splines and arcs), so its
 //!   cone or plane closes to a point on its boundary, not a rounding error past or short of
 //!   it (tangency-labs/solidcraft#24712). An end only within a closed path's corner band is
 //!   not moved: the band's corner keeps [`cover_axis_chords`]. Not upstream.
@@ -86,6 +86,7 @@ use crate::curve::line::Line;
 use crate::error::sweep::SweepFailure;
 use crate::error::{Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::certified::distance;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::geom_utility::p1::{line_closest_point, line_point_distance};
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
@@ -401,34 +402,11 @@ pub(crate) fn ends_on_axis(
             .then(|| axis_base + line_closest_point(axis_base, axis, end) * axis)
     };
     let ends = curve.ends(k)?;
-    match curve.kind() {
-        CurveKind::BSpline(spline) => {
-            let count = spline.nurb_ref()?.cpts().len();
-            let rational = spline
-                .nurb_ref()?
-                .cpts()
-                .first()
-                .is_some_and(|c| c.w != crate::nurbs::math::NOW);
-            let form = if rational {
-                ControlPointForm::EuclideanRational
-            } else {
-                ControlPointForm::NonRational
-            };
-            let mut moved: Option<BSplineCurve> = None;
-            for (end, index) in [(ends.start, Some(0)), (ends.end, count.checked_sub(1))] {
-                let (Some(index), Some(foot)) = (index, off_axis(end)) else {
-                    continue;
-                };
-                let (point, weight) = spline.control_point(form, index)?;
-                // the end is that control point only where the curve is clamped
-                if point.distance(end) > EFF_ZERO * (1.0 + end.max_dimension()) {
-                    continue;
-                }
-                let target = moved.get_or_insert_with(|| spline.clone());
-                target.set_control_point(form, index, foot, weight)?;
-            }
-            Ok(moved.map(Curve::from))
-        }
+    let spline = match curve.kind() {
+        CurveKind::BSpline(spline) => spline,
+        // A circular arc already has an exact rational spline. With weights fixed,
+        // each point moves by a convex combination of the moved control points.
+        CurveKind::Ellipse(arc) if arc.is_circle_class() => arc.base(),
         CurveKind::Line(_) => {
             let near = |end: Point3| line_point_distance(axis_base, axis, end).0 < tolerance;
             if near(ends.start) == near(ends.end) {
@@ -445,10 +423,39 @@ pub(crate) fn ends_on_axis(
                 end.unwrap_or(ends.end),
                 Some(&curve.natural_interval()),
             )?;
-            Ok(Some(Curve::from(line)))
+            return Ok(Some(Curve::from(line)));
         }
-        _ => Ok(None),
+        _ => return Ok(None),
+    };
+    let points = spline.nurb_ref()?.cpts();
+    let form = if points
+        .first()
+        .is_some_and(|c| c.w != crate::nurbs::math::NOW)
+    {
+        ControlPointForm::EuclideanRational
+    } else {
+        ControlPointForm::NonRational
+    };
+    let mut moved: Option<BSplineCurve> = None;
+    for (end, index) in [
+        (ends.start, Some(0)),
+        (ends.end, points.len().checked_sub(1)),
+    ] {
+        let (Some(index), Some(foot)) = (index, off_axis(end)) else {
+            continue;
+        };
+        let (point, weight) = spline.control_point(form, index)?;
+        // The end is that control point only where the curve is clamped. Bound the
+        // control point's own move, since that is what bounds the change in the curve.
+        if !(point.distance(end) <= EFF_ZERO * (1.0 + end.max_dimension())
+            && distance(point, foot).at_most(tolerance).is_yes())
+        {
+            continue;
+        }
+        let target = moved.get_or_insert_with(|| spline.clone());
+        target.set_control_point(form, index, foot, weight)?;
     }
+    Ok(moved.map(Curve::from))
 }
 
 /// `sm_CheckEdgeOnAxis`: whether the edge is coincident with the rotation axis.
