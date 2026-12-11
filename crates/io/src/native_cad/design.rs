@@ -695,6 +695,8 @@ impl Builder {
                     turn: Default::default(),
                     // As the commands pick an edge: round its whole tangent chain.
                     tangent_chain: true,
+                    // As a new fillet: keep the edges past a face the round is bigger than.
+                    overflow: solidcraft_doc::FilletOverflow::NEW,
                 }
             } else {
                 let spec = g.get("spec").ok_or_else(|| format!("{name}: no size"))?;

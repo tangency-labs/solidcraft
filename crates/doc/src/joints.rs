@@ -1815,12 +1815,21 @@ pub struct OriginResolver<'a> {
     doc: &'a Document,
     st: &'a ModelState,
     by_component: std::cell::OnceCell<HashMap<u64, Vec<&'a crate::ModelBody>>>,
+    worlds: std::cell::OnceCell<placed::Worlds<'a>>,
     params: Params<'a>,
 }
 
 impl<'a> OriginResolver<'a> {
     pub fn new(doc: &'a Document, st: &'a ModelState) -> OriginResolver<'a> {
-        OriginResolver { doc, st, by_component: std::cell::OnceCell::new(), params: Params::new(doc) }
+        OriginResolver { doc, st, by_component: Default::default(), worlds: Default::default(), params: Params::new(doc) }
+    }
+
+    /// What [`Document::origin_world`] gives for `o`, the placements looked up once for all the
+    /// origins asked.
+    pub fn world(&self, o: &JointOrigin) -> Result<Mat> {
+        let on_part = self.resolve(o)?;
+        let placed = if o.occurrence == 0 { IDENTITY } else { self.worlds.get_or_init(|| placed::Worlds::of(self.doc)).world(o.occurrence) };
+        Ok(mat_mul(&placed, &on_part))
     }
 
     /// What [`resolve_origin`] gives for `o`: the same bodies in the same order, the same values.
@@ -4875,13 +4884,19 @@ pub fn least_turn_angle(doc: &Document, st: &ModelState, j: &Joint) -> f64 {
 /// that follow an expression keep theirs, the others stay within their limits. None when a side
 /// can't be placed, or for a joint that has no values.
 pub fn values_holding_poses(doc: &Document, st: &ModelState, j: &Joint) -> Option<Vec<f64>> {
+    values_holding_poses_at(doc, st, j, &|occ| occurrence_world(doc, occ))
+}
+
+/// [`values_holding_poses`] with `placed` giving where an occurrence is, as [`occurrence_world`]
+/// does: for many joints, from lookups made once rather than a search of the design for each.
+pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, placed: &dyn Fn(u64) -> Mat) -> Option<Vec<f64>> {
     let n = j.kind.dofs().len();
     if n == 0 {
         return None;
     }
     let fa = j.offset_frame_a(resolve_origin(doc, st, &j.a).ok()?);
     let fb = resolve_origin(doc, st, &j.b).ok()?;
-    let world = |occ: u64| if occ == 0 { IDENTITY } else { occurrence_world(doc, occ) };
+    let world = |occ: u64| if occ == 0 { IDENTITY } else { placed(occ) };
     let (ta, tb) = (world(j.a.occurrence), world(j.b.occurrence));
     let mut x = j.values.clone();
     x.resize(n, 0.0);

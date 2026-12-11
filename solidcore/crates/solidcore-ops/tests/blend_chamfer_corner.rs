@@ -16,7 +16,7 @@ mod common;
 use common::{all_fixes, built, edge_at};
 use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
 use solidcore::math::Point3;
-use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore_ops::session;
 use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
 use solidcore_ops::{
@@ -939,6 +939,40 @@ fn unequal_chamfers_at_a_vertex_beside_a_cylinder_build() {
     .unwrap();
     assert_eq!(b.counts().unwrap()[0], 10);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// A notch in a 28 x 28 x 12 block between a flat wall (`y = 0`) and a hollow cone wall (about
+/// the z line through (18, 0), radius 18 at the top face, half-angle 15 degrees, so
+/// `tan = 2 - sqrt 3`). The concave edge between the walls is chamfered 1, then the cone's top
+/// edge, convex, also 1. At the corner they share, a surface is extended whose length saturates
+/// short of the distance asked: its net grew past 30 GB. The second chamfer is a valid solid
+/// with less volume, or it is refused and the body is as it was.
+#[test]
+fn a_hollow_cone_s_top_chamfer_after_the_concave_one_stays_within_memory() {
+    all_fixes();
+    let tan = 2.0 - 3.0_f64.sqrt();
+    let b = built(|k| {
+        let block = create_box(k, Point3::new(-14.0, -14.0, -12.0), 28.0, 28.0, 12.0)?;
+        let base = Point3::new(18.0, 0.0, -20.0);
+        let cone = create_cone(k, base, 18.0 + 20.0 * tan, 18.0 - 15.0 * tan, 35.0)?;
+        let half = create_box(k, Point3::new(-60.0, 0.0, -40.0), 120.0, 60.0, 60.0)?;
+        let notch = boolean_intersection(k, cone, half)?;
+        boolean_difference(k, block, notch)
+    });
+    let one = |p: [f64; 3]| {
+        let e = edge_at(&b, p);
+        blend(&b, Blend::Chamfer, &[e], &[1.0], &[], Corners::Filled)
+    };
+    one([-5.0 * tan, 0.0, -5.0]).unwrap();
+    let before = b.volume(1e-8).unwrap();
+    // on the circle of radius 18 in the top face, at y = 6
+    let second = one([18.0 - 288.0_f64.sqrt(), 6.0, 0.0]);
+    let after = b.volume(1e-8).unwrap();
+    match second {
+        Ok(_) => assert!(after < before, "{after} vs {before}"),
+        Err(e) => assert!((after - before).abs() < 1e-6, "{e}: {after} vs {before}"),
+    }
+    b.check_solid().unwrap();
 }
 
 /// The pyramid of base 20 about (0, 0, 10): three of its four apex edges chamfered 1.5. The

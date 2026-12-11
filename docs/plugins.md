@@ -796,6 +796,11 @@ value is still an ordinary string, and input checking accepts unknown names. The
 uses the font reports an unknown font as usual. Other declared string constraints still apply.
 Use an ordinary `enum` or `oneOf` dropdown for a fixed list of names.
 
+With **Preview** on, the viewport uses the font highlighted with Up/Down
+while the picker stays open. Enter or a click accepts the font into the
+form. Escape dismisses the picker and restores the previous preview.
+The final button runs the command with the accepted font.
+
 ### Edit a stored operation through its normal form
 
 This host adds `forms@0.1` alongside the existing `commands@0.1` and `commands@0.2`

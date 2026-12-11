@@ -1608,13 +1608,22 @@ pub(crate) fn inset<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) 
 }
 
 fn panel_fields(app: &mut SolveApp, ui: &mut egui::Ui) {
-    if let Some(placement) = &mut app.drawing_workspace.placement {
+    if let Some(mut placement) = app.drawing_workspace.placement.take() {
+        let mut picked = None;
         let finished = inset(ui, |ui| {
-            placement.fields(ui, &app.session.doc);
+            picked = placement.fields(ui, &app.session.doc);
             panels::finish_placement(ui)
         });
+        if let Some((parent, named, degrees)) = picked {
+            if let Some(parent) = parent {
+                placement::apply_orientation(app, parent, named, degrees);
+            }
+            ui.ctx().request_repaint();
+        }
         if finished {
             close_panel(app);
+        } else {
+            app.drawing_workspace.placement = Some(placement);
         }
     } else if let Some(Tool::Note(selected)) = app.drawing_workspace.options {
         note::editor(app, ui, selected);
@@ -2966,6 +2975,45 @@ mod tests {
         assert_eq!(inspected["place"], serde_json::json!({"at":[310.0,180.0]}));
     }
 
+    /// The sheet settings' "Title block reads the design": a new drawing's sheet reads it, unticking
+    /// stops the sheet documenting the design, ticking it again starts; a linked design greys it out.
+    #[test]
+    fn title_block_reads_the_design_ticks_on_and_off() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", serde_json::json!({})).unwrap();
+        let documents = |h: &Harness| h.app.session.drawing("test").unwrap().sheets[0].documents;
+        assert!(documents(&h).is_some(), "a new drawing's sheet reads the design");
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_none(), "{:?}", h.app.status);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_some(), "{:?}", h.app.status);
+        // A drawing of a linked design, whose file can't be read yet: its sheet reads nothing and the
+        // tick is greyed out, so a click leaves it unticked without a refusal.
+        let dir = std::env::temp_dir().join(format!("solidcraft-title-reads-linked-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("plate.solidcraft").to_string_lossy().into_owned();
+        h.app.run("file.save", serde_json::json!({"path": path})).unwrap();
+        h.app.run("file.save", serde_json::json!({"path": dir.join("case.solidcraft").to_string_lossy()})).unwrap();
+        h.app.run("drawing.close", serde_json::json!({})).unwrap();
+        h.app.run("drawing.create", serde_json::json!({"source": path})).unwrap();
+        assert!(documents(&h).is_none(), "a linked design's sheet reads nothing");
+        h.app.status = None;
+        assert!(start(&mut h.app, "drawing.sheet.set"));
+        h.frames(4);
+        h.step(&serde_json::json!({"click":{"handle":"drawing:settings:title_reads_design"}})).unwrap();
+        h.frames(3);
+        assert!(documents(&h).is_none(), "the greyed tick stays off: {:?}", h.app.status);
+        assert!(h.app.status.as_ref().is_none_or(|(_, _, error)| !error), "and the click is no refusal: {:?}", h.app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn blank_sheet_starts_a_drawing_from_the_workspace() {
         let mut h = Harness::new();
@@ -4273,5 +4321,162 @@ mod tests {
         assert!(first.app.session.open_drawing.is_none());
         assert!(first.app.session.doc.drawings.is_empty(), "no Drawing or Sheet is created before confirmation");
         assert!(first.app.drawing_workspace.add_sheet.is_none());
+    }
+
+    #[test]
+    fn base_view_placement_supports_all_orientations_and_in_plane_rotation() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::{ViewKind, ViewPlace};
+        use solidcraft_engine::doc::drawing_view::ViewDirection;
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        assert_eq!(placement::parse_angle_deg("0"), Some(0.0));
+        assert_eq!(placement::parse_angle_deg("45°"), Some(45.0));
+        assert_eq!(placement::parse_angle_deg("-90"), Some(270.0));
+        assert_eq!(placement::parse_angle_deg("135.5 deg"), Some(135.5));
+        assert_eq!(placement::parse_angle_deg(""), None);
+        assert_eq!(placement::parse_angle_deg("abc"), None);
+        assert_eq!(placement::parse_angle_deg("NaN"), None);
+        assert_eq!(placement::format_angle_deg(0.0), "0");
+        assert_eq!(placement::format_angle_deg(90.0), "90");
+        assert_eq!(placement::format_angle_deg(45.5), "45.5");
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"button:drawing.view.base.planned"}})).unwrap();
+        h.frames(6);
+        assert!(placing_view(&h.app));
+
+        // Default remains Front at 0°.
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let default_req = h.app.drawing_workspace.placement.as_ref().unwrap().request(drawing).unwrap();
+        assert_eq!(default_req["view"], json!("front"));
+
+        for slug in ["front", "top", "right", "left", "bottom", "back", "iso_front_right", "iso_front_left", "iso_back_right", "iso_back_left"] {
+            assert!(
+                crate::scenario::rect_of(&format!("drawing:placement:orientation:{slug}")).is_some(),
+                "missing placement orientation button {slug}"
+            );
+        }
+
+        let click_target = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+        click_target(&mut h, "drawing:placement:orientation:iso_front_left");
+        click_target(&mut h, "drawing:placement:angle:90");
+
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        let y = paper.center().y;
+        let base_x = paper.left() + paper.width() * 0.35;
+        let projected_x = paper.left() + paper.width() * 0.57;
+        h.step(&json!({"move":[base_x, y]})).unwrap();
+        h.step(&json!({"click":[base_x, y]})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":[projected_x, y]})).unwrap();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.frames(2);
+
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        assert_eq!(drawing.views.len(), 2);
+        let base = drawing.views.iter().find(|view| matches!(view.kind, ViewKind::Base { .. })).unwrap();
+        let ViewKind::Base { view: direction, .. } = base.kind else { panic!("expected base view") };
+        assert_eq!(direction, ViewDirection::rotated(NamedView::IsoFrontLeft, 90.0));
+        let projected = drawing.views.iter().find(|view| view.kind.parent() == Some(base.id)).unwrap();
+        assert!(matches!(projected.place, ViewPlace::Aligned(_)), "projected view stays aligned to rotated base view");
+    }
+
+    #[test]
+    fn edit_view_changes_base_view_orientation_and_rotation() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::view::ViewKind;
+        use solidcraft_engine::doc::drawing_view::{Looking, ViewDirection};
+        use solidcraft_engine::geom::drawing_view::NamedView;
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        enter(&mut h.app, true).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [150, 150]})).unwrap();
+        let base = solidcraft_engine::doc::ids::decode(made["view"].as_str().unwrap()).unwrap();
+        let made_right = h.app.run("drawing.view.projected", json!({"parent": made["view"], "side": "right"})).unwrap();
+        let right = solidcraft_engine::doc::ids::decode(made_right["view"].as_str().unwrap()).unwrap();
+        h.frames(4);
+
+        // Projected views do not expose base-view orientation buttons.
+        edit(&mut h.app, right, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        assert!(crate::scenario::rect_of("drawing:edit:orientation:front").is_none());
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+        h.frames(2);
+
+        let base_dir = |h: &Harness, id: u64| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let ViewKind::Base { view, .. } = drawing.view(id).unwrap().kind else { panic!("expected base view") };
+            view
+        };
+        let click_target = |h: &mut Harness, target: &str| {
+            let center = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("missing target {target}")).center();
+            h.step(&json!({"click":[center.x, center.y]})).unwrap();
+            h.frames(3);
+        };
+
+        let before_right_basis = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(right).unwrap().basis;
+        let steps_before = h.app.session.undo.len();
+
+        edit(&mut h.app, base, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        click_target(&mut h, "drawing:edit:orientation:top");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Top), "Top takes effect on the click");
+        click_target(&mut h, "drawing:edit:orientation:bottom");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Bottom));
+        click_target(&mut h, "drawing:edit:orientation:iso_back_left");
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::IsoBackLeft), "isometric takes effect on the click");
+        click_target(&mut h, "drawing:edit:angle:90");
+        assert_eq!(base_dir(&h, base), ViewDirection::rotated(NamedView::IsoBackLeft, 90.0));
+        let after_right_basis = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(right).unwrap().basis;
+        assert_ne!(after_right_basis, before_right_basis, "projected view follows the new base orientation");
+
+        // Each chip is its own undo step; OK after undo writes nothing back.
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::IsoBackLeft));
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Front));
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(base_dir(&h, base), ViewDirection::Named(NamedView::Front));
+        assert_eq!(h.app.session.undo.len(), steps_before);
+
+        // A custom oblique Looking direction is preserved unless a named orientation is picked.
+        let custom = Looking { direction: [1.0, 2.0, 3.0], up: [0.0, 0.0, 1.0], origin: [0.0, 0.0, 0.0] };
+        let custom_made =
+            h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": custom, "scale": "1:1", "position_mm": [260, 150]})).unwrap();
+        let custom_id = solidcraft_engine::doc::ids::decode(custom_made["view"].as_str().unwrap()).unwrap();
+        h.frames(3);
+        let steps_custom = h.app.session.undo.len();
+        edit(&mut h.app, custom_id, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Looking(custom));
+        assert_eq!(h.app.session.undo.len(), steps_custom);
+
+        edit(&mut h.app, custom_id, egui::pos2(400.0, 300.0));
+        h.frames(4);
+        click_target(&mut h, "drawing:edit:orientation:top");
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top), "a named chip replaces a custom direction on the click");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(base_dir(&h, custom_id), ViewDirection::Named(NamedView::Top));
     }
 }
