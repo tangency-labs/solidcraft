@@ -1252,10 +1252,16 @@ pub fn sweep_round_closed_path(
         return Err(Error::Argument);
     };
     // the first loop's tube keeps the proof its result test made, as `sweep_placed`'s other
-    // routes do
+    // routes do, and each hole's tube is taken away under a proved contract, so the holed solid
+    // is proved too (the curve sweep's holed solid is)
     let mut whole = Body::held(first, proof);
-    for (hole, _, _) in tubes {
-        whole = match crate::boolean::boolean(whole, Body::new(hole), crate::BooleanOp::Subtract)? {
+    for (hole, hole_proof, _) in tubes {
+        whole = match crate::boolean::boolean_with(
+            whole,
+            Body::held(hole, hole_proof),
+            crate::BooleanOp::Subtract,
+            Contract::Proved,
+        )? {
             Some(b) => b,
             None => return Err(Error::Empty),
         };
@@ -1284,6 +1290,10 @@ fn loops_of(k: &Kernel, curves: &[KCurve]) -> solidcore::Result<Vec<std::ops::Ra
     Ok(out)
 }
 
+/// One loop's tube round a closed path: its walls, the proof its result test made and the
+/// motions that placed the profile.
+type Tube = (Brep, Option<Outward>, [Affine; 3]);
+
 /// The profile's `curves` swept round the closed `segments` ([`sweep_round_closed_segments`]),
 /// finished as a solid with `cap` (else a sheet), with the proof its result test made and its
 /// motions.
@@ -1292,7 +1302,7 @@ fn round_closed_segments(
     curves: &[KCurve],
     segs: &[path::Segment],
     cap: bool,
-) -> solidcore::Result<Out<(Brep, Option<Outward>, [Affine; 3])>> {
+) -> solidcore::Result<Out<Tube>> {
     let expect = if cap { Expect::SOLID } else { Expect::FACES };
     match sweep_round_closed_segments(k, curves, segs, cap, &PATH) {
         Ok((b, motions)) => Ok(finish_proved(k, b, expect)?
@@ -1344,7 +1354,8 @@ pub fn sweep_placed(
     // Round a closed loop of lines and arcs, turning with it, the walls are built exactly piece
     // by piece, planes along lines and cylinders, cones or tori round arcs, where the curve sweep
     // fits B-spline walls (tangency-labs/solidcraft#11224). Where the exact sweep refuses, the
-    // curve sweep below is tried, and its refusal is the one returned.
+    // curve sweep below is tried; where that refuses too, the exact sweep's refusal is the one
+    // returned, as smlib's sweep returns it.
     let exact = if frame == SweepFrame::Follow {
         sweep_round_closed_path(profile, path, cap)
     } else {
@@ -1487,7 +1498,11 @@ pub fn sweep_placed(
             },
         )
     });
-    Ok((body?, placed, route))
+    match (body, exact) {
+        (Ok(body), _) => Ok((body, placed, route)),
+        (Err(_), Err(refused)) => Err(refused),
+        (Err(e), Ok(_)) => Err(e),
+    }
 }
 
 /// The kernel's curve sweep of the profile `curves` along `path` (one curve), with the
@@ -4079,6 +4094,11 @@ mod tests {
         let profile = rectangle(4.0, 3.0, false);
         let (body, ..) = sweep_placed(&profile, &path, SweepFrame::Follow, true).unwrap();
         assert!(body.holds_proof(), "sweep_placed");
+        // and with a hole, whose tube is taken from the outer loop's (the #30761 review)
+        let holed = [rectangle(4.0, 3.0, false), rectangle(2.0, 1.0, false)].concat();
+        let (body, _, route) = sweep_placed(&holed, &path, SweepFrame::Follow, true).unwrap();
+        assert_eq!(route, SweepRoute::Segments);
+        assert!(body.holds_proof(), "sweep_placed, holed");
         let (body, _) =
             curve_sweep(&profile, &path, SweepFrame::Follow, true, Contract::Proved).unwrap();
         assert!(body.holds_proof(), "curve_sweep, proved");
