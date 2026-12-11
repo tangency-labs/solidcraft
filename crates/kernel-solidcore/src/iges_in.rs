@@ -1,5 +1,6 @@
 //! IGES 5.3 import, written from the published specification. The file's manifold solid B-reps
-//! (186) and trimmed or bounded surfaces (144, 143, sewn into shells by their shared edges) are
+//! (186), shells (514) that no solid holds (open bodies, or solids when they close) and trimmed
+//! or bounded surfaces (144, 143, sewn into shells by their shared edges) are
 //! restated as an equivalent STEP exchange and read by the STEP reader, so both formats share
 //! one geometry and topology path.
 //!
@@ -1230,6 +1231,8 @@ struct FaceB {
     sense: bool,
     loops: Vec<Vec<(usize, bool)>>,
     color: Option<[f32; 3]>,
+    /// The name of the surface it was read from, when it is a surface of its own (#30372).
+    name: Option<String>,
 }
 
 struct Sewer {
@@ -1487,12 +1490,14 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     let mut n = 0usize;
     let mut fallback = String::new();
     let watch = crate::watch::current();
+    let held = shells_held_by_solids(&t, &seqs)?;
     for &s in &seqs {
         if watch.as_ref().is_some_and(|w| w.cancelled()) {
             return Err("IGES import cancelled".into());
         }
         let Some(de) = f.des.get(&s) else { continue };
-        if de.typ != 186 {
+        let free_shell = de.typ == 514 && !held.contains(&(s as i64));
+        if de.typ != 186 && !free_shell {
             continue;
         }
         n += 1;
@@ -1503,7 +1508,8 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
             let _ = write!(fallback, "Body{n}");
             fallback.as_str()
         };
-        match brep(&mut t, s as i64, &mut styles) {
+        let read = if free_shell { shell_body(&mut t, s as i64, &mut styles) } else { brep(&mut t, s as i64, &mut styles) };
+        match read {
             Ok((id, color)) => {
                 if let Some(l) = t.o.lines.get_mut(id as usize - 1) {
                     *l = l.replacen("('',", &format!("('{}',", name.replace('\'', "''")), 1);
@@ -1573,11 +1579,18 @@ fn sew_surfaces(
     // Faces that share no edge, directly or through others, are separate bodies: one shell of
     // two lumps is closed edge by edge but not a solid.
     let pieces = connected(faces);
-    let name = name.replace('\'', "''");
+    let group = name.replace('\'', "''");
     let mut items = Vec::with_capacity(pieces.len());
     for (k, piece) in pieces.into_iter().enumerate() {
         let (shell, closed) = write_shell(&mut t.o, sw, &piece, styles);
-        let name = if k == 0 { name.clone() } else { format!("{name} {}", k + 1) };
+        // A body whose surfaces all carry one name takes it, as a solid takes its own (#30372);
+        // otherwise it is named after its group, numbered.
+        let own = piece.first().and_then(|f| f.name.as_deref()).filter(|n| piece.iter().all(|f| f.name.as_deref() == Some(*n)));
+        let name = match own {
+            Some(own) => own.replace('\'', "''"),
+            None if k == 0 => group.clone(),
+            None => format!("{group} {}", k + 1),
+        };
         items.push(if closed {
             t.o.add(format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"))
         } else {
@@ -1628,6 +1641,8 @@ struct Draft {
     surface: u64,
     loops: Vec<Vec<Seg>>,
     color: Option<[f32; 3]>,
+    /// The surface entity's name, or else its underlying surface's ([`assembly::entity_name`]).
+    name: Option<String>,
 }
 
 /// Gaps between the pieces of a trim loop wider than this (mm) are left open: past it, the ends
@@ -1724,7 +1739,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
                         .collect()
                 })
                 .collect();
-            FaceB { surface: f.surface, sense: true, loops, color: f.color }
+            FaceB { surface: f.surface, sense: true, loops, color: f.color, name: f.name }
         })
         .collect()
 }
@@ -1734,6 +1749,8 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
     let de = t.de(seq)?;
     let xf = t.own_xf(seq, 0)?;
     let color = color_of(t, seq);
+    let file = t.f;
+    let named = |s: i64| usize::try_from(s).ok().and_then(|s| assembly::entity_name(file, s)).map(str::to_owned);
     let loop_of = |segs: Vec<Seg>| -> Vec<Seg> { segs.into_iter().filter(|s| norm(sub(s.a, s.b)) > tol || norm(sub(s.a, s.mid)) > tol).collect() };
     match de.typ {
         144 => {
@@ -1752,7 +1769,7 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             if loops.is_empty() {
                 return Err("no boundary".into());
             }
-            Ok(Draft { surface, loops, color })
+            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
         }
         143 => {
             let surf_seq = t.i(seq, 2)?;
@@ -1768,13 +1785,13 @@ fn trimmed(t: &mut Tr, tol: f64, seq: i64) -> R<Draft> {
             if loops.is_empty() {
                 return Err("no boundary".into());
             }
-            Ok(Draft { surface, loops, color })
+            Ok(Draft { surface, loops, color, name: named(seq).or_else(|| named(surf_seq)) })
         }
         _ => {
             let surface = t.surface(seq, &Xf::ID)?;
             let outer = t.natural_boundary(seq, &Xf::ID)?;
             let l = loop_of(outer);
-            Ok(Draft { surface, loops: vec![l], color })
+            Ok(Draft { surface, loops: vec![l], color, name: named(seq) })
         }
     }
 }
@@ -1880,6 +1897,35 @@ fn brep(t: &mut Tr, seq: i64, face_styles: &mut Vec<(u64, [f32; 3])>) -> R<(u64,
     Ok((id, color_of(t, seq)))
 }
 
+/// The shells (514) that manifold solid B-reps (186) hold, as outer shell or void: every other
+/// shell is a body of its own, as SolidCraft's IGES export writes a surface body.
+/// A void count larger than the fields the record holds reads only the fields there are.
+fn shells_held_by_solids(t: &Tr, seqs: &[usize]) -> R<std::collections::HashSet<i64>> {
+    let mut held = std::collections::HashSet::new();
+    let watch = crate::watch::current();
+    for &s in seqs {
+        if watch.as_ref().is_some_and(|w| w.cancelled()) {
+            return Err("IGES import cancelled".into());
+        }
+        if t.f.des.get(&s).is_none_or(|de| de.typ != 186) {
+            continue;
+        }
+        let Some(p) = t.f.params.get(&s) else { continue };
+        held.extend(p.get(1).and_then(|v| int(v)));
+        let nv = p.get(3).and_then(|v| int(v)).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        held.extend(p.iter().skip(4).step_by(2).take(nv).filter_map(|v| int(v)));
+    }
+    Ok(held)
+}
+
+/// A shell (514) that no solid holds: a solid when it closes, else an open body.
+fn shell_body(t: &mut Tr, seq: i64, face_styles: &mut Vec<(u64, [f32; 3])>) -> R<(u64, Option<[f32; 3]>)> {
+    let xf = t.own_xf(seq, 0)?;
+    let (shell, closed) = brep_shell(t, seq, true, &xf, face_styles)?;
+    let id = if closed { t.o.add(format!("MANIFOLD_SOLID_BREP('',#{shell})")) } else { t.o.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))")) };
+    Ok((id, color_of(t, seq)))
+}
+
 /// A B-rep shell (514) of vertex lists (502), edge lists (504), loops (508) and faces (510).
 fn brep_shell(t: &mut Tr, seq: i64, outward: bool, xf: &Xf, styles: &mut Vec<(u64, [f32; 3])>) -> R<(u64, bool)> {
     if t.de(seq)?.typ != 514 {
@@ -1960,7 +2006,7 @@ fn brep_face(t: &mut Tr, sw: &mut Sewer, done: &mut HashMap<(i64, i64), (usize, 
     if loops.is_empty() {
         return Err("no loops".into());
     }
-    Ok(FaceB { surface, sense: true, loops, color: color_of(t, seq) })
+    Ok(FaceB { surface, sense: true, loops, color: color_of(t, seq), name: None })
 }
 
 /// Edge `ndx` (1-based) of an edge list (504) as a sewn edge.
