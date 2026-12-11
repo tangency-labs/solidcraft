@@ -445,6 +445,56 @@ fn a_tiny_split_direction_splits_as_its_unit_direction() {
     assert_eq!(direction.map(|d| d.0), Some(solidcraft_kernel::api::record::Vec3::new(0.0, 1e-13, 0.0)));
 }
 
+/// A flat sketch's lines are swept along their direction's unit vector too: [0, 0, 1e-13] cuts the
+/// box's top into three pieces like [0, 0, 1] (8 kernel faces), and is saved as given.
+#[test]
+fn a_tiny_split_direction_on_a_flat_sketch_splits_as_its_unit_direction() {
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -5], [30, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Cuts", "direction": [0, 0, 1e-13]}));
+    let (f, v) = faces_volume(&mut s, "B");
+    assert_eq!(f, 8, "two lines make three pieces of the top");
+    assert!((v - 24000.0).abs() < 1e-6 * 24000.0, "{v}");
+    let solidcraft_doc::FeatureKind::SplitFace { direction, .. } = &s.doc.features.last().unwrap().kind else { panic!("a Split Face") };
+    assert_eq!(direction.map(|d| d.0), Some(solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 1e-13)));
+}
+
+/// A design that holds a zero direction (the command never saves one) is refused when it is
+/// rebuilt, for a flat sketch and for a 3D curve alike: it does not fall back to the face's normal.
+#[test]
+fn a_saved_zero_split_direction_is_refused_not_replaced_by_the_normal() {
+    let zeroed = |s: &Session| {
+        let mut doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        let Some(solidcraft_doc::FeatureKind::SplitFace { direction, .. }) = doc.features.last_mut().map(|f| &mut f.kind) else {
+            panic!("a Split Face")
+        };
+        *direction = Some(solidcraft_doc::Dir(solidcraft_kernel::api::record::Vec3::new(0.0, 0.0, 0.0)));
+        let reopened = crate::session_new(doc);
+        let id = reopened.doc.features.last().unwrap().id;
+        reopened.model.result(id).and_then(|r| r.error.clone())
+    };
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Cuts", "direction": [0, 0, 1]}));
+    let flat = zeroed(&s);
+    assert!(flat.as_ref().is_some_and(|e| e.contains("zero")), "{flat:?}");
+
+    let mut s = boxed();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.line3d", json!({"points": [[5, 15, 20], [35, 15, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 10, 20]], "body": "B", "sketch": "Marks", "direction": [0, 0, 1]}));
+    assert_eq!(faces_volume(&mut s, "B").0, 7);
+    let curve = zeroed(&s);
+    assert!(curve.as_ref().is_some_and(|e| e.contains("zero")), "{curve:?}");
+}
+
 /// The sheet's own cross-section at z = 15 as a 3D arc from edge to edge: swept along the mean
 /// normal of the sheet at it (the default, in the arc's plane), it halves the sheet.
 #[test]
