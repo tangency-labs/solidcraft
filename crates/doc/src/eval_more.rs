@@ -1448,7 +1448,23 @@ fn no_free_edge(st: &ModelState, body: &Option<crate::BodyName>, pick: Option<Ve
         return no_sheet(body);
     }
     match pick {
-        Some(p) => DocError::Invalid(format!("no free edge of the sheet lies at ({:.3}, {:.3}, {:.3}): pick one on the sheet", p.x, p.y, p.z)),
+        Some(p) => {
+            // A generic join can leave a separate solid in the sheet's body. Its edges are
+            // real body edges, but are not edges of any sheet panel.
+            let disconnected = st.surface_sheets.iter().any(|sheet| {
+                sheet.altered_by.is_some()
+                    && st.body(&sheet.body).is_some_and(|mb| {
+                        mb.body.lumps().is_ok_and(|pieces| pieces.len() > 1)
+                            && mb.body.classify_point(p).is_ok_and(|class| class != kernel::PointClass::Outside)
+                    })
+            });
+            let hint = if disconnected {
+                "the body includes a joined piece that is not connected to the sheet: pick a free edge on the sheet"
+            } else {
+                "pick one on the sheet"
+            };
+            DocError::Invalid(format!("no free edge of the sheet lies at ({:.3}, {:.3}, {:.3}): {hint}", p.x, p.y, p.z))
+        }
         None => DocError::Invalid("pick a free edge of the sheet".into()),
     }
 }
