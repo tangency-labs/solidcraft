@@ -2000,10 +2000,21 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         let same_drawings = |doc: &solidcraft_doc::Document| {
             doc.drawings.len() == entry.doc.drawings.len() && doc.drawings.iter().zip(&entry.doc.drawings).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
         };
+        // After a cancel or an undo the design's id counter is behind the ids given out, and
+        // Create Sketch raises it before the entry is taken: that step then holds the entry's
+        // design with the older counter (#30199).
+        let entry_state = |doc: &std::sync::Arc<solidcraft_doc::Document>| {
+            std::sync::Arc::ptr_eq(doc, &entry.doc)
+                || (doc.next_id < entry.doc.next_id && {
+                    let mut raised = (**doc).clone();
+                    raised.next_id = entry.doc.next_id;
+                    raised == *entry.doc
+                })
+        };
         same_before
             && same_drawings(&s.doc)
             && since.iter().all(|snap| snap.part.is_none() && same_drawings(&snap.doc))
-            && since.iter().enumerate().all(|(i, snap)| snap.active_sketch == Some(id) || (i == 0 && std::sync::Arc::ptr_eq(&snap.doc, &entry.doc)))
+            && since.iter().enumerate().all(|(i, snap)| snap.active_sketch == Some(id) || (i == 0 && entry_state(&snap.doc)))
     });
     let Some(entry) = current else {
         return Err(bad(cmd, "the undo history no longer leads back to where this sketch was opened: use Undo to go back"));

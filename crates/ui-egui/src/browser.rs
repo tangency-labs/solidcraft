@@ -703,13 +703,15 @@ fn selected_eye_drag_reuses_its_first_visibility_target() {
 enum Take {
     /// A second click on the same set removes it.
     Toggle,
-    /// A Shift range only adds.
+    /// Bodies already picked stay: a Shift range, and a component's row in As-Built and Rigid
+    /// Group ([`crate::dialogs_assembly::row_picks_bodies`]).
     Add,
 }
 
 /// Put these bodies into the open dialog's active input, the same way as clicking each one
 /// ([`pick_from_browser`]). Returns false when that input does not take bodies, so the click
-/// keeps its ordinary meaning. A Shift range only adds; a group or component toggles.
+/// keeps its ordinary meaning. A Shift range only adds; a group toggles, and so does a component
+/// except in As-Built and Rigid Group, which decide per row.
 fn offer_bodies(app: &mut SolveApp, names: &[String], take: Take) -> bool {
     let world = crate::open_meshing::session_world(&app.session);
     let picked: Vec<Sel> =
@@ -2700,11 +2702,11 @@ fn occurrence_rows_inner(
         }
     } else if r.clicked && !r.double && !rename_here {
         let names = app.session.occurrence_bodies(path, true).unwrap_or_default();
-        let nested_whole = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::row_adds_nested_whole(d, path));
-        if !offer_bodies(app, &names, if nested_whole { Take::Add } else { Take::Toggle }) {
+        let offered = crate::dialogs_assembly::row_picks_bodies(app, path, &names, |app, bodies, add| {
+            offer_bodies(app, bodies, if add { Take::Add } else { Take::Toggle })
+        });
+        if !offered {
             click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
-        } else if let Some(d) = app.dialog.as_mut() {
-            crate::dialogs_assembly::picked_whole_component(d, path, &names);
         }
     }
     if rename_here {
@@ -3646,9 +3648,11 @@ fn dialog_takes_body(app: &SolveApp) -> bool {
     app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept & crate::selection::BODIES != 0)
 }
 
-/// A plain click on a sketch (a Browser row or a History item) while Extrude, Revolve or Emboss
-/// is open gives the dialog every profile of that sketch (#6106). False when it is not one: the
-/// click then selects as usual.
+/// A plain click on a sketch (a Browser row or a History item) while a form that takes profiles
+/// is open (Extrude, Revolve, Emboss, Sweep, Loft, and the surface Extrude, Revolve, Sweep and
+/// Loft) gives the dialog every
+/// profile of that sketch (#6106, #7381). False when it is not one: the click then selects as
+/// usual.
 pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     let Some(mut d) = app.dialog.take() else { return false };
     let taken = d.pick_sketch(&app.session, id);
@@ -4497,7 +4501,7 @@ fn entry_row(
             && let Some(Sel::Feature { id }) = e.sel
             && pick_sketch_into_dialog(app, id)
         {
-            // Extrude, Revolve or Emboss took all the sketch's profiles (#6106).
+            // The open form took all the sketch's profiles (#6106, #7381).
             dialog_pick = true;
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());

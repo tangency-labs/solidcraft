@@ -28,7 +28,9 @@ mod panels;
 pub(crate) mod parts_list;
 pub(crate) mod placement;
 pub(crate) mod print;
+mod revision_table;
 pub(crate) mod revision_tag;
+pub(crate) mod table_window;
 mod templates;
 mod view_bodies;
 
@@ -76,6 +78,8 @@ pub struct State {
     strip: Option<Rect>,
     strip_sizes: [Option<egui::Vec2>; 2],
     settings: Option<Rect>,
+    /// A table's editor open in its own window ([`table_window`]).
+    table_window: Option<table_window::TableWindow>,
     /// What was selected in the other workspace when Drawing was entered (Design's selection while
     /// in Drawing, the drawing's while not): each workspace gets its own back when entered again.
     selection_away: Vec<solidcraft_engine::Sel>,
@@ -519,7 +523,8 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     let open = app.drawing_workspace.settings_open
         || app.drawing_workspace.options.is_some()
         || app.drawing_workspace.add_sheet.is_some()
-        || app.drawing_workspace.first_sheet.is_some();
+        || app.drawing_workspace.first_sheet.is_some()
+        || app.drawing_workspace.table_window.is_some();
     app.drawing_workspace.settings_open = false;
     app.drawing_workspace.sheet_menu = None;
     app.drawing_workspace.rename_sheet = None;
@@ -542,6 +547,7 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     app.drawing_workspace.shown_for = None;
     app.drawing_workspace.add_sheet = None;
     app.drawing_workspace.first_sheet = None;
+    app.drawing_workspace.table_window = None;
     app.drawing_workspace.settings = None;
     open
 }
@@ -585,7 +591,7 @@ pub(crate) fn follow_selection(app: &mut SolveApp) {
     if ours {
         close_panel(app);
     }
-    // A table's editor opens from a double-click only.
+    // A table opens nothing when picked, as before: its editor waits for a double-click.
     let kind = one
         .and_then(|object| page_for(app.session.drawing("drawing.inspect").ok()?, object))
         .filter(|kind| !matches!(*kind, "parts_list" | "revision_table"));
@@ -838,10 +844,10 @@ pub(crate) fn title_cell_at(
     matches!(cell.kind, CellKind::Text(_)).then_some(cell)
 }
 
-/// Where object `object` of `drawing` is edited, by what it is, as [`edit_object`] names it: the one
-/// rule the selection and the sheet menu's Edit follow. A table is named by its kind: a parts list's
-/// options are a page of the right panel; a revision table has no page here (its rows are edited in
-/// the revision table's own window, #18983), so nothing opens for it.
+/// Where object `object` of `drawing` is edited, by what it is, as [`edit_object`] names it: a page
+/// of the right panel or a tool card (a parts list's included), or for a revision table the table
+/// window. The one rule a double-click, a Browser row's Open, the sheet menu's Edit and the
+/// selection follow.
 pub(crate) fn page_for(drawing: &solidcraft_engine::doc::drawing::Drawing, object: u64) -> Option<&'static str> {
     use solidcraft_engine::doc::drawing::table::Kind;
     if drawing.view(object).is_some() {
@@ -874,7 +880,7 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "dimension" => ("drawing.dimension.edit", "dimension"),
         "note" => ("drawing.note.edit", "note"),
         "balloon" => ("drawing.balloon.edit", "balloon"),
-        "parts_list" => ("drawing.table.edit", "table"),
+        "parts_list" | "revision_table" => ("drawing.table.edit", "table"),
         "revision_tag" => ("drawing.revision.tag.edit", "tag"),
         "feature_frame" => ("drawing.gdt.frame.edit", "frame"),
         "datum_feature" => ("drawing.gdt.datum.edit", "datum"),
@@ -902,6 +908,11 @@ pub(super) fn edit_object(app: &mut SolveApp, kind: &str, object: u64) {
         "parts_list" => Tool::PartsList(Some(object)),
         "feature_frame" => Tool::Gdt(Some(object)),
         "datum_feature" => Tool::Datum(Some(object)),
+        // A revision table's editor is the table window, in place of whatever the right panel showed.
+        "revision_table" => {
+            close_panel(app);
+            return table_window::open(app, object);
+        }
         _ => return,
     };
     close_panel(app);
@@ -1522,6 +1533,7 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     first_sheet::show_picker(app, ctx);
     show_sheet_menu(app, ctx);
     show_delete_sheet(app, ctx);
+    table_window::show(app, ctx);
     drawing_settings::show(app, ctx);
     templates::show(app, ctx);
     if app

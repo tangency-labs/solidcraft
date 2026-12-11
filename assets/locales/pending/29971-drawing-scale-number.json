@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.drawing_panel.scale_unread": "Type the scale as 1:2, as a number such as 3 or 0.5, or as a fraction such as 1/4."
+  },
+  "ar": {
+    "ui.drawing_panel.scale_unread": "اكتب مقياس الرسم بالصيغة 1:2، أو كرقم مثل 3 أو 0.5، أو ككسر مثل 1/4."
+  },
+  "de": {
+    "ui.drawing_panel.scale_unread": "Maßstab als 1:2, als Zahl wie 3 oder 0.5 oder als Bruch wie 1/4 eingeben."
+  },
+  "he": {
+    "ui.drawing_panel.scale_unread": "הקלידו קנה מידה בצורה 1:2, כמספר כמו 3 או 0.5, או כשבר כמו 1/4."
+  },
+  "ja": {
+    "ui.drawing_panel.scale_unread": "尺度は 1:2 の形式、3 や 0.5 のような数値、または 1/4 のような分数で入力してください。"
+  },
+  "ko": {
+    "ui.drawing_panel.scale_unread": "축척은 1:2 형식, 3이나 0.5 같은 숫자, 또는 1/4 같은 분수로 입력하세요."
+  },
+  "vi": {
+    "ui.drawing_panel.scale_unread": "Nhập tỷ lệ dạng 1:2, một số như 3 hoặc 0.5, hoặc một phân số như 1/4."
+  },
+  "zh": {
+    "ui.drawing_panel.scale_unread": "请将比例输入为 1:2、3 或 0.5 之类的数字，或 1/4 之类的分数。"
+  }
+}
