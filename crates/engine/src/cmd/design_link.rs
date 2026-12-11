@@ -340,10 +340,13 @@ fn sources_through(drawings: &mut [Arc<Drawing>], map: impl Fn(&str) -> String) 
     changed
 }
 
-/// Whether two paths name one file: the same path, or (on native hosts) the same file through a
-/// symlink or a path with different case. A design can't link itself under either.
+/// Whether two paths name one file: the same path once `.` and `..` are worked out ([`absolute`]),
+/// or (on native hosts) the same file through a symlink or a path with different case. A design
+/// can't link itself under either. The disk is asked through [`solidcraft_io::vfs::same_file`], so
+/// a path the design-path rules refuse (a network location not allowed, a device) is never
+/// resolved, whichever caller asks (#14778). A path that isn't UTF-8 gets the text answer alone.
 pub(super) fn same_file(a: &Path, b: &Path) -> bool {
-    absolute(a) == absolute(b) || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    absolute(a) == absolute(b) || matches!((a.to_str(), b.to_str()), (Some(a), Some(b)) if solidcraft_io::vfs::same_file(a, b))
 }
 
 /// A component dependency cycle, with the repeated path closing the chain.
@@ -1046,6 +1049,22 @@ mod tests {
             std::os::unix::fs::symlink(&file, &alias).unwrap();
             assert!(same_file(&file, &alias));
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The self-link check applies the design-path rules itself: a network location not allowed
+    /// or a device is never resolved to compare it, whichever command asks (#14778).
+    #[test]
+    fn the_self_link_check_never_resolves_a_refused_path() {
+        let dir = folder("same-refused");
+        let own = dir.join("assembly.sc");
+        std::fs::write(&own, b"{}").unwrap();
+        let calls = solidcraft_io::vfs::file_calls();
+        for link in [r"\\server\share\assembly.sc", "//server/share/assembly.sc", r"\\?\UNC\server\share\a.sc", r"\\.\pipe\a.sc"] {
+            assert!(!same_file(&own, Path::new(link)), "{link}");
+            assert!(!same_file(Path::new(link), &own), "{link}");
+        }
+        assert_eq!(solidcraft_io::vfs::file_calls(), calls, "a refused path asked the file system");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
