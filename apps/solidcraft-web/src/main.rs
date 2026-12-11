@@ -775,6 +775,7 @@ mod web {
                 let (from, name, _) = self.rename_pending.remove(i);
                 if let Err(e) = result {
                     self.app.set_status(format!("{e}: the design keeps its name {from}"), true);
+                    files::rename_settled(&self.files, &from);
                     continue;
                 }
                 // Recent designs follow the new name.
@@ -794,6 +795,8 @@ mod web {
                 // An open tab of that file keeps its path and, when the name came from the file,
                 // the title that matches the file list (#11375).
                 solidcraft_ui_egui::documents::follow_file_rename(&mut self.app, &old, &new);
+                // Only now, with the tabs on the new name, may the two names be saved again.
+                files::rename_settled(&self.files, &from);
             }
         }
 
@@ -1735,6 +1738,7 @@ mod web {
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
+                        let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
                         let mut services = if !launch.persists() { Services::default() } else { Services {
                             // Open shows the browser's open dialog for a design where it has one
@@ -1753,6 +1757,22 @@ mod web {
                                     disk::OpenRoute::Panel => {
                                         panel.panel.set(true);
                                         Box::pin(std::future::ready(None))
+                                    }
+                                }
+                            })),
+                            // Insert Mesh: the same kinds of file, and the dialog allows several.
+                            pick_open_many: Some(Box::new(move |filters: &[solidcraft_ui_egui::OpenFilter]| {
+                                let offered = solidcraft_ui_egui::OpenFilter::every(filters);
+                                let exts: Vec<&str> = offered.iter().map(String::as_str).collect();
+                                match disk::open_route(disk::supported(), &exts) {
+                                    disk::OpenRoute::Disk => {
+                                        let opener = many_opener.clone();
+                                        Box::pin(async move { disk::pick_open(&opener).await.into_iter().collect() })
+                                    }
+                                    disk::OpenRoute::Upload => Box::pin(files::pick_uploads(&many_opener, &exts)),
+                                    disk::OpenRoute::Panel => {
+                                        many_panel.panel.set(true);
+                                        Box::pin(std::future::ready(Vec::new()))
                                     }
                                 }
                             })),

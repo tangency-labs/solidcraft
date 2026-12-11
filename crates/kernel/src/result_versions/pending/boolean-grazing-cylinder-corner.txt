@@ -1,0 +1,1 @@
+boolean: retain the crossing at a cylinder's grazing boundary corner when cutting a groove

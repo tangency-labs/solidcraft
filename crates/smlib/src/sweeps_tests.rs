@@ -35,6 +35,33 @@ fn extrusions_straight_and_drafted() {
     assert_close(solid_volume(&b, "frustum"), PI * 4.0 / 3.0 * (25.0 + r2 * r2 + 5.0 * r2), 1e-6, "drafted disc");
 }
 
+/// #29629: a section from a drawing with two consecutive arcs of nearly one circle (centres
+/// 6.4e-6 apart, radii 0.5 and 0.5000059) and three lines, extruded 100. The arcs join into one
+/// that ends where the lines start, and the prism is a valid closed solid of the section's area
+/// (its lines' shoelace sum and each arc's segment, r² (θ - sin θ) / 2) times 100: 705.5612549.
+/// The joined arc ended 5.7e-6 from the line after it, and the check refused the body.
+#[test]
+fn an_extrusion_of_arcs_of_nearly_one_circle_is_valid() {
+    let arc = |c: [f64; 2], radius: f64, from: f64, to: f64| Curve::Arc {
+        center: [c[0], c[1], -50.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start: from.to_radians(),
+        end: to.to_radians(),
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], -50.0], end: [b[0], b[1], -50.0] };
+    let profile = [
+        arc([-5.930429996274423, -22.47064000154307], 0.4999999868724225, 314.9999998231548, 359.99999896937163),
+        arc([-5.930435892062919, -22.470642463827772], 0.5000058826669371, 0.00028112310683724997, 52.775691578052836),
+        line([-5.627963834513, -22.072501110659005], [-7.82419, -20.57688]),
+        line([-7.82419, -20.57688], [-10.573654433848, -23.326345566151]),
+        line([-10.573654433848, -23.326345566151], [-5.576876616055, -22.824193383945]),
+    ];
+    let b = Brep::extrude(&profile, [0.0, 0.0, 1.0], 100.0, 0.0, DraftCorner::default(), true).unwrap();
+    assert_close(solid_volume(&b, "nearly one circle"), 705.5612549265004, 1e-6, "nearly one circle");
+}
+
 /// Two cubic pieces of a closed spline that run within 3e-7 mm of one straight line, from the
 /// design of #22584, closed into a stadium by two half circles and a line, drafted 10 degrees
 /// outward over 80 mm. Each piece's wall is a ruled patch a plane fits to within the zone
@@ -266,6 +293,48 @@ fn a_horn_torus_comes_out_as_its_nurbs() {
     let record = b.to_native().unwrap();
     solidcore_ops::record_check::validate(&record).unwrap();
     assert!(record.faces.iter().all(|f| !matches!(f.surface, solidcore_record::brep::Surface::Torus { .. })), "a torus label on a horn torus");
+}
+
+/// #27927: a thread starts 40 mm up a 60 mm shaft and runs off the far end.
+#[test]
+fn all_lateral_faces_of_a_partial_thread_offset_together() {
+    use solidcore_record::brep::Surface;
+
+    let axis = [0.0, 0.0, 1.0];
+    let seam = 0.6131;
+    let root_radius = 3.6468353065868144;
+    let outer_radius = 5.0;
+    let stock_profile = [Curve::Arc { center: [0.0; 3], axis, reference: [1.0, 0.0, 0.0], radius: outer_radius, start: seam, end: seam + TAU }];
+    let stock = Brep::extrude(&stock_profile, axis, 60.0, 0.0, DraftCorner::default(), true).unwrap();
+    let stock = Brep::from_round_shaft_record(&stock.to_native().unwrap(), true, &[]).unwrap().expect("a single round shaft");
+    // The groove section has the modeled thread's 2.5 mm pitch and continues beyond the shaft.
+    let section =
+        polygon(&[[0.0, root_radius, 39.6875], [0.0, 5.125, 38.834081216351294], [0.0, 5.125, 41.165918783648706], [0.0, root_radius, 40.3125]]);
+    let settings = ScrewSweepOptions { law: None, join_spline_walls: true, tolerance: 0.00025 };
+    let cutter = Brep::screw_sweep_with_options(&section, [0.0, 0.0, 40.0], axis, 2.5, 9.000000000000004, settings).unwrap();
+    let cutter = Brep::from_record(&cutter.to_native().unwrap(), true).unwrap();
+    let cut = stock.boolean(&cutter, crate::BooleanOp::Subtract).unwrap().unwrap();
+    let design = cut.to_native().unwrap();
+    let selected: Vec<_> =
+        design.faces.iter().enumerate().filter(|(_, face)| !matches!(face.surface, Surface::Plane { .. })).map(|(index, _)| index).collect();
+    assert_eq!(selected.len(), 27, "all cylindrical and screw-swept surfaces");
+    for &face in &selected {
+        if let Surface::Cylinder { frame, radius } = &design.faces[face].surface {
+            let [x, y, _] = frame.origin;
+            assert_eq!((x, y), (0.0, 0.0), "face {face} must keep the construction axis");
+            assert!([root_radius, outer_radius].contains(radius), "face {face} must keep its construction radius, was {radius:.17}");
+        }
+    }
+    let cut = Brep::from_record(&design, true).unwrap();
+    let moved = cut.offset_faces_by_index(&selected, -0.2).expect("all 27 lateral faces must move together");
+    let record = moved.to_native().unwrap();
+    let reopened = Brep::from_record(&record, true).unwrap();
+    // A solid has a bounded material region as well as the infinite exterior region.
+    let [_, material] = record.regions.as_slice() else { panic!("the offset must keep one bounded region") };
+    assert!(!material.void);
+    assert_eq!(material.shells.len(), 1);
+    assert_eq!(record.shells.len(), 1);
+    assert!(solid_volume(&reopened, "reopened offset thread") < cut.volume(1e-7).unwrap());
 }
 
 #[test]

@@ -233,11 +233,15 @@ fn is_k_factor_unfold(s: &str) -> bool {
     UnfoldMethod::parse(s) == Some(UnfoldMethod::KFactor)
 }
 
+/// The built-in steel rule's name. A feature may name it (`sheet.flange`'s `rule`) in a design
+/// that does not hold it.
+pub const STEEL_RULE_NAME: &str = "Steel (mm)";
+
 impl SheetRule {
     /// Default: Steel (mm), 2.5 mm, K 0.44, bend radius = Thickness.
     pub fn steel() -> SheetRule {
         SheetRule {
-            name: "Steel (mm)".into(),
+            name: STEEL_RULE_NAME.into(),
             thickness: "2.5 mm".into(),
             k_factor: "0.44".into(),
             bend_radius: "Thickness".into(),
@@ -485,13 +489,17 @@ const MAX_SHEET_THICKNESS: f64 = 1e4;
 pub(crate) const MIN_CORNER_GAP: f64 = 0.01;
 
 impl Document {
-    /// A rule by name, the active one, or the default steel rule.
+    /// A rule by name, the active one, or the default steel rule. The built-in steel rule's name
+    /// is that rule even where the design has rules of its own, unless one of them has its name.
     pub fn sheet_rule(&self, name: Option<&str>) -> SheetRule {
         let want = name.or(self.sheet.active.as_deref());
-        want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n))
-            .or_else(|| self.sheet.rules.first())
-            .cloned()
-            .unwrap_or_else(SheetRule::steel)
+        if let Some(rule) = want.and_then(|n| self.sheet.rules.iter().find(|r| r.name == n)) {
+            return rule.clone();
+        }
+        if want == Some(STEEL_RULE_NAME) {
+            return SheetRule::steel();
+        }
+        self.sheet.rules.first().cloned().unwrap_or_else(SheetRule::steel)
     }
 
     /// Evaluate a rule: `Thickness` in its expressions is the rule's thickness, even where the
@@ -794,12 +802,45 @@ pub struct FoldedBend {
     pub axis: (Vec3, Vec3),
 }
 
+#[cfg(test)]
+thread_local!(
+    /// The curves [`loop_lies_on`] has held a point against on this thread.
+    static TRIED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }
+);
+
 /// Whether every segment of `lp` lies on one of `curves` (its ends and its middle, within
 /// 0.0001 mm): the loop is made of those curves, or of parts of them.
 pub fn loop_lies_on(lp: &Loop2, curves: &[Seg2]) -> bool {
     const TOL: f64 = 1e-4;
-    let near = |p: Vec2| curves.iter().any(|c| c.point_at(c.closest_param(p)).dist(p) <= TOL);
+    let near = |p: Vec2| {
+        curves.iter().any(|c| {
+            #[cfg(test)]
+            TRIED.with(|t| t.set(t.get() + 1));
+            c.point_at(c.closest_param(p)).dist(p) <= TOL
+        })
+    };
     !lp.segs.is_empty() && lp.segs.iter().all(|g| near(g.start()) && near(g.mid()) && near(g.end()))
+}
+
+/// The regions of `regions` that are letters of the text `curves` (their outer loop lies on them,
+/// [`loop_lies_on`]), the first `max` of them. Each region is held only against the curves whose
+/// boxes meet its own, as [`Letters::is_letter`] holds a loop only against the letters whose box
+/// holds it: a cut of many holes beside a long text tests each hole against the few curves near
+/// it, not against every curve of the text.
+pub fn letters_among(regions: &[Region2], curves: &[Seg2], max: usize) -> Vec<Region2> {
+    // A curve's box is read off its polyline within a thousandth: grown well past that and the
+    // loop's own tolerance, no curve a point of the region lies on is left out.
+    let boxes: Vec<Aabb2> = curves.iter().map(|c| c.bounds().inflated(0.01)).collect();
+    regions
+        .iter()
+        .filter(|r| {
+            let b = r.outer.polyline(1e-3).bounds();
+            let near: Vec<Seg2> = curves.iter().zip(&boxes).filter(|(_, cb)| cb.meets(&b)).map(|(c, _)| *c).collect();
+            loop_lies_on(&r.outer, &near)
+        })
+        .take(max)
+        .cloned()
+        .collect()
 }
 
 /// Tells which loops of a sheet's flat pattern are letters: the text it carries (a sheet's
@@ -1070,6 +1111,43 @@ mod tests {
         // A loop only partly on them (a letter across the sheet's edge) is not on them.
         let notch = Loop2 { segs: vec![circle.segs[0], Seg2::Line { a: circle.segs[0].end(), b: Vec2::new(50.0, 50.0) }] };
         assert!(!loop_lies_on(&notch, &curves));
+    }
+
+    /// A text cut of a hundred letters of twenty conic pieces each (2,000 text curves) beside a
+    /// thousand round holes: each region is held against the curves near it, not against every
+    /// curve of the text. Held against all of them, each hole fails only after every curve and each
+    /// letter's point waits for its own curve: eight million closest points, seconds.
+    #[test]
+    fn letters_are_told_apart_from_holes_by_the_curves_near_them() {
+        let (mut regions, mut text) = (Vec::new(), Vec::new());
+        for i in 0..100 {
+            let c = Vec2::new(10.0 * f64::from(i % 50), 10.0 * f64::from(i / 50));
+            let at = |k: u32| {
+                let a = std::f64::consts::TAU * f64::from(k % 20) / 20.0;
+                c + Vec2::new(a.det_cos(), a.det_sin()) * 3.0
+            };
+            let segs: Vec<Seg2> = (0..20)
+                .map(|k| {
+                    let (a, b) = (at(k), at(k + 1));
+                    Seg2::Conic { a, apex: (a + b) * 0.5 + ((a + b) * 0.5 - c) * 0.05, b, w: 0.5 }
+                })
+                .collect();
+            text.extend(segs.iter().copied());
+            regions.push(Region2 { outer: Loop2 { segs }, holes: vec![] });
+        }
+        let holes: Vec<Region2> =
+            (0..1000).map(|k| Region2 { outer: Loop2::circle(Vec2::new(-100.0 - 10.0 * f64::from(k), 0.0), 2.0), holes: vec![] }).collect();
+        regions.splice(0..0, holes);
+        TRIED.with(|t| t.set(0));
+        let letters = letters_among(&regions, &text, 1000);
+        let tried = TRIED.with(std::cell::Cell::get);
+        // Every letter, and no hole.
+        assert_eq!(letters.len(), 100);
+        assert!(letters.iter().zip(&regions[1000..]).all(|(a, b)| a == b));
+        // Each point of a letter is held against its own and its neighbours' pieces, a hole against none.
+        assert!(tried < 1_000_000, "{tried} curves tried");
+        // The most asked for is kept to.
+        assert_eq!(letters_among(&regions, &text, 10).len(), 10);
     }
 
     #[test]

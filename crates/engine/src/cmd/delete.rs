@@ -25,7 +25,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.delete", "De
     .contract(&DELETE_CONTRACT)
     .output(output_schema_for::<SelectionDeleteResult>)
     .params(
-        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names]; preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
+        "items?: [selection items]; components?, occurrences?, canvases?, point_clouds?, joints?: [ids or names] (an occurrence goes alone while its component has others; a component's last occurrence takes the component with it, with its subcomponents, occurrences and features, as component.delete does);preserve_projection_link?: bool (default false, passed to sketch.delete including dry_run); dry_run?: bool → deleted, emptied_ink_sketches (if any), deleted_joints, would_fail, skipped (one undo step). With a drawing open, items are its views, annotations (feature control frames and datum features too), placed symbols and placed images ({type: drawing, drawing, object}); each view takes its annotations and placed symbols with it; a view with views projected or cut from it is refused, naming them, unless they are in items or contents: delete takes them too → views, dimensions, balloons, notes, centre_marks, centre_lines, centre_circles, tags, placed_symbols, sketches, fills, images?, feature_frames?, datum_features?: [the ids that went], deleted: the names of the views that went with those asked for",
     )];
 
 /// Run another command's body inside this one (so the whole delete is one undo step).
@@ -355,9 +355,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     // the person meant the mesh, so the face stands for its body (#18464).
     let mesh_names: Vec<String> =
         s.world_state().map(|w| w.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect()).unwrap_or_default();
-    let picked = |name: &str, feature: Option<u64>| match feature {
-        Some(id) => s.doc.feature(id),
-        None => s.doc.find_feature(name),
+    // A name alone is found as every command finds a construction feature by name: the active
+    // component's own first, and a name several share is refused with their ids (#28953).
+    let picked = |name: &str, feature: Option<u64>, what: &str| match feature {
+        Some(id) => Ok(s.doc.feature(id)),
+        None => super::construct::construction_feature(s, name, what, cmd),
     };
     for x in &items {
         match x {
@@ -374,17 +376,17 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // The picked feature by its id when the pick carries one: another can share its name
             // (#28984). An id that is gone deletes nothing, never a feature named like it.
-            Sel::Plane { name, feature } => match picked(name, *feature) {
+            Sel::Plane { name, feature } => match picked(name, *feature, "plane")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) => features.push(f.id),
                 _ => skip("the origin planes can't be deleted".into()),
             },
-            Sel::Axis { name, feature } => match picked(name, *feature) {
+            Sel::Axis { name, feature } => match picked(name, *feature, "axis")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionAxis { .. }) => features.push(f.id),
                 _ => skip("the origin axes can't be deleted".into()),
             },
             Sel::SketchMidpoint { .. } => skip("a midpoint belongs to its sketch edge".into()),
             Sel::PlacedSketchPoint { .. } => skip("a point on another copy of a part is deleted in its sketch".into()),
-            Sel::ConstructionPoint { name, feature } => match picked(name, *feature) {
+            Sel::ConstructionPoint { name, feature } => match picked(name, *feature, "construction point")? {
                 Some(f) if matches!(f.kind, FeatureKind::ConstructionPoint { .. }) => features.push(f.id),
                 _ => skip(format!("no construction point named \"{name}\"")),
             },
@@ -862,6 +864,22 @@ mod tests {
         }
     }
 
+    /// A plane given by name only (no feature id) is the active component's own, as every other
+    /// command finds a construction plane by name (#28953): two components may each hold a `Mid`.
+    #[test]
+    fn a_plane_given_by_name_deletes_the_active_components_own() {
+        let mut s = Session::default();
+        let plane = |s: &mut Session, component: &str, offset: f64| {
+            run(s, "component.create", json!({"name": component, "parent": 0}));
+            run(s, "construct.plane.offset", json!({"base": "XY", "offset": offset, "name": "Mid"}))["feature"].as_u64().unwrap()
+        };
+        let left = plane(&mut s, "Left", 5.0);
+        let right = plane(&mut s, "Right", 7.0);
+        run(&mut s, "selection.delete", json!({"items": [{"type": "plane", "name": "Mid"}]}));
+        assert!(s.doc.feature(left).is_some(), "Left's `Mid` stays");
+        assert!(s.doc.feature(right).is_none(), "the active component's own `Mid` goes");
+    }
+
     #[test]
     fn faces_alone_are_refused_and_hostile_input_too() {
         let (mut s, _) = part();
@@ -1039,8 +1057,9 @@ mod tests {
         json!(ids_of.iter().map(|id| ids::encode(*id)).collect::<Vec<_>>())
     }
 
-    /// A revision tag is selected and deleted like a note: by its id, in one undo step that brings
-    /// it back; a dry run lists it and changes nothing. Its revision row stays.
+    /// A revision tag is selected and deleted like a note: Select All on its sheet takes it, and it
+    /// goes by its id, in one undo step that brings it back; a dry run lists it and changes nothing.
+    /// Its revision row stays.
     #[test]
     fn a_selected_revision_tag_is_deleted_in_one_undo_step() {
         let (mut s, [front, ..], _, _, drawing) = sheet_objects();
@@ -1048,6 +1067,8 @@ mod tests {
         let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
         let tag = run(&mut s, "drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [200.0, 40.0]}))["tag"].clone();
         let tag = ids::decode(tag.as_str().unwrap()).unwrap();
+        run(&mut s, "select.all", json!({"sheet": sheet}));
+        assert!(s.selection.contains(&Sel::Drawing { drawing, object: tag }), "Select All takes the sheet's tags: {:?}", s.selection);
         run(&mut s, "select.set", json!({"items": [item(drawing, tag)]}));
         assert_eq!(s.selection, [Sel::Drawing { drawing, object: tag }]);
         let record = s.drawing("test").unwrap().clone();

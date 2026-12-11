@@ -2,7 +2,7 @@
 //! revision where it was clicked, until Esc or Finish, and the tag is drawn under the pointer as it
 //! will be placed. A selected tag (a click on it, a double-click or its Browser row) shows the same
 //! panel, to change its size or text. Every change is one `drawing.revision.tag.*` command; the
-//! record checks what is typed.
+//! card refuses a size that is no number, and the record checks the rest.
 use serde_json::{Map, Value, json};
 use solidcraft_engine::doc::ids;
 use solidcraft_kernel::api::record::Vec2;
@@ -12,7 +12,7 @@ use super::close_panel;
 use crate::{
     SolveApp,
     drawing_sheet_page::{Marks, OnScreen},
-    ui_kit::{self, Button},
+    ui_kit::Action,
 };
 
 /// The panel's fields as typed, for the tag they were filled from (none while placing).
@@ -43,29 +43,25 @@ struct Shown {
 /// How finely a preview's letters are flattened, on paper, as the Note tool's are.
 const PREVIEW_TOLERANCE_MM: f64 = 0.01;
 
-/// A typed size as the command takes it: a number when it reads as one, else the text, which the
-/// record refuses with its own words.
-fn size_value(typed: &str) -> Value {
-    typed.parse::<f64>().ok().filter(|size| size.is_finite()).map_or_else(|| Value::String(typed.into()), Value::from)
+/// A typed size: none while the field is empty (a new tag takes the record's size, a placed tag
+/// keeps its own), else millimetres. Text that is no number is refused with the card's words, as
+/// the parts list's card refuses it ([`super::parts_list::millimetres`]); the record checks the
+/// range.
+fn typed_size(typed: &str) -> Result<Option<f64>, String> {
+    if typed.trim().is_empty() { Ok(None) } else { super::parts_list::millimetres(typed).map(Some) }
 }
 
 /// What `drawing.revision.tag.add` takes for a tag bound to `row` at `point` on `sheet`, with the
 /// size and text typed when there are any (else the record's size, and the row's revision).
-fn add_params(draft: &Draft, row: u64, sheet: u64, point: Vec2) -> Value {
+fn add_params(draft: &Draft, size: Option<f64>, row: u64, sheet: u64, point: Vec2) -> Value {
     let mut params = json!({"row": ids::encode(row), "sheet": ids::encode(sheet), "at": [point.x, point.y]});
-    let size = draft.size.trim();
-    if !size.is_empty() {
-        params["size_mm"] = size_value(size);
+    if let Some(size) = size {
+        params["size_mm"] = size.into();
     }
     if !draft.text.is_empty() {
         params["text"] = draft.text.clone().into();
     }
     params
-}
-
-fn field(ui: &mut egui::Ui, label: &str, name: &str, value: &mut String, hint: &str) {
-    let response = ui_kit::row(ui, label, |ui| ui_kit::text_field_reserving(ui, value, hint, 0.0).1);
-    crate::scenario::publish_rect(&format!("drawing:revision_tag:{name}"), response.rect);
 }
 
 /// What the panel says without a revision row to tag: where to add one. The ribbon's own entries
@@ -77,7 +73,7 @@ pub(crate) fn no_revision_note() -> String {
     tr!("ui.drawing_revision_tag.no_revision", search = &search, command = &command)
 }
 
-pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>) {
+pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64>) {
     let Ok(drawing) = app.session.drawing("drawing.inspect").cloned() else { return };
     let tag = selected.and_then(|id| drawing.revision_tag(id).cloned());
     if selected.is_some() && tag.is_none() {
@@ -105,28 +101,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
         (None, Some(row)) => tr!("ui.drawing_revision_tag.place", revision = row.revision.as_str()),
         (None, None) => no_revision_note(),
     };
-    let fields = tag.is_some() || newest.is_some();
-    let (close, save) = super::inset(ui, |ui| {
-        ui_kit::text(ui, &note, ui_kit::Text::Note("drawing_revision_tag_note"));
-        if fields && let Some(draft) = app.drawing_workspace.revision_tag.as_mut() {
-            field(ui, tr!("ui.drawing_panel.size"), "size", &mut draft.size, tr!("ui.drawing_panel.default"));
-            // A lost tag shows its lost revision whatever its text says (`RevisionRecord::tag_text`).
-            let lost = tag.as_ref().is_some_and(|tag| tag.lost.is_some());
-            ui.add_enabled_ui(!lost, |ui| field(ui, tr!("ui.drawing_panel.text"), "text", &mut draft.text, ""));
-            if !lost {
-                ui_kit::text(ui, tr!("ui.drawing_revision_tag.text_hint"), ui_kit::Text::Note("drawing_revision_tag_text_hint"));
-            }
-        }
-        // A placing tool ends with Finish (D08); a placed tag's options with Cancel and OK, as a note's do.
-        if tag.is_none() {
-            return (super::panels::finish_placement(ui), false);
-        }
-        ui.separator();
-        ui.horizontal(|ui| {
-            (ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked(), ui_kit::button(ui, tr!("ui.heading_ok"), Button::Normal).clicked())
-        })
-        .inner
-    });
+    let lost = tag.as_ref().is_some_and(|tag| tag.lost.is_some());
+    let mut draft = app.drawing_workspace.revision_tag.take().unwrap_or_default();
+    let refused = typed_size(&draft.size).err();
+    let typed = (tag.is_some() || newest.is_some()).then_some((&mut draft.size, &mut draft.text));
+    let rows = crate::drawing_revision_tag_tool_panel::Rows { note: &note, typed, lost, refused: refused.as_deref() };
+    let answer = crate::drawing_revision_tag_tool_panel::card(app, ctx, tag.is_none(), rows);
+    app.drawing_workspace.revision_tag = Some(draft);
+    // Finish, Cancel, Escape or the close button; OK saves what changed.
+    let (close, save) = (answer == Some(Action::Cancel), answer == Some(Action::Ok));
     if close {
         close_panel(app);
         return;
@@ -134,9 +117,11 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui, selected: Option<u64>
     let (Some(tag), Some(draft), true) = (tag, app.drawing_workspace.revision_tag.as_ref(), save) else { return };
     // Only what changed: an empty size keeps the tag's; an empty text shows the revision again.
     let mut set = Map::new();
-    let size = draft.size.trim();
-    if !size.is_empty() && size != tag.size_mm.to_string() {
-        set.insert("size_mm".into(), size_value(size));
+    // OK waits while the size is refused, so a size here is a number.
+    if let Ok(Some(size)) = typed_size(&draft.size)
+        && size != tag.size_mm
+    {
+        set.insert("size_mm".into(), size.into());
     }
     let text = Some(draft.text.clone()).filter(|text| !text.is_empty());
     if text != tag.text {
@@ -160,8 +145,12 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let Some(row) = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.revisions.newest(None).map(|row| row.id)) else {
         return;
     };
+    // A size the card refuses shows and places nothing; the card says why.
+    let Ok(size) = app.drawing_workspace.revision_tag.as_ref().map_or(Ok(None), |draft| typed_size(&draft.size)) else {
+        return;
+    };
     let mut draft = app.drawing_workspace.revision_tag.take().unwrap_or_default();
-    let params = add_params(&draft, row, sheet, point);
+    let params = add_params(&draft, size, row, sheet, point);
     // Worked out once for what is typed, on a copy of the session, and then only moved with the
     // pointer: a tag's drawing doesn't depend on where it sits.
     let key = (row, sheet, draft.size.trim().to_owned(), draft.text.clone(), app.session.revision);

@@ -819,6 +819,42 @@ fn motion_play_preview_keeps_an_exploded_views_shift() {
     assert!(shown.iter().flatten().zip(applied.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9), "{shown:?} vs {applied:?}");
 }
 
+/// A part kept at the mirror image of a moving part follows it through a study wherever the study
+/// is sampled, as it does when the study is played. B slides 20 mm along x, and its mirror image
+/// across XZ slides with it: exported, traced, plotted and previewed, it used to stay put.
+#[test]
+fn a_mirror_image_follows_its_part_through_a_study_everywhere() {
+    let mut s = rail();
+    let r = run(&mut s, "component.mirror", json!({"components": ["B"], "plane": "XZ"}));
+    let mirror = r["mirrored"][0]["occurrence"].as_u64().unwrap();
+    let name = s.doc.occurrences.iter().find(|o| o.id == mirror).map(|o| o.name.clone()).unwrap();
+    // A corner of the image: B's (25, 5, 5) reflected.
+    let at = super::world_point(&s, mirror, Vec3::new(25.0, 5.0, 5.0));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6, "{what}: {got}, want {want}");
+
+    let exported = run(&mut s, "motion.export", json!({"study": "Push"}));
+    let x = |k: usize, n: &str| {
+        exported["samples"][k]["positions"].as_array().and_then(|p| p.iter().find(|q| q["occurrence"] == n)).map(|q| q["pose"]["origin"][0].clone())
+    };
+    let (b0, b1) = (x(0, "B:1").and_then(|v| v.as_f64()).unwrap(), x(10, "B:1").and_then(|v| v.as_f64()).unwrap());
+    let (m0, m1) = (x(0, &name).and_then(|v| v.as_f64()).unwrap(), x(10, &name).and_then(|v| v.as_f64()).unwrap());
+    near(b1 - b0, 20.0, "exported B");
+    near(m1 - m0, 20.0, "exported mirror image");
+
+    let point = json!([at.x, at.y, at.z]);
+    let traced = run(&mut s, "motion.trace", json!({"occurrence": mirror, "point": point, "study": "Push"}));
+    let last = traced["points"].as_array().and_then(|p| p.last()).cloned().unwrap();
+    near(last[0].as_f64().unwrap(), at.x + 20.0, "traced");
+    let plotted = run(&mut s, "motion.plot", json!({"study": "Push", "occurrence": mirror, "point": point}));
+    near(plotted["point"]["position"][10][0].as_f64().unwrap(), at.x + 20.0, "plotted");
+
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10, "preview": true}));
+    assert!(s.drag_moves().contains_key(&mirror), "the preview shows the image moved");
+    run(&mut s, "motion.play", json!({"study": "Push", "step": 10}));
+    near(super::world_point(&s, mirror, Vec3::new(25.0, 5.0, 5.0)).x, at.x + 20.0, "played");
+}
+
 /// A placement's name in a motion CSV is one field, whatever it holds (#12728). A comma is kept in
 /// quotes, where it used to become a space; a quote or a line break no longer splits the row; and a
 /// name that a spreadsheet would run as a formula opens as text.
@@ -995,6 +1031,41 @@ fn exploded_views_show_without_changing_the_design() {
         (run(&mut s, "inspect.measure", json!({"bodies": [names[1]]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(0.0) - 50.0).abs() < 1e-6
     );
     assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(2));
+}
+
+/// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
+/// of the placements still in the design from one look through it: a look through the design for
+/// each move took 10 s of every refresh.
+#[test]
+fn a_shown_exploded_view_of_every_placement_is_checked_against_the_design_once() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "B"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let b = occ(&s, "B");
+    let d = s.doc_mut();
+    let seed = d.occurrences.iter().find(|o| o.id == b).unwrap().clone();
+    let mut id = d.next_id;
+    while d.occurrences.len() < 100_000 {
+        let mut o = seed.clone();
+        (o.id, o.name) = (id, format!("B:{id}"));
+        d.occurrences.push(o);
+        id += 1;
+    }
+    d.next_id = id;
+    let view = s.doc_mut().allocate_id().unwrap();
+    let moves = s.doc.occurrences.iter().map(|o| (o.id, Vec3::new(0.0, 0.0, 10.0))).collect();
+    s.doc_mut().assembly.exploded.push(solidcraft_doc::motion::ExplodedView { id: view, name: "Apart".into(), moves });
+    run(&mut s, "explode.show", json!({"view": view}));
+    assert_eq!((s.pending_moves.len(), s.exploded.len()), (100_000, 100_000));
+    // A placement leaves the design: the next refresh drops its move and keeps the others.
+    let gone = s.doc_mut().occurrences.pop().unwrap().id;
+    let started = std::time::Instant::now();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1 mm"}));
+    let took = started.elapsed();
+    assert!(!s.pending_moves.contains_key(&gone) && !s.exploded.contains_key(&gone));
+    assert_eq!((s.pending_moves.len(), s.exploded.len()), (99_999, 99_999));
+    assert!(took < std::time::Duration::from_secs(3), "the refresh took {took:?}");
 }
 
 /// An exploded view's move is a world translation: a part inside a component turned 90° about z
@@ -1685,6 +1756,71 @@ fn export_animation_streams_gif_in_two_passes_above_palette_budget() {
     let gct_len = 3 << ((bytes[10] & 7) + 1);
     let has_blue = bytes[13..13 + gct_len].as_chunks::<3>().0.iter().any(|c| c[2] > 180 && c[0] < 60);
     assert!(has_blue, "expected blue in global palette under tight budget");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The section's `hatch` reaches every frame (#30192): with it off the cut faces are drawn plain
+/// (`plain_cap`), as the viewport and a picture draw them, in each format, with the GIF palette in
+/// one pass or two, for a study, an exploded view and a camera-only orbit, and for a slice; with it
+/// on they are hatched. A section keeps the export off the GPU sequence path (its cuts are not
+/// moved by the motion slots), so every frame is drawn from its own scene.
+#[test]
+fn export_animation_draws_cuts_plain_when_the_section_hatch_is_off() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let mut s = rail();
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 0]]}]}));
+    run(&mut s, "explode.create", json!({"name": "Apart", "scale": 1}));
+    let dir = out_dir("section_hatch");
+    // Each scene drawn: its cut count and whether its cut faces are plain.
+    let seen: Arc<Mutex<Vec<(usize, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec: Box<crate::capture::Renderer> = Box::new({
+        let seen = Arc::clone(&seen);
+        move |scene, cam, w, h| {
+            seen.lock().unwrap().push((scene.clip.len(), scene.plain_cap));
+            cpu(scene, cam, w, h)
+        }
+    });
+    let begins = Arc::new(AtomicUsize::new(0));
+    let seq: Box<crate::capture::SequenceRenderer> = Box::new({
+        let begins = Arc::clone(&begins);
+        move |_scene, _w, _h| {
+            begins.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+    });
+    for hatch in [false, true] {
+        for slice in [None, Some(2.0)] {
+            let mut section = json!({"plane": "XZ", "at": 5, "hatch": hatch});
+            if let Some(t) = slice {
+                section["slice"] = json!(t);
+            }
+            run(&mut s, "inspect.section", section);
+            let cuts = if slice.is_some() { 2 } else { 1 };
+            let exports = [
+                ("png", json!({"study": "Push", "path": dir.join("frames").to_string_lossy()})),
+                ("gif", json!({"study": "Push", "path": dir.join("push.gif").to_string_lossy()})),
+                ("apng", json!({"study": "Push", "path": dir.join("push.apng").to_string_lossy()})),
+                ("explode", json!({"view": "Apart", "back": true, "path": dir.join("apart.gif").to_string_lossy()})),
+                (
+                    "orbit",
+                    json!({"camera_keys": [{"at": 0.0, "yaw": 0.0}, {"at": 1.0, "yaw": 1.0}], "path": dir.join("orbit.gif").to_string_lossy()}),
+                ),
+            ];
+            for (what, mut p) in exports {
+                p.as_object_mut().unwrap().extend(json!({"samples": 3, "width": 16, "height": 16}).as_object().unwrap().clone());
+                // The second budget holds one frame of three, so a GIF takes two passes.
+                for budget in [u64::MAX, 16 * 16] {
+                    let at = format!("{what}, budget {budget}, hatch {hatch}, slice {slice:?}");
+                    super::animation::export_with_budget(&s, &p, Some(&*rec), Some(&*seq), budget).unwrap();
+                    let drawn = std::mem::take(&mut *seen.lock().unwrap());
+                    assert!(!drawn.is_empty(), "{at}: nothing drawn");
+                    assert!(drawn.iter().all(|&(c, plain)| c == cuts && plain == !hatch), "{at}: (cuts, plain) per frame {drawn:?}");
+                    assert_eq!(begins.swap(0, Ordering::Relaxed), 0, "{at}: a section draws frame by frame");
+                }
+            }
+        }
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 #[test]
@@ -2819,6 +2955,72 @@ fn associative_trace_follows_parametric_study_and_warns_when_broken() {
     assert!(s.model.result(sketch_id).and_then(|r| r.warning.as_ref()).is_none());
 }
 
+/// What a kept trace reads is gathered along the joints from its part, a pass for each link of a
+/// chain: whether a joint's end is grounded is looked up, not searched for through the design on
+/// every pass. A trace at the end of a chain of 3,000 hinges took 19 s for each refresh.
+#[test]
+fn a_trace_at_the_end_of_a_long_chain_gathers_its_joints_in_a_fraction_of_a_second() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40.0, "width": 40.0, "height": 3.0, "corner": [-20.0, -40.0, 0.0], "operation": "new", "body_name": "BasePlate"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 40.0, "width": 40.0, "height": 3.0, "corner": [-20.0, 0.0, 0.0], "operation": "new", "body_name": "LidPlate"}),
+    );
+    run(&mut s, "component.create", json!({"name": "Base", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["BasePlate"], "component": "Base"}));
+    run(&mut s, "component.create", json!({"name": "Lid", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["LidPlate"], "component": "Lid"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Base:1", "grounded": true}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "flip": true,
+        "a": {"occurrence": "Base", "point": [0.0, 0.0, 3.0], "z": [1.0, 0.0, 0.0]},
+        "b": {"occurrence": "Lid", "point": [0.0, 0.0, 3.0], "z": [1.0, 0.0, 0.0]}}),
+    );
+    let hinge = s.doc.assembly.joints[0].clone();
+    let lid = s.doc.occurrences.iter().find(|o| o.id == hinge.b.occurrence).unwrap().clone();
+    // 3,000 more lids, each hinged to the one before; the joints are listed from the base out, so
+    // gathering from the far end takes one link a pass.
+    let d = s.doc_mut();
+    let mut next = d.next_id;
+    let mut prev = lid.id;
+    for _ in 0..3000 {
+        let mut o = lid.clone();
+        (o.id, o.name) = (next, format!("Lid:{next}"));
+        let mut j = hinge.clone();
+        (j.id, j.name) = (next + 1, format!("Hinge{}", next + 1));
+        (j.a.occurrence, j.b.occurrence) = (prev, o.id);
+        d.occurrences.push(o);
+        d.assembly.joints.push(j);
+        prev = next;
+        next += 2;
+    }
+    d.next_id = next;
+    let last = s.doc.assembly.joints.last().unwrap().id;
+    let trace = solidcraft_doc::motion::MotionTrace {
+        sketch: 0,
+        wire: String::new(),
+        occurrence: vec![prev],
+        point: solidcraft_doc::joints::JointOrigin::new(prev, hinge.b.snap.clone()),
+        motion: solidcraft_doc::motion::TraceMotion::Joint { joint: last, index: 0, from: json!(0), to: json!(1) },
+        samples: None,
+        seeds: Vec::new(),
+    };
+    let started = std::time::Instant::now();
+    let (occurrences, joints) = super::associative::graph(&s, &trace);
+    let took = started.elapsed();
+    // Every lid, the base the first hinge holds it to, and every hinge.
+    assert_eq!(occurrences, s.doc.occurrences.iter().map(|o| o.id).collect::<std::collections::BTreeSet<u64>>());
+    assert_eq!(joints, s.doc.assembly.joints.iter().map(|j| j.id).collect::<std::collections::BTreeSet<u64>>());
+    assert!(took < std::time::Duration::from_secs(2), "gathering the chain took {took:?}");
+}
+
 #[test]
 fn motion_study_exprs_survive_save_open_and_reject_mismatched_lengths() {
     let mut s = slider_and_hinge_with_params();
@@ -2847,6 +3049,35 @@ fn joint_edit_type_change_across_units_drops_study_exprs() {
     run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "revolute"}));
     assert!(!s.doc.assembly.studies[0].keys[0].has_exprs());
     run(&mut s, "motion.play", json!({"study": "Travel", "step": 10}));
+}
+
+/// A study key on a value the joint's new type no longer has goes with the change, as a deleted
+/// joint's keys go. A cylindrical joint's turn (value 0) and slide (value 1) keyed, then the joint
+/// made a slider, which has one value: the slide's key stayed, played into a second value the
+/// slider has not got, and `motion.study` refused the keys listed back ("joint 7 has no moving
+/// value 1").
+#[test]
+fn a_key_on_a_value_a_joint_loses_with_its_type_goes() {
+    let mut s = rail();
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "cylindrical"}));
+    let keys = json!([{"joint": "Rail", "points": [[0, 10], [10, 20]]}, {"joint": "Rail", "index": 1, "points": [[0, 0], [10, 90]]}]);
+    run(&mut s, "motion.study", json!({"name": "Spin", "steps": 10, "keys": keys}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "type": "slider"}));
+    let listed = run(&mut s, "motion.list", json!({}))["studies"][0]["keys"].clone();
+    assert_eq!(listed.as_array().map(Vec::len), Some(1), "{listed}");
+    assert_eq!(listed[0]["index"], 0, "{listed}");
+    run(&mut s, "motion.study", json!({"study": "Spin", "keys": listed}));
+    run(&mut s, "motion.play", json!({"study": "Spin", "step": 5}));
+    let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| j.values.len());
+    assert_eq!(rail, Some(1), "the slider keeps its one value");
+    // The type change undone, the joint is cylindrical again with both keys.
+    for _ in 0..3 {
+        if s.doc.assembly.joints.iter().any(|j| j.name == "Rail" && j.kind == solidcraft_doc::joints::JointKind::Cylindrical) {
+            break;
+        }
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(s.doc.assembly.studies[0].keys.len(), 2);
 }
 #[test]
 fn motion_list_round_trips_expressions_through_motion_study() {
@@ -4002,8 +4233,8 @@ fn saved_route_od_only_supplies_clearance_against_requested_parts() {
     let err = |s: &mut Session, params: &Value| {
         let e = s.execute("route.check", params).unwrap_err().to_string();
         // Both refusals: `od` without a target, and a target without `od` (its message names
-        // `against` alone, as before `solved_against` existed).
-        assert!(e.contains("give `od` and `against`"), "{e}");
+        // `against` alone, as before `solved_against` and `wall` existed).
+        assert!(e.contains("give `od`"), "{e}");
     };
     let mut explicit = check.clone();
     explicit["od"] = json!(6);
@@ -4875,6 +5106,384 @@ fn solved_interference_runs_on_anchors_given_in_the_call() {
     assert!(samples[0]["parts"][0]["volume_mm3"].as_f64().is_some_and(|v| v > 0.99), "{checked}");
 }
 
+/// The hairpin's two-block fixture with the fold accepted where it lies plain: the arm at
+/// −15°, where the fold crosses the mirror side. Returns the reopened session and the check
+/// run at the symmetric pose, 0°.
+fn hairpin_accepted() -> (Session, Value) {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Hairpin",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60],
+            "od": 4
+        }),
+    );
+    for (name, x) in [("Side block", 10.0), ("Mirror block", -10.0)] {
+        run(&mut s, "component.create", json!({"name": name, "activate": true, "grounded": true}));
+        run(&mut s, "solid.box", json!({"center": [x, 40, 12], "length": 6, "width": 6, "height": 6, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    // The control: at the symmetric pose, cold, the fold lands where neither block is.
+    let cold = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+    );
+    assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert!(
+        cold["solved_interference"]["samples"].as_array().unwrap().iter().all(|sample| sample["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["result"] == "no_overlap")),
+        "{cold}"
+    );
+    // Accept the fold where the arm holds it plain.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    let accepted = run(&mut s, "route.accept", json!({"route": "Hairpin"}));
+    assert_eq!(accepted["spans"].as_u64(), Some(1), "{accepted}");
+    assert!((accepted["length_mm"].as_f64().unwrap_or(f64::NAN) - 60.0).abs() < 1e-9, "{accepted}");
+    // The acceptance is what a design file saves: it survives the save and reopen.
+    let saved = s.doc.to_json();
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+    run(&mut reopened, "joint.drive", json!({"joint": "Turn", "value": 0}));
+    let listed = run(&mut reopened, "route.list", json!({}));
+    assert_eq!(listed["routes"][0]["accepted"]["spans"].as_u64(), Some(1), "{listed}");
+    let checked = run(
+        &mut reopened,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["Side block:1", "Mirror block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+    );
+    (reopened, checked)
+}
+
+/// An accepted installation follows through the save and reopen, and the check reads the cable
+/// the user installed: the fold accepted at −15° still lies on the mirror side at the symmetric
+/// pose, where the cold solve of the same route stands on neither side.
+#[test]
+fn an_accepted_installation_follows_through_save_and_reopen() {
+    let (mut s, checked) = hairpin_accepted();
+    assert_eq!(checked["shape"]["followed_accepted"], json!(true), "{checked}");
+    let samples = checked["solved_interference"]["samples"].as_array().unwrap();
+    let verdict = |sample: &Value, part: &str| sample["parts"].as_array().unwrap().iter().find(|p| p["part"] == part).unwrap().clone();
+    for sample in samples {
+        assert_eq!(verdict(sample, "Mirror block:1")["result"], "overlap", "{checked}");
+        assert_eq!(verdict(sample, "Side block:1")["result"], "no_overlap", "{checked}");
+    }
+    // The Cable body follows the accepted installation too: at the symmetric pose it lies on
+    // the mirror side, where its cold rebuild of the same route stands on neither.
+    run(&mut s, "route.body", json!({"route": "Hairpin", "body_name": "Cable"}));
+    run(&mut s, "motion.study", json!({"name": "Hold", "steps": 1, "keys": [{"joint": "Turn", "points": [[0, 0], [1, 0]]}]}));
+    let found = run(&mut s, "motion.interference", json!({"study": "Hold", "occurrences": ["root"], "against": ["Side block:1", "Mirror block:1"]}));
+    let collisions = found["collisions"].as_array().unwrap();
+    assert!(collisions.iter().any(|c| c["a"] == "Mirror block:1"), "{found}");
+    assert!(!collisions.iter().any(|c| c["a"] == "Side block:1"), "{found}");
+}
+
+/// The acceptance anchors the branch where the pose is near it, and yields to the geometry
+/// where it is not: at −30°, 45° past the acceptance, the seeded check and the cold solve of
+/// the same route agree exactly (the arm has swung the fold plainly onto the side block, and
+/// the geometry leaves one shape to find).
+#[test]
+fn an_acceptance_anchors_nearby_and_yields_to_the_geometry_far_away() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Hairpin",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60],
+            "od": 4
+        }),
+    );
+    for (name, x) in [("Side block", 10.0), ("Mirror block", -10.0)] {
+        run(&mut s, "component.create", json!({"name": name, "activate": true, "grounded": true}));
+        run(&mut s, "solid.box", json!({"center": [x, 40, 12], "length": 6, "width": 6, "height": 6, "body_name": name}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+    }
+    let at = |s: &mut Session, from: f64, against: &str| {
+        run(
+            s,
+            "route.check",
+            json!({"route": "Hairpin", "od": 4, "solved_against": [against], "joint": "Turn", "from": from, "to": from, "samples": 2}),
+        )
+    };
+    // Far past the acceptance the seeded chain and the cold solve agree: both find the fold
+    // the arm has swung onto the side block.
+    let cold = at(&mut s, -30.0, "Side block:1");
+    assert!(cold["shape"]["followed_accepted"].is_null(), "{cold}");
+    assert_eq!(cold["solved_interference"]["samples"][0]["parts"][0]["result"], "overlap", "{cold}");
+    let cold_volume = cold["solved_interference"]["samples"][0]["parts"][0]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    run(&mut s, "route.accept", json!({"route": "Hairpin"}));
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -30}));
+    let seeded = at(&mut s, -30.0, "Side block:1");
+    assert_eq!(seeded["shape"]["followed_accepted"], json!(true), "{seeded}");
+    assert_eq!(seeded["solved_interference"]["samples"][0]["parts"][0]["result"], "overlap", "{seeded}");
+    let seeded_volume = seeded["solved_interference"]["samples"][0]["parts"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((seeded_volume - cold_volume).abs() < 1e-9, "{seeded} against {cold}");
+}
+
+/// An acceptance answers the route's anchors and lengths as they were: replacing either clears
+/// it, and a diameter or name edit keeps it.
+#[test]
+fn editing_a_route_clears_its_accepted_installation() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({
+            "name": "Dress pack",
+            "anchors": [
+                {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+                {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}
+            ],
+            "lengths": [60]
+        }),
+    );
+    run(&mut s, "route.accept", json!({"route": "Dress pack"}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["accepted"].is_object(), "{listed}");
+    // A diameter edit keeps the acceptance: the centreline it records is unchanged.
+    run(&mut s, "route.edit", json!({"route": "Dress pack", "od": 5}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["accepted"].is_object(), "{listed}");
+    // Replacing the lengths clears it: the acceptance answered a different cable.
+    run(&mut s, "route.edit", json!({"route": "Dress pack", "lengths": [65]}));
+    let listed = run(&mut s, "route.list", json!({}));
+    assert!(listed["routes"][0]["accepted"].is_null(), "{listed}");
+    let checked = run(&mut s, "route.check", json!({"route": "Dress pack", "joint": "Turn", "from": 0, "to": 0, "samples": 2}));
+    assert!(checked["shape"]["followed_accepted"].is_null(), "{checked}");
+}
+
+/// `route.accept` refuses what it cannot accept: a route without lengths (no shape to accept),
+/// and a cable too short for where the parts are placed.
+#[test]
+fn route_accept_refuses_what_it_cannot_solve() {
+    let mut s = arm();
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Path", "anchors": [{"occurrence": "A", "point": [10, 0, 5]}, {"occurrence": "B", "point": [0, 30, 5]}]}),
+    );
+    let e = s.execute("route.accept", &json!({"route": "Path"})).unwrap_err().to_string();
+    assert!(e.contains("lengths"), "{e}");
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    let e = s.execute("route.accept", &json!({"route": "Hinge cable"})).unwrap_err().to_string();
+    assert!(e.contains("too short"), "{e}");
+}
+
+/// The R20 hinge with a wall facing its arc's bulge and a keep-out block behind the wall: the
+/// parts the wall-vs-keep-out demo of #3719 needs. The wall's plane is 6.5 mm past the
+/// anchors' chord towards the arc's 5.86 mm bulge — the cable's surface rests on it, so the
+/// centreline is held a radius (1 mm) above, at 5.5 mm, where the free arc's 0.36 mm dip is a
+/// point contact. The block sits past the wall: the free cable's body dips into it, the leaned
+/// cable's surface only reaches the plane.
+fn r20_wall_demo() -> Session {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "component.create", json!({"name": "Block", "activate": true, "grounded": true}));
+    run(&mut s, "solid.box", json!({"center": [7.0, 12.5, 12.0], "length": 5, "width": 5, "height": 5, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    s
+}
+
+/// The wall's plane 6.5 mm past the R20 anchors' chord (the cable's surface rests on it),
+/// anchored to the part `occurrence` names.
+fn chord_wall(occurrence: &str) -> Value {
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    json!({"occurrence": occurrence, "point": [6.5 * inv, 20.0 - 6.5 * inv, 12.0], "normal": [-inv, inv, 0.0]})
+}
+
+/// The #3719 demo, in the app's own terms: the same design, the same motion — the keep-out
+/// flags the overlap and the cable's shape stands as it was, while the wall in the same place
+/// bends the cable onto it and the keep-out then reads the leaned shape: one cable, two
+/// honest answers.
+#[test]
+fn a_wall_bends_the_cable_a_keep_out_only_flags() {
+    let mut s = r20_wall_demo();
+    // The keep-out alone: the free cable dips into the block at the start of the motion, and
+    // its shape is the free solve's (nothing bends it away).
+    let flagged = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    assert!(flagged["shape"]["wall"].is_null(), "{flagged}");
+    let parts = flagged["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["result"], "overlap", "{flagged}");
+    assert!(parts[0]["volume_mm3"].as_f64().is_some_and(|v| v > 0.0), "{flagged}");
+    // The wall in the same place: the cable leans on it, the touch where the free arc's
+    // deepest point is lifted onto the centreline's plane (5.5 mm past the chord), and the
+    // keep-out behind the wall reads the leaned shape: the cable's surface rests on the plane
+    // and no further — pure contact, certified apart.
+    let leaned = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": chord_wall("A:1"), "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let wall = leaned["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall[0]["result"], "contact", "{leaned}");
+    let at = wall[0]["at"].as_array().unwrap();
+    for (got, want) in at.iter().zip([3.89, 16.11, 12.0]) {
+        assert!((got.as_f64().unwrap() - want).abs() < 0.05, "{leaned}");
+    }
+    let parts = leaned["solved_interference"]["samples"][0]["parts"].as_array().unwrap();
+    assert_eq!(parts[0]["result"], "no_overlap", "{leaned}");
+    // Deeper into the swing the cable would take the wall along a stretch: said so, never
+    // passed off as clear.
+    assert_eq!(wall[2]["result"], "unsupported", "{leaned}");
+    assert!(wall[2]["reason"].as_str().is_some_and(|why| why.contains("along a stretch")), "{leaned}");
+    let unbuilt = leaned["solved_interference"]["samples"][2]["unbuilt"].as_str().unwrap_or_default();
+    assert!(unbuilt.contains("along a stretch"), "{leaned}");
+}
+
+/// The wall anchored to the moving arm: the cable leans on it at rest, the arm swings it away,
+/// and the cable stands free — the pose between, where the cable would take the wall along a
+/// stretch, is said so.
+#[test]
+fn the_cable_leaves_the_wall_as_its_part_moves_away() {
+    let mut s = r20_wall_demo();
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": chord_wall("B:1"), "joint": "Turn", "from": 0, "to": -10, "samples": 11}),
+    );
+    let wall = checked["shape"]["wall"].as_array().unwrap();
+    assert_eq!(wall[0]["result"], "contact", "{checked}");
+    assert_eq!(wall[1]["result"], "unsupported", "{checked}");
+    for sample in &wall[2..] {
+        assert_eq!(sample["result"], "free", "{checked}");
+    }
+}
+
+/// A dip the cable would take along a stretch of the wall is refused with the reason, at every
+/// level of the reply: the wall's own report, the shape's per-pose result, and the overlap
+/// check's unbuilt. Never a silent clear.
+#[test]
+fn a_deep_parallel_dip_is_refused_not_pretended() {
+    let mut s = r20_wall_demo();
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let deep = json!({"occurrence": "A:1", "point": [3.0 * inv, 20.0 - 3.0 * inv, 12.0], "normal": [-inv, inv, 0.0]});
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "wall": deep, "solved_against": ["Block:1"], "joint": "Turn", "from": 0, "to": 0, "samples": 2}),
+    );
+    let wall = checked["shape"]["wall"].as_array().unwrap();
+    assert!(wall.iter().all(|w| w["result"] == "unsupported" && w["reason"].as_str().is_some_and(|r| r.contains("along a stretch"))), "{checked}");
+    assert!(checked["shape"]["samples"].as_array().unwrap().iter().all(|s| s["result"] == "wall_refused"), "{checked}");
+    let unbuilt = checked["solved_interference"]["samples"][0]["unbuilt"].as_str().unwrap_or_default();
+    assert!(unbuilt.contains("along a stretch"), "{checked}");
+}
+
+/// The R20 hinge with a rounded wall grazing its arc's midpoint from the concave side: a
+/// cylinder of `radius` whose surface the free arc dips 0.1 mm under at rest, the cable's
+/// surface resting on it (the centreline a radius off). The wall's part is grounded, so the
+/// wall stands still while the arm swings the cable across it.
+fn r20_rounded_wall(radius: f64) -> (Session, Value) {
+    let s = r20_hinge(0.0);
+    // The free R20 arc's midpoint, and the cylinder's axis on the concave side, a tenth of a
+    // millimetre clear at rest: the arm swings the cable in as the motion runs. The arc's own
+    // 20 mm bends tighter than the wall, so the dip stays narrow — one touch holds it.
+    let mid = [4.142, 15.858, 12.0];
+    let inv = std::f64::consts::FRAC_1_SQRT_2;
+    let off = radius + 1.0 + 0.1;
+    let axis = [mid[0] - off * inv, mid[1] + off * inv, mid[2]];
+    let wall = json!({"occurrence": "A:1", "point": axis, "normal": [0.0, 0.0, 1.0], "radius": radius});
+    (s, wall)
+}
+
+/// A rounded wall leans like a flat one and props the touch: the same R20 hinge, the same
+/// motion — the cable crosses the wall's surface as the arm swings, touches it where the arc
+/// dips, and the touch's bend keeps at least the wall's own radius plus the cable's (an 8 mm
+/// rounding, an OD4 cable: 10 mm). The poses where the dip deepens past one touch are said so,
+/// never passed off as clear.
+#[test]
+fn a_rounded_wall_touches_and_props_the_cables_bend() {
+    let (mut s, wall) = r20_rounded_wall(8.0);
+    let checked =
+        run(&mut s, "route.check", json!({"route": "Hinge cable", "od": 2, "wall": wall, "joint": "Turn", "from": 0, "to": -10, "samples": 11}));
+    let samples = checked["shape"]["wall"].as_array().unwrap();
+    // At rest the wall grazes: the arm has not yet swung the cable into it.
+    assert_eq!(samples[0]["result"], "free", "{checked}");
+    // Mid-swing the cable leans: the touch's bend keeps the wall's own 10 mm (8 mm rounding +
+    // the OD4 cable's 2), to the solver's own measure.
+    let contacts: Vec<&Value> = samples.iter().filter(|w| w["result"] == "contact").collect();
+    assert!(!contacts.is_empty(), "{checked}");
+    for touch in &contacts {
+        let bend = touch["bend_mm"].as_f64().unwrap();
+        assert!(bend >= 10.0 * 0.95, "a touch bent tighter than the wall props: {bend}, {checked}");
+    }
+    // Deeper into the swing the dip deepens past one touch: said so, each way it comes out.
+    for w in samples.iter() {
+        let result = w["result"].as_str().unwrap();
+        assert!(matches!(result, "free" | "contact" | "unsupported" | "not_solved"), "{checked}");
+    }
+}
+
+/// The hairpin's fold against a rounded wall: a small rounding (0.5 mm, the cable's 2 mm on
+/// top) touches the fold at its tip — one point, the fold's own bend standing (7.5 mm, well
+/// above the rounding's 2.5) — where a rounding the fold would wrap around (7 mm, 9 mm with
+/// the cable) is a contact interval, refused with the reason. One fold, two honest answers:
+/// what a point touch can hold, and what only an interval can.
+#[test]
+fn a_small_rounding_touches_the_fold_a_big_one_cannot_hold() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "route.delete", json!({"route": "Hinge cable"}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"anchors": [
+            {"occurrence": "A:1", "point": [0, 10, 12], "direction": [0, 1, 0]},
+            {"occurrence": "B:1", "point": [0, 30, 12], "direction": [0, -1, 0]}],
+          "lengths": [60], "od": 4, "name": "Hairpin"}),
+    );
+    // The fold's tightest bend at −15°, from the free solve: 7.56 mm at its tip.
+    let free = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let tightest = free["shape"]["tightest"].as_object().unwrap();
+    let tip = tightest["at"].as_array().unwrap();
+    let free_bend = tightest["radius_mm"].as_f64().unwrap();
+    assert!((6.5..8.5).contains(&free_bend), "the fold's own bend: {free_bend}, {free}");
+    let wall = |radius: f64| {
+        let off = radius + 2.0 - 0.1;
+        json!({"occurrence": "A:1", "point": [tip[0].as_f64().unwrap(), tip[1].as_f64().unwrap() - off, 12.0], "normal": [0.0, 0.0, 1.0], "radius": radius})
+    };
+    // The small rounding: the fold touches it at its tip, its own bend standing.
+    let touched = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(0.5), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = touched["shape"]["wall"].as_array().unwrap();
+    assert_eq!(samples[1]["result"], "contact", "{touched}");
+    let bend = samples[1]["bend_mm"].as_f64().unwrap();
+    assert!((2.5 * 0.95..10.0).contains(&bend), "the fold's own bend at the touch: {bend}, {touched}");
+    // The big rounding: the fold would wrap it — a contact interval, refused with the reason.
+    let wrapped = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hairpin", "od": 4, "wall": wall(7.0), "solved_against": ["A:1"], "joint": "Turn", "from": -15, "to": -15, "samples": 2}),
+    );
+    let samples = wrapped["shape"]["wall"].as_array().unwrap();
+    assert!(samples.iter().all(|w| w["result"] == "unsupported"), "{wrapped}");
+    assert!(samples[1]["reason"].as_str().is_some_and(|r| r.contains("along a stretch")), "{wrapped}");
+}
+
 /// A motion the mechanism stops short of is checked where it actually stopped: the stopped
 /// pose reports the joint's held value, not the one it asked for, and the poses past the stop
 /// are absent, never guessed.
@@ -5074,6 +5683,11 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
     let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default();
     assert!(error.contains("too short") && error.contains("anchor 1 to anchor 2"), "{error}");
+    // Measuring the body that was not built says why, not that the name is unknown (#30248).
+    let measured = s.execute("inspect.measure", &json!({"bodies": ["Cable"]})).unwrap_err().to_string();
+    assert!(measured.contains("body `Cable` is not built") && measured.contains("too short"), "{measured}");
+    let unknown = s.execute("inspect.measure", &json!({"bodies": ["Nothing"]})).unwrap_err().to_string();
+    assert!(unknown.contains("unknown body name"), "{unknown}");
     // Motion Interference does not call the samples where the cable fails to build clear.
     run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 120], [4, 0]]}]}));
     let checked = run(&mut s, "motion.interference", json!({"study": "Close"}));
@@ -5181,5 +5795,44 @@ fn a_cable_body_builds_through_bends_twice_its_radius_at_every_pose() {
         assert!(error.is_none(), "{angle}°: {error:?}");
         let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().area;
         assert!((made - area).abs() < 0.002 * area, "{angle}°: area {made} against {area}");
+    }
+}
+
+#[test]
+fn a_cable_body_builds_at_a_pose_between_poses_that_build() {
+    // Two 10 mm boxes on a hinge about y, and a 40 mm cable of 4.3 mm between a point on each
+    // (#30248). At 28° its tightest bend is 3.11 mm, between 3.22 mm at 26° and 3.00 mm at 30°,
+    // all wider than the cable's 2.15 mm radius. The arcs fitted to its last stretch bent to
+    // 2.10 mm and back (an S over one segment, ending along the anchor's direction), so the sweep
+    // split the tube there and the join failed; at 26° and 30° it built.
+    let mut s = Session::default();
+    for name in ["Base", "Arm"] {
+        run(&mut s, "solid.box", json!({"name": name, "body_name": name, "length": 10, "width": 10, "height": 10}));
+    }
+    run(&mut s, "component.create", json!({"name": "Fixed", "grounded": true, "activate": false}));
+    run(&mut s, "component.create", json!({"name": "Moving", "grounded": false, "activate": false}));
+    run(&mut s, "component.move_features", json!({"features": ["Base"], "component": "Fixed"}));
+    run(&mut s, "component.move_features", json!({"features": ["Arm"], "component": "Moving"}));
+    let frame = json!({"origin": [0, 0, 0], "z": [0, 1, 0], "x": [1, 0, 0]});
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Hinge", "limits": [[-180, 180]], "a": {"occurrence": "Fixed:1", "frame": frame}, "b": {"occurrence": "Moving:1", "frame": frame}}),
+    );
+    let anchors = json!([
+        {"occurrence": "Moving:1", "point": [0, 7, -22.4], "direction": [0, -1, 0]},
+        {"occurrence": "Fixed:1", "point": [13, 1.5, -22.4], "direction": [-1, 0, 0]}
+    ]);
+    run(&mut s, "route.create", json!({"name": "Lead", "od": 4.3, "cut_length": 40, "anchors": anchors}));
+    run(&mut s, "route.body", json!({"route": "Lead", "body_name": "Cable", "name": "Cable"}));
+    let feature = s.doc.features.last().map(|f| f.id).unwrap();
+    // A tube bent no tighter than its radius: π · 2.15² · 40 = 580.88 mm³.
+    let volume = std::f64::consts::PI * 2.15 * 2.15 * 40.0;
+    for angle in [26, 28, 30] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let error = s.model.result(feature).and_then(|r| r.error.as_ref().map(ToString::to_string));
+        assert!(error.is_none(), "{angle}°: {error:?}");
+        let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().volume;
+        assert!((made - volume).abs() < 1e-3 * volume, "{angle}°: volume {made} against {volume}");
     }
 }
