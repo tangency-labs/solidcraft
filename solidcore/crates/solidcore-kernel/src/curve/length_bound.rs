@@ -653,20 +653,34 @@ impl Span {
     fn narrow_piece(&self, a: f64, b: f64) -> Result<Piece> {
         let pts = self.piece_controls(a, b)?;
         let cone = self.cone_piece(a, b, &pts);
-        if let Some((length, geometric)) = quadratic::length(&pts, self.rounding, self.rounding_w) {
-            let lower = cone.lower.max(length.lo);
-            let upper = cone.upper.min(length.hi);
-            if lower <= upper && length.hi - length.lo < cone.upper - cone.lower {
-                return Ok(Piece {
-                    a,
-                    b,
-                    lower,
-                    upper,
-                    geometric: geometric.min(upper - lower),
-                });
-            }
+        let Some((length, remainder_width)) =
+            quadratic::length(&pts, self.rounding, self.rounding_w)
+        else {
+            return Ok(cone);
+        };
+        let lower = cone.lower.max(length.lo);
+        let upper = cone.upper.min(length.hi);
+        if lower > upper {
+            return Err(Failure::new(
+                OP,
+                CurveFailure::LengthNotEnclosed {
+                    why: "the speed integral and tangent cone enclosures are disjoint",
+                },
+            )
+            .into_error());
         }
-        Ok(cone)
+        let geometric = if length.hi - length.lo < cone.upper - cone.lower {
+            remainder_width
+        } else {
+            cone.geometric
+        };
+        Ok(Piece {
+            a,
+            b,
+            lower,
+            upper,
+            geometric: geometric.min(upper - lower),
+        })
     }
 
     /// The chord and tangent cone enclosure for the given homogeneous Bezier controls.
