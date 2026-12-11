@@ -723,6 +723,70 @@ fn closing_a_manual_check_does_not_reopen_it_when_an_update_arrives() {
     assert!(offered(&h.app).is_some(), "the update remains available from the title bar");
 }
 
+/// #30323: the window rests in every state of the updater. A download's progress draws it once a
+/// second, not ten times: one frame of the software renderer can take every core of an old
+/// processor for most of a second.
+#[test]
+fn the_updater_lets_the_window_rest() {
+    let dir = scratch();
+    let dmg = dir.0.join("SolidCraft.dmg");
+    std::fs::write(&dmg, b"dmg").unwrap();
+    let mut h = windows_update_offer("- Faster rebuilds.\n");
+    let progress = Arc::new(install::Progress::default());
+    progress.total.store(141_000_704, std::sync::atomic::Ordering::Relaxed);
+    let (_job, rx) = std::sync::mpsc::channel();
+    let (_check, checked) = std::sync::mpsc::channel();
+    let mut report = Vec::new();
+    for page in ["home", "design"] {
+        h.app.home.open = page == "home";
+        if page == "design" {
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        }
+        let restart = install::Outcome::Restart("solidcraft".into());
+        let installer = install::Outcome::Installer("msiexec".into(), Vec::new());
+        for (state, open, installed, status) in [
+            ("offered", false, None, Status::Idle),
+            ("offer", true, None, Status::Idle),
+            ("failed", true, Some(Err("offline".to_string())), Status::Idle),
+            ("restart", true, Some(Ok(restart)), Status::Idle),
+            ("installer", true, Some(Ok(installer)), Status::Idle),
+            ("disk image", true, Some(Ok(install::Outcome::DmgReady(dmg.clone()))), Status::Idle),
+            ("checking", true, None, Status::Checking),
+            ("check failed", true, None, Status::Failed("offline".into())),
+        ] {
+            h.app.updater.open = open;
+            h.app.updater.installed = installed;
+            h.app.updater.status = status;
+            h.frames_at_rest(30.0, 0.0);
+            report.push((page, state, h.frames_at_rest(10.0, 0.0)));
+        }
+        h.app.updater.status = Status::Idle;
+    }
+    h.app.updater.installed = None;
+    h.app.updater.rx = Some((checked, false));
+    h.app.updater.status = Status::Checking;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "check running", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.rx = None;
+    h.app.updater.status = Status::Idle;
+    h.app.updater.job = Some((rx, progress.clone()));
+    h.app.updater.open = false;
+    h.frames_at_rest(30.0, 0.0);
+    report.push(("design", "downloading, window closed", h.frames_at_rest(10.0, 0.0)));
+    h.app.updater.open = true;
+    h.frames_at_rest(30.0, 0.0);
+    let downloading = h.frames_at_rest(10.0, 0.0);
+    println!("frames in 10 s at rest: {report:?}, downloading {downloading}");
+    for (page, state, drawn) in report {
+        assert!(drawn <= 4, "{page}, {state}: {drawn} frames in 10 s at rest");
+    }
+    assert!((8..=12).contains(&downloading), "downloading: {downloading} frames in 10 s");
+    // The progress still comes in by itself.
+    progress.done.store(74 << 20, std::sync::atomic::Ordering::Relaxed);
+    h.frames_at_rest(1.5, 0.0);
+    assert!(h.widget("Downloading and verifying… 74.0 of 134.5 MB").is_some());
+}
+
 #[test]
 fn help_check_keeps_an_active_installation_on_screen() {
     let (mut h, dir) = open_update_window(None);

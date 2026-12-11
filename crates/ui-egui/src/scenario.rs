@@ -170,6 +170,9 @@ pub struct Harness {
     pub output: egui::PlatformOutput,
     /// Every URL a frame asked the platform to open, until [`Harness::take_opened`].
     pub opened: Vec<String>,
+    /// How long the last frame lets the window rest before the next one.
+    #[cfg(test)]
+    repaint_delay: std::time::Duration,
     /// The last frame's painted shapes.
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
@@ -234,6 +237,8 @@ impl Harness {
             },
             output: Default::default(),
             opened: Vec::new(),
+            #[cfg(test)]
+            repaint_delay: std::time::Duration::MAX,
             shapes: Vec::new(),
             last_raw_events: Vec::new(),
             dir: scratch_dir(),
@@ -356,6 +361,10 @@ impl Harness {
             _ => None,
         }));
         self.output = out.platform_output;
+        #[cfg(test)]
+        {
+            self.repaint_delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
+        }
         self.shapes = out.shapes;
     }
 
@@ -408,6 +417,20 @@ impl Harness {
         for _ in 0..n {
             self.frame();
         }
+    }
+
+    /// Leaves the window alone for `seconds` after a frame: draws the frames it asks for when they
+    /// are due, as the event loop does, each taking `draw` seconds. Returns how many it drew.
+    #[cfg(test)]
+    pub fn frames_at_rest(&mut self, seconds: f64, draw: f64) -> usize {
+        let until = self.time + seconds;
+        let mut drawn = 0;
+        while self.time < until {
+            self.frame();
+            drawn += 1;
+            self.time = (self.time + draw + self.repaint_delay.as_secs_f64()).min(until);
+        }
+        drawn
     }
 
     /// `n` frames, each drawn once the dialog's preview worker has answered: what they show does
