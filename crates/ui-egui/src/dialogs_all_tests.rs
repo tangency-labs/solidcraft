@@ -6242,7 +6242,7 @@ fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":5})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let mut d = Dialog::for_command(&h.app, "solid.loft").unwrap();
-    let origin = Hit::SketchPoint { sketch, id: "origin".into(), at: Vec2::ZERO };
+    let origin = Hit::SketchPoint { sketch, id: "origin".into(), at: cad_values::Vec2::ZERO };
     assert!(d.candidate(&h.app.session, &origin).is_none());
     let world = h.app.session.world_state().unwrap();
     let face = world.body("Cylinder").unwrap().body.faces(0.01).unwrap().into_iter().find(|f| f.plane_normal.is_some_and(|n| n.z > 0.999)).unwrap();
