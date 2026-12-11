@@ -14247,8 +14247,12 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 // picked: a face that happens to lie at its origin is not what it was made from.
                 // It goes back in the component's own frame, as the axis below does: an edit reads
                 // Plane at Angle's inputs there.
+                // A selection the dialog opened with is not a new pick: it goes.
                 PlaneRef::Custom { plane } => {
                     d.extra.insert("base".into(), json!({"origin": pt(plane.origin), "x_dir": pt(plane.x), "y_dir": pt(plane.y)}));
+                    if let Some(inp) = d.inputs.first_mut() {
+                        inp.items.clear();
+                    }
                 }
                 _ => {
                     if let Some(inp) = d.inputs.first_mut() {

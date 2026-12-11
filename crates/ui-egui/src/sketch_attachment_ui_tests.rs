@@ -923,7 +923,8 @@ fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
     assert_eq!(refusal(&h), None, "chosen: the refusal is answered");
     assert_eq!(h.app.preview.answer(), Some(Ok(())), "the fixed plane previews");
     assert!(h.widget("Use fixed plane").is_none(), "chosen: the button goes, its explanation stays");
-    assert!(matches!(picked(&h), Some(solidcraft_engine::Sel::Face { .. })), "the face stays picked");
+    let picked_face = picked(&h);
+    assert!(matches!(picked_face, Some(solidcraft_engine::Sel::Face { .. })), "the face stays picked");
     h.step(&json!({"key":"Enter"})).unwrap();
     h.settle();
     assert!(h.app.dialog.is_none(), "OK makes the plane");
@@ -944,7 +945,11 @@ fn plane_at_angle_on_unsupported_modified_face_offers_explicit_fixed_plane() {
 
     // Edit Feature keeps the fixed plane it was made from, not the face lying at its origin
     // (which can't keep an attachment): only the angle changes.
+    // The face is still selected when Edit Feature opens: it doesn't stand in for the fixed plane.
     let id = made.id;
+    if let Some(face) = picked_face.clone() {
+        h.app.session.selection = vec![face];
+    }
     let mut edit = crate::dialogs::for_feature(&h.app, id, None).expect("the plane opens for editing");
     assert!(edit.inputs[0].items.is_empty(), "no face stands in for the fixed plane: {:?}", edit.inputs[0].items);
     if let crate::dialogs::Kind::AnglePlane { angle, .. } = &mut edit.kind {
