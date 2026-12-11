@@ -331,37 +331,7 @@ pub fn find_infinite_region(
             if edges.is_empty() {
                 return Err(failure(TopologyFailure::NoEdgeToAimAt));
             }
-            if let Some(nearest) = aim_nearest_first(k, b, &edges, ray_start, &parameters)? {
-                direction = nearest;
-            } else {
-                let mut distance = crate::math::BIG_DOUBLE;
-                for pass in 0..6 {
-                    if pass >= 1 && distance != crate::math::BIG_DOUBLE {
-                        break;
-                    }
-                    for edge_id in &edges {
-                        // (not upstream) cooperative cancellation once per edge (solidcore#3247)
-                        k.check_cancelled(OP)?;
-                        if ray_target_round(k, b, *edge_id)? != pass {
-                            continue;
-                        }
-                        let record = b.edge(*edge_id)?;
-                        let curve =
-                            required(record.curve.as_ref(), "ray target edge without curve")?;
-                        for parameter in parameters {
-                            let point =
-                                curve.evaluate_point(k, record.interval.evaluate(parameter))?;
-                            let ray = point - ray_start;
-                            let squared = ray.length_squared();
-                            if squared < distance {
-                                direction = ray;
-                                distance = squared;
-                            }
-                        }
-                    }
-                }
-            }
-            direction = ray_direction(direction)?;
+            direction = ray_direction(aim_nearest_first(k, b, &edges, ray_start, &parameters)?)?;
             // (the rays solve on one cache: nothing edits the B-rep in between)
             let mut fire = |b: &mut Brep, start: Point3, direction: Vec3| {
                 brep_ray_fire(k, query, b, start, direction, tolerance, &mut state)
@@ -443,29 +413,41 @@ thread_local! {
 /// of nearest sample, ties by edge order as upstream's strict `<` keeps them, so edges are
 /// sampled first and ranked nearest first, each only when reached: usually one.
 ///
-/// `None` when a sample cannot be evaluated: upstream samples only the edges of the rounds it
-/// reaches, so the caller then aims as upstream does, with the same result or error.
+/// An edge whose samples cannot all be evaluated is kept with its error, not aimed at:
+/// upstream evaluates only the edges of the rounds it reaches, so the error is returned exactly
+/// where upstream meets it, an edge of a round up to the one aimed in (or of any round where no
+/// edge has a sample), the lowest round first and then the first in edge order, as upstream's
+/// passes meet them. Only those edges are ranked besides the ones reached.
 ///
 /// # Errors
 ///
-/// Those of [`ray_target_round`] for the edges ranked, and cancellation.
+/// The sampling error upstream would meet first (above); those of [`ray_target_round`] for the
+/// edges ranked, and cancellation. Unlike upstream, an edge in a round past the one aimed in is
+/// never ranked, so a ranking error there (a seam or end-point test failing on a damaged
+/// record) is not met.
 fn aim_nearest_first(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
     ray_start: Point3,
     parameters: &[f64],
-) -> Result<Option<Vec3>> {
-    // Each edge's nearest sample (the first of equal ones) and its round once ranked.
+) -> Result<Vec3> {
+    // Each edge's nearest sample (the first of equal ones) and its round once ranked, and the
+    // edges a sample of failed, with the error.
     let mut samples: Vec<(f64, usize, EdgeId, Vec3, Option<usize>)> = Vec::new();
-    for (index, edge_id) in edges.iter().enumerate() {
+    let mut failed: Vec<(usize, EdgeId, SolidError)> = Vec::new();
+    'edges: for (index, edge_id) in edges.iter().enumerate() {
         k.check_cancelled(OP)?;
         let record = b.edge(*edge_id)?;
         let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
         let mut nearest = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
         for parameter in parameters {
-            let Ok(point) = curve.evaluate_point(k, record.interval.evaluate(*parameter)) else {
-                return Ok(None);
+            let point = match curve.evaluate_point(k, record.interval.evaluate(*parameter)) {
+                Ok(point) => point,
+                Err(e) => {
+                    failed.push((index, *edge_id, e));
+                    continue 'edges;
+                }
             };
             let ray = point - ray_start;
             let squared = ray.length_squared();
@@ -479,7 +461,10 @@ fn aim_nearest_first(
         }
     }
     samples.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
-    for pass in 0..6 {
+    // The round aimed in and its direction; none where no edge has a sample, upstream's
+    // default direction after all six rounds.
+    let mut aimed = (5, Vec3::new(1.0, 1.0, 1.0));
+    'passes: for pass in 0..6 {
         for (_, _, edge_id, ray, ranked) in &mut samples {
             let round = if let Some(known) = *ranked {
                 known
@@ -490,12 +475,27 @@ fn aim_nearest_first(
                 known
             };
             if round == pass {
-                return Ok(Some(*ray));
+                aimed = (pass, *ray);
+                break 'passes;
             }
         }
     }
-    // No edge has a sample nearer than BIG_DOUBLE: upstream keeps the default direction.
-    Ok(Some(Vec3::new(1.0, 1.0, 1.0)))
+    // the failure upstream meets first: the lowest round up to the one aimed in, then edge order
+    let mut first: Option<(usize, usize, SolidError)> = None;
+    for (index, edge_id, e) in failed {
+        k.check_cancelled(OP)?;
+        let round = ray_target_round(k, b, edge_id)?;
+        let earlier = first
+            .as_ref()
+            .is_none_or(|&(r, i, _)| (round, index) < (r, i));
+        if round <= aimed.0 && earlier {
+            first = Some((round, index, e));
+        }
+    }
+    match first {
+        Some((_, _, e)) => Err(e),
+        None => Ok(aimed.1),
+    }
 }
 
 fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
@@ -3480,9 +3480,7 @@ mod tests {
                 }
             }
             RANKED.with(|n| n.set(0));
-            let got = aim_nearest_first(&k, &mut b, &edges, start, &parameters)
-                .unwrap()
-                .unwrap();
+            let got = aim_nearest_first(&k, &mut b, &edges, start, &parameters).unwrap();
             let ranked = RANKED.with(std::cell::Cell::get);
             let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
             assert_eq!(
