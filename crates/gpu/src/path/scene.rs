@@ -415,6 +415,9 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
     for (body_index, body) in scene.meshes.iter().enumerate() {
         cancel.check()?;
         let body_start = triangles.len();
+        // Each kept triangle's index in the body's mesh, for a refusal to name it: a degenerate
+        // source triangle is skipped, so it is not its place among the kept ones (#30319).
+        let mut sources = Vec::new();
         let mut authored_optical = false;
         let mut faces = reserved(body.faces.len())?;
         faces.extend(body.faces.iter());
@@ -520,6 +523,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                     index as u32 + 1
                 }
             };
+            sources.push(index);
             triangles.push(Triangle {
                 p,
                 indices: global_indices,
@@ -533,7 +537,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
         if authored_optical && !triangles[body_start..].iter().any(|t| t.transmission.is_some()) {
             return Err(invalid("glass boundary has no nondegenerate optical triangles"));
         }
-        validate_medium(&triangles[body_start..], &body.name, cancel)?;
+        validate_medium(&triangles[body_start..], &sources, &body.name, cancel)?;
         // Prove the boundary actually sent to the shader as well as the source
         // seam topology. Rounding must not close an authored gap, collapse a
         // valid face, reverse its orientation or break its uploaded shell.
@@ -542,10 +546,11 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 cancel.check()?;
             }
             if triangle.transmission.is_some() {
-                triangle.p = uploaded_optical_positions(triangle.p).map_err(|e| for_body(e, &format!("{} triangle {index}", body.name)))?;
+                let source = sources.get(index).copied().unwrap_or(index);
+                triangle.p = uploaded_optical_positions(triangle.p).map_err(|e| for_body(e, &format!("{} triangle {source}", body.name)))?;
             }
         }
-        validate_medium(&triangles[body_start..], &body.name, cancel)?;
+        validate_medium(&triangles[body_start..], &sources, &body.name, cancel)?;
         let body_triangles = &triangles[body_start..];
         if body_triangles.iter().any(|t| t.transmission.is_some()) {
             if media_bounds.len() >= solidcraft_render::job::MAX_GPU_DIELECTRICS {
@@ -797,7 +802,7 @@ impl MediumWeld {
 // separation at the existing one-nanometre-in-mm tolerance, without modifying
 // uploaded geometry or merging chains beyond a representative's tolerance.
 /// `name` is the body's, which each refusal names (#30319).
-fn validate_medium(triangles: &[Triangle], name: &str, cancel: &CancelToken) -> Result<()> {
+fn validate_medium(triangles: &[Triangle], sources: &[usize], name: &str, cancel: &CancelToken) -> Result<()> {
     let refuse = |message: &str| invalid(&format!("{message}: {name}"));
     let Some(first) = triangles.iter().find(|t| t.transmission.is_some_and(|v| v.thin_wall_thickness_mm().is_none())) else {
         return Ok(());
@@ -819,7 +824,8 @@ fn validate_medium(triangles: &[Triangle], name: &str, cancel: &CancelToken) -> 
         let keys = [weld.key(triangle.p[0])?, weld.key(triangle.p[1])?, weld.key(triangle.p[2])?];
         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
             if keys[a] == keys[b] {
-                return Err(invalid(&format!("glass triangle collapses at the 1e-6 mm topology tolerance: {name} triangle {index}")));
+                let source = sources.get(index).copied().unwrap_or(index);
+                return Err(invalid(&format!("glass triangle collapses at the 1e-6 mm topology tolerance: {name} triangle {source}")));
             }
             let ordinal = i32::try_from(index + 1).map_err(|_| invalid("too many glass triangles"))?;
             edges.push(if keys[a] < keys[b] { (keys[a], keys[b], ordinal) } else { (keys[b], keys[a], -ordinal) });

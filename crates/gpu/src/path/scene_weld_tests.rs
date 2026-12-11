@@ -203,6 +203,12 @@ fn a_refused_glass_body_is_named_with_its_triangle() {
     mesh.tri_face.push(0);
     let error = flatten(&needle, Vec3::ZERO, &CancelToken::default()).err().unwrap();
     assert_eq!(error.message, "glass triangle collapses at the 1e-6 mm topology tolerance: original seam tetrahedron triangle 4");
+    // A degenerate triangle before it is skipped, and the index is still the mesh's own.
+    let mesh = Arc::make_mut(&mut needle.meshes[0].mesh);
+    mesh.triangles.insert(0, [0, 0, 0]);
+    mesh.tri_face.insert(0, 0);
+    let error = flatten(&needle, Vec3::ZERO, &CancelToken::default()).err().unwrap();
+    assert_eq!(error.message, "glass triangle collapses at the 1e-6 mm topology tolerance: original seam tetrahedron triangle 5");
     // The shell checks after the weld name the body too.
     let mut inward = seam_tetra(Vec3::ZERO);
     for tri in &mut Arc::make_mut(&mut inward.meshes[0].mesh).triangles {
