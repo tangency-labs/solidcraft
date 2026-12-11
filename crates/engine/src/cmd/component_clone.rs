@@ -307,6 +307,38 @@ pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
 }
 
+/// What the body `old` is drawn with (`body.edge_lines`, `body.triangle_edges`) and its plastic
+/// rule, for its copy `new`. A rule the source design made or edited comes along where this
+/// design has none of its name.
+fn copy_body_settings(scratch: &mut Session, source: &Document, old: &str, new: &str) {
+    if source.edgeless_bodies.contains(old) {
+        scratch.doc_mut().edgeless_bodies.insert(new.to_string());
+    }
+    if source.triangle_edge_bodies.contains(old) {
+        scratch.doc_mut().triangle_edge_bodies.insert(new.to_string());
+    }
+    if let Some(name) = source.plastic.assigned.get(old) {
+        if scratch.doc.plastic_rule(name).is_none()
+            && let Some(rule) = source.plastic_rule(name)
+        {
+            scratch.doc_mut().plastic.rules.push(rule);
+        }
+        scratch.doc_mut().plastic.assigned.insert(new.to_string(), name.clone());
+    }
+}
+
+/// The print face of `old`, held on its copy `new` by the same face of the copied features.
+fn copy_print_face(scratch: &mut Session, source: &Document, old: &str, new: &str, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
+    let Some(mut face) = source.print_faces.get(old).cloned() else { return };
+    face.body = new.to_string();
+    face.name = solidcraft_doc::remap_topology(&face.name, features, bodies);
+    face.origin_feature = features.get(&face.origin_feature).copied().unwrap_or(face.origin_feature);
+    if let Some(certificate) = &mut face.certificate {
+        certificate.remap_features(features);
+    }
+    scratch.doc_mut().print_faces.insert(new.to_string(), face);
+}
+
 /// An independent copy of `component` (and what it holds), from the session's own design, into
 /// `parent`.
 pub(super) fn paste(
@@ -870,7 +902,9 @@ fn build_to(
         if let Some(look) = source.appearances.bodies.get(old) {
             scratch.doc_mut().appearances.bodies.insert(new.clone(), look.clone());
         }
+        copy_body_settings(&mut scratch, source, old, new);
         if !frozen.contains(old) {
+            copy_print_face(&mut scratch, source, old, new, &features, &bodies);
             if let Some(comp) = source.body_components.get(old).and_then(|c| components.get(c)) {
                 scratch.doc_mut().body_components.insert(new.clone(), *comp);
             }
