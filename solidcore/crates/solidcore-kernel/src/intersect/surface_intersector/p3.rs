@@ -108,6 +108,7 @@ use crate::blend::fillet_law::FilletLaw;
 use crate::curve::curve::Curve;
 use crate::error::intersect::IntersectFailure;
 use crate::error::{Failure, Result, SolidError};
+use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::extent1d::{Extent1d, ExtentPointType};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
@@ -128,6 +129,7 @@ use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::gamma;
+use crate::surface::implicit::AnalyticSupport::{self, Cylinder, Torus};
 use crate::surface::surface::p1::SurfaceSolveContext;
 use crate::surface::surface::p2::surface_cache;
 use crate::surface::surface::p2::TsectCurveType;
@@ -1433,6 +1435,17 @@ impl SurfaceIntersector<'_> {
         };
         let [mut guess_uv0, mut guess_uv1] = guesses(step_size);
 
+        // The UV tangent line can hit the rim before the arch reaches it. Try the
+        // full step first: the analytic point must still lie in both domains.
+        let guess = [guess_uv0, guess_uv1];
+        let mut arch = self.step_on_tangent_rim_arch(k, &prev_tsp, guess, unclipped_step_size)?;
+        if arch.is_none() && res.clipped {
+            arch = self.step_on_tangent_rim_arch(k, &prev_tsp, guess, step_size)?;
+        }
+        if let Some(point) = arch {
+            return self.check_next_span(k, prev, next, &prev_tsp, point, res);
+        }
+
         // the previous point's m_vUVCurvePV, as RefinePoint may read it
         let previous_uv = [
             prev_tsp.uv_pos(s0),
@@ -1525,12 +1538,15 @@ impl SurfaceIntersector<'_> {
         }
 
         // set NextTSP values given its surface UV values (a next point: with the
-        // previous point)
+        // previous point). Reset `point_type` to `Unknown` before evaluating a freshly
+        // refined point so a reused `next` slot cannot inherit a stale `Singularity`
+        // flag (and frozen tangent) from an earlier trial step.
         let mut next_tsp = self.point(next)?.clone();
+        next_tsp.point_type = IntersectionPointType::Unknown;
         let r =
             self.compute_point_values(k, next_uvs, &mut next_tsp, Some(&prev_tsp), Some(step_size));
-        *self.point_mut(next)? = next_tsp.clone();
         if ignored(r)?.is_none() {
+            *self.point_mut(next)? = next_tsp;
             res.boundary_hit = true; // causes termination of current tracing
             return Ok(res);
         }
@@ -1540,9 +1556,23 @@ impl SurfaceIntersector<'_> {
             next_tsp.point_type,
             IntersectionPointType::TangentPoint | IntersectionPointType::Coincidence
         ) {
+            *self.point_mut(next)? = next_tsp;
             return Ok(res);
         }
 
+        self.check_next_span(k, prev, next, &prev_tsp, next_tsp, res)
+    }
+
+    fn check_next_span(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        next: TsectId,
+        prev_tsp: &TsectPnt,
+        mut next_tsp: TsectPnt,
+        mut res: NextPoint,
+    ) -> Result<NextPoint> {
+        let s0 = SrfIndex::First;
         // Also make sure that the point is going in the same direction
         let line_param = line_closest_point(
             Vec3::from(prev_tsp.uv_pos(s0)),
@@ -1553,14 +1583,16 @@ impl SurfaceIntersector<'_> {
         if line_param < 0.0 {
             // mark NextTSP as SM_IP_CROSSING and quit
             if next_tsp.point_type == IntersectionPointType::Singularity {
-                self.point_mut(next)?.point_type = IntersectionPointType::Crossing;
+                next_tsp.point_type = IntersectionPointType::Crossing;
             }
+            *self.point_mut(next)? = next_tsp;
             return Ok(res);
         }
 
         // let NextTSP param = TsectPnt.Param + 3DCurve ArcLength
         let dist_moved = next_tsp.crv_pos().distance(prev_tsp.crv_pos());
-        self.point_mut(next)?.curve_parameter = prev_tsp.curve_parameter + dist_moved;
+        next_tsp.curve_parameter = prev_tsp.curve_parameter + dist_moved;
+        *self.point_mut(next)? = next_tsp;
 
         // the angle and deviation tests of the span
         let acc = self.test_span_accuracy(k, prev, next)?;
@@ -1568,6 +1600,141 @@ impl SurfaceIntersector<'_> {
         res.deviation_found = acc.deviation_found;
         res.angle_found_rad = Some(acc.angle_found_rad);
         Ok(res)
+    }
+
+    /// Corrects a crossing step on the arch of a ring torus and a cylinder
+    /// with perpendicular axes, axis separation R and the same minor radius r. In the
+    /// cylinder frame centred on the rim, x^2 + y^2 = r^2 and the torus equation gives
+    /// (sqrt((R + x)^2 + z^2) - R)^2 = x^2. The two factors are z = 0 (the rim) and
+    /// x = -z^2 / (4 R) (the arch). The normals agree on the whole rim, so a nearby
+    /// parallel-normal solve can move an arch point onto the rim away from the junction.
+    /// Use the predicted height near the rim and the torus axial coordinate at the arch's
+    /// apex, where height is stationary. Differentiate the factored equation instead of
+    /// crossing the normals at the junction. The regular marcher checks the resulting span.
+    fn step_on_tangent_rim_arch(
+        &self,
+        k: &Kernel,
+        prev: &TsectPnt,
+        guess: [Point2; 2],
+        step: f64,
+    ) -> Result<Option<TsectPnt>> {
+        if prev.point_type != IntersectionPointType::Crossing {
+            return Ok(None);
+        }
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let [a, b] = surfaces.map(|s| AnalyticSupport::of(self.surface(s)));
+        let (cyl, torus) = if matches!(a, Some(Torus { .. })) {
+            (b, a)
+        } else {
+            (a, b)
+        };
+        let (
+            Some(Cylinder {
+                placement: c,
+                radius: r,
+            }),
+            Some(Torus {
+                placement: t,
+                major_radius: major,
+                minor_radius: minor,
+            }),
+        ) = (cyl, torus)
+        else {
+            return Ok(None);
+        };
+        let (axial, around) = (c.z_axis(), t.z_axis());
+        let centres = t.origin() - c.origin();
+        let from_torus = axial * centres.dot(axial) - centres;
+        let separation = from_torus.length();
+        let rounding = gamma(64) * (1.0 + major + c.origin().length() + t.origin().length());
+        if !(major > r
+            && r > rounding
+            && rounding < self.this_approx_tol_3d
+            && separation > rounding
+            && axes_are_orthonormal(c.x_axis(), c.y_axis())
+            && axes_are_orthonormal(t.x_axis(), t.y_axis())
+            && axial.dot(around).abs() <= gamma(32)
+            && from_torus.dot(around).abs() <= rounding
+            && (separation - major).abs() <= rounding
+            && (r - minor).abs() <= rounding)
+        {
+            return Ok(None);
+        }
+        let origin = t.origin() + from_torus;
+        let radial = from_torus / separation;
+        let old = prev.crv_pos() - origin;
+        let (old_x, old_y, old_z) = (old.dot(radial), old.dot(around), old.dot(axial));
+        let d = prev.crv_deriv();
+        let (dy, dz) = (d.dot(around), d.dot(axial));
+        if old_z.abs() <= rounding
+            || (old_x + old_z * old_z / (4.0 * major)).abs() > self.this_approx_tol_3d
+        {
+            return Ok(None);
+        }
+        let (x, y, z, tangent) = if dy.abs() > dz.abs() {
+            let y = old_y + dy * step;
+            let x = -crate::geom::vector3d::sqrt((r - y) * (r + y));
+            let z = crate::geom::vector3d::sqrt(-4.0 * major * x).copysign(old_z);
+            if !(x < -rounding && z.abs() > rounding) {
+                return Ok(None);
+            }
+            let dx_dy = -y / x;
+            let tangent = around + radial * dx_dy - axial * (2.0 * major * dx_dy / z);
+            (x, y, z, tangent * dy.signum())
+        } else {
+            let z = old_z + dz * step;
+            let z = if z * old_z <= 0.0 || z.abs() <= rounding {
+                0.0
+            } else {
+                z
+            };
+            let x = -z * z / (4.0 * major);
+            let y = crate::geom::vector3d::sqrt((r - x) * (r + x)).copysign(old_y);
+            if !y.is_finite() || y.abs() <= rounding {
+                return Ok(None);
+            }
+            let dx_dz = -z / (2.0 * major);
+            let tangent = axial + radial * dx_dz - around * (x * dx_dz / y);
+            (x, y, z, tangent * dz.signum())
+        };
+        if tangent.dot(d) <= 0.0 {
+            return Ok(None);
+        }
+        let root = origin + radial * x + around * y + axial * z;
+        let mut uvs = guess;
+        let mut boundary = false;
+        // Invert on each regular surface separately. The STEP generator inverse loses
+        // accuracy near its circle's extrema, even for points exactly on the arch.
+        for ((s, domain), uv) in surfaces.into_iter().zip(self.uv_domains).zip(&mut uvs) {
+            let solve = self.surface(s).local_point_solve_0::<ObjectHandle>(
+                k,
+                &domain,
+                SolverOperation::Intersect,
+                root,
+                *uv,
+            )?;
+            if !solve.found || solve.solution.start.solution_value > rounding {
+                return Ok(None);
+            }
+            *uv = Point2::new(
+                solve.solution.start.param(0)?,
+                solve.solution.start.param(1)?,
+            );
+            boundary |= domain
+                .is_point_on_boundary(*uv, EFF_ZERO * (1.0 + domain.max_dimension()))
+                .0;
+        }
+        if z == 0.0 && !boundary {
+            return Ok(None);
+        }
+        let mut point = TsectPnt::zeroed();
+        point.point_type = IntersectionPointType::Singularity;
+        *point.crv_deriv_mut() = tangent;
+        self.compute_point_values(k, uvs, &mut point, Some(prev), None)?;
+        if z != 0.0 {
+            point.point_type = IntersectionPointType::Crossing;
+        }
+        Ok(Some(point))
     }
 
     /// Not upstream (#18488): where the trace stalls at its last point `at` (its step no
