@@ -3,7 +3,7 @@
 //! refuses unless the caller says the user agreed (`consent`). The host does the HTTP and opens the
 //! answer; see [`crate::easyprint`].
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use solidcraft_io::Format;
 
 use crate::easyprint::{self, MAX_BYTES};
