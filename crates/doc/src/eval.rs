@@ -3798,6 +3798,18 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // that plane (#7746).
         "loft-rails-side-plane-7746".hash(&mut h);
     }
+    if matches!(
+        f.kind,
+        FeatureKind::Loft { .. }
+            | FeatureKind::SheetBase { .. }
+            | FeatureKind::SheetFlange { .. }
+            | FeatureKind::SurfaceExtrude { .. }
+            | FeatureKind::SurfaceRevolve { .. }
+            | FeatureKind::SurfaceSweep { .. }
+    ) {
+        // These paths can save SMLib bodies without a kernel result-family tag.
+        "smlib-plane-record-21927".hash(&mut h);
+    }
     if let FeatureKind::Extrude { thin: Some(_), extent, .. } = &f.kind
         && extent.taper.is_some()
     {

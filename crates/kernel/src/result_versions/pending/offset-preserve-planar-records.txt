@@ -1,0 +1,1 @@
+offset: thickened sheets retain the canonical plane axes and their matching UV domains (#21927)
