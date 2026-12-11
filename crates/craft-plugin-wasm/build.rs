@@ -119,6 +119,26 @@ fn main() -> Result<(), Box<dyn Error>> {
          use panel_bindings::{namespace}::{name}::ui as panel_ui;\n\
          macro_rules! panel_provider {{ ($guest:expr) => {{ $guest.{namespace}_{name}_ui_provider() }}; }}\n"
     );
+    let panel_v2 = panel
+        .replace("mod panel_bindings", "mod panel_v2_bindings")
+        .replace("world: \"panel-plugin\"", "world: \"panel-plugin-v2\"")
+        .replace("use panel_bindings", "use panel_v2_bindings")
+        .replace("::ui as panel_ui", "::ui_v2 as panel_v2_ui")
+        .replace("macro_rules! panel_provider", "macro_rules! panel_v2_provider")
+        .replace("_ui_provider()", "_ui_provider_v2()");
+    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("panels_v2.rs"), panel_v2)?;
+    // Both panel ABIs use one adapter implementation; only the new ABI carries enabled.
+    println!("cargo:rerun-if-changed=src/native/ui.rs");
+    let adapter = fs::read_to_string("src/native/ui.rs")?
+        .replace("//!", "//")
+        .replace("panel_ui as wit", "panel_v2_ui as wit")
+        .replace("panel_bindings::PanelPlugin", "panel_v2_bindings::PanelPluginV2")
+        .replace("panel_provider!", "panel_v2_provider!")
+        .replace("enabled: None", "enabled: value.enabled.map(|enabled| match enabled { wit::BindableBool::Literal(flag) => model::BindableBool::Literal(flag), wit::BindableBool::Bind(bind) => model::BindableBool::Binding { bind } })");
+    let start = adapter.find("pub(super) fn enabled").ok_or("missing UI helpers")?;
+    let end = adapter.find("fn value(").ok_or("missing UI conversion")?;
+    let adapter = format!("{}use super::ui::{{enabled, validate_manifest}};\n{}", &adapter[..start], &adapter[end..]);
+    fs::write(PathBuf::from(env::var("OUT_DIR")?).join("ui_v2.rs"), adapter)?;
     fs::write(PathBuf::from(env::var("OUT_DIR")?).join("panels.rs"), panel)?;
     // Keep the shipped 0.1 WIT frozen. Only the optional export world is additive, generated
     // against its original error type so legacy command/importer bindings remain unchanged.

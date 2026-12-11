@@ -14522,7 +14522,7 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into(), enabled: None }]) },
             Node {
                 widget: Widget::Table(TableSpec {
                     bind: "/tools".into(),
@@ -14596,7 +14596,7 @@ fn plugin_panel_button_after_a_long_table_stays_in_the_panel_as_it_resizes() {
             on_edit: None,
         }),
     };
-    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into() }) };
+    let apply = Node { widget: Widget::Button(ButtonSpec { label: "Apply".into(), icon: None, entry: "apply".into(), enabled: None }) };
     // The issue's layouts (#26057): the button after the table in a group, and below it in a vertical split.
     let layouts = [
         vec![Node { widget: Widget::Group(vec![1, 2]) }, table.clone(), apply.clone()],
@@ -15024,7 +15024,7 @@ fn lone_docked_plugin_panel(
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Add".into(), icon: None, entry: "add".into(), enabled: None }]) },
             Node {
                 widget: Widget::Table(TableSpec {
                     bind: "/tools".into(),
@@ -17363,7 +17363,7 @@ fn plugin_panel_button_beside_an_unselected_item_list_sends_no_row() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Refresh".into(), icon: None, entry: "show".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Refresh".into(), icon: None, entry: "show".into(), enabled: None }]) },
             Node { widget: Widget::ItemList(ListSpec { bind: "/tools".into(), on_select: None }) },
         ],
     };
@@ -17416,7 +17416,7 @@ fn plugin_panel_button_sends_the_picked_row_beside_tables_without_selection() {
         root: 0,
         nodes: vec![
             Node { widget: Widget::Group(vec![1, 2, 3, 4]) },
-            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into() }]) },
+            Node { widget: Widget::Toolbar(vec![ButtonSpec { label: "Edit".into(), icon: None, entry: "edit".into(), enabled: None }]) },
             Node { widget: table("/tools", SelectionMode::Single) },
             Node { widget: table("/notes", SelectionMode::None) },
             Node { widget: Widget::ItemList(ListSpec { bind: "/warnings".into(), on_select: None }) },
@@ -17505,4 +17505,46 @@ fn assistant_header_follow_opened_tabs_toggles_pref_and_pressed_state() {
     let pres = production::Product::Assistant.presentation(&h.app);
     let binding = pres.actions.iter().find(|a| a.id == action_id).unwrap();
     assert_eq!(binding.label, solidcraft_ui_text::tr_by_id("ui.agent_follow_opened_tabs_tip"));
+}
+
+#[test]
+fn plugin_panel_toolbar_enabled_binding_gates_clicks() {
+    use solidcraft_engine::plugin::ui::*;
+    for (enabled, picked, expected) in [
+        (Some(serde_json::json!({"bind": "/picked"})), Some(false), 0),
+        (Some(serde_json::json!({"bind": "/picked"})), None, 0),
+        (Some(serde_json::json!({"bind": "/picked"})), Some(true), 1),
+        (Some(serde_json::json!({"bind": "bad"})), Some(true), 0),
+        (Some(serde_json::json!(false)), Some(true), 0),
+        (Some(serde_json::json!(true)), None, 1),
+        (None, None, 1),
+    ] {
+        let mut panel = plugin_table_snapshot();
+        let spec: ButtonSpec = serde_json::from_value({
+            let mut value = serde_json::json!({"label": "Edit", "entry": "edit"});
+            if let Some(enabled) = enabled {
+                value["enabled"] = enabled;
+            }
+            value
+        })
+        .unwrap();
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Toolbar(vec![spec]) }] };
+        if let Some(picked) = picked {
+            panel.data.set_data(&[Datum { path: "/picked".into(), value: UiValue::Flag(picked) }]).unwrap();
+            panel.data.merge_frame();
+        }
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |events| {
+            crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, &panel, 0, &mut actions, "mm", 0);
+            });
+        };
+        frame(Vec::new());
+        let at = crate::scenario::rect_of("plugin-panel:machining:tools:button:edit").unwrap().center();
+        frame(crate::test_support::pointer(at, true));
+        frame(crate::test_support::pointer(at, false));
+        frame(Vec::new());
+        assert_eq!(actions.len(), expected, "enabled={:?}, picked={picked:?}", panel.panel.layout);
+    }
 }

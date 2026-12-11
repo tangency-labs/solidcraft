@@ -2684,3 +2684,20 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
+
+#[test]
+fn panel_toolbar_enabled_flags_validate_and_round_trip() {
+    for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
+        let mut value = panel_manifest();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] =
+            json!({"toolbar": [{"label": "Make", "entry": "make", "enabled": enabled}]});
+        let parsed = parse(&value).unwrap();
+        let ui = parsed.runtime.unwrap().ui.unwrap();
+        let encoded = serde_json::to_value(&ui).unwrap();
+        assert_eq!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["toolbar"][0]["enabled"], enabled);
+        assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), ui);
+    }
+    let old = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap();
+    let encoded = serde_json::to_value(old).unwrap();
+    assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
+}
