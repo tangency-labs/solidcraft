@@ -11,11 +11,13 @@ Work the part out as numbers first. Then build it in small steps and check each 
 **Build, check, fix.** Before you build, write down the checks the part must pass with the numbers you expect: critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, manufacturability, and that it still rebuilds after a parameter change. Mass only against a weight budget, capacity only for a container: never plan or check by volume. Build, run them, fix what fails and run them again until every one passes; report the results and say plainly what still fails. Never say done without a passing check. Before each command, say what it should change and compare with what it did (`report: true` on `batch`, `delta: true` on `execute`); after each step judge it (a refusal, a failing feature, or a wrong result that succeeded), give the cause in one line and fix that. The loop and the command for each check: "The check loop" in `solidcraft-checking`.
 
 ## Small, checked steps
-1. **One step per call:** one feature, or one tightly coupled group such as a sketch and the extrude made from it. Send a single command through `execute` with `delta: true`, a group as a `batch` with `report: true`.
-2. **Predict first:** before the step, write down its result as numbers: body count, bounding box, the volume it adds or removes, a hole's diameter and position.
-3. **Check it:** compare the report or delta, and `measure` or the check from "The check loop" in `solidcraft-checking`, with that prediction. `expect {bodies, bbox}` on the call checks it for you.
-4. **Stop on anything unexpected:** a refusal, a failing feature, a cut that changed no body, a number that is off. Find the cause and fix that step before you build anything on top of it. A step built on a wrong result hides the error and every later step inherits it.
-5. **Batches of several features** are only for edits that are independent and trivially predictable, such as several parameter changes at once. Check their result before you go on, and split them when it misses.
+1. **Numbers first:** before any command, write down the datums, the key dimensions and hole coordinates, and the list of checks the finished part must pass (see "Before the first call").
+2. **Size each step by what you can check, not by how big it is:** one call is one thing whose outcome you can predict as numbers. A sketch and its extrude give a known bounding box; a hole pattern gives a known count and known centres. Send a single command through `execute` with `delta: true`, a group as a `batch` with `report: true`.
+3. **Predict, run, compare, every step:** before the step, write down its result as numbers (body count, bounding box, a hole's diameter and centre). After it, read the report or delta and compare; `expect {bodies, bbox}` on the call checks it for you. No error is not a pass: the dangerous case is a step that succeeded but is wrong, such as a fillet that ate an edge or a cut that went through the wrong face.
+4. **Stop on any surprise:** a refusal, a failing feature, a cut that changed no body, a number that is off. Find the cause and fix that step before you build anything on top of it. A step built on a wrong result hides the error and every later step inherits it. Take `edit.checkpoint` before a risky operation.
+5. **Look at milestones:** take a screenshot after the base shape, after a shell and at the end. Some errors only show in a picture. It does not replace a numeric check.
+6. **Prove it at the end:** run the full check list, then change the key parameters, rebuild, run the checks again, and set them back.
+7. **Batches and scripts** are only for replaying a design that is already proven, or for edits that are truly independent and trivially predictable, such as several parameter changes at once. Check their result before you go on, and split them when it misses.
 
 ## Python
 The `solidcraft` package from PyPI (`pip install solidcraft`) drives every command and MCP tool as a typed method. Use a script to rebuild a design you have already built and checked step by step: other sizes of it, a design kept in a repo, a proven layout repeated with loops or NumPy. Do not write a first build as one script; build it in checked steps first. A script follows the same plan and checks as below:
@@ -41,7 +43,7 @@ It runs SolidCraft's CLI: an installed SolidCraft app (`SolidCraft --cli`) or `s
    - If the design has timeline features, ask before calling `new_design` or `open`, because both discard unsaved work. You can also build into the open design.
 3. The user's current selection comes with every reply; when they say 'this', 'these' or 'the selected', use it. It is a text block at the end of a reply (`[Selected in SolidCraft right now: ...]`), left out when nothing is selected; faces and edges come with the names and indices the tools take.
 4. Write a plan:
-   - the parameters
+   - the parameters and datums
    - the placement: centre the part on the origin so patterns and mirrors can work from the planes
    - every feature, with the world point you will use for each edge or face pick
    - the checks the result must pass, with the numbers you expect (bounding box, hole sizes and positions, walls)

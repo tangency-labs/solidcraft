@@ -12,9 +12,10 @@ description: Use alongside solidcraft-modeling and solidcraft-editing whenever y
 Work like coding with tests, but for CAD. One build that reports `ok` proves nothing.
 1. **Write the checks first,** before the first build call: each thing the result must satisfy, the command that measures it, the number you expect (worked out by hand) and the tolerance. Critical dimensions and fits (an M6 clearance hole 6.4 to 6.6 mm), hole count and positions, walls and minimum thickness, clearance and interference through the whole motion, joint travel and degrees of freedom, mass only against a weight budget and capacity only for a container, manufacturability (inside radius, cutter reach), and that it still rebuilds after a parameter change. Never plan or check by volume.
 2. **Build** one step: one feature, or one tightly coupled group such as a sketch and its extrude. Before it, say what it should change, as numbers; read what it did (`report: true` on `batch`, `delta: true` on `execute`, or step mode) and compare. Judge the step: a refusal, a failing feature, or a wrong result that succeeded. Give the cause in one line and fix the cause before you build anything on top of it. Never continue past an unexpected result. Group several edits only when they are independent and trivially predictable, such as several parameter changes, and check their result before going on.
-3. **Run the checks** with analysis commands and read the numbers. A screenshot is for the user to look at, never a check.
+3. **Run the checks** with analysis commands and read the numbers. Look at a screenshot at milestones too, since some errors only show in a picture, but a screenshot never replaces a numeric check.
 4. **Fix** what failed, then run every check again, not only the one that failed. Repeat until all pass.
-5. **Report** each check: expected, measured, pass or fail. Say plainly what still fails. Never say done without a passing check.
+5. **Prove it:** change the key parameters, rebuild, run every check again, then set them back.
+6. **Report** each check: expected, measured, pass or fail. Say plainly what still fails. Never say done without a passing check.
 
 Which command answers each check, with a single-cylinder engine and a robot arm worked through: in SolidCraft's own chat or any MCP client, `skill_reference {"skill":"solidcraft-checking","file":"reference/check-loop.md"}`; elsewhere, `$SKILL/reference/check-loop.md`.
 
