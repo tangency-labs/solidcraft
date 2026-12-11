@@ -818,3 +818,23 @@ fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
     assert!((control - spheroid).abs() < 1e-3 * spheroid, "control {control} vs {spheroid}");
     assert!(bumped > control && (bumped - spheroid).abs() < 1e-2 * spheroid, "{bumped} vs control {control}");
 }
+
+// Refs #2673: the two quarter-circle caps meet the straight side continuously.
+#[test]
+fn yz_three_point_arc_pill_revolves_to_a_capsule() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"YZ","name":"Pill"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-200],[0,200]],"ids":["axis_side"]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[0,200],"through":[70.71067811865476,170.71067811865476],"end":[100,100]}));
+    run(&mut s, "sketch.line", json!({"points":[[100,100],[100,-100]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start":[100,-100],"through":[70.71067811865476,-170.71067811865476],"end":[0,-200]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"Pill","axis":{"origin":[0,0,0],"dir":[0,0,1]},"angle":360}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let body = &state.bodies[0].body;
+    // Cylinder r=100, h=200 plus a sphere r=100, in cubic millimetres.
+    let expected = PI * cad_geom::det::powi(100.0_f64, 2) * 200.0 + 4.0 * PI * cad_geom::det::powi(100.0_f64, 3) / 3.0;
+    let measured = solidcraft_kernel::measure(body).unwrap();
+    assert!((measured.volume - expected).abs() < 0.01, "{} vs {expected}", measured.volume);
+}
