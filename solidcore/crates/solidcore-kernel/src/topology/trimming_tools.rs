@@ -4306,6 +4306,29 @@ mod tests {
         assert!((n - want).length() <= bound, "{n:?} against {want:?}");
     }
 
+    /// solidcore#3659: two squares of side 7e76 on `z = 0`. Each term of their area sum
+    /// is finite, and so is the sum, about 2e154 long, but its squared length is not; the
+    /// normal is still the sum's direction, exactly `(0, 0, 1)` (every term's x and y
+    /// are exactly 0), not a zero vector refused as `NoCurveGiven`.
+    #[test]
+    fn issue_3659_an_area_sum_past_the_square_root_of_max_keeps_its_direction() {
+        let k = Kernel::default();
+        let s = 7e76;
+        let square = |x: f64| {
+            vec![
+                line3([x, 0.0, 0.0], [x + s, 0.0, 0.0]),
+                line3([x + s, 0.0, 0.0], [x + s, s, 0.0]),
+                line3([x + s, s, 0.0], [x, s, 0.0]),
+                line3([x, s, 0.0], [x, 0.0, 0.0]),
+            ]
+        };
+        let cs = [square(0.0), square(2.0 * s)].concat();
+        let r = order_curves_into_loops(&k, &cs, 1e-5).unwrap();
+        assert_eq!(r.loop_counts, vec![4, 4]);
+        let n = r.plane_normal;
+        assert!(n.x == 0.0 && n.y == 0.0 && n.z.abs() == 1.0, "{n:?}");
+    }
+
     /// solidcore#3659: loops with no area between them keep upstream's plane. Each loop
     /// runs from `P` to `Q` and back to 5e-6 past `P` along the line `y = z` on
     /// `x = 10` (and on `x = 20`). Every difference about the first point is `(0, a, a)`,
