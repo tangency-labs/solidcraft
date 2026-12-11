@@ -1638,7 +1638,7 @@ fn wall_outline(
                     }
                     let mut at = start;
                     for Piece { from, to, hull } in &pieces {
-                        let [alo, ahi, hlo, hhi] = wall::hull_round_axis(hull, o, axis, radial, tangent, at).ok_or("edge hull")?;
+                        let [alo, ahi, hlo, hhi] = hull_round_axis(hull, o, axis, radial, tangent, at).ok_or("edge hull")?;
                         points.push(Vec2::new(at * r, height(*from)));
                         waves.push(None);
                         hulls.push(Some((Vec2::new(alo * r, hlo), Vec2::new(ahi * r, hhi))));
@@ -1696,6 +1696,12 @@ fn wall_outline(
     Ok(out)
 }
 
+/// [`cad_geom::cylinder::hull_round_axis`] on the kernel's points.
+fn hull_round_axis(points: &[Vec3], o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3, near: f64) -> Option<[f64; 4]> {
+    let points: Vec<[f64; 3]> = points.iter().map(|&p| p.into()).collect();
+    cad_geom::cylinder::hull_round_axis(&points, o.into(), axis.into(), radial.into(), tangent.into(), near)
+}
+
 /// One piece of an edge the wrap cannot follow, from `from` to `to` (curve points, the edge's
 /// own ends at its ends), with points whose convex hull holds it.
 struct Piece {
@@ -1709,7 +1715,7 @@ const MAX_HULL_PIECES: usize = 4096;
 
 /// The edge on `curve` over `span` of its parameter, run `forward` or back from `ends[0]` to
 /// `ends[1]`, cut into pieces each held by the hull of its control points and less than a half
-/// turn round the axis ([`wall::hull_round_axis`]): the curve's Bézier pieces (a polyline's
+/// turn round the axis ([`hull_round_axis`]): the curve's Bézier pieces (a polyline's
 /// segments, a B-spline's or a NURBS's spans), trimmed to `span` and halved (de Casteljau)
 /// where one still turns too far. A Bézier curve with positive weights lies in the hull of its
 /// control points. Refused, with the reason, for any other curve (the leader of an intersection
@@ -1776,7 +1782,7 @@ fn hull_pieces(
         let mut held = hull;
         held.extend([from, to]);
         let near = angle(from, o, axis, radial, tangent);
-        if wall::hull_round_axis(&held, o, axis, radial, tangent, near).is_some() {
+        if hull_round_axis(&held, o, axis, radial, tangent, near).is_some() {
             out.push(Piece { from, to, hull: held });
             continue;
         }

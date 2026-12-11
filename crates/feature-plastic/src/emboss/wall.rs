@@ -137,33 +137,6 @@ pub(super) fn wave_bounds(xa: f64, xb: f64, r: f64, zc: f64, p: f64, q: f64) -> 
     [lo, hi, zl, zh]
 }
 
-/// The box `[angle_low, angle_high, height_low, height_high]` round every curve that lies in the
-/// convex hull of `points` (a B-spline's control points, or a NURBS's with positive weights), seen
-/// from the axis through `o` (unit direction `axis`): angles from `radial` towards `tangent`, on
-/// the turn about the angle `near`, heights along the axis from `o`. Exact: the hull lies in the
-/// wedge between the points' least and greatest angles once that wedge is narrower than a half
-/// turn (a wedge that narrow is convex), and between their heights. `None` when the wedge is a
-/// half turn or wider, a point is on the axis (it has no angle), or a number is not finite.
-pub(super) fn hull_round_axis(points: &[Vec3], o: Vec3, axis: Vec3, radial: Vec3, tangent: Vec3, near: f64) -> Option<[f64; 4]> {
-    let tau = std::f64::consts::TAU;
-    if points.is_empty() || !near.is_finite() {
-        return None;
-    }
-    let mut b = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
-    for &p in points {
-        let w = p - o;
-        let h = w.dot(axis);
-        let off = (w - axis * h).length();
-        if !(off > 0.0 && off.is_finite() && h.is_finite()) {
-            return None;
-        }
-        let a = angle_about(p, o, axis, radial, tangent) - near;
-        let a = near + (a - tau * (a / tau).round());
-        b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
-    }
-    (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
-}
-
 #[cfg(test)]
 mod angle_tests {
     use super::*;
@@ -233,30 +206,6 @@ mod emboss_wall_tests {
             )
             .is_none()
         );
-    }
-
-    #[test]
-    fn a_hull_is_boxed_by_its_points_angles_and_heights() {
-        let (z, x, y, o) = (Vec3::from([0.0, 0.0, 1.0]), Vec3::from([1.0, 0.0, 0.0]), Vec3::from([0.0, 1.0, 0.0]), Vec3::from([0.0; 3]));
-        let quarter = std::f64::consts::FRAC_PI_2;
-        // Points at 0, 45 and 90 degrees round z, heights 1 to 3: the wedge from 0 to a quarter.
-        let pts = [Vec3::from([2.0, 0.0, 1.0]), Vec3::from([3.0, 3.0, 3.0]), Vec3::from([0.0, 5.0, 2.0])];
-        let b = hull_round_axis(&pts, o, z, x, y, 0.0).unwrap();
-        assert!(b[0].abs() < 1e-15 && (b[1] - quarter).abs() < 1e-15 && b[2] == 1.0 && b[3] == 3.0, "{b:?}");
-        // Taken on the turn about `near`: a whole turn on, the box is a turn on.
-        let tau = std::f64::consts::TAU;
-        let c = hull_round_axis(&pts, o, z, x, y, tau).unwrap();
-        assert!((c[0] - tau).abs() < 1e-12 && (c[1] - tau - quarter).abs() < 1e-12, "{c:?}");
-        // Across the angle pi: one wedge about pi, not split there.
-        let back = [Vec3::from([-1.0, 0.1, 0.0]), Vec3::from([-1.0, -0.1, 0.0])];
-        let d = hull_round_axis(&back, o, z, x, y, std::f64::consts::PI).unwrap();
-        assert!(d[0] < std::f64::consts::PI && d[1] > std::f64::consts::PI && d[1] - d[0] < 0.3, "{d:?}");
-        // A wedge of a half turn or more, a point on the axis, no points or a NaN: no box.
-        assert!(hull_round_axis(&[Vec3::from([1.0, 0.0, 0.0]), Vec3::from([-1.0, 0.0, 0.0])], o, z, x, y, 0.0).is_none());
-        assert!(hull_round_axis(&[Vec3::from([1.0, 0.0, 0.0]), Vec3::from([0.0, 0.0, 4.0])], o, z, x, y, 0.0).is_none());
-        assert!(hull_round_axis(&[], o, z, x, y, 0.0).is_none());
-        assert!(hull_round_axis(&[Vec3::from([f64::NAN, 1.0, 0.0])], o, z, x, y, 0.0).is_none());
-        assert!(hull_round_axis(&pts, o, z, x, y, f64::INFINITY).is_none());
     }
 
     #[test]
