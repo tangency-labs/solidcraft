@@ -972,8 +972,8 @@ impl LineNet {
     /// [`LineNet::value_over`], but it reads each point once, where that one encloses the
     /// box piece by piece, one piece per pair of knot spans it crosses. It holds across a
     /// break inside the box, where [`LineNet::value_over`] refuses. `None` where the box
-    /// leaves the knots' range, a weight there is not positive, the knots are not finite and
-    /// ascending in their count ([`reaching`]), or the hull is not finite.
+    /// leaves the knots' range, a weight there is not finite and positive, the knots are not
+    /// finite and ascending in their count ([`reaching`]), or the hull is not finite.
     fn control_hull(&self, u: Ivl, v: Ivl, about: [f64; 3]) -> Option<I3> {
         if !self.holds(u, v) {
             return None;
@@ -986,7 +986,12 @@ impl LineNet {
             for j in columns.clone() {
                 let at = i.checked_mul(net.nv)?.checked_add(j)?.checked_mul(4)?;
                 let point = net.pw.get(at..at.checked_add(4)?)?;
-                let w = point.get(3).copied().filter(|&w| w > 0.0)?;
+                // (an infinite weight divides a finite point to a finite one, though the
+                // surface there is not evaluable: refused, as the enclosure refuses it)
+                let w = point
+                    .get(3)
+                    .copied()
+                    .filter(|&w| w.is_finite() && w > 0.0)?;
                 let mut off = [Ivl::from(0.0); 3];
                 for ((o, &x), &a) in off.iter_mut().zip(point).zip(&about) {
                     *o = Ivl::from(x) / Ivl::from(w) - Ivl::from(a);
