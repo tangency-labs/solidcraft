@@ -6230,7 +6230,7 @@ mod robot_links_tests;
 /// Tests (#30315): a save of `s` as it stands, with components shown at placements of their own
 /// (an exploded view), keeps the model cache with no warning, and reopens without a rebuild, with
 /// no placements shown and the same bodies (by name and box, in the model and placed) as a copy
-/// saved with the view hidden.
+/// saved with the view hidden and no cache, which rebuilds its model from the design when it opens.
 #[cfg(test)]
 pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, name: &str) {
     let dir = std::env::temp_dir().join(format!("solidcraft-shown-view-{name}-{}", std::process::id()));
@@ -6239,7 +6239,7 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
     assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "{name}: placements shown, none to capture");
     let mut hidden = s.scratch();
     hidden.execute("explode.show", &json!({})).unwrap();
-    hidden.execute("file.save_as", &json!({"path": path("hidden.sc")})).unwrap();
+    hidden.execute("file.save_as", &json!({"path": path("hidden.sc"), "cache": false})).unwrap();
     let saved = s.execute("file.save_as", &json!({"path": path("shown.sc")})).unwrap();
     assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{name}: {saved}");
     let bytes = std::fs::read(path("shown.sc")).unwrap();
@@ -6263,6 +6263,7 @@ pub(crate) fn assert_a_shown_view_saves_the_assembled_cache(s: &mut Session, nam
     };
     let (shown, reference) = (opened("shown.sc"), opened("hidden.sc"));
     assert_eq!(shown.model.recomputed, 0, "{name}: opens from the cache");
+    assert!(reference.model.recomputed > 0, "{name}: the reference is rebuilt from the design, not taken from the same model");
     assert!(shown.pending_moves.is_empty(), "{name}: no placements shown");
     assert!(!shown.model.state().bodies.is_empty(), "{name}");
     assert_eq!(boxes(&shown.model.state().bodies), boxes(&reference.model.state().bodies), "{name}: the design's model");
