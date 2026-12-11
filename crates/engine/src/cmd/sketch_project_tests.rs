@@ -790,6 +790,126 @@ fn intersect_cuts_a_body_with_the_sketch_plane() {
     assert_eq!(si["profiles"].as_array().unwrap().len(), 1);
 }
 
+/// #29763: Sketch Intersect of a whole turned body through its axis must place the lines on the
+/// exact cylindrical and planar faces rather than display-mesh chords, even when the plane falls
+/// between mesh meridians, and still fall back to the mesh for faces without an exact axial
+/// section.
+#[test]
+fn intersect_whole_turned_body_uses_exact_face_sections() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[4, 0], [9, 0], [9, 20], [4, 20], [4, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "body_name": "Ring"}));
+    let deg7 = 7.0_f64.to_radians();
+    let (s7, c7) = (cad_geom::det::sin(deg7), cad_geom::det::cos(deg7));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": [0, 0, 0],
+                "x_dir": [0, 0, 1],
+                "y_dir": [c7, s7, 0],
+            },
+            "name": "Section",
+        }),
+    );
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Ring"}]}));
+    let si = inspect(&mut s);
+    let curves = si["curves"].as_array().unwrap();
+    assert_eq!(curves.len(), 8, "{curves:?}");
+    assert_eq!(si["profiles"].as_array().unwrap().len(), 2, "{si}");
+
+    let mut axial_radii: Vec<f64> = Vec::new();
+    let mut end_xs: Vec<f64> = Vec::new();
+    for c in curves {
+        assert_eq!(c["type"], "line", "{c}");
+        let a = [c["start_at"][0].as_f64().unwrap(), c["start_at"][1].as_f64().unwrap()];
+        let b = [c["end_at"][0].as_f64().unwrap(), c["end_at"][1].as_f64().unwrap()];
+        if (a[1] - b[1]).abs() < 1e-9 {
+            // Cylindrical wall: XZ plane has y_dir = -Z, so axial span is [-20, 0] at exact radius ±4 or ±9.
+            let x_lo = a[0].min(b[0]);
+            let x_hi = a[0].max(b[0]);
+            assert!((x_lo + 20.0).abs() < 1e-12 && x_hi.abs() < 1e-12, "axial line ends off [-20, 0]: {a:?}..{b:?}");
+            axial_radii.push(a[1]);
+        } else {
+            // Planar end cap at x = -20 or x = 0 spanning radial [4, 9] or [-9, -4].
+            assert!((a[0] - b[0]).abs() < 1e-12, "end line not vertical: {a:?}..{b:?}");
+            let r_lo = a[1].abs().min(b[1].abs());
+            let r_hi = a[1].abs().max(b[1].abs());
+            assert!((r_lo - 4.0).abs() < 1e-12 && (r_hi - 9.0).abs() < 1e-12, "end cap radial span off [4, 9]: {a:?}..{b:?}");
+            end_xs.push(a[0]);
+        }
+    }
+    axial_radii.sort_by(f64::total_cmp);
+    end_xs.sort_by(f64::total_cmp);
+    assert_eq!(axial_radii.len(), 4, "{axial_radii:?}");
+    for (got, want) in axial_radii.iter().zip([-9.0, -4.0, 4.0, 9.0]) {
+        assert!((got - want).abs() < 1e-12, "radius {got} differs from exact {want} by {:.3e}", (got - want).abs());
+    }
+    assert_eq!(end_xs.len(), 4, "{end_xs:?}");
+    for (got, want) in end_xs.iter().zip([-20.0, -20.0, 0.0, 0.0]) {
+        assert!((got - want).abs() < 1e-12, "end x {got} differs from exact {want}");
+    }
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Mixed body: add a tilted off-axis boss on the ring's z = 0 cap so some faces lack an exact
+    // axial section. The revolved ring walls still sit at exact radius, and the non-axial faces
+    // still intersect cleanly via the mesh fallback.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BossSk"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -2], [8, 1], [6, 3], [3, 0], [5, -2]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "BossSk", "distance": 5, "operation": "join", "targets": ["Ring"]}));
+    run(
+        &mut s,
+        "sketch.create",
+        json!({
+            "plane": {
+                "origin": [0, 0, 0],
+                "x_dir": [0, 0, 1],
+                "y_dir": [c7, s7, 0],
+            },
+            "name": "MixedSection",
+        }),
+    );
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "Ring"}]}));
+    let mixed = inspect(&mut s);
+    let mixed_curves = mixed["curves"].as_array().unwrap();
+    // Outer cylindrical line (y = 9) remains exact, and the tilted boss above z = 0 contributes
+    // its two vertical side walls (from the mesh fallback, spanning x = 0..5) and its exact top
+    // cap at x = 5.
+    let has_exact_outer = mixed_curves.iter().any(|c| {
+        c["type"] == "line" && (c["start_at"][1].as_f64().unwrap() - 9.0).abs() < 1e-12 && (c["end_at"][1].as_f64().unwrap() - 9.0).abs() < 1e-12
+    });
+    let boss_walls = mixed_curves
+        .iter()
+        .filter(|c| {
+            c["type"] == "line" && {
+                let x0 = c["start_at"][0].as_f64().unwrap();
+                let x1 = c["end_at"][0].as_f64().unwrap();
+                x0.min(x1).abs() < 1e-6 && (x0.max(x1) - 5.0).abs() < 1e-6
+            }
+        })
+        .count();
+    let has_boss_top = mixed_curves.iter().any(|c| {
+        c["type"] == "line" && (c["start_at"][0].as_f64().unwrap() - 5.0).abs() < 1e-9 && (c["end_at"][0].as_f64().unwrap() - 5.0).abs() < 1e-9
+    });
+    assert!(has_exact_outer, "expected exact outer cylinder line at r=9: {mixed_curves:?}");
+    assert_eq!(boss_walls, 2, "expected 2 tilted boss side walls from mesh fallback spanning x=0..5: {mixed_curves:?}");
+    assert!(has_boss_top, "expected boss top line at x=5: {mixed_curves:?}");
+    run(&mut s, "sketch.finish", json!({}));
+
+    // Far-from-origin thin box: size-based deduplication must keep both parallel walls separated
+    // by 0.05 mm at x = 1_000_000 (instead of scaling tolerance with distance from the origin).
+    run(&mut s, "solid.box", json!({"corner": [1_000_000.0, 0.0, 0.0], "length": 0.05, "width": 10.0, "height": 10.0, "body_name": "FarThin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5.0, "name": "FarSection"}));
+    run(&mut s, "sketch.intersect", json!({"refs": [{"body": "FarThin"}]}));
+    let far = inspect(&mut s);
+    assert_eq!(far["curves"].as_array().unwrap().len(), 4, "thin box far from origin must keep all 4 walls: {far}");
+    assert_eq!(far["profiles"].as_array().unwrap().len(), 1, "thin box far from origin must stay a closed profile: {far}");
+}
+
 /// The linked points of an Intersect with edge `at` of `body` on the plane through `origin`
 /// spanned by `x` and `y`, in that plane's coordinates.
 fn intersected_edge(s: &mut Session, body: &str, at: [f64; 3], (origin, x, y): ([f64; 3], [f64; 3], [f64; 3])) -> Vec<[f64; 2]> {
@@ -6360,4 +6480,40 @@ fn projected_curve_pieces_keep_no_joint_they_run_through_smoothly() {
     }
     assert!(pieces > 0, "the projected curve has rational pieces");
     eprintln!("projected onto the sphere: {pieces} rational pieces, {total} control points");
+}
+
+/// In a 3D sketch, Coincident between a point of another sketch and a 3D spline's point holds
+/// the spline point on that point projected onto the sketch's plane, as projecting it first does
+/// (#30282). The projected point keeps the constraint when the source point moves.
+#[test]
+fn a_3d_point_is_made_coincident_with_another_sketchs_point() {
+    let mut s = Session::default();
+    let flat = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [50, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let id = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [20, 10, 10], [50, 0, 20], [80, 5, 30]]}));
+    let out = run(&mut s, "sketch.constraint.coincident", json!({"a": {"point": format!("{line}.end"), "sketch": flat}, "b": "w1.3"}));
+    assert!(out["constraint"].is_string(), "{out}");
+    let last = |s: &Session| {
+        let st = s.model.state();
+        let sk = &st.sketch(id).unwrap().sketch;
+        let projected: Vec<_> = sk.points.iter().filter(|p| p.id != "origin").map(|p| p.pos).collect();
+        assert_eq!(projected.len(), 1, "one projected point");
+        let spline = sk.wires.iter().find(|w| w.id == "w1").unwrap();
+        (*spline.fit.last().unwrap(), projected[0], sk.constraints.len() + sk.wire_constraints.len())
+    };
+    // The line's end, (50, 20, 0) in the design, is (50, 0) on the XZ plane.
+    let (end, point, count) = last(&s);
+    assert!((point.x - 50.0).abs() < 1e-9 && point.y.abs() < 1e-9, "{point:?}");
+    assert!((end.x - 50.0).abs() < 1e-6 && end.y.abs() < 1e-6 && end.z.abs() < 1e-6, "{end:?}");
+    run(&mut s, "sketch.finish", json!({}));
+    // The source point moves: the spline point follows, its constraint kept.
+    run(&mut s, "sketch.edit", json!({"sketch": flat}));
+    run(&mut s, "sketch.move_point", json!({"point": format!("{line}.end"), "to": [60, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let (end, point, after) = last(&s);
+    assert_eq!(after, count, "the constraint is kept");
+    assert!((point.x - 60.0).abs() < 1e-6 && (end.x - 60.0).abs() < 1e-6, "{point:?} {end:?}");
 }

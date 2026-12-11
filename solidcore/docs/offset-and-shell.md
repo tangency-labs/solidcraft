@@ -515,7 +515,9 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   where the border's curve is proved within tolerance of it) bound a polygon (`cap_vertex_gaps`),
   filled by its own plane face, or taken into the plane face along whose straight edge it closes
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
-  a point inside it (with both ends inside the edge, the polygon gets its own face). A face's segments are oriented by the input's face use, so
+  a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
+  thickened sheet's rim the segments are closed through the corner, where the two side walls end on
+  the straight lines to their offset edges' ends. A face's segments are oriented by the input's face use, so
   faces whose surfaces face opposite ways chain into one polygon.
 
 Without `extend_convex_edges` the rounded offset closes convex edges with cylinders and vertices
@@ -766,6 +768,18 @@ seam left on the turned ruling. An inward closed shell refused for a thin featur
 then each other feature on its own. Each cap's rim is taken out where the cap and the face beside
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
+
+On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
+at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
+the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
+falls inside the enlarged bore, the material edge must follow the walls' intersection, not the
+old seam's endpoint.
+`offset_executive/spline_seams.rs` places the **cavity's** chart in the middle of the widest run
+of knot spans proved clear of all the adjacent bores: the projected control hull of each span
+stays outside the enlarged bore by more than the wall thickness plus the input tolerance.
+`surface/spline_seam.rs` splits and rejoins the spline by knot insertion [11, §§5.2–5.3].
+A crease is not a chart cut; it is never moved. Without a proved free strip the face keeps
+its chart. The outer operand of the difference keeps its own chart in either case.
 
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with

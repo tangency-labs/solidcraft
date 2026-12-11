@@ -296,6 +296,7 @@ form.prototype.insert_edge       Forms topology: local_refinement_insertion_deta
 form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_legacy_edges_and_requires_one_unambiguous_seed in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.inspect           Forms state query in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_plane_holds_through_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.project           Forms shaping: projection_targets_the_surface_and_undoes_atomically in crates/engine/src/cmd/forms_prototype.rs
@@ -349,6 +350,7 @@ inspect.control_net               display of a read query: crates/engine/tests/u
 inspect.control_net_check         exact read query: crates/engine/tests/unit/cmd/control_net_tests.rs, crates/engine/tests/unit/schema/control_net_tests.rs, solidcore-kernel nurbs::net_check and solidcore-ops surface_cvs tests
 inspect.curvature_map             display analysis: shading
 inspect.environment_map           display analysis: shading
+inspect.face_kernel_info          read-only query: tested in crates/engine/src/tests.rs and crates/kernel-solidcore/src/face_debug_tests.rs
 inspect.fastener_rationalize      read-only query: tested in crates/engine/tests/unit/cmd/fastener_rationalize_tests.rs
 inspect.free_occurrences          read-only query: tested in crates/engine/tests/unit/cmd/free_occurrences_tests.rs
 inspect.hole_stacks               read-only query: tested in crates/engine/tests/unit/cmd/hole_stacks_tests.rs
@@ -359,6 +361,7 @@ inspect.overhang.report           read-only query: tested in crates/engine/tests
 inspect.parameter_variants        inspect: independent rebuilds and regressions in crates/engine/tests/unit/cmd/parameter_sweep_tests.rs
 inspect.silhouette                display analysis: outline
 inspect.socket_reach              read-only clearance query: tested in crates/engine/src/cmd/clearance_tests.rs
+inspect.surface_types             display: face colours by surface kind, crates/engine/src/view_display_tests.rs
 inspect.sweep_clearance           read-only query: tested in crates/engine/tests/unit/cmd/sweep_clearance_tests.rs
 inspect.thickness                 display analysis: shading, and a read-only query tested in crates/engine/src/cmd/surface_analysis.rs
 inspect.tolerance_stack           read-only 1D statistical tolerance stackup: tested in crates/engine/tests/unit/cmd/tolerance_stack_tests.rs
@@ -796,6 +799,7 @@ view.isolate_others               display-only preference: crates/engine/src/cmd
 view.isometric                    the view: camera, layout, display
 view.layout                       the view: camera, layout, display
 view.left                         the view: camera, layout, display
+view.level                        the view: camera only: crates/engine/src/cmd/view_navigation.rs and crates/ui-egui/src/navigation.rs
 view.list                         the view: camera, layout, display
 view.navigate                     the view: camera, layout, display
 view.navigation_bar               the view: camera, layout, display

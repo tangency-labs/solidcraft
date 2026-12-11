@@ -2902,6 +2902,30 @@ fn a_browser_body_menu_keeps_every_selected_body() {
     }
 }
 
+/// Physical Material, Properties and Lock on a selected Browser row act on all selected bodies,
+/// as the row's Appearance and Move/Copy do; a row outside the selection acts only on itself.
+#[test]
+fn a_browser_body_menu_material_properties_and_lock_take_every_selected_body() {
+    for (clicked, expected) in [("Two", vec!["One", "Two"]), ("Other", vec!["Other"])] {
+        let mut app = appearance_selection_app(); // One and Two are selected.
+        let row = Target::Body { name: clicked.into() };
+        let items = context_menu::items(&app, &row);
+        for label in ["Physical Material", "Properties", "Lock"] {
+            assert_eq!(find(&items, label).params.unwrap()["bodies"], json!(expected), "{label} on {clicked}");
+        }
+        act(&mut app, &row, "Lock");
+        assert_eq!(app.session.visibility.locked_bodies, expected);
+    }
+    // With one of the two locked, the row locks the other too; then it unlocks both.
+    let mut app = appearance_selection_app();
+    app.session.visibility.locked_bodies.push("One".into());
+    let row = Target::Body { name: "One".into() };
+    act(&mut app, &row, "Lock");
+    assert_eq!(app.session.visibility.locked_bodies, ["One", "Two"]);
+    act(&mut app, &row, "Unlock");
+    assert!(app.session.visibility.locked_bodies.is_empty());
+}
+
 #[test]
 fn a_browser_move_cannot_include_a_locked_sibling() {
     let mut app = appearance_selection_app(); // One and Two are selected.
@@ -4223,4 +4247,87 @@ fn opacity_checks_the_row_of_the_percentage_set() {
     assert_eq!(checked(&app), ["Custom Opacity"]);
     set(&mut app, 36);
     assert_eq!(checked(&app), Vec::<String>::new());
+}
+
+/// A root body, a part with a nested part placed twice inside it, and the part placed twice:
+/// the nested bodies stand in four placements. With `moved`, the first placement of the part
+/// is ungrounded and moved without capture (an uncaptured move).
+fn placed_assembly(moved: bool) -> crate::scenario::Harness {
+    let mut h = crate::scenario::Harness::new();
+    let script = json!({"commands": [
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 5, "corner": [-60, 0, 0], "body_name": "Base"}},
+        {"command": "component.create", "params": {"name": "Sub"}},
+        {"command": "solid.box", "params": {"length": 30, "width": 30, "height": 30, "corner": [0, 0, 0], "body_name": "SubBox"}},
+        {"command": "component.create", "params": {"name": "Leaf", "parent": "Sub"}},
+        {"command": "solid.cylinder", "params": {"radius": 5, "height": 20, "base": [40, 10, 0], "axis": "Z", "body_name": "LeafPin"}},
+        {"command": "component.activate", "params": {"component": "Sub"}},
+        {"command": "occurrence.copy", "params": {"component": "Leaf", "translate": [0, 0, 50]}},
+        {"command": "component.activate", "params": {"component": "root"}},
+        {"command": "occurrence.copy", "params": {"component": "Sub", "translate": [200, 0, 0]}}
+    ]});
+    h.app.session.run_script(&script).unwrap();
+    if moved {
+        let first = h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().clone();
+        if first.grounded {
+            h.app.run("occurrence.ground", json!({"occurrence": first.id, "grounded": false})).unwrap();
+        }
+        h.app.run("occurrence.move", json!({"occurrence": first.id, "translate": [7, 0, 0], "capture": false})).unwrap();
+        assert!(!h.app.session.pending_moves.is_empty(), "the move must stay uncaptured");
+    }
+    h.frames(3);
+    h
+}
+
+/// The placement table gives, for every body, what the one-body functions give: the root body,
+/// nested components, several placements of one component, and with an uncaptured move; also
+/// under another active component, where the pick depth changes.
+#[test]
+fn placement_table_answers_like_the_one_body_functions() {
+    use crate::dialogs::{PlacementPaths, body_placement_path, occurrence_path_of_body};
+    for moved in [false, true] {
+        let mut h = placed_assembly(moved);
+        let names: Vec<String> = h.app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert!(names.len() >= 7, "root body, two part bodies, four nested bodies: {names:?}");
+        let sub = h.app.session.doc.find_component("Sub").unwrap();
+        for (active, path) in [(0, None), (sub, None), (sub, Some(vec![h.app.session.doc.occurrences.iter().find(|o| o.parent == 0).unwrap().id]))] {
+            h.app.session.active_component = active;
+            h.app.session.active_occurrence_path = path;
+            let s = &h.app.session;
+            let mut table = PlacementPaths::new(s);
+            let (mut roots, mut nested) = (0, 0);
+            for name in names.iter().map(String::as_str).chain(["no such body"]) {
+                let full = body_placement_path(s, name);
+                assert_eq!(table.full_path(name), full, "full path of {name} (moved={moved})");
+                assert_eq!(table.occurrence_path_of_body(name), occurrence_path_of_body(s, name), "pick of {name} (moved={moved})");
+                match full {
+                    None => roots += 1,
+                    Some(p) if p.len() > 1 => nested += 1,
+                    Some(_) => {}
+                }
+            }
+            assert!(roots >= 2 && nested >= 4, "the fixture must cover a root body and nested placements: {roots} {nested}");
+        }
+    }
+}
+
+/// A menu for many selected bodies builds the placement table once, and not at all when the
+/// first selected body is a root body.
+#[test]
+fn viewport_menu_builds_the_placement_table_once() {
+    use crate::dialogs::PLACEMENT_TABLES_BUILT;
+    let mut h = placed_assembly(false);
+    let st = h.app.session.world_state().unwrap();
+    let doc = &h.app.session.doc;
+    let placed: Vec<String> = st.bodies.iter().filter(|b| doc.model_body_component(b) != 0).map(|b| b.name.clone()).collect();
+    let root = st.bodies.iter().find(|b| doc.model_body_component(b) == 0).map(|b| b.name.clone()).unwrap();
+    drop(st);
+    assert!(placed.len() >= 6);
+    let select = |h: &mut crate::scenario::Harness, names: &[String]| {
+        h.app.session.selection = names.iter().map(|name| solidcraft_engine::Sel::Body { name: name.clone() }).collect();
+        PLACEMENT_TABLES_BUILT.with(|n| n.set(0));
+        drop(context_menu::items(&h.app, &Target::Viewport));
+        PLACEMENT_TABLES_BUILT.with(|n| n.get())
+    };
+    assert_eq!(select(&mut h, &placed), 1);
+    assert_eq!(select(&mut h, std::slice::from_ref(&root)), 0, "a root body has no table");
 }

@@ -304,6 +304,8 @@ pub struct BalloonState {
     pub row: RowRead,
     /// Whether it is in the scene. A lost balloon keeps its circle and number, without a leader.
     pub drawn: bool,
+    /// Where its arrow tip sits on paper (sheet millimetres), when its view is drawn and it has a tip.
+    pub tip_mm: Option<Vec2>,
     /// Why not, or why its number or leader is left out.
     pub why: Option<String>,
 }
@@ -1358,6 +1360,8 @@ struct DrawnDimension {
     why: Option<String>,
     /// Whether its text waits for a font to fall back to: [`extract`] reads it again until it doesn't.
     pending: bool,
+    /// A balloon's arrow tip in millimetres from its view's centre; none for dimensions and notes.
+    tip_mm: Option<Vec2>,
     layout: crate::drawing_dimension_paper::Layout,
     /// The other views' boxes an ordinate set was laid out to keep off ([`ViewShape::neighbours`]): when
     /// they move or change, it is laid out again. None for anything else.
@@ -2107,6 +2111,7 @@ fn draw_dimensions<'a>(
                 fonts,
                 why,
                 pending,
+                tip_mm: None,
                 layout,
                 neighbours: neighbours.clone(),
             };
@@ -2131,6 +2136,7 @@ fn draw_dimensions<'a>(
                 fonts: Vec::new(),
                 why: None,
                 pending: false,
+                tip_mm: None,
                 layout: Default::default(),
                 neighbours: Vec::new(),
             }
@@ -2199,6 +2205,7 @@ fn drawn_notes(
             fonts: Vec::new(),
             why: None,
             pending: false,
+            tip_mm: None,
             layout: Default::default(),
             neighbours: Vec::new(),
         };
@@ -2260,6 +2267,7 @@ fn drawn_balloons(
             fonts: Vec::new(),
             why,
             pending: false,
+            tip_mm: None,
             layout: Default::default(),
             neighbours: Vec::new(),
         };
@@ -2268,11 +2276,20 @@ fn drawn_balloons(
             return DrawnDimension { row: Some(row), why: Some(NO_PLACE.to_string()), ..base };
         }
         let (Some(resolved), Some((frame, group))) = (resolved, frame(view)) else { return DrawnDimension { row: Some(row), ..base } };
-        let tip = resolved.point.map(|p| frame.to_paper(p));
+        let tip = balloon.tip.map(Vec2::from).or_else(|| resolved.point.map(|p| frame.to_paper(p)));
         // Centred on the view, as its frame is: the scene moves it to the view's centre.
         let paper = crate::drawing_balloon_paper::balloon_group(balloon, row.item(), tip, LineKind::Thin.width_mm(group), lettering);
         let why = base.why.clone().or(paper.why);
-        DrawnDimension { row: Some(row), group: Some(Arc::new(paper.group)), fonts: paper.fonts, why, pending: paper.pending, ..base }
+        DrawnDimension {
+            row: Some(row),
+            group: Some(Arc::new(paper.group)),
+            fonts: paper.fonts,
+            why,
+            pending: paper.pending,
+            tip_mm: tip,
+            layout: paper.layout,
+            ..base
+        }
     };
     records.into_iter().zip(rows).enumerate().map(one).collect()
 }
@@ -2695,7 +2712,8 @@ impl Assembly {
         for one in dimensions {
             let mut why = one.why.clone();
             let mut drawn = false;
-            match (self.placed.get(&one.view).map(|(_, centre)| *centre), &one.group) {
+            let placed_centre = self.placed.get(&one.view).map(|(_, centre)| *centre);
+            match (placed_centre, &one.group) {
                 (None, _) => why = Some(NOT_DRAWN.into()),
                 // Nothing of it can be drawn, and it says why: it isn't in the scene.
                 (Some(_), Some(group)) if left_blank(group, why.as_deref()) => {}
@@ -2726,7 +2744,8 @@ impl Assembly {
                 ObjectKind::Note => self.notes.push(NoteState { note: one.dimension, view: Some(one.view), status, drawn, why }),
                 ObjectKind::Balloon => {
                     let row = one.row.clone().unwrap_or(RowRead::NoList(Vec::new()));
-                    self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, why })
+                    let tip_mm = placed_centre.zip(one.tip_mm).map(|(centre, tip)| centre + tip);
+                    self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, tip_mm, why })
                 }
                 _ => self.dimensions.push(DimensionState { dimension: one.dimension, view: one.view, status, drawn, why }),
             }

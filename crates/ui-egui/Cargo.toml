@@ -45,8 +45,6 @@ solidcraft-viewport = { workspace = true }
 solidcraft-views = { workspace = true }
 cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
-# Record value types (Vec3, ...) come through kernel-api (docs/design/kernel-layer.md §3).
-solidcraft-kernel-api = { workspace = true }
 solidcraft-engine = { workspace = true }
 solidcraft-engine-app = { workspace = true }
 solidcraft-feature-forms = { workspace = true }

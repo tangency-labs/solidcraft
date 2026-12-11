@@ -37,14 +37,14 @@ existed is read into them as it opens: its `form` names the series it meant
 
 ## Series
 
-The series are the catalogue's 30 items, in its five groups:
+The series are the catalogue's 31 items, in its five groups:
 
 | Group | Series |
 |---|---|
 | Metric and unified fastener threads | ISO metric coarse (M), ISO metric fine (M), MJ, UNC, UNF, UNEF, UN constant pitch, UNS special sizes, UNJ |
 | Pipe and sealing threads | NPT, NPTF, NPSM, NPSL, NPSH, BSPP (G), BSPT (R, Rp, Rc), Pg |
 | Power transmission and motion threads | Acme, Stub Acme, Trapezoidal (Tr), Square, Buttress, metric (DIN 513), Buttress, inch (ANSI B1.9) |
-| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric |
+| Speciality and legacy threads | Whitworth BSW, Whitworth BSF, BA, Knuckle (Rd, DIN 405), STI, inch, STI, metric, Camera filter (ISO 1948) |
 | Custom threads | Custom: a thread off the standards' lists ([Custom threads](#custom-threads)) |
 
 A series' **sizes** are the catalogue's threads of it, by major diameter and then from the
@@ -366,7 +366,7 @@ end: the material outside the cone reaching d_f = d − 2 `chamfer_depth` at the
 last teeth tapering into it. In a hole each is a countersink (at the start, the hole's entry):
 the material inside the cone that opens to the minor diameter plus 2 `chamfer_depth` at the face
 is cut, the first teeth tapering out of it. ISO 4753 bounds a shaft's d_f by the minor diameter; for
-the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse and fine) a shaft's
+the series whose catalogue entry names ISO 4753 for its tip (ISO metric coarse, ISO metric fine and Camera filter) a shaft's
 default is that bound, the external thread's root diameter d3 = d − 17H/12 of ISO 724's design
 profile (H = √3/2 P, 8.160 for M10), built from the exact profile as the groove is (ISO 724 prints
 it rounded, d − 1.226869 P), which lies below the modelled basic root d1 = d − 5H/4.
@@ -384,7 +384,7 @@ has no groove to measure the depth on, is refused a tip.
 
 - The thread service: solidcore's `threads` module and its family modules, from the federal
   handbooks H28 (1944, 1957, 1969) and FED-STD-H28, the military specifications, the free sample
-  pages of the ISO standards (ISO 68-1, 261, 724, 965, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
+  pages of the ISO standards (ISO 68-1, 261, 724, 965, 1948 / JIS B 7111, 2306, 2902 to 2904, 7-1, 228-1) and DIN 513;
   each module names its sources and rules, and its tests regenerate the reference database's
   files.
 - ISO 3508 (thread runouts) and ISO 4753 (ends of parts with external threads) for the runout and
