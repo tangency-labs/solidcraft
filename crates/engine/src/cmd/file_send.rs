@@ -66,8 +66,8 @@ pub(super) struct Send<'a> {
     /// 3MF objects with parts (`objects: "component"`, #8139). Only for [`Dest::Path`].
     pub parts: Vec<(String, Vec<String>)>,
     pub format: Format,
-    /// Mesh tessellation quality for STL and 3MF (ignored for STEP).
-    pub quality: solidcraft_io::MeshQuality,
+    /// Mesh tessellation options for STL and 3MF (ignored for STEP).
+    pub quality: solidcraft_io::MeshOptions,
     pub dest: Dest<'a>,
     /// Only for [`Dest::Folder`]: the file's name without extension, already checked with
     /// `slicer_files::check_name`. `None` keeps the name made from the design and the bodies.
@@ -198,7 +198,7 @@ fn export_for(s: &Session, r: &Send<'_>) -> Result<Exported> {
         )?;
         return Ok(Exported { bytes, ext: "step", fell_back: false, bodies, laid: Default::default() });
     }
-    export_bodies(s, r.cmd, &r.bodies, r.format, r.quality)
+    export_bodies(s, r.cmd, &r.bodies, r.format, r.quality.quality)
 }
 
 /// Send to an app the user added: write the file in the send folder (or the copy folder), start the

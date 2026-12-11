@@ -518,6 +518,80 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
 }
 
 #[test]
+fn every_point_kind_reports_its_command_and_reference_parameters() {
+    use solidcraft_doc::construct::{GeoRef, PointDef};
+    let mut s = part();
+    for (command, params) in [
+        ("construct.point.vertex", json!({"point": {"vertex": [39, 29, 19]}})),
+        ("construct.point.two_edges", json!({"a": {"edge": [20, 0, 0]}, "b": {"edge": [40, 15, 0]}})),
+        ("construct.point.three_planes", json!({"a": {"face": [40, 15, 10]}, "b": {"face": [20, 30, 10]}, "c": {"face": [20, 15, 20]}})),
+        ("construct.point.center", json!({"of": {"edge": [65, 0, 10]}})),
+        ("construct.point.edge_plane", json!({"edge": {"edge": [20, 0, 0]}, "plane": {"plane": "YZ"}})),
+        ("construct.point.average", json!({"points": [{"vertex": [0.5, 0.5, 0.5]}, {"point": [30, 30, 30]}, {"vertex": [39, 29, 19]}]})),
+    ] {
+        let id = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &s.doc.feature(id).unwrap().kind else {
+            panic!("{command}: not a construction point");
+        };
+        let (found, refs) = crate::cmd::picked_point_refs(def).unwrap();
+        assert_eq!(found, command);
+        let (keys, saved): (Vec<&str>, Vec<&GeoRef>) = match def {
+            PointDef::At { point } => (vec!["point"], vec![point]),
+            PointDef::TwoEdges { a, b } => (vec!["a", "b"], vec![a, b]),
+            PointDef::ThreePlanes { a, b, c } => (vec!["a", "b", "c"], vec![a, b, c]),
+            PointDef::Center { of } => (vec!["of"], vec![of]),
+            PointDef::EdgeAndPlane { edge, plane } => (vec!["edge", "plane"], vec![edge, plane]),
+            PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
+            PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
+        };
+        assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
+        assert!(refs.iter().zip(&saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
+    }
+    // A point along a path has its own form, with its position.
+    let along = run(&mut s, "construct.point.along_path", json!({"path": {"edge": [20, 0, 0]}, "t": 0.25}))["feature"].as_u64().unwrap();
+    let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &s.doc.feature(along).unwrap().kind else { panic!("not a point") };
+    assert!(crate::cmd::picked_point_refs(def).is_none());
+}
+
+/// In a moved component, an edit of a point names the edge it is given where the component
+/// shows it, not on another body's edge that would be there unmoved: the point moves to the
+/// first cylinder's centre, not the second's.
+#[test]
+fn point_edit_in_a_moved_component_names_the_edge_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    // Seen from the component, the first cylinder is at x = 10, the second at x = 110: the
+    // second's rim lies where the first's is shown.
+    run(&mut s, "solid.cylinder", json!({"base": [110, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [210, 0, 0], "radius": 5, "height": 10}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 50, 0], "radius": 3, "height": 10}));
+    run(&mut s, "construct.point.center", json!({"of": {"edge": [53, 50, 10]}, "name": "Hub"}));
+    assert!(near(point(&s, "Hub"), Vec3::new(50.0, 50.0, 10.0)), "made: {:?}", point(&s, "Hub"));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Hub", "command": "construct.point.center", "params": {"of": {"edge": [115, 0, 10]}}}));
+    assert!(near(point(&s, "Hub"), Vec3::new(110.0, 0.0, 10.0)), "edited: {:?}", point(&s, "Hub"));
+}
+
+/// In a moved component, an edit of a point along a path takes the new edge where it is shown.
+#[test]
+fn point_along_a_path_edit_in_a_moved_component_takes_the_edge_where_it_is_shown() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [100, 0, 0]}));
+    run(&mut s, "construct.point.along_path", json!({"path": {"edge": [120, 0, 0]}, "t": 0.5, "name": "Mark"}));
+    assert!(near(point(&s, "Mark"), Vec3::new(120.0, 0.0, 0.0)), "made: {:?}", point(&s, "Mark"));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Mark", "command": "construct.point.along_path", "params": {"path": {"edge": [140, 15, 0]}, "t": 0.5}}),
+    );
+    assert!(near(point(&s, "Mark"), Vec3::new(140.0, 15.0, 0.0)), "edited: {:?}", point(&s, "Mark"));
+}
+
+#[test]
 fn axis_through_an_edge_of_one_of_several_bodies_sharing_its_name() {
     // A bar along X and a wall along Y, members of one Frame Member feature, so their edges share names. An axis
     // through the wall's top near edge (along Y) is that edge, found again by its name where it was picked, not the
@@ -2596,4 +2670,26 @@ fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
         s.execute("construct.point.center", &json!({"of": {"edge": [15, 3.75, 0]}, "name": "C"})).expect_err("a spline has no centre").to_string();
     assert!(error.contains("the edge is not circular"), "{error}");
     assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
+}
+
+/// #30164: Edit Feature can make an offset plane into a plane through three points. It stays the
+/// same feature, so an offset plane and a sketch built on it follow it.
+#[test]
+fn an_offset_plane_redefined_through_three_points_keeps_what_is_built_on_it() {
+    let mut s = part();
+    let datum = run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Datum"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.plane.offset", json!({"base": "Datum", "offset": 10, "name": "Upper"}));
+    run(&mut s, "sketch.create", json!({"plane": "Datum", "name": "Profile"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Datum", "command": "construct.plane.three_points", "params": {"a": {"vertex": [0, 0, 20]}, "b": {"vertex": [40, 0, 20]}, "c": {"vertex": [40, 30, 20]}}}),
+    );
+    let f = s.doc.find_feature("Datum").unwrap();
+    assert_eq!(f.id, datum, "the same feature");
+    assert!(matches!(&f.kind, crate::doc::FeatureKind::ConstructionPlane { plane: crate::doc::PlaneRef::ThreePoints { .. } }), "{:?}", f.kind);
+    assert!(on_plane(&plane(&s, "Datum"), Vec3::new(10.0, 10.0, 20.0)), "{:?}", plane(&s, "Datum"));
+    assert!(on_plane(&plane(&s, "Upper"), Vec3::new(10.0, 10.0, 30.0)), "the offset plane follows: {:?}", plane(&s, "Upper"));
+    assert!(s.doc.find_feature("Profile").is_some(), "the sketch stays");
 }

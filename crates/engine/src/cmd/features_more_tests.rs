@@ -499,6 +499,47 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
+/// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
+/// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,
+/// both with no error. Left out or blank, each still means its default.
+#[test]
+fn a_rib_depth_or_align_angle_given_as_no_number_is_refused_naming_it() {
+    let mut wrong = Vec::new();
+    for (given, want) in [
+        (json!(1e10), "must be a number between -1e9 and 1e9"),
+        (json!(true), "must be a number or an expression"),
+        (json!([]), "must be a number or an expression"),
+    ] {
+        let mut s = bracket();
+        let before = s.doc.features.len();
+        for (command, p, key) in [
+            ("solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": given}), "depth"),
+            ("solid.web", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": given}), "depth"),
+            ("solid.align", json!({"bodies": ["L"], "from": [0, 0, 0], "to": [0, 0, 2], "angle": given}), "angle"),
+        ] {
+            let want = format!("`{key}` {want}");
+            match s.execute(command, &p) {
+                Ok(_) => wrong.push(format!("{command} {key}={given}: accepted")),
+                Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{command} {key}={given}: {e}")),
+                Err(_) => {}
+            }
+        }
+        assert_eq!(s.doc.features.len(), before, "{given}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{}",
+        wrong.join(
+            "
+"
+        )
+    );
+    let mut s = bracket();
+    run(&mut s, "solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": ""}));
+    assert!(rel(volume(&mut s), 7500.0 + 800.0) < 1e-6, "{}", volume(&mut s));
+}
+
 /// A rib whose curve stops short of a curved wall runs its end on to the wall (#13019): a base,
 /// a wall at x = 0..5 and above them a cylinder along X (bottom at z = 29 in the sketch plane);
 /// the rib's line runs up from the base at x = 20 and stops at z = 25. Without `extend` (the
@@ -762,6 +803,58 @@ fn a_rib_along_the_sketch_normal_follows_its_spline_exactly() {
     assert_eq!(faces(&cold), faces(&exact));
 }
 
+/// Two 40 x 10 x 20 blocks 10 apart (y = -15..-5 and 5..15) and a 20 mm line along X between them
+/// on the mid plane (#22902). A rib grows to one side of its curves by default (to the nearer block,
+/// the other left alone); `symmetric` grows it to both sides, so it fills the 10 mm gap, 4 thick,
+/// and joins the blocks. Both directions: across the plane, and along the sketch normal.
+#[test]
+fn rib_symmetric_grows_to_both_sides_of_its_curves() {
+    for (direction, plane) in [
+        ("in_plane", json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]})),
+        ("normal", json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})),
+    ] {
+        let build = |symmetric: Option<bool>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 20, "corner": [-20, 5, -10], "body_name": "A"}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 20, "corner": [-20, -15, -10], "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": plane.clone(), "name": "R"}));
+            run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["l1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let mut p = json!({"sketch": "R", "curves": ["l1"], "thickness": 4, "direction": direction});
+            if let Some(v) = symmetric {
+                p["symmetric"] = json!(v);
+            }
+            run(&mut s, "solid.rib", p);
+            s
+        };
+        // As before: one block only.
+        for default in [None, Some(false)] {
+            let mut s = build(default);
+            assert_eq!(measure(&mut s)["body_count"], 2, "{direction}: one side by default");
+        }
+        let mut s = build(Some(true));
+        assert_eq!(measure(&mut s)["body_count"], 1, "{direction}: both blocks joined");
+        // Blocks 16000 + the 20 x 10 x 4 wall in the gap.
+        assert!(rel(volume(&mut s), 16800.0) < 1e-3, "{direction}: {}", volume(&mut s));
+        let inside = |s: &Session, p: [f64; 3]| {
+            s.model
+                .state()
+                .bodies
+                .iter()
+                .any(|b| b.body.classify_point(cad_values::Vec3::new(p[0], p[1], p[2])).unwrap() == solidcraft_kernel::PointClass::Inside)
+        };
+        for p in [[0.0, 2.5, 0.0], [0.0, -2.5, 0.0], [9.0, 0.0, 1.5]] {
+            assert!(inside(&s, p), "{direction}: wall missing at {p:?}");
+        }
+        for p in [[0.0, 2.5, 3.0], [11.0, 0.0, 0.0]] {
+            assert!(!inside(&s, p), "{direction}: material outside the wall at {p:?}");
+        }
+        // The option is saved and reloaded.
+        let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(again.model.state().bodies.len(), 1, "{direction}: reload");
+    }
+}
+
 #[test]
 fn rib_along_the_sketch_normal_reaches_the_body() {
     // A 20 x 20 x 10 box; a line along X on a sketch 10 in front of it (y = -10), whose plane
@@ -817,6 +910,51 @@ fn emboss_and_deboss_on_a_face() {
     run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 3, "mode": "deboss"}));
     assert!(rel(volume(&mut s), 12000.0 - 300.0) < 1e-6);
     assert!(s.execute("solid.emboss", &json!({"sketch": "Logo", "depth": 1, "mode": "sideways"})).is_err());
+}
+
+/// An Emboss on a picked face keeps the name of the face's body, and a design file refuses a
+/// name with a control character there. Body names took one (`Lid<TAB>Top`), so the design saved
+/// with the emboss was refused ("this design would not open again"). A body name with a control
+/// character is now refused where it is given; the design with the emboss saves.
+#[test]
+fn an_emboss_on_a_picked_face_leaves_a_design_that_saves() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    for name in ["Lid\tTop", "Lid\nTop", "Lid\u{7}"] {
+        let e = s.execute("body.rename", &json!({"body": "Body1", "name": name})).unwrap_err().to_string();
+        assert!(e.contains("control characters"), "{name:?}: {e}");
+        let e =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": name})).unwrap_err().to_string();
+        assert!(e.contains("control characters"), "{name:?}: {e}");
+        let e = s
+            .execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_names": ["Ok", name]}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("control characters"), "{name:?}: {e}");
+    }
+    // A `body_name` takes at most the 128 characters `body.rename` gives: a longer one took no
+    // sketch on its faces ("invalid configuration face target").
+    let long = "é".repeat(129);
+    let e = s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": long})).unwrap_err().to_string();
+    assert!(e.contains("at most 128 characters"), "{e}");
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "body_name": "é".repeat(128)}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [62, 2, 5]}}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.model.state().bodies.len(), 2, "only the box named in 128 characters was added");
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 10]}, "name": "Logo"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 2, "face": [20, 15, 10]}));
+    // Renamed after the emboss, which follows the rename: still refused, the design still saves.
+    assert!(s.execute("body.rename", &json!({"body": "Body1", "name": "Lid\tTop"})).is_err());
+    run(&mut s, "body.rename", json!({"body": "Body1", "name": "Lid Top"}));
+    let file = s.design_container(solidcraft_io::DesignCompression::Fast, false, false).unwrap_or_else(|e| panic!("the design saves: {e}"));
+    let reopened = solidcraft_io::read_design(&file).unwrap();
+    let face = reopened.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::Emboss { face: Some(face), .. } => Some(face.body.0.clone()),
+        _ => None,
+    });
+    assert_eq!(face.as_deref(), Some("Lid Top"));
 }
 
 /// #26155: a 0.001 mm projected emboss or deboss on a planar face is shallower than geometric face
@@ -2717,6 +2855,76 @@ fn a_coils_overall_height_is_its_height_end_to_end() {
     ] {
         assert!(s.execute("solid.coil", &p).is_err(), "{p}");
     }
+}
+
+/// Square to the wire, a triangle section reaches its height (side × √3/2) across the diameter,
+/// so its centre runs round a circle that much narrower (inside) or wider (outside), and the
+/// pitch angle there sets how far its ends reach along the axis: the coil still spans `height`
+/// end to end. A side of 3 at d 20, pitch 9, overall 30.
+#[test]
+fn a_triangle_coils_overall_height_with_square_ends_is_its_height_end_to_end() {
+    for position in ["inside", "outside"] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "solid.coil",
+            json!({"diameter": 20, "height": 30, "pitch": 9, "section": "triangle", "section_size": 3, "section_position": position,
+                "end_cut": "square", "height_measure": "overall", "body_name": "Coil"}),
+        );
+        let (lo, hi, _) = z_x(&mut s, "Coil");
+        assert!((hi - lo - 30.0).abs() < 1e-6, "{position}: {}", hi - lo);
+    }
+}
+
+/// A coil's numbers that are not numbers in range, or not expressions, are refused naming them:
+/// not taken as left out, which said "give two of …" for a pitch or built the coil from 0° for a
+/// start angle. Blank text is still left out.
+#[test]
+fn a_coil_value_that_is_no_expression_is_refused_naming_it() {
+    let mut s = Session::default();
+    let coil = || json!({"diameter": 40, "revolutions": 2, "pitch": 8, "section_size": 4});
+    for (key, value) in [
+        ("revolutions", json!(1e10)),
+        ("turns", json!(1e10)),
+        ("pitch", json!(1e300)),
+        ("height", json!(-2e9)),
+        ("start_angle", json!(1e10)),
+        ("start_angle", json!(true)),
+    ] {
+        let mut p = coil();
+        if key == "turns" {
+            p.as_object_mut().unwrap().remove("revolutions");
+        }
+        if key == "height" {
+            p.as_object_mut().unwrap().remove("pitch");
+        }
+        p[key] = value;
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}`")) && !e.contains("give two of"), "{p}: {e}");
+        assert!(s.doc.features.is_empty(), "{p}");
+    }
+    let mut p = coil();
+    p["height"] = json!("  ");
+    p["start_angle"] = json!("");
+    run(&mut s, "solid.coil", p);
+}
+
+/// A coil of pitch 0 (every turn on the first), or of fewer turns than the screw sweep takes, is
+/// refused saying which, not as the sweep's "invalid argument".
+#[test]
+fn a_coil_of_no_pitch_or_too_few_turns_is_refused_saying_so() {
+    let mut s = Session::default();
+    for (p, want) in [
+        (json!({"diameter": 40, "revolutions": 3, "pitch": 0, "section_size": 4}), "pitch must be more than 0.000001 mm"),
+        (json!({"diameter": 40, "revolutions": 2, "height": 0, "section_size": 4}), "pitch must be more than 0.000001 mm"),
+        (json!({"diameter": 40, "revolutions": 3, "pitch": 1e-9, "section_size": 4, "end_cut": "square"}), "pitch must be more than"),
+        (json!({"diameter": 40, "revolutions": 1e-4, "pitch": 8, "section_size": 4}), "at least 0.001 turns"),
+    ] {
+        let e = s.execute("solid.coil", &p).unwrap_err().to_string();
+        assert!(e.contains(want) && !e.contains("invalid argument"), "{p}: {e}");
+    }
+    assert!(s.doc.features.is_empty());
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 0.001, "pitch": 8, "section_size": 4}));
 }
 
 /// A 3 mm shelled basin (100 x 60 x 30, open top) with a fall lofted from its whole outline
@@ -6389,6 +6597,36 @@ fn a_draft_past_where_a_short_walls_sides_meet_ends_the_wall_in_a_point() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #30176: a block's four sides drafted in about the bottom at atan 0.8 (38.6598... deg) lean in
+/// 0.8 per unit of height. On a 40 × 40 × 25 block they meet in one point at the top, so the
+/// top closes to nothing and the block becomes a pyramid, 40² × 25 / 3 = 13333.333333333 with
+/// 5 faces, 8 edges and 5 vertices. Each edge of the top is cut by both its neighbours only at
+/// the apex, so none was mated: the top kept its old loop, and the sides' edges that closed
+/// at the apex were refused as edges that vanish. On a 60 × 40 block the sides meet in a ridge
+/// 20 long instead (the top's long edges mate, its short ones close): 40 × 20 × 25 / 2
+/// (the prism under the ridge) + 40² × 25 / 3 (the two half pyramids) = 23333.333333333,
+/// which built before.
+#[test]
+fn a_draft_whose_sides_meet_in_a_point_at_the_top_makes_a_pyramid() {
+    let angle = format!("{} deg", cad_geom::det::atan(0.8).to_degrees());
+    for (length, want, counts) in
+        [(40.0, 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 8, 5]), (60.0, 40.0 * 20.0 * 25.0 / 2.0 + 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 9, 6])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+        let sides = [[0.0, 20.0, 12.5], [length, 20.0, 12.5], [length / 2.0, 0.0, 12.5], [length / 2.0, 40.0, 12.5]];
+        let draft =
+            json!({"body": "Block", "faces": sides, "angle": angle, "neutral": {"origin": [0, 0, 0], "normal": [0, 0, 1]}, "pull": [0, 0, 1]});
+        s.execute("solid.draft", &draft).unwrap_or_else(|e| panic!("{length} long: {e}"));
+        let v = body_volume(&s, "Block");
+        assert!((v - want).abs() < 1e-9 * want, "{length} long: {v} against {want}");
+        let state = s.model.state();
+        let b = &state.body("Block").unwrap().body;
+        assert_eq!([b.shell_count(), b.face_count(), b.edge_count(), b.vertex_count()], counts, "{length} long");
+        assert!(b.validity().is_empty(), "{length} long: {:?}", b.validity());
+    }
+}
+
 /// #25712: drafting walls extruded from a slot sketch whose semicircular arc ends sit ~1e-11 mm
 /// off their circles (ordinary sketch-solver rounding) must succeed instead of failing
 /// `AnalyticSupport::build`.
@@ -7763,5 +8001,64 @@ fn bench_edge_mid_sampled_bodies() {
     println!("|---|---|---|---|");
     for r in &rows {
         println!("{r}");
+    }
+}
+
+// Refs #8842: the annular end of a revolved tube must accept a sketch.
+#[test]
+fn revolved_tube_end_accepts_an_exact_face_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,-20],"p1":[15,0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":1,"axis":"Z"}));
+    let attached = run(&mut s, "sketch.create", json!({"plane":{"face":[12,0,20]}}));
+    assert_eq!(attached["attachment"], "exact_face");
+    run(&mut s, "sketch.finish", json!({}));
+    // Annulus radii 15 and 10, height 20: pi * (225 - 100) * 20.
+    let expected = 2500.0 * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5);
+}
+
+// Refs #8890: reference distances can put a larger shallow hole over a bore.
+#[test]
+fn referenced_shallow_hole_can_enlarge_an_existing_bore() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-25,-35],"p1":[25,35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":1,"distance":"15"}));
+    run(&mut s, "solid.hole", json!({"position":[0,0,15],"diameter":"10","depth":"15"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "depth":"5", "diameter":"22", "position":[23,0,15], "type":"simple",
+            "references":[{"distance":"25","edge":[25,0,15]},
+                          {"distance":"35","edge":[0,-35,15]}]
+        }),
+    );
+    // Stock 50*70*15, radius 5 for the lower 10, radius 11 for the upper 5.
+    let expected = 52500.0 - (25.0 * 10.0 + 121.0 * 5.0) * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5);
+}
+
+/// #29619: a feature made from a face can be redefined: the new sketch of the face goes before
+/// the feature that reads it.
+#[test]
+fn redefining_a_sweep_or_extrude_of_a_face_keeps_its_sketch_before_it() {
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 5, 5], "face_body": "Base", "distance": 3, "operation": "new"})),
+        ("solid.sweep", json!({"face": [5, 5, 5], "face_body": "Base", "path_sketch": "Sketch1", "path": ["l1"], "operation": "new"})),
+    ] {
+        let mut s = Session::default();
+        let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run("solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+        run("sketch.create", json!({"plane": "XZ"}));
+        run("sketch.line", json!({"points": [[5, 5], [5, 25]]}));
+        run("sketch.finish", json!({}));
+        let made = run(command, params.clone())["feature"].as_u64().unwrap();
+        run("timeline.redefine", json!({"feature": made, "command": command, "params": params}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
     }
 }

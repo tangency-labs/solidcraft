@@ -437,6 +437,20 @@ answering `step_mode: true` in its `mcp.options` reply. Off by default.
 solidcraft-cli mcp --step-mode
 ```
 
+`--step-log FILE` (or `SOLIDCRAFT_MCP_STEP_LOG=FILE`) appends one JSON line to `FILE` for every
+step that gets a `delta`, and for a step refused while a delta was asked for: what the step was
+and what it did, ready to train or evaluate a model on. Nothing leaves the machine.
+
+```json
+{"tool": "batch", "index": 3, "command": "solid.hole", "params": {"diameter": 5}, "delta": {"valid": true}}
+```
+
+Each line has `tool` (`execute` or `batch`; `call_command` logs as `execute`), `index` (the step's
+place in a batch), `command`, `params`, then `delta` or, for a refused step, `error`. An `execute`
+with `expect` adds `expect` and its `expectation` (`ok`, `measured`, `expected`, `mismatch`). A
+refused step followed by one that goes through is a failure and its fix. A line that cannot be
+written is dropped; the log never fails a step.
+
 ### Structured results
 
 `solidcraft-cli mcp --structured` is for programs that call the tools, such as a Python client,
@@ -638,8 +652,9 @@ An entry you changed (extra arguments, another program) is left as you have it. 
 
 SolidCraft also does this by itself: when the app starts it adds the `solidcraft` entry to each
 installed client (and refreshes its path after an update), and says once which clients it
-connected. It never touches an entry you changed. **Settings > Assistant > Make SolidCraft
-available to AI apps on this computer** turns it off, which removes the entries it added. Runs
+connected. It leaves alone an entry whose program or arguments you changed. Unticking
+**Preferences > Assistant > Add SolidCraft to AI apps** turns it off, which removes the entries
+that run `solidcraft-cli mcp`. Runs
 with `--control` or `SOLIDCRAFT_CONTROL_PORT` (automation) leave your clients alone.
 
 To configure a client by hand instead, these are the entries. OpenCode (`opencode.json`):
@@ -974,7 +989,8 @@ The server advertises `"resources": {"subscribe": true, "listChanged": true}` in
 Errors: an unknown tool or arguments that don't match the tool's schema are JSON-RPC
 `-32602` errors (an unknown argument's error lists the tool's arguments); an engine failure
 (bad command parameters, a feature that fails) is a tool result with `isError: true` and the
-engine's message, which the model can read and correct.
+engine's message, which the model can read and correct. A request whose `id` is not a string or
+an integer (null included, as MCP requires) is refused unrun with `-32600` and a null `id`.
 
 ### Long-running requests
 
@@ -1190,6 +1206,17 @@ engine's reply directly, without an additional design-inspection request.
 
 ## Troubleshooting
 
+- **`solidcraft-cli` is running although SolidCraft is closed.** Usually an AI app started it: each one
+  with a `solidcraft` MCP server runs `solidcraft-cli mcp` itself, so the process can appear as
+  soon as that app starts, and closing SolidCraft doesn't end it. SolidCraft adds that entry to
+  the AI apps it finds ([client configuration](#client-configuration)). To end the process now,
+  for example before an update, quit those AI apps completely. To stop it coming back, untick
+  **Preferences > Assistant > Add SolidCraft to AI apps**, then restart the AI apps. This removes
+  each `solidcraft` entry that runs `solidcraft-cli mcp`, including any other settings in it, such as
+  `env`. An entry with another program or other arguments stays. If the process still starts (the
+  configuration file could not be written, for instance), delete the entry in that app's
+  configuration. A server you started yourself with [`mcp --http`](#streamable-http---http) doesn't
+  depend on an AI app: stop it where you started it.
 - **Check whether you are connected to the live app or headless (`version`).** Call `version {}`:
   it returns `{version, commit, mode}` where `mode` is `"app"` when bridged to the desktop window
   and `"headless"` when running in-process. Remember that `solidcraft-cli mcp` without `--connect`
