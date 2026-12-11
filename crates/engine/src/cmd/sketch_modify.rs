@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "MODIFY")
         .icon("sketch_fillet")
         .enabled(in_sketch)
-        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", created_doc!())),
+        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", created_doc!())),
     CommandSpec::new("sketch.chamfer.equal_distance", "Equal Distance Chamfer", crate::checked!("sketch.chamfer.equal_distance", chamfer_equal))
         .in_sketch_part()
         .contract(&CHAMFER_EQUAL_CONTRACT)
@@ -3851,28 +3851,39 @@ fn spent_line_support(sk: &mut Sketch, line: usize, cmd: &str) -> Result<usize> 
 /// the arc, the tangent constraints and what became of the corner point.
 /// Open a closed side at the chosen crossing, retaining its id and centre.
 /// Separate end points let the rounder move just the end at the corner.
-fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<()> {
-    let (Some(a), Some(b)) = (str_(p, "a").and_then(|id| sk.curve_index(id)), str_(p, "b").and_then(|id| sk.curve_index(id))) else { return Ok(()) };
+fn open_circle_corner(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &str) -> Result<Option<(usize, bool)>> {
+    let (Some(a), Some(b)) = (str_(p, "a").and_then(|id| sk.curve_index(id)), str_(p, "b").and_then(|id| sk.curve_index(id))) else {
+        return Ok(None);
+    };
     let pair = [(a, b), (b, a)].into_iter().find(|(c, other)| {
         sk.curves.get(*c).is_some_and(|cv| matches!(cv.kind, CurveKind::Circle { .. })) && editable_line_or_arc(sk, *other).is_some()
     });
-    let Some((circle, other)) = pair else { return Ok(()) };
+    let Some((circle, other)) = pair else { return Ok(None) };
     if sk.is_linked_curve(circle) {
         return Err(bad(cmd, "the circle is projected: use Break Link before Fillet"));
     }
-    let (Some(sa), Some(sb)) = (sk.shape(circle), sk.shape(other)) else { return Ok(()) };
+    let (Some(sa), Some(sb)) = (sk.shape(circle), sk.shape(other)) else { return Ok(None) };
+    if matches!(sk.curves.get(other).map(|cv| &cv.kind), Some(CurveKind::Arc { .. })) {
+        return Err(bad(cmd, "not supported yet: filleting a circle and an arc; trim the circle first"));
+    }
+    if let Shape::Round { c, r, .. } = sa
+        && (sb.project(c).dist(c) - r).abs() <= TOL * 10.0
+    {
+        return Err(bad(cmd, "the line is tangent to the circle: there is no corner to round"));
+    }
     let hits = intersections_within(&sa, &sb, TOL * 10.0);
     let hit = if far_end { hits.last() } else { hits.first() };
     let Some(hit) = hit.copied() else {
         return Err(bad(cmd, "the circle and the other curve do not meet: there is no corner to round"));
     };
-    let Some(CurveKind::Circle { c, .. }) = sk.curves.get(circle).map(|cv| cv.kind.clone()) else { return Ok(()) };
+    let Some(CurveKind::Circle { c, .. }) = sk.curves.get(circle).map(|cv| cv.kind.clone()) else { return Ok(None) };
+    let ccw = p.get("at").and_then(vec2).is_none_or(|pick| (sa.param(sa.project(pick)) - sa.param(hit)).rem_euclid(TAU) <= PI);
     let start = sk.add_point(hit, None)?;
     let end = sk.add_point(hit, None)?;
     if let Some(cv) = sk.curves.get_mut(circle) {
         cv.kind = CurveKind::Arc { c, a: start, b: end };
     }
-    Ok(())
+    Ok(Some((circle, ccw)))
 }
 
 fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -> Result<(usize, Vec<String>, CornerKept)> {
@@ -3915,7 +3926,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
     refuse_spatial_corner(sk, p, cmd)?;
     refuse_infinite_corner(sk, p, cmd)?;
     refuse_offset_corner(sk, p, cmd)?;
-    open_circle_corner(sk, p, far_end, cmd)?;
+    let opened = open_circle_corner(sk, p, far_end, cmd)?;
     weld_corner(sk, p);
     let mut split_moved = Vec::new();
     let resolved = meet_touching_or_crossing(sk, p, far_end, cmd)?.map(|(a, b, moved)| {
@@ -3923,6 +3934,14 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
         json!({ "a": a, "b": b })
     });
     let p = resolved.as_ref().unwrap_or(p);
+    // Meeting the curves attaches the first coincident end. For a clockwise pick,
+    // that attached end must instead be the arc's end (arcs run anticlockwise).
+    if let Some((circle, false)) = opened
+        && let Some(cv) = sk.curves.get_mut(circle)
+        && let CurveKind::Arc { a, b, .. } = &mut cv.kind
+    {
+        std::mem::swap(a, b);
+    }
     meet_lines(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = match corner(sk, p, cmd) {
         Ok(x) => x,
@@ -3932,7 +3951,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
             if let Some((arc, cons)) = super::sketch_corner_freeform::round_freeform_corner(sk, p, r, cmd)? {
                 return Ok((arc, cons, CornerKept { virtual_corner: None, moved: split_moved }));
             }
-            let (arc, cons, mut kept) = round_corner(sk, p, r, cmd)?.ok_or(e)?;
+            let (arc, cons, mut kept) = round_corner(sk, p, r, opened.map(|(circle, _)| circle), cmd)?.ok_or(e)?;
             kept.moved.extend(split_moved);
             return Ok((arc, cons, kept));
         }
@@ -4034,7 +4053,7 @@ fn fillet_corner(sk: &mut Sketch, p: &Value, r: f64, far_end: bool, cmd: &str) -
 /// Fillet a corner where a line meets an arc, or two arcs meet: the arc of radius `r` touching
 /// both, nearest the corner; both curves are cut back to it. None when the corner is not of
 /// that kind.
-fn round_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<Option<(usize, Vec<String>, CornerKept)>> {
+fn round_corner(sk: &mut Sketch, p: &Value, r: f64, opened: Option<usize>, cmd: &str) -> Result<Option<(usize, Vec<String>, CornerKept)>> {
     let ends = |c: usize| match sk.curves.get(c).map(|c| &c.kind) {
         Some(CurveKind::Line { a, b }) | Some(CurveKind::Arc { a, b, .. }) => Some((*a, *b)),
         _ => None,
@@ -4098,6 +4117,13 @@ fn round_corner(sk: &mut Sketch, p: &Value, r: f64, cmd: &str) -> Result<Option<
                 }
                 if used_up(ta, far_a) || used_up(tb, far_b) {
                     short = true;
+                    continue;
+                }
+                // A newly opened circle has coincident ends: boundedness alone
+                // admits both tangent points. Cut back the end on the picked side.
+                if [(ca, &sa, ta), (cb, &sb, tb)].into_iter().any(|(ci, sh, tangent)| {
+                    opened == Some(ci) && ends(ci).is_some_and(|(a, _)| if a == q { sh.param(tangent) > PI } else { sh.param(tangent) < PI })
+                }) {
                     continue;
                 }
                 let score = ta.dist(pc) + tb.dist(pc);

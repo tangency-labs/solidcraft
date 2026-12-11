@@ -563,6 +563,9 @@ impl ExtendParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_required)]
 pub struct FilletParams {
+    /// Pick on a circle: the side retained when rounding it with a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<Vec2>,
     /// The radius: a number in mm or a length expression, above 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
@@ -596,7 +599,8 @@ impl FilletParams {
             Some(_) => return Err("`end` must be \"start\" or \"end\"".into()),
         };
         let sketch = sketch_of(p)?;
-        Ok(FilletParams { radius, corners, end, sketch })
+        let at = p.get("at").map(|_| params::req_vec2("sketch.fillet", p, "at").map_err(|e| e.to_string())).transpose()?;
+        Ok(FilletParams { at, radius, corners, end, sketch })
     }
 }
 
