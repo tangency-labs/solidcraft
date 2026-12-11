@@ -2717,6 +2717,7 @@ impl Session {
             && self.opened_import.as_ref().is_some_and(|opened| Arc::ptr_eq(opened, &self.doc) || **opened == *self.doc)
             && self.visibility == self.saved_visibility
             && !self.moved_uncaptured()
+            && self.forms_prototype.is_none()
     }
 
     /// Remember the design as `doc.open` just made it from another kind of file.

@@ -2253,6 +2253,7 @@ fn app_quit(app: &mut SolveApp, ctx: &egui::Context, q: params::Quit) -> Outcome
                 slot.session.discard_unsaved();
             }
         }
+        app.docs.quit_chosen = true;
         app.quit_requested = true;
     } else {
         crate::documents::request_quit(app);
