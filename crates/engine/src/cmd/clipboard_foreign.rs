@@ -190,7 +190,7 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
             changed = true;
         }
     }
-    for e in kind.placement_exprs_mut() {
+    for e in kind.placement_lengths_mut() {
         if let Some(new) = rewritten(e) {
             *e = new.into();
             changed = true;
