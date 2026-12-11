@@ -303,7 +303,7 @@ pub(crate) fn face_clean(k: &Kernel, f: FaceId) -> bool {
         .is_some_and(|s| s.clean_faces.contains(&f))
 }
 
-/// Whether the seam and tolerance checks have seen this face with the same cached gaps.
+/// Whether a previous clean body check recorded this face's gap-sensitive key.
 pub(crate) fn face_tolerances_clean(k: &Kernel, f: FaceId) -> bool {
     k.check_memo
         .borrow()
