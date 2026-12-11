@@ -21,6 +21,10 @@ pub struct RunFailure {
     pub at_ms: u64,
     /// The reason, as the host reported it.
     pub message: String,
+    /// Which recording this is: each failure kept gets a larger number than the one before, so a
+    /// closed banner names the failure it showed and never hides a later one.
+    #[serde(skip)]
+    pub seq: u64,
     /// The user closed the panel's banner for this failure. The plugin can still read it.
     #[serde(skip)]
     pub dismissed: bool,
@@ -29,19 +33,23 @@ pub struct RunFailure {
 /// The last failed run of each plugin, by plugin id. At most [`MAX_PLUGINS`] plugins, each message
 /// at most [`MAX_MESSAGE_CHARS`] characters, so it cannot grow without bound.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct RunFailures(BTreeMap<String, RunFailure>);
+pub struct RunFailures {
+    failures: BTreeMap<String, RunFailure>,
+    /// The `seq` of the last failure kept.
+    last_seq: u64,
+}
 
 impl RunFailures {
     pub fn get(&self, plugin: &str) -> Option<&RunFailure> {
-        self.0.get(plugin)
+        self.failures.get(plugin)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.failures.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.0.len()
+        self.failures.len()
     }
 
     /// Keep `message` as `plugin`'s last failure, in place of the one before.
@@ -50,31 +58,34 @@ impl RunFailures {
     }
 
     pub(crate) fn record_at(&mut self, plugin: &str, entry: &str, message: &str, at_ms: u64) {
-        if !self.0.contains_key(plugin)
-            && self.0.len() >= MAX_PLUGINS
-            && let Some(oldest) = self.0.iter().min_by_key(|(_, failure)| failure.at_ms).map(|(id, _)| id.clone())
+        if !self.failures.contains_key(plugin)
+            && self.failures.len() >= MAX_PLUGINS
+            && let Some(oldest) = self.failures.iter().min_by_key(|(_, failure)| failure.at_ms).map(|(id, _)| id.clone())
         {
-            self.0.remove(&oldest);
+            self.failures.remove(&oldest);
         }
-        let failure = RunFailure { entry: cut(entry, MAX_ENTRY_CHARS), at_ms, message: cut(message, MAX_MESSAGE_CHARS), dismissed: false };
-        self.0.insert(plugin.to_owned(), failure);
+        self.last_seq = self.last_seq.saturating_add(1);
+        let failure =
+            RunFailure { entry: cut(entry, MAX_ENTRY_CHARS), at_ms, message: cut(message, MAX_MESSAGE_CHARS), seq: self.last_seq, dismissed: false };
+        self.failures.insert(plugin.to_owned(), failure);
     }
 
     /// A successful run of `plugin` forgets its last failure.
     pub fn clear(&mut self, plugin: &str) {
-        self.0.remove(plugin);
+        self.failures.remove(plugin);
     }
 
-    /// The user closed `plugin`'s banner: the panel stops showing it until the next failure.
-    pub fn dismiss(&mut self, plugin: &str) {
-        if let Some(failure) = self.0.get_mut(plugin) {
+    /// The user closed `plugin`'s banner that showed failure `seq`: the panel stops showing it
+    /// until the next failure. A failure kept after the banner was drawn stays shown.
+    pub fn dismiss(&mut self, plugin: &str, seq: u64) {
+        if let Some(failure) = self.failures.get_mut(plugin).filter(|failure| failure.seq == seq) {
             failure.dismissed = true;
         }
     }
 
     /// The failure a panel of `plugin` shows: none once the user closed it.
     pub fn shown(&self, plugin: &str) -> Option<&RunFailure> {
-        self.0.get(plugin).filter(|failure| !failure.dismissed)
+        self.failures.get(plugin).filter(|failure| !failure.dismissed)
     }
 }
 
@@ -123,10 +134,23 @@ mod tests {
     fn a_closed_banner_stays_readable_and_a_new_failure_shows_again() {
         let mut failures = RunFailures::default();
         failures.record_at("gears", "pocket", "stopped", 1);
-        failures.dismiss("gears");
+        let first = failures.get("gears").map_or(0, |f| f.seq);
+        failures.dismiss("gears", first);
         assert!(failures.shown("gears").is_none());
         assert!(failures.get("gears").is_some(), "the plugin still reads its last failure");
         failures.record_at("gears", "pocket", "stopped again", 2);
         assert!(failures.shown("gears").is_some());
+    }
+
+    #[test]
+    fn closing_an_older_banner_never_hides_a_later_failure() {
+        let mut failures = RunFailures::default();
+        // Both in the same millisecond: the time alone cannot tell them apart.
+        failures.record_at("gears", "pocket", "first", 5);
+        let first = failures.get("gears").map_or(0, |f| f.seq);
+        failures.record_at("gears", "pocket", "second", 5);
+        assert_ne!(failures.get("gears").map(|f| f.seq), Some(first));
+        failures.dismiss("gears", first);
+        assert_eq!(failures.shown("gears").map(|f| f.message.as_str()), Some("second"));
     }
 }

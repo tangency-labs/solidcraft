@@ -4080,8 +4080,19 @@ mod native {
         for pressed in [true, false] {
             h.frame_with(crate::test_support::pointer(close, pressed));
         }
+        // A later failure kept after the closed banner was drawn, before the next frame's sync,
+        // stays shown: closing names the failure the banner showed, not only the plugin.
+        h.app.session.plugin_state.run_failures.record("sample", "crash", "a later trap");
+        let later = tr!("ui.plugin_run_failed", entry = "crash", error = "a later trap");
         h.frames(2);
-        assert!(!has_text(&h.shapes, &banner), "a closed banner stays closed");
+        assert!(!has_text(&h.shapes, &banner), "the closed failure is gone");
+        assert!(has_text(&h.shapes, &later), "the later failure shows: {later}");
+        let close = crate::scenario::rect_of("plugin-run-failed:sample:jobs:close").expect("the later banner has a close").center();
+        for pressed in [true, false] {
+            h.frame_with(crate::test_support::pointer(close, pressed));
+        }
+        h.frames(2);
+        assert!(!has_text(&h.shapes, &later), "a closed banner stays closed");
         assert!(h.app.session.plugin_state.run_failures.get("sample").is_some_and(|f| f.dismissed), "the plugin can still read it");
         let (again, _) =
             h.call_queued("engine.execute", json!({"command": "sample.make", "params": {"approval": inspected["approval"], "params": {}}}));

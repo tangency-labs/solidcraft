@@ -26,8 +26,9 @@ struct Snapshot {
     listener_failures: BTreeMap<String, String>,
     /// Each plugin's last failed run, as the window keeps it (#30451).
     run_failures: solidcraft_engine::plugin::run_failures::RunFailures,
-    /// Plugins whose failure banner the user closed since the last frame's sync.
-    dismissed: BTreeSet<String>,
+    /// The failure banners the user closed since the last frame's sync: plugin and the `seq` of
+    /// the failure the banner showed, so a later failure stays shown.
+    dismissed: BTreeSet<(String, u64)>,
 }
 struct QueuedAction {
     document: String,
@@ -190,8 +191,8 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
         let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?;
         snapshot.document = app.session.document_id.clone();
         snapshot.listener_failures.clone_from(&app.session.plugin_state.listener_failures);
-        for plugin in std::mem::take(&mut snapshot.dismissed) {
-            app.session.plugin_state.run_failures.dismiss(&plugin);
+        for (plugin, seq) in std::mem::take(&mut snapshot.dismissed) {
+            app.session.plugin_state.run_failures.dismiss(&plugin, seq);
         }
         snapshot.run_failures.clone_from(&app.session.plugin_state.run_failures);
         snapshot.panels = panels.into_iter().map(|panel| Ok((instance(&panel)?.0, panel))).collect::<PanelResult<_>>()?;
@@ -413,8 +414,8 @@ impl PanelController for PluginController {
             && let Ok(mut snapshot) = self.state.0.try_borrow_mut()
         {
             // Hidden at once in every panel of the plugin; the window's record follows at the next sync.
-            snapshot.run_failures.dismiss(&panel.plugin);
-            snapshot.dismissed.insert(panel.plugin.clone());
+            snapshot.run_failures.dismiss(&panel.plugin, failure.seq);
+            snapshot.dismissed.insert((panel.plugin.clone(), failure.seq));
         }
         let units = panel.units.as_str();
         let mut events = Vec::new();
