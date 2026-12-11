@@ -654,7 +654,7 @@ fn sheet_with_parts_list() -> (Harness, u64) {
 
 /// The parts list's tool card is open, as on main since #19023: its fields are live (its row height).
 /// The table window, which is the revision table's only, is not open.
-fn parts_list_card_open(h: &Harness) -> bool {
+fn parts_list_card_open() -> bool {
     crate::scenario::handle_at("drawing:parts_list:row_height").is_some() && !revision_page_open()
 }
 
@@ -716,11 +716,11 @@ fn a_double_click_on_a_parts_list_on_the_sheet_opens_its_tool_card_not_the_table
     // In its first row, below the heading, as the revision table's test clicks its own.
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     let at = [paper.left() + paper.width() * 233.0 / 420.0, paper.bottom() - paper.height() * 110.0 / 297.0];
-    assert!(!parts_list_card_open(&h));
+    assert!(!parts_list_card_open());
 
     h.step(&json!({"click": at, "double": true})).unwrap();
     h.frames(4);
-    assert!(parts_list_card_open(&h), "the double-click opens the parts list's tool card");
+    assert!(parts_list_card_open(), "the double-click opens the parts list's tool card");
 }
 
 /// A parts list's Browser row and the sheet menu's Edit open its tool card too, never the table
@@ -733,14 +733,14 @@ fn a_parts_lists_browser_row_and_the_sheet_menu_open_its_tool_card() {
     let (_, at) = row.expect("the parts list's Browser row");
     h.step(&json!({"click": [at.x, at.y], "double": true})).unwrap();
     h.frames(4);
-    assert!(parts_list_card_open(&h), "the Browser row opens its tool card");
+    assert!(parts_list_card_open(), "the Browser row opens its tool card");
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(3);
-    assert!(!parts_list_card_open(&h), "Esc closes the card");
+    assert!(!parts_list_card_open(), "Esc closes the card");
 
     crate::drawing_workspace::edit(&mut h.app, table, egui::pos2(-1.0, -1.0));
     h.frames(4);
-    assert!(parts_list_card_open(&h), "the menu's Edit opens its tool card");
+    assert!(parts_list_card_open(), "the menu's Edit opens its tool card");
 }
 
 /// A block pasted over two rows' Description and Designer is one undo step, and one Undo takes
@@ -881,7 +881,7 @@ fn the_browsers_revision_table_row_and_the_sheet_menu_open_its_page() {
     assert!(!revision_page_open(), "Esc closes it");
     crate::drawing_workspace::edit(&mut h.app, table, egui::pos2(-1.0, -1.0));
     h.frames(4);
-    assert!(revision_page_open() && !parts_list_card_open(&h), "the menu's Edit opens it too, showing the revision table");
+    assert!(revision_page_open() && !parts_list_card_open(), "the menu's Edit opens it too, showing the revision table");
 
     let key = revision_rows(&h).1[0].clone();
     // Shown is column 0. Its handle is the whole cell and its box a small target at the cell's left, so the
