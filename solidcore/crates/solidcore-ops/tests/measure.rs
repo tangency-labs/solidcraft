@@ -2039,8 +2039,8 @@ fn parting_surfaces(
 ) -> Vec<solidcore_ops::parting_draft::Surface> {
     use solidcore_ops::parting_draft::Surface as S;
     (0..order.faces.len())
-        .map(|i| match &record.faces[i].surface {
-            Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. } => {
+        .map(|i| match record.faces.get(i).map(|f| &f.surface) {
+            Some(Surface::Plane { origin, .. } | Surface::PlaneThrough { origin, .. }) => {
                 match b.face_plane_normal(order, i).unwrap() {
                     Some(n) => S::Plane {
                         normal: n.value,
@@ -2049,7 +2049,7 @@ fn parting_surfaces(
                     None => S::Other,
                 }
             }
-            Surface::Cylinder { frame, radius } => {
+            Some(Surface::Cylinder { frame, radius }) => {
                 let [x, y] = [frame.x_axis, frame.y_axis];
                 let axis = [
                     x[1] * y[2] - x[2] * y[1],
@@ -2086,7 +2086,7 @@ fn parting_draft_sorts_a_block_s_faces_by_what_the_draft_does_with_them() {
     };
     let pull = |side: f64| Pull {
         side,
-        angle: 1.0_f64.to_radians(),
+        angle: PI / 180.0,
         size: 54.0,
     };
     let block = || make_box([-20.0, -15.0, -10.0], [40.0, 30.0, 20.0]).unwrap();
@@ -2167,4 +2167,34 @@ fn parting_draft_sorts_a_block_s_faces_by_what_the_draft_does_with_them() {
         "{far:?} {:?}",
         r.refused
     );
+
+    // An angle or size that is not a number, or a side that is neither +1 nor -1, is refused.
+    let b = block();
+    let (record, order) = b.to_record().unwrap();
+    let surfaces = parting_surfaces(&b, &record, &order);
+    for bad in [
+        Pull {
+            side: 1.0,
+            angle: f64::NAN,
+            size: 54.0,
+        },
+        Pull {
+            side: 1.0,
+            angle: PI / 180.0,
+            size: f64::INFINITY,
+        },
+        Pull {
+            side: 0.5,
+            angle: PI / 180.0,
+            size: 54.0,
+        },
+    ] {
+        assert!(
+            matches!(
+                b.parting_draft_side(&order, &surfaces, &yz, &bad, &[]),
+                Err(Error::Argument)
+            ),
+            "{bad:?}"
+        );
+    }
 }

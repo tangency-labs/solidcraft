@@ -165,8 +165,9 @@ impl Body {
     /// record face's surface, in record order; `kept` the record faces kept exactly as drawn.
     ///
     /// # Errors
-    /// [`crate::Error::Argument`] for more surfaces than the body has faces; those of the
-    /// kernel's proved normal-angle interval and the session.
+    /// [`crate::Error::Argument`] for more surfaces than the body has faces, an angle or size
+    /// that is not finite, or a side other than +1 or −1; those of the kernel's proved
+    /// normal-angle interval and the session.
     pub fn parting_draft_side(
         &self,
         order: &Order,
@@ -175,6 +176,12 @@ impl Body {
         pull: &Pull,
         kept: &[usize],
     ) -> Result<PartingSide> {
+        if !(pull.angle.is_finite()
+            && pull.size.is_finite()
+            && (pull.side == 1.0 || pull.side == -1.0))
+        {
+            return Err(crate::Error::Argument);
+        }
         let faces = surfaces
             .iter()
             .enumerate()
@@ -190,7 +197,7 @@ impl Body {
         with_body("parting_draft_side", self, |k, b| {
             let refused = refused_on_side(k, b, &faces, &parting, pull, &kept)?;
             let done = if refused.is_empty() {
-                done_on_side(k, b, &faces, &parting, pull, &kept)
+                done_on_side(k, b, &faces, &parting, pull, &kept)?
             } else {
                 Vec::new()
             };
