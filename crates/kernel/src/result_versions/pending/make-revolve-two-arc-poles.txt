@@ -1,0 +1,1 @@
+make: keep the exact pole of a full circular revolve while correcting the other pole (solidcore#3687)
