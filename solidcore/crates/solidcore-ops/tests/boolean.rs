@@ -9743,6 +9743,194 @@ fn a_cut_tangent_to_a_flat_at_a_point_of_its_spline_outline_makes_one_vertex_the
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Track A1 / SolidCraft #4547 exact-contact regression: unioning 19-section wavy B-spline
+/// lofted slabs and trimmed annular wavy collars meeting on an algebraically identical freeform
+/// B-spline face (`0.0 mm` exact contact, opposite normals, `Delta == 0`) must match the
+/// `+0.3 mm` overlap baseline in validity and volume without hanging.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn exact_contact_coincident_wavy_bspline_loft_vs_overlap() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    all_fixes();
+
+    let z_bot = |x: f64, y: f64| -> f64 {
+        48.0 + 3.0 * det::sin(x / 20.0) + 2.5 * det::cos(y / 18.0) + 1.2 * det::sin((x + y) / 25.0)
+    };
+
+    let make_spline = |x: f64, z_fn: &dyn Fn(f64, f64) -> f64, reverse: bool| -> Curve {
+        let mut pts: Vec<[f64; 4]> = (0..7)
+            .map(|j| {
+                let y = -45.0 + 15.0 * f64::from(j);
+                [x, y, z_fn(x, y), 1.0]
+            })
+            .collect();
+        if reverse {
+            pts.reverse();
+        }
+        Curve::Nurbs {
+            degree: 3,
+            points: pts,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0],
+        }
+    };
+
+    let build_loft = |z_lo: &dyn Fn(f64, f64) -> f64, z_hi: &dyn Fn(f64, f64) -> f64| -> Body {
+        let sections: Vec<Vec<Curve>> = (0..19)
+            .map(|k| {
+                let x = -45.0 + 90.0 * f64::from(k) / 18.0;
+                vec![
+                    make_spline(x, z_lo, false),
+                    Curve::Line {
+                        start: [x, 45.0, z_lo(x, 45.0)],
+                        end: [x, 45.0, z_hi(x, 45.0)],
+                    },
+                    make_spline(x, z_hi, true),
+                    Curve::Line {
+                        start: [x, -45.0, z_hi(x, -45.0)],
+                        end: [x, -45.0, z_lo(x, -45.0)],
+                    },
+                ]
+            })
+            .collect();
+        solidcore_ops::sweep::loft(&sections, 3, true).unwrap()
+    };
+
+    let circle = |r: f64, up: bool| Curve::Arc {
+        center: [0.0; 3],
+        axis: if up {
+            [0.0, 0.0, 1.0]
+        } else {
+            [0.0, 0.0, -1.0]
+        },
+        reference: [1.0, 0.0, 0.0],
+        radius: r,
+        start: if up { 0.0 } else { -TAU },
+        end: if up { TAU } else { 0.0 },
+    };
+
+    let make_collar = |r_out: f64, r_in: f64, height: f64| -> Body {
+        extrude(
+            &[circle(r_out, true), circle(r_in, false)],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap()
+    };
+
+    let run_checked = |label: &str, f: Box<dyn FnOnce() -> Result<Option<Body>, Error>>| -> f64 {
+        let token = solidcore_ops::cancel::CancelToken::new();
+        let done = Arc::new(AtomicBool::new(false));
+        let t_bg = token.clone();
+        let d_bg = Arc::clone(&done);
+        let watchdog = std::thread::spawn(move || {
+            let start = Instant::now();
+            while !d_bg.load(Ordering::Relaxed) {
+                if start.elapsed() >= Duration::from_secs(25) {
+                    t_bg.cancel();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let res = solidcore_ops::cancel::within(&token, f);
+        done.store(true, Ordering::Relaxed);
+        let _ = watchdog.join();
+
+        let body = res
+            .unwrap_or_else(|e| panic!("exact wavy loft [{label}] failed: {e:?}"))
+            .unwrap_or_else(|| panic!("exact wavy loft [{label}] returned empty body"));
+        assert_eq!(
+            body.solid_count().unwrap(),
+            1,
+            "exact wavy loft [{label}] solid count"
+        );
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "exact wavy loft [{label}] invalid body: {}",
+            check.text
+        );
+        volume(&body)
+    };
+
+    let z_mid = |x: f64, y: f64| z_bot(x, y) + 2.0;
+    let z_mid_overlap = |x: f64, y: f64| z_bot(x, y) + 2.3;
+    let z_hi = |x: f64, y: f64| z_bot(x, y) + 4.0;
+
+    // 1. Untrimmed exact-contact wavy slabs (`Delta == 0`) vs `+0.3 mm` overlap baseline.
+    let lower_ov = build_loft(&z_bot, &z_mid_overlap);
+    let upper_ov = build_loft(&z_mid, &z_hi);
+    let slab_ref_vol = run_checked(
+        "overlap_0_3mm/slab_join",
+        Box::new(move || boolean(lower_ov, upper_ov, BooleanOp::Union)),
+    );
+
+    let lower = build_loft(&z_bot, &z_mid);
+    let upper = build_loft(&z_mid, &z_hi);
+    let want_slab_vol = volume(&lower) + volume(&upper);
+    let slab_exact_vol = run_checked(
+        "exact_contact_0mm/slab_join",
+        Box::new(move || boolean(lower, upper, BooleanOp::Union)),
+    );
+    assert!(
+        (slab_exact_vol - want_slab_vol).abs() <= 1e-5 * want_slab_vol
+            && (slab_exact_vol - slab_ref_vol).abs() <= 1e-4 * slab_ref_vol,
+        "slab volume {slab_exact_vol} vs exact sum {want_slab_vol} / overlap ref {slab_ref_vol}"
+    );
+
+    // 2. Trimmed annular wavy collars meeting on the exact wavy B-spline face (`Delta == 0`)
+    //    vs `+0.3 mm` overlap baseline.
+    let ring_lo_ov = boolean(
+        build_loft(&z_bot, &z_mid_overlap),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let ring_hi_ov = boolean(
+        build_loft(&z_mid, &z_hi),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let annular_ref_vol = run_checked(
+        "overlap_0_3mm/annular_join",
+        Box::new(move || boolean(ring_lo_ov, ring_hi_ov, BooleanOp::Union)),
+    );
+
+    let ring_lo = boolean(
+        build_loft(&z_bot, &z_mid),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let ring_hi = boolean(
+        build_loft(&z_mid, &z_hi),
+        make_collar(40.0, 34.0, 80.0),
+        BooleanOp::Intersect,
+    )
+    .unwrap()
+    .unwrap();
+    let want_annular_vol = volume(&ring_lo) + volume(&ring_hi);
+    let annular_exact_vol = run_checked(
+        "exact_contact_0mm/annular_join",
+        Box::new(move || boolean(ring_lo, ring_hi, BooleanOp::Union)),
+    );
+    assert!(
+        (annular_exact_vol - want_annular_vol).abs() <= 1e-5 * want_annular_vol
+            && (annular_exact_vol - annular_ref_vol).abs() <= 1e-4 * annular_ref_vol,
+        "annular volume {annular_exact_vol} vs exact sum {want_annular_vol} / overlap ref {annular_ref_vol}"
+    );
+}
+
 /// tangency-labs/solidcraft#27975: a blind cylinder cut whose flat end face lands at
 /// `y = -8.0`, grazing a cavity's cylindrical arc face (`y_min ≈ -8.0000027`, within the
 /// 1e-5 contact tolerance) must split the cavity face cleanly and return a valid solid

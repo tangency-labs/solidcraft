@@ -766,7 +766,7 @@ crates/engine/src/cmd/sketch_modify.rs:twin_sides dot=1,normalized=1
 crates/engine/src/cmd/sketch_pattern.rs:line_direction normalized=1
 crates/engine/src/cmd/sketch_support.rs:endless dot=1,normalized=1
 crates/engine/src/cmd/sketch_support.rs:hits_for components=3,cross=2,dot=1,normalized=2
-crates/engine/src/cmd/view_dxf_arcs.rs:fit atan2=1,components=2
+crates/engine/src/cmd/view_dxf_arcs.rs:circle atan2=1,components=2
 crates/engine/src/cmd/view_navigation.rs:navigate atan2=2,normalized=1
 crates/engine/src/cmd/view_navigation.rs:normal_to dot=1
 crates/engine/src/cmd/view_pick.rs:kept_material_from dot=2,normalized=1

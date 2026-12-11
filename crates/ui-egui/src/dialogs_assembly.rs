@@ -3996,7 +3996,10 @@ pub fn animate(app: &SolveApp, k: &Asm, cmds: &mut Vec<(String, Value)>) {
 pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> Option<Result<Built, String>> {
     // Any feature, when components are placed away from their frames: the preview must show
     // the world the viewport shows.
-    let moves = cmds.iter().all(|(c, _)| MOVES.contains(&c.as_str()));
+    // An edited Capture Position too, renamed or not: it only places occurrences (#28548).
+    let capture = |c: &str, p: &Value| c == "timeline.redefine" && p.get("command").and_then(Value::as_str) == Some("component.capture_position");
+    let edits_capture = cmds.iter().any(|(c, p)| capture(c, p));
+    let moves = cmds.iter().all(|(c, p)| MOVES.contains(&c.as_str()) || capture(c, p) || (edits_capture && c == "timeline.rename"));
     let was_placed = moves || solidcraft_engine::frames::placed(s);
     // A plugin's run can make a component and move it, in a design that has none placed yet:
     // only its result says so, and that is where the component has to show.

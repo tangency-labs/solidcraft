@@ -1291,6 +1291,25 @@ fn eye_drag_near_the_rows_bottom_edge_scrolls_them() {
     assert!(h.app.session.visibility.hidden_sketches.len() > 10, "the eyes the drag reached are hidden");
 }
 
+/// #30727: a body's row dragged to the rows' bottom edge and held there scrolls them, as an eye
+/// drag does, so it can be dropped where it was out of view.
+#[test]
+fn row_drag_held_at_the_rows_bottom_edge_scrolls_them() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1400,"height":900}));
+    for i in 0..35 {
+        let params = json!({"length":4,"width":4,"height":4,"corner":[i * 6, 0, 0],"operation":"new","body_name":format!("Box{i:02}")});
+        h.app.run("solid.box", params).unwrap();
+    }
+    h.settle();
+    assert!(handle_at("row:Box34").is_none(), "the rows overflow the card");
+    let card = rect_of("browser:card").unwrap();
+    let row = handle_at("row:Box00").unwrap();
+    h.call("ui.drag", json!({"x0": row.x, "y0": row.y, "x1": row.x, "y1": card.bottom() - 10.0, "steps": 20, "hold_end": 240}));
+    h.settle();
+    assert!(handle_at("row:Box34").is_some(), "the drag scrolled the rows down to the last body");
+}
+
 /// #9680: a drag from the Origin's eye over the plane eyes is one undo step of its own, and the show
 /// before it stays a step: one undo takes back only the drag. The Origin's eye is not an undo step (a
 /// click on it is not either), so that one undo leaves it as the drag set it.
