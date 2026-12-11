@@ -354,6 +354,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "series",
             "single_face_selection",
+            "start_on_face",
             "starts",
             "steep_flank",
             "tip",
