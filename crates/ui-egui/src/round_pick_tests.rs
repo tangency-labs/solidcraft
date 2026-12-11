@@ -3,11 +3,11 @@
 //! kept as a reference so the feature follows it; a point input takes a circle's centre; and
 //! hovering one draws the axis or centre as construction geometry.
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{AxisRef, FeatureKind, PatternKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_kernel::api::record::Vec3;
 
 use crate::dialogs::Kind;
 use crate::scenario::Harness;
@@ -156,7 +156,8 @@ fn circular_pattern_and_angle_plane_keep_a_cylinder_wall() {
             .iter()
             .any(|f| matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(_), .. }, .. }))
     );
-    let params = command_with(&mut h, "construct.plane.at_angle", 1, &wall, |d| d.inputs[0].items = vec![Sel::Plane { name: "XZ".into() }]);
+    let params =
+        command_with(&mut h, "construct.plane.at_angle", 1, &wall, |d| d.inputs[0].items = vec![Sel::Plane { name: "XZ".into(), feature: None }]);
     assert_eq!((params["axis"]["type"].as_str(), params["axis"]["name"].is_string()), (Some("face"), true), "the clicked wall by name: {params}");
     h.app.run("construct.plane.at_angle", params).unwrap();
     assert!(

@@ -36,7 +36,10 @@ use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
 
-use super::{Assembly, Joint, JointOrigin, MAX_JOINTS, Snap, Solution, Start, Vec3, component_bodies, mismatch, resolve_on_part};
+use super::{
+    Assembly, Joint, JointOrigin, MAX_JOINTS, Snap, Solution, SolutionTarget, Start, Vec3, component_bodies, mismatch, placement_moved,
+    resolve_on_part,
+};
 use crate::{
     Document, IDENTITY, LinkTree, MAX_PLACEMENT_DEPTH, Mat, ModelState, Occurrence, apply_point, apply_vector, is_placement, mat_inverse, mat_mul,
 };
@@ -209,6 +212,38 @@ pub(crate) fn first_chain(doc: &Document, occurrence: u64) -> Vec<&Occurrence> {
     chain
 }
 
+/// [`occurrence_world`](super::occurrence_world) of every occurrence of `doc`, in their order,
+/// with the lookups made once for all of them instead of a search of the design for each step.
+pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
+    let worlds = Worlds::of(doc);
+    doc.occurrences.iter().map(|o| worlds.world(o.id)).collect()
+}
+
+/// [`occurrence_world`](super::occurrence_world) of any occurrence of one design, with the lookups
+/// made once, for a step that asks it of many occurrences.
+pub(crate) struct Worlds<'a> {
+    index: Index<'a>,
+    poses: Option<Poses<'a>>,
+}
+
+impl<'a> Worlds<'a> {
+    pub(crate) fn of(doc: &'a Document) -> Self {
+        #[cfg(test)]
+        tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+        Worlds { index: Index::of(doc), poses: Poses::of(doc) }
+    }
+
+    /// Where `occurrence` is in the world, as [`occurrence_world`](super::occurrence_world) says.
+    pub(crate) fn world(&self, occurrence: u64) -> Mat {
+        self.poses.as_ref().map_or_else(|| self.index.designed(occurrence), |poses| poses.along(&self.index.chain(occurrence)))
+    }
+
+    /// Does the design have an occurrence `occurrence`?
+    pub(crate) fn has(&self, occurrence: u64) -> bool {
+        self.index.at.contains_key(&occurrence)
+    }
+}
+
 /// A design's occurrences by id, and each component's first: what a walk of many placements
 /// needs looked up, where searching the design for each would cost the design every time.
 struct Index<'a> {
@@ -288,6 +323,25 @@ impl<'a> Index<'a> {
         Some(m)
     }
 
+    /// [`occurrence_world_as_designed`], looked up: the same walk, so the same product.
+    fn designed(&self, occurrence: u64) -> Mat {
+        let mut m = IDENTITY;
+        let mut cur = self.at.get(&occurrence).copied();
+        #[cfg(test)]
+        tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        for _ in 0..1000 {
+            let Some(o) = cur else { break };
+            m = mat_mul(&o.transform, &m);
+            if o.parent == 0 {
+                break;
+            }
+            cur = self.first.get(&o.parent).copied();
+            #[cfg(test)]
+            tests::PROBES.with(|probes| probes.set(probes.get() + 1));
+        }
+        m
+    }
+
     /// World transform of occurrence `occurrence`, as the world shows it.
     fn world(&self, poses: Option<&Poses>, occurrence: u64) -> Mat {
         let chain = self.chain(occurrence);
@@ -343,6 +397,9 @@ impl Document {
         let Some(poses) = Poses::of(self) else { return false };
         (1..path.len().min(MAX_PLACEMENT_DEPTH + 1)).any(|at| {
             let Some(o) = path.get(at).and_then(|id| self.occurrences.iter().find(|o| o.id == *id)) else { return false };
+            // A pick must see the placement the viewport shows, not the solver's write-back
+            // tolerance: a saved pose 2e-7 rad from the design still draws there, and the design
+            // frame this pick would use does not match the face under the pointer (#29937).
             let (dt, da) = mismatch(&poses.local(path.get(..=at).unwrap_or_default(), o), &o.transform);
             dt > 1e-9 || da > 1e-10
         })
@@ -370,8 +427,9 @@ impl Document {
     }
 
     /// Keep where the solver placed flexible occurrences' own copies of the occurrences inside
-    /// them ([`Solution::placed`]) as [`PlacedPose`]s. Returns true when one changed.
-    pub(crate) fn apply_placed(&mut self, placed: &[PlacedCopy]) -> bool {
+    /// them ([`Solution::placed`]) as [`PlacedPose`]s, in the design `doc` writes to (#28896).
+    /// Returns true when one changed.
+    pub(super) fn apply_placed(doc: &mut impl SolutionTarget, placed: &[PlacedCopy]) -> bool {
         if placed.is_empty() {
             return false;
         }
@@ -385,8 +443,9 @@ impl Document {
             top: Mat,
         }
         let mut entries: Vec<Entry> = {
-            let index = Index::of(self);
-            let poses = Poses::of(self);
+            let design = doc.read();
+            let index = Index::of(design);
+            let poses = Poses::of(design);
             let mut tops: HashMap<u64, Mat> = HashMap::new();
             placed
                 .iter()
@@ -410,7 +469,6 @@ impl Document {
                 .collect()
         };
         entries.sort_by_key(|entry| entry.above.len());
-        let poses = &mut self.assembly.poses;
         let find = |poses: &[PlacedPose], occurrence: u64, inner: u64, through: &[u64]| {
             poses.binary_search_by(|p| (p.occurrence, p.inner, p.through.as_slice()).cmp(&(occurrence, inner, through)))
         };
@@ -420,6 +478,7 @@ impl Document {
         let mut changed = false;
         for entry in entries {
             let copy = entry.copy;
+            let poses = &doc.read().assembly.poses;
             let mut parent = entry.top;
             for (id, under, shown) in entry.above {
                 // The copy above, as this loop leaves it: a pose that was there before this
@@ -438,13 +497,12 @@ impl Document {
             // where the design has the occurrence: what lists the copies has each from the start.
             let at = find(poses, copy.occurrence, copy.inner, &copy.through).ok();
             let now = at.and_then(|at| poses.get(at)).map(|p| p.transform);
-            if let Some(now) = now {
-                let (dt, da) = mismatch(&now, &local);
-                if dt <= 1e-9 && da <= 1e-10 {
-                    continue;
-                }
+            if let Some(now) = now
+                && !placement_moved(&now, &local)
+            {
+                continue;
             }
-            match at.and_then(|at| poses.get_mut(at)) {
+            match at.and_then(|at| doc.write().assembly.poses.get_mut(at)) {
                 Some(pose) => pose.transform = local,
                 None => {
                     fresh.insert((copy.occurrence, copy.inner, copy.through.clone()), local);
@@ -453,8 +511,9 @@ impl Document {
             changed = true;
         }
         if !fresh.is_empty() {
+            let poses = &mut doc.write().assembly.poses;
             poses.extend(fresh.into_iter().map(|((occurrence, inner, through), transform)| PlacedPose { occurrence, through, inner, transform }));
-            self.assembly.order_poses();
+            doc.write().assembly.order_poses();
         }
         changed
     }

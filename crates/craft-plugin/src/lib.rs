@@ -12,7 +12,7 @@ use serde_json::{Map, Value};
 // The WIT package declaration is the sole source of the API identifier.
 include!(concat!(env!("OUT_DIR"), "/api.rs"));
 pub const WIT: &str = include_str!("../wit/plugin.wit");
-pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MAX_MANIFEST_BYTES: usize = 128 * 1024;
 pub const MAX_COMPONENT_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 /// An importer's component may be larger: a real converter measured 28 to 42 MB (RFC 0002).
@@ -85,9 +85,11 @@ mod schema_refs;
 pub mod swatches;
 pub mod ui;
 pub use input::FONT_KEY;
+pub use input::HOOK_CHOICES_KEY;
 pub use input::check_input;
 pub use input::check_input_field;
 pub use input::font_field;
+pub use input::hook_choices_field;
 pub use input::prepare_input;
 pub use input::strict_input_schema;
 
@@ -1455,6 +1457,7 @@ fn validate_list_inputs(schema: &Value, field: &str) -> Result<()> {
                 return Err(invalid(&field, "selection and target inputs must be lists"));
             }
             font_field(property).map_err(|_| invalid(format!("{field}.{FONT_KEY}"), "must be true on a string property"))?;
+            hook_choices_field(property).map_err(|_| invalid(format!("{field}.{HOOK_CHOICES_KEY}"), input::HOOK_CHOICES_RULE))?;
             validate_list_inputs(property, &field)?;
         }
     }
@@ -1531,7 +1534,7 @@ pub fn parse_manifest_with_layouts(
     mut read: impl FnMut(&str) -> Result<Vec<u8>>,
 ) -> Result<Manifest> {
     if text.len() > MAX_MANIFEST_BYTES {
-        return Err(HostError::LimitExceeded { limit: "manifest size exceeds 64 KiB".into() });
+        return Err(HostError::LimitExceeded { limit: "manifest size exceeds 128 KiB".into() });
     }
     // A plugin from before capabilities names its API in `runtime.api`: say so plainly.
     // Read with each schema's declared property order stored beside it: expansion below works on

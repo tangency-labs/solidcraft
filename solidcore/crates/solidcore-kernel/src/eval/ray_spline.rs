@@ -6,8 +6,10 @@
 
 use super::ray_tensor::{Control, Interval as I, ProofError, MAX_DEGREE};
 
-pub const MAX_CONTROLS: usize = 16_384;
-const MAX_KNOTS: usize = MAX_CONTROLS + MAX_DEGREE + 1;
+pub use solidcore_nurbs::clamped::MAX_CONTROLS;
+use solidcore_nurbs::clamped::MAX_KNOTS;
+// The clamped-knot check's degree bound is this module's (and the ray tiles').
+const _: () = assert!(solidcore_nurbs::MAX_SPLINE_DEGREE == MAX_DEGREE);
 pub const MAX_SPANS: usize = 4_096;
 const MAX_TRIM_DEPTH: usize = 24;
 
@@ -26,6 +28,15 @@ impl From<ProofError> for SplineError {
     }
 }
 type Result<T> = std::result::Result<T, SplineError>;
+
+/// A refusal of the neutral clamped-knot check, as this module's error.
+fn refusal(refusal: solidcore_nurbs::clamped::Refusal) -> SplineError {
+    match refusal {
+        solidcore_nurbs::clamped::Refusal::Budget => SplineError::Budget,
+        solidcore_nurbs::clamped::Refusal::Invalid => SplineError::InvalidSpline,
+        solidcore_nurbs::clamped::Refusal::WorkExhausted => ProofError::WorkExhausted.into(),
+    }
+}
 
 pub fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut output = Vec::new();
@@ -69,52 +80,11 @@ impl Axis {
     }
 
     fn basis(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
-        if count > MAX_CONTROLS || knots.len() > MAX_KNOTS {
-            return Err(SplineError::Budget);
-        }
-        super::ray_tensor::spend(work, knots.len())?;
-        let degree = knots
-            .len()
-            .checked_sub(count + 1)
-            .filter(|n| (1..=MAX_DEGREE).contains(n))
-            .ok_or(SplineError::InvalidSpline)?;
-        if count <= degree
-            || knots.iter().any(|k| !k.is_finite())
-            || knots.windows(2).any(|k| matches!(k, [a, b] if a > b))
-        {
-            return Err(SplineError::InvalidSpline);
-        }
-        let lo = *knots.get(degree).ok_or(SplineError::InvalidSpline)?;
-        let hi = *knots.get(count).ok_or(SplineError::InvalidSpline)?;
-        if lo >= hi {
-            return Err(SplineError::InvalidSpline);
-        }
-        Ok((degree, [lo, hi]))
+        solidcore_nurbs::clamped::basis(knots, count, work).map_err(refusal)
     }
 
     pub fn validate(knots: &[f64], count: usize, work: &mut usize) -> Result<(usize, [f64; 2])> {
-        let (degree, [lo, hi]) = Self::basis(knots, count, work)?;
-        if knots
-            .get(..=degree)
-            .ok_or(SplineError::InvalidSpline)?
-            .iter()
-            .any(|&k| k != lo)
-            || knots
-                .get(count..)
-                .ok_or(SplineError::InvalidSpline)?
-                .iter()
-                .any(|&k| k != hi)
-        {
-            return Err(SplineError::InvalidSpline);
-        }
-        for run in knots.chunk_by(|a, b| a == b) {
-            let first = *run.first().ok_or(SplineError::InvalidSpline)?;
-            let limit = degree + usize::from(first == lo || first == hi);
-            if run.len() > limit {
-                return Err(SplineError::InvalidSpline);
-            }
-        }
-        Ok((degree, [lo, hi]))
+        solidcore_nurbs::clamped::validate(knots, count, work).map_err(refusal)
     }
 
     pub fn domain(&self) -> Result<[f64; 2]> {
@@ -210,11 +180,7 @@ impl Grid {
 
     /// Prove that the first scalar spline in the grid is nonnegative everywhere.
     /// Inserting knots tightens the control hull without changing the spline.
-    pub(crate) fn certify_nonnegative(
-        &mut self,
-        knots: &[Vec<f64>; 2],
-        work: &mut usize,
-    ) -> Result<bool> {
+    pub fn certify_nonnegative(&mut self, knots: &[Vec<f64>; 2], work: &mut usize) -> Result<bool> {
         // Interior knot insertion also works for unclamped splines on their active
         // domain, from knot degree to knot count. Ray tiles require clamped ends.
         let mut axis = |knots: &[f64], count| -> Result<Axis> {

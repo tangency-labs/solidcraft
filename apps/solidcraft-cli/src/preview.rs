@@ -34,12 +34,31 @@ pub struct BodyLook {
     pub color: Option<String>,
 }
 
+/// Whether `tail` is the keys of a `--body` spec: at least one part between commas, and every
+/// one of them says `key=value`. A bare word is not a key, so `Bracket:2` is still read as the
+/// name `Bracket` and the key `2`, which is the error it has always been.
+fn is_key_list(tail: &str) -> bool {
+    let mut any = false;
+    for part in tail.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        if !part.contains('=') {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// `NAME:key=value[,key=value]`, or `NAME` on its own (which says nothing and is an error:
-/// a body is named here to change how it is drawn).
+/// a body is named here to change how it is drawn). A body name may hold a colon of its own
+/// (`Bracket:2`), so the keys are what says where the name ends.
 pub fn parse_body(spec: &str) -> Result<BodyLook, String> {
-    let (name, rest) = spec
-        .split_once(':')
-        .ok_or_else(|| format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"))?;
+    // The name is everything before the last colon that keys follow. A spec with no keys after
+    // any colon is split at the first one, which is how it has always been read and reported.
+    let at =
+        spec.match_indices(':').rev().find(|&(at, _)| is_key_list(&spec[at + 1..])).map(|(at, _)| at).or_else(|| spec.find(':')).ok_or_else(
+            || format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"),
+        )?;
+    let (name, rest) = (&spec[..at], &spec[at + 1..]);
     let name = name.trim();
     if name.is_empty() {
         return Err(format!("--body `{spec}` names no body"));
@@ -312,6 +331,30 @@ mod tests {
         // A body name with a space in it, as the browser shows them.
         assert_eq!(look("Bracket arm:opacity=0").name, "Bracket arm");
         assert_eq!(look("A:opacity=0").opacity, Some(0.0));
+    }
+
+    /// A body name may hold a colon of its own (`Bracket:2`), so the keys are what says where
+    /// the name ends: the name is everything before the last colon that keys follow.
+    #[test]
+    fn a_body_name_may_hold_a_colon_of_its_own() {
+        let look = |s: &str| parse_body(s).unwrap();
+        assert_eq!(look("Bracket:2:opacity=0.35"), BodyLook { name: "Bracket:2".into(), opacity: Some(0.35), color: None });
+        // The name without a colon keeps reading as it always did.
+        assert_eq!(look("Plain:opacity=0.35"), BodyLook { name: "Plain".into(), opacity: Some(0.35), color: None });
+        assert_eq!(
+            look("Bracket:2:color=#CC3333,opacity=0"),
+            BodyLook { name: "Bracket:2".into(), opacity: Some(0.0), color: Some("#cc3333".into()) }
+        );
+        // A name that ends in something shaped like a key is a name when keys follow it.
+        assert_eq!(look("A:opacity=0.5:color=#cc3333"), BodyLook { name: "A:opacity=0.5".into(), opacity: None, color: Some("#cc3333".into()) });
+
+        // A bare `2` after a colon is not a key, so this is still the name `Bracket` and the
+        // key `2`, which is the error it has always been.
+        let e = parse_body("Bracket:2").err().unwrap_or_else(|| panic!("Bracket:2 was accepted"));
+        assert!(e.contains("--body Bracket: `2` must be key=value (opacity, color)"), "{e}");
+        // An unknown key is reported against the body it was asked for.
+        let e = parse_body("Bracket:2:alpha=0.3").err().unwrap_or_else(|| panic!("Bracket:2:alpha=0.3 was accepted"));
+        assert!(e.contains("--body Bracket:2: unknown key `alpha` (opacity, color)"), "{e}");
     }
 
     /// Every way of getting `--body` wrong is an error that says what it takes, never a panic

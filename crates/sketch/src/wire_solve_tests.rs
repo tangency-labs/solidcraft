@@ -1,4 +1,5 @@
-use solidcraft_kernel::api::record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 
 use super::*;
 use crate::WireSpace;
@@ -230,14 +231,14 @@ fn a_new_id_never_takes_a_3d_constraint_s_id() {
     let mut one = sk.clone();
     let fresh = one.fresh("k").unwrap();
     assert!(!taken.contains(&fresh), "{fresh} is a 3D constraint's id ({k1}, {k2})");
-    let p = one.add_point(solidcraft_kernel::api::record::Vec2::new(1.0, 1.0), None).unwrap();
+    let p = one.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&one.points[p].id));
     let mut batched = sk.clone();
     let mut batch = batched.batch();
-    let q = batch.add_point(solidcraft_kernel::api::record::Vec2::new(1.0, 1.0), None).unwrap();
+    let q = batch.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     assert!(!taken.contains(&batch.sketch().points[q].id), "a batch made the 3D constraint id {}", batch.sketch().points[q].id);
-    assert!(matches!(batch.add_point(solidcraft_kernel::api::record::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
-    assert!(matches!(batch.add_point(solidcraft_kernel::api::record::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(cad_values::Vec2::new(2.0, 2.0), Some(&k2)), Err(crate::SketchError::Duplicate(_))));
+    assert!(matches!(batch.add_point(cad_values::Vec2::new(2.0, 2.0), Some("p1")), Err(crate::SketchError::Duplicate(_))));
 }
 
 #[test]
@@ -688,7 +689,7 @@ fn an_angle_stalled_beside_a_solved_distance_is_still_turned() {
     let rep = sk.solve_wires(None);
     assert!(rep.ok, "{rep:?}");
     let w = at(&sk, &format!("{b}.end"));
-    assert!((w.len() - 700.0).abs() < 1e-6 && (w.dot(dir) / w.len() - 40f64.to_radians().cos()).abs() < 1e-9, "{w:?}");
+    assert!((w.len() - 700.0).abs() < 1e-6 && (w.dot(dir) / w.len() - 40f64.to_radians().det_cos()).abs() < 1e-9, "{w:?}");
 }
 
 #[test]
@@ -817,7 +818,7 @@ fn angles_to_a_plane_drive_from_lying_in_it_to_standing_square() {
         let d = at(&sk, &format!("{l}.end")) - at(&sk, &format!("{l}.start"));
         d * (1.0 / d.len())
     };
-    assert!((dir(&flat).z - 80f64.to_radians().sin()).abs() < 1e-9, "{:?}", dir(&flat));
+    assert!((dir(&flat).z - 80f64.to_radians().det_sin()).abs() < 1e-9, "{:?}", dir(&flat));
     assert!(dir(&slope).z.abs() < 1e-9, "{:?}", dir(&slope));
     assert!((dir(&up).z - 1.0).abs() < 1e-9, "{:?}", dir(&up));
 }
@@ -977,7 +978,7 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
     let rim_pts: Vec<Vec3> = (0..=16)
         .map(|k| {
             let t = k as f64 * std::f64::consts::TAU / 16.0;
-            v(20.0 * t.cos(), 20.0 * t.sin(), 30.0)
+            v(20.0 * t.det_cos(), 20.0 * t.det_sin(), 30.0)
         })
         .collect();
     let circle = Curve::Circle { frame: Frame { origin: [0.0, 0.0, 30.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 20.0 };
@@ -1010,10 +1011,10 @@ fn a_drawn_point_is_held_to_an_included_model_edge_its_end_line_and_circle() {
 
 #[test]
 fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
-    use solidcraft_kernel::api::record::Vec2;
+    use cad_values::Vec2;
     let mut sk = Sketch::new();
     // The sketch on a plane 10 above XY, its x along world X and y along world Y.
-    sk.frame = crate::model::SketchFrame(solidcraft_kernel::api::record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
     let p2 = sk.add_point(Vec2::new(5.0, 5.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let l2 = sk.add_line(Vec2::new(0.0, 20.0), Vec2::new(10.0, 20.0), None, None, None).unwrap();
@@ -1032,7 +1033,7 @@ fn a_drawn_point_is_held_to_the_sketchs_own_2d_point_line_and_circle() {
     let end = at(&sk, &format!("{a}.end"));
     assert!((end.y - 20.0).abs() < 1e-7 && (end.z - 10.0).abs() < 1e-7, "on the 2D line, in the sketch plane: {end:?}");
     let qa = at(&sk, &q);
-    assert!((qa.z - 10.0).abs() < 1e-7 && (((qa.x - 40.0).powi(2) + qa.y * qa.y).sqrt() - 8.0).abs() < 1e-7, "{qa:?}");
+    assert!((qa.z - 10.0).abs() < 1e-7 && (((qa.x - 40.0).det_powi(2) + qa.y * qa.y).sqrt() - 8.0).abs() < 1e-7, "{qa:?}");
     // Without the sketch's plane the 2D geometry has no place: the constraints do not solve.
     sk.frame = crate::model::SketchFrame(None);
     let rep = sk.solve_wires(None);
@@ -1050,7 +1051,7 @@ fn a_drawn_point_is_held_on_a_model_plane_once_it_is_resolved() {
     let rep = sk.solve_wires(None);
     assert!(!rep.ok && rep.failing == vec![k.clone()], "unresolved: {rep:?}");
     let n = v(1.0, 0.0, 1.0) * std::f64::consts::FRAC_1_SQRT_2;
-    let resolved = solidcraft_kernel::api::record::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
+    let resolved = cad_values::Plane::from_normal(v(0.0, 0.0, 5.0), n).unwrap();
     if let Some(PlaneOf::Model(m)) = sk.wire_constraints[0].kind.plane_mut() {
         m.resolved = Some(resolved);
     }
@@ -1078,8 +1079,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
     let err = sk.add_wire_constraint(WireConstraintKind::Fix { p: s, at: Vec3::ZERO, exprs: None }).unwrap_err().to_string();
     assert!(err.contains("only those can be fixed"), "{err}");
     // A curve fixed in the world cannot lean on the sketch's 2D geometry.
-    sk.frame = crate::model::SketchFrame(solidcraft_kernel::api::record::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
-    let p2 = sk.add_point(solidcraft_kernel::api::record::Vec2::new(1.0, 1.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(cad_values::Plane::new(Vec3::ZERO, v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)));
+    let p2 = sk.add_point(cad_values::Vec2::new(1.0, 1.0), None).unwrap();
     let p2 = sk.points[p2].id.clone();
     let w = sk.add_drawn_wire_in(&[v(2.0, 2.0, 2.0)], WireSpace::World).unwrap();
     let held = WireConstraintKind::Coincident { a: sk.wire_point(&w).unwrap(), b: sk.point_operand(&p2).unwrap() };
@@ -1090,8 +1091,8 @@ fn constraints_that_move_nothing_or_fix_fixed_geometry_are_refused() {
 #[test]
 fn a_rejected_anchor_keeps_its_dependent_group_but_valid_groups_still_commit() {
     let mut sk = Sketch::new();
-    sk.frame = crate::model::SketchFrame(Some(solidcraft_kernel::api::record::Plane::XY));
-    let reference = sk.add_point(solidcraft_kernel::api::record::Vec2::new(0.0, 0.0), None).unwrap();
+    sk.frame = crate::model::SketchFrame(Some(cad_values::Plane::XY));
+    let reference = sk.add_point(cad_values::Vec2::new(0.0, 0.0), None).unwrap();
     let reference_id = sk.points[reference].id.clone();
     let a = sk.add_drawn_wire_in(&[Vec3::ZERO], WireSpace::Component).unwrap();
     let b = sk.add_drawn_wire_in(&[v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
@@ -1122,10 +1123,10 @@ fn model_plane_constraints_never_mix_component_planes_with_world_fixed_points() 
     let q = sk.add_drawn_wire_in(&[v(3.0, 4.0, 20.0)], WireSpace::World).unwrap();
     let p = sk.wire_point(&q).unwrap();
     let plane = PlaneOf::Model(Box::new(ModelPlane {
-        source: crate::LinkSource::Plane { name: "Shelf".into() },
+        source: crate::LinkSource::ConstructionPlane { feature: 7 },
         face_name: None,
         resolved_face: None,
-        resolved: Some(solidcraft_kernel::api::record::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
+        resolved: Some(cad_values::Plane::new(v(0.0, 0.0, 10.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)).unwrap()),
     }));
     let kind = WireConstraintKind::OnPlane { p: p.clone(), plane };
     let error = sk.add_wire_constraint(kind.clone()).unwrap_err().to_string();
@@ -1151,7 +1152,7 @@ fn face_dimension_identity_keeps_pick_coordinates_without_accepting_duplicate_pi
             source: crate::LinkSource::Face { body: "Body1".into(), at },
             face_name: Some(name.into()),
             resolved_face: Some(if name == "top" { 0 } else { 1 }),
-            resolved: Some(solidcraft_kernel::api::record::Plane::XY),
+            resolved: Some(cad_values::Plane::XY),
         }))
     };
     sk.add_wire_dimension(
@@ -1190,7 +1191,7 @@ fn staircase_chain(segments: usize) -> (Sketch, Vec<String>, Vec<Vec3>) {
             p
         } else {
             let f = m as f64;
-            p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+            p + v(0.8 * (f * 0.7).det_sin(), 0.8 * (f * 1.1).det_cos(), 0.8 * (f * 0.5).det_sin())
         }
     };
     let expected: Vec<Vec3> = (0..=segments).map(target).collect();
@@ -1226,7 +1227,7 @@ fn staircase_lm_problem(segments: usize) -> (Vec<WireConstraintKind>, Vec<f64>, 
     let init = |m: usize| {
         let p = target(m);
         let f = m as f64;
-        p + v(0.8 * (f * 0.7).sin(), 0.8 * (f * 1.1).cos(), 0.8 * (f * 0.5).sin())
+        p + v(0.8 * (f * 0.7).det_sin(), 0.8 * (f * 1.1).det_cos(), 0.8 * (f * 0.5).det_sin())
     };
     let expected: Vec<Vec3> = (1..=segments).map(target).collect();
     let mut x0 = vec![0.0; 3 * segments];

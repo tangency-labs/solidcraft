@@ -278,6 +278,9 @@ pub fn run(rest: &[&str]) -> Result<(), String> {
         return Err("--gate and --record: a gate run compares with the golden, a record run rewrites it".into());
     }
     let mut o = options(rest, "target/kernel-ladder")?;
+    if o.kernel.is_some() {
+        return Err("--ladder runs on solidcore only (its report and golden are shared): use --kernel without --ladder".into());
+    }
     // Times are compared with the golden: cases run one at a time unless --jobs says otherwise,
     // so they don't share the machine with each other.
     if !rest.contains(&"--jobs") {

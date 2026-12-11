@@ -46,18 +46,7 @@ const KERNEL_SIDE: &[&str] = &["crates/kernel-api", "crates/kernel-solidcore", "
 /// The feature crates in stage A of the feature-maths move: each holds maths that left solidcore and
 /// still calls it directly, so the ratchet does not count it. Stage B ports a crate onto
 /// `crates/kernel-api` and takes it off this list, which only shrinks.
-pub const STAGE_A: &[&str] = &[
-    "crates/feature-sheet-metal",
-    "crates/feature-cell-grid",
-    "crates/feature-drawing",
-    "crates/feature-fabrication",
-    "crates/feature-frames",
-    "crates/feature-holes",
-    "crates/feature-plastic",
-    "crates/feature-shaft-spline",
-    "crates/feature-weld",
-    "crates/feature-mesh-fit",
-];
+pub const STAGE_A: &[&str] = &["crates/feature-mesh-fit"];
 
 /// App crates that rename a solidcore dependency (`sc = { package = "solidcore-record" }`): the
 /// reference count reads solidcore's own crate names, so a renamed key would hide its uses. Each
@@ -503,8 +492,11 @@ mod tests {
 
     #[test]
     fn stage_a_feature_crates_are_not_counted() {
-        let crates = [krate("crates/feature-holes", &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
-        let now = measure(&crates, &refs(&[("crates/feature-holes", 17), ("crates/doc", 3)]));
+        // Whichever crate is still on the list: crates leave it one by one, and once it is empty
+        // there is nothing left to check.
+        let Some(&stage_a) = STAGE_A.first() else { return };
+        let crates = [krate(stage_a, &["solidcore"]), krate("crates/doc", &["solidcore-record"])];
+        let now = measure(&crates, &refs(&[(stage_a, 17), ("crates/doc", 3)]));
         assert_eq!(now.deps, BTreeSet::from([("crates/doc".to_owned(), "solidcore-record".to_owned())]));
         assert_eq!(now.refs, refs(&[("crates/doc", 3)]));
     }
@@ -516,13 +508,13 @@ mod tests {
     fn today() -> Coupling {
         let crates = [
             krate("crates/doc", &["solidcore-record", "solidcore-ops", "serde"]),
-            krate("crates/kernel", &["solidcore-ops"]),
+            krate("crates/kernel-solidcore", &["solidcore-ops"]),
             krate("crates/smlib", &["solidcore"]),
             krate("crates/kernel-api", &["solidcore-record"]),
             krate("apps/solidcraft", &["solidcore-record"]),
             krate("crates/theme", &["serde"]),
         ];
-        measure(&crates, &refs(&[("crates/doc", 40), ("crates/kernel", 900), ("crates/kernel-api", 30), ("apps/solidcraft", 2)]))
+        measure(&crates, &refs(&[("crates/doc", 40), ("crates/kernel-solidcore", 900), ("crates/kernel-api", 30), ("apps/solidcraft", 2)]))
     }
 
     const LIST: &str = "# header\n\ndep apps/solidcraft solidcore-record\ndep crates/doc solidcore-ops\ndep crates/doc solidcore-record\nrefs apps/solidcraft 2\nrefs crates/doc 40\n";
@@ -624,7 +616,7 @@ mod tests {
                 {"name": "serde", "rename": "serde1"},
                 {"name": "solidcore-tess"}
             ]},
-            {"manifest_path": "/w/crates/kernel/Cargo.toml", "dependencies": [{"name": "solidcore-ops", "rename": "ops"}]}
+            {"manifest_path": "/w/crates/kernel-solidcore/Cargo.toml", "dependencies": [{"name": "solidcore-ops", "rename": "ops"}]}
         ]});
         let got = renamed(&meta, std::path::Path::new("/w"));
         assert_eq!(got.len(), 1, "{got:?}");

@@ -138,6 +138,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     step("skills", crate::skills::run(root));
     step("layers", crate::cmd_layers(o.base.as_deref()));
     step("ui-containers", crate::ui_containers::run(root));
+    step("ui-modules", crate::ui_modules::run(root, o.base.as_deref()));
     step("mesh-decisions", crate::mesh_decisions::run(root));
     let manifests = paths.iter().any(|p| p == "Cargo.lock" || p == "Cargo.toml" || (p.ends_with("/Cargo.toml") && !p.starts_with("solidcore/")));
     step("shared", crate::shared::check(root, Some(&paths), crate::shared::Tests::Build));

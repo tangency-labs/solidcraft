@@ -2,11 +2,12 @@
 //! a laser-cutting shop can use it as it is: layers by role, bend notes, letters cut or etched,
 //! one file per sheet body.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
+use cad_values::{Seg2, Vec2};
 use serde_json::Value;
-use solidcore_record::{Seg2, Vec2};
 use solidcraft_derive::json;
 use solidcraft_io::{DxfEntityWeight, DxfShape, DxfTextRecordKind};
 
@@ -167,7 +168,7 @@ fn encoded_text(e: &Entity) -> String {
 }
 
 /// All loops of the flat pattern (outlines, cut-outs, islands).
-fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
+fn loops(s: &Session) -> Vec<cad_values::Loop2> {
     let regions = s.model.state().surface_sheets[0].shown().regions;
     regions.iter().flat_map(|r| std::iter::once(r.outer.clone()).chain(r.holes.clone())).collect()
 }
@@ -175,9 +176,9 @@ fn loops(s: &Session) -> Vec<solidcore_record::Loop2> {
 /// The cuts a sheet's flat makes along split edges' junctions (`SurfaceSheet::slits`), as the flat
 /// shows them: each as a loop out along the cut and back, as the flat model spliced them into its
 /// outline.
-fn junction_cuts(s: &Session) -> Vec<solidcore_record::Region2> {
+fn junction_cuts(s: &Session) -> Vec<cad_values::Region2> {
     let slits = s.model.state().surface_sheets.first().map(|sk| sk.shown().slits).unwrap_or_default();
-    slits.iter().map(|&[a, b]| solidcore_record::Region2 { outer: solidcore_record::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
+    slits.iter().map(|&[a, b]| cad_values::Region2 { outer: cad_values::Loop2::polygon(&[a, b]), holes: Vec::new() }).collect()
 }
 
 /// The profiles of the DXF read into a new sketch: their areas, largest first.
@@ -318,7 +319,7 @@ fn arcs_option_writes_only_lines_and_tangent_arcs_within_a_thousandth() {
     // Distance to the ellipse ((x − 40)/15)² + ((y − 30)/8)² = 1, to first order |f| / |∇f|.
     let off = |p: Vec2| {
         let (x, y) = (p.x - 40.0, p.y - 30.0);
-        let f = (x / 15.0).powi(2) + (y / 8.0).powi(2) - 1.0;
+        let f = (x / 15.0).det_powi(2) + (y / 8.0).det_powi(2) - 1.0;
         f.abs() / Vec2::new(2.0 * x / 225.0, 2.0 * y / 64.0).len()
     };
     // (The joint of a biarc's two arcs lies within the tolerance of the curve, not on it.)
@@ -404,7 +405,7 @@ fn the_flat_pattern_is_on_layers_by_role_and_inner_contours_come_first() {
     // OUTLINE: the tray's outer contour alone, one entity for each of its segments (lines and arcs).
     let regions = s.model.state().surface_sheets[0].shown().regions;
     let plate =
-        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(solidcore_record::Loop2 { segs: Vec::new() });
+        regions.iter().max_by(|a, b| a.area().total_cmp(&b.area())).map(|r| r.outer.clone()).unwrap_or(cad_values::Loop2 { segs: Vec::new() });
     assert_eq!(
         on("OUTLINE").len(),
         solidcraft_io::path_shapes(solidcraft_io::DxfPath::Closed(&plate), solidcraft_io::DxfPathStyle::Exact).unwrap().len(),
@@ -1078,7 +1079,7 @@ fn segments_on_opposite_sides_cut_the_blank_at_the_junction() {
     let mut s = plate_in(sheet_of_2mm(), &[]);
     run(&mut s, "sheet.flange", flange([false, true], ["20 mm", "20 mm"]));
     let (from, to) = (Vec2::new(50.0, 3.0), Vec2::new(50.0, 3.0 - (PI + 17.0)));
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let outline_of = |s: &mut Session| -> Vec<(Vec2, Vec2)> {
@@ -1155,7 +1156,7 @@ fn a_notch_through_a_junctions_far_edge_still_parts_the_blank() {
     // The bend line, and where the material left ends outward of it: the notch's edge.
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1208,7 +1209,7 @@ fn a_round_notch_over_a_junctions_far_edge_ends_the_cut_on_the_arc() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let on_arc = Vec2::new(50.0, far + 5.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1282,7 +1283,7 @@ fn every_surviving_bridge_of_a_junction_is_cut() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bridges = [(Vec2::new(50.0, 3.0), Vec2::new(50.0, -8.0)), (Vec2::new(50.0, -10.0), Vec2::new(50.0, -15.0))];
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1343,7 +1344,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
     run(&mut s, "solid.extrude", json!({"sketch":"Notch","through_all":true,"operation":"cut","direction":"symmetric"}));
     let bend = Vec2::new(50.0, 3.0);
     let left = Vec2::new(50.0, -10.0);
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1353,7 +1354,7 @@ fn a_junction_cut_stops_at_its_own_tip_on_a_c_shaped_blank() {
         regions.iter().map(|r| r.outer.segs.len()).collect::<Vec<_>>()
     );
     // Nothing slits the foot: no cut crosses y −30…−40 at x = 50.
-    let foot_cut = |lp: &solidcore_record::Loop2| {
+    let foot_cut = |lp: &cad_values::Loop2| {
         lp.segs.iter().any(|s| match *s {
             Seg2::Line { a, b } => (a.x - 50.0).abs() < 1e-6 && (b.x - 50.0).abs() < 1e-6 && a.y > -30.5 && a.y < -29.5 && b.y > -40.5 && b.y < -39.5,
             _ => false,
@@ -1415,11 +1416,11 @@ fn opposite_side_stretches_of_different_angles_cut_from_the_inner_bend_line() {
     // nearer far edge; starting at the farther-out bend line, y = 1.242640687, left the strip
     // y 1.242640687…3 joined.
     let inner = Vec2::new(50.0, 3.0);
-    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).tan());
+    let farther_out = Vec2::new(50.0, 3.0 * (PI / 8.0).det_tan());
     let nearer_far = Vec2::new(50.0, 3.0 - (PI + 17.0));
     let offset = inner.y - farther_out.y;
     assert!(offset > 1.0, "the test's bend lines are only {offset} mm apart, too close to show the strip: {farther_out:?}");
-    let cut = |lp: &solidcore_record::Loop2, a: Vec2, b: Vec2| {
+    let cut = |lp: &cad_values::Loop2, a: Vec2, b: Vec2| {
         lp.segs.iter().any(|s| matches!(s, Seg2::Line { a: p, b: q } if p.dist(a) < 1e-6 && q.dist(b) < 1e-6))
     };
     let regions = junction_cuts(&s);
@@ -1842,7 +1843,7 @@ mod byte_regressions {
 /// The generic recognizer and its tests are not relaxed by these flat-pattern rules.
 mod caller_circle_compatibility {
     use super::*;
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPathStyle, DxfShape};
 
     fn halves(center: Vec2, radius: f64, second_center: Vec2, second_radius: f64) -> Loop2 {
@@ -1990,7 +1991,7 @@ mod caller_circle_compatibility {
 // support-identity and per-piece representation checks.
 #[test]
 fn legacy_caller_circle_keeps_an_admitted_sub_writer_precision_arc() {
-    use solidcore_record::Loop2;
+    use cad_values::Loop2;
     use solidcraft_io::{DxfPath, DxfPathStyle, DxfShape, path_shapes};
 
     let center = Vec2::ZERO;

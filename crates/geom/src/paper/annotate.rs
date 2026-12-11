@@ -11,12 +11,13 @@
 //! - A closed or filled arrowhead's line stops at its base, so the line never shows beside its tip.
 //! - Anything outside these rules is refused, never drawn differently.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use std::ops::RangeInclusive;
 
 use super::{Invalid, Item, MAX_COORDINATE_MM, MAX_SIDE_MM, Result, require};
 use crate::prelude::*;
-use solidcore_record::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2};
 
 /// A leader's dot on a surface, in line widths across (ISO 128-2 clause 9).
 pub const DOT_PER_LINE_WIDTH: f64 = 5.0;
@@ -80,7 +81,7 @@ impl Terminator {
                 require(size(length_mm), "an arrowhead is above 0 and at most 5000 mm long")?;
                 require(ARROW_ANGLES.contains(&angle), "an arrowhead's included angle is 15° to 90°")?;
                 let base = at - along * length_mm;
-                let side = along.perp() * (length_mm * (angle / 2.0).tan());
+                let side = along.perp() * (length_mm * (angle / 2.0).det_tan());
                 // Anticlockwise: the tip, the base's left corner looking along the line, its right.
                 let (left, right) = (base + side, base - side);
                 match shape {

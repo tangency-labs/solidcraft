@@ -20,7 +20,7 @@ use crate::{disk, keep};
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
 use web_sys::{
-    FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
+    FileList, FileSystemDirectoryHandle, FileSystemFileHandle, FileSystemGetDirectoryOptions, FileSystemGetFileOptions, FileSystemWritableFileStream,
 };
 
 /// Where OPFS files appear to the engine.
@@ -107,12 +107,14 @@ pub struct Files {
     writing: Cell<bool>,
 }
 
-type SaveOutcome = Result<(), String>;
+pub type SaveOutcome = Result<(), String>;
 
 struct Write {
     path: String,
     bytes: Vec<u8>,
     done: Option<(vfs::Snapshot, Sender<SaveOutcome>)>,
+    /// A renamed design's old name: removed once this write of its copy is stored, never before.
+    replaces: Option<String>,
 }
 
 impl Files {
@@ -420,7 +422,7 @@ pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
 pub fn flush(files: &Rc<Files>) {
     for (path, bytes) in vfs::take_writes() {
         match disk::route(&path) {
-            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None }),
+            disk::WriteTo::Opfs | disk::WriteTo::Disk => enqueue(files, Write { path, bytes, done: None, replaces: None }),
             disk::WriteTo::Download => {
                 let name = path.strip_prefix(DOWNLOADS).unwrap_or(&path);
                 if let Err(e) = download(name, &bytes) {
@@ -443,7 +445,7 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
     }
     flush(files);
     let snapshot = vfs::snapshot(&path);
-    enqueue(files, Write { path, bytes, done: Some((snapshot, done)) });
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None });
     reply
 }
 
@@ -456,7 +458,7 @@ fn enqueue(files: &Rc<Files>, write: Write) {
     spawn_local(async move {
         loop {
             let write = files.writes.borrow_mut().pop_front();
-            let Some(Write { path, bytes, done }) = write else { break };
+            let Some(Write { path, bytes, done, replaces }) = write else { break };
             let result = match disk::route(&path) {
                 disk::WriteTo::Opfs => store_opfs(&files, path.strip_prefix(OPFS).unwrap_or(&path), &bytes).await,
                 disk::WriteTo::Disk => disk::write(&path, &bytes).await,
@@ -465,6 +467,18 @@ fn enqueue(files: &Rc<Files>, write: Write) {
                 // in-memory filesystem only. The regular Save picker never returns one.
                 disk::WriteTo::Memory => Ok(()),
             };
+            // A rename's original goes only once its copy is stored, and in turn with the other
+            // writes: a failed copy leaves the design under its old name. The copy is the design
+            // from then on, even if the old file can't be removed.
+            if let (Ok(()), Some(old)) = (&result, replaces) {
+                match remove_file(&old).await {
+                    Ok(()) => {
+                        let _ = vfs::remove(&format!("{OPFS}{old}"));
+                        files.entries.borrow_mut().retain(|e| e.name != old);
+                    }
+                    Err(e) => files.say(format!("{old}: renamed, but the old file stays: {e}"), true),
+                }
+            }
             if let Some((snapshot, done)) = done {
                 if result.is_ok() {
                     vfs::insert_if_unchanged(&path, snapshot, bytes);
@@ -561,21 +575,26 @@ pub fn delete(files: &Rc<Files>, name: &str) {
     });
 }
 
-/// Rename a stored design (a copy under the new name, then the old one goes: not every browser
-/// can move OPFS files).
-pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<(), String> {
+/// Rename a stored design: a copy under the new name, then the old one goes, but only once the
+/// copy is stored (not every browser can move OPFS files). The reply says whether it was: until
+/// then, and if it fails, the design keeps its old name.
+pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOutcome>, String> {
     let to = to.trim();
-    if to.is_empty() || to.contains('/') || to.contains('\\') || to.len() > 200 {
-        return Err("give a file name without slashes".into());
+    let reserved: Vec<&str> = [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect();
+    if let Some(why) = disk::stored_name_refusal(to, &reserved) {
+        return Err(why);
     }
     if vfs::exists(&format!("{OPFS}{to}")) || files.entries.borrow().iter().any(|e| e.name == to) {
         return Err(format!("there is already a file named {to}"));
     }
     let bytes = vfs::read(&format!("{OPFS}{from}"), solidcraft_engine::io::MAX_DESIGN_BYTES).map_err(|e| e.to_string())?;
-    vfs::write(&format!("{OPFS}{to}"), &bytes).map_err(|e| e.to_string())?;
-    delete(files, from);
+    let (done, reply) = std::sync::mpsc::channel();
+    // What commands wrote before the rename is stored first.
     flush(files);
-    Ok(())
+    let path = format!("{OPFS}{to}");
+    let snapshot = vfs::snapshot(&path);
+    enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()) });
+    Ok(reply)
 }
 
 /// Keep (or drop) the autosave of the open design. A previous asynchronous
@@ -914,6 +933,40 @@ pub fn pick_upload(files: &Rc<Files>, extensions: &[&str]) -> impl std::future::
     }
 }
 
+/// Ask for one or more files of these types. Insert Mesh uses this. The answer is each file's
+/// path in the engine's files; none when the dialog was closed or nothing could be read.
+pub fn pick_uploads(files: &Rc<Files>, extensions: &[&str]) -> impl std::future::Future<Output = Vec<String>> + use<> {
+    let chosen = choose_files(&disk::input_accept(extensions, apple_touch()));
+    let limit = disk::upload_limit(extensions);
+    let files = files.clone();
+    async move {
+        let read = async {
+            let value = JsFuture::from(chosen?).await.map_err(err)?;
+            let Ok(list) = value.dyn_into::<FileList>() else { return Ok(Vec::new()) };
+            let mut paths = Vec::new();
+            for i in 0..list.length() {
+                let Some(file) = list.get(i) else { continue };
+                let name = file.name();
+                if limit.is_some_and(|max| !file.size().is_finite() || file.size() > max as f64) {
+                    return Err(format!("{name}: the file is too large"));
+                }
+                let bytes = blob_bytes(&file).await.map_err(|e| format!("{name}: {e}"))?;
+                let path = format!("{UPLOAD}{name}");
+                vfs::insert(&path, bytes);
+                paths.push(path);
+            }
+            Ok(paths)
+        };
+        match read.await {
+            Ok(paths) => paths,
+            Err(e) => {
+                files.say(format!("open: {e}"), true);
+                Vec::new()
+            }
+        }
+    }
+}
+
 /// The page runs on an iPhone or iPad, whose file inputs offer every file (`disk::input_accept`).
 fn apple_touch() -> bool {
     web_sys::window().is_some_and(|w| {
@@ -942,6 +995,33 @@ fn choose_file(accept: &str) -> Result<js_sys::Promise, String> {
                 input.files().and_then(|list| list.get(0))
             });
             let _ = resolve.call1(&JsValue::UNDEFINED, &file.map_or(JsValue::NULL, JsValue::from));
+        });
+        input.set_onchange(Some(done.unchecked_ref()));
+        input.set_oncancel(Some(done.unchecked_ref()));
+    });
+    input.click();
+    Ok(promise)
+}
+
+/// Show a hidden `<input type=file multiple>` offering `accept` (call in the click). The promise
+/// answers the picked [`FileList`], or `null` when the dialog is closed.
+fn choose_files(accept: &str) -> Result<js_sys::Promise, String> {
+    let doc = web_sys::window().and_then(|w| w.document()).ok_or("this page can't show a file dialog")?;
+    let input = doc.create_element("input").map_err(err)?.dyn_into::<web_sys::HtmlInputElement>().map_err(|_| "no file input".to_string())?;
+    input.set_type("file");
+    input.set_accept(accept);
+    input.set_multiple(true);
+    input.set_attribute("style", "display:none").map_err(err)?;
+    doc.body().ok_or("this page has no body")?.append_child(&input).map_err(err)?;
+    let promise = js_sys::Promise::new(&mut |resolve: Function, _reject: Function| {
+        let done = Closure::once_into_js(move |event: web_sys::Event| {
+            let list = event.target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok()).and_then(|input| {
+                input.set_onchange(None);
+                input.set_oncancel(None);
+                input.remove();
+                input.files()
+            });
+            let _ = resolve.call1(&JsValue::UNDEFINED, &list.map_or(JsValue::NULL, JsValue::from));
         });
         input.set_onchange(Some(done.unchecked_ref()));
         input.set_oncancel(Some(done.unchecked_ref()));

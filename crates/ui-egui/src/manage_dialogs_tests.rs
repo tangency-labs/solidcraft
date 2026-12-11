@@ -621,6 +621,36 @@ fn configuration_add_column_menu_filters_as_typed_and_resets_on_close() {
 }
 
 #[test]
+fn configuration_add_column_menu_offers_each_of_two_features_with_one_name() {
+    // Two features named Peg: each is offered with its id, and each picked gets a column of its own.
+    let mut h = fixture();
+    let mut pegs = Vec::new();
+    for x in [20, 40] {
+        let made = h.app.run("solid.box", json!({"corner":[x,0,0],"length":5,"width":5,"height":5,"name":"Peg"})).unwrap();
+        pegs.push(made["feature"].as_u64().unwrap());
+    }
+    h.app.run("config.configure", json!({"params":["width"]})).unwrap();
+    h.app.start("config.table");
+    h.frames(4);
+    for id in &pegs {
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column"}})).unwrap();
+        h.frames(2);
+        assert!(h.widget(&format!("Suppress Peg (#{id})")).is_some(), "each peg is offered with its id");
+        // The filter narrows the long list to this one peg, and Enter picks it.
+        h.step(&json!({"click":{"handle":"dialog:menu:Add Column:filter"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"text": format!("(#{id})")})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+    }
+    let suppressed: Vec<_> = pegs.iter().map(|id| solidcraft_engine::doc::config::Column::Suppress(*id)).collect();
+    assert_eq!(h.app.session.doc.configs.columns[1..], suppressed[..]);
+    for id in &pegs {
+        assert!(h.widget(&format!("Suppress: Peg (#{id})")).is_some(), "each column's heading names its peg");
+    }
+}
+
+#[test]
 fn a_rule_says_why_then_lists_only_the_tables_columns() {
     // A rule drives or restricts a column of the table only, so Then leaves out a parameter or a
     // feature without one, where When lists them all: a note says so and how to add one (#10532).
@@ -1483,6 +1513,67 @@ fn swapped_plus_button_copies_pending_same_frame_cell_edit() {
     let created = h.app.session.doc.configs.rows.last().unwrap().name.clone();
     assert_eq!(config_cell(&h, &active, 0), "55 mm", "active configuration committed its draft");
     assert_eq!(config_cell(&h, &created, 0), "55 mm", "copied configuration includes the pending same-frame edit");
+}
+
+/// In Configurations-as-columns mode, double-clicking a configuration column heading opens the
+/// inline rename editor: Escape cancels without renaming, Enter or losing focus commits the
+/// rename, and a dragged width follows the renamed configuration.
+#[test]
+fn configurations_as_columns_double_click_header_renames_configuration() {
+    let mut h = configuration_cells();
+    let names = |h: &Harness| h.app.session.doc.configs.rows.iter().map(|r| r.name.clone()).collect::<Vec<_>>();
+    let original = names(&h);
+    let second = original[1].clone();
+
+    h.step(&json!({"click":{"handle":"config:as_columns"}})).unwrap();
+    h.frames(3);
+    assert!(scenario::handle_at(&format!("config:name:{second}")).is_some(), "column header exposes rename handle");
+
+    // Escape cancels an in-progress rename and leaves the dialog open.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    assert!(scenario::handle_at(&format!("config:rename:{second}")).is_some(), "double-click opens inline header rename editor");
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Cancelled"})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_some(), "Escape cancels only the rename editor, not the dialog");
+    assert_eq!(names(&h), original, "Escape discards the rename");
+
+    // Double-click and Enter commits the rename.
+    h.frames(40);
+    h.step(&json!({"click":{"handle":format!("config:name:{second}")},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Tall"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(3);
+    let mut expected = original.clone();
+    expected[1] = "Tall".to_owned();
+    assert_eq!(names(&h), expected, "Enter renames configuration column");
+    assert!(scenario::handle_at("config:name:Tall").is_some(), "renamed header publishes new handle");
+
+    // Drag the column wider, then rename by blurring focus and confirm the dragged width sticks.
+    let before_drag = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    let divider = scenario::rect_of("dialog:column_divider:configuration_table_swapped:2").unwrap();
+    h.step(&json!({"drag":[[divider.center().x, divider.center().y],[divider.center().x + 60.0, divider.center().y]]})).unwrap();
+    h.frames(3);
+    let dragged = scenario::rect_of("dialog:column:configuration_table_swapped:Tall").unwrap();
+    assert!(dragged.width() > before_drag.width() + 30.0, "column resized: {before_drag:?} -> {dragged:?}");
+
+    h.frames(40);
+    h.step(&json!({"click":{"handle":"config:name:Tall"},"double":true})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"Extra tall"})).unwrap();
+    // Click Default's header (outside the rename field) to blur and commit.
+    h.step(&json!({"click":{"handle":format!("config:name:{}", original[0])}})).unwrap();
+    h.frames(3);
+    expected[1] = "Extra tall".to_owned();
+    assert_eq!(names(&h), expected, "blur commits configuration rename");
+    let renamed = scenario::rect_of("dialog:column:configuration_table_swapped:Extra tall").unwrap();
+    assert!((renamed.width() - dragged.width()).abs() <= 2.0, "dragged width follows renamed column: {dragged:?} -> {renamed:?}");
 }
 #[test]
 fn configuration_joint_suppression_columns_add_toggle_activate_and_remove() {

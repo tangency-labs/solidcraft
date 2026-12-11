@@ -278,10 +278,21 @@ passes the kernel's status. That mapping is open.
 ### 4.3 Room for an inward wall
 
 Before an inward shell or faces moved inward, ops asks `shell_wall_room` (`offset/wall_room.rs`)
-for a witness: a point inside the solid farther than the wall plus max(10 tol, 1e-3 wall) from
-every offset face, found from 5 × 5 samples per face and certified by lower bounds on the face
-distances (`face_distance_lower_bound`). No witness (`WallRoom::NotShown`) is `Error::NoRoom` in
-ops, so a body with room that no sample finds is refused.
+for a witness: a point inside the solid certified farther than the wall plus 5 tol from every
+offset face, so a cavity at least 10 tol (1e-4 mm) across, whatever the part's size or the wall
+(solidcraft#27213; the margin was max(10 tol, 1e-3 wall), which refused a 0.02 mm cavity under a
+12.49 mm wall). The search starts from 5 × 5 samples per face: a direct step of the wall plus
+10 tol inward, then a climb away from the nearest offset face that halves a step that would not
+go deeper, so it closes in on the middle of a slab or the centre of a ball. A witness is
+certified by lower bounds on the face distances: the exact distance from the whole plane or
+sphere for a face on one (`plane_distance_lower_bound`, `sphere_distance_lower_bound`), else
+the NURBS patches' (`face_distance_lower_bound`), which closes in on a cylinder, cone or torus
+only to about a thousandth of its size. No witness (`WallRoom::NotShown`, with the depth asked,
+the deepest point the search reached and whether a point that deep went unproved) is
+`Error::WallLeavesNoRoom` for a shell and the bare `Error::NoRoom` for faces moved in and a
+closed sheet thickened inward; a body with room that no sample finds is refused. The search is
+no proof that there is none. Whether a feature is one the wall fills (`thin_features`, taken off
+before the shell) keeps the old margin, `feature_wall_room`.
 
 ## 5. The construction
 
@@ -460,6 +471,16 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   boss overhanging its face's edge by the contact tolerance
   joins with one touching vertex there, and the offsets of its wall and of the side dip into
   each other by that much: they touch, as the input did.
+  Faces tangent only within the tangency angle θ (a Form's patches beside a star point) have
+  offsets whose own edges agree where the normals do and lie up to 2 d sin(θ/2) apart between.
+  Both faces then take the one curve lifted on the first face's offset: a face keeps its own
+  offset edge only where its ends, three points along it and four inside each of its spans lie
+  on that curve (`curve_lies_on`; a point off it between the breakpoints is proved off it, or
+  only seen off it with "Certify geometry" off). The lifted curve can run past the second
+  face's box. Its trim is then made on that face's extension, or the original trim stands in
+  until the face is extended, and neither raises the edge by more than upstream's distance.
+  Where the two offset edges part at a vertex (`offset_edges_meet`) both raise their edge to their
+  own distance, as any trim does, and the edge spans the gap there.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
   bridged: a cap from the edge to its offset, one wall away, so the wall ends square
   (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
@@ -746,6 +767,18 @@ then each other feature on its own. Each cap's rim is taken out where the cap an
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
 
+On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
+at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
+the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
+falls inside the enlarged bore, the material edge must follow the walls' intersection, not the
+old seam's endpoint.
+`offset_executive/spline_seams.rs` places the **cavity's** chart in the middle of the widest run
+of knot spans proved clear of all the adjacent bores: the projected control hull of each span
+stays outside the enlarged bore by more than the wall thickness plus the input tolerance.
+`surface/spline_seam.rs` splits and rejoins the spline by knot insertion [11, §§5.2–5.3].
+A crease is not a chart cut; it is never moved. Without a proved free strip the face keeps
+its chart. The outer operand of the difference keeps its own chart in either case.
+
 Ops (`solidcore-ops/src/offset.rs`) calls this as `SmApiShellBrepFull` with convex edges extended,
 results merged, the offset solid made and the sheet's side walls merged. `thicken` with
 `symmetric` first offsets the sheet by −t/2 (`offset_brep_simple`), then shells it by t.
@@ -786,7 +819,8 @@ A reviewer checks each of these on a change to offsets or shells.
 6. **The input's tolerance.** The offset body, the shell's net replacements and the shell's
    boolean run at the input body's tolerance; tolerances only grow.
 7. **Bounded work.** Certificates and searches run fixed budgets (14 rounds, 2048 spans, 20,000
-   patches, 2048 room samples, 48 climbing steps) over explicit stacks, and poll the cancel token.
+   patches, 2048 room samples, 48 climbing steps and 64 halvings of a climb's stride) over
+   explicit stacks, and poll the cancel token.
 8. **Tests gate on values a wrong result changes:** exact volumes (the tube formula
    20 (t L ∓ t² π/4) for the parabolic sheet, closed forms for the cup, the sphere and the torus),
    the named radius, distances to the exact offset, face and edge counts. Never timings.
@@ -807,7 +841,8 @@ local operation.
 | the collapse and fold refusals | `tests/offset_shell_extrusion_extend.rs` (`inset_by_the_rounds_radius_is_refused_naming_why`, `inset_past_face_2s_radius_is_refused_naming_its_largest_wall`); `tests/offset_fillet2_rounded_outset.rs`; `tests/hang_51_extrusion_old_offset.rs` |
 | rounds offset by their definition | `tests/wr669_exact_round_classes.rs` (`a_box_round_offsets_to_the_round_of_r_plus_d_on_the_offset_faces`, `the_offset_of_a_circle_round_is_its_round_of_r_plus_minus_d`); `tests/wr669_exact_conic_rounds.rs` (`the_offset_of_a_conic_round_is_the_round_of_the_moved_radius`, `the_offset_of_a_conic_pair_round_is_the_round_of_the_moved_radius`); `tests/wr698_gn_round_is_its_definition.rs` (`the_offset_of_a_round_is_the_offset_of_its_definition`) |
 | the reach | `offset/offset_executive/reach.rs` tests (`signed_reach_is_the_foot_of_the_offsets_meeting`, `an_unmoved_face_is_met_where_it_stands`) |
-| the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`) |
+| a seam tangent only within the tangency angle | `offset/offset_geometry_creation.rs` tests (`a_curve_that_bows_off_another_between_shared_points_does_not_lie_on_it`); `offset/offset_executive/edgeuse.rs` tests (`a_stand_in_or_a_trim_on_the_extension_raises_its_edge_by_upstreams_distance_at_most`); kernel cases `shell/24961-shell-finished-form-box-08`, `-quadball-12` (a stand-in and trims on an extension) and `-tiny-box` (a curve dropped in pieces) |
+| the room test | `offset/wall_room.rs` tests (`an_open_block_has_room_up_to_its_half_width`, `a_witness_that_does_not_certify_is_passed_over`, `a_cavity_is_kept_from_the_resolution_on`, `a_block_has_room_down_to_its_tolerance_whatever_its_size`, `a_ball_has_room_down_to_its_tolerance_whatever_its_size`, `a_feature_the_wall_fills_keeps_its_margin_of_a_thousandth_of_the_wall`, `a_sphere_face_is_bounded_by_its_sphere_or_its_patches`); ops `a_block_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance`, `a_ball_shelled_closed_keeps_a_cavity_down_to_the_kernels_tolerance` |
 | drafts | `offset/draft.rs` tests (`a_side_turns_about_its_line_on_the_neutral_plane`, `a_draft_goes_through_its_record_and_certifies_again`) |
 | a moved face whose offset is implicit | `crates/solidcore-ops/src/offset/tests.rs` (`a_spline_wall_between_planes_moves_onto_its_parallel`, `a_spline_wall_leaning_over_its_neighbours_moves_onto_its_parallel`) |
 | the ops recipes | `crates/solidcore-ops/src/offset/tests.rs` |
@@ -823,6 +858,22 @@ local operation.
 - `Collapses` mapped through ops with its radius (§4.2).
 - A local operation whose face copy, merge and checks visit only the faces it moves and their
   neighbours (§6).
+- A face kept on its extended surface for a sliver only (beside a seam tangent within the
+  tangency angle the lifted curve passes the face's box by about d θ, §5.2): near the fold
+  limit the net's normals turn over across the old side inside that sliver, and the check
+  refuses the result. A finished Form box with one extruded face (least radius 2.2 at its
+  five-patch points) shells up to 1.8 and is refused from 1.9, before its fold.
+- The offsets of two faces that meet only at a vertex with smooth seams touch there, and the merge
+  intersects them (`piecewise_merge` leaves out only pairs across a seam). At single walls rounding
+  makes a piece of that touch and the shell is refused: a Form Box of 4 x 2 x 2 faces at 2 (1.8, 1.9,
+  2.1 and 2.2 build), one of 5 x 2 x 2 at 0.2. Both build with such pairs left out, which needs a
+  proof that they meet nowhere else (as `offset_clears_edge_round`). Edges raised to their trims'
+  own distance (§5.2) hide the touch, so the second builds, and the first with "Certify geometry"
+  off. But then a Form Quadball is refused at 1.0 to 1.5, and with "Certify geometry" off a Form Box
+  of 3 x 3 x 3 faces at 2.1 comes out with a wrong volume.
+- A symmetric thicken of an open sheet offsets an offset, which has no certified net
+  (`certified_offset_net`). The app's export fits it densely instead, which on spline patches of
+  20 and more knots a side takes many minutes.
 
 ## 10. If you're stuck
 

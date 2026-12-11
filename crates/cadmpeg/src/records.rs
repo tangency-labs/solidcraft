@@ -82,7 +82,7 @@ pub(crate) fn traced_records(
 ) -> (solidcraft_kernel::ImportRecords, Vec<Origin>, Vec<Refused>) {
     use solidcraft_kernel::{ImportRecords, RecordBody, StepNode};
     let _span = solidcraft_profile::span("import", "cadir.records");
-    let read = solidcore_cadir::read_bodies(ir, Some(solidcraft_kernel::import_trims()));
+    let read = crate::cadir::read_bodies(ir, Some(solidcraft_kernel::import_trims()));
     let by_id: std::collections::HashMap<&str, &cadmpeg_ir::topology::Body> = ir.model.bodies.iter().map(|b| (b.id.as_str(), b)).collect();
     let label = |id: &str| by_id.get(id).and_then(|b| b.name.clone()).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| id.to_string());
     let mut warnings = Vec::new();
@@ -206,6 +206,7 @@ pub(crate) fn traced_records(
         let bodies: Vec<RecordBody> = unplaced.into_iter().map(|u| u.record).collect();
         let tree = vec![StepNode {
             name: product.to_string(),
+            occurrence: None,
             transform: identity,
             metadata: Default::default(),
             bodies: (0..bodies.len()).collect(),
