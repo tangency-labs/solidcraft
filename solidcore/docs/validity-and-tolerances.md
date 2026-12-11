@@ -149,6 +149,14 @@ there is one loop: along the first to the vertex, round the second and on along 
 makes a file's loops that touch at one vertex that one loop
 ([import-assembly.md](import-assembly.md), `finish`).
 
+Test 33 finds two edges of a face that share their vertices coincident when the sampled
+coincidence check reads them within the intersection tolerance and, where both curves have
+certified hulls (lines, B-splines and the conics on them), `curve_runs_along` proves them within
+it as wholes: the proof by which the boolean merges an intersection curve into an edge. The
+samples alone can miss the largest gap: a boss overhanging a block's edge by 2e-5 at a tolerance
+sum of 2e-5 keeps the sliver of its bottom face past the edge, its arc 2.0000000000131e-5 from the
+edge at the apex, and samples 1.7e-6 beside the apex read 1.99999997e-5 (#30012).
+
 A shell is closed (`Shell::is_closed`, `topology/shell.rs`) when a face use's mate lies in another
 shell: in the radial-edge structure the two sides of a closed shell's faces belong to the shells of
 two different regions.
