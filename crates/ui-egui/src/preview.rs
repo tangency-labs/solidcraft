@@ -182,6 +182,9 @@ pub struct Built {
     /// The plate bodies an Endplate Connector's report names, with their preview meshes: hovering
     /// a Member Ends row lights its end's plate.
     pub plates: Vec<(String, Arc<Mesh>)>,
+    /// The bodies of a previewed Frame Member, with their member ids and meshes
+    /// ([`crate::dialogs_frame::member_bodies`]): a Path row and its member light together.
+    pub members: Vec<(String, String, Arc<Mesh>)>,
     /// The reply of a previewed feature whose dialog reports on it (a Tab and Slot's
     /// `plate_joints`, `tabs`, `skipped`): the dialog's summary lines.
     pub report: Option<serde_json::Value>,
@@ -377,6 +380,11 @@ pub struct PreviewState {
     pub hovered_corner: Option<usize>,
     /// The plates of an Endplate Connector's preview (see [`Built::plates`]).
     pub plates: Vec<(String, Arc<Mesh>)>,
+    /// The members of a Frame Member's preview (see [`Built::members`]).
+    pub members: Vec<(String, String, Arc<Mesh>)>,
+    /// The boxes of `plates` and `members` by body, worked out once per result: the view tries a
+    /// body's mesh under the pointer only where the ray meets its box.
+    row_boxes: Vec<(String, Aabb3)>,
     straight: crate::extrude_preview::StraightPreview,
     moving: crate::move_preview::MovePreview,
     /// PreviewReselect: Primary held - hide the preview and restore replaced bodies for picks.
@@ -431,6 +439,24 @@ impl PreviewState {
         self.evaluated.as_ref().filter(|e| e.cmds == cmds && e.revision == revision).map(|e| &e.model)
     }
 
+    /// A plugin dialog's preview run has been under way for `ms` or longer (#29076): its dialog
+    /// says so, as a slow preview otherwise looks like one that failed.
+    pub(crate) fn plugin_working_for(&self, ms: f64) -> bool {
+        self.busy && self.running_plugin && self.running.is_some() && crate::now_ms() - self.started >= ms
+    }
+
+    /// Tests: a plugin preview run that started `ago_ms` ago and has not answered; the returned
+    /// sender ends it.
+    #[cfg(test)]
+    pub(crate) fn plugin_run_for_tests(&mut self, ago_ms: f64) -> std::sync::mpsc::Sender<Job> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.running = Some((u64::MAX, rx));
+        self.running_plugin = true;
+        self.busy = true;
+        self.started = crate::now_ms() - ago_ms;
+        tx
+    }
+
     /// What the preview of the inputs last polled came to: `None` while it computes them (or
     /// none were polled), else whether they built, and why not. A result shown for inputs a drag
     /// has since left is not their answer.
@@ -450,12 +476,22 @@ impl PreviewState {
         self.flange_faces.get(self.hovered_corner?)
     }
 
-    /// The preview mesh of the plate body `name`, while the preview shows without an error.
-    pub(crate) fn plate(&self, name: &str) -> Option<&Arc<Mesh>> {
-        if !self.active || self.rolled_back || self.error.is_some() {
-            return None;
-        }
-        self.plates.iter().find(|(n, _)| n == name).map(|(_, m)| m)
+    /// The bodies a dialog's rows stand for (an Endplate Connector's plates, a Frame Member's
+    /// members) with their preview meshes, while the preview shows without an error.
+    pub(crate) fn row_bodies(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>)> {
+        let shown = self.active && !self.rolled_back && self.error.is_none();
+        let plates = self.plates.iter().map(|(n, m)| (n.as_str(), m));
+        plates.chain(self.members.iter().map(|(_, n, m)| (n.as_str(), m))).filter(move |_| shown)
+    }
+
+    /// [`PreviewState::row_bodies`] with their boxes: a body whose box is missing is left out.
+    pub(crate) fn row_bodies_boxed(&self) -> impl Iterator<Item = (&str, &Arc<Mesh>, &Aabb3)> {
+        self.row_bodies().filter_map(|(n, m)| Some((n, m, self.row_boxes.iter().find(|(b, _)| b == n).map(|(_, bb)| bb)?)))
+    }
+
+    /// The preview mesh of the plate or member body `name` ([`PreviewState::row_bodies`]).
+    pub(crate) fn body_mesh(&self, name: &str) -> Option<&Arc<Mesh>> {
+        self.row_bodies().find(|(n, _)| *n == name).map(|(_, m)| m)
     }
 
     /// The key of the [`Layer`] scenes shown: a result for the same key leaves them out.
@@ -527,6 +563,8 @@ impl PreviewState {
         self.flange_faces.clear();
         self.hovered_corner = None;
         self.plates.clear();
+        self.members.clear();
+        self.row_boxes.clear();
         if self.active || !self.replaced.is_empty() {
             self.active = false;
             self.bounds = Aabb3::EMPTY;
@@ -666,6 +704,9 @@ impl PreviewState {
                 self.flange_faces = if self.error.is_none() { b.flange_faces } else { Vec::new() };
                 self.hovered_corner = None;
                 self.plates = b.plates;
+                self.members = b.members;
+                let bodies = self.plates.iter().map(|(n, m)| (n, m)).chain(self.members.iter().map(|(_, n, m)| (n, m)));
+                self.row_boxes = bodies.map(|(n, m)| (n.clone(), solidcraft_engine::geom::MeshGeom::bounds(&**m))).collect();
                 match b.layer {
                     // The scenes of this key are up: only the motion changes, nothing is uploaded.
                     Some(Layer { key, scenes: None, motion }) if self.layer_shown() == Some(key) => self.layer = Some((key, motion)),
@@ -1500,6 +1541,7 @@ pub(crate) fn compute_whole(s: &Session, cmds: &[(String, Value)], colors: Color
     b.report = report(cmds, &p.replies);
     b.evaluated = evaluated;
     b.plates = plates(&p.after, b.report.as_ref());
+    b.members = crate::dialogs_frame::member_bodies(&p);
     Ok(b)
 }
 
@@ -1698,6 +1740,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -1796,6 +1839,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -2230,6 +2274,7 @@ fn build_scene(
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
         plates: Vec::new(),
+        members: Vec::new(),
         report: None,
         layer: None,
         joints: Vec::new(),
@@ -2833,6 +2878,7 @@ mod tests {
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
             plates: Vec::new(),
+            members: Vec::new(),
             report: None,
             layer: None,
             joints: Vec::new(),

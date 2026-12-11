@@ -1025,7 +1025,7 @@ fn folders_with(
 pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints: Vec<u64>, parent: Option<u64>, cmd: &str) -> Result<u64> {
     // Folder names are 1…128 characters, as `timeline.rename_group` takes them.
     let name: String = name.trim().chars().take(128).collect();
-    let name = if name.is_empty() { format!("Folder{}", s.doc.timeline_groups.len() + 1) } else { name };
+    let name = if name.is_empty() { free_folder_name(&s.doc) } else { name };
     let id = s.doc_mut().allocate_id()?;
     let (folders, broken) = folders_with(&s.doc, solidcraft_doc::TimelineGroup { id, name, parent, features, joints }, &[]);
     if let Some(broken) = broken {
@@ -1033,6 +1033,16 @@ pub(crate) fn new_folder(s: &mut Session, name: &str, features: Vec<u64>, joints
     }
     s.doc_mut().timeline_groups = folders;
     Ok(id)
+}
+
+/// A new folder's name: `Folder` and the number one past the folders, or the first number after
+/// it no folder's name has.
+fn free_folder_name(doc: &solidcraft_doc::Document) -> String {
+    let folders = &doc.timeline_groups;
+    (folders.len().saturating_add(1)..)
+        .map(|n| format!("Folder{n}"))
+        .find(|name| folders.iter().all(|folder| folder.name != *name))
+        .unwrap_or_else(|| "Folder".into())
 }
 
 /// The id a folder that is only being tried out goes by.
@@ -1069,7 +1079,7 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     let name = match str_(p, "name").map(str::trim).filter(|name| !name.is_empty()) {
         Some(name) if name.chars().count() <= 128 => name.to_string(),
         Some(_) => return Err(bad(cmd, "`name` must be 1…128 characters")),
-        None => format!("Folder{}", s.doc.timeline_groups.len() + 1),
+        None => free_folder_name(&s.doc),
     };
     let id = s.doc_mut().allocate_id()?;
     let parent = match p.get("parent") {
@@ -4892,6 +4902,33 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let left_frame = new.profile_frame;
     let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
+    let copy_sources = super::features::copy_sources_of(&new.kind);
+    let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
+        super::features::copy_sources_of(&old.kind)
+            .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
+            .map(|pairs| pairs.into_iter().collect())
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let pattern_pinned: Vec<String> = if matches!(old.kind, FeatureKind::Pattern { .. })
+        && params.get("body_name").is_none()
+        && params.get("body_names").is_none()
+        && old.pins_every_body_name()
+        && !old.pattern_names_in_order
+    {
+        s.model
+            .result(id)
+            .filter(|r| r.error.is_none() && !r.skipped)
+            .map(|r| {
+                let made: Vec<String> = r.state.bodies.iter().filter(|b| b.feature == id).map(|b| b.name.clone()).collect();
+                let left_out = r.state.pattern_left_out(id);
+                old.pattern_pins(&made, left_out, r.state.pattern_body_layout(id)).map_or(made, |(names, _)| names)
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     // An edit that leaves `keep_removed` out keeps the feature's own, while it still cuts.
     let keep_removed = if params.get("keep_removed").is_some_and(|v| !v.is_null()) { new.keep_removed } else { old.keep_removed && new_cuts };
     if let Some(slot) = trial.doc_mut().feature_mut(id) {
@@ -4923,6 +4960,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.body_names.clear();
         }
         slot.kind = new.kind;
+        if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
+            if params.get("body_names").is_some() {
+                slot.pattern_names_in_order = slot.pins_every_body_name();
+            } else if params.get("body_name").is_none() {
+                if !pattern_pinned.is_empty() && pattern_pinned.len() != slot.body_names.len() {
+                    slot.body_names = pattern_pinned;
+                }
+                slot.keep_pattern_names_with_sources(old_bodies);
+            }
+        }
         slot.edge_refs = new.edge_refs;
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
@@ -4932,6 +4979,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             slot.participants = new.participants;
         }
         slot.keep_removed = keep_removed;
+        // A join that names how it treats pieces that share no face takes it; one that doesn't keeps its own.
+        if params.get("touching").is_some_and(|v| !v.is_null()) {
+            slot.touching = new.touching;
+        }
     }
     if let (FeatureKind::CapturePosition { joints: old_joints, .. }, Some(FeatureKind::CapturePosition { joints: new_joints, .. })) =
         (&old.kind, trial.doc.feature(id).map(|f| &f.kind))
@@ -5013,6 +5064,18 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{}: {error}", feature.name)));
         }
     }
+    // A copy constructor (`solid.pattern.*`, `solid.mirror`, `solid.move` copy) runs on the rolled-back
+    // trial with no knowledge of previous copy sources; restore pre-edit per-body maps before swapping
+    // so `copy_keeps_appearance_for` below preserves overrides on unchanged copies and propagates
+    // re-seeded appearance changes through the full timeline.
+    if copy_sources.is_some() {
+        let doc = trial.doc_mut();
+        doc.materials = s.doc.materials.clone();
+        doc.appearances.bodies = s.doc.appearances.bodies.clone();
+        doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
+        doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
+        doc.collision_shapes = s.doc.collision_shapes.clone();
+    }
     s.pending_moves = trial.pending_moves;
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
@@ -5036,6 +5099,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // yet: the reply says so, or the edit would look as if it had silently failed (#8100). Its
     // warning is the one the constructor met building it in the trial, at its place.
     let rolled_back = s.doc.marker.is_some_and(|marker| s.doc.feature_index(id).is_some_and(|index| index >= marker));
+    if !rolled_back && let Some(sources) = copy_sources {
+        let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);
+    }
     // A legacy Scale keeps its thread records, but the trial built it with the marker off and
     // its warning says they were dropped; the warning comes from a build with the marker back on.
     let legacy_scale = rolled_back && matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Scale { keeps_thread_records: true, .. }));

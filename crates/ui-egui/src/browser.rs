@@ -3171,7 +3171,8 @@ pub fn restore_saved_view(app: &mut SolveApp, name: &str) {
 
 /// Save the current camera as a named view.
 pub fn save_view(app: &mut SolveApp, name: Option<&str>) -> Option<String> {
-    let cam = serde_json::to_value(app.cam).ok()?;
+    // With its frame always said, so a camera still in another frame saves the view it shows.
+    let cam = serde_json::to_value(app.cam.captured()).ok()?;
     let r = app.run("view.save", json!({ "name": name, "camera": cam })).ok()?;
     app.tree.collapsed.remove("namedviews");
     app.tree.expanded.insert("namedviews".into());
@@ -3496,6 +3497,13 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         .filter(|c| c.anchor.is_some())
         .map(|c| crate::browser_canvas::lost_frame(&app.session.doc, c).unwrap_or_else(|| tr!("browser.canvas_anchored").to_string()));
     let placed = why.clone().or(follows);
+    // Delete takes every canvas picked when this one is among them; a locked one stays.
+    let picked = &app.tree.picked_canvases;
+    let mut doomed = vec![id];
+    if picked.contains(&id) {
+        doomed = picked.clone();
+    }
+    doomed.retain(|d| app.session.doc.canvases.iter().any(|c| c.id == *d && !c.locked));
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3504,7 +3512,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::action("canvas.to_sketch", "Canvas to Sketch", "canvas").with(json!({ "canvas": id })),
         Item::action("ui.traceCanvasRegion", "Trace Region...", "canvas").with(json!({ "canvas": id })),
         Item::sep(),
-        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": [id] })).off_because(why),
+        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),
         Item::action("ui.canvasLocked", if locked { "Unlock" } else { "Lock" }, "ground").with(json!({ "canvas": id, "locked": !locked })),
         Item::sep(),
@@ -3924,7 +3932,9 @@ fn set_visible(app: &mut SolveApp, folder: &str, items: &[&Entry], on: bool) {
                 }
             }
             _ => {
-                let _ = app.run("browser.visibility", json!({ "items": [e.label], "visible": on }));
+                // A construction item goes by its feature id: its name may also be a body's (#28152).
+                let item = e.key.parse::<u64>().map_or_else(|_| json!(e.label), |id| json!(id));
+                let _ = app.run("browser.visibility", json!({ "items": [item], "visible": on }));
             }
         }
     }
@@ -4493,6 +4503,11 @@ fn entry_row(
         && let Thing::Plane(name) = &e.thing
     {
         acts.hover_plane = Some(name.clone());
+        // Its feature too, as an axis or point row names its own: the view draws a hidden plane
+        // for this row only, not for another of the same name (#30340).
+        if let Ok(id) = e.key.parse() {
+            acts.hover_feature = Some(id);
+        }
     }
     if r.hovered
         && let Thing::Sketch(id) = &e.thing
