@@ -11993,6 +11993,36 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::tools::on_click(app, &proj, from, mods.shift);
         app.viewport.draw_drag = Some(from);
     }
+    let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
+    // A press whose motion past a click's reach arrives in the same frame as its release: egui
+    // reports no drag for it (its drag needs Primary down, and the release clears the press
+    // origin), so the press is remembered while it is held and the whole drag is done on the
+    // release (#29994 review). It runs before the release's fallback click below, so a release
+    // that moves a value only moves it: a press held still past the click timeout is already
+    // the tool's click, and without this order its release would also open the value's editor.
+    let released_at = primary_released_at(ui);
+    let held_from = remembered_primary_press(ui, resp.id, resp.is_pointer_button_down_on(), primary_nav.is_some() || mode.is_some());
+    if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
+        && app.dialog.is_none()
+        && !ink_drag
+        && primary_nav.is_none()
+        && mode.is_none()
+        && !held
+        && crate::dim_view::dragged().is_none()
+        && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
+        && let (Some(a), Some(r)) = (held_from, released_at)
+        && solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
+            .is_ok_and(|d| d.value > f64::from(click_reach))
+        && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
+    {
+        let on_geometry =
+            matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
+        if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
+            crate::dim_view::drag_to(app, to);
+            crate::dim_view::drag_end();
+            app.viewport.tool_click = false;
+        }
+    }
     // A tool's click that moved on the way (#2448) clicks where the button is let go.
     if app.viewport.tool_click && resp.drag_stopped() {
         app.viewport.tool_click = false;
@@ -12845,7 +12875,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // #2448's rule: a press that moves is a click where it is let go. The drag is taken only once
     // the pointer has moved past a click's reach: a press held still past egui's click timeout
     // also reports a drag, and its release must still open the value as a click.
-    let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
     let moved_from_press = ui.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos())).is_some_and(|(o, p)| {
         solidcraft_kernel::points::point_distance([f64::from(o.x), f64::from(o.y), 0.0], [f64::from(p.x), f64::from(p.y), 0.0])
             .is_ok_and(|d| d.value > f64::from(click_reach))
@@ -12873,33 +12902,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         } else {
             // Not on a value: this press is the tool's, asked once rather than every frame.
             crate::dim_view::decline_value_drag(ui.ctx().viewport_id());
-        }
-    }
-    // A press whose motion past a click's reach arrives in the same frame as its release: egui
-    // reports no drag for it (its drag needs Primary down, and the release clears the press
-    // origin), so the press is remembered while it is held and the whole drag is done on the
-    // release (#29994 review).
-    let released_at = primary_released_at(ui);
-    let held_from = remembered_primary_press(ui, resp.id, resp.is_pointer_button_down_on(), primary_nav.is_some() || mode.is_some());
-    if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
-        && app.dialog.is_none()
-        && !ink_drag
-        && primary_nav.is_none()
-        && mode.is_none()
-        && !held
-        && crate::dim_view::dragged().is_none()
-        && !crate::dim_view::value_drag_declined(ui.ctx().viewport_id())
-        && let (Some(a), Some(r)) = (held_from, released_at)
-        && solidcraft_kernel::points::point_distance([f64::from(a.x), f64::from(a.y), 0.0], [f64::from(r.x), f64::from(r.y), 0.0])
-            .is_ok_and(|d| d.value > f64::from(click_reach))
-        && let (Some(q), Some(to)) = (active_sketch_point(app, &proj, a), active_sketch_point(app, &proj, r))
-    {
-        let on_geometry =
-            matches!(pick(app, &proj, a).into_iter().next(), Some(Hit::SketchPoint { .. } | Hit::SketchMidpoint { .. } | Hit::SketchCurve { .. }));
-        if crate::dim_view::drag_start(app, (ui.ctx().viewport_id(), proj.rect), a, q, on_geometry) {
-            crate::dim_view::drag_to(app, to);
-            crate::dim_view::drag_end();
-            app.viewport.tool_click = false;
         }
     }
     if !ui.input(|i| i.pointer.primary_down()) {
