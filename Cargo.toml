@@ -95,6 +95,8 @@ solidcraft-views = { path = "crates/views" }
 solidcraft-viewport-egui = { path = "crates/viewport-egui" }
 solidcraft-viewport-gpu = { path = "crates/viewport-gpu" }
 solidcraft-window-gpu = { path = "crates/window-gpu" }
+# one Craft app live inside another's window (docs/embedding-protocol.md)
+craft-embed = { path = "crates/craft-embed" }
 solidcraft-space-mouse = { path = "crates/space-mouse" }
 solidcraft-mcp = { path = "crates/mcp", default-features = false }
 solidcraft-mcp-server = { path = "crates/mcp-server" }
