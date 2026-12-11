@@ -14302,7 +14302,6 @@ fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
 fn small_tab_side_round_ends_on_its_earlier_round() {
     use solidcore::blend::fillet_section::station::as_b_spline;
     use solidcore::surface::implicit::{lies_on, Implicit};
-    use solidcore::surface::procedural_blend::exact::circle_round_torus;
     use solidcore::topology::face::p2 as face;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
@@ -14381,16 +14380,27 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
         ]
     };
     assert_eq!(topology(), [14, 21, 9, 1]);
-    let (_, unfilleted_side) = kernel_copy(&body);
-    let (centre, axis, major, minor) = unfilleted_side
-        .face_list()
-        .iter()
-        .find_map(|&face| {
-            let surface = face::surface(&unfilleted_side, face).unwrap().unwrap();
-            circle_round_torus(surface).unwrap()
-        })
-        .expect("an exact circular end round");
-    assert!((minor - end_round).abs() < 1e-10);
+    let end_height = 10.0 + end_round;
+    // The quarter-circle section touches the bore at end_height and the top
+    // of the tab at 10 mm. Revolving it gives the earlier round's torus.
+    let prior_torus = Implicit::Torus {
+        centre: Vec3::new(0.0, 0.0, end_height),
+        axis: Vec3::Z,
+        major: bore - end_round,
+        minor: end_round,
+    };
+    let on_torus = |k: &Kernel, brep: &solidcore::topology::Brep, f| {
+        let surface = face::surface(brep, f).unwrap().unwrap();
+        let net = as_b_spline(k, surface).unwrap().unwrap();
+        lies_on(&net, &prior_torus).unwrap()
+    };
+    let end_seam = [0.0, -bore, end_height];
+    let (k, unfilleted_side) = kernel_copy(&body);
+    let seam = unfilleted_side.edge_list()[edge_at(&body, end_seam)];
+    assert!(edge::faces(&unfilleted_side, seam, None)
+        .unwrap()
+        .into_iter()
+        .any(|face| on_torus(&k, &unfilleted_side, face)));
 
     let side = edge_at(
         &body,
@@ -14432,7 +14442,7 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
     assert_eq!(sides.len(), 1, "one cylindrical R1 round");
 
     // The seam at x=0 still bounds the earlier round and the bore.
-    let seam = edge_at(&body, [0.0, -bore, 10.0 + end_round]);
+    let seam = edge_at(&body, end_seam);
     let seam_faces = edge::faces(&brep, brep.edge_list()[seam], None).unwrap();
     assert_eq!(seam_faces.len(), 2);
     assert_eq!(
@@ -14450,19 +14460,8 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
         }),
         "the side round ends directly on the earlier round"
     );
-    let end_surface = face::surface(&brep, end).unwrap().unwrap();
-    let end_net = as_b_spline(&k, end_surface).unwrap().unwrap();
     assert!(
-        lies_on(
-            &end_net,
-            &Implicit::Torus {
-                centre,
-                axis,
-                major,
-                minor,
-            },
-        )
-        .unwrap(),
+        on_torus(&k, &brep, end),
         "the whole extended end face lies on the earlier round's torus"
     );
 }

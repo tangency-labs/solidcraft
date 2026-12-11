@@ -46,7 +46,8 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::{BrepFaceServices, FaceCaches};
-use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
+use crate::surface::implicit::{lies_on, Implicit};
+use crate::surface::procedural_blend::exact::revolved_circle_torus;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
@@ -80,14 +81,33 @@ fn tangent_end_extension_sides(
         return Ok(&BoxSide::ALL);
     };
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    match constant_trim_coordinates(trim)? {
+    let along: &[BoxSide] = match constant_trim_coordinates(trim)? {
         (None, Some(v)) if v == domain.min().y || v == domain.max().y => {
-            Ok(&[BoxSide::UMin, BoxSide::UMax])
+            &[BoxSide::UMin, BoxSide::UMax]
         }
         (Some(u), None) if u == domain.min().x || u == domain.max().x => {
-            Ok(&[BoxSide::VMin, BoxSide::VMax])
+            &[BoxSide::VMin, BoxSide::VMax]
         }
-        _ => Ok(&BoxSide::ALL),
+        _ => return Ok(&BoxSide::ALL),
+    };
+    let Some((centre, axis, major, minor)) = revolved_circle_torus(surface)? else {
+        return Ok(&BoxSide::ALL);
+    };
+    let Some(net) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+        return Ok(&BoxSide::ALL);
+    };
+    if lies_on(
+        &net,
+        &Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        },
+    )? {
+        Ok(along)
+    } else {
+        Ok(&BoxSide::ALL)
     }
 }
 
@@ -1739,9 +1759,7 @@ impl FilletCorner {
                         && seam.is_none()
                         && total == 3
                         && pseudo.geoms().len() == 1
-                        && matches!(solver, SolverObject::ConstantRadius(_))
-                        && matches!(target.face(face)?.surface.as_ref().and_then(Surface::procedural_blend),
-                            Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Circle) =>
+                        && matches!(solver, SolverObject::ConstantRadius(_)) =>
                 {
                     // The other rail ends on a trim of the circular round, inside
                     // its original section. Carry that section along the spine to
