@@ -49,7 +49,7 @@ fn refuse(s: &str) -> KernelError {
     KernelError::Invalid(format!("{REFUSED}{s}"))
 }
 /// Whether `error`, an error's text, is an emboss refused by the face picked for it ([`refuse`]):
-/// the text is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
+/// the sketch is not fitting it, or does not meet it. A cylinder wrap's refusal is not one.
 #[must_use]
 pub fn refused_by_picked_face(error: &str) -> bool {
     error.contains(&KernelError::Invalid(REFUSED.to_owned()).to_string())
