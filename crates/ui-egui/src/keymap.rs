@@ -3099,7 +3099,7 @@ mod tests {
         assert!(keys(&a, "solid.fillet").is_empty(), "Fit took F from Fillet");
         // A key chosen while another command's own key thins the profile's list is still the
         // user's: here Fillet's F leaves Fit only End, and Fit's End must outlive a switch.
-        bind(&mut a, "view.fit", "F9", false).unwrap();
+        bind(&mut a, "view.fit", "F7", false).unwrap();
         bind(&mut a, "solid.fillet", "F", false).unwrap();
         bind(&mut a, "view.fit", "End", false).unwrap();
         assert_eq!(a.keymap.custom.get("view.fit").map(Vec::as_slice), Some(&["End".to_string()][..]));
