@@ -507,6 +507,41 @@ pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
     Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
 }
 
+/// How far apart `a` and `b` are and the unit direction from `a` towards `b` it is measured in.
+/// Along the unit direction `dir` when one is given (a horizontal or vertical dimension): the
+/// size of their offset along it, in `dir` or its reverse, whichever faces `b` (`dir` where they
+/// are level along it). Without `dir`: the distance between them, along the line from `a` to
+/// `b` (+x where they coincide).
+pub fn apart_along(a: Vec2, b: Vec2, dir: Option<Vec2>) -> (f64, Vec2) {
+    match dir {
+        Some(d) => {
+            let offset = crate::vec_geom::Vec2Geom::dot(b - a, d);
+            (offset.abs(), if offset < 0.0 { -d } else { d })
+        }
+        None => (
+            crate::vec_geom::Vec2Geom::dist(a, b),
+            line_direction(a, b).unwrap_or(Vec2::X),
+        ),
+    }
+}
+
+/// The first of `points` that lies farthest back along the unit direction `dir`, and the first
+/// that lies farthest forward: the two ends of their reach along it. `None` for no points.
+pub fn extent_along(points: &[Vec2], dir: Vec2) -> Option<(Vec2, Vec2)> {
+    let at = |p: &Vec2| crate::vec_geom::Vec2Geom::dot(*p, dir);
+    let mut ends: Option<(Vec2, Vec2)> = None;
+    for p in points {
+        ends = Some(match ends {
+            None => (*p, *p),
+            Some((back, front)) => (
+                if at(p) < at(&back) { *p } else { back },
+                if at(p) > at(&front) { *p } else { front },
+            ),
+        });
+    }
+    ends
+}
+
 /// The sine of how far past the side, square to the other entity, a click on a circle or arc
 /// must be to count as on its far half: about 15 degrees. A click on the side itself, rounded
 /// either way, stays on the near half.
@@ -633,6 +668,44 @@ mod tests {
             10.0,
             Vec2::new(-1.0, 0.0)
         ));
+    }
+
+    /// (1, 2) and (4, 6) are 5 apart, 3 apart along x and 4 along y; measured back from (4, 6)
+    /// the direction turns to face (1, 2). Level points measure along +x, coinciding points 0.
+    #[test]
+    fn how_far_apart_two_points_are_along_an_axis() {
+        let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(4.0, 6.0));
+        let (d, u) = apart_along(a, b, None);
+        assert!((d - 5.0).abs() < 1e-12 && (u.x - 0.6).abs() < 1e-15 && (u.y - 0.8).abs() < 1e-15);
+        assert_eq!(apart_along(a, b, Some(Vec2::X)), (3.0, Vec2::X));
+        assert_eq!(apart_along(a, b, Some(Vec2::Y)), (4.0, Vec2::Y));
+        assert_eq!(apart_along(b, a, Some(Vec2::X)), (3.0, -Vec2::X));
+        assert_eq!(
+            apart_along(a, Vec2::new(1.0, 9.0), Some(Vec2::X)),
+            (0.0, Vec2::X)
+        );
+        assert_eq!(apart_along(a, a, None), (0.0, Vec2::X));
+    }
+
+    /// Along x, of (3, 0), (-2, 5), (7, 1) and (-2, -4) the first farthest back is (-2, 5) and
+    /// the farthest forward (7, 1); no points have no reach.
+    #[test]
+    fn the_reach_of_points_along_a_direction() {
+        let points = [
+            Vec2::new(3.0, 0.0),
+            Vec2::new(-2.0, 5.0),
+            Vec2::new(7.0, 1.0),
+            Vec2::new(-2.0, -4.0),
+        ];
+        assert_eq!(
+            extent_along(&points, Vec2::X),
+            Some((Vec2::new(-2.0, 5.0), Vec2::new(7.0, 1.0)))
+        );
+        assert_eq!(
+            extent_along(&points, Vec2::Y),
+            Some((Vec2::new(-2.0, -4.0), Vec2::new(-2.0, 5.0)))
+        );
+        assert_eq!(extent_along(&[], Vec2::X), None);
     }
 
     /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a
