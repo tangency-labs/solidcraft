@@ -1268,14 +1268,33 @@ pub fn curve_crosses_quadric(
     Some(near + x)
 }
 
+/// Not in the fork (solidcore #3650): the ends of the chord the line through `p` along the
+/// unit `d` cuts from `circle`, the line taken in the circle's plane (its distance from the
+/// centre measured in that plane): none where it misses the circle or touches it, its chord
+/// at most `tol` long (both ends one point within `tol`).
+fn chord_ends(p: Point3, d: Vec3, circle: &BlendQuadric, tol: f64) -> [Option<Point3>; 2] {
+    let foot = p + d * (circle.point - p).dot(d);
+    let h = across(foot - circle.point, circle.dir).length();
+    let r = circle.radius;
+    // (a NaN is neither less nor greater: none)
+    if h.partial_cmp(&r) != Some(std::cmp::Ordering::Less) {
+        return [None, None];
+    }
+    let half = ((r - h) * (r + h)).sqrt();
+    if (2.0 * half).partial_cmp(&tol) != Some(std::cmp::Ordering::Greater) {
+        return [None, None];
+    }
+    [Some(foot + d * half), Some(foot - d * half)]
+}
+
 /// Not in the fork (solidcore #3650): where the curves `a` and `b` (each a
-/// [`QuadricKind::Line`] or [`QuadricKind::Circle`]) cross, nearest `near`, within `tol`.
-/// Two lines meet as [`lines_meet`] has it; a circle is its plane cut by its cylinder (its
-/// axis, its radius), so the other curve crosses it where that curve crosses the one of the
-/// two it does not run along ([`curve_crosses_quadric`]) and lies on the circle there.
-/// `None` where they do not cross transversally (the sine of their angle there squared
-/// at most `EFF_ZERO_SQRT`, as [`lines_meet`] takes lines parallel): curves that touch
-/// there, or run along each other (the same line or circle), are not one point.
+/// [`QuadricKind::Line`] or [`QuadricKind::Circle`]) cross, nearest `near`, in closed form.
+/// Two lines meet as [`lines_meet`] has it. A line crosses a circle where it crosses the
+/// circle's plane, or, lying in it, at the ends of the chord it cuts ([`chord_ends`]); a
+/// circle crosses a circle at the ends of the chord that the line their planes share (in
+/// one plane, their radical line) cuts from either, on the other. A crossing lies on both
+/// curves within `tol`; `None` where there is none, or the curves touch (a chord at most
+/// `tol` long) or are one circle (no radical line).
 pub fn curves_cross(a: &BlendQuadric, b: &BlendQuadric, near: Point3, tol: f64) -> Option<Point3> {
     use QuadricKind as Q;
     if a.kind == Q::Line && b.kind == Q::Line {
@@ -1285,42 +1304,51 @@ pub fn curves_cross(a: &BlendQuadric, b: &BlendQuadric, near: Point3, tol: f64) 
     if circle.kind != Q::Circle || !matches!(c.kind, Q::Line | Q::Circle) {
         return None;
     }
-    // the reach, as `classify_blend_spine` takes it: an angle of tol / reach moves a point
-    // by tol
-    let mut reach = tol.max(circle.radius);
-    for x in [c, circle] {
-        reach = reach.max(near.distance(x.point));
-    }
-    let ang_tol = tol / reach.max(tol);
-    let plane = BlendQuadric {
-        kind: Q::Plane,
-        point: circle.point,
-        dir: circle.dir,
-        ..BlendQuadric::default()
-    };
-    let cylinder = BlendQuadric {
-        kind: Q::Cylinder,
-        radius: circle.radius,
-        ..plane
-    };
-    // each curve's direction at `p`
-    let tangent = |q: &BlendQuadric, p: Point3| {
-        if q.kind == Q::Line {
-            q.dir
-        } else {
-            q.dir.cross(p - q.point)
+    let n = circle.dir;
+    let mut points = [None; 7];
+    if c.kind == Q::Line {
+        // across the circle's plane: the one point there
+        let dn = c.dir.dot(n);
+        if dn != 0.0 {
+            points[0] = Some(c.point + c.dir * ((circle.point - c.point).dot(n) / dn));
         }
-    };
-    [plane, cylinder].iter().find_map(|q| {
-        curve_crosses_quadric(c, q, near, ang_tol).filter(|&p| {
-            // on both, and not touching there: as `lines_meet` takes lines parallel (near a
-            // touch the implicit form cancels, and its Newton step stops short of it)
-            let (ta, tb) = (tangent(c, p), tangent(circle, p));
-            c.distance(p) <= tol
-                && circle.distance(p) <= tol
-                && ta.cross(tb).length_squared() > EFF_ZERO_SQRT * ta.dot(ta) * tb.dot(tb)
-        })
-    })
+        // in it: the chord's ends
+        [points[1], points[2]] = chord_ends(c.point, c.dir, circle, tol);
+    } else {
+        let (m, w) = (c.dir, c.point - circle.point);
+        // the line the two planes share: x = O + (m - n g) h / (1 - g^2), along n x m
+        let g = n.dot(m);
+        let shared = n.cross(m);
+        let len2 = shared.length_squared();
+        if len2 > 0.0 {
+            // the chord of each circle: the line may touch one where it cuts the other (an
+            // upright circle standing on the first), a crossing all the same
+            let on = circle.point + (m - n * g) * (m.dot(w) / len2);
+            let along = shared * (1.0 / len2.sqrt());
+            [points[1], points[2]] = chord_ends(on, along, circle, tol);
+            [points[5], points[6]] = chord_ends(on, along, c, tol);
+        }
+        // one plane (each centre in the other's, and neither circle leaving the other's plane
+        // by more than tol): the radical line, square to the centres' line at a from O,
+        // a = (D^2 + R^2 - r^2) / 2D
+        let u = across(w, n);
+        let dist = u.length();
+        let one_plane = w.dot(n).abs() <= tol
+            && w.dot(m).abs() <= tol
+            && len2.sqrt() * circle.radius.max(c.radius) <= tol;
+        if one_plane && dist > 0.0 {
+            let unit = u * (1.0 / dist);
+            let a = 0.5 * (dist * dist + (circle.radius - c.radius) * (circle.radius + c.radius))
+                / dist;
+            [points[3], points[4]] =
+                chord_ends(circle.point + unit * a, n.cross(unit), circle, tol);
+        }
+    }
+    points
+        .into_iter()
+        .flatten()
+        .filter(|&p| c.distance(p) <= tol && circle.distance(p) <= tol)
+        .min_by(|x, y| x.distance(near).total_cmp(&y.distance(near)))
 }
 
 /// Not in the fork (solidcore #2403): a constant round one of

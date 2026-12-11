@@ -1610,9 +1610,12 @@ fn faces_on_ball(k: &Kernel, b: &Brep, c: Point3, r: f64, tol: f64) -> (Vec<Face
 /// where that axis crosses that circle, `C = (-5, sqrt(119), 2)`: the ball the plate, the
 /// rib's side and the boss touch. So the round along the crease is a piece of that ball, and
 /// the part ends on the shape the five edges rounded together give: one face on the ball, G1
-/// to its neighbours, and the same volume.
+/// to its neighbours, and the same volume. The rib's other side (x = 3, the ticket's edge 3)
+/// is the mirror image and ends the same way.
 #[test]
 fn a_rib_side_rounded_after_both_feet_ends_on_the_ball_of_the_foot_rounds() {
+    use solidcore::blend::definition_check::{bare_blend_faces, BlendFaceLog};
+
     let part = |k: &mut Kernel| -> Brep {
         let plate = create_box(k, Point3::new(-40.0, -40.0, -10.0), 80.0, 80.0, 10.0).unwrap();
         let boss = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 10.0, 20.0).unwrap();
@@ -1620,54 +1623,87 @@ fn a_rib_side_rounded_after_both_feet_ends_on_the_ball_of_the_foot_rounds() {
         let b = boolean_union(k, plate, boss).unwrap();
         boolean_union(k, b, rib).unwrap()
     };
-    let rib_side = [-3.0, 91.0f64.sqrt(), 5.0];
-    // a point of the crease between the rib foot's cylinder (about x = -5, z = 2) and the
-    // boss foot's torus (rho = 12, z = 2), 45 degrees round the cylinder
-    let h = 2.0f64.sqrt();
-    let (x, rho) = (-5.0 + h, 12.0 - h);
-    let crease = [x, (rho * rho - x * x).sqrt(), 2.0 - h];
+    // both sides of the rib: x = -3 (the side as the ticket's edge 0 is) and its mirror x = 3
+    for side in [-1.0f64, 1.0] {
+        let rib_side = [3.0 * side, 91.0f64.sqrt(), 5.0];
+        // a point of the crease between the rib foot's cylinder (about x = 5 side, z = 2) and
+        // the boss foot's torus (rho = 12, z = 2), 45 degrees round the cylinder
+        let h = 2.0f64.sqrt();
+        let (x, rho) = (side * (5.0 - h), 12.0 - h);
+        let crease = [x, (rho * rho - x * x).sqrt(), 2.0 - h];
 
-    let mut k_all = kernel();
-    let mut b_all = part(&mut k_all);
-    let mut all = concave_edges_on_z_plane(&k_all, &mut b_all, 0.0);
-    all.push(pick(&k_all, &b_all, rib_side));
-    round_radius(&mut k_all, &mut b_all, &all, RAD).unwrap();
-    let v_all = volume(&k_all, &mut b_all);
+        let mut k_all = kernel();
+        let mut b_all = part(&mut k_all);
+        let mut all = concave_edges_on_z_plane(&k_all, &mut b_all, 0.0);
+        all.push(pick(&k_all, &b_all, rib_side));
+        round_radius(&mut k_all, &mut b_all, &all, RAD).unwrap();
+        let v_all = volume(&k_all, &mut b_all);
 
-    let mut k = kernel();
-    let mut b = part(&mut k);
-    let feet = concave_edges_on_z_plane(&k, &mut b, 0.0);
-    round_radius(&mut k, &mut b, &feet, RAD).unwrap();
-    let chain = [pick(&k, &b, rib_side), pick(&k, &b, crease)];
-    round_radius(&mut k, &mut b, &chain, RAD)
-        .unwrap_or_else(|e| panic!("the rib side's chain over the feet failed: {e:?}"));
+        let mut k = kernel();
+        let mut b = part(&mut k);
+        let feet = concave_edges_on_z_plane(&k, &mut b, 0.0);
+        round_radius(&mut k, &mut b, &feet, RAD).unwrap();
+        let chain = [pick(&k, &b, rib_side), pick(&k, &b, crease)];
+        k.blend_face_log = Some(BlendFaceLog::default());
+        round_radius(&mut k, &mut b, &chain, RAD).unwrap_or_else(|e| {
+            panic!("side {side}: the rib side's chain over the feet failed: {e:?}")
+        });
+        // every face the chain made carries its definition
+        let made = k.blend_face_log.as_ref().unwrap().last();
+        assert!(
+            !made.is_empty(),
+            "side {side}: the chain made no blend faces"
+        );
+        let bare = bare_blend_faces(&b, made).unwrap();
+        assert!(bare.is_empty(), "side {side}: bare blend faces {bare:?}");
 
-    assert!(is_manifold_solid(&b).unwrap(), "not a manifold solid");
-    let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
-        .unwrap()
-        .lines();
-    assert!(lines.is_empty(), "{lines:?}");
-    let v = volume(&k, &mut b);
-    let c = Point3::new(-5.0, 119.0f64.sqrt(), 2.0);
-    let (on, g1) = faces_on_ball(&k, &b, c, RAD, 1e-9);
-    let (on_all, _) = faces_on_ball(&k_all, &b_all, c, RAD, 1e-9);
-    let (faces, faces_all) = (
-        get_faces(&b).unwrap().len(),
-        get_faces(&b_all).unwrap().len(),
-    );
-    eprintln!(
-        "rib side after the feet: volume {v:.9}, together {v_all:.9}; {faces} faces, together \
-         {faces_all}; {} faces on the ball (together {}), G1 {g1:.3e}",
-        on.len(),
-        on_all.len()
-    );
-    assert_eq!(on.len(), 1, "one face on the ball about {c:?}");
-    assert_eq!(
-        on_all.len(),
-        1,
-        "together: one face on the ball about {c:?}"
-    );
-    assert_eq!(faces, faces_all);
-    assert!(g1 <= 1e-9, "{g1}");
-    assert!((v - v_all).abs() <= 1e-9 * v_all, "{v} {v_all}");
+        assert!(
+            is_manifold_solid(&b).unwrap(),
+            "side {side}: not a manifold solid"
+        );
+        let lines = check_brep(&mut k, &mut b, CheckLevel::Level2)
+            .unwrap()
+            .lines();
+        assert!(lines.is_empty(), "side {side}: {lines:?}");
+        let v = volume(&k, &mut b);
+        let c = Point3::new(5.0 * side, 119.0f64.sqrt(), 2.0);
+        let (on, g1) = faces_on_ball(&k, &b, c, RAD, 1e-9);
+        let (on_all, _) = faces_on_ball(&k_all, &b_all, c, RAD, 1e-9);
+        // faces, edges, vertices, loops and shells: as the five edges rounded together; the
+        // manifold solid has no hole through it (Euler-Poincare: V - E + 2F - L = 2)
+        let counts = |b: &Brep| {
+            [
+                get_faces(b).unwrap().len(),
+                get_edges(b).unwrap().len(),
+                b.vertices().len(),
+                b.loops().len(),
+                b.shells().len(),
+            ]
+        };
+        let ([faces, edges, verts, loops, shells], all) = (counts(&b), counts(&b_all));
+        eprintln!(
+            "side {side}: volume {v:.9}, together {v_all:.9}; faces, edges, vertices, loops, \
+             shells {:?}, together {all:?}; {} faces on the ball (together {}), G1 {g1:.3e}",
+            [faces, edges, verts, loops, shells],
+            on.len(),
+            on_all.len()
+        );
+        assert_eq!([faces, edges, verts, loops, shells], all, "side {side}");
+        assert_eq!(
+            verts + 2 * faces,
+            edges + loops + 2,
+            "side {side}: V - E + 2F - L"
+        );
+        assert_eq!(on.len(), 1, "side {side}: one face on the ball about {c:?}");
+        assert_eq!(
+            on_all.len(),
+            1,
+            "side {side}: together, one face on the ball"
+        );
+        assert!(g1 <= 1e-9, "side {side}: {g1}");
+        assert!(
+            (v - v_all).abs() <= 1e-9 * v_all,
+            "side {side}: {v} {v_all}"
+        );
+    }
 }

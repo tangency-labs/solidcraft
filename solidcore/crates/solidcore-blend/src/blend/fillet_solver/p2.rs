@@ -90,8 +90,9 @@
 //! - **Two rounds of the ball's radius (solidcore #3650, not in the fork).** Where both
 //!   faces' offsets collapsed and one is a torus's centre circle,
 //!   [`FilletSolver::calc_sphere_fillet_geom`] takes the torus as the fork takes a
-//!   cylinder: the ball's centre where the circle crosses the other's axis or circle, its
-//!   contact the tube's circle square to the centre circle there.
+//!   cylinder: the ball's centre where the circle crosses the other's axis or circle at the
+//!   class's point, its contact the tube's circle square to the centre circle there. The
+//!   try-chain (no class) and two cylinders are read as the fork reads them.
 //! - **Planar rail crossings.** Constant offsets of analytic planes give an affine
 //!   rail/rail system on their exact continuations. It is solved without patch-domain
 //!   bounds: a corner's rails can meet farther past a short edge than half its span.
@@ -2188,8 +2189,9 @@ impl FilletSolver {
         pseudo: &mut FilletBrep,
         tsects: &[TsectPnt],
         fillet_geom: Option<FilletGeomId>,
+        class_point: Option<Point3>,
     ) -> Result<()> {
-        let parts = Self::sphere_fillet_geom_parts(ops, k, b, tsects)?;
+        let parts = Self::sphere_fillet_geom_parts(ops, k, b, tsects, class_point)?;
         store_parts(ops.solver(), pseudo, fillet_geom, parts)
     }
 
@@ -2198,21 +2200,24 @@ impl FilletSolver {
     /// cylinders as wide as the round, whose axes meet at `P`), each cylinder's offset
     /// by the radius is its axis, so every ball touching both is centred at `P` and
     /// touches each cylinder along the circle about `P` square to its axis. Not the fork
-    /// (solidcore #3650): a torus whose tube is as wide as the round is offset onto its
-    /// tube's centre circle, and the ball about `P` on it touches it along its tube's
-    /// circle through `P`, square to that centre circle there; `P` is then where the
-    /// centre circle crosses the other face's axis or circle
-    /// ([`curves_cross`](crate::blend::fillet_exact::class::curves_cross)). The patch is
+    /// (solidcore #3650): with the class's point `class_point`
+    /// ([`crate::blend::fillet_exact::classify_ball_on_collapsed_offset`], which reads both
+    /// offsets collapsed), a face whose quadric is a torus with the round's radius as its
+    /// tube is offset onto its tube's centre circle, and the ball about `P` on it touches it
+    /// along its tube's circle through `P`, square to that centre circle there; `P` is then
+    /// the crossing of that circle with the other face's axis or centre circle
+    /// ([`curves_cross`](crate::blend::fillet_exact::class::curves_cross)) at the class's
+    /// point. The other face may then be a cylinder read as its quadric too. The patch is
     /// the arc of the first contact circle from the edge's start to its end, turned about
     /// the line through `P` square to both axes onto the second circle (v from rail 0 to
     /// rail 1), and its v-min and v-max iso curves are the rails.
     ///
     /// # Errors
     ///
-    /// `SM_ERR` when the generator is not circular, a base surface is not a cylinder (or a
-    /// torus), the radius is tiny, changes or differs from a cylinder's (a torus's tube's),
-    /// the points' centres are not one point on both axes (or circles), the axes are
-    /// parallel (the curves do not cross transversally), the edge ends lie on an axis or
+    /// `SM_ERR` when the generator is not circular, a base surface is not a cylinder (nor,
+    /// with `class_point`, such a torus), the radius is tiny, changes or differs from a
+    /// cylinder's (a tube's), the axes do not meet or are parallel (the circle does not
+    /// cross the other's axis or circle at `class_point`), the edge ends lie on an axis or
     /// the turn between the contact circles is not within (0, pi); those of
     /// `SetupOffsetValues`, the evaluations and the constructors.
     pub fn sphere_fillet_geom_parts(
@@ -2220,6 +2225,7 @@ impl FilletSolver {
         k: &Kernel,
         b: &Brep,
         tsects: &[TsectPnt],
+        class_point: Option<Point3>,
     ) -> Result<FilletGeomParts> {
         use crate::surface::surface::SurfaceKind;
 
@@ -2233,13 +2239,15 @@ impl FilletSolver {
             return Err(not_sphere());
         }
 
-        // both base surfaces cylinders: (origin, z axis, radius); (solidcore #3650) or
-        // surfaces whose quadric is a cylinder or a torus (centre, axis, the tube's radius;
-        // and its centre circle)
+        // both base surfaces cylinders: (origin, z axis, radius); (solidcore #3650) with the
+        // class's point, faces read as their quadrics as the class read them (a round's face
+        // may be a B-spline): a torus (centre, axis, the tube's radius; and its centre
+        // circle), and beside one a cylinder
         let tol = s.approx_tol_3d;
         let (t_first, t_last) = first_last(tsects)?;
         let mut cylinders = [(Point3::ZERO, Vec3::ZERO, 0.0); 2];
         let mut circles = [None; 2];
+        let mut read = false;
         for (rail, (slot, circle)) in cylinders.iter_mut().zip(circles.iter_mut()).enumerate() {
             let offset = s
                 .surface(rail)?
@@ -2250,8 +2258,8 @@ impl FilletSolver {
                     let frame = cone.canonical().origin;
                     *slot = (frame.origin(), frame.z_axis(), cone.bot_radius());
                 }
-                // a round's face (a B-spline) read as its quadric, as the class read it
-                _ => {
+                _ if class_point.is_some() => {
+                    read = true;
                     let q = BlendQuadric::from_surface(
                         k,
                         base,
@@ -2270,7 +2278,12 @@ impl FilletSolver {
                         _ => return Err(not_sphere()),
                     }
                 }
+                _ => return Err(not_sphere()),
             }
+        }
+        // two cylinders as the fork reads them, or a torus
+        if read && circles.iter().all(Option::is_none) {
+            return Err(not_sphere());
         }
 
         // constant radius, as wide as both cylinders (or tubes)
@@ -2305,18 +2318,23 @@ impl FilletSolver {
         let center = if circles.iter().all(Option::is_none) {
             axes_meet(cylinders[0].0, axes[0], cylinders[1].0, axes[1], tol)
         } else {
-            // (solidcore #3650) a torus's centre circle crossing the other's axis or circle,
-            // nearest the edge (its points lie on the ball), and each circle's tangent there
-            // the axis its contact circle is square to
-            let spines = [0, 1].map(|i| {
-                circles[i].unwrap_or(BlendQuadric {
-                    kind: QuadricKind::Line,
-                    point: cylinders[i].0,
-                    dir: axes[i],
-                    ..BlendQuadric::default()
-                })
+            // (solidcore #3650) a torus's centre circle crossing the other's axis or circle
+            // at the class's point, and each circle's tangent there the axis its contact
+            // circle is square to
+            let line = |(point, _, _): (Point3, Vec3, f64), dir: Vec3| BlendQuadric {
+                kind: QuadricKind::Line,
+                point,
+                dir,
+                ..BlendQuadric::default()
+            };
+            let ([c0, c1], [y0, y1], [a0, a1]) = (circles, cylinders, axes);
+            let spines = [
+                c0.unwrap_or_else(|| line(y0, a0)),
+                c1.unwrap_or_else(|| line(y1, a1)),
+            ];
+            let center = class_point.and_then(|at| {
+                curves_cross(&spines[0], &spines[1], at, tol).filter(|c| c.distance(at) <= tol)
             });
-            let center = curves_cross(&spines[0], &spines[1], ends[0], tol);
             if let Some(c) = center {
                 for (axis, circle) in axes.iter_mut().zip(&circles) {
                     if let Some(q) = circle {

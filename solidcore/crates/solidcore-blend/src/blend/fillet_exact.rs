@@ -2317,7 +2317,15 @@ fn exact_fillet_geom_of_class(
             if recalc {
                 return Ok(false);
             }
-            FilletSolver::calc_sphere_fillet_geom(ops, k, b, pseudo, tsects, fillet_geom)?;
+            FilletSolver::calc_sphere_fillet_geom(
+                ops,
+                k,
+                b,
+                pseudo,
+                tsects,
+                fillet_geom,
+                Some(blend.point),
+            )?;
             Ok(true)
         }
         // tangency-labs/smlib@0061c41 (conic) and 1b5f1e7 (conic pair): the exact
@@ -3178,6 +3186,115 @@ mod tests {
             c_cyl.distance(Point3::new(-16.08, y_c, 9.0)) < 1e-11,
             "{c_cyl:?}"
         );
+    }
+
+    #[test]
+    fn curves_cross_in_closed_form() {
+        let tol = 1e-7;
+        let (x, y, z) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let line = |point: Point3, dir: Vec3| BlendQuadric {
+            kind: QuadricKind::Line,
+            point,
+            dir,
+            ..BlendQuadric::default()
+        };
+        let circle = |point: Point3, dir: Vec3, radius: f64| BlendQuadric {
+            kind: QuadricKind::Circle,
+            point,
+            dir,
+            radius,
+            ..BlendQuadric::default()
+        };
+        let close = |p: Option<Point3>, q: Point3, within: f64| {
+            let p = p.unwrap_or_else(|| panic!("no crossing, expected {q:?}"));
+            assert!(p.distance(q) <= within, "{p:?} vs {q:?}");
+        };
+
+        // a line in the circle's plane: both ends of its chord, the one nearest `near`, either
+        // way round; and far from the origin, the same points moved
+        let ring = circle(Point3::new(0.0, 0.0, 2.0), z, 12.0);
+        let axis = line(Point3::new(-5.0, 0.0, 2.0), y);
+        let r119 = 119.0f64.sqrt();
+        let hi = Point3::new(-5.0, r119, 2.0);
+        let lo = Point3::new(-5.0, -r119, 2.0);
+        close(
+            curves_cross(&axis, &ring, Point3::new(-4.0, 11.0, 3.0), tol),
+            hi,
+            1e-14,
+        );
+        close(
+            curves_cross(&ring, &axis, Point3::new(-4.0, -11.0, 3.0), tol),
+            lo,
+            1e-14,
+        );
+        let far = Vec3::new(1e6, -1e6, 1e6);
+        let moved = |mut q: BlendQuadric| {
+            q.point += far;
+            q
+        };
+        close(
+            curves_cross(&moved(axis), &moved(ring), hi + far, tol),
+            hi + far,
+            1e-8,
+        );
+        // a line across the circle's plane, through the circle and beside it
+        let upright = line(Point3::new(12.0, 0.0, -7.0), z);
+        close(
+            curves_cross(&upright, &ring, Point3::ZERO, tol),
+            Point3::new(12.0, 0.0, 2.0),
+            1e-14,
+        );
+        assert!(curves_cross(
+            &line(Point3::new(12.5, 0.0, 0.0), z),
+            &ring,
+            Point3::ZERO,
+            tol
+        )
+        .is_none());
+
+        // a line just inside the circle crosses it twice about 2 sqrt(24e-7) apart; one
+        // touching it (its chord within tol) or missing it does not
+        let xin = 12.0 - 1e-7;
+        let inside = line(Point3::new(xin, 0.0, 2.0), y);
+        let half = ((12.0 - xin) * (12.0 + xin)).sqrt();
+        close(
+            curves_cross(&inside, &ring, Point3::new(12.0, 1.0, 2.0), tol),
+            Point3::new(xin, half, 2.0),
+            1e-15,
+        );
+        for at in [12.0, 12.0 - 1e-16, 12.0 + 1e-9] {
+            let touching = line(Point3::new(at, 0.0, 2.0), y);
+            assert!(curves_cross(&touching, &ring, Point3::new(12.0, 0.0, 2.0), tol).is_none());
+        }
+
+        // two circles in planes square to each other, crossing once at (0, 1, 0) (the start
+        // a Newton step from (1, 0, 0) on the plane x = 0 would stand still at)
+        let unit = circle(Point3::ZERO, z, 1.0);
+        let across_it = circle(Point3::new(0.0, 0.5, 0.0), x, 0.5);
+        close(
+            curves_cross(&unit, &across_it, x, tol),
+            Point3::new(0.0, 1.0, 0.0),
+            1e-15,
+        );
+        // two circles in one plane: the ends of their common chord; touching, the same
+        // circle, or a circle of no radius: none
+        let beside = circle(x, z, 1.0);
+        let h = 0.75f64.sqrt();
+        close(
+            curves_cross(&unit, &beside, Point3::new(0.5, 1.0, 0.0), tol),
+            Point3::new(0.5, h, 0.0),
+            1e-15,
+        );
+        assert!(curves_cross(&unit, &circle(x * 2.0, z, 1.0), x, tol).is_none());
+        assert!(curves_cross(&unit, &unit, x, tol).is_none());
+        assert!(curves_cross(&axis, &circle(hi, z, 0.0), hi, tol).is_none());
+        // a NaN in either curve: none
+        assert!(curves_cross(&axis, &circle(hi, z, f64::NAN), hi, tol).is_none());
+        assert!(curves_cross(&line(Point3::new(f64::NAN, 0.0, 2.0), y), &ring, hi, tol).is_none());
     }
 
     #[test]
