@@ -1,0 +1,1 @@
+make: anchor planar extrusions at the endpoint nearer the input plane to preserve thin offsets beside distant caps

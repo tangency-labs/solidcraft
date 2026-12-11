@@ -18,7 +18,8 @@ use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
-    coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT, ZONE_TOL_3D,
+    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT,
+    ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -143,13 +144,66 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
+/// Distinct parallel analytic supports introduce a feature even when neither
+/// operand has a short edge (a plane just inside a block is the simplest case).
+/// Use a lower bound on their separation, excluding supports already coincident
+/// at their declared tolerances. Resolving rounding alone would turn tolerated
+/// offsets at a curved seam into artificial sliver features.
+fn distinct_parallel_planes(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    for fa in a.faces().ids() {
+        k.check_cancelled("boolean::operand_tolerances::distinct_parallel_planes")?;
+        let Some(SurfaceKind::Plane(pa)) = a.face(fa)?.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let ap = pa.position();
+        let n = ap.z_axis();
+        let len = n.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        for fb in b.faces().ids() {
+            let Some(SurfaceKind::Plane(pb)) = b.face(fb)?.surface.as_ref().map(Surface::kind)
+            else {
+                continue;
+            };
+            let bp = pb.position();
+            // Only exactly parallel stored normals: near-parallel planes can
+            // intersect, so their origin offset is not a separation bound.
+            if n.cross(bp.z_axis()).length() != 0.0 {
+                continue;
+            }
+            let delta = bp.origin() - ap.origin();
+            let gap = delta.dot(n).abs() / len;
+            // Three subtractions, three products, two additions and division;
+            // gamma(12) also covers normal length and the final subtraction.
+            let round = gamma(12) * (ap.origin().length() + bp.origin().length()) + UNDERFLOW_ROOT;
+            let separation = gap - round;
+            // An offset inside either face's declared coincidence reach is
+            // already one place, not a feature to resolve more finely. In
+            // particular, tightening to a fraction of such an offset would
+            // invalidate the absorbed vertex balls used at curved seams.
+            let size = ap.origin().length().max(bp.origin().length());
+            let coincidence =
+                coincidence_reach_3d(k, a.face(fa)?.tolerance, b.face(fb)?.tolerance, size);
+            if separation > coincidence {
+                smallest = smallest.min(separation);
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 /// Both operands must represent their own geometry at the finer resolution. Each
 /// keeps any larger tolerance its actual edge and vertex gaps require.
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let need = zone_tolerance(FEATURE_MARGIN * first.min(second));
+    let planes = distinct_parallel_planes(k, a, b)?;
+    // The existing feature margin makes the intersection band <= gap/4
+    // (zone <= gap/8), leaving disjoint bands on the two distinct supports.
+    let need = zone_tolerance(FEATURE_MARGIN * first.min(second).min(planes));
     if need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
         tightened(k, a, need)?;
         tightened(k, b, need)?;
@@ -527,6 +581,37 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Parallel supports inside the native coincidence reach must not shrink
+    /// an operand's tolerance. A gap past that reach still resolves a thin cut.
+    #[test]
+    fn parallel_support_features_respect_native_coincidence() {
+        let mut k = Kernel::default();
+        for gap in [-1.5e-9, -5e-10, 0.0, 5e-10, 1.5e-9, 5e-9, 2e-5] {
+            let mut a =
+                crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 0.6, 0.4, 0.25)
+                    .unwrap();
+            let mut b = crate::primitive::api_primitives::create_box(
+                &mut k,
+                Point3::new(0.0, gap, 0.0),
+                0.6,
+                0.4,
+                0.25,
+            )
+            .unwrap();
+            let separation = distinct_parallel_planes(&k, &a, &b).unwrap();
+            if gap == 2e-5 {
+                assert!((separation - gap).abs() < gamma(64));
+            } else {
+                // Remaining distinct support pairs are separated by at least
+                // the box height, not the tolerated displacement of its sides.
+                assert!(separation > 0.2);
+                let before = (a.tolerance(), b.tolerance());
+                matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+                assert_eq!((a.tolerance(), b.tolerance()), before);
+            }
+        }
+    }
 
     /// Only the displaced diagonal corner has two distinct interior feet within
     /// the wide search band. A point on a single edge or its end keeps that contact.
