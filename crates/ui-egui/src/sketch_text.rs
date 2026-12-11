@@ -1667,6 +1667,8 @@ mod tests {
         let (ring_at, i_at) = (profiles[ring].centroid, profiles[i].centroid);
         h.app.run("sketch.text", json!({"text":"IO","at":[60,0],"height":10})).unwrap();
         h.app.session.selection.clear();
+        // Far enough out for both texts to be in view.
+        h.app.cam.distance = 200.0;
         h.frames(3);
         let state = h.app.session.world_state().unwrap();
         let profiles = &state.sketch(sid).unwrap().profiles;
