@@ -872,13 +872,14 @@ impl RingFilletRemoval {
 
     /// `RemoveFace`: collects the ring's topology, intersects the tangent surfaces,
     /// finds the side edges' extensions, then edits the B-rep. A failed chamfer
-    /// removal leaves the input B-rep and its observers untouched.
+    /// removal restores the input topology and geometry and discards edit notifications.
     ///
     /// # Errors
     ///
     /// `SM_ERR` for a face that is not a removable ring fillet or when the sharp edge
     /// cannot be found exactly ([`RingFilletRemoval::not_exact`] then tells); those of
-    /// the intersections and the edits.
+    /// the intersections and the edits. For chamfers, also the snapshot errors
+    /// of [`Brep::snapshot`].
     pub fn remove_face(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         let chamfer = self.kind == RingRails::Chamfer;
         let mut edit = |k: &mut Kernel, b: &mut Brep| {
@@ -886,6 +887,7 @@ impl RingFilletRemoval {
             self.do_removal(k, b)
         };
         if chamfer {
+            k.check_cancelled(OP)?;
             // Collecting the topology can make UV trims before we know whether the
             // supports need opening. Include those writes in the transaction.
             commit_ring_removal(k, b, edit)
@@ -2107,6 +2109,31 @@ mod tests {
         assert!(trimmed_uses(&b).is_empty());
     }
 
+    #[test]
+    fn a_refused_direct_ring_chamfer_does_not_add_planning_trims() {
+        let (mut k, mut b, wall) = trimless_cylinder();
+        let faces = b.face_list().to_vec();
+        let edges = b.edge_list().to_vec();
+        let vertices = b.vertex_list().to_vec();
+        let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+        let mut removal = RingFilletRemoval::new(wall, 1e-6).for_rails(RingRails::Chamfer);
+        let refusal = removal.remove_face(&mut k, &mut b).unwrap_err();
+        assert_eq!(
+            refusal.blend_failure(),
+            Some(&BlendFailure::RemovalRefused(
+                R::ChamferNeighboursNotCoaxial
+            ))
+        );
+        assert_eq!(b.face_list(), faces);
+        assert_eq!(b.edge_list(), edges);
+        assert_eq!(b.vertex_list(), vertices);
+        assert_eq!(
+            crate::topology::brep::p1::shells(&mut k, &b, None).unwrap(),
+            shells
+        );
+        assert!(trimmed_uses(&b).is_empty());
+    }
+
     /// As `nurb_fillet.smb` face 7: closed rails, not tangent, no ring chamfer. It gets the
     /// four-sided removal's refusal and UV trim curves, none made by the ring test.
     #[test]
@@ -2269,10 +2296,29 @@ mod tests {
 
     #[test]
     fn a_direct_ring_chamfer_removal_only_publishes_committed_edits() {
+        use crate::geom::context::NotifyCallback;
+        use crate::geom::object::ObjectRef;
         use crate::kernel::CancelToken;
         use crate::topology::brep::p3::{notify_serial, topology_ref};
         use crate::topology::topology::TrackTopologyChanges;
         use crate::topology::BrepId;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Debug)]
+        struct Observer(Arc<Mutex<Vec<NotifyOperation>>>);
+        impl NotifyCallback for Observer {
+            fn execute(
+                &mut self,
+                operation: NotifyOperation,
+                _caller: ObjectRef,
+                _first: Option<ObjectRef>,
+                _second: Option<ObjectRef>,
+                _third: Option<ObjectRef>,
+            ) -> Result<()> {
+                self.0.lock().unwrap().push(operation);
+                Ok(())
+            }
+        }
 
         // Cancel at the last poll of the same removal, after it has started editing.
         // Count on a successful run so the test needs no fixed number of solver steps.
@@ -2292,6 +2338,9 @@ mod tests {
                 true,
                 Some(&mut k.context),
             );
+            let events = Arc::new(Mutex::new(Vec::new()));
+            k.context
+                .set_user_notify_callback(Some(Box::new(Observer(events.clone()))));
             let token = CancelToken::after_polls(budget);
             k.set_cancel_token(token.clone());
 
@@ -2308,15 +2357,20 @@ mod tests {
                     ),
                     (3, 3, 2)
                 );
-                assert_eq!(
-                    crate::topology::brep::p1::shells(&mut k, &b, None)
-                        .unwrap()
-                        .len(),
-                    2
-                );
+                let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+                assert_eq!(shells.len(), 2);
+                for id in shells {
+                    assert!(b.shell(id).unwrap().is_closed(&b, id).unwrap());
+                }
+                let sharp = removal.sharp_edge().unwrap();
+                let vertex = edge::start_vertex(&b, sharp).unwrap().unwrap();
+                let point = vertex::point(&b, vertex).unwrap();
+                assert!((Vec3::new(point.x, point.y, 0.0).length() - 20.0).abs() <= tol);
+                assert!((point.z - 15.0).abs() <= tol);
                 assert!(tracker
                     .rm_list()
                     .contains(&topology_ref(serial, EntityRef::Face(chamfer)).key));
+                assert!(events.lock().unwrap().contains(&NotifyOperation::PreEdit));
                 budget = token.polls().unwrap();
             } else {
                 assert!(
@@ -2332,6 +2386,7 @@ mod tests {
                 );
                 assert_eq!(trimmed_uses(&b), trims);
                 assert!(tracker.lists().notify_events.is_empty());
+                assert!(events.lock().unwrap().is_empty());
             }
         }
     }
