@@ -910,7 +910,7 @@ fn beside_basis(parent: &Plane, side: &str, projection: Projection) -> Plane {
         "above_left" => Beside::Diagonal(Diagonal::AboveLeft),
         "below_right" => Beside::Diagonal(Diagonal::BelowRight),
         "below_left" => Beside::Diagonal(Diagonal::BelowLeft),
-        _ => unreachable!("{side}"),
+        _ => panic!("unknown side {side}"),
     };
     beside.basis(parent, projection, Axonometry::Isometric).unwrap_or_else(|error| panic!("{side}: {error}"))
 }
