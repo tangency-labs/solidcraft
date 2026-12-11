@@ -307,7 +307,7 @@ mod wall_tests {
     use solidcraft_kernel::api::record::cell_grid_wall::WallSector;
 
     /// The direction a sector master's revolve turns in, as the kernel places the sectors
-    /// (`solidcore_ops::cylinder_wall::REVOLVE_SIGN`).
+    /// (solidcore's `surface::wall_sectors::REVOLVE_SIGN`).
     const REVOLVE_SIGN: f64 = 1.0;
 
     /// The grid on the wall, as the route plans it.

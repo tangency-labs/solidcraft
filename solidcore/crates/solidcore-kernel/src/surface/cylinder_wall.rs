@@ -108,6 +108,7 @@ pub fn angle_about(
 /// direction `axis`): x the arc length from `radial` towards `tangent`, in `[0, 2 pi radius)`
 /// ([`angle_about`]), y the height along the axis ([`height_along`]). `None` for a point within
 /// `tol` of the axis, which has no angle.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guard
 #[must_use]
 pub fn unroll(
     p: [f64; 3],
@@ -172,6 +173,7 @@ pub fn closing_steps(
 /// # Errors
 /// What is wrong with the frame, in words: `axis` and `radial` not unit and square to each other
 /// (to 1e-6), or `tangent` not square to both.
+#[allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing guard
 pub fn frame_sign(
     axis: [f64; 3],
     radial: [f64; 3],

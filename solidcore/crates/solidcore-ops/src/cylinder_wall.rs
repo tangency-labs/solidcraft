@@ -137,83 +137,32 @@ pub fn wall_of_face(
     }
 }
 
-/// The direction a sector master's revolve turns in: `1.0` when a positive sweep turns the
-/// section plane's x axis towards `plane_y x plane_x` (right-handed about `plane_y`). Every
-/// sector's placement follows this one constant.
-pub const REVOLVE_SIGN: f64 = 1.0;
-
-/// The farthest a wall's numbers and a point may lie from the origin (mm).
-const MAX_COORD: f64 = 1e9;
-
-/// A length for a message: at most three decimals, trailing zeros dropped.
-fn mm(v: f64) -> String {
-    let s = format!("{v:.3}");
-    if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s
+/// The record's wall as the kernel's.
+fn kernel_wall(w: &CylinderWall) -> solidcore::query::cylinder_wall::CylinderWall {
+    solidcore::query::cylinder_wall::CylinderWall {
+        axis_point: w.axis_point,
+        axis: w.axis,
+        x_dir: w.x_dir,
+        tangent: w.tangent,
+        radius: w.radius,
+        convex: w.convex,
+        z_lo: w.z_lo,
+        z_hi: w.z_hi,
+        facing_radius: w.facing_radius,
+        open_lo: w.open_lo,
+        open_hi: w.open_hi,
+        tol: w.tol,
     }
-}
-
-/// Checks a wall read from outside, returning the sign of its tangent: `1.0` when x grows
-/// right-handed about the axis, `-1.0` when it grows the other way
-/// ([`solidcore::surface::cylinder_wall::frame_sign`]).
-fn check_wall(wall: &CylinderWall) -> Result<f64, String> {
-    let bad = |what: &str| format!("the wall: {what}");
-    let vectors = [wall.axis_point, wall.axis, wall.x_dir, wall.tangent];
-    if !vectors
-        .iter()
-        .flatten()
-        .all(|v| v.is_finite() && v.abs() <= MAX_COORD)
-    {
-        return Err(bad("a point or direction is not finite"));
-    }
-    if !(wall.tol.is_finite() && wall.tol > 0.0 && wall.tol < 1.0) {
-        return Err(bad("the tolerance must be a small positive length"));
-    }
-    if !(wall.radius.is_finite() && wall.radius > 0.0 && wall.radius <= MAX_COORD) {
-        return Err(bad(
-            "the radius must be a positive length up to a billion mm",
-        ));
-    }
-    if !(wall.z_lo.is_finite()
-        && wall.z_hi.is_finite()
-        && wall.z_lo.abs() <= MAX_COORD
-        && wall.z_hi.abs() <= MAX_COORD
-        && wall.z_hi - wall.z_lo > wall.tol)
-    {
-        return Err(bad("its ends must be finite, the upper above the lower"));
-    }
-    if let Some(f) = wall.facing_radius {
-        if !(f.is_finite() && f > 0.0 && f <= MAX_COORD) {
-            return Err(bad("the facing radius must be a positive length"));
-        }
-    }
-    solidcore::surface::cylinder_wall::frame_sign(wall.axis, wall.x_dir, wall.tangent)
-        .map_err(|what| bad(what))
 }
 
 /// The point `p` on the unrolled `wall`: x the arc length from `x_dir` along `tangent`, in
 /// `[0, 2 pi r)`, y the distance along the axis from `axis_point`
-/// ([`solidcore::surface::cylinder_wall::unroll`]).
+/// ([`solidcore::surface::wall_sectors::unroll_point`]).
 ///
 /// # Errors
 /// In words: the wall is refused, `p` is not finite, or `p` lies on the axis.
 pub fn unroll_point(wall: &CylinderWall, p: [f64; 3]) -> Result<[f64; 2], String> {
-    check_wall(wall)?;
-    if !p.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) {
-        return Err("the point must be finite and within a billion mm of the origin".into());
-    }
-    solidcore::surface::cylinder_wall::unroll(
-        p,
-        wall.axis_point,
-        wall.axis,
-        wall.x_dir,
-        wall.tangent,
-        wall.radius,
-        wall.tol,
-    )
-    .ok_or_else(|| "the point is on the wall's axis".to_string())
+    solidcore::surface::wall_sectors::unroll_point(&kernel_wall(wall), p)
 }
 
 /// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
@@ -227,70 +176,14 @@ pub fn closing_steps(
     v2: [f64; 2],
     circumference: f64,
 ) -> Result<Option<[i64; 2]>, String> {
-    solidcore::surface::cylinder_wall::closing_steps(v1, v2, circumference)
-        .map_err(|words| words.to_string())
-}
-
-/// The radii `(r_in, r_out)` of every sector, and the overlap `ov` past each surface the cut
-/// leaves.
-fn radii(wall: &CylinderWall, depth: WallDepth) -> Result<(f64, f64, f64), String> {
-    let (r, tol) = (wall.radius, wall.tol);
-    if let Some(f) = wall.facing_radius {
-        if (wall.convex && f >= r - tol) || (!wall.convex && f <= r + tol) {
-            return Err(format!(
-                "internal: the facing surface at radius {} is on the wrong side of the wall at {}",
-                mm(f),
-                mm(r)
-            ));
-        }
-    }
-    let thickness = wall.facing_radius.map(|f| (f - r).abs());
-    let ov = (0.2 * thickness.unwrap_or(r)).clamp(0.1, 2.0);
-    let depth = match depth {
-        WallDepth::Through => WallDepth::Through,
-        WallDepth::Blind(d) => {
-            if !(d.is_finite() && d > 0.0) {
-                return Err(format!("the depth must be a positive length, not {d}"));
-            }
-            match thickness {
-                Some(t) if d > t + tol => {
-                    return Err(format!(
-                        "depth {} is more than the wall's {} mm; leave depth out to cut through",
-                        mm(d),
-                        mm(t)
-                    ));
-                }
-                Some(t) if (d - t).abs() <= tol => WallDepth::Through,
-                _ => WallDepth::Blind(d),
-            }
-        }
-    };
-    let (r_in, r_out) = match (wall.convex, depth, wall.facing_radius) {
-        (true, WallDepth::Through, None) => {
-            return Err("the body has no bore under this wall; give a `depth`".into())
-        }
-        (false, WallDepth::Through, None) => {
-            return Err("the body has no outside wall over this bore; give a `depth`".into());
-        }
-        (true, WallDepth::Through, Some(f)) => (f - ov, r + ov),
-        (true, WallDepth::Blind(d), _) => (r - d, r + ov),
-        (false, WallDepth::Through, Some(f)) => (r - ov, f + ov),
-        (false, WallDepth::Blind(d), _) => (r - ov, r + d),
-    };
-    if !(r_in > 10.0 * tol && r_out > r_in) {
-        return Err(format!(
-            "the cells would reach the wall's axis (inner radius {}); give a smaller depth",
-            mm(r_in)
-        ));
-    }
-    Ok((r_in, r_out, ov))
+    solidcore::surface::cylinder_wall::closing_steps(v1, v2, circumference).map_err(str::to_string)
 }
 
 /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
 /// of side `size`) into the wall to `depth`: one sector per cell, each a master shape placed by
-/// a rotation about the axis and a shift along it. Whole cells take their numbers from `size`
-/// itself, so their masters are bit-equal. The plan's `round` and `warnings` are the caller's.
-/// With no cells nothing is cut and only the wall is checked.
+/// a rotation about the axis and a shift along it
+/// ([`solidcore::surface::wall_sectors::wall_sectors`]). The plan's `round` and `warnings` are
+/// the caller's. With no cells nothing is cut and only the wall is checked.
 ///
 /// # Errors
 /// In words: a refused wall, a depth the wall cannot take, a cell that is not a rectangle along
@@ -301,97 +194,49 @@ pub fn wall_sectors(
     size: f64,
     cells: &[WallCell],
 ) -> Result<WallCellPlan, String> {
-    let sigma = check_wall(wall)?;
-    let mut out = WallCellPlan::default();
-    if cells.is_empty() {
-        return Ok(out);
-    }
-    let r = wall.radius;
-    let (r_in, r_out, ov) = radii(wall, depth)?;
-    let mut keys: std::collections::HashMap<[u64; 4], u32> = std::collections::HashMap::new();
-    for cell in cells {
-        let [mut x0, mut z0, mut x1, mut z1] =
-            solidcore::surface::cylinder_wall::box_of_lines(&cell.lines, cell.area, wall.tol)
-                .ok_or_else(|| {
-                    format!(
-                        "internal: cell ({}, {}) is not a rectangle along the wall",
-                        cell.i, cell.j
-                    )
-                })?;
-        if cell.whole {
-            let h = size / 2.0;
-            (x0, x1, z0, z1) = (
-                cell.center[0] - h,
-                cell.center[0] - h + size,
-                cell.center[1] - h,
-                cell.center[1] - h + size,
-            );
-        }
-        let closed_end = || {
-            "cells reach the wall's end where it meets another face; use clip: whole or a margin"
-                .to_string()
-        };
-        let (mut lo, mut hi) = (z0, z1);
-        let mut pushed = false;
-        if (z0 - wall.z_lo).abs() <= wall.tol {
-            if !wall.open_lo {
-                return Err(closed_end());
-            }
-            lo = wall.z_lo - ov;
-            pushed = true;
-        }
-        if (z1 - wall.z_hi).abs() <= wall.tol {
-            if !wall.open_hi {
-                return Err(closed_end());
-            }
-            hi = wall.z_hi + ov;
-            pushed = true;
-        }
-        let sweep = (if cell.whole { size } else { x1 - x0 }) / r;
-        let height = if cell.whole && !pushed { size } else { hi - lo };
-        let key = [
-            sweep.to_bits(),
-            height.to_bits(),
-            r_in.to_bits(),
-            r_out.to_bits(),
-        ];
-        let master = if let Some(&m) = keys.get(&key) {
-            m
-        } else {
-            let m = u32::try_from(out.masters.len()).map_err(|_| "too many cells".to_string())?;
-            out.masters.push(SectorMaster {
-                plane_origin: wall.axis_point,
-                plane_x: wall.x_dir,
-                plane_y: wall.axis,
-                section_lo: [r_in, 0.0],
-                section_hi: [r_out, height],
-                sweep,
-            });
-            keys.insert(key, m);
-            m
-        };
-        // The master spans angles REVOLVE_SIGN * [0, sweep] (right-handed about the axis); the
-        // cell spans sigma * [x0 / r, x1 / r].
-        let start = x0 / r;
-        let turn = if REVOLVE_SIGN * sigma > 0.0 {
-            sigma * start
-        } else {
-            sigma * (start + sweep)
-        };
-        out.sectors.push(WallSector {
-            master,
-            placement: solidcore::surface::cylinder_wall::turn_and_shift(
-                wall.axis_point,
-                wall.axis,
-                turn,
-                lo,
-            ),
-            i: cell.i,
-            j: cell.j,
-        });
-        out.open_area += cell.area;
-    }
-    Ok(out)
+    let depth = match depth {
+        WallDepth::Through => None,
+        WallDepth::Blind(d) => Some(d),
+    };
+    let cells: Vec<solidcore::surface::wall_sectors::WallCell> = cells
+        .iter()
+        .map(|c| solidcore::surface::wall_sectors::WallCell {
+            i: c.i,
+            j: c.j,
+            whole: c.whole,
+            center: c.center,
+            lines: c.lines.clone(),
+            area: c.area,
+        })
+        .collect();
+    let cut =
+        solidcore::surface::wall_sectors::wall_sectors(&kernel_wall(wall), depth, size, &cells)?;
+    Ok(WallCellPlan {
+        masters: cut
+            .masters
+            .into_iter()
+            .map(|m| SectorMaster {
+                plane_origin: m.plane_origin,
+                plane_x: m.plane_x,
+                plane_y: m.plane_y,
+                section_lo: m.section_lo,
+                section_hi: m.section_hi,
+                sweep: m.sweep,
+            })
+            .collect(),
+        sectors: cut
+            .sectors
+            .into_iter()
+            .map(|s| WallSector {
+                master: s.master,
+                placement: s.placement,
+                i: s.i,
+                j: s.j,
+            })
+            .collect(),
+        open_area: cut.open_area,
+        ..WallCellPlan::default()
+    })
 }
 
 #[cfg(test)]
@@ -488,7 +333,7 @@ mod tests {
 
     /// Two whole 4 mm cells through a tube (outside 20, bore 17: overlap 0.2 * 3 = 0.6) share one
     /// master: section [16.4, 20.6] x [0, 4], sweep 4 / 20. Each placement turns the master's
-    /// start (angle 0, on x_dir) to the cell's start x0 / r and lifts it to the cell's z0.
+    /// start (angle 0, on `x_dir`) to the cell's start x0 and lifts it to the cell's z0.
     #[test]
     fn whole_cells_share_one_master_placed_at_each_cells_start() {
         let wall = tube();
@@ -508,12 +353,10 @@ mod tests {
         assert!((plan.open_area - 32.0).abs() < 1e-12);
         for (s, x0) in plan.sectors.iter().zip([10.0_f64, 16.0]) {
             let got = apply(&s.placement, [20.0, 0.0, 0.0]);
-            let a = x0 / 20.0;
-            let want = [20.0 * a.cos(), 20.0 * a.sin(), 8.0];
-            assert!(
-                (0..3).all(|k| (got[k] - want[k]).abs() < 1e-9),
-                "{got:?} {want:?}"
-            );
+            // the placed start is the cell's start on the unrolled wall (the kernel's own test
+            // checks the point itself; ops does no trigonometry)
+            let [x, z] = unroll_point(&wall, got).unwrap();
+            assert!((x - x0).abs() < 1e-9 && (z - 8.0).abs() < 1e-9, "{x} {z}");
         }
     }
 
