@@ -839,6 +839,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             "export",
             vec![
                 row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown),
+                row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown),
                 row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown),
             ],
         ),
@@ -1021,6 +1022,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
                 show();
             }
         }
+        "export_iges" => FileAction::Export("igs").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
@@ -4278,6 +4280,28 @@ mod header_report_tests {
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
     }
 
+    /// File › Export › IGES… offers an `.igs` name and writes an IGES file there; Export STEP
+    /// writes STEP whatever the name (#29685).
+    #[test]
+    fn file_menu_exports_an_iges_file() {
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let (seen, dir) = (offered.clone(), h.dir.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push((name.to_string(), extensions.iter().map(|e| e.to_string()).collect()));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        h.app.session.doc_mut().name = "Bracket".into();
+        run_file_row(&mut h.app, "export_iges");
+        h.frames(3);
+        h.settle();
+        assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.igs".to_string(), vec!["igs".to_string()])));
+        let text = std::fs::read_to_string(h.dir.join("Bracket.igs")).unwrap();
+        // IGES's fixed 80-column lines: column 73 of the first line is the Start section's `S`.
+        assert_eq!(text.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "an IGES file is written: {text}");
+    }
+
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
     /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
     /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
@@ -4649,6 +4673,7 @@ mod header_report_tests {
         assert!(!all.iter().any(|item| item.id == "save_json"), "JSON remains in Save As without a duplicate row");
         for id in [
             "file.export_step",
+            "export_iges",
             "file.export_view_dxf",
             "file.export_3mf",
             "file.export_stl",
@@ -4671,6 +4696,7 @@ mod header_report_tests {
         assert_eq!(solidcraft_engine_app::find_command("file.export_obj").unwrap().icon, "export", "OBJ's mesh accent is local to File");
         for id in [
             "file.export_step",
+            "export_iges",
             "file.export_view_dxf",
             "export_glb",
             "export_usd",
@@ -4687,7 +4713,10 @@ mod header_report_tests {
         for item in on_home.iter().filter(|item| {
             item.id.starts_with("file.export_")
                 || item.id.starts_with("file.insert_")
-                || matches!(item.id.as_str(), "export_json" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design")
+                || matches!(
+                    item.id.as_str(),
+                    "export_json" | "export_iges" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
+                )
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
         }
@@ -5943,6 +5972,32 @@ mod dropdown_tests {
         }
         h.step(&json!({"click":{"handle":"dropdown:sketch.line.midpoint"}})).unwrap();
         assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.line.midpoint"));
+    }
+
+    #[test]
+    fn sketch_create_offers_interactive_splines_and_keeps_data_commands_for_scripts() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
+        h.frames(4);
+        for (id, input) in [
+            ("sketch.spline.fit_tolerance", json!({"points":[[0,0],[5,2],[10,0]],"tolerance":0.01})),
+            ("sketch.spline.control_knots", json!({"points":[[0,10],[5,12],[10,10]],"degree":2,"knots":[0,0,0,1,1,1]})),
+        ] {
+            assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_none(), "the menu cannot supply arguments for {id}");
+            assert!(!crate::shortcut_box::search(&h.app, id).iter().any(|row| row.0 == id), "search cannot start {id} either");
+            let result = h.app.run(id, input).unwrap();
+            assert_eq!(result["curves"].as_array().map(Vec::len), Some(1), "{id} still runs with explicit data");
+        }
+        h.step(&json!({"click":{"handle":"create_family:Spline"}})).unwrap();
+        h.frames(4);
+        for id in ["sketch.spline.fit_point", "sketch.spline.control_point"] {
+            assert!(crate::scenario::handle_at(&format!("dropdown:{id}")).is_some(), "missing interactive tool {id}");
+        }
+        h.step(&json!({"click":{"handle":"dropdown:sketch.spline.fit_point"}})).unwrap();
+        assert_eq!(h.app.tool.as_ref().map(|tool| tool.cmd), Some("sketch.spline.fit_point"));
     }
 
     /// Plain rows (Point) and family rows (Slot) span the same width, so a plain row's hover

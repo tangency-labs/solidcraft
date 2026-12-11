@@ -184,8 +184,8 @@ fn outside_assemble_mode_a_drag_on_a_free_part_moves_nothing() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
-/// A drag from empty space, or with Shift, Ctrl or Alt held on a free part, draws a selection box
-/// and moves nothing.
+/// A drag from empty space, with Alt held there, or with Shift or Ctrl held on a free part, draws
+/// a selection box and moves nothing. (Alt held on a free part turns it: `occurrence_rotate`.)
 #[test]
 fn empty_space_and_modifier_drags_draw_a_selection_box() {
     let (mut h, base, free) = two_parts();
@@ -194,7 +194,7 @@ fn empty_space_and_modifier_drags_draw_a_selection_box() {
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::SHIFT),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::CTRL),
         (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers { command: true, mac_cmd: true, ..Default::default() }),
-        (Vec3::new(25.0, 5.0, 10.0), egui::Modifiers::ALT),
+        (Vec3::new(-40.0, 40.0, 0.0), egui::Modifiers::ALT),
     ];
     for (at, modifiers) in cases {
         let undo = h.app.session.undo.len();
