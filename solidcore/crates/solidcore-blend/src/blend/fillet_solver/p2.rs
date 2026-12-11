@@ -2841,9 +2841,9 @@ impl FilletSolver {
         // end; bounded to the edge's own interval, the solve found that point only
         // from a first guess already on it.
         let mut seam_uv = None;
-        if k.fixes.fillet_trace_reaches_rails {
-            if let Some(side_edge) = side_edge {
-                let widened = run_side_edge_on_along_its_line(
+        if let Some(side_edge) = side_edge {
+            if k.fixes.fillet_trace_reaches_rails
+                && run_side_edge_on_along_its_line(
                     k,
                     b,
                     side_eu,
@@ -2853,25 +2853,17 @@ impl FilletSolver {
                     &domain,
                     ops.solver(),
                     &mut intervals,
-                )?;
+                )?
+            {
                 // Not upstream (WR-654, #1981): a B-spline trim clamps to its ends, so
                 // the widened interval reached no point of its line past them; a line
                 // trim on the other wall did, and the two rails' ends at the side vertex
                 // fell apart.
-                if widened {
-                    continue_bspline_trim_past_its_ends(&mut uv_trim);
-                } else {
-                    seam_uv = curved_seam_uv(
-                        k,
-                        b,
-                        side_eu,
-                        side_edge,
-                        &uv_trim,
-                        &base,
-                        ops.solver(),
-                        &mut intervals,
-                    )?;
-                }
+                continue_bspline_trim_past_its_ends(&mut uv_trim);
+            } else {
+                seam_uv = curved_seam_uv(
+                    k, b, side_eu, side_edge, &uv_trim, &base, ops.solver(), &mut intervals,
+                )?;
             }
         }
         set_interval(

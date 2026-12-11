@@ -399,9 +399,6 @@ fn continued_curved_seam(
     edge: EdgeId,
     points: [Point3; 2],
 ) -> Result<Option<Curve>> {
-    if !k.fixes.fillet_trace_reaches_rails {
-        return Ok(None);
-    }
     let Some(end_face) = corner.end_face else {
         return Ok(None);
     };
