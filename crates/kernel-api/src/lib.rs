@@ -112,8 +112,8 @@ pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
 pub use modelling::{
-    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool,
-    SweptCurve, Taper, TrimKeep,
+    Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OneCurve, Primitive, RevolveSides,
+    SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, FacePicks};

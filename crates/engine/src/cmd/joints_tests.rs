@@ -7906,3 +7906,128 @@ fn captured_drag_of_a_part_a_rigid_joint_holds_reopens_on_the_joint() {
         assert!(near(at, shown), "grounded A: {grounded}: inserted at {at:?}, the session shows {shown:?}");
     }
 }
+
+/// A solve of joints that all fail between grounded parts says which parts hold each, from lookups
+/// made once: a search of the design for each conflict took seconds.
+#[test]
+fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let n = 100_000u64;
+    // Every placement grounded, i mm along X; 10,000 hinges between the last pairs, none met.
+    let hinge = |k: u64| Joint {
+        id: n + 1 + k,
+        name: format!("J{k}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(n - 2 * k, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(n - 2 * k - 1, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    doc.components = (1..=n).map(|c| Component { id: c, name: format!("C{c}"), parent: 0, ..Default::default() }).collect();
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let mut transform = IDENTITY;
+            transform[3][0] = id as f64;
+            let name = format!("O{id}");
+            Occurrence {
+                id,
+                component: id,
+                parent: 0,
+                name,
+                transform,
+                base_transform: None,
+                grounded: true,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    doc.assembly.joints = (0..10_000).map(hinge).collect();
+    let r = run(&mut s, "joint.solve", json!({"quiet": true}));
+    let r2 = run(&mut s, "joint.solve", json!({}));
+    for r in [&r, &r2] {
+        let conflicts = r["conflicts"].as_array().expect("conflicts");
+        assert_eq!(conflicts.len(), 10_000);
+        assert_eq!(conflicts[0]["why"], json!("both its parts are grounded (O100000, O99999), so it can move neither"), "{}", conflicts[0]);
+    }
+    let first = &r2["conflicts"][9_999];
+    assert_eq!(first["occurrences"], json!([{"id": 80_002, "name": "O80002"}, {"id": 80_001, "name": "O80001"}]), "{first}");
+}
+
+/// `joint.list` resolves each row's frames and names each floating chain's parts from lookups made
+/// once: a search of the design for each took 4.8 s for 10,000 joints among 100,000 placements.
+#[test]
+fn listing_the_most_joints_looks_their_parts_up_once() {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let n = 100_000u64;
+    // 10,000 floating pairs among the last placements, placement i at i mm along X.
+    let hinge = |k: u64| Joint {
+        id: n + 1 + k,
+        name: format!("J{k}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(n - 2 * k, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(n - 2 * k - 1, Snap::Frame { origin: Vec3::new(1.0, 2.0, 3.0), z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    doc.components = (1..=n).map(|c| Component { id: c, name: format!("C{c}"), parent: 0, ..Default::default() }).collect();
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let mut transform = IDENTITY;
+            transform[3][0] = id as f64;
+            let name = format!("O{id}");
+            Occurrence {
+                id,
+                component: id,
+                parent: 0,
+                name,
+                transform,
+                base_transform: None,
+                grounded: id == 1,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    doc.assembly.joints = (0..10_000).map(hinge).collect();
+    let r = run(&mut s, "joint.list", json!({}));
+    let joints = r["joints"].as_array().expect("joints");
+    assert_eq!(joints.len(), 10_000);
+    assert_eq!(joints[0]["frame_a"]["origin"], json!([100_000.0, 0.0, 0.0]), "{}", joints[0]);
+    assert_eq!(joints[0]["frame_b"]["origin"], json!([100_000.0, 2.0, 3.0]), "{}", joints[0]);
+    assert_eq!(joints[9_999]["frame_b"]["origin"], json!([80_002.0, 2.0, 3.0]), "{}", joints[9_999]);
+    let floating = r["floating"].as_array().expect("floating");
+    // The solve keeps one pair of them where it is; the others float.
+    assert_eq!(floating.len(), 9_999);
+    assert_eq!(floating[0], json!({"occurrences": ["O80001", "O80002"], "joints": ["J9999"]}));
+}

@@ -19,7 +19,7 @@ apps/solidcraft-cli/src/oracle.rs:our_mesh triangles=1
 apps/solidcraft-cli/src/recipe.rs:helix_path atan2=2,hypot=1
 apps/solidcraft/src/winit_pointers.rs:WinitPointers::note normalized=1
 crates/cadmpeg/src/export_textures.rs:coordinates components=5
-crates/cadmpeg/src/usd_meshes.rs:Reader::body_meshes triangles=2
+crates/cadmpeg/src/usd_meshes.rs:Reader::mesh triangles=2
 crates/design-preview/src/model.rs:Mesh::corners triangles=1
 crates/design-preview/src/model.rs:Mesh::decode triangles=1
 crates/design-preview/src/model.rs:decode triangles=1
@@ -2141,7 +2141,6 @@ crates/sketch/src/text.rs:Path::point normalized=2
 crates/sketch/src/thin.rs:Band::contains cross=1,dot=1
 crates/sketch/src/thin.rs:arc_from dot=1,normalized=1
 crates/sketch/src/thin.rs:band_contains dot=3,normalized=1
-crates/sketch/src/thin.rs:chains cross=1
 crates/sketch/src/thin.rs:chord_distance dot=1
 crates/sketch/src/thin.rs:chords_cross cross=1
 crates/sketch/src/thin.rs:offset_freeform cross=1,normalized=1
