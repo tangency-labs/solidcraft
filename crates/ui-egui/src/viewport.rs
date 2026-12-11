@@ -632,8 +632,6 @@ pub struct ViewportState {
     pub point_drag: Option<(String, usize, Option<Vec2>, PointDragTransform)>,
     /// An Alt drag that edits a fit spline while holding its fit points fixed.
     alt_spline_drag: Option<AltSplineDrag>,
-    /// Refine the released cursor's spline interval without blocking a mouse frame.
-    spline_interval_finish: Option<SplineIntervalFinish>,
     spline_interval_frame: Option<u64>,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
@@ -5182,25 +5180,87 @@ fn selected_spline_higher_derivative_handles(sk: &solidcraft_engine::sketch::Ske
 /// This differs from construction's evenly spaced dashes and centerlines' dash-dot rhythm.
 const SPLINE_DERIVATIVE_DASH_LENGTHS: [f32; 3] = [6.0, 2.0, 2.0];
 const SPLINE_DERIVATIVE_GAP_LENGTHS: [f32; 3] = [2.0, 2.0, 6.0];
+const MAX_SPLINE_GUIDE_DASHES_PER_FRAME: usize = 4096;
 
-fn paint_spline_derivative_dash_pattern(painter: &egui::Painter, points: &[Pos2], color: Color32, dash_lengths: &[f32; 3], gap_lengths: &[f32; 3]) {
-    if points.len() >= 2 {
-        painter.extend(Shape::dashed_line_with_offset(points, Stroke::new(1.5, color), dash_lengths, gap_lengths, 0.0));
+fn spline_screen_point(point: Pos2) -> [f64; 2] {
+    [f64::from(point.x), f64::from(point.y)]
+}
+
+fn spline_screen_clip(rect: Rect) -> [[f64; 2]; 2] {
+    [[f64::from(rect.left()), f64::from(rect.top())], [f64::from(rect.right()), f64::from(rect.bottom())]]
+}
+
+fn paint_spline_dash_segments(painter: &egui::Painter, color: Color32, dashes: &[[[f64; 2]; 2]]) {
+    for [[ax, ay], [bx, by]] in dashes.iter().copied() {
+        painter.line_segment([Pos2::new(ax as f32, ay as f32), Pos2::new(bx as f32, by as f32)], Stroke::new(1.5, color));
     }
 }
 
-fn paint_spline_derivative_dash(painter: &egui::Painter, points: &[Pos2], color: Color32) {
-    paint_spline_derivative_dash_pattern(painter, points, color, &SPLINE_DERIVATIVE_DASH_LENGTHS, &SPLINE_DERIVATIVE_GAP_LENGTHS);
+fn paint_spline_derivative_dash_pattern(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    color: Color32,
+    dash_lengths: &[f32; 3],
+    gap_lengths: &[f32; 3],
+    clip: Rect,
+    remaining: &mut usize,
+    dashes: &mut Vec<[[f64; 2]; 2]>,
+) {
+    if points.len() < 2 || *remaining == 0 {
+        return;
+    }
+    dashes.clear();
+    let pattern = [
+        (f64::from(dash_lengths[0]), f64::from(gap_lengths[0])),
+        (f64::from(dash_lengths[1]), f64::from(gap_lengths[1])),
+        (f64::from(dash_lengths[2]), f64::from(gap_lengths[2])),
+    ];
+    let segments = points.windows(2).map(|pair| Some([spline_screen_point(pair[0]), spline_screen_point(pair[1])]));
+    let appended = cad_geom::clipped_dashes::append_clipped_polyline_dashes(segments, spline_screen_clip(clip), &pattern, *remaining, dashes);
+    *remaining -= appended;
+    paint_spline_dash_segments(painter, color, dashes);
 }
 
-fn paint_spline_derivative_handle_dash(painter: &egui::Painter, points: &[Pos2], color: Color32, order: usize) {
+fn paint_spline_derivative_dash(
+    painter: &egui::Painter,
+    points: &[Option<Pos2>],
+    color: Color32,
+    clip: Rect,
+    remaining: &mut usize,
+    dashes: &mut Vec<[[f64; 2]; 2]>,
+) {
+    dashes.clear();
+    let pattern = [
+        (f64::from(SPLINE_DERIVATIVE_DASH_LENGTHS[0]), f64::from(SPLINE_DERIVATIVE_GAP_LENGTHS[0])),
+        (f64::from(SPLINE_DERIVATIVE_DASH_LENGTHS[1]), f64::from(SPLINE_DERIVATIVE_GAP_LENGTHS[1])),
+        (f64::from(SPLINE_DERIVATIVE_DASH_LENGTHS[2]), f64::from(SPLINE_DERIVATIVE_GAP_LENGTHS[2])),
+    ];
+    let segments = points.windows(2).map(|pair| match (pair[0], pair[1]) {
+        (Some(a), Some(b)) => Some([spline_screen_point(a), spline_screen_point(b)]),
+        _ => None,
+    });
+    let appended = cad_geom::clipped_dashes::append_clipped_polyline_dashes(segments, spline_screen_clip(clip), &pattern, *remaining, dashes);
+    *remaining -= appended;
+    paint_spline_dash_segments(painter, color, dashes);
+}
+
+fn paint_spline_derivative_handle_dash(
+    painter: &egui::Painter,
+    points: &[Pos2],
+    color: Color32,
+    order: usize,
+    clip: Rect,
+    remaining: &mut usize,
+    dashes: &mut Vec<[[f64; 2]; 2]>,
+) {
     let (dash_lengths, gap_lengths) = match order {
         2 => ([6.0, 2.0, 2.0], [2.0, 2.0, 6.0]),
         3 => ([4.0, 1.5, 1.5], [1.5, 1.5, 4.0]),
         _ => ([2.5, 1.0, 1.0], [1.0, 1.0, 2.5]),
     };
-    paint_spline_derivative_dash_pattern(painter, points, color, &dash_lengths, &gap_lengths);
+    paint_spline_derivative_dash_pattern(painter, points, color, &dash_lengths, &gap_lengths, clip, remaining, dashes);
 }
+
 #[derive(Clone, Copy)]
 enum TangentAxisConstraint {
     Horizontal,
@@ -5291,15 +5351,6 @@ enum AltSplineDrag {
     Circle { curve: String, fit_point: usize, acceleration: String, interval: f64, depth: usize },
 }
 
-struct SplineIntervalFinish {
-    drag: AltSplineDrag,
-    pointer: Pos2,
-    local: Vec2,
-    session: u64,
-    revision: u64,
-    sketch: u64,
-}
-
 enum AltSplineTarget {
     Tangent { curve: String, fit_point: usize, mirrored: bool, rotate_arm: bool },
     Derivative { curve: String, fit_point: usize, order: usize, rotate_arm: bool },
@@ -5337,6 +5388,19 @@ fn alt_spline_drag_depth(drag: &AltSplineDrag) -> usize {
         | AltSplineDrag::Curve { depth, .. }
         | AltSplineDrag::Circle { depth, .. } => *depth,
     }
+}
+
+fn should_update_alt_spline_drag(drag: &AltSplineDrag, released: bool) -> bool {
+    !(released && matches!(drag, AltSplineDrag::Curve { .. }))
+}
+
+/// Finish the live spline edit and discard any remaining interval-search work. Releasing accepts
+/// the curve already shown; refining to the pointer-up position after release could change it
+/// without another user gesture.
+fn finish_alt_spline_drag(app: &mut SolveApp, drag: AltSplineDrag) {
+    let depth = alt_spline_drag_depth(&drag);
+    let _ = app.session.execute("sketch.drag_end", &json!({}));
+    app.session.undo.truncate(depth + 1);
 }
 
 /// A press on a selected spline's preview tangent or an Alt derivative handle.
@@ -5578,7 +5642,7 @@ fn alt_spline_target_at(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<AltSpli
         if !editable_fit_spline(&ss.sketch, curve) {
             continue;
         }
-        let circles = ss.sketch.spline_osculating_circles(curve)?;
+        let Some(circles) = ss.sketch.spline_osculating_circles(curve) else { continue };
         for (fit_point, circle) in circles.into_iter().enumerate() {
             let Some((center, radius)) = circle else { continue };
             let mut previous = None;
@@ -5894,14 +5958,7 @@ fn span_control_points_within_drag_bounds(
     })
 }
 
-fn advance_spline_interval(
-    app: &mut SolveApp,
-    pointer: Pos2,
-    local: Vec2,
-    drag: &mut AltSplineDrag,
-    finishing: bool,
-    repaint: &egui::Context,
-) -> bool {
+fn advance_spline_interval(app: &mut SolveApp, pointer: Pos2, local: Vec2, drag: &mut AltSplineDrag, repaint: &egui::Context) -> bool {
     let AltSplineDrag::Curve { curve, span, search, depth } = drag else { return false };
     // Egui has already collected pointer events for this frame. Take one work slice for the
     // latest position even if it asks the viewport to run another layout pass.
@@ -5919,9 +5976,10 @@ fn advance_spline_interval(
         Some(parameters.get(*span + 1)? - parameters.get(*span)?)
     })();
     let Some(current) = current.filter(|h| *h > 0.0 && h.is_finite()) else { return false };
-    let update = search.advance(pointer, local, current, finishing);
-    if (!finishing || !update.more)
-        && let Some(interval) = update.interval
+    // Only search while the pointer drag is active. On release the current live curve is
+    // accepted, and dropping the drag discards any unfinished search for a later pointer target.
+    let update = search.advance(pointer, local, current, false);
+    if let Some(interval) = update.interval
         && (current - interval).abs() > current.max(interval) * 1e-9
     {
         repaint.request_repaint();
@@ -6016,7 +6074,7 @@ fn update_alt_spline_drag(app: &mut SolveApp, proj: &Proj, pointer: Pos2, drag: 
             let _ = drag_spline_point(app, handle, target, fixed, *depth, repaint);
         }
         AltSplineDrag::Curve { .. } => {
-            advance_spline_interval(app, pointer, at, drag, false, repaint);
+            advance_spline_interval(app, pointer, at, drag, repaint);
         }
         AltSplineDrag::Circle { curve, fit_point, acceleration, interval, depth } => {
             let sid = match crate::sketch_view::active_sketch(app) {
@@ -12313,7 +12371,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // The flat view turns nothing: a turn begun before it came up stops where it is.
         crate::occurrence_rotate::end(app);
     }
-    app.viewport.alt_focus = ui.input(|i| i.modifiers.alt);
+    app.viewport.alt_focus = ui.input(|i| crate::prefs::spline_gesture_modifier(&app.preferences).is_held(i.modifiers));
     let input =
         if flat { crate::dialogs_sheet::navigate(app, ui, rect, &resp) } else { crate::navigation::handle(app, ui, rect, &resp, NavCaps::MODEL) };
     // The face under a still pointer keeps its highlight while the view moves under it
@@ -12321,6 +12379,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
+    let spline_modifier = crate::prefs::spline_gesture_modifier(&app.preferences);
     // A drag that began on the canvas keeps following the pointer over a panel inside the view
     // (#25872): `hover` stops at the panel, and hover, picking and highlights keep it. Anywhere
     // else (the flat pattern, cards, dialogs, outside the view) the drag reads `hover` as before.
@@ -12328,7 +12387,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     let over_panel = !flat && pointer.is_some_and(|p| rect.contains(p) && crate::shell::over_panel(app, p));
     let canvas_drag = resp.dragged_by(egui::PointerButton::Primary) || resp.drag_stopped_by(egui::PointerButton::Primary);
     let drag_at = hover.or_else(|| pointer.filter(|_| over_panel && canvas_drag));
-    app.viewport.alt_focus = mods.alt;
+    app.viewport.alt_focus = spline_modifier.is_held(mods);
     app.viewport.layer = Some(ui.layer_id());
     app.viewport.axes = Some(axes);
     app.viewport.physical_scale = ui.ctx().pixels_per_point();
@@ -12510,7 +12569,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let spline_drag_from_press = mods.alt && primary_pressed && hover.is_some_and(|p| crate::viewport::alt_spline_drag_at(app, &proj, p));
+    let spline_drag_from_press =
+        spline_modifier.is_held(mods) && primary_pressed && hover.is_some_and(|p| crate::viewport::alt_spline_drag_at(app, &proj, p));
     let navigating_from_press =
         brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || spline_drag_from_press;
     let (held, hold_box) =
@@ -13496,20 +13556,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Dragging a sketch point of the active sketch moves it; the solver keeps the constraints.
     // Keep the drag's capture bit through the release frame, when the stored drag state is taken
     // below, so box selection cannot consume that same release.
-    if let Some(mut finish) = app.viewport.spline_interval_finish.take()
-        && app.tool.is_none()
-        && app.dialog.is_none()
-        && !held
-        && !ui.input(|i| {
-            i.events.iter().any(|event| matches!(event, egui::Event::PointerButton { pressed: true, .. } | egui::Event::Key { pressed: true, .. }))
-        })
-        && app.session.uid == finish.session
-        && app.session.revision == finish.revision
-        && crate::sketch_view::active_sketch(app) == Some(finish.sketch)
-        && advance_spline_interval(app, finish.pointer, finish.local, &mut finish.drag, true, ui.ctx())
-    {
-        app.viewport.spline_interval_finish = Some(finish);
-    }
     let mut alt_spline_drag_active_this_frame = app.viewport.alt_spline_drag.is_some();
     if app.tool.is_none()
         && app.dialog.is_none()
@@ -13531,7 +13577,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A drag from a tangent handle a selected spline only shows stores its handles first,
         // in the drag's undo step (#6502).
         let undo_before = app.session.undo.len();
-        if mods.alt
+        if spline_modifier.is_held(mods)
             && let Some((at, _)) = &grabbed
             && let Some(drag) = begin_alt_spline_drag(app, &proj, *at, undo_before)
         {
@@ -13595,7 +13641,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(pointer) = spline_drag_pointer
             && let Some(mut drag) = app.viewport.alt_spline_drag.take()
         {
-            update_alt_spline_drag(app, &proj, pointer, &mut drag, ui.ctx());
+            if should_update_alt_spline_drag(&drag, resp.drag_stopped()) {
+                update_alt_spline_drag(app, &proj, pointer, &mut drag, ui.ctx());
+            }
             app.viewport.alt_spline_drag = Some(drag);
         }
         // A point or a curve of the sketch being edited follows a drag that starts on it.
@@ -13743,18 +13791,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         if resp.drag_stopped() {
             crate::sketch_text_handles::drag_end(app);
             if let Some(drag) = app.viewport.alt_spline_drag.take() {
-                let depth = alt_spline_drag_depth(&drag);
-                let _ = app.session.execute("sketch.drag_end", &json!({}));
-                app.session.undo.truncate(depth + 1);
-                if matches!(drag, AltSplineDrag::Curve { .. })
-                    && let Some(pointer) = spline_drag_pointer
-                    && let Some(local) = pointer_sketch_local(app, &proj, pointer)
-                    && let Some(sketch) = crate::sketch_view::active_sketch(app)
-                {
-                    app.viewport.spline_interval_finish =
-                        Some(SplineIntervalFinish { drag, pointer, local, sketch, session: app.session.uid, revision: app.session.revision });
-                    ui.ctx().request_repaint();
-                }
+                finish_alt_spline_drag(app, drag);
             }
             if let Some((_, depth, _, _)) = app.viewport.point_drag.clone() {
                 // Letting go on a point, midpoint or curve adds the matching constraint, then the
@@ -13815,9 +13852,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !ui.input(|i| i.pointer.primary_down())
         && let Some(drag) = app.viewport.alt_spline_drag.take()
     {
-        let depth = alt_spline_drag_depth(&drag);
-        let _ = app.session.execute("sketch.drag_end", &json!({}));
-        app.session.undo.truncate(depth + 1);
+        finish_alt_spline_drag(app, drag);
     }
     if crate::sketch_text_handles::dragging(app) && !crate::ui_kit::input_blocked() && !ui.input(|i| i.pointer.primary_down()) {
         crate::sketch_text_handles::drag_end(app);
@@ -16000,6 +16035,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let st = crate::dim_view::preview_world(app).unwrap_or(st);
     let Some(ss) = st.sketch(sid) else { return };
     let sk = &ss.sketch;
+    let spline_guide_clip = painter.clip_rect().intersect(proj.rect);
+    let mut spline_dash_budget = MAX_SPLINE_GUIDE_DASHES_PER_FRAME;
+    let mut spline_dash_segments = Vec::with_capacity(MAX_SPLINE_GUIDE_DASHES_PER_FRAME);
     let locked = sk.locked_points();
     let conflict = Conflict::of(app, sk, &ss.report);
     let virtual_corners: Vec<usize> = sk.virtual_corners().into_iter().map(|(i, _)| i).collect();
@@ -16058,7 +16096,15 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                     let (Some(a), Some(b)) = (proj.to_screen(ss.plane.to_world(guide.fit)), proj.to_screen(ss.plane.to_world(guide.handle))) else {
                         continue;
                     };
-                    paint_spline_derivative_handle_dash(painter, &[a, b], t.sketch_construction, order);
+                    paint_spline_derivative_handle_dash(
+                        painter,
+                        &[a, b],
+                        t.sketch_construction,
+                        order,
+                        spline_guide_clip,
+                        &mut spline_dash_budget,
+                        &mut spline_dash_segments,
+                    );
                     derivative_markers.push(b);
                     painter.text(
                         b + vec2(4.0, -4.0),
@@ -16179,23 +16225,21 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             }
         }
     }
-    if !circles.is_empty() {
+    if !circles.is_empty() && spline_dash_budget > 0 {
         let mut by_curve = std::collections::HashMap::new();
         for (index, fit_point) in circles {
+            if spline_dash_budget == 0 {
+                break;
+            }
             let all = by_curve.entry(index).or_insert_with(|| sk.spline_osculating_circles(index).unwrap_or_default());
             let Some((center, radius)) = all.get(fit_point).copied().flatten() else { continue };
             let mut path = Vec::with_capacity(97);
             for step in 0..=96 {
                 let angle = std::f64::consts::TAU * step as f64 / 96.0;
                 let point = center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius;
-                if let Some(screen) = proj.to_screen(ss.plane.to_world(point)) {
-                    path.push(screen);
-                } else {
-                    paint_spline_derivative_dash(painter, &path, t.comb_envelope);
-                    path.clear();
-                }
+                path.push(proj.to_screen(ss.plane.to_world(point)));
             }
-            paint_spline_derivative_dash(painter, &path, t.comb_envelope);
+            paint_spline_derivative_dash(painter, &path, t.comb_envelope, spline_guide_clip, &mut spline_dash_budget, &mut spline_dash_segments);
         }
     }
     // The markers are drawn straight onto the view: its side's colours (#4146). The sketch status
@@ -18637,31 +18681,119 @@ mod tests {
                     _ => Vec::new(),
                 };
                 let ctx = crate::fonts::test_context();
-                let alt = egui::Modifiers::ALT;
-                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt)]);
+                let control = egui::Modifiers::CTRL;
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control)]);
                 let fit_position = Vec2::new(if fit_index == 0 { -10. } else { 0. }, 0.);
                 let start = projection(&app, app.viewport.rect.unwrap()).to_screen(Vec3::new(fit_position.x, 0., 0.)).unwrap();
                 let end = start + vec2(24., 20.);
-                let press = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: alt };
+                let press = |at, pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: control };
                 let before = app.cam;
-                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(start), press(start, true)]);
-                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt), egui::Event::PointerMoved(end)]);
-                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt)]);
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control), egui::Event::PointerMoved(start), press(start, true)]);
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control), egui::Event::PointerMoved(end)]);
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control)]);
                 let sk = app.session.doc.sketch(sid).unwrap();
                 let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(&curve).unwrap()].kind else { panic!("fit spline") };
                 let derivative = handles.get(fit_index).and_then(|row| row.get(1)).expect("stored second derivative");
                 let handle = sk.points[*derivative].id.as_str();
                 assert!(
                     matches!(app.viewport.alt_spline_drag.as_ref(), Some(AltSplineDrag::Derivative { handle: active, .. }) if active.as_str() == handle),
-                    "{selected}: Alt drag did not take the higher derivative handle"
+                    "{selected}: Ctrl drag in Maya did not take the higher derivative handle"
                 );
                 assert_ne!(handle, fit_id);
                 assert_eq!(sk.point(pts[fit_index]), Some(fit_position), "{selected}: fit point moved");
                 assert!(sk.point(*derivative).is_some_and(|tip| tip.dist(fit_position) > 1e-3), "{selected}: handle did not move");
-                assert_eq!(app.cam, before, "{selected}: Alt drag orbited the view");
-                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(alt), press(end, false)]);
+                assert_eq!(app.cam, before, "{selected}: Ctrl spline drag changed the view");
+                hover_frame(&mut app, &ctx, vec![egui::Event::ModifiersChanged(control), press(end, false)]);
             }
         }
+    }
+
+    #[test]
+    fn a_selected_c1_cubic_remains_a_spline_drag_target_without_osculating_circles() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point", &json!({"points": [[0., 0.], [10., 12.], [20., -4.], [30., 8.]]})).unwrap();
+        let curve = drawn["curves"][0].as_str().unwrap().to_string();
+        session.execute("sketch.spline.convert_to_polynomial", &json!({"curve": curve.clone()})).unwrap();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve.clone()], "differentiability": 1})).unwrap();
+        let sid = session.active_sketch.unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.fit_view();
+        app.set_origin_shown(false);
+        app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let proj = projection(&app, rect);
+        let pointer = {
+            let sketch = app.session.doc.sketch(sid).unwrap();
+            let curve_index = sketch.curve_index(&curve).unwrap();
+            assert!(matches!(&sketch.curves[curve_index].kind, CurveKind::Spline { degree: 3, .. }));
+            assert!(sketch.curves[curve_index].is_polynomial_fit_point_spline());
+            assert_eq!(sketch.curves[curve_index].spline_differentiability(), 1);
+            assert!(sketch.spline_osculating_circles(curve_index).is_none(), "a C1 cubic has no osculating-circle picker data");
+            let span = sketch.exact_segs(curve_index).unwrap().into_iter().next().unwrap();
+            let point = span.point_at(0.5);
+            proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap()
+        };
+
+        assert!(
+            matches!(alt_spline_target_at(&app, &proj, pointer), Some(AltSplineTarget::Curve { curve: id, .. }) if id == curve),
+            "the selected cubic span remains directly pickable when its circle helper has no data"
+        );
+    }
+
+    #[test]
+    fn releasing_a_curve_drag_accepts_the_last_live_interval_as_one_undo_step() {
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let drawn = session.execute("sketch.spline.fit_point", &json!({"points": [[0., 0.], [10., 12.], [20., -4.], [30., 8.]]})).unwrap();
+        let curve = drawn["curves"][0].as_str().unwrap().to_string();
+        session.execute("sketch.spline.convert_to_polynomial", &json!({"curve": curve.clone()})).unwrap();
+        session.execute("sketch.spline.change_differentiability", &json!({"curves": [curve.clone()], "differentiability": 1})).unwrap();
+        let sketch_id = session.active_sketch.unwrap();
+        let mut app = SolveApp::new(session, crate::Services::default());
+        app.fit_view();
+        app.set_origin_shown(false);
+        app.session.selection = vec![Sel::SketchCurve { id: curve.clone(), sketch: None }];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let proj = projection(&app, rect);
+        let (pointer, initial_interval) = {
+            let sketch = app.session.doc.sketch(sketch_id).unwrap();
+            let curve_index = sketch.curve_index(&curve).unwrap();
+            let interval = sketch.fit_point_parameters(curve_index).unwrap()[1] - sketch.fit_point_parameters(curve_index).unwrap()[0];
+            let point = sketch.exact_segs(curve_index).unwrap()[0].point_at(0.5);
+            (proj.to_screen(Vec3::new(point.x, point.y, 0.0)).unwrap(), interval)
+        };
+        let depth = app.session.undo.len();
+        let drag = begin_alt_spline_drag(&mut app, &proj, pointer, depth).expect("the selected C1 spline span can be dragged");
+        assert!(matches!(&drag, AltSplineDrag::Curve { .. }));
+        assert!(!should_update_alt_spline_drag(&drag, true), "release accepts the curve already displayed");
+        assert!(should_update_alt_spline_drag(&drag, false), "live cursor movement still advances the search");
+
+        // Model the last accepted live result before release. The remaining search is intentionally
+        // discarded by finish_alt_spline_drag, so releasing cannot change the curve after it was shown.
+        let live_interval = initial_interval * 1.25;
+        app.session.execute("sketch.spline.parameter_interval", &json!({"curve": curve, "span": 0, "interval": live_interval})).unwrap();
+        finish_alt_spline_drag(&mut app, drag);
+
+        let sketch = app.session.doc.sketch(sketch_id).unwrap();
+        let parameters = sketch.fit_point_parameters(sketch.curve_index(&curve).unwrap()).unwrap();
+        assert!((parameters[1] - parameters[0] - live_interval).abs() < 1e-12, "release keeps the last displayed interval");
+        assert_eq!(app.session.undo.len(), depth + 1, "the whole drag remains one undo step");
+    }
+
+    #[test]
+    fn releasing_a_handle_drag_still_applies_its_final_pointer_position() {
+        let drag = AltSplineDrag::Tangent {
+            curve: "spline".into(),
+            handle: "handle".into(),
+            fit: Vec2::ZERO,
+            start_pointer: Vec2::ZERO,
+            start_handle: Vec2::X,
+            mirrored: false,
+            rotate_arm: false,
+            depth: 0,
+        };
+        assert!(should_update_alt_spline_drag(&drag, true));
     }
 
     #[test]

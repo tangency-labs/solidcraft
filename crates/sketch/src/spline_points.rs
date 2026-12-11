@@ -172,9 +172,10 @@ fn spline_spans_can_share_handles(left: &[Vec2], right: &[Vec2], degree: u8) -> 
         .map_err(|error| SketchError::Invalid(error.to_string()))
 }
 
-fn spline_fit_points(sk: &mut Sketch, curve_points: &[usize], spans: &[Vec<Vec2>]) -> Result<Vec<usize>> {
+fn spline_fit_points(sk: &mut Sketch, curve_points: &[usize], spans: &[Vec<Vec2>], forced_boundaries: &[(usize, usize)]) -> Result<Vec<usize>> {
     let mut fit = Vec::with_capacity(spans.len() + 1);
     let mut used = std::collections::HashSet::new();
+    let forced_points: std::collections::HashSet<usize> = forced_boundaries.iter().map(|(_, point)| *point).collect();
     for boundary in 0..=spans.len() {
         let position = if boundary == spans.len() {
             spans.last().and_then(|span| span.last()).copied()
@@ -182,8 +183,18 @@ fn spline_fit_points(sk: &mut Sketch, curve_points: &[usize], spans: &[Vec<Vec2>
             spans.get(boundary).and_then(|span| span.first()).copied()
         }
         .ok_or_else(|| SketchError::Invalid("missing spline boundary control".into()))?;
-        let existing =
-            curve_points.iter().copied().find(|point| !used.contains(point) && sk.point(*point).is_some_and(|at| at.dist(position) <= 1e-8));
+        let existing = if let Some((_, point)) = forced_boundaries.iter().find(|(index, _)| *index == boundary) {
+            let at = sk.point(*point).ok_or_else(|| SketchError::Invalid("a forced spline joint point is missing".into()))?;
+            if at.dist(position) > 1e-8 || used.contains(point) {
+                return Err(SketchError::Invalid("the accepted spline joint does not match its reconstructed boundary".into()));
+            }
+            Some(*point)
+        } else {
+            curve_points
+                .iter()
+                .copied()
+                .find(|point| !used.contains(point) && !forced_points.contains(point) && sk.point(*point).is_some_and(|at| at.dist(position) <= 1e-8))
+        };
         if let Some(point) = existing {
             used.insert(point);
             fit.push(point);
@@ -498,7 +509,7 @@ impl Sketch {
             return Err(SketchError::Invalid("remove constraints on the spline's handles before converting it".into()));
         }
         let construction = source.construction;
-        let fit = spline_fit_points(self, pts, &spans)?;
+        let fit = spline_fit_points(self, pts, &spans, &[])?;
         self.drop_curves(&guides);
         let ids = install_spline_span_groups(self, &source.id, &fit, &spans, target_degree, construction)?;
         remove_orphan_spline_points(self, &old_parameter_points);
@@ -573,6 +584,19 @@ impl Sketch {
         }
         let curves = [a, b];
         let guides = spline_guides(self, &[source_a.id.clone(), source_b.id.clone()]);
+        let output_joint = joint;
+        let output_root = root(output_joint);
+        let external_use = |point: usize| {
+            self.curves.iter().enumerate().any(|(index, curve)| index != a && index != b && !guides.contains(&index) && curve.kind.uses(point))
+                || self.constraints.iter().any(|constraint| constraint.kind.refers_to_point(point))
+        };
+        for point in [ends_a[*end_a], ends_b[*end_b]] {
+            if point != output_joint && root(point) != output_root && external_use(point) {
+                return Err(SketchError::Invalid(
+                    "joining nearby spline endpoints would detach other geometry or constraints; make the endpoints coincident first".into(),
+                ));
+            }
+        }
         if spline_curve_constraints(self, &curves) || spline_curve_constraints(self, &guides) {
             return Err(SketchError::Invalid("remove constraints on the splines or their handles before joining them".into()));
         }
@@ -613,8 +637,17 @@ impl Sketch {
                 span.reverse();
             }
         }
+        let joint_position = self.point(output_joint).ok_or_else(|| SketchError::Invalid("the selected spline joint has no position".into()))?;
         let last_a = spans_a.last_mut().ok_or_else(|| SketchError::Invalid("the first spline has no spans".into()))?;
         let first_b = spans_b.first_mut().ok_or_else(|| SketchError::Invalid("the second spline has no spans".into()))?;
+        let Some(last_control) = last_a.last_mut() else {
+            return Err(SketchError::Invalid("the first spline's joint span has no endpoint control".into()));
+        };
+        *last_control = joint_position;
+        let Some(first_control) = first_b.first_mut() else {
+            return Err(SketchError::Invalid("the second spline's joint span has no endpoint control".into()));
+        };
+        *first_control = joint_position;
         let order_count = usize::from(degree.saturating_sub(1)) / 2;
         let derivatives_a = span_endpoint_derivatives(last_a, order_count, true)?;
         let derivatives_b = span_endpoint_derivatives(first_b, order_count, false)?;
@@ -622,11 +655,12 @@ impl Sketch {
         set_span_end_derivatives(last_a, &shared_derivatives)?;
         set_span_start_derivatives(first_b, &shared_derivatives)?;
         let mut spans = spans_a;
+        let joint_boundary = spans.len();
         spans.extend(spans_b);
-        let joint_point = ends_a[*end_a];
+        let joint_point = output_joint;
         let mut candidates = pts_a.iter().chain(pts_b).copied().collect::<Vec<_>>();
         candidates.push(joint_point);
-        let fit = spline_fit_points(self, &candidates, &spans)?;
+        let fit = spline_fit_points(self, &candidates, &spans, &[(joint_boundary, output_joint)])?;
         // Keep the first source's id for the joined spline; remove the other curve and both sets
         // of tangent guides only after the exact spans have been collected.
         let mut remove_curves = guides;
@@ -652,11 +686,17 @@ impl Sketch {
     pub fn split_fit_point_spline(&mut self, ci: usize, fit_point: usize) -> Result<(String, String)> {
         let mut candidate = self.clone();
         let pts = candidate.editable_spline(ci)?.to_vec();
-        let (degree, periodic, differentiability, has_parameters, id) = match candidate.curves.get(ci) {
+        let (degree, periodic, differentiability, has_parameters, construction, fixed, id) = match candidate.curves.get(ci) {
             Some(curve) => match &curve.kind {
-                CurveKind::Spline { degree, control: false, periodic, .. } => {
-                    (*degree, *periodic, curve.spline_differentiability(), curve.fit_parameters.is_some(), curve.id.clone())
-                }
+                CurveKind::Spline { degree, control: false, periodic, .. } => (
+                    *degree,
+                    *periodic,
+                    curve.spline_differentiability(),
+                    curve.fit_parameters.is_some(),
+                    curve.construction,
+                    curve.fixed,
+                    curve.id.clone(),
+                ),
                 _ => return Err(SketchError::Invalid("split spline requires an open fit-point spline".into())),
             },
             None => return Err(SketchError::Invalid("unknown spline".into())),
@@ -697,8 +737,10 @@ impl Sketch {
         if segments.len() + 1 != pts.len() {
             return Err(SketchError::Invalid("the spline has incomplete exact spans".into()));
         }
-        let total: f64 = segments.iter().map(Seg2::length).sum();
-        let left_length: f64 = segments.iter().take(at).map(Seg2::length).sum();
+        let length_table = crate::curves::point_along_length_table(&segments)
+            .ok_or_else(|| SketchError::Invalid("the spline has no measurable exact spans".into()))?;
+        let total = *length_table.last().ok_or_else(|| SketchError::Invalid("the spline length table is empty".into()))?;
+        let left_length = *length_table.get(at).ok_or_else(|| SketchError::Invalid("the split point has no cumulative length".into()))?;
         let right_length = total - left_length;
         if !total.is_finite() || left_length <= 1e-12 || right_length <= 1e-12 {
             return Err(SketchError::Invalid("the split would create a zero-length spline".into()));
@@ -793,6 +835,8 @@ impl Sketch {
         let Some(right_curve) = candidate.curves.get_mut(right) else {
             return Err(SketchError::Invalid("the new spline half is missing".into()));
         };
+        right_curve.construction = construction;
+        right_curve.fixed = fixed;
         right_curve.differentiability = Some(differentiability);
         if let Some(parameters) = &fit_parameters {
             right_curve.fit_parameters =
@@ -1269,7 +1313,7 @@ impl Sketch {
     /// the spline would no longer end where it is joined.
     pub fn remove_spline_point(&mut self, ci: usize, p: usize) -> Result<bool> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
-        let CurveKind::Spline { pts, periodic, control, nurbs, .. } = &curve.kind else {
+        let CurveKind::Spline { pts, periodic, control, nurbs, handles, .. } = &curve.kind else {
             return Err(SketchError::WrongKind(curve.id.clone(), "only a spline has points to remove".into()));
         };
         if *control && self.curves.iter().any(|guide| guide.spline_control_polygon_of.as_deref() == Some(curve.id.as_str())) {
@@ -1281,7 +1325,7 @@ impl Sketch {
         if nurbs.is_some() {
             return Err(SketchError::Invalid("a spline with its own knots keeps every control point: its knots would no longer fit the rest".into()));
         }
-        let (pts, periodic) = (pts.clone(), *periodic);
+        let (pts, periodic, stored_handles) = (pts.clone(), *periodic, handles.clone());
         let fit_parameters = curve.fit_parameters.clone();
         if fit_parameters.is_some() && self.fit_point_parameters(ci).is_none() {
             return Err(SketchError::Invalid("spline parameter values do not match the fit points".into()));
@@ -1327,12 +1371,58 @@ impl Sketch {
                 ));
             }
         }
+        let final_tip_replacements = if !periodic && at == last {
+            let final_fit_point = *pts.get(last - 1).ok_or_else(|| SketchError::Invalid("the new final fit point is missing".into()))?;
+            let final_position = self.point(final_fit_point).ok_or_else(|| SketchError::Invalid("the new final fit point has no position".into()))?;
+            let row = stored_handles.get(last - 1).cloned().unwrap_or_default();
+            let mut guides = std::collections::BTreeSet::new();
+            for (index, guide) in self.curves.iter().enumerate().filter(|(_, guide)| own(guide)) {
+                if row.iter().any(|handle| guide.kind.uses(*handle) && guide.kind.uses(final_fit_point)) {
+                    guides.insert(index);
+                }
+            }
+            let mut replacements = Vec::new();
+            for (slot, handle) in row.into_iter().enumerate() {
+                let order = slot + 1;
+                if order.is_multiple_of(2) {
+                    continue;
+                }
+                let current = self.point(handle).ok_or_else(|| SketchError::Invalid("the final derivative handle has no position".into()))?;
+                let replacement = final_position * 2.0 - current;
+                if !replacement.is_finite() || replacement.x.abs() >= crate::MAX_COORD || replacement.y.abs() >= crate::MAX_COORD {
+                    return Err(SketchError::Invalid("reorienting the final derivative handle would exceed the coordinate range".into()));
+                }
+                let scale = 1.0 + current.x.abs().max(current.y.abs()).max(replacement.x.abs()).max(replacement.y.abs());
+                if current.dist(replacement) <= 1e-12 * scale {
+                    continue;
+                }
+                let protected = self.points.get(handle).is_some_and(|point| point.fixed || point.link.is_some() || point.exprs.is_some())
+                    || self.constraints.iter().any(|constraint| constraint.kind.refers_to_point(handle))
+                    || self.curves.iter().enumerate().any(|(index, curve)| index != ci && !own(curve) && curve.kind.uses(handle))
+                    || self.constraints.iter().any(|constraint| constraint.kind.indices().1.iter().any(|curve| guides.contains(curve)));
+                if protected {
+                    return Err(SketchError::Invalid(
+                        "remove constraints and fixed or linked derivative handles before removing the spline endpoint".into(),
+                    ));
+                }
+                replacements.push((handle, replacement));
+            }
+            replacements
+        } else {
+            Vec::new()
+        };
         let mut left = pts;
         left.remove(at);
         if periodic {
             let pos: Vec<Vec2> =
                 left.iter().map(|i| self.point(*i).ok_or_else(|| SketchError::Unknown(format!("point {i}")))).collect::<Result<_>>()?;
             crate::periodic::validate_periodic_points(&pos)?;
+        }
+        for (handle, replacement) in final_tip_replacements {
+            let Some(point) = self.points.get_mut(handle) else {
+                return Err(SketchError::Invalid("the final derivative handle disappeared".into()));
+            };
+            point.pos = replacement;
         }
         // The point's tangent handle (#6502) goes with it: the handle point, and the construction
         // line from the point to it.
@@ -1491,4 +1581,194 @@ fn spread(pos: &[Vec2]) -> f64 {
         hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
     }
     if lo.is_finite() && hi.is_finite() { lo.dist(hi).max(1.0) } else { 1.0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(x: f64, y: f64) -> Vec2 {
+        Vec2::new(x, y)
+    }
+
+    #[test]
+    fn join_preserves_the_selected_joint_id_and_connected_geometry() {
+        let mut sketch = Sketch::new();
+        let first_start = sketch.add_point(v(0.0, 0.0), None).unwrap();
+        let first_end = sketch.add_point(v(10.0, 0.0), None).unwrap();
+        let second_start = sketch.add_point(v(10.0000005, 0.0), None).unwrap();
+        let second_end = sketch.add_point(v(20.0, 0.0), None).unwrap();
+        let first = sketch
+            .add_curve(
+                CurveKind::Spline { pts: vec![first_start, first_end], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() },
+                None,
+            )
+            .unwrap();
+        let second = sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![second_start, second_end],
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let tail = sketch.add_point(v(10.0, 5.0), None).unwrap();
+        sketch.add_line_pts(first_end, tail, None).unwrap();
+
+        let joined = sketch.join_fit_point_splines(first, second, first_end).unwrap();
+        assert!(joined.iter().any(|id| { sketch.curve_index(id).is_some_and(|index| sketch.curves[index].kind.uses(first_end)) }));
+        assert!(
+            sketch
+                .curves
+                .iter()
+                .any(|curve| { curve.id != joined[0] && curve.kind.uses(first_end) && !matches!(&curve.kind, CurveKind::Spline { .. }) })
+        );
+        let exact = sketch.exact_segs(sketch.curve_index(&joined[0]).unwrap()).unwrap();
+        assert_eq!(exact.first().unwrap().start(), v(0.0, 0.0));
+        assert_eq!(exact.last().unwrap().end(), v(20.0, 0.0));
+    }
+
+    #[test]
+    fn join_refuses_selected_joint_that_would_detach_other_geometry() {
+        let mut sketch = Sketch::new();
+        let first_start = sketch.add_point(v(0.0, 0.0), None).unwrap();
+        let first_end = sketch.add_point(v(10.0, 0.0), None).unwrap();
+        let second_start = sketch.add_point(v(10.0000005, 0.0), None).unwrap();
+        let second_end = sketch.add_point(v(20.0, 0.0), None).unwrap();
+        let first = sketch
+            .add_curve(
+                CurveKind::Spline { pts: vec![first_start, first_end], control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() },
+                None,
+            )
+            .unwrap();
+        let second = sketch
+            .add_curve(
+                CurveKind::Spline {
+                    pts: vec![second_start, second_end],
+                    control: false,
+                    degree: 3,
+                    periodic: false,
+                    nurbs: None,
+                    handles: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let tail = sketch.add_point(v(10.0, 5.0), None).unwrap();
+        sketch.add_line_pts(first_end, tail, None).unwrap();
+        let before = sketch.clone();
+
+        assert!(sketch.join_fit_point_splines(first, second, second_start).is_err());
+        assert_eq!(sketch, before, "a refused join must leave connected geometry intact");
+    }
+
+    #[test]
+    fn split_remaps_point_along_with_the_solver_length_measure() {
+        let mut sketch = Sketch::new();
+        let fit = [v(0.0, 0.0), v(8.0, 12.0), v(8.0, 36.0)].into_iter().map(|point| sketch.add_point(point, None).unwrap()).collect::<Vec<_>>();
+        let curve = sketch
+            .add_curve(CurveKind::Spline { pts: fit.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        if let Some(curve) = sketch.curves.get_mut(curve) {
+            curve.fit_parameters = Some(vec![0.0, 1.0, 2.0]);
+            curve.differentiability = Some(1);
+        }
+        sketch.add_spline_handles(curve).unwrap();
+        let rows = match &sketch.curves[curve].kind {
+            CurveKind::Spline { handles, .. } => handles.clone(),
+            _ => panic!("fit-point spline"),
+        };
+        for (handle, tip) in [v(4.0, 0.0), v(8.0, 20.0), v(8.0, 28.0)].into_iter().enumerate() {
+            let point = *rows.get(handle).and_then(|row| row.first()).unwrap();
+            sketch.points[point].pos = tip;
+        }
+        let segments = sketch.exact_segs(curve).unwrap();
+        assert_eq!(segments.len(), 2);
+        let before = crate::curves::point_along(&segments, 0.5).unwrap();
+        assert!(before.y > 16.0, "the 64-chord measure places this point just above y=16: {before:?}");
+        let point = sketch.add_point(before, None).unwrap();
+        sketch.add_constraint(ConstraintKind::PointAlong { p: point, c: curve, at: 0.5 }, None).unwrap();
+
+        sketch.split_fit_point_spline(curve, fit[1]).unwrap();
+        let (side, share) = sketch
+            .constraints
+            .iter()
+            .find_map(|constraint| match &constraint.kind {
+                ConstraintKind::PointAlong { p, c, at } if *p == point => Some((*c, *at)),
+                _ => None,
+            })
+            .unwrap();
+        let after_segments = sketch.exact_segs(side).unwrap();
+        let after = crate::curves::point_along(&after_segments, share).unwrap();
+        assert!(before.dist(after) < 1e-8, "PointAlong moved from {before:?} to {after:?}");
+    }
+
+    #[test]
+    fn split_copies_construction_and_fixed_flags_to_both_halves() {
+        for (construction, fixed) in [(true, false), (false, true), (true, true), (false, false)] {
+            let mut sketch = Sketch::new();
+            let fit = [v(0.0, 0.0), v(10.0, 8.0), v(20.0, 0.0)].into_iter().map(|point| sketch.add_point(point, None).unwrap()).collect::<Vec<_>>();
+            let curve = sketch
+                .add_curve(CurveKind::Spline { pts: fit.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+                .unwrap();
+            if let Some(curve) = sketch.curves.get_mut(curve) {
+                curve.construction = construction;
+                curve.fixed = fixed;
+            }
+
+            let (left_id, right_id) = sketch.split_fit_point_spline(curve, fit[1]).unwrap();
+            for id in [left_id, right_id] {
+                let index = sketch.curve_index(&id).unwrap();
+                assert_eq!(sketch.curves[index].construction, construction);
+                assert_eq!(sketch.curves[index].fixed, fixed);
+            }
+        }
+    }
+
+    fn straight_polynomial_cubic() -> (Sketch, usize, Vec<usize>, usize) {
+        let mut sketch = Sketch::new();
+        let fit = [v(0.0, 0.0), v(10.0, 0.0), v(20.0, 0.0)].into_iter().map(|point| sketch.add_point(point, None).unwrap()).collect::<Vec<_>>();
+        let curve = sketch
+            .add_curve(CurveKind::Spline { pts: fit.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        if let Some(curve) = sketch.curves.get_mut(curve) {
+            curve.fit_parameters = Some(vec![0.0, 1.0, 2.0]);
+            curve.differentiability = Some(1);
+        }
+        sketch.add_spline_handles(curve).unwrap();
+        let handle = match &sketch.curves[curve].kind {
+            CurveKind::Spline { handles, .. } => *handles.get(1).and_then(|row| row.first()).unwrap(),
+            _ => panic!("fit-point spline"),
+        };
+        (sketch, curve, fit, handle)
+    }
+
+    #[test]
+    fn removing_an_endpoint_reorients_the_new_final_tangent_and_refuses_a_fixed_tip() {
+        let (mut sketch, curve, fit, handle) = straight_polynomial_cubic();
+        let joint = sketch.point(fit[1]).unwrap();
+        let old_tip = sketch.point(handle).unwrap();
+        let expected_tip = joint * 2.0 - old_tip;
+        assert!(old_tip.dist(expected_tip) > 1.0);
+        let constraint = sketch.add_constraint(ConstraintKind::Fix { p: handle }, None).unwrap();
+        let before = sketch.clone();
+        assert!(sketch.remove_spline_point(curve, fit[2]).is_err());
+        assert_eq!(sketch, before, "a protected derivative tip cannot be moved by a refused removal");
+        sketch.constraints.retain(|item| item.id != constraint);
+
+        assert_eq!(sketch.remove_spline_point(curve, fit[2]), Ok(true));
+        let final_handle = match &sketch.curves[curve].kind {
+            CurveKind::Spline { handles, .. } => *handles.last().and_then(|row| row.first()).unwrap(),
+            _ => panic!("fit-point spline"),
+        };
+        assert_eq!(final_handle, handle);
+        assert!(sketch.point(final_handle).unwrap().dist(expected_tip) < 1e-9);
+        let final_span = sketch.exact_segs(curve).unwrap().pop().unwrap();
+        assert!(final_span.point_at(0.9).x < 10.0, "the curve must approach its endpoint monotonically");
+    }
 }

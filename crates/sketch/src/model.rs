@@ -2630,6 +2630,7 @@ impl Sketch {
             return Err(SketchError::Invalid("parameter scaling requires an open polynomial fit-point spline".into()));
         }
         target.fit_parameters = Some(next);
+        self.refresh_pattern_shapes();
         self.refresh_spline_derivative_cache()?;
         self.validate_spline_handles()
     }
@@ -3286,10 +3287,21 @@ impl Sketch {
 
     /// [`Sketch::add_curve`], with the ids a [`SketchBatch`] keeps when given.
     fn add_curve_with(&mut self, kind: CurveKind, id: Option<&str>, taken: Option<&HashSet<String>>) -> Result<usize> {
-        let mut candidate = self.clone();
-        let index = candidate.add_curve_in_place(kind, id, taken)?;
-        *self = candidate;
-        Ok(index)
+        // Most curve kinds finish every fallible check before the push. Cloning a sketch for
+        // each one in a batch makes SharedVec copy every earlier curve on each push. Stage only
+        // polynomial splines whose derivative rows can still fail after their curve is added.
+        let adds_derivative_rows = matches!(
+            &kind,
+            CurveKind::Spline { control: false, degree: 5 | 7 | 9, handles, .. } if handles.is_empty()
+        );
+        if adds_derivative_rows {
+            let mut candidate = self.clone();
+            let index = candidate.add_curve_in_place(kind, id, taken)?;
+            *self = candidate;
+            Ok(index)
+        } else {
+            self.add_curve_in_place(kind, id, taken)
+        }
     }
 
     fn add_curve_in_place(&mut self, kind: CurveKind, id: Option<&str>, taken: Option<&HashSet<String>>) -> Result<usize> {
@@ -3559,8 +3571,19 @@ impl Sketch {
     /// Put visible derivative handles of `curves` back where their fit points put them. Hidden
     /// continuity values remain solver-owned and are refreshed after the solve.
     pub fn renew_natural_handles(&mut self, curves: &[usize]) {
+        self.renew_natural_handles_with_fixed(curves, &[]);
+    }
+
+    /// [`Sketch::renew_natural_handles`], leaving explicitly held points where the caller put
+    /// them even when the spline's natural handles would otherwise move them.
+    pub fn renew_natural_handles_with_fixed(&mut self, curves: &[usize], fixed: &[usize]) {
         // A handle held in place (fixed, or by a Fix constraint) stays where it is.
-        let locked = self.locked_points();
+        let mut locked = self.locked_points();
+        for point in fixed {
+            if let Some(is_locked) = locked.get_mut(*point) {
+                *is_locked = true;
+            }
+        }
         for &curve in curves {
             let Some((ids, natural)) = self.natural_handles(curve) else { continue };
             for (id, at) in ids.iter().zip(natural) {
@@ -3885,8 +3908,11 @@ impl Sketch {
             }
         }
         let noneditable = self.noneditable_derivative_points();
-        if self.constraints.iter().any(|constraint| noneditable.iter().any(|point| constraint.kind.refers_to_point(*point))) {
-            return Err(SketchError::Invalid("non-editable spline derivative points cannot be constrained".into()));
+        for constraint in &self.constraints {
+            let (points, _) = constraint.kind.indices();
+            if points.iter().any(|point| noneditable.contains(point)) {
+                return Err(SketchError::Invalid("non-editable spline derivative points cannot be constrained".into()));
+            }
         }
         for curve in &self.curves {
             if let Some(parent) = curve.spline_guide_owner()

@@ -40,17 +40,11 @@ pub const MAX_SPLINE_POINTS: usize = 500;
 /// Chords per curved piece when [`point_along`] measures its length.
 const ALONG_SAMPLES: usize = 64;
 
-/// The point at share `at` (0 to 1) of the length of the pieces `segs`, measured along them from
-/// the first one's start. Lines and arcs are measured exactly; other pieces over
-/// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
-/// `None` without pieces or for a share that is not a number.
-pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+fn point_along_tables(segs: &[cad_values::Seg2]) -> Option<(Vec<Vec<f64>>, Vec<f64>)> {
     use cad_values::Seg2;
-    let first = segs.first()?;
-    if !at.is_finite() {
+    if segs.is_empty() {
         return None;
     }
-    // Per piece: its cumulative lengths at t = i / n.
     let tables: Vec<Vec<f64>> = segs
         .iter()
         .map(|s| match *s {
@@ -59,19 +53,45 @@ pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
             _ => {
                 let mut acc = 0.0;
                 let mut prev = s.point_at(0.0);
-                let mut t = Vec::with_capacity(ALONG_SAMPLES + 1);
-                t.push(0.0);
+                let mut table = Vec::with_capacity(ALONG_SAMPLES + 1);
+                table.push(0.0);
                 for i in 1..=ALONG_SAMPLES {
                     let q = s.point_at(i as f64 / ALONG_SAMPLES as f64);
                     acc += prev.dist(q);
                     prev = q;
-                    t.push(acc);
+                    table.push(acc);
                 }
-                t
+                table
             }
         })
         .collect();
-    let total: f64 = tables.iter().filter_map(|t| t.last()).sum();
+    let mut cumulative = Vec::with_capacity(tables.len() + 1);
+    cumulative.push(0.0);
+    for table in &tables {
+        let length = table.last().copied()?;
+        let total = cumulative.last().copied()? + length;
+        cumulative.push(total);
+    }
+    Some((tables, cumulative))
+}
+
+/// Cumulative piece lengths at each segment boundary, measured the same way as [`point_along`].
+/// Lines and arcs are exact; each other piece uses the same 64 chords as the solver.
+pub(crate) fn point_along_length_table(segs: &[cad_values::Seg2]) -> Option<Vec<f64>> {
+    point_along_tables(segs).map(|(_, cumulative)| cumulative)
+}
+
+/// The point at share `at` (0 to 1) of the length of the pieces `segs`, measured along them from
+/// the first one's start. Lines and arcs are measured exactly; other pieces over
+/// [`ALONG_SAMPLES`] chords each. The point is evaluated on its piece, so it lies on the curve.
+/// `None` without pieces or for a share that is not a number.
+pub fn point_along(segs: &[cad_values::Seg2], at: f64) -> Option<Vec2> {
+    let first = segs.first()?;
+    if !at.is_finite() {
+        return None;
+    }
+    let (tables, cumulative) = point_along_tables(segs)?;
+    let total = cumulative.last().copied()?;
     if !(total.is_finite() && total > 1e-12) {
         return Some(first.start());
     }

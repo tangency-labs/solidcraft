@@ -852,8 +852,14 @@ fn global_endpoint_derivative(
     at_end: bool,
     interval: f64,
 ) -> Result<Vec2> {
-    let value = endpoint_derivative(controls, degree, order, at_end)?
-        / crate::math::det::powi(interval, order as i32);
+    let divisor = crate::math::det::powi(interval, order as i32);
+    // Vec2's `/` treats a divisor small relative to either component as zero and returns the
+    // numerator unchanged. Global derivatives must scale both components even when h^order is
+    // tiny compared with the local derivative.
+    let value = divided(
+        endpoint_derivative(controls, degree, order, at_end)?,
+        divisor,
+    );
     if !bounded(value) {
         return bad("global Bernstein derivative is outside the supported range");
     }
@@ -1554,4 +1560,42 @@ fn solve_block_tridiagonal(
         next_solution = *current;
     }
     Ok(solution)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        endpoint_derivative, fit_point_spline_beziers_with_parameters, global_endpoint_derivative,
+    };
+    use crate::math::Vec2;
+
+    #[test]
+    fn a_small_first_interval_cannot_hide_an_out_of_range_global_acceleration() {
+        let points = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0)];
+        let tips = [
+            vec![points[0]],
+            vec![Vec2::new(4.0 / 3.0, 0.0)],
+            vec![points[2]],
+        ];
+        let parameters = [0.0, 1e-6, 1.0];
+
+        // With a zero first tangent and a unit tangent at the joint, the first cubic's local
+        // second derivative is about -6. Dividing by the stored interval squared gives a true
+        // global derivative outside the supported range. Vector `/` used to leave -6 unchanged,
+        // so the fitter accepted a spline whose two spans were not C2 in the stored parameter.
+        let controls = [
+            Vec2::ZERO,
+            Vec2::ZERO,
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 0.0),
+        ];
+        let local = endpoint_derivative(&controls, 3, 2, true).unwrap();
+        assert!((local.x + 6.0).abs() < 1e-12);
+        assert!(global_endpoint_derivative(&controls, 3, 2, true, parameters[1]).is_err());
+
+        assert!(
+            fit_point_spline_beziers_with_parameters(&points, &tips, 3, 2, &parameters).is_err(),
+            "the fitter must not accept an inconsistent C2 solution when its true global derivative is unrepresentable"
+        );
+    }
 }

@@ -206,7 +206,7 @@ pub(super) fn drag_entity(
     // Whether the sketch follows step `t` (with the tangent lines' far ends held, else free).
     let held = |sk: &mut Sketch, last: &Geometry, t: f64, budget: &mut Budget| {
         path.apply(sk, t);
-        sk.renew_natural_handles(&natural);
+        sk.renew_natural_handles_with_fixed(&natural, fixed);
         let kept = keep.as_ref().is_some_and(|keep| {
             let ok = counted_solve(sk, keep, Some(&last.pos), Analysis::StatusOnly, Some(&mut *budget)).ok()
                 && !last.sweep_wrapped(sk)
@@ -214,7 +214,7 @@ pub(super) fn drag_entity(
             if !ok {
                 last.restore(sk);
                 path.apply(sk, t);
-                sk.renew_natural_handles(&natural);
+                sk.renew_natural_handles_with_fixed(&natural, fixed);
             }
             ok
         });

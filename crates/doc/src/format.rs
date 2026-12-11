@@ -764,9 +764,16 @@ pub(crate) fn repair_spline_handles(sketch: &mut solidcraft_sketch::Sketch) -> R
     }
     obsolete_points.sort_unstable();
     obsolete_points.dedup();
-    let used_points: BTreeSet<usize> = sketch.curves.iter().flat_map(|curve| curve.kind.point_ids()).collect();
-    obsolete_points.retain(|point| *point != 0 && !used_points.contains(point));
-    sketch.remove_points(&obsolete_points);
+    if !obsolete_points.is_empty() {
+        let used_points: BTreeSet<usize> = sketch
+            .curves
+            .iter()
+            .flat_map(|curve| curve.kind.point_ids())
+            .chain(sketch.constraints.iter().flat_map(|constraint| constraint.kind.indices().0))
+            .collect();
+        obsolete_points.retain(|point| *point != 0 && !used_points.contains(point));
+        sketch.remove_points(&obsolete_points);
+    }
     for curve in &mut sketch.curves {
         let mut orphan = false;
         for owner in [&mut curve.spline_handle_of, &mut curve.spline_control_polygon_of] {
@@ -1586,6 +1593,28 @@ mod tests {
             );
             assert!(sketch.curves.iter().all(|c| c.spline_handle_of.is_none()));
         }
+    }
+
+    #[test]
+    fn loading_keeps_a_constraint_on_a_replaced_spline_handle() {
+        use solidcraft_sketch::ConstraintKind;
+
+        let (mut doc, mut sketch) = tangent_line_fixture();
+        let handle = sketch.point(10).unwrap();
+        let origin = sketch.point(0).unwrap();
+        let constraint_id = sketch.add_constraint(ConstraintKind::Distance { p: 0, q: 10, value: origin.dist(handle) }, None).unwrap();
+        let crate::FeatureKind::Sketch { sketch: saved, .. } = &mut doc.features[0].kind else { panic!("sketch") };
+        *saved = sketch;
+        let mut json = serde_json::to_value(doc).unwrap();
+        json["features"][0]["sketch"]["curves"][0]["handles"] = serde_json::json!([10, 11, 10, 12, 13, 14]);
+
+        let loaded = read(&json.to_string()).unwrap();
+        let crate::FeatureKind::Sketch { sketch, .. } = &loaded.features[0].kind else { panic!("sketch") };
+        let constraint = sketch.constraints.iter().find(|constraint| constraint.id == constraint_id).unwrap();
+        let ConstraintKind::Distance { p, q, .. } = constraint.kind else { panic!("distance constraint") };
+        assert_eq!(p, 0);
+        assert_eq!(q, 10);
+        assert_eq!(sketch.point(q), Some(handle));
     }
 
     #[test]

@@ -807,7 +807,7 @@ fn horizontal_vertical_accepts_spline_tangent_handles_from_viewport_and_preselec
 }
 
 /// The two displayed halves of a fit-point tangent represent one stored derivative handle. Drag
-/// each half through every normal/Alt target type, both free and axis-constrained, and verify that
+/// each half through normal and modifier-assisted target types, both free and axis-constrained, and verify that
 /// the clicked arm or tip never follows the pointer in reverse.
 #[test]
 fn mirrored_spline_tangent_drag_directions_are_consistent() {
@@ -861,8 +861,15 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
         (h, fit_id, handle_id, fit, handle, axis)
     }
 
-    fn drag(h: &mut Harness, from: Vec2, to: Vec2, alt: bool, mirrored: bool) -> (Option<bool>, bool, String) {
-        let modifiers = if alt { egui::Modifiers::ALT } else { egui::Modifiers::NONE };
+    fn drag(h: &mut Harness, from: Vec2, to: Vec2, spline_modifier: bool, mirrored: bool) -> (Option<bool>, bool, String) {
+        let modifiers = if spline_modifier {
+            match crate::prefs::spline_gesture_modifier(&h.app.preferences) {
+                crate::prefs::SplineGestureModifier::Alt => egui::Modifiers::ALT,
+                crate::prefs::SplineGestureModifier::Ctrl => egui::Modifiers::CTRL,
+            }
+        } else {
+            egui::Modifiers::NONE
+        };
         let start = screen(h, from.x, from.y);
         let end = screen(h, to.x, to.y);
         let rect = h.app.viewport.rect.unwrap_or_else(|| egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0)));
@@ -882,7 +889,11 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
         }
         let tangent_mode = crate::viewport::alt_spline_drag_tangent_mode(&h.app);
         let point_drag_captured = h.app.viewport.point_drag.is_some();
-        assert_eq!(tangent_mode.is_some(), alt, "Alt target capture should match the modifier for drag from {from:?} to {to:?}, mirrored={mirrored}");
+        assert_eq!(
+            tangent_mode.is_some(),
+            spline_modifier,
+            "spline target capture should match the modifier for drag from {from:?} to {to:?}, mirrored={mirrored}"
+        );
         assert_eq!(h.app.cam, camera, "a tangent drag must not navigate the view");
         h.frame_with_modifiers(
             vec![egui::Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers }],
@@ -910,7 +921,7 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
     }
 
     for mode in [None, Some("horizontal"), Some("vertical")] {
-        for alt in [false, true] {
+        for spline_modifier in [false, true] {
             for target in [Target::Arm, Target::Tip] {
                 for mirrored in [false, true] {
                     let (mut h, fit_id, handle_id, initial_fit, initial_handle, axis) = fixture(mode);
@@ -921,12 +932,12 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
                             for (component, delta) in
                                 [("constraint axis", axis * 1.5), ("perpendicular to constraint", Vec2::new(-axis.y, axis.x) * 1.5)]
                             {
-                                let (tangent_mode, point_drag_captured, start_hits) = drag(&mut h, tip, tip + delta, alt, mirrored);
-                                if alt {
+                                let (tangent_mode, point_drag_captured, start_hits) = drag(&mut h, tip, tip + delta, spline_modifier, mirrored);
+                                if spline_modifier {
                                     assert_eq!(
                                         tangent_mode,
                                         Some(false),
-                                        "Alt tip was not classified as a direct handle drag: mode={mode:?}, mirrored={mirrored}"
+                                        "modifier tip was not classified as a direct handle drag: mode={mode:?}, mirrored={mirrored}"
                                     );
                                 }
                                 let (fit_after, handle_after) = tangent(&h, &fit_id, &handle_id);
@@ -934,12 +945,12 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
                                 let movement = tip_after - tip;
                                 assert!(
                                     movement.dot(delta) > 0.1,
-                                    "tip reversed or failed to move {component}: mode={mode:?}, Alt={alt}, mirrored={mirrored}, captured={point_drag_captured}, moved={movement:?}, mouse={delta:?}, hits={start_hits}"
+                                    "tip reversed or failed to move {component}: mode={mode:?}, spline_modifier={spline_modifier}, mirrored={mirrored}, captured={point_drag_captured}, moved={movement:?}, mouse={delta:?}, hits={start_hits}"
                                 );
                                 tip = tip_after;
                             }
                         }
-                        Target::Arm if alt && mode.is_some() => {
+                        Target::Arm if spline_modifier && mode.is_some() => {
                             let start = initial_fit + (initial_tip - initial_fit) * 0.55;
                             let (fit_before, handle_before) = tangent(&h, &fit_id, &handle_id);
                             let end = start + Vec2::new(-axis.y, axis.x) * 2.0;
@@ -953,7 +964,7 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
                             assert_eq!(fit_after, fit_before, "constrained arm drag moved its fit point: mode={mode:?}, mirrored={mirrored}");
                             assert_eq!(handle_after, handle_before, "constrained arm drag changed its handle: mode={mode:?}, mirrored={mirrored}");
                         }
-                        Target::Arm if alt => {
+                        Target::Arm if spline_modifier => {
                             let start = initial_fit + (initial_tip - initial_fit) * 0.55;
                             let theta: f64 = 0.12;
                             let vector = start - initial_fit;
@@ -970,7 +981,7 @@ fn mirrored_spline_tangent_drag_directions_are_consistent() {
                             let after_vector = tip_after - fit_after;
                             assert!(
                                 (after_vector.len() - before_vector.len()).abs() < 1e-3,
-                                "Alt arm drag changed length: {mode:?}, mirrored={mirrored}"
+                                "modifier arm drag changed length: {mode:?}, mirrored={mirrored}"
                             );
                             let angle = signed_angle(before_vector, after_vector);
                             assert!(

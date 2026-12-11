@@ -4239,21 +4239,21 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
             (Some(c), Some(m)) => vec![LinkGeom::Ellipse { c: map(c), major: map(m), minor: *r }],
             _ => Vec::new(),
         },
-        Some(CurveKind::Spline { control: false, degree, .. }) if *degree > 3 => {
+        Some(CurveKind::Spline { control: false, degree, .. })
+            if *degree > 3 || sk.curves.get(ci).is_some_and(|curve| curve.fit_parameters.is_some()) =>
+        {
             let mut projected = Vec::new();
             for piece in sk.exact_segs(ci).ok_or_else(|| DocError::Invalid("invalid fit-point spline".into()))? {
-                let Seg2::Bezier { n, p } = piece else { return Err(DocError::Invalid("invalid polynomial fit span".into())) };
+                let (controls, degree) = match piece {
+                    Seg2::Cubic { p0, p1, p2, p3 } => (vec![p0, p1, p2, p3], 3),
+                    Seg2::Bezier { n, p } => {
+                        (p.get(..=usize::from(n)).ok_or_else(|| DocError::Invalid("invalid polynomial fit span".into()))?.to_vec(), usize::from(n))
+                    }
+                    _ => return Err(DocError::Invalid("invalid polynomial fit span".into())),
+                };
                 projected.extend(
-                    solidcraft_kernel::projection::project_control(
-                        from,
-                        to,
-                        &p[..=usize::from(n)],
-                        usize::from(n),
-                        None,
-                        edge_on,
-                        solidcraft_sketch::MAX_COORD,
-                    )
-                    .map_err(|e| DocError::Invalid(e.to_string()))?,
+                    solidcraft_kernel::projection::project_control(from, to, &controls, degree, None, edge_on, solidcraft_sketch::MAX_COORD)
+                        .map_err(|e| DocError::Invalid(e.to_string()))?,
                 );
             }
             projection_links(projected)?
@@ -6481,6 +6481,23 @@ mod exact_loop_tests {
 mod projection_cache_tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn parameterized_cubic_projection_preserves_exact_spans() {
+        let mut sketch = Sketch::new();
+        let fit: Vec<usize> =
+            [(0.0, 0.0), (2.0, 7.0), (14.0, -1.0), (20.0, 5.0)].into_iter().map(|(x, y)| sketch.add_point(Vec2::new(x, y), None).unwrap()).collect();
+        let curve = sketch
+            .add_curve(CurveKind::Spline { pts: fit, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, Some("s1"))
+            .unwrap();
+        sketch.add_spline_handles(curve).unwrap();
+        sketch.convert_cubic_fit_point_spline_to_polynomial(curve).unwrap();
+        assert!(sketch.curves[curve].fit_parameters.is_some());
+
+        let expected: Vec<LinkGeom> = sketch.exact_segs(curve).unwrap().iter().map(LinkGeom::from_seg).collect::<Option<_>>().unwrap();
+        let projected = project_sketch_curve(&sketch, &Plane::XY, curve, &Plane::XY).unwrap();
+        assert_eq!(projected, expected);
+    }
 
     fn vec2_bits(v: Vec2) -> [u64; 2] {
         [v.x.to_bits(), v.y.to_bits()]

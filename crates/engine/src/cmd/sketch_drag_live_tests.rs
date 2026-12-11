@@ -328,6 +328,25 @@ fn a_live_drag_is_open_from_its_first_frame_until_its_end() {
     assert!(!s.live_drag_open(), "another change to the design ends the drag");
 }
 
+#[test]
+fn a_live_drag_keeps_one_undo_step_when_history_is_full() {
+    let (mut s, _) = extruded();
+    let before = s.doc.clone();
+    let old_step = crate::Snapshot::of(&s, "older work");
+    s.undo = vec![old_step; crate::MAX_UNDO];
+
+    frames(&mut s, 3, true);
+    run(&mut s, "sketch.drag_end", json!({}));
+
+    assert_eq!(s.undo.len(), crate::MAX_UNDO, "history stays within its cap");
+    assert!(
+        std::sync::Arc::ptr_eq(&s.undo.last().expect("the drag's undo step").doc, &before),
+        "the gesture keeps its initial snapshot even when older history is full"
+    );
+    run(&mut s, "edit.undo", json!({}));
+    assert!(std::sync::Arc::ptr_eq(&s.doc, &before), "one undo restores the pre-drag sketch");
+}
+
 fn sketch_of(s: &Session) -> solidcraft_sketch::Sketch {
     s.active_sketch.and_then(|i| s.doc.sketch(i).ok()).cloned().expect("sketch mode")
 }
@@ -550,6 +569,33 @@ fn untouched_spline_handles_follow_a_dragged_fit_point() {
     for (h, b) in handles.iter().zip(&before) {
         assert!(sk.points[*h].pos.dist(*b) < 1e-6, "a turned spline keeps its handles");
     }
+}
+
+/// Explicitly fixed spline tips keep their positions while natural handles follow a drag.
+#[test]
+fn a_fixed_natural_spline_tip_does_not_renew_during_drag() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let id = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 0]], "connect": false}))["curves"][0]
+        .as_str()
+        .expect("a spline")
+        .to_owned();
+    run(&mut s, "sketch.spline.handles", json!({"curve": id}));
+    let sk = sketch_of(&s);
+    let curve = sk.curve_index(&id).expect("the spline");
+    let solidcraft_sketch::CurveKind::Spline { pts, handles, .. } = &sk.curves[curve].kind else { panic!("a spline") };
+    let fixed_tip = handles[0][0];
+    let fixed_id = sk.points[fixed_tip].id.clone();
+    let end_id = sk.points[pts[1]].id.clone();
+    let before = sk.points[fixed_tip].pos;
+
+    run(&mut s, "sketch.drag", json!({"entity": end_id, "from": [10, 0], "to": [20, 0], "fixed": [fixed_id]}));
+
+    let sk = sketch_of(&s);
+    let fixed_tip = sk.resolve_point(&fixed_id).expect("the fixed tangent tip");
+    let end = sk.resolve_point(&end_id).expect("the dragged fit point");
+    assert!(sk.points[fixed_tip].pos.dist(before) < 1e-9, "the explicitly fixed tip stays put");
+    assert!(sk.points[end].pos.dist(cad_values::Vec2::new(20.0, 0.0)) < 1e-6, "the fit point follows the drag");
 }
 
 /// #4069: dragging one member of a group, a point or a curve, live or not, moves the whole group

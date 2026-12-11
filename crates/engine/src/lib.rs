@@ -5358,9 +5358,16 @@ impl Session {
                         }
                         false
                     };
-                    if saves {
+                    // Keep the first frame's pre-drag snapshot as the undo step for the whole
+                    // gesture. The viewport also truncates later frames to that point, but that
+                    // cannot recover the snapshot after a full undo history evicts it from the
+                    // front. A live edit on the same active sketch is a continuation until
+                    // `sketch.drag_end` or another design change closes the drag.
+                    let coalesces_live_drag = self.live_drag && live_edit.as_ref().is_some_and(|edit| before.active_sketch == Some(edit.sketch));
+                    if saves && !coalesces_live_drag {
                         // An operation for usage statistics: the action that made this undo step
-                        // (`usage`). A drag's frames make none until it ends; replays make none.
+                        // (`usage`). A live drag counts on its first frame; later frames coalesce
+                        // into that step, and replays make none.
                         #[cfg(feature = "usage-stats")]
                         if usage_clock.is_some() {
                             usage::note(usage::Bucket::Operations, spec.id);
