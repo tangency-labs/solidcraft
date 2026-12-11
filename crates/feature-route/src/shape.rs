@@ -399,6 +399,7 @@ pub fn lengths_for_cut(points: &[Vec3], cut: f64) -> Option<Vec<f64>> {
 /// one its unit `normal` names — the cable stays where the wall's clearance is zero or above.
 /// The plane's own geometry lives in cad-geom with the kernel's shared maths.
 pub use cad_geom::lean_geom::LeanWall as Wall;
+use cad_geom::lean_geom::normal_turn;
 use cad_geom::lean_geom::{
     GuideProfile, angle_on, cyl_basis, cyl_point, cyl_tangent, line_param, normal_share, plane_shadow, shadow_dir, slid_off, tangent_shares,
     turn_share,
@@ -1835,10 +1836,6 @@ impl Problem {
                     // these terms are zero there.
                     if on.is_stretch() {
                         let end_rows = (self.closure_count() + on.held.len()) * nx;
-                        let curvature = match &self.wall {
-                            Some((Wall::Cylinder { axis, radius, .. }, _)) => Some((*axis, *radius)),
-                            _ => None,
-                        };
                         if i == on.first() {
                             let end_normal = held_normals.first().copied().flatten().unwrap_or_else(|| Vec3::new(0.0, 1.0, 0.0));
                             let (u, v) = tangent_basis(t);
@@ -1848,7 +1845,7 @@ impl Problem {
                             // The first end's endpoint sits where the EARLIER segments put
                             // it: each of their direction shares turns the normal the
                             // tangent row reads.
-                            if let Some((axis, radius)) = curvature
+                            if let Some((wall, _)) = &self.wall
                                 && let Some(n) = held_normals.first().copied().flatten()
                             {
                                 let step = self.lengths[on.span] / self.n[on.span] as f64;
@@ -1856,11 +1853,7 @@ impl Problem {
                                     let Some(cj) = self.tangent_col[on.span].get(j).copied().flatten() else { continue };
                                     let (uj, vj) = tangent_basis(st.t[on.span][j]);
                                     for (dir, col) in [(uj, cj), (vj, cj + 1)] {
-                                        // The normal's turn under the endpoint's move
-                                        // `step · dir`: the shape operator, the tangent's
-                                        // own share of it.
-                                        let delta = step / radius * (t.dot(dir) - t.dot(n) * dir.dot(n) - t.dot(axis) * dir.dot(axis));
-                                        a[end_rows + col] += delta;
+                                        a[end_rows + col] += normal_turn(wall, t, n, dir, step);
                                     }
                                 }
                             }
@@ -1877,20 +1870,18 @@ impl Problem {
                             // reads - its own segment's (u and v perpendicular to t, the
                             // tangent's own share of the turn dropping out) and every
                             // earlier one's.
-                            if let Some((axis, radius)) = curvature
+                            if let Some((wall, _)) = &self.wall
                                 && let Some(n) = held_normals.last().copied().flatten()
                             {
                                 let step = self.lengths[on.span] / self.n[on.span] as f64;
                                 for (dir, col) in [(u, ci), (v, ci + 1)] {
-                                    let delta = step / radius * (t.dot(dir) - t.dot(n) * dir.dot(n) - t.dot(axis) * dir.dot(axis));
-                                    a[end_rows + nx + col] += delta;
+                                    a[end_rows + nx + col] += normal_turn(wall, t, n, dir, step);
                                 }
                                 for j in 0..on.last() - 1 {
                                     let Some(cj) = self.tangent_col[on.span].get(j).copied().flatten() else { continue };
                                     let (uj, vj) = tangent_basis(st.t[on.span][j]);
                                     for (dir, col) in [(uj, cj), (vj, cj + 1)] {
-                                        let delta = step / radius * (t.dot(dir) - t.dot(n) * dir.dot(n) - t.dot(axis) * dir.dot(axis));
-                                        a[end_rows + nx + col] += delta;
+                                        a[end_rows + nx + col] += normal_turn(wall, t, n, dir, step);
                                     }
                                 }
                             }

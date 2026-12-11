@@ -6,6 +6,18 @@ use cad_values::Vec3;
 
 use crate::vec_geom::Vec3Geom;
 
+/// How much an end-tangency row's residual turns as its endpoint moves: a cylinder's
+/// normal is its position's own (the shape operator 1/r), so a direction share `dir` that
+/// moves the endpoint by `step` along it turns the normal, and the row's own tangent `t`
+/// reads its share of the turn. A plane's normal never turns (0).
+#[must_use]
+pub fn normal_turn(wall: &LeanWall, t: Vec3, normal: Vec3, dir: Vec3, step: f64) -> f64 {
+    let LeanWall::Cylinder { axis, radius, .. } = *wall else {
+        return 0.0;
+    };
+    step / radius * (t.dot(dir) - t.dot(normal) * dir.dot(normal) - t.dot(axis) * dir.dot(axis))
+}
+
 /// A wall a cable leans on: a plane, or a rounded one (a cylinder). The cable stays where the
 /// wall's `clearance` is zero or above, and leans on it where the clearance is zero — the
 /// touch's `outward` naming the cable's own side, the side the wall pushes it to.
