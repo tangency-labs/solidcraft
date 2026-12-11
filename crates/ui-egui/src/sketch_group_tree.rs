@@ -133,7 +133,7 @@ pub(crate) fn browser_rows(app: &mut SolveApp, rows: &mut Rows<'_>, sketch: u64,
         let key = format!("group:{sketch}:{}:{}", placement_key(occurrence), entry.id);
         let hit = node_row(
             rows,
-            Spec { key: &key, item: true, class: crate::browser::class::SKETCH_GROUP, ..Default::default() },
+            Spec { key: &key, picks: true, class: crate::browser::class::SKETCH_GROUP, ..Default::default() },
             Row { depth, icon: "c_group", label: &entry.label, name: true, selected: entry.selected, dim, ..Default::default() },
         );
         if let Some(rect) = hit.rect {

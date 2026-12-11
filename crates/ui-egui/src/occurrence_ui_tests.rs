@@ -1590,6 +1590,40 @@ fn with_every_row_off_the_keys_pass_over_folders_as_before() {
     key(&mut h, "ArrowLeft");
     assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "out to the part, past the folder");
     assert!(crate::scenario::handle_at("row:Body2").is_some(), "the folder stays open");
+    h.step(&json!({"click": {"handle": "row:Body1"}})).unwrap();
+    h.frames(2);
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.session.selection, vec![Sel::Occurrence { path: vec![part] }], "Up from the first body: the part");
+    assert!(h.app.tree.picked_components.is_empty(), "no component row is an item: none is picked");
+}
+
+/// An arrow key with Cmd/Ctrl held lands on a row as a plain key does: back on the design's row,
+/// picked already, it keeps it picked, where a Ctrl click would unpick it.
+#[test]
+fn ctrl_with_an_arrow_key_never_unpicks_the_row_it_lands_on() {
+    let mut h = Harness::new();
+    h.app.preferences.browser_components_open = true;
+    h.app.preferences.look_at_anim = false;
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    h.frames(3);
+    let key = |h: &mut Harness, key: &str, ctrl: bool| {
+        h.step(&json!({"key": key, "ctrl": ctrl, "cmd": ctrl})).unwrap();
+        h.frames(2);
+    };
+    click(&mut h, &[part], "row");
+    key(&mut h, "ArrowLeft", false);
+    key(&mut h, "ArrowLeft", false);
+    assert_eq!(h.app.tree.picked_components, [0], "out to the design's row");
+    // The Browser takes the keys with Ctrl held: Ctrl+Up back onto the row picks it.
+    key(&mut h, "ArrowDown", true);
+    h.app.tree.picked_components.clear();
+    key(&mut h, "ArrowUp", true);
+    assert_eq!(h.app.tree.picked_components, [0], "Ctrl+Up picks the design's row");
+    key(&mut h, "ArrowDown", true);
+    key(&mut h, "ArrowUp", true);
+    assert_eq!(h.app.tree.picked_components, [0], "Ctrl+Up back onto it keeps it picked");
 }
 
 /// #29270: a part's origin axis, picked by its Browser row while the part's Origin folder is off

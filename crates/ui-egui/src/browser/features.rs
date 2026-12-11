@@ -420,7 +420,7 @@ fn pass_over(app: &mut SolveApp, rows: &mut Rows<'_>, here: &Here, (index, depth
     let rect = window.pass(rows.ui());
     write_order_key(here, id, key);
     app.tree.remember(key);
-    rows.pass(node_id(key), depth, Selectable::Yes(0));
+    rows.pass(node_id(key), depth, Selectable::Yes(0), rect);
     if app.tree.reveal_feature.is_some() || app.tree.timeline_reveal.is_some() {
         acknowledge_reveals(app, rows.ui(), here.path, id, rect);
     }
@@ -565,7 +565,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     };
     let r = node_row(
         rows,
-        Spec { key: &key, item: true, class: crate::browser::class::HISTORY_FOLDER, ..Default::default() },
+        Spec { key: &key, picks: true, class: crate::browser::class::HISTORY_FOLDER, ..Default::default() },
         Row {
             depth,
             fold: Some(open),
@@ -595,7 +595,7 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
     } else if r.slow_rename || r.double {
         start_inline_rename(app, what.clone(), r.name_at());
     } else if r.clicked || (r.secondary.is_some() && !selected) {
-        pick_folder(app, rows.ui(), folder.id);
+        pick_folder(app, rows.ui(), folder.id, r.keyed);
     }
     inline_rename(app, rows.ui(), r.name_at(), &folder.name);
     if let Some(resp) = &r.resp
@@ -616,9 +616,9 @@ fn folder_row(app: &mut SolveApp, rows: &mut Rows<'_>, folders: &[TimelineGroup]
 }
 
 /// Pick a folder as the vertical History does: on its own, or added and taken away with Ctrl.
-fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: u64) {
+fn pick_folder(app: &mut SolveApp, ui: &egui::Ui, folder: u64, keyed: bool) {
     let mods = ui.input(|i| i.modifiers);
-    if mods.command || mods.ctrl {
+    if !keyed && (mods.command || mods.ctrl) {
         if let Some(at) = app.tree.picked_timeline_groups.iter().position(|id| *id == folder) {
             app.tree.picked_timeline_groups.remove(at);
         } else {

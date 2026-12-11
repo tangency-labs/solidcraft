@@ -4886,7 +4886,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
+            Spec { key: &joint_key, picks: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -4943,14 +4943,15 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let link_key = format!("link:{index}");
         let r = node_row(
             rows,
-            Spec { key: &link_key, item: true, class: crate::browser::class::LINK, ..Default::default() },
+            Spec { key: &link_key, picks: true, class: crate::browser::class::LINK, ..Default::default() },
             Row { depth: depth + 1, icon, label: &label, name: true, selected, dim: !folder_shown, ..Default::default() },
         );
         if let (Some(resp), Some(tip)) = (&r.resp, &tip) {
             resp.clone().backing_on_hover_text(tip.as_str());
         }
         if r.clicked {
-            pick_link(app, index, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            // A key picks the link alone, Cmd/Ctrl held or not.
+            pick_link(app, index, !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if r.double {
             dialog = edit_link(app, index);
@@ -5190,7 +5191,7 @@ fn joint_group(
         let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
+            Spec { key: &joint_key, picks: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),

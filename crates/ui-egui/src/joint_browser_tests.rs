@@ -1761,6 +1761,39 @@ fn the_arrow_keys_pick_joints_and_stop_on_their_folder() {
     assert_eq!(editing, Some(hinge), "Enter edits the joint, as a double click does");
 }
 
+/// With `browser_arrow_keys_every_row` off, the keys pass over joints as before (no item to them):
+/// Up from the first placement never picks a joint. On, Up from it reaches the last joint above it.
+#[test]
+fn with_every_row_off_the_keys_pass_over_joints_as_before() {
+    let mut h = harness();
+    h.app.preferences.browser_arrow_keys_every_row = false;
+    let glue = id(&h, "Glue");
+    let a = occurrence(&h, "A:1");
+    let up = |h: &mut Harness| {
+        h.step(&json!({"key": "ArrowUp"})).unwrap();
+        h.frames(2);
+    };
+    h.step(&json!({"click": {"handle": format!("row:occurrence:{a}")}})).unwrap();
+    h.frames(3);
+    let placement = h.app.session.selection.clone();
+    assert!(!placement.is_empty(), "the click selects A:1");
+    for _ in 0..6 {
+        up(&mut h);
+        assert!(h.app.tree.picked_joints.is_empty(), "off: no joint is picked");
+    }
+    // A fresh design: a second click on the selected row would start renaming it.
+    let mut h = harness();
+    h.step(&json!({"click": {"handle": format!("row:occurrence:{a}")}})).unwrap();
+    h.frames(3);
+    for _ in 0..6 {
+        up(&mut h);
+        if !h.app.tree.picked_joints.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(h.app.tree.picked_joints, [glue], "on: Up reaches the joint above A:1");
+}
+
 /// A joint picked in the browser is no part of the view's selection, yet Delete takes it: the
 /// ring's Delete and a mouse gesture's are on whenever the Delete key has something to act on.
 #[test]

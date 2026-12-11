@@ -1204,6 +1204,7 @@ pub(crate) mod class {
     pub(crate) const SKETCH_LINK: u32 = 8;
     pub(crate) const SKETCH_PATTERN: u32 = 9;
     pub(crate) const VIEW: u32 = 10;
+    pub(crate) const RENDER: u32 = 11;
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
@@ -1213,6 +1214,10 @@ pub(crate) mod class {
 pub(crate) struct Spec<'a> {
     pub(crate) key: &'a str,
     pub(crate) item: bool,
+    /// A click on the row picks something into a list of its own (a joint, a canvas, a render
+    /// setting): the row is an item, so the arrow keys pick it too, while they stop on every row
+    /// (`browser_arrow_keys_every_row`). Off, it is no item and the keys pass over it, as before.
+    pub(crate) picks: bool,
     pub(crate) class: u32,
     pub(crate) drag: Option<u32>,
     pub(crate) drops: panel::Drops,
@@ -1284,7 +1289,8 @@ impl Hit {
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
 pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
-    let Spec { key, item, class, drag, drops, accept } = spec;
+    let Spec { key, item, picks, class, drag, drops, accept } = spec;
+    let item = item || (picks && rows.every_row());
     let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
     let out = rows.row(panel::Node {
         id: node_id(key),
@@ -2369,7 +2375,7 @@ fn component_rows_inner(
     };
     let spec = Spec {
         key,
-        item: true,
+        picks: true,
         class: class::COMPONENT,
         drops: panel::Drops { before: false, into: true },
         accept: Some(&accept),
@@ -2406,7 +2412,8 @@ fn component_rows_inner(
             offer_bodies(app, &names, Take::Toggle)
         };
         if !took {
-            let ctrl = rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
+            // A key picks the row alone, Cmd/Ctrl held or not, as the Browser's selection moves.
+            let ctrl = !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
             if !ctrl {
                 app.tree.picked_components.clear();
                 let _ = app.run("select.clear", json!({}));
@@ -2662,6 +2669,7 @@ fn occurrence_rows_inner(
         Spec {
             key,
             item: true,
+            picks: false,
             class: class::MODEL,
             drag: Some(DRAG_PLACEMENTS),
             drops: panel::Drops { before: true, into: true },
@@ -3099,7 +3107,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         let view_key = format!("view:{name}");
         let r = node_row(
             rows,
-            Spec { key: &view_key, item: true, class: class::VIEW, ..Default::default() },
+            Spec { key: &view_key, picks: true, class: class::VIEW, ..Default::default() },
             Row { depth: depth + 1, icon: "perspective", label: &name, name: true, rename: true, ..Default::default() },
         );
         if r.slow_rename {
@@ -3483,7 +3491,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
-            Spec { key: &canvas_key, item: true, class: class::CANVAS, ..Default::default() },
+            Spec { key: &canvas_key, picks: true, class: class::CANVAS, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -3507,7 +3515,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
             if r.slow_rename {
                 app.tree.picked_canvases = vec![id];
             } else {
-                if !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                if r.keyed || !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
                     app.tree.picked_canvases.clear();
                     app.tree.picked_components.clear();
                     app.tree.picked_joints.clear();
@@ -4440,6 +4448,7 @@ fn entry_row(
         Spec {
             key: &e.row_key,
             item: true,
+            picks: false,
             class: class::MODEL,
             drag: unsearched.then_some(DRAG_ITEMS),
             drops: panel::Drops { before: true, into: false },

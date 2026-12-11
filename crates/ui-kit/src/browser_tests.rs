@@ -146,7 +146,8 @@ impl Host {
             bodies.extend(extra.iter().map(|(id, label)| (*id, label.as_str())));
             for (id, label) in bodies {
                 if id == 3 && self.pass_b {
-                    rows.pass(id, 1, Selectable::Yes(0));
+                    let rect = Rect::from_min_size(rows.ui().cursor().min, egui::vec2(120.0, 20.0));
+                    rows.pass(id, 1, Selectable::Yes(0), rect);
                     continue;
                 }
                 self.emit(
@@ -645,8 +646,9 @@ fn with_the_keyboard_on_left_and_right_go_out_of_and_into_a_row() {
     assert_eq!(rig.key(egui::Key::ArrowUp, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "Up goes on from G");
 }
 
-/// Rows not drawn are still rows to the keyboard: Down steps onto a row the host passes over out of
-/// view (#17931 skipped it and jumped past), and Right into a branch finds an item passed over.
+/// With every row a stop, rows not drawn are still rows to the keyboard: Down steps onto a row the
+/// host passes over out of view, and the key's scroll is taken by that row so it comes into view;
+/// Right into a branch finds an item passed over. Off, Down jumps past it, as #17931 did.
 #[test]
 fn the_keyboard_moves_over_rows_passed_over_out_of_view() {
     let rig = Rig::new();
@@ -654,7 +656,15 @@ fn the_keyboard_moves_over_rows_passed_over_out_of_view() {
     rig.host.borrow_mut().pass_b = true;
     rig.frame(Vec::new());
     rig.click(rig.at("row:A"));
+    assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }], "off: past B");
+    let rig = Rig::new();
+    rig.keyboard.set(true);
+    rig.every_row.set(true);
+    rig.host.borrow_mut().pass_b = true;
+    rig.frame(Vec::new());
+    rig.click(rig.at("row:A"));
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 3, how: How::Only }], "onto B, passed over");
+    assert_eq!(rig.state.borrow().scroll_to, None, "B took the scroll to it");
     assert_eq!(rig.key(egui::Key::ArrowDown, Modifiers::NONE), vec![Event::Select { id: 4, how: How::Only }]);
     let row = |id: NodeId, depth: usize| KeyRow { id, depth, select: Selectable::Yes(0), fold: None, rename: Rename::Never, name: String::new() };
     // What `pass` and `skip` leave for the keyboard: the branch's first item, not yet drawn.
@@ -755,12 +765,13 @@ fn a_folder_click_gives_the_keyboard_only_with_every_row_and_enter_on_a_folder_d
     assert!(!rig.state.borrow().keyed);
 }
 
-/// With events per row, a key's event waits for its row: a row the host only laid out out of
-/// view gets it once it is drawn, and an event that waited too long is dropped.
+/// With events per row and every row a stop, a key's event waits for its row: a row the host only
+/// laid out out of view gets it once it is drawn, and an event that waited too long is dropped.
 #[test]
 fn with_events_per_row_a_row_laid_out_out_of_view_gets_its_key_event_once_drawn() {
     let rig = Rig::new();
     rig.keyboard.set(true);
+    rig.every_row.set(true);
     rig.per_row.set(true);
     rig.host.borrow_mut().pass_b = true;
     rig.frame(Vec::new());
