@@ -2975,6 +2975,29 @@ fn boundary_fill_finds_the_cells_and_fills_the_ticked_ones() {
     assert!(vols.len() == 3 && vols.iter().any(|v| (v - 2000.0).abs() < 1.0), "{vols:?}");
 }
 
+/// The tools move apart under the open dialog (a script, an agent, a parameter): the cells are
+/// found again, so OK never fills a cell of the tools as they were.
+#[test]
+fn boundary_fill_finds_the_cells_again_when_the_tools_change() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20}},
+        {"command": "solid.box", "params": {"length": 20, "width": 20, "height": 20, "corner": [10, 10, 0], "operation": "new"}}
+    ]));
+    let mut d = start(&mut app, vec![], "solid.boundary_fill");
+    d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }, Sel::Body { name: "Body2".into() }];
+    app.dialog = Some(d);
+    let ctx = crate::fonts::test_context();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    let count = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::BoundaryFill { cells, .. }) => cells.len(),
+        _ => panic!("open"),
+    };
+    assert_eq!(count(&app), 3);
+    app.run("solid.move", json!({"bodies": ["Body2"], "translate": [100, 0, 0]})).unwrap();
+    ctx.run_ui(Default::default(), |ui| crate::dialogs::show(&mut app, ui.ctx())).textures_delta.clear();
+    assert_eq!(count(&app), 2, "apart, the tools make two cells: no overlap is left to fill");
+}
+
 #[test]
 fn align_snaps_to_centres_and_edge_middles() {
     let mut app = boxed();
@@ -6802,6 +6825,76 @@ fn extrude_takes_every_profile_of_a_sketch_clicked_in_the_browser() {
     );
 }
 
+fn first_input_after_selecting_a_sketch_in_the_browser(command: &str, drawn: &[(&str, serde_json::Value)]) -> (Vec<Sel>, u64) {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    for (cmd, params) in drawn {
+        h.app.run(cmd, params.clone()).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 40], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.session.selection.clear();
+    h.frames(2);
+    h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
+    h.frames(2);
+    let first =
+        h.app.session.doc.features.iter().find(|f| matches!(f.kind, solidcraft_engine::doc::FeatureKind::Sketch { .. })).map(|f| f.id).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::Feature { id: first }], "the Browser click selects Sketch1");
+    h.app.start(command);
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap_or_else(|| panic!("{command} opens a panel"));
+    (d.inputs[0].items.clone(), first)
+}
+
+fn two_rectangles() -> [(&'static str, serde_json::Value); 2] {
+    [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]})), ("sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]}))]
+}
+
+#[test]
+fn extrude_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_starts() {
+    let (items, first) = first_input_after_selecting_a_sketch_in_the_browser("solid.extrude", &two_rectangles());
+    assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
+}
+
+/// #22624
+#[test]
+fn press_pull_takes_every_profile_of_a_sketch_selected_in_the_browser_before_it_starts() {
+    let (items, first) = first_input_after_selecting_a_sketch_in_the_browser("solid.press_pull", &two_rectangles());
+    assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }, Sel::Profile { sketch: first, index: 1 }]);
+}
+
+/// A selected sketch with one profile gives that one; one with no closed profile gives none, not
+/// the last sketch's circle.
+#[test]
+fn a_selected_sketch_with_one_or_no_profile_is_what_press_pull_takes() {
+    for command in ["solid.extrude", "solid.press_pull"] {
+        let rectangle = [("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}))];
+        let (items, first) = first_input_after_selecting_a_sketch_in_the_browser(command, &rectangle);
+        assert_eq!(items, [Sel::Profile { sketch: first, index: 0 }], "{command}: one rectangle");
+        let open = [("sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10]]}))];
+        let (items, _) = first_input_after_selecting_a_sketch_in_the_browser(command, &open);
+        assert_eq!(items, Vec::<Sel>::new(), "{command}: an open line");
+    }
+}
+
+#[test]
+fn loft_and_sweep_do_not_take_a_selected_sketch_as_its_profiles() {
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY"}},
+        {"command":"sketch.circle.center","params":{"center":[0,0],"radius":10}},
+        {"command":"sketch.circle.center","params":{"center":[0,0],"radius":5}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.features[0].id;
+    for command in ["solid.loft", "solid.sweep"] {
+        let d = start(&mut app, vec![Sel::Feature { id: sketch }], command);
+        assert_eq!(d.inputs[0].items, Vec::<Sel>::new(), "{command}");
+        app.dialog = None;
+    }
+}
+
 /// #15521: a sketch on a face has the face's edges projected into it; clicked in the Browser with
 /// Extrude open, it gives Profiles what was drawn, as `profiles: "all"` takes it, and not the face
 /// around the drawing. The picks are the sketch's own profiles that make up the drawn regions,
@@ -7354,6 +7447,46 @@ fn shell_lists_the_faces_its_chip_counts() {
     h.frames(2);
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![back]);
     assert!(h.widget("1 selected").is_some());
+}
+
+/// The list of picked items shows ten rows before it scrolls, in every dialog (it is the one
+/// pick list): Fillet's ten edges are all in view, and of twelve the last two are below.
+#[test]
+fn the_picked_list_shows_ten_rows_before_it_scrolls() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    h.frames(2);
+    let mids = [
+        [20., 0., 0.],
+        [20., 30., 0.],
+        [20., 0., 20.],
+        [20., 30., 20.],
+        [0., 15., 0.],
+        [40., 15., 0.],
+        [0., 15., 20.],
+        [40., 15., 20.],
+        [0., 0., 10.],
+        [40., 0., 10.],
+        [0., 30., 10.],
+        [40., 30., 10.],
+    ];
+    let edges: Vec<Sel> = mids.iter().map(|&[x, y, z]| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, z)).unwrap()).collect();
+    for n in [10, 12] {
+        h.app.dialog = None;
+        h.frames(2);
+        h.app.session.selection = edges[..n].to_vec();
+        h.app.start("solid.fillet");
+        h.frames(3);
+        let label = open_list(&mut h, 0);
+        let view = crate::scenario::rect_of(&format!("dialog:list_view:{label}")).expect("the list's view");
+        let shown = (0..n)
+            .filter_map(|i| crate::scenario::rect_of(&format!("dialog:list:{label}:{i}")))
+            .filter(|r| r.top() >= view.top() - 0.5 && r.bottom() <= view.bottom() + 0.5)
+            .count();
+        assert_eq!(shown, 10, "{n} picks: rows wholly in view");
+    }
 }
 
 /// A selected point and circle go to Coincident from the toolbar at once, as before the quick

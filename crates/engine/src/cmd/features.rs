@@ -223,7 +223,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "radius: expr (required except with type: two_distance); ",
             "tangent_chain?: bool (default true: each picked edge's tangent chain is rounded with it; false: exactly the picked edges); ",
             "body?: the body the edges are on (without it, each point is looked up on every placed body, shown or hidden, and a point on edges of 2 bodies is refused, naming them); ",
-            "type?: constant|curvature (alias g2: curvature-continuous quintic between planar faces along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
+            "type?: constant|curvature (alias g2: curvature-continuous section between planar faces, with the same area as the circular one, along straight edges, one planar end face at each end (including sloped ends); radius sets the equivalent circular setback, not constant curvature; exact fit only)|chord (radius is the width across)|two_distance (a tangent conic between two face setbacks)|variable (radius at the end nearest start, radius2 at the other; one end may be 0, where the round closes to the corner)|spline (the radius along the edge is a clamped B-spline from the end nearest start: radius is its first control radius, radii the rest, knots its knot vector from 0 to 1; one end may be 0); a variable or spline radius runs along each picked edge's whole tangent chain when tangent_chain is on and the chain has two ends (a chain that closes on itself takes the picked edge alone); ",
             "distance?, distance2?: two positive setback expressions with type: two_distance; flip?: bool swaps their faces; ",
             "radius2?; ",
             "start?: [x,y,z]; ",
@@ -454,6 +454,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "modeled?: bool (default false; the face is first set to the thread's own size, a shaft's to its major diameter and a hole's to its minor, the middle of the class's limits with a class, else the basic size (a taper thread's shaft thinner than its pipe, its major diameter, is set to the pipe and its hole wider than its tap drill to the drill, so its crests follow its taper; a thicker pipe or a narrower hole stays as it is), and the thread service's groove of the series, at the middle of the class with one, is cut there; a knuckle thread is refused: its round form is no polygon); ",
             "to_bottom?: bool (modelled internal threads, default false: at a blind hole's bottom the groove runs down to the bottom, its last turn trimmed at the bottom's plane, rather than stopping clear of it, as a printed part wants; a square end only, not with `ease_out`; a bottom that rises back along the hole, or one the kernel can't check, keeps the stop clear of it and the reply's warning says so); ",
             "fit_face?: bool (modelled threads with a designation, default true: the face is set to the thread's size however far off it is, a 10 mm shaft threaded M8 turned down to 8 mm, a 14 mm shaft threaded 1/2-14 NPT grown to its 21.336 mm pipe, a hole to the thread's minor diameter or a taper thread's tap drill, instead of being refused as a face its series gives another size; the reply's `resized` gives the face's diameter before and after; a face the kernel can't move there, a shaft grown past a narrower shoulder, is refused, saying why; and a thread picked between two alike ends of its face (both free, or both closed) starts from the nearer one, the end its axis points to on a tie, instead of being refused; false keeps both refusals, as designs saved before it have); ",
+            "clearance?: length expr (modelled threads, default 0: the whole thread profile moves this far away from the material, radially, so a printed bolt and nut fit: a hole's thread grows by it, a shaft's shrinks by it, pitch and flanks unchanged; 0.1 to 0.2 mm suits most FDM printers; less than the thread's depth; not on a taper pipe thread); ",
             "continuous_flanks?: bool (default true; false keeps the historical half-turn faces and groove-before-chamfer construction); ",
             "cone_tip?: bool (default true: chamfered ends are cut as a Chamfer of the threaded rim cuts them; false keeps the ring older designs cut them with, and their faces). Cosmetic: the model is unchanged, model.threads lists it. Modeled: cuts the thread profile into the body: past a free end the groove runs out a pitch into the air (or through a chamfer); ",
             "at a shoulder, a head or a blind hole's bottom it stops with its section clear of it, never cutting into it; ",
@@ -698,7 +699,12 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     // The participants only pick the scope here; the feature itself refuses a list of the
     // wrong type (`add_feature`), so a wrong type cannot make this cut anything. This preview
     // cannot fail, so it reads the list leniently.
-    let parts = string_list_or_default(p, "participants");
+    let mut parts = string_list_or_default(p, "participants");
+    // "*" is what a cut that takes every body saves, which Edit Feature gives back (#1234): it is
+    // no body's name, and `auto` reads it as the command did when it made the cut.
+    if parts == ["*"] {
+        parts.clear();
+    }
     let implicit_all = grouped.is_some() && !st.bodies.iter().any(|body| !body.envelope && s.doc.model_body_component(body) == s.active_component);
     let mut bodies: Vec<_> = if !parts.is_empty() {
         // The Extrude window names every shown body: thousands on a large design.
@@ -1286,6 +1292,16 @@ pub(super) fn add_feature_local(s: &mut Session, p: &Value, kind: FeatureKind) -
 /// `add_feature`; `world` is false when `kind` is already in the active component's frame.
 pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, world: bool) -> Result<Value> {
     let name = str_(p, "name");
+    // Body names as `body.rename` gives them: a longer one cannot hold a sketch on its faces, and
+    // one with a control character leaves a design that does not save once an Emboss keeps it.
+    let mut given_names =
+        str_(p, "body_name").into_iter().chain(p.get("body_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
+    if let Some(n) = given_names.find(|n| n.chars().count() > super::browser::MAX_BODY_NAME || super::browser::body_name_has_control(n)) {
+        return Err(EngineError::Other(format!(
+            "body name {n:?} must be at most {} characters, without control characters (a line break, a tab)",
+            super::browser::MAX_BODY_NAME
+        )));
+    }
     // What a join makes of pieces that share no face (`Touching`): separate unless asked.
     let touching = match p.get("touching") {
         None | Some(Value::Null) => Touching::Separate,
@@ -1473,6 +1489,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             // A cut that keeps what it removes names the bodies of that material (#29393), in a
             // list of their own: the pieces it splits a body into keep theirs.
             f.kept_names = names.clone();
+            f.requested_kept_names = solidcraft_doc::Feature::requests(&names);
         } else {
             f.body_names = names.clone();
             f.requested_body_names = names.clone();
@@ -3781,6 +3798,14 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some("swept") => solidcraft_doc::FilletTurn::Swept,
         Some(o) => return Err(bad(cmd, format!("unknown turn `{o}` (auto, mitre or swept)"))),
     };
+    // What a round bigger than a face beside its edge does at that face's far edge: a new
+    // fillet keeps it (#30466); `roll_past` rolls past it and swallows it, as before.
+    let overflow = match str_(p, "overflow").map(str::to_ascii_lowercase).as_deref() {
+        None => solidcraft_doc::FilletOverflow::NEW,
+        Some("keep_edges") => solidcraft_doc::FilletOverflow::KeepEdges,
+        Some("roll_past") => solidcraft_doc::FilletOverflow::RollPast,
+        Some(o) => return Err(bad(cmd, format!("unknown overflow `{o}` (keep_edges or roll_past)"))),
+    };
     let tangent_chain = bool_(p, "tangent_chain").unwrap_or(true);
     if !edge_radii.is_empty()
         && (!style.is_constant() || !fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || !turn.takes_edge_radii() || tangent_chain)
@@ -3799,6 +3824,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         turn,
         tangent_chain,
         edge_radii,
+        overflow,
     };
     let mut out = match &face_picked {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
@@ -4193,7 +4219,9 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
     let mut features = Vec::new();
     let mut lists: [(&str, Vec<Value>); 3] = [("created_bodies", Vec::new()), ("changed_bodies", Vec::new()), ("removed_bodies", Vec::new())];
-    let mut last = Value::Null;
+    // The first feature's reply, which `feature` names: its name and warning go with it.
+    let mut first = Value::Null;
+    let (mut bodies, mut warnings) = (None, Vec::new());
     for p in &about_once(moves) {
         let reply = move_body_feature(s, p)?;
         features.push(reply.get("feature").cloned().unwrap_or(Value::Null));
@@ -4204,18 +4232,27 @@ fn move_split(s: &mut Session, moves: &[Value]) -> Result<Value> {
                 }
             }
         }
-        last = reply;
-    }
-    if let Some(out) = last.as_object_mut() {
-        if let Some(first) = features.first() {
-            out.insert("feature".into(), first.clone());
+        // Every body after the last move.
+        bodies = reply.get("bodies").cloned();
+        warnings.extend(reply.get("warning").and_then(Value::as_str).map(str::to_string));
+        if first.is_null() {
+            first = reply;
         }
+    }
+    if let Some(out) = first.as_object_mut() {
         out.insert("features".into(), Value::Array(features));
         for (key, list) in lists {
             out.insert(key.into(), Value::Array(list));
         }
+        if let Some(bodies) = bodies {
+            out.insert("bodies".into(), bodies);
+        }
+        // Each feature's warning: none is dropped for being another frame's.
+        if !warnings.is_empty() {
+            out.insert("warning".into(), Value::String(warnings.join(" ")));
+        }
     }
-    Ok(last)
+    Ok(first)
 }
 
 /// The occurrence paths a copying move copies (`occurrences`, root first), `None` when it names
@@ -4494,7 +4531,7 @@ pub(crate) fn copy_sources_of(kind: &FeatureKind) -> Option<Vec<String>> {
         {
             Some(solidcraft_doc::plain(bodies))
         }
-        FeatureKind::Mirror { bodies, combine: false, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
+        FeatureKind::Mirror { bodies, combine, .. } if !bodies.is_empty() && (!*combine || bodies.len() == 1) => Some(solidcraft_doc::plain(bodies)),
         FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => Some(solidcraft_doc::plain(bodies)),
         _ => None,
     }
@@ -4536,13 +4573,20 @@ pub(super) fn copy_keeps_appearance_for(
     let Some(pairs) = copy_pairs_for(s, id, sources) else {
         return Err(bad(cmd, "the copy did not make the same number of bodies for each body it copied"));
     };
+    let mut appearance_changes: Vec<(String, Option<solidcraft_doc::appearance::Look>)> = Vec::new();
     for (copy, source) in pairs {
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
-        if !(same_source && s.doc.appearances.bodies.contains_key(&copy)) {
-            if let Some(look) = s.doc.appearances.bodies.get(&source).cloned() {
-                s.doc_mut().appearances.bodies.insert(copy.clone(), look);
-            } else if !same_source {
+        if !same_source {
+            let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
+            let next_look = s.doc.appearances.bodies.get(&source).cloned();
+            if let Some(look) = &next_look {
+                if previous_look.as_ref() != Some(look) {
+                    s.doc_mut().appearances.bodies.insert(copy.clone(), look.clone());
+                    appearance_changes.push((copy.clone(), previous_look));
+                }
+            } else if previous_look.is_some() {
                 s.doc_mut().appearances.bodies.remove(&copy);
+                appearance_changes.push((copy.clone(), previous_look));
             }
         }
         // A new copy, or one whose source changed, takes the source's edge lines and triangle
@@ -4565,6 +4609,11 @@ pub(super) fn copy_keeps_appearance_for(
         if !same_source && let Some(shape) = s.doc.collision_shapes.get(&source).copied() {
             s.doc_mut().collision_shapes.insert(copy, shape);
         }
+    }
+    if !appearance_changes.is_empty() {
+        let refs: Vec<(&str, Option<solidcraft_doc::appearance::Look>)> =
+            appearance_changes.iter().map(|(name, old)| (name.as_str(), old.clone())).collect();
+        s.doc_mut().propagate_copy_appearances(&refs);
     }
     Ok(())
 }
@@ -4751,8 +4800,9 @@ fn pattern_occurrences_of(s: &Session, reply: &Value) -> Vec<u64> {
 }
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
-/// Named components keep a managed Pattern so count changes rebuild placements (#12116). Path
-/// occurrences stay one-shot beside the picked placement (main).
+/// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
+/// do picked placements that are each their component's first, root-level one (#29369). Other
+/// picked placements are placed once beside themselves, and the reply says so.
 fn finish_pattern(
     s: &mut Session,
     p: &Value,
@@ -4788,6 +4838,9 @@ fn finish_pattern(
     if let Some(previous) = previous {
         keep_path_pattern_placement(previous, &mut pattern);
     }
+    // A new pattern blends its copies of a fillet or chamfer together (#27889); an edited one keeps
+    // what it saved, so an older design's copies stay blended one by one and keep their face names.
+    let blend_copies_together = previous.is_none_or(|k| matches!(k, FeatureKind::Pattern { blend_copies_together: true, .. }));
     if comps.is_empty() && paths.is_empty() {
         let is_comp_pattern = bodies.is_empty()
             && !features.is_empty()
@@ -4825,6 +4878,7 @@ fn finish_pattern(
             components: Vec::new(),
             occurrences: Vec::new(),
             join,
+            blend_copies_together,
         };
         let command = match &kind {
             FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Rectangular { .. }, .. } => RECTANGULAR_PATTERN,
@@ -4854,8 +4908,23 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    if !comps.is_empty() {
-        let mut components = Vec::new();
+    // Placements picked for a new pattern that are each the first, root-level placement of their
+    // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
+    // timeline feature that keeps its name and places its copies from their seed, so they follow
+    // it when a joint moves it (#29369). An edited pattern keeps what it is given. So does a
+    // pattern made with a component placed moved or turned active: its feature goes into that
+    // component's frame, while the placements it copies are at the root.
+    let at_root = || s.active_component == 0 || solidcraft_doc::is_identity(&s.active_component_frame());
+    let firsts = if comps.is_empty() && s.pattern_edit.is_none() && at_root() { first_root_placements(&s.doc, &paths) } else { None };
+    if comps.is_empty() {
+        // A placement a linked subassembly keeps is that design's to place, picked by its path too.
+        if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
+            return Err(bad(cmd, why));
+        }
+        shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    }
+    if !comps.is_empty() || firsts.is_some() {
+        let mut components = firsts.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
             let id = s
@@ -4887,21 +4956,24 @@ fn finish_pattern(
                 components,
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together,
             },
         )?;
         reply["occurrences"] = json!(pattern_occurrences_of(s, &reply));
         return Ok(reply);
     }
-    // A placement picked by its path is placed again beside itself, in the component holding it,
-    // moved as the pattern moves it in the world: so a part placed several times, or inside a
-    // subassembly, is patterned from the placement picked, not from its first one.
+    // Any other placement picked by its path is placed again beside itself, in the component
+    // holding it, moved as the pattern moves it in the world: so a part placed several times, or
+    // inside a subassembly, is patterned from the placement picked, not from its first one.
     let mats = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern)?;
     let mut made = Vec::new();
-    // A placement a linked subassembly keeps is that design's to place, picked by its path too.
-    if let Some(why) = paths.iter().filter_map(|path| path.last()).find_map(|last| super::component_link::kept_occurrence_refusal(s, *last)) {
-        return Err(bad(cmd, why));
+    // Every copy is a new placement: past the most a design holds, the last one is refused for
+    // certain, so the pattern is refused before any is placed (as a pattern of components is).
+    if s.doc.occurrences.len().saturating_add(paths.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES {
+        return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
     }
-    shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
+    // What each placement looks up in the whole design is gathered once, not for every copy.
+    let mut batch = solidcraft_doc::OccurrenceBatch::new(&s.doc);
     for path in &paths {
         let lost = || bad(cmd, format!("no placement {path:?}"));
         let (last, parent_path) = path.split_last().ok_or_else(lost)?;
@@ -4910,10 +4982,32 @@ fn finish_pattern(
         let inverse = solidcraft_doc::mat_inverse(&frame).ok_or_else(|| bad(cmd, format!("the placement {path:?} is held in a singular frame")))?;
         for m in &mats {
             let moved = solidcraft_doc::mat_mul(&inverse, &solidcraft_doc::mat_mul(m, &frame));
-            made.push(s.doc_mut().add_occurrence(o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
+            made.push(batch.add(s.doc_mut(), o.component, parent, solidcraft_doc::mat_mul(&moved, &o.transform))?);
         }
     }
-    Ok(json!({"occurrences": made}))
+    Ok(json!({"occurrences": made, "warning": PLACED_ONCE}))
+}
+
+/// Why a pattern of picked placements made free copies instead of a pattern feature.
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a new pattern of each component's first, root-level \
+     placement, made with no component placed moved or turned active, is kept as a timeline feature, so no feature is made, \
+     `name` is not used, and the copies do not follow the placements they copy when those move";
+
+/// The components of `paths` when each is the first, root-level placement of its component and no
+/// component is picked twice: a pattern of those components places the same copies, from the
+/// same seeds (`reconcile_component_patterns` places a component's copies from its first
+/// placement). `None` otherwise, or when there are none.
+fn first_root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<Vec<u64>> {
+    let mut components = Vec::new();
+    for path in paths {
+        let [id] = path.as_slice() else { return None };
+        let o = doc.occurrences.iter().find(|o| o.id == *id)?;
+        if o.parent != 0 || doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) || components.contains(&o.component) {
+            return None;
+        }
+        components.push(o.component);
+    }
+    (!components.is_empty()).then_some(components)
 }
 
 /// The placements a pattern places again (`occurrences`: occurrence paths from the root, each a
@@ -5226,6 +5320,7 @@ impl Session {
             components: Vec::new(),
             occurrences: Vec::new(),
             join: false,
+            blend_copies_together: false,
             body_name_template: None,
             body_name_start: None,
         };
@@ -5592,6 +5687,8 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let mut reply = add_copy_of_features(s, p, kind, &sources, cmd, picked_face.is_some())?;
     if !combine {
         super::print_face::copies_keep_print_faces(s, &reply, &bodies);
+    }
+    if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
     }
     if let Some(note) = warning {
@@ -8190,7 +8287,7 @@ pub(crate) fn loft_handles_of(s: &Session, feature: &str, at: Option<&solidcraft
 /// Where the viewport shows the frame of `component`: the placement the active component is
 /// worked on at, else the component's own placement in the document as shown (uncaptured moves
 /// and previewed poses included), as a mirror reads a named plane's frame.
-fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
+pub(super) fn shown_frame(s: &Session, component: u64) -> solidcraft_doc::Mat {
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
@@ -8556,6 +8653,21 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     if to_bottom && ease_out.is_some() {
         return Err(bad(cmd, "`to_bottom` runs the groove square down to the bottom: give it or `ease_out`, not both"));
     }
+    // A value that is no length is refused, as the strict schema check refuses it; left out or
+    // null, there is no clearance.
+    let clearance = p.get("clearance").filter(|v| !v.is_null()).map(|_| req_expr(cmd, p, "clearance")).transpose()?;
+    if let Some(c) = &clearance {
+        check_expr(s, c, Kind::Length, cmd, "clearance")?;
+        // as the thread evaluates it: a bare number beside a parameter in the design's unit
+        let value = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), c, Kind::Length)
+            .map_err(|err| bad(cmd, format!("clearance: {err}")))?;
+        if !(value >= 0.0 && value.is_finite()) {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_NEGATIVE));
+        }
+        if value > 0.0 && !modeled {
+            return Err(bad(cmd, solidcraft_doc::THREAD_CLEARANCE_COSMETIC));
+        }
+    }
     let designation_is_none = designation.is_none();
     let fit_face = match p.get("fit_face") {
         None => true,
@@ -8590,6 +8702,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
         starts,
         ease_out,
         to_bottom,
+        clearance,
         tip,
         chamfer_angle,
         chamfer_depth,
@@ -8984,6 +9097,115 @@ mod corner_tests {
         let err = s.execute("solid.fillet", &mixed).unwrap_err().to_string();
         eprintln!("mixed corner g2: {err}");
         assert!(err.contains("not supported yet") && err.contains("(40.000, 20.000, 20.000)") && err.contains("all convex or all concave"), "{err}");
+    }
+
+    /// `solid.fillet overflow?: keep_edges|roll_past` (#30466): the top front edge of a 40 x 30 x 10
+    /// box (y = 0, z = 10) rounded r 15, bigger than the 10 mm front face. In the section (y, z):
+    /// - keep_edges, a new fillet's default: the ball is tangent to the top and passes through
+    ///   the bottom edge (0, 0), its centre (xc, -5), xc = sqrt(r² - (r - 10)²); the section loses
+    ///   `r xc - ∫₀^xc sqrt(r² - u²) du`, and the bottom edge stays at y = 0;
+    /// - roll_past, as fillets were built before the option: the ball is tangent to the top and
+    ///   to the front continued below the box, its centre (r, -5), and crosses the bottom at
+    ///   xm = r - sqrt(r² - (r - 10)²); the section loses `10 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`.
+    ///
+    /// Each over the edge's 40. Every save writes the field, a new fillet's `keep_edges` too, and
+    /// a design saved without it (as every design before the option) rebuilds rolling past, the
+    /// same body bit for bit as `roll_past` asked; an unknown overflow is refused as a parameter.
+    #[test]
+    fn a_new_fillet_keeps_the_edge_past_a_short_face_and_an_old_one_rolls_past() {
+        let r: f64 = 15.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xc = (r * r - (r - 10.0) * (r - 10.0)).sqrt();
+        let keep = 12000.0 - 40.0 * (r * xc - q(xc));
+        let xm = r - xc;
+        let roll = 12000.0 - 40.0 * (10.0 * xm + r * (r - xm) - q(r - xm));
+        let filleted = |overflow: Option<&str>| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+            let mut p = json!({"edges": [[20, 0, 10]], "radius": r});
+            if let Some(o) = overflow {
+                p["overflow"] = json!(o);
+            }
+            run(&mut s, "solid.fillet", &p);
+            s
+        };
+        let measured = |s: &Session| {
+            let body = s.world_state().unwrap().body("B").unwrap().body.clone();
+            assert!(body.validity().is_empty(), "{:?}", body.validity());
+            (solidcraft_kernel::measure(&body).unwrap(), body)
+        };
+        let near = |v: f64, want: f64| (v - want).abs() < 1e-9 * want;
+        let new = filleted(None);
+        let (kept, _) = measured(&new);
+        assert!(near(kept.volume, keep), "{} vs keep_edges {keep}", kept.volume);
+        assert!(kept.bbox.min.y.abs() < 1e-9, "the bottom edge stays at y = 0");
+        let rolled = filleted(Some("roll_past"));
+        let (past, past_body) = measured(&rolled);
+        assert!(near(past.volume, roll), "{} vs roll_past {roll}", past.volume);
+        assert!((past.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
+        assert_eq!(kept.faces, 6);
+        assert_eq!(past.faces, 6);
+        // Every save writes the field, whatever its value.
+        let saved = new.doc.to_json();
+        assert!(saved.contains("\"overflow\": \"keep_edges\""), "{saved}");
+        assert!(rolled.doc.to_json().contains("\"overflow\": \"roll_past\""));
+        // A design saved before the option, without the field: it rolls past, bit for bit.
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&saved).unwrap();
+        without_overflow(&mut old);
+        let old = old.to_string();
+        assert!(!old.contains("\"overflow\""), "{old}");
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old).unwrap());
+        let (legacy, legacy_body) = measured(&reopened);
+        assert_eq!(legacy.volume.to_bits(), past.volume.to_bits());
+        assert_eq!(legacy_body.record(), past_body.record());
+        assert!(reopened.doc.to_json().contains("\"overflow\": \"roll_past\""), "saved again, it states its choice");
+        let e = filleted(None).execute("solid.fillet", &json!({"edges": [[0, 15, 10]], "radius": 2, "overflow": "keep"})).unwrap_err().to_string();
+        assert!(e.contains("unknown overflow `keep` (keep_edges or roll_past)"), "{e}");
+    }
+
+    /// A design saved before `overflow` (no field) whose fillet is moved by an Offset Face: the
+    /// 40 x 30 x 10 box's top front edge rounded r 8 (it fits the 10 mm front), then the top
+    /// offset by -4. The offset rolls the round again, now bigger than the 6 mm front, and it
+    /// rolls past, as before #30466: the 40 x 30 x 6 box less
+    /// `6 xm + r (r - xm) - ∫₀^(r-xm) sqrt(r² - u²) du`, xm = r - sqrt(r² - (r - 6)²), over 40.
+    #[test]
+    fn an_old_design_s_fillet_moved_by_an_offset_face_rolls_past() {
+        let r: f64 = 8.0;
+        let q = |u: f64| (u * (r * r - u * u).sqrt() + r * r * (u / r).det_asin()) / 2.0;
+        let xm = r - (r * r - (r - 6.0) * (r - 6.0)).sqrt();
+        let want = 7200.0 - 40.0 * (6.0 * xm + r * (r - xm) - q(r - xm));
+        let mut s = Session::default();
+        run(&mut s, "solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "B"}));
+        run(&mut s, "solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": r}));
+        run(&mut s, "solid.offset_face", &json!({"faces": [[30, 25, 10]], "distance": -4}));
+        fn without_overflow(v: &mut Value) {
+            match v {
+                Value::Object(m) => {
+                    m.remove("overflow");
+                    m.values_mut().for_each(without_overflow);
+                }
+                Value::Array(a) => a.iter_mut().for_each(without_overflow),
+                _ => {}
+            }
+        }
+        let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        without_overflow(&mut old);
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+        let body = reopened.world_state().unwrap().body("B").unwrap().body.clone();
+        assert!(body.validity().is_empty(), "{:?}", body.validity());
+        let m = solidcraft_kernel::measure(&body).unwrap();
+        assert!((m.volume - want).abs() < 1e-9 * want, "{} vs roll_past {want}", m.volume);
+        assert!((m.bbox.min.y - xm).abs() < 1e-9, "the bottom edge moves in to {xm}");
     }
 
     /// `solid.fillet turn?: auto|mitre|swept` on the four base edges of a 10 x 10 x 5 boss on a

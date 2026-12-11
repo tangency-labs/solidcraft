@@ -69,7 +69,8 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::Thread { .. } => Some("solid.thread"),
         Kind::ReplaceFace => Some("solid.replace_face"),
         Kind::BoundaryFill { .. } => Some("solid.boundary_fill"),
-        Kind::Align { .. } => Some("solid.align"),
+        // Components align through `occurrence.align`, which Assemble mode allows.
+        Kind::Align { components, .. } => Some(if *components { "occurrence.align" } else { "solid.align" }),
         Kind::ScanAlign(_) => Some("scan.align"),
         Kind::Remove => Some("solid.remove"),
         Kind::PathPattern { .. } => Some("solid.pattern.path"),
@@ -1270,20 +1271,24 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if *chamfer && *ctype > 0 {
                 render(host, [Field::toggle("flip", "Flip", flip)]);
             }
-            render(
-                host,
-                [Field::section(
-                    "fillet_options",
-                    "Options",
-                    true,
-                    vec![
-                        Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")),
-                        Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
-                            .with_help(tr!("ui.fillet_color_edges_tip")),
-                    ],
-                )],
+            // A round bigger than a face beside its edge keeps that face's far edge (#30466), the
+            // default for a new fillet; off, it rolls past it, as a fillet saved before the
+            // option does. Kept in `extra` as solid.fillet's `overflow`.
+            let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
+            let mut keep_edges = kept_edges;
+            let mut options = vec![Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip"))];
+            if !*chamfer {
+                options.push(Field::toggle("keep_edges", "Keep Edges", &mut keep_edges).with_help(tr!("ui.fillet_keep_edges_tip")));
+            }
+            options.push(Field::toggle("preview", "Preview", &mut d.preview_enabled).with_help(tr!("ui.fillet_options_tip")));
+            options.push(
+                Field::toggle("color_edges", "ui.fillet_color_edges", &mut app.preferences.hover_edge_lit)
+                    .with_help(tr!("ui.fillet_color_edges_tip")),
             );
+            render(host, [Field::section("fillet_options", "Options", true, options)]);
+            if keep_edges != kept_edges {
+                d.extra.insert("overflow".into(), json!(if keep_edges { "keep_edges" } else { "roll_past" }));
+            }
             if !*chamfer && matches!(rtype, 2 | 4) {
                 enter |= variable_fillet_rows(host, &app.session, &mut d.extra, rtype, radius, &mut d.mode_drafts.fillet_stations);
             }
@@ -1416,6 +1421,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
     }
