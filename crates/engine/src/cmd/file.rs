@@ -5035,7 +5035,8 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
     let mut out = exported?;
     if let Some(stamp) = stamp {
         // Through the file layer the export wrote it to: in the browser that is memory, not disk.
-        let text = solidcraft_io::vfs::read_to_string(&scratch, solidcraft_io::MAX_STEP_BYTES).map_err(|e| EngineError::Other(format!("{scratch}: {e}")));
+        let text =
+            solidcraft_io::vfs::read_to_string(&scratch, solidcraft_io::MAX_STEP_BYTES).map_err(|e| EngineError::Other(format!("{scratch}: {e}")));
         let _ = solidcraft_io::vfs::remove(&scratch);
         let stamped = stamp.into_step(&text?).map_err(|why| bad(cmd, why))?;
         write_export_file(path, stamped.as_bytes())?;
@@ -7217,8 +7218,12 @@ Shape { geometry Box { size 2 2 2 } }",
         // bytes go to the destination once; the reply names the destination and no scratch file
         // is left behind.
         assert_eq!(reply["path"], json!(path("modelled.step")), "{reply}");
-        let left: Vec<String> =
-            std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.contains(".stamping")).collect();
+        let left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.contains(".stamping"))
+            .collect();
         assert!(left.is_empty(), "scratch files left: {left:?}");
         assert!(text.len() > std::fs::read_to_string(path("plain.step")).unwrap().len(), "the modelled thread is in the file");
         let checked = run("file.verify_export", json!({"path": path("modelled.step")}));
