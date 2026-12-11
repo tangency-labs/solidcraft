@@ -243,7 +243,8 @@ fn quoted(ids: &[String]) -> String {
 /// Loops with free-form offset outputs, loops with a free curve (a spline, an ellipse, a conic)
 /// and an analytic offset output, and graph-span multisets of free curves keep their exact
 /// meaning and never fall back (a multiset that lost only hairline spans resolves in
-/// [`without_hairline_spans`]); a loop with no offset output that names its free curves once each
+/// [`without_hairline_spans`], one whose curves only have more or fewer pieces each in
+/// [`same_curve_runs`]); a loop with no offset output that names its free curves once each
 /// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
 /// an analytic one does.
 fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
@@ -322,6 +323,50 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
         curves.len()
     );
     Some((vec![index], note))
+}
+
+/// The curves of a loop as runs: consecutive pieces of one curve counted once, read round the
+/// loop (a run that ends the list and one that starts it are one run when they are one curve).
+fn curve_runs(ids: &[String]) -> Vec<&str> {
+    let mut runs: Vec<&str> = Vec::new();
+    for id in ids {
+        if runs.last() != Some(&id.as_str()) {
+            runs.push(id.as_str());
+        }
+    }
+    while runs.len() > 1 && runs.first() == runs.last() {
+        runs.pop();
+    }
+    runs
+}
+
+/// The profile a saved loop of free curves names when the only change is how many pieces a curve
+/// has along it: a spline is kept as several pieces, and a loop lists it once per piece on its
+/// edge, so a change that moves the region along the spline changes the count while no other
+/// curve cuts it. The runs of the saved loop, in their order round it, must be the runs of exactly
+/// one profile's outer loop (both anticlockwise, as profiles are found), so the region across a
+/// curve, bounded by the same curves the other way round, never stands for it. Only loops whose
+/// repeats are all consecutive, with three runs or more: two runs read the same both ways round.
+fn same_curve_runs(ss: &SolvedSketch, curves: &[String]) -> Option<usize> {
+    if curves.len() > 512 || ss.profiles.len() > 10_000 {
+        return None;
+    }
+    let saved = curve_runs(curves);
+    let distinct = curves.iter().collect::<BTreeSet<_>>().len();
+    if saved.len() < 3 || saved.len() != distinct || saved.len() == curves.len() {
+        return None;
+    }
+    // Each saved curve is one run, so the profile's runs line up with them from where the first is.
+    let same_cycle = |runs: &[&str]| {
+        runs.len() == saved.len()
+            && runs
+                .iter()
+                .position(|run| Some(run) == saved.first())
+                .is_some_and(|k| saved.iter().zip(runs.iter().cycle().skip(k)).all(|(a, b)| a == b))
+    };
+    let mut hits = ss.profiles.iter().enumerate().filter(|(_, profile)| same_cycle(&curve_runs(&profile.outer_curves))).map(|(index, _)| index);
+    let first = hits.next()?;
+    hits.next().is_none().then_some(first)
 }
 
 /// The profile a span-by-span loop of free curves `curves` stands for when the only change is
@@ -404,6 +449,13 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, mut notes: Optio
                         && !is_analytic_loop(&ss.sketch, curves)
                         && !ss.profiles.iter().any(|profile| same_ids(curves, &profile.outer_curves))
                     {
+                        // A spline cut into more or fewer pieces along the region: the same region.
+                        if let Some(index) = same_curve_runs(ss, curves) {
+                            if !indices.contains(&index) {
+                                indices.push(index);
+                            }
+                            continue;
+                        }
                         if let Some(notes) = notes.as_deref_mut()
                             && let Some((index, note)) = without_hairline_spans(ss, curves)
                         {
@@ -1142,6 +1194,7 @@ pub fn capture_profile_selection(ss: &SolvedSketch, indices: &[usize]) -> Result
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+    use cad_geom::det::DetMath;
     use cad_values::{Plane, Vec2};
     use serde_json::json;
     use solidcraft_sketch::{Sketch, find_profiles, solve};
@@ -1252,6 +1305,7 @@ mod tests {
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
+                        to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
                         to_next: false,
@@ -1466,7 +1520,7 @@ mod tests {
         let points: Vec<_> = (0..sides)
             .map(|index| {
                 let angle = std::f64::consts::TAU * index as f64 / sides as f64;
-                sketch.add_point(Vec2::new(50. * angle.cos(), 50. * angle.sin()), None).unwrap()
+                sketch.add_point(Vec2::new(50. * angle.det_cos(), 50. * angle.det_sin()), None).unwrap()
             })
             .collect();
         for index in 0..sides {
@@ -1612,6 +1666,7 @@ mod tests {
                         one_sided_direction: None,
                         to_ref: None,
                         from_ref: None,
+                        to2_ref: None,
                         extend_to_face: false,
                         to_snapped_face: false,
                         to_next: false,
@@ -1645,8 +1700,8 @@ mod tests {
         // Probe away from exact spline-span seams, using the independent analytic
         // ellipse point and unit outward gradient rather than a stored profile sample.
         let parameter = 0.2_f64;
-        let source_point = Vec2::new(12. * parameter.cos(), 5. * parameter.sin());
-        let normal = Vec2::new(parameter.cos() / 12., parameter.sin() / 5.).normalized().unwrap();
+        let source_point = Vec2::new(12. * parameter.det_cos(), 5. * parameter.det_sin());
+        let normal = Vec2::new(parameter.det_cos() / 12., parameter.det_sin() / 5.).normalized().unwrap();
         let ring_point = source_point + normal * 1.25;
         assert!(updated_region.contains(ring_point));
         assert!(!updated_region.contains(source_point + normal * 0.5));

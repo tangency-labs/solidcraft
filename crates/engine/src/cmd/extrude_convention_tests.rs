@@ -649,6 +649,33 @@ fn extrude_to_next_ends_at_the_first_face_in_its_way() {
     assert!(e.contains("does not go with `to_next`"), "{e}");
 }
 
+/// A post up to the next body, and its copy, follow that body when it moves: their results are not
+/// taken from the cache, though the slab is none of the bodies they operate on.
+#[test]
+fn extrude_to_next_follows_the_body_it_ends_on() {
+    let built = |z: f64| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name":"Z","expression":format!("{z} mm"),"unit":"mm"}));
+        run(&mut s, "solid.box", json!({"length":60,"width":40,"height":5,"corner":[0,0,"Z"],"operation":"new","body_name":"Slab"}));
+        rect_at(&mut s, "Base", 0.0, [[10.0, 10.0], [20.0, 20.0]]);
+        run(&mut s, "solid.extrude", json!({"sketch":"Base","to_next":true,"operation":"new","name":"Up","body_name":"Post"}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Up"],"dir1":[1,0,0],"count1":2,"spacing1":20}));
+        s
+    };
+    let posts = |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().filter(|b| b.name != "Slab").map(|b| volume_of(s, &b.name)).collect() };
+    let mut s = built(50.0);
+    for (z, undone) in [(50.0, false), (60.0, false), (70.0, false), (60.0, true)] {
+        if undone {
+            run(&mut s, "edit.undo", json!({}));
+        } else if z != 50.0 {
+            run(&mut s, "parameters.change", json!({"name":"Z","expression":format!("{z} mm")}));
+        }
+        let (now, afresh) = (posts(&s), posts(&built(z)));
+        assert!((volume_of(&s, "Post") - 100.0 * z).abs() < 1e-6, "slab at {z}: {now:?}");
+        assert!(now.len() == 2 && now.iter().zip(&afresh).all(|(a, b)| (a - b).abs() < 1e-6), "slab at {z}: {now:?}, built afresh {afresh:?}");
+    }
+}
+
 /// A boss from the top of the body its sketch lies on runs up to the first lid over it: the body
 /// it starts on, one behind the sketch and a lid beyond the first stop nothing. Base 20 x 20 x 10
 /// (4000), the boss 4 x 4 from z = 10 to the near lid's underside at z = 30: 4 x 4 x 20 = 320.

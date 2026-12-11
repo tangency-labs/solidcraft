@@ -945,6 +945,16 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
     crate::blend_smlib::fillet_each(body, edges, radii, turn).and_then(|b| closed(body, b))
 }
 
+/// The edges a blend picks at `pts` (each point's nearest edge), in groups whose rounds may meet:
+/// edges that share a face or a vertex, directly or through other picked edges. Indices into
+/// `pts`, each in exactly one group. Edges in different groups touch no common face or vertex, so
+/// one blend of all of them changes each group's faces as a blend of that group alone does (a
+/// pattern's copies of a round are blended together on this, #27889). `None` when a point has no
+/// edge near it or the body is not a B-rep.
+pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
+    interacting_groups(body, pts)
+}
+
 /// The points' edges (each the edge a blend's pick there takes) grouped where they share a face
 /// or a vertex, directly or through other points' edges: indices into `pts`. `None` when a point
 /// has no edge near it.
@@ -1012,14 +1022,19 @@ pub use solidcraft_kernel_api::ChamferSide;
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
+    // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
     let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
-    let valid = ok(d1)
-        && match side {
-            ChamferSide::Distance(d) => ok(d),
-            ChamferSide::Angle(a) => a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3,
-        };
-    if !valid {
-        return Err(KernelError::Invalid("chamfer sizes must be positive (the angle within 0°…180°)".into()));
+    if !ok(d1) {
+        return Err(KernelError::Invalid("chamfer size must be positive".into()));
+    }
+    match side {
+        ChamferSide::Distance(d) if !ok(d) => {
+            return Err(KernelError::Invalid("the chamfer's second distance must be positive".into()));
+        }
+        ChamferSide::Angle(a) if !(a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3) => {
+            return Err(KernelError::Invalid("the chamfer angle must be more than 0° and less than 180°".into()));
+        }
+        _ => {}
     }
     if edges.is_empty() || edges.len() > 1000 {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));
@@ -1722,25 +1737,19 @@ pub(crate) fn noting_continuation(e: KernelError, body: &Body, edges: &[usize], 
 /// ([`continued_into`]): the note is appended, the failure's kind and code kept.
 pub(crate) fn with_continuation(e: KernelError, next: Option<Vec3>) -> KernelError {
     let Some(p) = next else { return e };
-    let code = crate::failure::code_for(&e);
     let why = format!(
         " (a picked edge continues tangentially into the edge at ({:.3}, {:.3}, {:.3}), which is not blended with it, and the blend \
          cannot end there: with tangent propagation on, tangent_chain: true, its tangent chain is blended as one)",
         p.x, p.y, p.z
     );
-    let error = match e {
-        KernelError::Invalid(m) => KernelError::Invalid(m + &why),
-        e @ (KernelError::Failed(_) | KernelError::Wrapper { .. }) => e.failed_and(&why),
-        KernelError::TooLarge(m) => KernelError::TooLarge(m + &why),
-        e => e,
-    };
-    crate::failure::remember(error, code)
+    crate::failure::and_said(e, &why)
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
     /// The plate with its r16 corner, boss and cut (SolidCraft's filletfile.sc).
@@ -1768,21 +1777,21 @@ mod tests {
         // the round's section between the plate's plane, the boss's circle and the round's arc
         let section = |r: f64| {
             let (cx, cy, big, yp) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
-            let (bx, by) = (cx + ((big + r).powi(2) - (yp - r - cy).powi(2)).sqrt(), yp - r);
+            let (bx, by) = (cx + ((big + r).det_powi(2) - (yp - r - cy).det_powi(2)).sqrt(), yp - r);
             let k = big / (big + r);
             let (tx, ty) = (cx + (bx - cx) * k, cy + (by - cy) * k);
-            let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
+            let ex = cx + (big * big - (yp - cy).det_powi(2)).sqrt();
             let mut pts = vec![(ex, yp), (bx, yp)];
             let n = 4000;
-            let (a0, a1) = ((yp - by).atan2(0.0), (ty - by).atan2(tx - bx));
+            let (a0, a1) = ((yp - by).det_atan2(0.0), (ty - by).det_atan2(tx - bx));
             pts.extend((1..=n).map(|i| {
                 let t = a0 + (a1 - a0) * f64::from(i) / f64::from(n);
-                (bx + r * t.cos(), by + r * t.sin())
+                (bx + r * t.det_cos(), by + r * t.det_sin())
             }));
-            let (c0, c1) = ((ty - cy).atan2(tx - cx), (yp - cy).atan2(ex - cx));
+            let (c0, c1) = ((ty - cy).det_atan2(tx - cx), (yp - cy).det_atan2(ex - cx));
             pts.extend((1..n).map(|i| {
                 let t = c0 + (c1 - c0) * f64::from(i) / f64::from(n);
-                (cx + big * t.cos(), cy + big * t.sin())
+                (cx + big * t.det_cos(), cy + big * t.det_sin())
             }));
             let twice: f64 = pts.iter().zip(pts.iter().cycle().skip(1)).map(|(p, q)| p.0 * q.1 - q.0 * p.1).sum();
             twice.abs() / 2.0
@@ -1827,18 +1836,18 @@ mod tests {
     /// the foot on the circle the chord `boss` from the edge, a turn of `2 asin(boss / 2 radius)`.
     fn boss_chamfer_sides_section(plate: f64, boss: f64) -> ((f64, f64), (f64, f64), f64) {
         let radius = 12.90348790056394_f64;
-        boss_section_by_turn(plate, 2.0 * (boss / (2.0 * radius)).asin())
+        boss_section_by_turn(plate, 2.0 * (boss / (2.0 * radius)).det_asin())
     }
 
     /// The section of the chamfer with `plate` along the plane and the circle's foot a `turn` (radians) from the edge.
     fn boss_section_by_turn(plate: f64, turn: f64) -> ((f64, f64), (f64, f64), f64) {
         let (cx, cy, big, yp): (f64, f64, f64, f64) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
-        let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
-        let from = (yp - cy).atan2(ex - cx);
+        let ex = cx + (big * big - (yp - cy).det_powi(2)).sqrt();
+        let from = (yp - cy).det_atan2(ex - cx);
         let p = (ex + plate, yp);
-        let q = (cx + big * (from - turn).cos(), cy + big * (from - turn).sin());
+        let q = (cx + big * (from - turn).det_cos(), cy + big * (from - turn).det_sin());
         let triangle = 0.5 * ((p.0 - ex) * (q.1 - yp) - (q.0 - ex) * (p.1 - yp)).abs();
-        (p, q, triangle - 0.5 * big * big * (turn - turn.sin()))
+        (p, q, triangle - 0.5 * big * big * (turn - turn.det_sin()))
     }
 
     /// The chamfer `plate` along the plane with its line at `angle` to the plane: the line leaves
@@ -1846,21 +1855,21 @@ mod tests {
     /// turn says.
     fn boss_chamfer_angle_section(plate: f64, angle: f64) -> ((f64, f64), (f64, f64), f64) {
         let (cx, cy, big, yp): (f64, f64, f64, f64) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
-        let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
-        let from = (yp - cy).atan2(ex - cx);
+        let ex = cx + (big * big - (yp - cy).det_powi(2)).sqrt();
+        let from = (yp - cy).det_atan2(ex - cx);
         let (px, py) = (ex + plate - cx, yp - cy);
-        let (ux, uy) = (-angle.cos(), -angle.sin());
+        let (ux, uy) = (-angle.det_cos(), -angle.det_sin());
         // |(px, py) + l (ux, uy)|^2 = big^2, the nearer root
         let half = px * ux + py * uy;
         let l = -half - (half * half - (px * px + py * py - big * big)).sqrt();
         let (hx, hy) = (px + l * ux, py + l * uy);
-        boss_section_by_turn(plate, from - hy.atan2(hx))
+        boss_section_by_turn(plate, from - hy.det_atan2(hx))
     }
 
     /// z of the r16 corner's arc on the plate's front face at x (x >= 32.5): it lies on
     /// (x - 32.5)^2 + (z + 16)^2 = 256.
     fn on_corner_arc(x: f64) -> f64 {
-        -16.0 + (256.0 - (x - 32.5).powi(2)).sqrt()
+        -16.0 + (256.0 - (x - 32.5).det_powi(2)).sqrt()
     }
 
     /// The boss's base edge chamfered 5.75, measured along each face: its contact line on
@@ -1925,7 +1934,7 @@ mod tests {
         let out = chamfer_carrying_face(&body, &picks, d).unwrap();
         assert!(out.validity().is_empty(), "{:?}", out.validity());
         let section = d * h - h * h / 2.0;
-        let turn = 2.0 * std::f64::consts::PI * (r * section - (d.powi(3) - (d - h).powi(3)) / 6.0);
+        let turn = 2.0 * std::f64::consts::PI * (r * section - (d.det_powi(3) - (d - h).det_powi(3)) / 6.0);
         let want = 2.0 * run * section + turn;
         let m = crate::measure(&out).unwrap();
         let added = m.volume - crate::measure(&body).unwrap().volume;
@@ -1939,7 +1948,7 @@ mod tests {
         let out = chamfer_sides_carrying_face(&body, &picks, a, ChamferSide::Distance(d), false).unwrap();
         assert!(out.validity().is_empty(), "{:?}", out.validity());
         let section = a * (h - h * h / (2.0 * d));
-        let turn = 2.0 * std::f64::consts::PI * (r * section - a * a / 2.0 * d / 3.0 * (1.0 - (1.0 - h / d).powi(3)));
+        let turn = 2.0 * std::f64::consts::PI * (r * section - a * a / 2.0 * d / 3.0 * (1.0 - (1.0 - h / d).det_powi(3)));
         let want = 2.0 * run * section + turn;
         let m = crate::measure(&out).unwrap();
         let added = m.volume - crate::measure(&body).unwrap().volume;
@@ -1966,7 +1975,7 @@ mod tests {
         let out = chamfer_carrying_face(&body, &picks, d).unwrap();
         assert!(out.validity().is_empty(), "{:?}", out.validity());
         let section = d * h - h * h / 2.0;
-        let want = std::f64::consts::TAU * (r * section - (d.powi(3) - (d - h).powi(3)) / 6.0);
+        let want = std::f64::consts::TAU * (r * section - (d.det_powi(3) - (d - h).det_powi(3)) / 6.0);
         let m = crate::measure(&out).unwrap();
         let added = m.volume - crate::measure(&body).unwrap().volume;
         assert!(m.shells == 1 && (added - want).abs() < 1e-9 * want, "added {added}, want {want}");
@@ -1992,11 +2001,11 @@ mod tests {
         assert!(out.validity().is_empty(), "{:?}", out.validity());
         // the chamfer's line (h + t, w - d + t) meets the circle at t
         let b = h + w - d;
-        let t = (-b + (b * b - 2.0 * (h * h + (w - d).powi(2) - big * big)).sqrt()) / 2.0;
+        let t = (-b + (b * b - 2.0 * (h * h + (w - d).det_powi(2) - big * big)).sqrt()) / 2.0;
         let (top, apex, q) = ((big * big - w * w).sqrt(), (h + d, w), (h + t, w - d + t));
         let outside = 0.5 * ((apex.0 - top) * (q.1 - w) - (q.0 - top) * (apex.1 - w)).abs();
-        let phi = w.atan2(top) - q.1.atan2(q.0);
-        let segment = 0.5 * big * big * (phi - phi.sin());
+        let phi = w.det_atan2(top) - q.1.det_atan2(q.0);
+        let segment = 0.5 * big * big * (phi - phi.det_sin());
         let want = 2.0 * length * (d * d / 2.0 - outside + segment);
         let m = crate::measure(&out).unwrap();
         let added = m.volume - crate::measure(&body).unwrap().volume;
@@ -2187,7 +2196,7 @@ mod tests {
         let pick = Vec3::new(8.0, 8.0, 20.0);
         let (r, corner, reach): (f64, f64, f64) = (22.0, 18.0, 10.0);
         assert!(fillet(&body, &[pick], r).is_err(), "SMLib refuses the round");
-        let past = |u: f64| (r - (r * r - u * u).sqrt()) * (corner - (corner * corner - (reach - u).powi(2)).sqrt());
+        let past = |u: f64| (r - (r * r - u * u).sqrt()) * (corner - (corner * corner - (reach - u).det_powi(2)).sqrt());
         let n = 2000;
         let h = reach / f64::from(n);
         let past_arc =
@@ -2244,14 +2253,14 @@ mod tests {
         // in a square corner and the top one in a corner of 90° + atan(1/2), whose half angle's
         // cotangent is (sqrt(5) - 1) / 2 and which the round turns atan(2) through.
         let quarter = 1.0 - std::f64::consts::FRAC_PI_4;
-        let top_round = (5.0_f64.sqrt() - 1.0) / 2.0 - 2.0_f64.atan() / 2.0;
+        let top_round = (5.0_f64.sqrt() - 1.0) / 2.0 - 2.0_f64.det_atan() / 2.0;
         let rounded_end = 187_520.0 - 255.0 * 24.0 - 64.0 - 121.0 * 24.0 * (quarter + top_round);
         assert!((before.volume - rounded_end).abs() < 1e-8 * rounded_end, "{} against {rounded_end}", before.volume);
         assert_eq!((before.faces, before.edges, before.vertices), (11, 27, 18));
         let pick = Vec3::new(8.0, 8.0, 19.5);
         let (r, corner, reach): (f64, f64, f64) = (22.0, 11.0, 3.0);
         assert!(fillet(&body, &[pick], r).is_err(), "SMLib refuses the round");
-        let past = |u: f64| (r - (r * r - u * u).sqrt()) * (corner - (corner * corner - (reach - u).powi(2)).sqrt());
+        let past = |u: f64| (r - (r * r - u * u).sqrt()) * (corner - (corner * corner - (reach - u).det_powi(2)).sqrt());
         let n = 2000;
         let h = reach / f64::from(n);
         let past_arc =
@@ -2260,7 +2269,7 @@ mod tests {
         assert!(gone.is_empty());
         let m = crate::measure(&rounded).unwrap();
         let added = m.volume - before.volume;
-        let full = 28.0 * r * r * quarter + r.powi(3) / 12.0;
+        let full = 28.0 * r * r * quarter + r.det_powi(3) / 12.0;
         // the difference of two measures, each to its accuracy
         assert!(m.shells == 1 && (full - past_arc - added).abs() < 2e-8 * m.volume, "added {added} of {full} less {past_arc}");
         assert_eq!((m.faces, m.edges, m.vertices), (12, 30, 20));
@@ -2338,7 +2347,7 @@ mod tests {
         let a = (p.0 - 32.5).max(0.0);
         let root = (256.0 - a * a).sqrt();
         let slope = (p.1 - q.1) / (p.0 - q.0);
-        slope * (8.0 * a * a - a * (0.5 * a * root + 128.0 * (a / 16.0).asin()) + (4096.0 - root.powi(3)) / 3.0)
+        slope * (8.0 * a * a - a * (0.5 * a * root + 128.0 * (a / 16.0).det_asin()) + (4096.0 - root.det_powi(3)) / 3.0)
     }
 
     /// The round `r` of the boss's base edge on the rounded plate: its centre is `r` off the
@@ -2347,14 +2356,14 @@ mod tests {
     /// `t`, less the round's segment on `p t` and the boss's segment on the edge and `t`.
     fn boss_round_section(r: f64) -> ((f64, f64), (f64, f64), f64) {
         let (cx, cy, big, yp): (f64, f64, f64, f64) = (14.388009991673611, -14.038301415494109, 12.90348790056394, -10.5);
-        let ex = cx + (big * big - (yp - cy).powi(2)).sqrt();
-        let (bx, by) = (cx + ((big + r).powi(2) - (yp - r - cy).powi(2)).sqrt(), yp - r);
+        let ex = cx + (big * big - (yp - cy).det_powi(2)).sqrt();
+        let (bx, by) = (cx + ((big + r).det_powi(2) - (yp - r - cy).det_powi(2)).sqrt(), yp - r);
         let (p, t) = ((bx, yp), (cx + (bx - cx) * big / (big + r), cy + (by - cy) * big / (big + r)));
         let triangle = 0.5 * ((p.0 - ex) * (t.1 - yp) - (t.0 - ex) * (p.1 - yp)).abs();
         // the round's arc turns from straight up at `p` to the direction of the boss's axis
-        let round = ((cy - by) / (big + r)).acos();
-        let boss = (yp - cy).atan2(ex - cx) - (t.1 - cy).atan2(t.0 - cx);
-        (p, t, triangle - 0.5 * r * r * (round - round.sin()) - 0.5 * big * big * (boss - boss.sin()))
+        let round = ((cy - by) / (big + r)).det_acos();
+        let boss = (yp - cy).det_atan2(ex - cx) - (t.1 - cy).det_atan2(t.0 - cx);
+        (p, t, triangle - 0.5 * r * r * (round - round.det_sin()) - 0.5 * big * big * (boss - boss.det_sin()))
     }
 
     /// How many faces of `out` were made in place of the edge `pick` takes on `body`.
@@ -2415,7 +2424,7 @@ mod tests {
             assert!(t.0 < BOSS_EDGE.x, "r {r}: the contact on the boss is behind the edge's line");
             let a = p.0 - 32.5;
             let (height, drop) = (r - (r * r - a * a).sqrt(), 16.0 - (256.0 - a * a).sqrt());
-            let (least, most) = (a.powi(5) / (30.0 * 2.0 * r * 32.0), height * drop * a / 30.0);
+            let (least, most) = (a.det_powi(5) / (30.0 * 2.0 * r * 32.0), height * drop * a / 30.0);
             let m = crate::measure(&out).unwrap();
             let short = 24.0 * area - (m.volume - before);
             assert!(m.shells == 1 && (least - 1e-3..=most + 1e-3).contains(&short), "r {r}: short by {short}, past the arc {least} to {most}");
@@ -2430,7 +2439,7 @@ mod tests {
     /// from the plate's top (the plane y = 10, from x 20 to its end at x 30) at (20, 10), `wedge`
     /// degrees from the top and 20 long, and meets the top there in an inside edge along z.
     fn walled_plate(wedge: f64) -> Body {
-        let (sin, cos) = wedge.to_radians().sin_cos();
+        let (sin, cos) = wedge.to_radians().det_sin_cos();
         let far = Vec2::new(20.0 + 20.0 * cos, 10.0 + 20.0 * sin);
         let outline = [Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 10.0), Vec2::new(20.0, 10.0), far, Vec2::new(0.0, far.y)];
         crate::build::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&outline), holes: vec![] }], 0.0, 20.0).unwrap().pop().unwrap()
@@ -2453,7 +2462,7 @@ mod tests {
     fn wall_blends_run_on_past_the_tops_end(wedge: f64) {
         let body = walled_plate(wedge);
         let before = crate::measure(&body).unwrap().volume;
-        let (sin, cos) = wedge.to_radians().sin_cos();
+        let (sin, cos) = wedge.to_radians().det_sin_cos();
         let mut last = before;
         for d in [9.0, 9.9, 10.1, 12.0] {
             let plain = chamfer(&body, &[WALL_EDGE], d);
@@ -2480,7 +2489,7 @@ mod tests {
         let bbox = crate::measure(&body).unwrap().bbox;
         let mut last = before;
         for c in [10.01, 10.02, 12.0] {
-            let r = c * half.tan();
+            let r = c * half.det_tan();
             let plain = fillet(&body, &[WALL_EDGE], r);
             // the ball 12 from the edge reaches the top's sharp end and rolls on it (#24374: its
             // direction from that end is 15.5°, 9.6° and 5.7° off the top's normal in the 60°,
@@ -2501,7 +2510,7 @@ mod tests {
             } else {
                 let section = c * r - r * r * (std::f64::consts::FRAC_PI_2 - half);
                 let w = c - 10.0;
-                let past = w * r - 0.5 * w * (r * r - w * w).sqrt() - 0.5 * r * r * (w / r).asin();
+                let past = w * r - 0.5 * w * (r * r - w * w).sqrt() - 0.5 * r * r * (w / r).det_asin();
                 20.0 * (section - past)
             };
             let m = crate::measure(&out).unwrap();
@@ -2524,7 +2533,7 @@ mod tests {
     /// off it into the wedge) with `|C - (30, 10)| = r`; the section is the quad of the edge, the
     /// wall contact, the centre and the end less the sector between the two contacts.
     fn wall_round_on_the_tops_end(wedge: f64, r: f64) -> f64 {
-        let (sin, cos) = wedge.to_radians().sin_cos();
+        let (sin, cos) = wedge.to_radians().det_sin_cos();
         let (u, n) = ((cos, sin), (sin, -cos));
         // E + r n - P, with E (20, 10) and P (30, 10)
         let a = (r * n.0 - 10.0, r * n.1);
@@ -2537,7 +2546,7 @@ mod tests {
         let quad = 0.5 * ((t.0 * centre.1 - centre.0 * t.1) + (centre.0 * end.1 - end.0 * centre.1)).abs();
         let to_t = (t.0 - centre.0, t.1 - centre.1);
         let to_end = (end.0 - centre.0, end.1 - centre.1);
-        let angle = ((to_t.0 * to_end.0 + to_t.1 * to_end.1) / (r * r)).acos();
+        let angle = ((to_t.0 * to_end.0 + to_t.1 * to_end.1) / (r * r)).det_acos();
         quad - 0.5 * r * r * angle
     }
 
@@ -2665,7 +2674,7 @@ mod tests {
         let body = boss_on_rounded_plate();
         let before = crate::measure(&body).unwrap().volume;
         let (cy, big, yp): (f64, f64, f64) = (-14.038301415494109, 12.90348790056394, -10.5);
-        let boss = Vec3::new((big * big - (yp - cy).powi(2)).sqrt() / big, (yp - cy) / big, 0.0);
+        let boss = Vec3::new((big * big - (yp - cy).det_powi(2)).sqrt() / big, (yp - cy) / big, 0.0);
         for (first, plate, along_boss) in [(Vec3::new(0.0, -1.0, 0.0), 9.0, 10.0), (boss, 10.0, 9.0)] {
             let out = concave_overflow_round(&body, BOSS_EDGE, 10.0, |carried| {
                 crate::blend_smlib::chamfer_sides_along(carried, &[BOSS_EDGE], 9.0, ChamferSide::Distance(10.0), first)
@@ -2783,8 +2792,8 @@ mod tests {
             let (a, b, c) = (dx * dx + dy * dy, 2.0 * (fx * dx + fy * dy), fx * fx + fy * fy - big * big);
             let t = (-b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
             let meet = (p.0 + t * dx, p.1 + t * dy);
-            let ex = cx + (big * big - (-10.5 - cy).powi(2)).sqrt();
-            let turn = (-10.5 - cy).atan2(ex - cx) - (meet.1 - cy).atan2(meet.0 - cx);
+            let ex = cx + (big * big - (-10.5 - cy).det_powi(2)).sqrt();
+            let turn = (-10.5 - cy).det_atan2(ex - cx) - (meet.1 - cy).det_atan2(meet.0 - cx);
             let (_, _, area) = boss_section_by_turn(6.0, turn);
             let want = 24.0 * area - past_corner_arc(p, meet);
             let m = crate::measure(&out).unwrap();
@@ -2812,7 +2821,7 @@ mod tests {
         for wedge in [90.0_f64, 120.0] {
             let body = walled_plate(wedge);
             let before = crate::measure(&body).unwrap().volume;
-            let (sin, cos) = wedge.to_radians().sin_cos();
+            let (sin, cos) = wedge.to_radians().det_sin_cos();
             let side = ChamferSide::Distance(15.0);
             // The chamfer's line falls from the wall to the top, 15 - 5 cos(wedge) along the top.
             let tip = 5.0 * 5.0 * sin / (15.0 - 5.0 * cos);
@@ -2849,15 +2858,15 @@ mod tests {
         for (wedge, d, degrees) in [(90.0_f64, 8.0, 60.0_f64), (90.0, 5.0, 80.0), (120.0, 8.0, 45.0)] {
             let body = walled_plate(wedge);
             let before = crate::measure(&body).unwrap().volume;
-            let (sin, cos) = wedge.to_radians().sin_cos();
+            let (sin, cos) = wedge.to_radians().det_sin_cos();
             let angle = degrees.to_radians();
-            let along_top = d * angle.sin() / (wedge.to_radians() + angle).sin();
+            let along_top = d * angle.det_sin() / (wedge.to_radians() + angle).det_sin();
             // The chamfer's line stands this high over the top at its end.
             let tip = (along_top - 10.0) * d * sin / (along_top - d * cos);
             let full = 20.0 * 0.5 * (d * along_top * sin - (along_top - 10.0) * tip);
             // flipped, `d` along the top and its contact on the wall as far up it, where that is
             // on the wall (20 long)
-            let up_wall = d * angle.sin() / (wedge.to_radians() + angle).sin();
+            let up_wall = d * angle.det_sin() / (wedge.to_radians() + angle).det_sin();
             if up_wall < 20.0 {
                 let what = format!("{wedge}°, {d} at {degrees}°, flipped");
                 let out =
@@ -2897,10 +2906,10 @@ mod tests {
         let before = crate::measure(&body).unwrap().volume;
         let slab = 4.0 * (body.size() + 5.0);
         let (short, past) = (88.6_f64.to_radians(), 88.7_f64.to_radians());
-        assert!(5.0 * short.tan() < slab && slab < 5.0 * past.tan(), "the slab reaches {slab}");
+        assert!(5.0 * short.det_tan() < slab && slab < 5.0 * past.det_tan(), "the slab reaches {slab}");
         let out = chamfer_sides_carrying_face(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(short), false).unwrap();
-        let along_top = 5.0 * short.tan();
-        let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).powi(2) * 5.0 / along_top);
+        let along_top = 5.0 * short.det_tan();
+        let full = 20.0 * 0.5 * (5.0 * along_top - (along_top - 10.0).det_powi(2) * 5.0 / along_top);
         let m = crate::measure(&out).unwrap();
         assert!(m.shells == 1 && (full - (m.volume - before)).abs() < 1e-6, "added {} of {full}", m.volume - before);
         let plain = chamfer_sides(&body, &[WALL_EDGE], 5.0, ChamferSide::Angle(past), false).unwrap_err();
@@ -3564,7 +3573,7 @@ mod tests {
         use solidcore_record::{Loop2, Plane, Region2, Vec2};
         let at = |k: usize| {
             let a = std::f64::consts::TAU * k as f64 / n as f64;
-            Vec2::new(20.0 * a.cos(), 20.0 * a.sin())
+            Vec2::new(20.0 * a.det_cos(), 20.0 * a.det_sin())
         };
         let outer = Loop2::polygon(&(0..n).map(at).collect::<Vec<_>>());
         let body = crate::extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 5.0).unwrap().pop().unwrap();
@@ -3590,7 +3599,7 @@ mod tests {
     /// keep.
     fn chain_by_scan(rec: &Faces, seeds: &[usize], hidden: &[bool]) -> Vec<usize> {
         let mut chain = seeds.to_vec();
-        let cos = solidcraft_geom::TANGENT_CHAIN.cos();
+        let cos = solidcraft_geom::TANGENT_CHAIN.det_cos();
         let mut k = 0;
         while k < chain.len() {
             let e = chain[k];
@@ -3717,7 +3726,7 @@ mod tests {
     fn every_edge_of_a_tetrahedron_rounds_with_a_ball_at_each_corner() {
         let (radius, height, r) = (16.3_f64, 16.33_f64, 2.0_f64);
         let apex = Vec3::new(0.0, 0.0, height);
-        let base = [-30.0_f64, 90.0, 210.0].map(|a| Vec3::new(radius * a.to_radians().cos(), radius * a.to_radians().sin(), 0.0));
+        let base = [-30.0_f64, 90.0, 210.0].map(|a| Vec3::new(radius * a.to_radians().det_cos(), radius * a.to_radians().det_sin(), 0.0));
         let mut planes = vec![crate::HalfSpace { n: Vec3::new(0.0, 0.0, -1.0), d: 0.0 }];
         for i in 0..3 {
             let n = (base[i] - apex).cross(base[(i + 1) % 3] - apex).normalized().unwrap();
@@ -3752,7 +3761,7 @@ mod tests {
         let (r, h) = (30.0, 0.42);
         let angles = [0.0f64, 0.6, 89.7, 90.4, 179.6, 180.4, 269.6, 270.3];
         let apex = Vec3::new(0.0, 0.0, h);
-        let p: Vec<Vec3> = angles.iter().map(|a| Vec3::new(r * a.to_radians().cos(), r * a.to_radians().sin(), 0.0)).collect();
+        let p: Vec<Vec3> = angles.iter().map(|a| Vec3::new(r * a.to_radians().det_cos(), r * a.to_radians().det_sin(), 0.0)).collect();
         let mut planes = vec![crate::HalfSpace { n: Vec3::new(0.0, 0.0, -1.0), d: 0.0 }];
         for i in 0..p.len() {
             let (a, b) = (p[i], p[(i + 1) % p.len()]);
@@ -4010,7 +4019,7 @@ mod tests {
         assert_eq!(out.face_count(), c.face_count() + 1);
         // About the triangle (sides 1 and 1 at 120°) along the mitre; its ends slant.
         let removed = vol(&c) - vol(&out);
-        let along = 0.5 * 120f64.to_radians().sin() * k * 3f64.sqrt();
+        let along = 0.5 * 120f64.to_radians().det_sin() * k * 3f64.sqrt();
         assert!(removed > along * 0.8 && removed < along * 1.2, "{removed} vs {along}");
     }
 
@@ -4145,7 +4154,7 @@ mod tests {
     /// crease along z at x = 20, each half sloping `slope` degrees, so the faces turn by twice
     /// that across the crease; and a point on the crease.
     fn roof(slope: f64) -> (Body, Vec3) {
-        let h = 20.0 * slope.to_radians().tan();
+        let h = 20.0 * slope.to_radians().det_tan();
         let outline = [Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(20.0, 20.0 + h), Vec2::new(0.0, 20.0)];
         let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
         let body = crate::build::extrude(&Plane::XY, &[region], 0.0, 20.0).unwrap().remove(0);
@@ -4167,7 +4176,7 @@ mod tests {
         let rec = Faces::of(&gentle).unwrap().rec;
         assert!(rec.tolerance == 2e-5 && rec.edges.iter().all(|e| e.tolerance == 2e-5), "{}", rec.tolerance);
         let turn = 1f64.to_radians();
-        let smallest = 1e-5 / (1.0 / (0.5 * turn).cos() - 1.0);
+        let smallest = 1e-5 / (1.0 / (0.5 * turn).det_cos() - 1.0);
         assert!((smallest - 0.26262).abs() < 1e-5, "{smallest}");
         let e = fillet(&gentle, &[crease], 0.2).unwrap_err().to_string();
         assert!(
@@ -4178,7 +4187,7 @@ mod tests {
         let rounded = fillet(&gentle, &[crease], r).unwrap();
         assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
         assert_eq!(rounded.face_count(), gentle.face_count() + 1);
-        let removed = 20.0 * r * r * ((0.5 * turn).tan() - 0.5 * turn);
+        let removed = 20.0 * r * r * ((0.5 * turn).det_tan() - 0.5 * turn);
         let gone = crate::measure(&gentle).unwrap().volume - crate::measure(&rounded).unwrap().volume;
         assert!((gone - removed).abs() < 1e-8, "{gone} vs {removed}");
 
@@ -4188,9 +4197,9 @@ mod tests {
         assert!(rounded.validity().is_empty(), "{:?}", rounded.validity());
         assert_eq!(rounded.face_count(), steeper.face_count() + 1);
         let (before, after) = (crate::measure(&steeper).unwrap(), crate::measure(&rounded).unwrap());
-        let sag = r * (1.0 / (0.5 * turn).cos() - 1.0);
+        let sag = r * (1.0 / (0.5 * turn).det_cos() - 1.0);
         assert!(((before.bbox.max.y - after.bbox.max.y) - sag).abs() < 1e-9, "{} vs {sag}", before.bbox.max.y - after.bbox.max.y);
-        let removed = 20.0 * r * r * ((0.5 * turn).tan() - 0.5 * turn);
+        let removed = 20.0 * r * r * ((0.5 * turn).det_tan() - 0.5 * turn);
         assert!(((before.volume - after.volume) - removed).abs() < 1e-6, "{} vs {removed}", before.volume - after.volume);
     }
 
@@ -4247,7 +4256,7 @@ mod tests {
         for r in [2.0, 20.0] {
             let rounded = fillet(&gentle, &[crease], r).unwrap();
             assert!(rounded.validity().is_empty(), "r={r}: {:?}", rounded.validity());
-            let removed = 20.0 * r * r * ((0.5 * turn).tan() - 0.5 * turn);
+            let removed = 20.0 * r * r * ((0.5 * turn).det_tan() - 0.5 * turn);
             let (before, after) = (crate::measure(&gentle).unwrap().volume, crate::measure(&rounded).unwrap().volume);
             assert!(((before - after) - removed).abs() < 1e-6, "r={r}: {} vs {removed}", before - after);
         }
@@ -4319,7 +4328,7 @@ mod tests {
         use solidcore_record::Seg2;
         let end = 2.0 + 5.0_f64.sqrt();
         let c = Vec2::new(2.0, 0.0);
-        let start = 2.0_f64.atan2(5.0_f64.sqrt());
+        let start = 2.0_f64.det_atan2(5.0_f64.sqrt());
         let segs = vec![
             Seg2::Line { a: Vec2::new(5.0, 0.0), b: Vec2::new(-6.0, 0.0) },
             Seg2::Line { a: Vec2::new(-6.0, 0.0), b: Vec2::new(-6.0, 2.0) },
@@ -4340,15 +4349,15 @@ mod tests {
         let end = 2.0 + 5.0_f64.sqrt();
         let straight = |a: [f64; 2], b: [f64; 2]| (a[1] * a[1] + a[1] * b[1] + b[1] * b[1]) / 3.0 * (b[0] - a[0]);
         // the sphere's arc from its foot back up to the edge
-        let angle_of = |p: [f64; 2]| p[1].atan2(p[0] - 2.0);
+        let angle_of = |p: [f64; 2]| p[1].det_atan2(p[0] - 2.0);
         let (from, to) = (angle_of(on_sphere), angle_of([end, 2.0]));
         let n = 200_000;
         let mut arc = 0.0;
         for i in 0..n {
             let (a0, a1) = (from + (to - from) * i as f64 / n as f64, from + (to - from) * (i + 1) as f64 / n as f64);
             let am = 0.5 * (a0 + a1);
-            let r2 = |a: f64| 9.0 * a.sin() * a.sin();
-            let dx = |a: f64| 2.0 + 3.0 * a.cos();
+            let r2 = |a: f64| 9.0 * a.det_sin() * a.det_sin();
+            let dx = |a: f64| 2.0 + 3.0 * a.det_cos();
             arc += (r2(a0) + 4.0 * r2(am) + r2(a1)) / 6.0 * (dx(a1) - dx(a0));
         }
         // chord, sphere arc to the edge, the cylinder back to the chamfer's foot
@@ -4359,7 +4368,7 @@ mod tests {
     /// The point where the sphere is first met by the line from `(x0, 2)` that falls with slope
     /// `-tan(angle)` towards the sphere.
     fn sphere_foot_of_slope(x0: f64, angle: f64) -> [f64; 2] {
-        let t = angle.tan();
+        let t = angle.det_tan();
         // (x - 2)^2 + (2 - t (x - x0))^2 = 9
         let a = 1.0 + t * t;
         let b = -4.0 - 2.0 * t * (2.0 + t * x0);
@@ -4382,8 +4391,8 @@ mod tests {
         let end = 2.0 + 5.0_f64.sqrt();
         for d in [0.3, 0.1] {
             let foot = |on_sphere: f64| {
-                let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).asin();
-                [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
+                let a = 2.0_f64.det_atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).det_asin();
+                [2.0 + 3.0 * a.det_cos(), 3.0 * a.det_sin()]
             };
             let want = pin_removed([end - d, 2.0], foot(d));
             let out = chamfer(&pin, &[PIN_EDGE], d).unwrap();
@@ -4392,8 +4401,8 @@ mod tests {
             assert!(out.validity().is_empty(), "{:?}", out.validity());
         }
         let want = pin_removed([end - 0.3, 2.0], {
-            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.asin();
-            [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
+            let a = 2.0_f64.det_atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.det_asin();
+            [2.0 + 3.0 * a.det_cos(), 3.0 * a.det_sin()]
         });
         assert!((want - 0.4315941).abs() < 1e-6, "{want}");
     }
@@ -4412,12 +4421,12 @@ mod tests {
         // distance on the sphere: the foot is the chord 0.3 from the edge, a turn of
         // 2 asin(0.3 / 6); the line leaves its tangent there at 30 degrees, back towards the
         // cylinder's r = 2
-        let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.asin();
-        let foot = [2.0 + 3.0 * a.cos(), 3.0 * a.sin()];
+        let a = 2.0_f64.det_atan2(5.0_f64.sqrt()) - 2.0 * 0.05_f64.det_asin();
+        let foot = [2.0 + 3.0 * a.det_cos(), 3.0 * a.det_sin()];
         // its line leaves the tangent back towards the edge, turned in by the angle: direction
         // (-sin(a + angle), cos(a + angle)) from the foot, up to the cylinder's r = 2
-        let run = (2.0 - foot[1]) / (a + angle).cos();
-        let x = foot[0] - run * (a + angle).sin();
+        let run = (2.0 - foot[1]) / (a + angle).det_cos();
+        let x = foot[0] - run * (a + angle).det_sin();
         let on_sphere = pin_removed([x, 2.0], foot);
         let mut seen = Vec::new();
         for flip in [false, true] {
@@ -4460,8 +4469,8 @@ mod tests {
         let pin = sphere_ended_pin();
         let end = 2.0 + 5.0_f64.sqrt();
         let foot = |on_sphere: f64| {
-            let a = 2.0_f64.atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).asin();
-            [2.0 + 3.0 * a.cos(), 3.0 * a.sin()]
+            let a = 2.0_f64.det_atan2(5.0_f64.sqrt()) - 2.0 * (on_sphere / 6.0).det_asin();
+            [2.0 + 3.0 * a.det_cos(), 3.0 * a.det_sin()]
         };
         let want = pin_removed([end - 0.3, 2.0], foot(0.2));
         let other = pin_removed([end - 0.2, 2.0], foot(0.3));
@@ -4485,7 +4494,7 @@ mod tests {
     fn an_equal_chamfer_of_a_plane_meeting_a_sphere_is_measured_along_both_faces() {
         use solidcore_record::Seg2;
         let rim = 5.0_f64.sqrt();
-        let top = 2.0_f64.atan2(rim);
+        let top = 2.0_f64.det_atan2(rim);
         let segs = vec![
             Seg2::Line { a: Vec2::new(0.0, 2.0), b: Vec2::new(rim, 2.0) },
             Seg2::Arc { center: Vec2::ZERO, radius: 3.0, start: top, sweep: -(top + std::f64::consts::FRAC_PI_2) },
@@ -4494,9 +4503,9 @@ mod tests {
         let region = Region2 { outer: Loop2 { segs }, holes: vec![] };
         let body = crate::revolve_whole(&Plane::XZ, &[region], Vec2::ZERO, Vec2::new(0.0, 1.0), std::f64::consts::TAU).unwrap().pop().unwrap();
         for d in [0.3, 0.1] {
-            let turn = 2.0 * (d / 6.0_f64).asin();
+            let turn = 2.0 * (d / 6.0_f64).det_asin();
             let a = top - turn;
-            let foot = [3.0 * a.cos(), 3.0 * a.sin()];
+            let foot = [3.0 * a.det_cos(), 3.0 * a.det_sin()];
             let chord = (rim - d, 2.0);
             let straight = (chord.0 * chord.0 + chord.0 * foot[0] + foot[0] * foot[0]) / 3.0 * (foot[1] - 2.0);
             let n = 200_000;
@@ -4504,8 +4513,8 @@ mod tests {
             for i in 0..n {
                 let (a0, a1) = (a + turn * i as f64 / n as f64, a + turn * (i + 1) as f64 / n as f64);
                 let am = 0.5 * (a0 + a1);
-                let r2 = |q: f64| 9.0 * q.cos() * q.cos();
-                let z = |q: f64| 3.0 * q.sin();
+                let r2 = |q: f64| 9.0 * q.det_cos() * q.det_cos();
+                let z = |q: f64| 3.0 * q.det_sin();
                 arc += (r2(a0) + 4.0 * r2(am) + r2(a1)) / 6.0 * (z(a1) - z(a0));
             }
             let want = (std::f64::consts::PI * (straight + arc)).abs();
@@ -4527,8 +4536,8 @@ mod tests {
         let (r1, r2, gap) = (3.0_f64, 2.5_f64, 4.0_f64);
         let rim_x = (r1 * r1 - r2 * r2 + gap * gap) / (2.0 * gap);
         let rim_r = (r1 * r1 - rim_x * rim_x).sqrt();
-        let phi1 = rim_r.atan2(rim_x);
-        let phi2 = rim_r.atan2(rim_x - gap);
+        let phi1 = rim_r.det_atan2(rim_x);
+        let phi2 = rim_r.det_atan2(rim_x - gap);
         let segs = vec![
             Seg2::Arc { center: Vec2::new(gap, 0.0), radius: r2, start: std::f64::consts::PI, sweep: phi2 - std::f64::consts::PI },
             Seg2::Arc { center: Vec2::ZERO, radius: r1, start: phi1, sweep: -phi1 },
@@ -4551,15 +4560,15 @@ mod tests {
             for i in 0..n {
                 let (p, q) = (a0 + (a1 - a0) * i as f64 / n as f64, a0 + (a1 - a0) * (i + 1) as f64 / n as f64);
                 let m = 0.5 * (p + q);
-                let f = |a: f64| r * r * a.sin() * a.sin();
-                sum += (f(p) + 4.0 * f(m) + f(q)) / 6.0 * r * (q.cos() - p.cos());
+                let f = |a: f64| r * r * a.det_sin() * a.det_sin();
+                sum += (f(p) + 4.0 * f(m) + f(q)) / 6.0 * r * (q.det_cos() - p.det_cos());
             }
             sum
         };
         for d in [0.3, 0.1] {
-            let (a1, a2) = (phi1 - 2.0 * (d / (2.0 * r1)).asin(), phi2 + 2.0 * (d / (2.0 * r2)).asin());
-            let f1 = [r1 * a1.cos(), r1 * a1.sin()];
-            let f2 = [gap + r2 * a2.cos(), r2 * a2.sin()];
+            let (a1, a2) = (phi1 - 2.0 * (d / (2.0 * r1)).det_asin(), phi2 + 2.0 * (d / (2.0 * r2)).det_asin());
+            let f1 = [r1 * a1.det_cos(), r1 * a1.det_sin()];
+            let f2 = [gap + r2 * a2.det_cos(), r2 * a2.det_sin()];
             let chord = (f1[1] * f1[1] + f1[1] * f2[1] + f2[1] * f2[1]) / 3.0 * (f2[0] - f1[0]);
             let want = (std::f64::consts::PI * (arc(r1, phi1, a1) + chord + arc(r2, a2, phi2))).abs();
             let out = chamfer(&lens, &[Vec3::new(rim_x, 0.0, rim_r)], d).unwrap();
@@ -4589,7 +4598,7 @@ mod tests {
         let (top_concave_arc, top_concave_len, top_concave_mid) = if kink_rad > 0.0 {
             let half_chord = 1.5 * std::f64::consts::SQRT_2;
             let alpha = FRAC_PI_4 - kink_rad;
-            let rk = half_chord / alpha.sin();
+            let rk = half_chord / alpha.det_sin();
             let dist = (rk * rk - half_chord * half_chord).sqrt();
             let mid_chord = p(x_top - 1.5, 33.5);
             let n = p(-std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::FRAC_1_SQRT_2);
@@ -4597,12 +4606,12 @@ mod tests {
             let start = -kink_rad;
             let sweep = -2.0 * alpha;
             let mid_ang = start + 0.5 * sweep;
-            let mid = p(center.x + rk * mid_ang.cos(), center.y + rk * mid_ang.sin());
+            let mid = p(center.x + rk * mid_ang.det_cos(), center.y + rk * mid_ang.det_sin());
             (Seg2::Arc { center, radius: rk, start, sweep }, rk * 2.0 * alpha, mid)
         } else {
             let center = p(x_top - r, 35.0);
             let mid_ang = -FRAC_PI_4;
-            let mid = p(center.x + r * mid_ang.cos(), center.y + r * mid_ang.sin());
+            let mid = p(center.x + r * mid_ang.det_cos(), center.y + r * mid_ang.det_sin());
             (Seg2::Arc { center, radius: r, start: 0.0, sweep: -FRAC_PI_2 }, r * FRAC_PI_2, mid)
         };
 

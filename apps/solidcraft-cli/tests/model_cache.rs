@@ -2,6 +2,7 @@
 //! results, the same bodies (to the bit), the same face names and volumes after every feature,
 //! and the same after an edit made to both.
 
+use cad_geom::det::DetMath;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -445,7 +446,7 @@ fn a_later_round_after_opening_blends_the_saved_rounds_again() {
     let want = 8000.0
         - 20.0 * big_r * big_r * spandrel
         - 2.0 * (20.0 - big_r) * small_r * small_r * spandrel
-        - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.powi(3) * (5.0 / 6.0 - 0.25 * pi));
+        - 0.5 * pi * (big_r * small_r * small_r * spandrel - small_r.det_powi(3) * (5.0 / 6.0 - 0.25 * pi));
     for s in [&mut cached, &mut rebuilt] {
         s.execute("solid.fillet", &json!({"edges": [[20, 0, 10]], "radius": 3})).unwrap();
         let st = s.model.state();
