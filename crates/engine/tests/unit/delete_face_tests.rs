@@ -221,12 +221,14 @@ fn a_refused_pick_names_the_face_it_took_on_the_same_surface() {
     let mut s = crate::session();
     run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy()}));
     let _ = std::fs::remove_file(&path);
-    assert_eq!(faces(&s, "B"), 7, "the top is two faces");
-    let at = |s: &Session, p: [f64; 3]| {
-        s.model.state().body("B").and_then(|b| solidcraft_doc::appearance::face_index_at(b, cad_values::Vec3::new(p[0], p[1], p[2])))
-    };
-    let (picked, other) = (at(&s, [7.0, 3.0, 10.0]).unwrap(), at(&s, [3.0, 7.0, 10.0]).unwrap());
-    assert_ne!(picked, other);
+    // A cube's 6 faces, 12 edges and 8 corners, and the diagonal: one face and one edge more.
+    let counts = s.model.state().body("B").map(|b| (b.body.face_count(), b.body.edge_count(), b.body.vertex_count(), b.body.shell_count()));
+    assert_eq!(counts, Some((7, 13, 8, 1)));
+    // The triangle off the pick, (0, 0), (10, 10), (0, 10): its centroid is (10/3, 20/3, 10).
+    let listed = run(&mut s, "model.faces", json!({"body": "B"}));
+    let near = |f: &Value| (0..3).map(|k| f["centroid"][k].as_f64().unwrap_or(f64::NAN) - [10.0 / 3.0, 20.0 / 3.0, 10.0][k]).all(|d| d.abs() < 1e-6);
+    let others: Vec<u64> = listed["faces"].as_array().unwrap().iter().filter(|f| near(f)).filter_map(|f| f["index"].as_u64()).collect();
+    let [other] = others[..] else { panic!("one face at the other triangle's centroid: {listed}") };
     let n = s.doc.features.len();
     let e = s.execute("face.delete", &json!({"faces": [[7, 3, 10]], "body": "B"})).unwrap_err().to_string();
     assert!(e.contains("cannot close: no neighbouring plane extends across it"), "{e}");
