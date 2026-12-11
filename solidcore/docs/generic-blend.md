@@ -742,7 +742,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   ending at a corner whose every edge is picked never leaves (in turns that corner would be the
   mitre); the other pick of the meeting does, or with neither free the selection is not planned.
   Parallel or converging picks, whose bands overlap along their length, are not split.
-  For opposite concavity rounds on a straight step, overlapping bands do not imply intersecting blend surfaces: keeping both original rounds can leave disjoint cylinders, so removing the shared face requires a different construction.
+  For opposite concavity rounds on a straight step, overlapping bands do not imply
+  intersecting blend surfaces: keeping both original rounds can leave disjoint cylinders,
+  so removing the shared face requires a different construction. With curved treads the
+  rails can instead coincide: concentric radii 11 and 12.5, joined by the line x = 47/16,
+  admit opposite unit rounds whose centres are (63/16, sqrt(32895)/16) and
+  (31/16, sqrt(32895)/16). The existing coincident-rail stitch joins these cylinders along
+  their common tangent line and leaves no riser face; this is contact, not band overlap.
 - **A convex and a concave chamfer at a vertex of three edges, the third sharp.** Two of the
   three edges are of one convexity and the odd one of the other (an L block's inner top corner,
   or a pillar's foot); the odd edge is chamfered with one of the pair. The two chamfers meet in
