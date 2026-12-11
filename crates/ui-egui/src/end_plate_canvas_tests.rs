@@ -1333,3 +1333,91 @@ fn end_plate_hovered_member_end_lights_its_plate() {
     h.app.preview.plates.retain(|(name, _)| name != "EP-1.2");
     assert!(opaque(&h) < lit, "what lit is the plate's mesh");
 }
+
+/// The pointer over an end's plate in the view lights that end's Member Ends row, and the plate
+/// itself, as hovering the row lights it.
+#[test]
+fn end_plate_plate_under_the_pointer_lights_its_row() {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    let top = solidcraft_kernel::api::Vec3::new(118.5, 0.0, 300.0);
+    let index = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post2").unwrap(), top, 1e-6)[0];
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Post2".into(), index, point: top });
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    let label = h.app.dialog.as_ref().unwrap().inputs[0].label;
+    h.step(&json!({"click": {"handle": format!("dialog:list_toggle:{label}")}})).unwrap();
+    h.frames(2);
+    // Straight down on the posts' tops.
+    h.app.cam.target = solidcraft_kernel::api::Vec3::new(50.0, 0.0, 300.0);
+    h.app.cam.distance = 800.0;
+    h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    h.frames(2);
+    let mesh = h.app.preview.plates.iter().find(|(name, _)| name == "EP-1.2").map(|(_, m)| m.clone()).expect("the second end's plate");
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center();
+    h.step(&json!({"move": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().view_hover, Some((0, items[1].clone())));
+    assert!(crate::scenario::rect_of(&format!("dialog:lit:{label}:1")).is_some(), "its row is lit");
+    let opaque = |h: &crate::scenario::Harness| -> usize {
+        let scene = crate::viewport::build_highlight(&h.app);
+        scene.blocks.iter().flat_map(|b| b.bytes.opaque.iter()).map(|r| r.len()).sum()
+    };
+    let lit = opaque(&h);
+    h.app.preview.plates.retain(|(name, _)| name != "EP-1.2");
+    assert!(opaque(&h) < lit, "the plate under the pointer stays lit");
+}
+
+/// A plain click on a picked end's plate keeps the end picked and marks its Member Ends row;
+/// Ctrl+click takes the end out.
+#[test]
+fn end_plate_click_on_a_picked_end_marks_its_row_and_ctrl_click_takes_it_out() {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    let top = solidcraft_kernel::api::Vec3::new(118.5, 0.0, 300.0);
+    let index = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post2").unwrap(), top, 1e-6)[0];
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Post2".into(), index, point: top });
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    let label = h.app.dialog.as_ref().unwrap().inputs[0].label;
+    h.app.cam.target = solidcraft_kernel::api::Vec3::new(50.0, 0.0, 300.0);
+    h.app.cam.distance = 800.0;
+    h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    h.frames(2);
+    let mesh = h.app.preview.plates.iter().find(|(name, _)| name == "EP-1.2").map(|(_, m)| m.clone()).expect("the second end's plate");
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center();
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs[0].items, items, "still picked");
+    assert_eq!(d.marked, Some((0, items[1].clone())));
+    assert!(crate::scenario::rect_of(&format!("dialog:lit:{label}:1")).is_some(), "its row is marked");
+    // Ctrl hides the preview to pick what it covers: the end face itself.
+    h.step(&json!({"click": {"world": [top.x, top.y, top.z]}, "ctrl": true})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, items[..1], "Ctrl+click takes it out");
+}
+
+/// Shift+click on a picked end's plate (a toggle by default) takes the end out, as the row's ✕
+/// does; the first end stays.
+#[test]
+fn end_plate_shift_click_on_a_plate_takes_its_end_out() {
+    let mut h = editor_on(2, [18.5, 0.0, 300.0]);
+    let top = solidcraft_kernel::api::Vec3::new(118.5, 0.0, 300.0);
+    let index = solidcraft_engine::doc::appearance::faces_within(h.app.session.model.state().body("Post2").unwrap(), top, 1e-6)[0];
+    h.app.dialog.as_mut().unwrap().inputs[0].items.push(Sel::Face { body: "Post2".into(), index, point: top });
+    h.frames_after_preview(30);
+    let items = h.app.dialog.as_ref().map(|d| d.inputs[0].items.clone()).unwrap();
+    assert_eq!(items.len(), 2);
+    h.app.cam.target = solidcraft_kernel::api::Vec3::new(50.0, 0.0, 300.0);
+    h.app.cam.distance = 800.0;
+    h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    h.frames(2);
+    let mesh = h.app.preview.plates.iter().find(|(name, _)| name == "EP-1.2").map(|(_, m)| m.clone()).expect("the second end's plate");
+    let c = solidcraft_engine::geom::MeshGeom::bounds(&*mesh).center();
+    h.step(&json!({"move": {"world": [c.x, c.y, c.z]}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"world": [c.x, c.y, c.z]}, "shift": true})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, items[..1]);
+}

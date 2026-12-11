@@ -267,21 +267,38 @@ pub fn place(s: &mut Session) -> joints::Solution {
 /// the values they had, it would put the part back by the whole move.
 pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) {
     let st = s.model.state();
-    let moved = |occ: u64| s.doc.occurrences.iter().any(|o| o.id == occ && components.contains(&o.component));
+    // Looked up once: a search of the design for each joint end, and for where each side's part
+    // is, made a body move in a large design take seconds.
+    let moved_occurrences: std::collections::HashSet<u64> =
+        s.doc.occurrences.iter().filter(|o| components.contains(&o.component)).map(|o| o.id).collect();
+    let moved = |occ: u64| moved_occurrences.contains(&occ);
+    let worlds = std::cell::LazyCell::new(|| {
+        // The first occurrence of an id is the one `occurrence_world` finds.
+        let mut at = std::collections::HashMap::new();
+        for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
+            at.entry(o.id).or_insert(world);
+        }
+        at
+    });
+    let placed = |occ: u64| worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY);
     let updates: Vec<(u64, Vec<f64>)> = s
         .doc
         .assembly
         .joints
         .iter()
         .filter(|j| !j.suppressed && (moved(j.a.part()) || moved(j.b.part())))
-        .filter_map(|j| joints::values_holding_poses(&s.doc, &st, j).filter(|q| *q != j.values).map(|q| (j.id, q)))
+        .filter_map(|j| joints::values_holding_poses_at(&s.doc, &st, j, &placed).filter(|q| *q != j.values).map(|q| (j.id, q)))
         .collect();
     if updates.is_empty() {
         return;
     }
     let doc = s.doc_mut();
+    let mut at = std::collections::HashMap::new();
+    for (i, j) in doc.assembly.joints.iter().enumerate() {
+        at.entry(j.id).or_insert(i);
+    }
     for (id, q) in updates {
-        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+        if let Some(j) = at.get(&id).and_then(|&i| doc.assembly.joints.get_mut(i)) {
             j.values = q;
         }
     }
@@ -1469,7 +1486,11 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
                 None | Some(Value::Null) => None,
                 Some(snap_val) => Some(Box::new(read_inner_snap(s, snap_val, occurrence, cmd)?)),
             };
-            Snap::BetweenFaces { a: picked(la)?, b: picked(lb)?, snap: inner }
+            let (a, b) = (picked(la)?, picked(lb)?);
+            // The two flat ends of a round part: centred on its axis, not at the picks' midpoint,
+            // which lies off the axis wherever the ends were clicked (#29653).
+            let inner = inner.or_else(|| joints::between_round_axis(&s.doc, &st, component, &a, &b).map(Box::new));
+            Snap::BetweenFaces { a, b, snap: inner }
         }
         "edge" => {
             let (on, corner) = (v.get("on").and_then(vec3).map(local), v.get("corner").and_then(vec3).map(local));
@@ -2994,7 +3015,26 @@ pub fn reach_preview(
     if !sol.world.is_empty() {
         doc.apply_joint_solution(&sol);
     }
+    follow_mirrors_in_pose(doc, st);
     reached
+}
+
+/// A part kept at the mirror image of another (`component.mirror`) goes where its source and
+/// plane put it in `doc`, a drag's own copy of the design, as the refresh after the command
+/// places it on release. A chain of mirrors settles in as many passes as it is long. Nothing is
+/// evaluated: the frame shows placements only.
+fn follow_mirrors_in_pose(doc: &mut Document, st: &ModelState) {
+    for _ in 0..=doc.assembly.mirrors.len().min(solidcraft_doc::occurrence_mirror::MAX_MIRRORS) {
+        let (moves, _, _) = solidcraft_doc::occurrence_mirror::follow(doc, Some(st));
+        if moves.is_empty() {
+            return;
+        }
+        for (id, t) in moves {
+            if let Some(o) = doc.occurrences.iter_mut().find(|o| o.id == id) {
+                o.transform = t;
+            }
+        }
+    }
 }
 
 /// One frame of a joint-handle drag, shown before it is applied: drive joint `id`'s coordinate
@@ -3056,10 +3096,12 @@ pub fn drive_preview(doc: &mut Document, st: &ModelState, id: u64, index: usize,
             }
             let (lo_doc, _, lo_val) = try_at(lo);
             *doc = lo_doc;
+            follow_mirrors_in_pose(doc, st);
             return (lo_val, Some(name));
         }
     }
     *doc = best_doc;
+    follow_mirrors_in_pose(doc, st);
     (best_val, None)
 }
 
@@ -3760,23 +3802,20 @@ fn apply_joint_kind_change(j: &mut Joint, k: JointKind, plain: bool) {
     }
 }
 
+/// A change of joint `id`'s type from `was_kind` to `k` in the motion studies: a key on a value
+/// the new type no longer has goes, as a deleted joint's keys go (played, it gave the joint a
+/// value its type lacks, and `motion.study` refused the key listed back); a key whose value
+/// changes unit drops its expressions and segment formulas, which would no longer work out.
 fn clear_incompatible_study_keys(doc: &mut Document, id: u64, was_kind: JointKind, k: JointKind) {
-    if k != was_kind
-        && doc.assembly.studies.iter().any(|m| {
-            m.keys.iter().any(|key| {
-                (key.has_exprs() || key.has_curves())
-                    && key.joint == id
-                    && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index))
-            })
-        })
-    {
-        for study in &mut doc.assembly.studies {
-            for key in &mut study.keys {
-                if key.joint == id && (key.index >= k.dofs().len() || was_kind.is_angle(key.index) != k.is_angle(key.index)) {
-                    key.exprs.clear();
-                    key.curves.clear();
-                }
-            }
+    if k == was_kind {
+        return;
+    }
+    let dofs = k.dofs().len();
+    for study in &mut doc.assembly.studies {
+        study.keys.retain(|key| key.joint != id || key.index < dofs);
+        for key in study.keys.iter_mut().filter(|key| key.joint == id && was_kind.is_angle(key.index) != k.is_angle(key.index)) {
+            key.exprs.clear();
+            key.curves.clear();
         }
     }
 }

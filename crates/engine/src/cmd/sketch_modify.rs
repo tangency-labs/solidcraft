@@ -135,7 +135,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "curve: id, at: [x,y] (split at the nearest crossing or constrained point on each side, keeping all pieces. ",
             "At a shared end, the selected curve gets its own end there.) ",
-            "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged). ",
+            "| points: [[x,y]…] (1…1000 positions projected onto the curve, with duplicates merged; a position on a point already held on the curve, ",
+            "such as a Divide Curve point, ends both pieces on that point; on a line or arc this includes a point held at another line's middle, ",
+            "such as a center rectangle's centre). ",
             "A circle needs two distinct boundaries or projected points. ",
             "A drawn 3D line or arc splits at the point of it over each place given, into lines or arcs of its circle; ",
             "the new pieces are in created.wires",
@@ -731,7 +733,6 @@ struct TrimCuts {
 
 fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
     let Some(sh) = sk.shape(ci) else { return Ok(TrimCuts::default()) };
-    let (t0, t1) = sh.range();
     let full = sh.is_full();
     let mut cuts: Vec<_> = cut_points(sk, ci, cmd)?
         .into_iter()
@@ -742,14 +743,20 @@ fn trim_cuts(sk: &Sketch, ci: usize, cmd: &str) -> Result<TrimCuts> {
             Boundary::add_point(&mut cuts, parameter, position, point);
         }
     }
-    // Near-coincident ends are already split and must not leave a zero-length piece.
-    if !full {
-        let margin = 1e-9 * (t1 - t0);
-        let ends = [sh.point(t0), sh.point(t1)];
-        cuts.retain(|cut| cut.parameter > t0 + margin && cut.parameter < t1 - margin && ends.iter().all(|p| p.dist(cut.position) >= TOL * 10.0));
-    }
+    drop_end_cuts(&sh, &mut cuts);
     cuts.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
     Ok(TrimCuts { cuts, full })
+}
+
+/// Near-coincident ends are already split and must not leave a zero-length piece.
+fn drop_end_cuts(sh: &Shape, cuts: &mut Vec<Boundary>) {
+    if sh.is_full() {
+        return;
+    }
+    let (t0, t1) = sh.range();
+    let margin = 1e-9 * (t1 - t0);
+    let ends = [sh.point(t0), sh.point(t1)];
+    cuts.retain(|cut| cut.parameter > t0 + margin && cut.parameter < t1 - margin && ends.iter().all(|p| p.dist(cut.position) >= TOL * 10.0));
 }
 
 impl TrimCuts {
@@ -1103,6 +1110,14 @@ fn held_midpoints(sk: &Sketch, ci: usize) -> Vec<usize> {
 fn held_middle(sk: &Sketch, at: Vec2, on: impl Fn(usize) -> bool) -> Option<usize> {
     sk.constraints.iter().find_map(|k| match k.kind {
         ConstraintKind::Midpoint { p, l } if on(l) && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(p),
+        _ => None,
+    })
+}
+
+/// A line other than `ci` that holds a point at `at` at its middle.
+fn middle_holder(sk: &Sketch, at: Vec2, ci: usize) -> Option<usize> {
+    sk.constraints.iter().find_map(|k| match k.kind {
+        ConstraintKind::Midpoint { p, l } if l != ci && sk.point(p).is_some_and(|q| q.dist(at) < TOL * 10.0) => Some(l),
         _ => None,
     })
 }
@@ -1545,11 +1560,64 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         refuse_offset_ends(sk, ci, "break", cmd)?;
         let sh = sk.shape(ci).ok_or_else(|| bad(cmd, "curve"))?;
         let (ts, cutters): (Vec<f64>, Vec<Option<Boundary>>) = if let Some(list) = &points {
-            let mut v: Vec<f64> = list.iter().map(|q| sh.param(sh.project(*q))).collect();
-            v.sort_by(|a, b| a.total_cmp(b));
-            v.dedup_by(|a, b| (*a - *b).abs() <= 1e-9);
-            let n = v.len();
-            (v, vec![None; n])
+            // A cut on a point already there (a point held on the curve, or one held at the
+            // middle of any line through the cut, as a center rectangle's centre) keeps that
+            // point, as the same cut given `at` does (#30180). A plain crossing still gets a free
+            // new point. The crossings only serve that reuse: when they cannot be found (a
+            // free-form curve the search refuses), the points held on the curve still count and
+            // the break goes on.
+            let (known, searched) = match trim_cuts(sk, ci, cmd) {
+                Ok(cuts) => (cuts.cuts, true),
+                Err(_) => {
+                    let mut cuts = Vec::new();
+                    for (point, position) in boundary_points(sk, ci) {
+                        if let Some(parameter) = on_bounded(&sh, position) {
+                            Boundary::add_point(&mut cuts, parameter, position, point);
+                        }
+                    }
+                    drop_end_cuts(&sh, &mut cuts);
+                    (cuts, false)
+                }
+            };
+            let mut v: Vec<(f64, Option<Boundary>)> = list
+                .iter()
+                .map(|q| {
+                    let t = sh.param(sh.project(*q));
+                    let at = sh.point(t);
+                    let held = known.iter().find(|c| c.position.dist(at) < TOL * 10.0).and_then(|c| {
+                        if c.point.is_some() {
+                            return Some(*c);
+                        }
+                        // The line that holds the point at its middle is the cutter here, whichever
+                        // curve the crossing search kept for this place.
+                        middle_holder(sk, c.position, ci).map(|l| Boundary { cutter: Some(l), ..*c })
+                    });
+                    // With no crossings found, a point held at the middle of a line through this
+                    // place (a center rectangle's centre) is still found by that line.
+                    let held = held.or_else(|| {
+                        (!searched).then(|| middle_holder(sk, at, ci)).flatten().map(|l| Boundary {
+                            parameter: t,
+                            position: at,
+                            cutter: Some(l),
+                            point: None,
+                        })
+                    });
+                    // Every entry on one held point cuts at that point: one cut, not one each
+                    // side of it.
+                    (held.map_or(t, |c| c.parameter), held)
+                })
+                .collect();
+            // Entries on a point already there go first, so a free entry a hair from one (within
+            // 1e-9 of the parameter, a micrometre on a long line) gives way to it.
+            v.sort_by_key(|e| e.1.is_none());
+            let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
+            for e in v {
+                if !kept.iter().any(|k| (k.0 - e.0).abs() <= 1e-9) {
+                    kept.push(e);
+                }
+            }
+            kept.sort_by(|a, b| a.0.total_cmp(&b.0));
+            kept.into_iter().unzip()
         } else {
             let at = req_vec2(cmd, p, "at")?;
             let (cuts, _) = trim_cuts(sk, ci, cmd)?.around(sh.param(sh.project(at)));
@@ -1562,13 +1630,16 @@ fn break_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         // A cut on (or a hair from) an end or another cut would make a piece of no length, and
         // its ties: where a curve ends, or touches a tangent arc, it is already broken.
         let ends = if sh.is_full() { Vec::new() } else { vec![sh.point(t0), sh.point(t1)] };
+        // A cut on a point already there goes first: a free cut a hair from it gives way.
         let mut kept: Vec<(f64, Option<Boundary>)> = Vec::new();
-        for (t, c) in ts.iter().zip(&cutters) {
+        let (on_points, free): (Vec<_>, Vec<_>) = ts.iter().zip(&cutters).partition(|(_, c)| c.is_some());
+        for (t, c) in on_points.into_iter().chain(free) {
             let q = sh.point(*t);
             if !ends.iter().chain(kept.iter().map(|k| sh.point(k.0)).collect::<Vec<_>>().iter()).any(|e| e.dist(q) < BREAK_GAP) {
                 kept.push((*t, *c));
             }
         }
+        kept.sort_by(|a, b| a.0.total_cmp(&b.0));
         if kept.is_empty() {
             return Err(bad(cmd, "the curve is already broken there"));
         }
