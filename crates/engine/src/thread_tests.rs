@@ -3193,6 +3193,46 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
     assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
+/// Offset Face moves a modelled thread's flank where the pieces of the thread's root cylinder have
+/// axes a few roundings apart, instead of refusing it for "no certified bound" (#30105): on an M16
+/// rod along Z, and on an M10 rod turned off the world axes, whose volume is the Z rod's.
+#[test]
+fn offset_face_moves_a_thread_flank_beside_root_pieces_a_few_roundings_apart() {
+    // The rod's volume before and after the flank `face` moves by `distance`, and the flank's area.
+    let moved = |rod: Value, pick: Value, designation: &str, face: &str, distance: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", rod);
+        run(&mut s, "solid.thread", json!({"face": pick, "designation": designation, "modeled": true}));
+        let state = s.model.state();
+        let flank = solidcraft_doc::naming::locate_one(&state, Some("Rod"), face).unwrap().face;
+        let body = &state.body("Rod").unwrap().body;
+        assert!(matches!(body.record().faces[flank].surface, Surface::Sweep { .. }), "{face} is a flank of the groove");
+        let area = body.face_area(flank).unwrap().unwrap();
+        drop(state);
+        let before = exact_volume(&s, "Rod");
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [face], "distance": distance}));
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+        assert!(errors.is_empty(), "{designation} {face}: {errors:?}");
+        let validity = s.model.state().body("Rod").unwrap().body.validity();
+        assert!(validity.is_empty(), "{designation} {face}: {validity:?}");
+        (before, exact_volume(&s, "Rod"), area)
+    };
+    let m10 = |axis: Value, pick: Value| {
+        let rod = json!({"radius": 5, "height": 6, "axis": axis, "body_name": "Rod"});
+        moved(rod, pick, "M10", "F2:face:9", "-0.05").1
+    };
+    let along_z = m10(json!([0, 0, 1]), json!([5, 0, 3]));
+    let half = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let tilted = m10(json!([0, 1, 1]), json!([5, half, half]));
+    assert!((tilted - along_z).abs() <= 1e-6 * along_z, "{tilted} tilted, {along_z} along Z");
+
+    let rod = json!({"radius": 8, "height": 30, "body_name": "Rod"});
+    let (before, after, area) = moved(rod, json!([8, 0, 15]), "M16", "F2:face:20", "-0.1");
+    // Moved by a small distance into the material, the flank takes its area times the distance.
+    let (lost, swept) = (before - after, 0.1 * area);
+    assert!((lost - swept).abs() <= 1e-3 * swept, "M16: {before} -> {after}, {swept} expected");
+}
+
 /// A pipe thread's profile for [`pipe_material`]: (flank half angle, thread height h, flat at crest
 /// and root), each per the pitch: ISO 228-1/7-1 55° h 0.640327 P of H 0.960491 P (parallel) or
 /// 0.960237 P (taper), ASME B1.20.1 60° h 0.8 P of H 0.866025 P. A parallel thread's h is the one
