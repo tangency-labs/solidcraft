@@ -1215,14 +1215,57 @@ fn merge_boolean_with_driver_in(
     if let Some(o) = other.as_mut() {
         o.refresh_cached_topology();
     }
-    if manifold_solids {
-        solid_result_holds(k, &mut result, operation)?;
-    }
     let edges = driver
         .engine()
         .map(|engine| engine.state.edges.clone())
         .unwrap_or_default();
+    move_seams_off_new_edges(k, &mut result, &edges)?;
+    if manifold_solids {
+        solid_result_holds(k, &mut result, operation)?;
+    }
     Ok((BooleanOutcome { result, other }, edges))
+}
+
+/// Not upstream (tangency-labs/solidcraft#4280): the seam of each periodic face along the
+/// boolean's new edges `edges` moved off the face's boundary where the face fails a seam check
+/// ([`crate::heal::periodic_seams::move_seams_of`]: the widest gap the boundary leaves round
+/// the turn, the face's topology and every point of it unchanged).
+///
+/// A seam is where the surface's parameterisation closes, not a feature of the body
+/// (docs/booleans.md, "Seams and poles"). An operand's seam can lie along the other operand's
+/// face, so the boolean's new edge runs beside it within the tolerance and ends a hair off it:
+/// a round groove swept along a flat face, whose tube's seam lies in that face, leaves the
+/// groove's edge 1.2e-5 beside the tube's seam where the flat face ends. The seam test refuses
+/// such a face (test 36, "Face Near missing Seam"), though the face is whole and its boundary
+/// stays on one side of the seam. Moved into the gap the face leaves, the seam meets no edge.
+///
+/// A face whose seam cannot be moved so (it has no gap, or the moved seam fails the checks or
+/// grows a tolerance) is left as the merge made it. Only cancellation stops the boolean: a
+/// move that fails is rolled back.
+///
+/// # Errors
+/// [`SolidError::Cancelled`] when stopped, and those of the face walk.
+fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut faces = Vec::new();
+    for &e in edges {
+        if b.edge(e).is_err() {
+            continue;
+        }
+        for f in crate::topology::edge::faces(b, e, None)? {
+            if seen.insert(f) {
+                faces.push(f);
+            }
+        }
+    }
+    if faces.is_empty() {
+        return Ok(());
+    }
+    match crate::heal::periodic_seams::move_seams_of(k, b, &faces) {
+        Ok(_) => Ok(()),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(()),
+    }
 }
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {

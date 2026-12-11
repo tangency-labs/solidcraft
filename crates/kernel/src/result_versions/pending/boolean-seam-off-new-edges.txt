@@ -1,0 +1,1 @@
+boolean: a periodic face whose seam the new edges of a boolean run beside, within the tolerance, has its seam moved into the gap its boundary leaves, so a round groove swept along a flat face passes the seam test (#4280)

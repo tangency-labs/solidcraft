@@ -11514,3 +11514,93 @@ fn prism_cut_across_twisted_ruled_face_builds_valid_solid() {
     );
     assert!(result_both.is_manifold_solid().unwrap());
 }
+
+/// The hub of tangency-labs/solidcraft#4280 cut by its groove: the hub revolved about z from a
+/// flat ring (z = 0, r 50 to 60) that runs tangent into an arc of radius 50 about (50, 0, 50),
+/// and the groove a tube of radius 2 swept along a lead-in line, that arc and the ring. The
+/// tube's profile circle starts on +y, square to the path's plane, so the seam of every wall of
+/// the tube lies along the hub's surface: in the ring's plane along the ring. Where the ring
+/// ends at r 50, the groove's edge on the ring runs 1.6e-5 beside the seam of the tube's torus
+/// wall, within the tolerance, and the seam test refused the cut (test 36, "Face Near missing
+/// Seam"). The same tube from two half circles, its walls split along +y and -y where the seam
+/// was, has no seam there: both cuts take out the same material, so they have the same volume,
+/// and the cut and the hub's common part with the tube make up the hub.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+fn a_groove_whose_tube_seam_lies_along_a_flat_ring_is_cut() {
+    use solidcore_ops::sweep::{sweep_placed, SweepFrame};
+    all_fixes();
+    let p = |x: f64, z: f64| [x, 0.0, z];
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line { start: a, end: b };
+    // about (50, 0, 50), its angles rising: about -y the point at angle t is
+    // (50 + 50 cos t, 0, 50 + 50 sin t), about +y (50 + 50 cos t, 0, 50 - 50 sin t)
+    let arc = |down: bool, start: f64, end: f64| Curve::Arc {
+        center: p(50.0, 50.0),
+        axis: [0.0, if down { -1.0 } else { 1.0 }, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 50.0,
+        start,
+        end,
+    };
+    // (10, 20) on the arc: (-40, -30) from its centre
+    let top = det::atan2(-30.0, -40.0);
+    let hub = || {
+        let section = [
+            line(p(0.0, -10.0), p(60.0, -10.0)),
+            line(p(60.0, -10.0), p(60.0, 0.0)),
+            line(p(60.0, 0.0), p(50.0, 0.0)),
+            arc(false, PI / 2.0, -top),
+            line(p(10.0, 20.0), p(0.0, 20.0)),
+            line(p(0.0, 20.0), p(0.0, -10.0)),
+        ];
+        revolve(&section, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+    };
+    // the lead-in comes down along the arc's tangent at (10, 20), (0.6, 0, -0.8)
+    let path = [
+        line(p(7.0, 24.0), p(10.0, 20.0)),
+        arc(true, top, -PI / 2.0),
+        line(p(50.0, 0.0), p(66.0, 0.0)),
+    ];
+    let circle = |start: f64, end: f64| Curve::Arc {
+        center: p(7.0, 24.0),
+        axis: [0.6, 0.0, -0.8],
+        reference: [0.0, 1.0, 0.0],
+        radius: 2.0,
+        start,
+        end,
+    };
+    let tube = |profile: &[Curve]| {
+        sweep_placed(profile, &path, SweepFrame::Follow, true)
+            .unwrap()
+            .0
+    };
+    let whole = [circle(0.0, TAU)];
+    let halves = [circle(0.0, PI), circle(PI, TAU)];
+    let cut = boolean(hub(), tube(&whole), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let split = boolean(hub(), tube(&halves), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(split.check(CheckLevel::All).unwrap().is_valid());
+    let common = boolean(hub(), tube(&whole), BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let (v, v_split, v_common, v_hub) = (
+        volume(&cut),
+        volume(&split),
+        volume(&common),
+        volume(&hub()),
+    );
+    assert!(
+        near(v, v_split),
+        "the cut {v}, the cut by the split tube {v_split}"
+    );
+    assert!(
+        near(v + v_common, v_hub),
+        "the cut {v} and the common part {v_common}: the hub {v_hub}"
+    );
+    assert!(v_common > 0.0);
+}
