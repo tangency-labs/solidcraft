@@ -4331,19 +4331,24 @@ fn run_shell_offset(
     faces: &[FaceId],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
-    // A consumed protrusion contributes no inner cavity. Rebuild only the private
-    // offset source: shell_difference must still subtract from the original solid.
+    // Both a consumed protrusion and a chart seam crossed by an expanding bore
+    // change the cavity's boundary, not the skin shell_difference subtracts from.
     let regularized = if options.offset.distance < 0.0
         && options.offset.extend_convex_edges
         && brep_is_manifold_solid(original)?
     {
-        let mut attributed = original.clone_standing_for_self()?;
+        let t = -options.offset.distance;
+        let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
         attributes::write_back_attributes(
             &mut attributed,
             notifications.original_key_of,
             notifications.attributes,
         )?;
-        super::consumed::regularize(kernel, &attributed, faces, -options.offset.distance)?
+        let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
+        let was_clipped = clipped.is_some();
+        let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let recharted = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
+        (was_clipped || recharted).then_some((source, open))
     } else {
         None
     };

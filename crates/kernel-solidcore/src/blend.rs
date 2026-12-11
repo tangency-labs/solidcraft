@@ -945,6 +945,16 @@ pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn)
     crate::blend_smlib::fillet_each(body, edges, radii, turn).and_then(|b| closed(body, b))
 }
 
+/// The edges a blend picks at `pts` (each point's nearest edge), in groups whose rounds may meet:
+/// edges that share a face or a vertex, directly or through other picked edges. Indices into
+/// `pts`, each in exactly one group. Edges in different groups touch no common face or vertex, so
+/// one blend of all of them changes each group's faces as a blend of that group alone does (a
+/// pattern's copies of a round are blended together on this, #27889). `None` when a point has no
+/// edge near it or the body is not a B-rep.
+pub fn blend_edge_groups(body: &Body, pts: &[Vec3]) -> Option<Vec<Vec<usize>>> {
+    interacting_groups(body, pts)
+}
+
 /// The points' edges (each the edge a blend's pick there takes) grouped where they share a face
 /// or a vertex, directly or through other points' edges: indices into `pts`. `None` when a point
 /// has no edge near it.
@@ -1012,14 +1022,19 @@ pub use solidcraft_kernel_api::ChamferSide;
 pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides");
     body.require_brep("chamfer")?;
+    // Each refusal names the size that is wrong: a second distance of 0 is not an angle.
     let ok = |x: f64| x.is_finite() && x > 1e-6 && x < 1e6;
-    let valid = ok(d1)
-        && match side {
-            ChamferSide::Distance(d) => ok(d),
-            ChamferSide::Angle(a) => a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3,
-        };
-    if !valid {
-        return Err(KernelError::Invalid("chamfer sizes must be positive (the angle within 0°…180°)".into()));
+    if !ok(d1) {
+        return Err(KernelError::Invalid("chamfer size must be positive".into()));
+    }
+    match side {
+        ChamferSide::Distance(d) if !ok(d) => {
+            return Err(KernelError::Invalid("the chamfer's second distance must be positive".into()));
+        }
+        ChamferSide::Angle(a) if !(a.is_finite() && a > 1e-3 && a < std::f64::consts::PI - 1e-3) => {
+            return Err(KernelError::Invalid("the chamfer angle must be more than 0° and less than 180°".into()));
+        }
+        _ => {}
     }
     if edges.is_empty() || edges.len() > 1000 {
         return Err(KernelError::Invalid("select 1…1000 edges".into()));

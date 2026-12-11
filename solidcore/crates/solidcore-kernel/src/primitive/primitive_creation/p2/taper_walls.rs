@@ -108,9 +108,10 @@ pub enum TaperCornerRefusal {
     /// no exact continuation (or the seam is not exact on its walls).
     NotExact,
     /// `SM_TCR_WALL_CLOSES`: a wall closes before the far end: its neighbours meet
-    /// across it, or its arc shrinks to its centre (WR-571: a wall closes at the far end,
-    /// the section closes with walls still apart, or an arc shrinks to its centre; a
-    /// section that shrinks to one point closes there, #17265).
+    /// across it, or its arc shrinks to its centre (WR-571: a wall closes at the far end
+    /// with the section still open there, the section closes with walls still apart, or an
+    /// arc shrinks to its centre; a section that shrinks to one point closes there, #17265,
+    /// on the far end too).
     WallCloses,
 }
 
@@ -1660,10 +1661,12 @@ impl EdgeLoop {
 /// order; a closed wall has no far edge. Where every live wall's section has shrunk to one
 /// point (a pyramid's apex, or the far end of a ridge two walls close along), the whole
 /// section closes there and the walls end at that point (#17265; the fork refused it once
-/// fewer than three walls were left). A wall closing at the far end, a section that
-/// closes with walls still apart, a closure within the tolerance of one point but beyond
-/// its bound ([`Sections::closed_at`]), and an arc shrinking to its centre are still
-/// refused.
+/// fewer than three walls were left). A wall closing within the tolerance of the far end
+/// closes on it, and the section must shrink there to its apex or ridge, with no far cap
+/// (a pyramid whose apex lands on the far end). A wall closing at the far end with the
+/// section still open there (the far cap would pinch), a section that closes with walls
+/// still apart, a closure within the tolerance of one point but beyond its bound
+/// ([`Sections::closed_at`]), and an arc shrinking to its centre are still refused.
 #[allow(clippy::too_many_lines)] // one fork routine
 fn walls_closing_at_apexes(
     a: &mut impl PrimitiveCreationAccess,
@@ -1769,10 +1772,11 @@ fn walls_closing_at_apexes(
                 }
             }
             if !closes {
-                // a wall reaching the far end with no length closes there: the far end
-                // would pinch
-                if len <= if wall.arc { tol / wall.radius } else { tol } {
-                    return sections.refuse(TaperCornerRefusal::WallCloses, at(&sections.ins, w)?);
+                // a wall reaching the far end with no length closes there: its event is
+                // the far end itself
+                if len <= if wall.arc { tol / wall.radius } else { tol } && 1.0 < f_event {
+                    f_event = 1.0;
+                    w_event = w;
                 }
                 continue;
             }
@@ -1808,12 +1812,17 @@ fn walls_closing_at_apexes(
         if f_event > 1.0 {
             break;
         }
-        let f = f_event;
         let w = w_event;
         let w_in = at(&sections.ins, w)?;
-        if (1.0 - f) * input.height.abs() <= tol || at_ref(&walls, w)?.point {
+        if at_ref(&walls, w)?.point {
             return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
         }
+        // a wall closing within the tolerance of the far end closes on it: the section must
+        // then shrink there to a point or a ridge, the far end's apex or ridge with no far
+        // cap, as where the walls close lower; a section left open would pinch the far cap,
+        // and is refused there
+        let far_end = (1.0 - f_event) * input.height.abs() <= tol;
+        let f = if far_end { 1.0 } else { f_event };
         // the wall ends at its apex
         let (Some(xa), Some(xb)) = (
             sections.at(w_in, f)?,
@@ -1822,11 +1831,15 @@ fn walls_closing_at_apexes(
             return sections.refuse_apart(w, f);
         };
         let mut apex = 0.5 * (xa + xb);
+        let pinch = apex + f * sections.h;
         // every live wall closes there with it: the section shrinks to the apex (#17265)
         match sections.closed_at(&live, f_cur, f, apex, tol)? {
             Closure::Closed => {
                 sections.close_all_at(&mut live, f, apex)?;
                 break;
+            }
+            Closure::Ambiguous if far_end => {
+                return Ok(refuse(TaperCornerRefusal::WallCloses, pinch));
             }
             Closure::Ambiguous => {
                 return sections.refuse(TaperCornerRefusal::WallCloses, w_in);
@@ -1938,6 +1951,11 @@ fn walls_closing_at_apexes(
         }
         if collapsed {
             break;
+        }
+        if far_end {
+            // the section is still open on the far end: its cap would pinch where the wall
+            // closed
+            return Ok(refuse(TaperCornerRefusal::WallCloses, pinch));
         }
         f_cur = f;
     }

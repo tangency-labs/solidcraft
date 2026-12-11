@@ -1,0 +1,1 @@
+exchange: boundary cover detection now uses the shared rational-aware clamped collapsed-side check instead of a scale-relative 1e-9 Euclidean loop (#30265)
