@@ -826,9 +826,11 @@ impl Reflection {
 
     /// The surface reflected with its (u, v): planes and splines. A plane's axes go as a rigid
     /// motion carries them ([`Rigid`]): a reflection keeps lengths and angles too, so each axis
-    /// keeps its length and square axes stay square. A plane's axes are not always unit: a
-    /// scaling maps them with the plane's parameters ([`mapped`]), and made unit here they put
-    /// every pcurve off its edge (tangency-labs/solidcore#3675).
+    /// keeps its length and square axes stay square. `rigid_plane_axes` reads no handedness: it
+    /// keeps the new v on the side of the mapped v, so the pair it gives is the reflected pair,
+    /// and the plane's normal comes out against the image of the old one. A plane's axes are not
+    /// always unit: a scaling maps them with the plane's parameters ([`mapped`]), and made unit
+    /// here they put every pcurve off its edge (tangency-labs/solidcore#3675).
     fn surface(&self, s: &Surface) -> Option<Surface> {
         Some(match s {
             Surface::Plane { origin, u_axis, v_axis } => {
