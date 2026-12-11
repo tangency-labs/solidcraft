@@ -3626,7 +3626,8 @@ fn dialog_takes_body(app: &SolveApp) -> bool {
 }
 
 /// A plain click on a sketch (a Browser row or a History item) while a form that takes profiles
-/// is open (Extrude, Revolve, Emboss, Sweep, Loft and their surface forms) gives the dialog every
+/// is open (Extrude, Revolve, Emboss, Sweep, Loft, and the surface Extrude, Revolve, Sweep and
+/// Loft) gives the dialog every
 /// profile of that sketch (#6106, #7381). False when it is not one: the click then selects as
 /// usual.
 pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {

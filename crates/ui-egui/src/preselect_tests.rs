@@ -6853,36 +6853,41 @@ fn surface_forms_take_every_profile_of_a_sketch_clicked_in_the_browser() {
     }
 }
 
-/// #7381: with Sweep open, a sketch clicked in the Browser becomes its profile, and the sweep
-/// along a path picked after it is the expected rod.
+/// #7381: with Sweep open, a sketch clicked in the Browser becomes its profile, the sketch its
+/// path is drawn in does not, and the sweep along that path is the expected rod.
 #[test]
 fn sweep_takes_a_sketch_clicked_in_the_browser_as_its_profile() {
     let mut h = crate::scenario::Harness::new();
     let profile = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 2})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
-    // A path 30 long up the Z axis, in a sketch standing on the X axis.
+    // A path 30 long up the Z axis, in a sketch standing on the X axis, beside a square of its own.
     let path = h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}})).unwrap()["sketch"]
         .as_u64()
         .unwrap();
     h.app.run("sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["p"]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [5, 10], "p1": [10, 15]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.session.selection.clear();
     h.app.start("solid.sweep");
     h.frames(2);
     h.step(&json!({"click": {"browser": "Sketch1"}})).unwrap();
-    // The path's sketch has no area: its click is no profile, and the profile stays.
-    h.step(&json!({"click": {"browser": "Sketch2"}})).unwrap();
     h.frames(2);
     let mut d = h.app.dialog.take().expect("Sweep stays open");
     assert_eq!(d.inputs[0].items, vec![Sel::Profile { sketch: profile, index: 0 }], "the circle of the clicked sketch");
     d.active = 1;
     d.pick(&h.app.session, Sel::SketchCurve { id: "p".into(), sketch: Some(path) });
-    let commands = apply_commands(&h.app, &d).unwrap();
-    assert_eq!(commands[0].0, "solid.sweep");
+    // Back in Profile, the path's sketch is clicked: its square is no profile for this path.
+    d.active = 0;
     h.app.dialog = Some(d);
-    h.step(&json!({"key": "Enter"})).unwrap();
-    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog);
+    h.step(&json!({"click": {"browser": "Sketch2"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.take().expect("Sweep stays open");
+    assert_eq!(d.inputs[0].items, vec![Sel::Profile { sketch: profile, index: 0 }], "the path's own sketch leaves the profile as it was");
+    let (command, params) = apply_commands(&h.app, &d).unwrap().remove(0);
+    assert_eq!(command, "solid.sweep");
+    // Run as OK runs it (the Browser click left Sketch2 selected, where Enter would open it).
+    h.app.session.execute(&command, &params).unwrap();
     let volume = h.app.session.model.state().bodies.last().unwrap().mesh().measure().volume;
     let rod = std::f64::consts::PI * 2.0 * 2.0 * 30.0;
     assert!((volume - rod).abs() < rod * 0.01, "a rod of radius 2 and length 30: {volume} against {rod}");

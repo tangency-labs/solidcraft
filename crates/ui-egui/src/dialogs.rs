@@ -3075,6 +3075,14 @@ impl Dialog {
         if self.active != 0 || !(sections || one_sketch) || !self.inputs.first().is_some_and(|i| i.accept & PROFILES != 0) {
             return false;
         }
+        // A sweep's path is never in its profile's sketch (#2216): the sketch the path is already
+        // drawn in is no profile for it, and the command would refuse the pair.
+        let sweep = matches!(self.kind, Kind::Sweep { .. } | Kind::Surface(Surf::Sweep(_)));
+        if sweep
+            && self.inputs.get(1).is_some_and(|path| path.items.iter().any(|x| matches!(x, Sel::SketchCurve { sketch: Some(k), .. } if *k == id)))
+        {
+            return false;
+        }
         let profiles = sketch_profiles(s, id);
         if profiles.is_empty() {
             return false;
@@ -3099,6 +3107,9 @@ impl Dialog {
         if !input.multi {
             self.advance();
         }
+        // The field the user clicked into has its pick, as after a pick in the view.
+        self.awaiting_pick = false;
+        self.pick_refused = None;
         self.profile_selection_changed = tracks_profile_selection(&self.kind);
         self.focus = true;
         self.error = None;
