@@ -1316,6 +1316,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         clock: false,
         forms: false,
         execution_limits: Limits::default(),
+        fuel_remaining: 0,
         limits: MemoryLimits { inner: StoreLimitsBuilder::new().build(), peak_bytes: 0 },
         failed: None,
         calls: 0,
@@ -3511,4 +3512,74 @@ fn a_screen_component_imports_nothing_but_log_and_source() {
     let error = check_component(&manifest, &component("call $box"), RuntimeOptions::default()).unwrap_err();
     assert!(matches!(error, HostError::InvalidInput { .. }), "{error}");
     assert!(crate::ScreenSession::start(&manifest, &component("call $box"), None, RuntimeOptions::default()).is_err());
+}
+
+// Extend the existing text fixture; wat::parse_str builds it in the test, with no
+// committed Wasm or separate guest toolchain (as for with_capability_query).
+fn with_control_probe(probe: &str) -> Vec<u8> {
+    let (package, version) = API.split_once('@').unwrap();
+    let source = include_str!("../fixture.wat").replace("__PACKAGE__", package).replace("__VERSION__", version);
+    let end = source.rfind(')').unwrap();
+    wat::parse_str(format!("{}\n{probe}\n)", &source[..end])).unwrap()
+}
+
+#[test]
+fn control_usage_reports_live_budgets_without_spending_host_calls() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $control
+        (type $usage (record (field "fuel-used" u64) (field "fuel-limit" u64)
+          (field "host-calls-used" u64) (field "host-calls-limit" u64)
+          (field "elapsed-ms" u64) (field "deadline-ms" u64)))
+        (export "run-usage" (type (eq $usage)))
+        (export "usage" (func (result $usage)))))
+      (alias export $control "usage" (func $usage))
+      (core func $usage-lowered (canon lower (func $usage) (memory $memory)))
+      (core module $probe
+        (import "probe" "usage" (func $usage (param i32)))
+        (import "probe" "memory" (memory 1))
+        (func $check (local $n i32)
+          i32.const 128 call $usage
+          i32.const 1000 local.set $n
+          (loop $work
+            local.get $n i32.const 1 i32.sub local.tee $n br_if $work)
+          i32.const 192 call $usage
+          ;; Fuel grows across guest work; limits are the effective manifest budgets.
+          i32.const 192 i64.load i32.const 128 i64.load i64.le_u if unreachable end
+          i32.const 136 i64.load i64.const 100000 i64.ne if unreachable end
+          i32.const 200 i64.load i64.const 100000 i64.ne if unreachable end
+          ;; Neither observation spends a host call.
+          i32.const 144 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 208 i64.load i64.const 0 i64.ne if unreachable end
+          i32.const 152 i64.load i64.const 37 i64.ne if unreachable end
+          i32.const 216 i64.load i64.const 37 i64.ne if unreachable end
+          i32.const 168 i64.load i64.const 5000 i64.ne if unreachable end
+          i32.const 232 i64.load i64.const 5000 i64.ne if unreachable end
+          i32.const 224 i64.load i32.const 160 i64.load i64.lt_u if unreachable end)
+        (start $check))
+      (core instance $probe-imports
+        (export "usage" (func $usage-lowered))
+        (export "memory" (memory $memory)))
+      (core instance $probe-instance (instantiate $probe (with "probe" (instance $probe-imports))))
+    "#,
+    );
+    let mut manifest = manifest();
+    manifest.runtime.as_mut().unwrap().limits.host_calls = 37;
+    let mut app = App::default();
+    run(&mut app, &manifest, &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn previous_control_interface_without_usage_still_loads_and_runs() {
+    let bytes = with_control_probe(
+        r#"
+      (import "craft:plugin/control@0.2.0" (instance $previous-control
+        (export "progress" (func (param "fraction" float32) (param "message" string)))
+        (export "cancelled" (func (result bool)))))
+    "#,
+    );
+    let mut app = App::default();
+    run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
+    assert_eq!((app.value, app.commits), (2, 1));
 }
