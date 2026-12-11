@@ -44,6 +44,11 @@ pub(crate) struct Auto {
 }
 
 impl Auto {
+    /// Whether a method was asked for in the Type row, rather than Automatic.
+    pub(super) fn method_asked(&self) -> bool {
+        self.asked.is_some()
+    }
+
     /// A click: a new reference is added (the oldest goes past [`MAX`]); one picked already is
     /// taken out.
     pub(super) fn toggle(&mut self, sel: Sel) {
@@ -156,9 +161,9 @@ pub(super) fn for_edit(d: &mut Dialog) {
 /// Choose again once the picks changed: a click, or the inputs edited in the form.
 pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
     let Some(a) = &d.auto else { return };
-    // An Edit Feature form keeps its rows, with what they saved, until its Type row asks for
-    // another method (#30164).
-    if d.editing.is_some() && !a.dirty {
+    // An Edit Feature form with a method chosen keeps its rows, with what they saved, until its
+    // Type row asks for another (#30164). With Automatic, the picks choose again.
+    if d.editing.is_some() && a.asked.is_some() && !a.dirty {
         return;
     }
     let items = d.items();

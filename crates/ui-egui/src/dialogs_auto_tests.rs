@@ -214,3 +214,31 @@ fn edit_feature_changes_a_planes_method_and_keeps_what_is_built_on_it() {
     assert!((height("Datum") - 20.0).abs() < 1e-6, "{}", height("Datum"));
     assert!((height("Upper") - 30.0).abs() < 1e-6, "the offset plane follows: {}", height("Upper"));
 }
+
+/// #30164: Automatic in a construction plane's Edit Feature form hands the method back to the
+/// picks, as in the Plane tool: with its rows cleared, three corners picked make the same
+/// feature a plane through three points.
+#[test]
+fn automatic_in_edit_feature_lets_the_picks_choose_the_method() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the plane's editor opens");
+    for input in &mut d.inputs {
+        input.items.clear();
+    }
+    set_automatic(&h.app, &mut d);
+    assert_eq!(d.editing.map(|(id, _)| id), Some(datum), "still the edit of the plane");
+    for (x, y) in [(0.0, 0.0), (40.0, 0.0), (40.0, 30.0)] {
+        d.pick(&h.app.session, Sel::Vertex { body: "Box".into(), point: Vec3::new(x, y, 20.0) });
+        sync(&h.app, &mut d);
+    }
+    assert_eq!(d.command(), Some("construct.plane.three_points"), "the picks chose the method");
+    assert_eq!(d.editing.map(|(id, _)| id), Some(datum), "and it is still the edit of the plane");
+    let cmds = apply_commands(&h.app, &d).expect("it builds");
+    assert_eq!(cmds.first().map(|c| (c.0.as_str(), c.1["feature"].as_u64())), Some(("timeline.redefine", Some(datum))), "{cmds:?}");
+}

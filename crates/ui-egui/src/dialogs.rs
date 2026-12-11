@@ -1362,6 +1362,12 @@ fn tracks_profile_selection(kind: &Kind) -> bool {
 
 impl Dialog {
     /// The command this dialog runs, whose icon and label its header shows.
+    /// An Edit Feature form with a method chosen in its Type row (#30164): its rows take the
+    /// picks, and keep what they saved, rather than the picks choosing the method again.
+    fn rows_take_picks(&self) -> bool {
+        self.editing.is_some() && self.auto.as_ref().is_some_and(auto::Auto::method_asked)
+    }
+
     pub(crate) fn command(&self) -> Option<&'static str> {
         dense::command(&self.kind)
     }
@@ -2809,8 +2815,8 @@ impl Dialog {
             return crate::sketch_modify_ui::pick_candidate(self, s, h);
         }
         // Plane, Axis and Point take whatever a method of theirs builds from. An Edit Feature
-        // form's rows take their own picks: only its Type row is the tool's (#30164).
-        if self.auto.is_some() && self.editing.is_none() {
+        // form with a method chosen in its Type row takes picks in its own rows (#30164).
+        if self.auto.is_some() && !self.rows_take_picks() {
             return auto::candidate(s, h);
         }
         // A sweep's path is never a curve of the profile's own sketch: the command refuses such
@@ -3160,8 +3166,9 @@ impl Dialog {
             return;
         }
         // Plane, Axis and Point: the pick is the tool's, which chooses the method again. In an
-        // Edit Feature form it goes to the row, as before the Type row (#30164).
-        if self.editing.is_none()
+        // Edit Feature form with a method chosen it goes to the row, as before the Type row
+        // (#30164); with Automatic chosen, the picks choose the method there too.
+        if !self.rows_take_picks()
             && let Some(a) = &mut self.auto
         {
             a.toggle(sel);
