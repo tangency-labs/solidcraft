@@ -341,7 +341,21 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
             dist(&a.1).total_cmp(&dist(&b.1))
         })
-        .ok_or_else(|| DocError::Invalid("no cylindrical face there to thread".into()))?;
+        .ok_or_else(|| {
+            // Classify the failed pick against exact trimmed faces, not display triangles.
+            let flat = st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
+                let tol = b.body.tolerance().max(1e-9);
+                (0..b.body.face_count()).any(|fi| {
+                    b.body.planar_face(fi).is_some_and(|plane| plane.height(p).abs() <= tol)
+                        && matches!(b.body.point_lies_on_face(fi, p, tol), Ok(Some(_)))
+                })
+            });
+            DocError::Invalid(if flat {
+                "Thread needs the round wall of a hole or shaft; for a threaded hole in this face, use Hole with a thread.".into()
+            } else {
+                "no cylindrical face there to thread".into()
+            })
+        })?;
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any
