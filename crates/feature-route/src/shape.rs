@@ -618,7 +618,7 @@ fn tied(
         (Some(wall), Some(free)) => crossing_run(free, wall, tol),
         _ => None,
     };
-    for _round in 0..48 {
+    for round in 0..48 {
         let seed = free.as_ref().or(seed);
         let problem = match Problem::new(anchors, lengths, seed, options, held.clone()) {
             Ok(problem) => problem,
@@ -690,6 +690,15 @@ fn tied(
                 Some((span, node, _))
                     if span == on.span && block.as_ref().is_some_and(|b| b.span == span && node >= b.first() && node <= b.last()) =>
                 {
+                    // A chase that runs past its patience is the deep stretch's own answer:
+                    // the cable lies along the wall between the crossing block's ends — hold
+                    // those, not one dipper more.
+                    if round >= 12
+                        && let Some(run) = &block
+                    {
+                        held = Some((wall, run.clone()));
+                        continue;
+                    }
                     let mut held_set = on.held.clone();
                     if !held_set.contains(&node) {
                         held_set.push(node);
@@ -1087,13 +1096,16 @@ impl Problem {
             // plane, their share along the normal zero.
             if on.is_stretch() {
                 let span = on.span;
-                if let Some(&t) = st.t[span].get(on.first()) {
-                    c[base + on.held.len()] = normal_share(t, wall.normal);
+                if let Some(&t) = st.t[span].get(on.first())
+                    && let Some(normal) = self.node_normal(st, wall, span, on.first())
+                {
+                    c[base + on.held.len()] = normal_share(t, normal);
                 }
                 if on.last() > 0
                     && let Some(&t) = st.t[span].get(on.last() - 1)
+                    && let Some(normal) = self.node_normal(st, wall, span, on.last())
                 {
-                    c[base + on.held.len() + 1] = normal_share(t, wall.normal);
+                    c[base + on.held.len() + 1] = normal_share(t, normal);
                 }
             }
         }
@@ -1161,9 +1173,6 @@ impl Problem {
                 }
             }
         }
-        // The held run's normal — the plane's own, which never moves. (A rounded wall's
-        // turns with the touch; that wall is on its own branch.)
-        let held_normal: Option<Vec3> = self.wall.as_ref().map(|(wall, _)| wall.normal);
         for (s, gradients) in g_t.iter().enumerate() {
             let step = self.lengths[s] / self.n[s] as f64;
             for (i, &gradient) in gradients.iter().enumerate() {
@@ -1174,16 +1183,11 @@ impl Problem {
                 // its normal read where the solve leaves that node (a plane's own, a
                 // cylinder's the radial one at the touch).
                 let hold = match &self.wall {
-                    Some((_, on)) if on.span == s => on
-                        .held
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &k)| i < k)
-                        .fold(Vec3::new(0.0, 0.0, 0.0), |acc, (idx, _)| {
+                    Some((_, on)) if on.span == s => {
+                        on.held.iter().enumerate().filter(|&(_, &k)| i < k).fold(Vec3::new(0.0, 0.0, 0.0), |acc, (idx, _)| {
                             held_normals[idx].map(|normal| acc + normal * (st.reaction[idx] * step)).unwrap_or(acc)
-                        }),
-                    _ => Vec3::new(0.0, 0.0, 0.0),
-                };
+                        })
+                    }
                     _ => Vec3::new(0.0, 0.0, 0.0),
                 };
                 let normal = t.dot(gradient + st.mu[s] * step + hold);
@@ -1232,7 +1236,6 @@ impl Problem {
                             a[end_rows + nx + ci + 1] = share_v;
                         }
                     }
-                }
                 }
             }
         }
@@ -1303,6 +1306,14 @@ impl Problem {
                 step *= 0.5;
             }
             let Some(mut next) = accepted else {
+                // No downhill step, every constraint met, the hold a single touch: the touch
+                // is the answer. (A stretch's set takes no such shortcut — its feasible
+                // states may be the wrong set's, and the chase that grows it must fail
+                // honestly to reach the end pair.)
+                let miss = self.residual(st).iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                if miss < 1e-9 * self.scale && self.wall.as_ref().is_some_and(|(_, on)| on.held.len() == 1) {
+                    return Ok(iteration);
+                }
                 damping = (damping * 10.0).max(1e-6 * stiffness);
                 if damping > 1e8 * stiffness {
                     break;
@@ -1463,12 +1474,13 @@ impl Problem {
                 // A stretch's end tangents back into the wall's plane: the end segment turns
                 // along the normal as far as it can.
                 if on.is_stretch() {
-                    for (row, seg) in [(on.held.len(), on.first()), (on.held.len() + 1, on.last() - 1)] {
+                    for (row, seg, node) in [(on.held.len(), on.first(), on.first()), (on.held.len() + 1, on.last() - 1, on.last())] {
                         let c = self.residual(&st);
                         let miss = c[self.closure_count() + row];
                         if miss.abs() > 0.0
                             && let Some(&t) = st.t[on.span].get(seg)
-                            && let Some(slid) = slid_off(t, wall.normal, miss)
+                            && let Some(normal) = self.node_normal(&st, wall, on.span, node)
+                            && let Some(slid) = slid_off(t, normal, miss)
                             && let Some(slot) = st.t[on.span].get_mut(seg)
                         {
                             *slot = slid;
@@ -1479,8 +1491,9 @@ impl Problem {
                     let k = on.held[idx];
                     let c = self.residual(&st);
                     let miss = c[self.closure_count() + idx];
-                    if miss.abs() > 0.0 {
-                        let normal = wall.normal;
+                    if miss.abs() > 0.0
+                        && let Some(normal) = self.node_normal(&st, wall, on.span, k)
+                    {
                         let span = on.span;
                         let h = self.lengths[span] / self.n[span] as f64;
                         let mut denom = 0.0;
@@ -1862,7 +1875,10 @@ mod tests {
         assert!((-0.1..-0.02).contains(&deepest), "the free arc dips: {deepest}");
         let leaned = shape_with_wall(&anchors, &lengths, None, &wall, options).unwrap();
         let touch = leaned.contact.expect("the cable leans on the rounded wall");
-        assert!(wall.clearance(touch.at).abs() < 1e-6, "{touch:?}");
+        for k in touch.first..=touch.last {
+            let at = leaned.shape.spans[touch.span].points[k];
+            assert!(wall.clearance(at).abs() < 1e-6, "{at:?}");
+        }
         for h in heights(&leaned.shape, &wall) {
             assert!(h > -1e-6, "a node sits inside the cylinder: {h}");
         }
@@ -1870,8 +1886,14 @@ mod tests {
         // The propping: a cable leaning on a rounded wall cannot bend tighter than the wall
         // where it touches — its centreline keeps at least the wall's own radius there, the
         // cylinder's surface curving away under it no faster.
-        let leaned_bend = leaned.shape.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).unwrap();
-        assert!(leaned_bend.radius_mm >= 15.0 * 0.95, "the touch's bend: {}", leaned_bend.radius_mm);
+        let leaned_bend = leaned
+            .shape
+            .bends()
+            .into_iter()
+            .filter(|b| b.span == touch.span && b.node >= touch.first && b.node <= touch.last)
+            .map(|b| b.radius_mm)
+            .fold(f64::INFINITY, f64::min);
+        assert!(leaned_bend >= 15.0 * 0.95, "the touch's bend: {leaned_bend}");
     }
 
     #[test]
@@ -1941,8 +1963,7 @@ mod tests {
         let touch = leaned.contact.unwrap();
         for k in touch.first..=touch.last {
             let at = leaned.shape.spans[touch.span].points[k];
-            let height = (at - wall.point).dot(wall.normal);
-            assert!(height.abs() < 0.05, "node {k} off the wall by {height}");
+            assert!(wall.clearance(at).abs() < 0.05, "node {k} off the wall");
         }
     }
 
@@ -1964,7 +1985,7 @@ mod tests {
         assert!(touch.last - touch.first > 100, "the stretch spans the dip: {}..{}", touch.first, touch.last);
         for k in touch.first..=touch.last {
             let at = leaned.shape.spans[touch.span].points[k];
-            let height = (at - wall.point).dot(wall.normal);
+            let height = wall.clearance(at);
             let _ = height;
         }
         // No node is under the plane: the lean holds the whole cable off the wall.
