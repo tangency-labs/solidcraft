@@ -1,0 +1,1 @@
+blend: a point classification ray that meets an edge in the surface of one of the edge's faces fires the next ray, so a round set whose overflow trim tests such a point builds (solidcore#3662)
