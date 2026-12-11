@@ -1119,13 +1119,15 @@ fn a_circle_passing_near_a_spheres_poles_gets_a_trim_curve_on_the_circle() {
 
 /// tangency-labs/solidcraft#30139: a sphere of radius 37999.99998 less the torus about z
 /// with radii 30000 and 8000, both at the origin. The torus's outer equator, at 38000,
-/// comes 2e-5 out through the sphere all round. Dropping the boolean's curves onto the
-/// sphere, `span_proved_off` failed every span under the accuracy test's 1/8000 floor down
-/// to about 1e-8 of the curve, and the walk crept on 4e-9 of the curve a span: about
-/// 2e8 spans, hours, ended only by a cancel. A trace now adds at most as many spans under
-/// the floor as the floor's own count, and the difference answers (a refusal, as with a
-/// gap of 3e-5) within about 1e5 polls of the kernel's token, where the unbounded walk
-/// polled past 4e5 within a minute. A gap of 5e-5 still builds.
+/// comes 2e-5 out through the sphere all round. Dropping the torus's meridian seam onto the
+/// sphere, the drop folds back where the seam runs within 3 degrees of the sphere's normal;
+/// past it `span_proved_off` failed every span under the accuracy test's 1/8000 floor and
+/// the walk crept on 4e-9 of the curve a span: hours, ended only by a cancel (32 s and
+/// still walking at 4e5 polls). A trace now adds at most as many spans under the floor as
+/// the floor's own count, within about 1e5 polls, and gives up with an error no fallback
+/// skips: the difference is refused with the drop's own stop, never built without the
+/// curve. A gap of 5e-5 still builds, to the sphere less the torus (the torus's sliver
+/// outside the sphere, about 14 mm^3, is far under the volume tolerance).
 #[test]
 fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
     use solidcore::error::SolidError;
@@ -1143,9 +1145,34 @@ fn a_sphere_less_a_torus_grazing_it_from_inside_answers_in_bounded_work() {
             !matches!(result, Err(SolidError::Cancelled { .. })),
             "radius {radius}: still running after {polls:?} polls"
         );
-        if builds {
-            assert!(result.is_ok(), "radius {radius}: {:?}", result.err());
-        }
+        let mut brep = match result {
+            Ok(brep) => brep,
+            Err(e) => {
+                assert!(!builds, "radius {radius}: {e}");
+                assert!(
+                    e.root_cause().is_drop_work_limit(),
+                    "radius {radius}: refused for another cause than the drop's stop: {e}"
+                );
+                continue;
+            }
+        };
+        assert!(
+            solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap(),
+            "radius {radius}: not a closed manifold solid"
+        );
+        let store = AttributeStore::new();
+        let key_of = |_| ObjectKey(0);
+        let attrs = PropertyAttributes {
+            store: &store,
+            key_of: &key_of,
+        };
+        let v = brep_volume(&k, &mut brep, 1e-7, &attrs).unwrap();
+        let want = 4.0 / 3.0 * PI * radius.powi(3) - 2.0 * PI * PI * 30_000.0 * 8_000.0_f64.powi(2);
+        let rel = (v - want).abs() / want;
+        assert!(
+            rel <= VOLUME_REL_TOL,
+            "radius {radius}: volume {v} vs {want} (rel {rel:.2e})"
+        );
     }
 }
 
