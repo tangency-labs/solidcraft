@@ -54,6 +54,7 @@ use crate::geom::geom_utility::{
     p1::{line_closest_point, line_point_distance},
     p2::ContinuityType,
 };
+use crate::geom::tol::scaled_zero2;
 use crate::kernel::Kernel;
 use crate::math::{max4, Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
@@ -388,6 +389,33 @@ fn tangent_circle_at_axis(
     )?)))
 }
 
+/// Axial parameters of line endpoints that already bound the profile on the axis.
+/// A circular end near one of these joints represents the same pole. The small
+/// radius of a circular end alone does not distinguish a pole from a narrow bore.
+fn axis_joints(
+    k: &Kernel,
+    curves: &[Option<Curve>],
+    origin: Point3,
+    axis: Vec3,
+) -> Result<Vec<f64>> {
+    let mut joints = Vec::new();
+    for curve in curves.iter().flatten() {
+        k.check_cancelled(OP)?;
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let ends = curve.ends(k)?;
+        let zero = scaled_zero2(&ends.start, &ends.end);
+        let (start_dist, start) = line_point_distance(origin, axis, ends.start);
+        let (end_dist, end) = line_point_distance(origin, axis, ends.end);
+        if start_dist <= zero && end_dist <= zero {
+            joints.extend([start, end]);
+        }
+    }
+    joints.sort_by(f64::total_cmp);
+    Ok(joints)
+}
+
 fn entity(b: BrepId, item: EntityRef) -> Result<SweepEntity> {
     match item {
         EntityRef::Region(i) => Ok(SweepEntity::Region(b, i)),
@@ -640,6 +668,13 @@ impl PrimitiveCreation {
         // quarter turn from the profile; the per-curve rule below covers a one-curve
         // profile too. Keep its seam unless a tangent circle needs it at the pole.
         let single_curve = curves.len() == 1;
+        let joints = if curves.iter().flatten().any(
+            |curve| matches!(curve.kind(), CurveKind::Ellipse(arc) if arc.is_circle_class()),
+        ) {
+            axis_joints(a.kernel(brep)?, curves, axis_base, axis)?
+        } else {
+            Vec::new()
+        };
         for slot in curves.iter_mut() {
             let curve = slot
                 .as_ref()
@@ -730,7 +765,7 @@ impl PrimitiveCreation {
                         // its poles on the axis itself
                         let moved = match curve.kind() {
                             CurveKind::BSpline(_) | CurveKind::Ellipse(_) => {
-                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance)?
+                                ends_on_axis(a.kernel(brep)?, curve, axis_base, axis, tolerance, &joints)?
                             }
                             _ => None,
                         };

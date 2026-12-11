@@ -394,6 +394,7 @@ pub(crate) fn ends_on_axis(
     axis_base: Point3,
     axis: Vec3,
     tolerance: f64,
+    axis_joints: &[f64],
 ) -> Result<Option<Curve>> {
     use crate::nurbs::b_spline_curve::p2::ControlPointForm;
     let off_axis = |end: Point3| {
@@ -402,11 +403,13 @@ pub(crate) fn ends_on_axis(
             .then(|| axis_base + line_closest_point(axis_base, axis, end) * axis)
     };
     let ends = curve.ends(k)?;
-    let spline = match curve.kind() {
-        CurveKind::BSpline(spline) => spline,
+    let (spline, circular) = match curve.kind() {
+        CurveKind::BSpline(spline) => (spline, false),
         // A circular arc already has an exact rational spline. With weights fixed,
         // each point moves by a convex combination of the moved control points.
-        CurveKind::Ellipse(arc) if arc.is_circle_class() => arc.base(),
+        CurveKind::Ellipse(arc) if arc.is_circle_class() && !axis_joints.is_empty() => {
+            (arc.base(), true)
+        }
         CurveKind::Line(_) => {
             let near = |end: Point3| line_point_distance(axis_base, axis, end).0 < tolerance;
             if near(ends.start) == near(ends.end) {
@@ -444,6 +447,17 @@ pub(crate) fn ends_on_axis(
         let (Some(index), Some(foot)) = (index, off_axis(end)) else {
             continue;
         };
+        if circular {
+            let parameter = line_closest_point(axis_base, axis, end);
+            let after = axis_joints.partition_point(|&joint| joint < parameter);
+            let before = after.checked_sub(1).and_then(|i| axis_joints.get(i));
+            let joined = before.into_iter().chain(axis_joints.get(after)).any(|&joint| {
+                distance(end, axis_base + joint * axis).at_most(tolerance).is_yes()
+            });
+            if !joined {
+                continue;
+            }
+        }
         let (point, weight) = spline.control_point(form, index)?;
         // The end is that control point only where the curve is clamped. Bound the
         // control point's own move, since that is what bounds the change in the curve.
@@ -1121,7 +1135,7 @@ impl RotationalSweepGeometry {
         // further than `eps` from the vertex its end was at
         if is_line && on_axis.start_on != on_axis.end_on {
             if let Some(moved) =
-                ends_on_axis(k, &copied_orig_edge_curve, self.base_pt, self.axis, eps)?
+                ends_on_axis(k, &copied_orig_edge_curve, self.base_pt, self.axis, eps, &[])?
             {
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
                 let vertex_at = |p: Point3| {
