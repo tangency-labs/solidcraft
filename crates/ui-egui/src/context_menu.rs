@@ -1816,6 +1816,8 @@ fn replace_sketch_item(app: &SolveApp, id: u64) -> Item {
 fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let Some(f) = app.session.doc.feature(id) else { return Vec::new() };
     let visible = !app.session.visibility.hidden_origin.contains(&f.name);
+    // Delete takes every selected feature when this one is among them, as a sketch's menu does.
+    let targets = crate::timeline::menu_targets(app, id);
     let mut items = Vec::new();
     if matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) {
         items.push(cmd(app, "sketch.create", "Create Sketch").with(json!({ "plane": f.name })));
@@ -1826,7 +1828,9 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
     items.push(reset_plane_size(app, id, &f.name));
     items.push(Item::sep());
     items.extend([
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "items": [{"type": "feature", "id": id}] })),
+        act("ui.delete", &crate::timeline::delete_label(targets.len()), "delete")
+            .key("Del")
+            .with(json!({ "items": targets.iter().map(|id| json!({"type": "feature", "id": id})).collect::<Vec<_>>() })),
         act("ui.rename", "Rename", "rename").key("F2").with(json!({ "feature": id })),
         Item::sep(),
         act("ui.originPart", "Show/Hide", "eye").key("V").with(json!({ "keys": [f.name], "show": !visible })),
@@ -1875,7 +1879,7 @@ fn origin_point_items(app: &SolveApp, name: &str) -> Vec<Item> {
 fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return Vec::new() };
     let rigid = j.kind == solidcraft_engine::doc::joints::JointKind::Rigid;
-    // Show/Hide acts on every joint picked in the browser (this one among them).
+    // Delete and Show/Hide act on every joint picked in the browser (this one among them).
     let mut joints = app.tree.picked_joints.clone();
     if !joints.contains(&id) {
         joints = vec![id];
@@ -1894,7 +1898,7 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
         act("ui.findJoint", "Find in Window", "fit").with(json!({ "joint": id })),
         cmd(app, "joint.edit", if j.suppressed { "Unsuppress" } else { "Suppress" }).with(json!({ "joint": id, "suppressed": !j.suppressed })),
         Item::sep(),
-        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": [id] })),
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({ "joints": joints })),
         act("ui.rename", "Rename", "rename").key("F2").with(json!({ "joint": id })),
         Item::sep(),
         // Hiding a joint hides only its glyph: it still constrains and moves the parts.

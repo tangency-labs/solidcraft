@@ -3496,6 +3496,13 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         .filter(|c| c.anchor.is_some())
         .map(|c| crate::browser_canvas::lost_frame(&app.session.doc, c).unwrap_or_else(|| tr!("browser.canvas_anchored").to_string()));
     let placed = why.clone().or(follows);
+    // Delete takes every canvas picked when this one is among them; a locked one stays.
+    let picked = &app.tree.picked_canvases;
+    let mut doomed = vec![id];
+    if picked.contains(&id) {
+        doomed = picked.clone();
+    }
+    doomed.retain(|d| app.session.doc.canvases.iter().any(|c| c.id == *d && !c.locked));
     vec![
         Item::action("ui.editCanvas", "Edit Canvas", "canvas").with(json!({ "canvas": id })).off_because(why.clone()),
         Item::action("ui.calibrateCanvas", "Calibrate", "measure").with(json!({ "canvas": id })).off_because(placed.clone()),
@@ -3504,7 +3511,7 @@ pub fn canvas_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::action("canvas.to_sketch", "Canvas to Sketch", "canvas").with(json!({ "canvas": id })),
         Item::action("ui.traceCanvasRegion", "Trace Region...", "canvas").with(json!({ "canvas": id })),
         Item::sep(),
-        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": [id] })).off_because(why),
+        Item::action("ui.delete", "Delete", "delete").with(json!({ "canvases": doomed })).off_because(why.filter(|_| doomed.is_empty())),
         Item::action("ui.rename", "Rename", "rename").key("F2").with(json!({ "canvas": id })),
         Item::action("ui.canvasLocked", if locked { "Unlock" } else { "Lock" }, "ground").with(json!({ "canvas": id, "locked": !locked })),
         Item::sep(),
