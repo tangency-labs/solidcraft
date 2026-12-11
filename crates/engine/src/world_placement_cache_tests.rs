@@ -672,7 +672,9 @@ fn joined_forty_mm_extrude_cap_takes_a_following_sketch_in_a_part() {
     run(&mut session, "solid.extrude", json!({"distance":40,"operation":"join","targets":["Body1"]}));
     // Untapered positive 40 mm join, as in #9050. Its cap is z=40,
     // normal +Z, regardless of how the join labels its provenance.
-    let created = run(&mut session, "sketch.create", json!({"plane":{"body":"Body1","face":[10,5,40]},"name":"Sketch3"}));
+    // The sole body's cap contains this interior point. A point-only pick avoids assuming
+    // a face index after the join; an explicit body pick would require that index too.
+    let created = run(&mut session, "sketch.create", json!({"plane":{"face":[10,5,40]},"name":"Sketch3"}));
     assert_eq!(created["attachment"], "exact_face");
     run(&mut session, "sketch.finish", json!({}));
     let id = created["sketch"].as_u64().unwrap();
