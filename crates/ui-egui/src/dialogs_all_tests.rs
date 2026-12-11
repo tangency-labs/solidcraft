@@ -2444,6 +2444,12 @@ fn fillet_editor_keeps_each_edges_radius() {
     h.app.edit_feature(id);
     assert_eq!(params(&h, None)["edge_radii"], json!(["2", "5"]));
     assert!(params(&h, Some("3 mm")).get("edge_radii").is_none());
+    // A face added in the window: the command finds its edges, so no radius per edge goes.
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items.push(face);
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+    assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
 }
 
 /// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
@@ -2464,6 +2470,13 @@ fn bounding_solid_editor_keeps_each_sides_margin() {
     };
     assert_eq!(params(&h, None)["margins"], margins);
     assert!(params(&h, Some("2 mm")).get("margins").is_none());
+    // In an inch design OK rewords a field's bare sum; the field itself is unchanged.
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let id = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margin": "1 + 1", "margins": margins})).unwrap();
+    h.app.edit_feature(id["feature"].as_u64().unwrap());
+    // The margins were saved with the design's unit.
+    assert_eq!(params(&h, None)["margins"], json!(["1 in", "2 in", "3 in", "4 in", "5 in", "6 in"]));
 }
 
 #[test]

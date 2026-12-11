@@ -10016,10 +10016,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     json!({"edges": edges, "radius": radius})
                 };
                 let mut p = with_single_body(sizes, sels(d, 0));
-                if let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"]) {
+                fillet_face_params(s, &mut p, sels(d, 0), None)?;
+                // A face pick stands for edges the command finds itself: no radius per edge then.
+                if p.get("faces").is_none()
+                    && let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
+                {
                     p["edge_radii"] = radii;
                 }
-                fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
