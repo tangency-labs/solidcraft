@@ -1957,6 +1957,18 @@ pub(crate) fn open_profiles(app: &mut SolveApp) {
     open_at(app, PAGE_GENERAL);
 }
 
+/// Returns the committed Assistant custom instructions, or `None` while the Preferences
+/// dialog is open with an uncommitted draft (`Apply` or `OK` commits it; `Cancel` discards it) (#30782).
+pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
+    if app.prefs_window.shell.open
+        && let Some(snapshot) = app.prefs_window.shell.snapshot()
+        && snapshot.prefs.agent_instructions != app.preferences.agent_instructions
+    {
+        return None;
+    }
+    Some(app.preferences.agent_instructions.as_str())
+}
+
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
@@ -2032,10 +2044,15 @@ impl Snapshot {
         let plugin_grants = std::mem::take(&mut app.preferences.plugin_grants);
         let plugin_importer_options = std::mem::take(&mut app.preferences.plugin_importer_options);
         let view_window_setups = std::mem::take(&mut app.preferences.view_window_setups);
+        // Library places change through their commands, not the dialog: Cancel keeps them too.
+        let library_places = std::mem::take(&mut app.preferences.library_places);
+        let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         app.preferences = self.prefs;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
+        app.preferences.library_places = library_places;
+        app.preferences.my_library_folder = my_library_folder;
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -2111,6 +2128,8 @@ impl Snapshot {
             held.plugin_grants.clone_from(&app.preferences.plugin_grants);
             held.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
             held.view_window_setups.clone_from(&app.preferences.view_window_setups);
+            held.library_places.clone_from(&app.preferences.library_places);
+            held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held == app.preferences
         };
         same_prefs
@@ -2150,6 +2169,8 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.plugin_grants.clone_from(&app.preferences.plugin_grants);
     prefs.plugin_importer_options.clone_from(&app.preferences.plugin_importer_options);
     prefs.view_window_setups.clone_from(&app.preferences.view_window_setups);
+    prefs.library_places.clone_from(&app.preferences.library_places);
+    prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -2664,19 +2685,22 @@ pub fn zoom_sign(app: &SolveApp) -> f64 {
     if app.preferences.zoom_reverse { -1.0 } else { 1.0 }
 }
 
+/// The point of a face, vertex, edge or sketch curve under a screen position; `None` over empty space.
+pub(crate) fn model_point_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Option<Vec3> {
+    use crate::viewport::Hit;
+    crate::viewport::pick(app, proj, at).into_iter().find_map(|h| match h {
+        Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => Some(point),
+        _ => None,
+    })
+}
+
 /// The model point under a screen position: on a face, vertex, edge or sketch curve, the point
 /// the cursor is on (on an edge or a curve too, not its middle, which can be far off along a long
 /// one). Over empty space: the centre of the visible bodies and sketches (what Fit frames), or
 /// the view's centre when nothing is visible.
 pub(crate) fn pivot_under(app: &SolveApp, proj: &crate::viewport::Proj, at: Pos2) -> Vec3 {
-    use crate::viewport::Hit;
-    for h in crate::viewport::pick(app, proj, at) {
-        match h {
-            Hit::Face { point, .. } | Hit::Vertex { point, .. } | Hit::Edge { point, .. } | Hit::SketchCurve { point, .. } => {
-                return point;
-            }
-            _ => {}
-        }
+    if let Some(point) = model_point_under(app, proj, at) {
+        return point;
     }
     // Over empty space: the middle of the bodies in view, not of everything shown (#2616).
     if let Some(c) = crate::viewport::in_view_centre(app, proj) {
@@ -3905,6 +3929,32 @@ fn themes_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<cr
     Vec::<serde_json::Value>::deserialize(saved)?.iter().map(|value| theme_from_preferences(value, false).map_err(serde::de::Error::custom)).collect()
 }
 
+/// The saved library places that still read, at most [`MAX_PLACES`](solidcraft_engine::io::library::MAX_PLACES).
+/// A row this version can't read (a kind from a newer release) is dropped on its own, with a log
+/// line, not with the others, and so is a row for the built-in library, which is always listed.
+fn places_that_read<'de, D: serde::Deserializer<'de>>(saved: D) -> Result<Vec<solidcraft_engine::io::library::PlaceRow>, D::Error> {
+    use solidcraft_engine::io::library::MAX_PLACES;
+    let saved = Vec::<serde_json::Value>::deserialize(saved)?;
+    if saved.len() > MAX_PLACES {
+        log::warn!("preferences: {} library places saved; keeping the first {MAX_PLACES}", saved.len());
+    }
+    Ok(saved
+        .into_iter()
+        .filter_map(|row| match serde_json::from_value::<solidcraft_engine::io::library::PlaceRow>(row) {
+            Ok(row) if row.place.path().is_some() => Some(row),
+            Ok(_) => {
+                log::warn!("preferences: a library place for the built-in library is left out; it is always listed");
+                None
+            }
+            Err(error) => {
+                log::warn!("preferences: a library place can't be read ({error}); leaving it out");
+                None
+            }
+        })
+        .take(MAX_PLACES)
+        .collect())
+}
+
 /// Shared action for the Preferences button and `ui.prefs`.
 pub(super) fn forget_stand_up(app: &mut SolveApp) {
     app.preferences.stand_up_answers.clear();
@@ -4821,6 +4871,12 @@ pub(crate) fn is_template_for(name: &str, assembly: bool) -> bool {
     template::BUILT_INS.contains(&name) && template::assembly(name) == Some(assembly)
 }
 
+/// The built-in templates of an assembly's drawings (`assembly`) or a part's, smallest paper first:
+/// the ones Preferences and Apply Drawing Template list.
+pub(crate) fn templates_for(assembly: bool) -> Vec<&'static str> {
+    template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect()
+}
+
 /// Whether `name` is a drawing template file's path (`drawing.template.save`'s `.scdwgt`, a `.scdwg`
 /// drawing or an older `.json`), which `drawing.create` reads as its template (#22120). It may serve either kind.
 pub(crate) fn is_template_file(name: &str) -> bool {
@@ -4891,6 +4947,9 @@ fn prepare_preferences(
     }
     refuse_unavailable_preferences(p, WINDOWS_SMOOTH_WINDOW_DRAG_AVAILABLE)?;
     let mut cur = serde_json::to_value(base).map_err(|e| e.to_string())?;
+    // The places asked for, read strictly: a saved file's reader (`places_that_read`) leaves out a row
+    // it can't read and cuts a long list, which is right for a file, but a request is refused instead.
+    let mut asked_places = None;
     if let (Some(o), Some(src)) = (cur.as_object_mut(), p.as_object()) {
         for (k, v) in src {
             if !o.contains_key(k) {
@@ -4914,6 +4973,18 @@ fn prepare_preferences(
                     .map(|(i, value)| theme_from_preferences(value, true).map_err(|error| format!("`custom_themes[{i}]`: {error}")))
                     .collect::<Result<_, _>>()?;
                 o.insert(k.clone(), serde_json::to_value(themes).map_err(|e| e.to_string())?);
+            } else if k == "library_places" {
+                use solidcraft_engine::io::library::{MAX_PLACES, PlaceRow};
+                let rows = v
+                    .as_array()
+                    .filter(|rows| rows.len() <= MAX_PLACES)
+                    .ok_or_else(|| format!("`library_places` must be an array of at most {MAX_PLACES} places"))?;
+                let rows: Vec<PlaceRow> = rows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, row)| serde_json::from_value(row.clone()).map_err(|error| format!("`library_places[{i}]`: {error}")))
+                    .collect::<Result<_, _>>()?;
+                asked_places = Some(rows);
             } else if k != "theme_options" {
                 o.insert(k.clone(), v.clone());
             }
@@ -4978,13 +5049,25 @@ fn prepare_preferences(
     {
         return Err(format!("`graphics_backend` must be one of {}", GRAPHICS_BACKENDS.join(", ")));
     }
-    if let Some(v) = p.get("dimension_colour")
-        && !v.is_null()
-        && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
-    {
-        return Err("`dimension_colour` must be null or three numbers 0…255".into());
+    let colours = [
+        "dimension_colour",
+        "drawing_centre_line_colour",
+        "drawing_dimension_line_colour",
+        "drawing_dimension_text_colour",
+        "drawing_hidden_line_colour",
+    ];
+    for key in colours {
+        if let Some(v) = p.get(key)
+            && !v.is_null()
+            && serde_json::from_value::<[u8; 3]>(v.clone()).is_err()
+        {
+            return Err(format!("`{key}` must be null or three numbers 0…255"));
+        }
     }
     let mut new: Prefs = serde_json::from_value(cur).map_err(|e| e.to_string())?;
+    if let Some(rows) = asked_places {
+        new.library_places = rows;
+    }
     if !solidcraft_engine::doc::weld::SYMBOL_STANDARDS.contains(&new.weld_symbol_standard.as_str()) {
         return Err("unknown weld_symbol_standard".into());
     }
@@ -5004,8 +5087,7 @@ fn prepare_preferences(
         [("part_drawing_template", &new.part_drawing_template, false), ("assembly_drawing_template", &new.assembly_drawing_template, true)]
     {
         if !is_new_drawing_template(chosen, assembly) {
-            let kind: Vec<&str> = template::BUILT_INS.iter().copied().filter(|name| is_template_for(name, assembly)).collect();
-            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", kind.join(", ")));
+            return Err(format!("`{key}` must be one of {}, or a .scdwgt, .scdwg or .json template file", templates_for(assembly).join(", ")));
         }
     }
     if !accepted::home_fit_size(&new) {
@@ -5106,6 +5188,22 @@ fn prepare_preferences(
             solidcraft_engine::io::vfs::check(&grant.folder.to_string_lossy()).map_err(|e| format!("`plugin_grants` folder for `{id}`: {e}"))?;
         }
     }
+    // The places' one rule, as `library.places.*` keeps it, when this request changes them (a list
+    // saved before is not judged again here).
+    if p.get("library_places").is_some() || p.get("my_library_folder").is_some() {
+        let my_library = Some(new.my_library_folder.trim()).filter(|folder| !folder.is_empty());
+        solidcraft_engine::io::library::check_places(my_library, &new.library_places).map_err(|e| format!("`library_places`: {e}"))?;
+    }
+    // The same for a library place: a later scan reads it as the app.
+    let new_folders = new.library_places.iter().filter(|row| !app.preferences.library_places.contains(row)).filter_map(|row| row.place.path());
+    let my_library = (new.my_library_folder != app.preferences.my_library_folder && !new.my_library_folder.trim().is_empty())
+        .then_some(new.my_library_folder.as_str());
+    for folder in new_folders.chain(my_library) {
+        if let Some(why) = solidcraft_engine::io::library::place_refusal(folder) {
+            return Err(format!("library place {folder}: {why}"));
+        }
+        solidcraft_engine::io::vfs::check(folder).map_err(|e| format!("library place {folder}: {e}"))?;
+    }
     if new.disabled_plugins.len() > crate::plugins::MAX_DISABLED || new.disabled_plugins.iter().any(|id| !crate::plugins::valid_id(id)) {
         return Err(format!("`disabled_plugins` must be at most {} ids of lowercase letters, digits and hyphens", crate::plugins::MAX_DISABLED));
     }
@@ -5169,7 +5267,7 @@ fn prepare_preferences(
         return Err("`drawing_sheets_visibility` must be multiple, always, off or legacy".into());
     }
     if !accepted::drawing_calibration(&new) || crate::drawing_sheet_page::SheetColour::parse(&new.drawing_sheet_colour).is_none() {
-        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, theme, blueprint or prussian_blue".into());
+        return Err("`drawing_calibration` must be 0.5…2 and `drawing_sheet_colour` white, white_one_ink, theme, blueprint or prussian_blue".into());
     }
     if !accepted::drawing_panel_width(&new)
         || !["top", "bottom", "under_browser"].contains(&new.drawing_sheet_dock.as_str())
@@ -8819,6 +8917,77 @@ mod tests {
         other.load_prefs(&saved);
         assert_eq!(serde_json::to_value(&other.preferences.personal_sheet_rules).unwrap(), expected);
         assert!(other.session.doc.sheet.rules.is_empty(), "a personal rule is not a rule of the design");
+    }
+
+    /// The library places are saved and read back, survive every page reset, and keep the rows
+    /// that read when one doesn't; a list over the cap is cut on load.
+    #[test]
+    fn library_places_survive_a_save_page_resets_and_a_row_that_does_not_read() {
+        use serde_json::json;
+        // Whole paths on every platform: a place needs one, and "/x" is not one on Windows.
+        let root = std::env::temp_dir();
+        let place = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let row = |i: usize| json!({"place": {"kind": "folder", "path": place(&format!("libraries-{i}"))}, "read_only": i.is_multiple_of(2)});
+        let p = super::lenient(&json!({"length_decimals": 4, "library_places": [row(0), {"place": {"kind": "shelf", "path": "/x"}}, null, row(1)]}));
+        assert_eq!(p.length_decimals, 4);
+        assert_eq!(serde_json::to_value(&p.library_places).unwrap(), json!([row(0), row(1)]), "the row from a newer version is dropped alone");
+        let many: Vec<_> = (0..100).map(row).collect();
+        assert_eq!(super::lenient(&json!({"library_places": many})).library_places.len(), solidcraft_engine::io::library::MAX_PLACES);
+
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"library_places": [row(0)], "my_library_folder": place("my-libraries")})).unwrap();
+        for page in 0..super::PAGES.len() {
+            super::reset_preferences(&mut app.preferences, page);
+        }
+        let saved = app.prefs();
+        let mut other = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        other.load_prefs(&saved);
+        assert_eq!(serde_json::to_value(&other.preferences.library_places).unwrap(), json!([row(0)]));
+        assert_eq!(other.preferences.my_library_folder, place("my-libraries"));
+    }
+
+    /// `ui.prefs` keeps the places' one rule: a row that doesn't read, a list over the cap, a folder
+    /// listed twice or as My Library, or the built-in library is refused with its reason, never left
+    /// out or cut without a word. A built-in row saved before is left out on load, and never stops a
+    /// request that doesn't change the places.
+    #[test]
+    fn ui_prefs_refuses_the_place_lists_the_place_commands_refuse() {
+        use serde_json::json;
+        let root = std::env::temp_dir();
+        let place = |name: &str| root.join(name).to_string_lossy().into_owned();
+        let row = |name: &str| json!({"place": {"kind": "folder", "path": place(name)}, "read_only": false});
+        let built_in = json!({"place": {"kind": "built_in"}, "read_only": true});
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        super::set(&mut app, &json!({"library_places": [row("a")], "my_library_folder": place("mine")})).unwrap();
+        let many: Vec<_> = (0..=solidcraft_engine::io::library::MAX_PLACES).map(|i| row(&format!("many-{i}"))).collect();
+        for (places, why) in [
+            (json!([row("b"), {"place": {"kind": "shelf", "path": place("x")}}]), "library_places[1]"),
+            (json!(many), "at most"),
+            (json!([row("b"), row("b")]), "listed already"),
+            (json!([row("mine")]), "listed already"),
+            (json!([built_in.clone()]), "always listed"),
+        ] {
+            let err = super::set(&mut app, &json!({"library_places": places})).unwrap_err();
+            assert!(err.contains(why), "{why}: {err}");
+        }
+        assert!(super::set(&mut app, &json!({"my_library_folder": place("a")})).unwrap_err().contains("listed already"));
+        assert_eq!(serde_json::to_value(&app.preferences.library_places).unwrap(), json!([row("a")]), "nothing changed");
+
+        let saved = super::lenient(&json!({"library_places": [built_in, row("a")]}));
+        assert_eq!(serde_json::to_value(&saved.library_places).unwrap(), json!([row("a")]), "the built-in row is left out on load");
+        let built_in_row = solidcraft_engine::io::library::PlaceRow { place: solidcraft_engine::io::library::Place::BuiltIn, read_only: true };
+        app.preferences.library_places.push(built_in_row);
+        super::set(&mut app, &json!({"length_decimals": 3})).unwrap();
+    }
+
+    /// My Library is the `libraries` folder in SolidCraft's data folder, or none without one.
+    #[test]
+    fn my_library_is_in_the_data_folder() {
+        let folder = super::Prefs::default().my_library_folder;
+        match solidcraft_engine::recovery::data_dir() {
+            Some(data) => assert_eq!(std::path::Path::new(&folder), data.join("libraries")),
+            None => assert!(folder.is_empty(), "{folder}"),
+        }
     }
 
     /// The interface font (#1290): a font that can be read, or empty for the built-in one; saved

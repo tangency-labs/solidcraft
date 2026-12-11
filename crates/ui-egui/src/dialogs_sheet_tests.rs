@@ -2181,6 +2181,47 @@ fn flat_pattern_pans_and_zooms_like_the_design_viewport() {
     }
 }
 
+/// The flat pattern is drawn flat whatever the model view's perspective setting says, so a drag
+/// pans it and the wheel zooms it the same with perspective on as off.
+#[test]
+fn flat_pattern_pans_and_zooms_the_same_with_perspective_on() {
+    use egui::{Event, Modifiers, PointerButton};
+    let none = Modifiers::NONE;
+    let [off, on] = [false, true].map(|perspective| {
+        let mut app = flat_app("solidcraft", crate::ui_kit::LayoutMode::Docked);
+        app.ui.perspective = perspective;
+        app.ui.auto_ortho_faces = false;
+        let ctx = crate::fonts::test_context();
+        let mut t = 0.0;
+        frame(&mut app, &ctx, &mut t, none, vec![]);
+        frame(&mut app, &ctx, &mut t, none, vec![]);
+        let (at, to) = (pos2(300.0, 250.0), pos2(360.0, 250.0));
+        let button = PointerButton::Middle;
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(at)]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: at, button, pressed: true, modifiers: none }]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerMoved(to)]);
+        frame(&mut app, &ctx, &mut t, none, vec![Event::PointerButton { pos: to, button, pressed: false, modifiers: none }]);
+        frame(
+            &mut app,
+            &ctx,
+            &mut t,
+            none,
+            vec![Event::MouseWheel {
+                source: egui::MouseWheelSource::Unknown,
+                unit: egui::MouseWheelUnit::Line,
+                delta: vec2(0.0, 3.0),
+                modifiers: none,
+                phase: egui::TouchPhase::Move,
+            }],
+        );
+        for _ in 0..30 {
+            frame(&mut app, &ctx, &mut t, none, vec![]);
+        }
+        app.flat_view.cam
+    });
+    assert!(same_view(&off, &on), "off {:?} {}, on {:?} {}", off.target, off.distance, on.target, on.distance);
+}
+
 trait IntoNav {
     fn into_nav(self) -> crate::prefs::NavButton;
 }
@@ -3859,4 +3900,29 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
         3,
         "flange picked on the translated second occurrence must transform into ChildSheet's definition frame"
     );
+}
+
+/// The window shows no box for an unfold's fixed point, so OK keeps the stored one: a hat's top
+/// stays at z 56 to 58.5, where it was unfolded about.
+#[test]
+fn editing_an_unfold_keeps_its_fixed_point() {
+    let mut app = SolveApp::new(solidcraft_engine_app::session(), Services::default());
+    let profile = json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"});
+    app.run("sketch.create", profile).unwrap();
+    app.run("sketch.line", json!({"points": [[-29, 0], [-21.55, 0], [-21.55, 56], [21.55, 56], [21.55, 0], [29, 0]]})).unwrap();
+    app.run("sketch.finish", json!({})).unwrap();
+    let hat = json!({"type": "contour", "sketch": "Profile", "curves": ["l1", "l2", "l3", "l4", "l5"], "distance": "40 mm", "flip": true});
+    app.run("sheet.flange", hat).unwrap();
+    let id = app.run("sheet.unfold", json!({"fixed": [0, 0, 58.5]})).unwrap()["feature"].as_u64().unwrap();
+    let before = app.session.doc.feature(id).unwrap().kind.clone();
+    let flat = app.session.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"].clone();
+    assert!((flat["max"][2].as_f64().unwrap_or(0.0) - 58.5).abs() < 1e-6, "{flat}");
+    let d = edit_dialog(&app, id, None).unwrap();
+    let c = apply_commands(&app, &d).unwrap();
+    run_all(&mut app, c);
+    assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
+    assert_eq!(app.session.execute("inspect.measure", &json!({})).unwrap()["bodies"][0]["bbox"], flat);
+    // A script's `fixed: null` still takes it away.
+    app.run("timeline.redefine", json!({"feature": id, "command": "sheet.unfold", "params": {"fixed": null}})).unwrap();
+    assert_ne!(app.session.doc.feature(id).unwrap().kind, before);
 }
