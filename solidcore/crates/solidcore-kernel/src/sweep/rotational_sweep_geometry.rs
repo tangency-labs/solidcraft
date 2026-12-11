@@ -549,6 +549,9 @@ fn circular_profile_has_one_side(
 fn point_is_exactly_on_axis(point: Point3, origin: Point3, axis: Vec3) -> bool {
     use crate::geom::expansion::{cross, is_zero, sub};
 
+    if point == origin && [point.x, point.y, point.z].into_iter().all(f64::is_finite) {
+        return true;
+    }
     let (Some(point_cross), Some(origin_cross)) = (cross(point, axis), cross(origin, axis)) else {
         return false;
     };
