@@ -357,12 +357,13 @@ In the port (`do_intersection_with_caches`, `intersect/surface_intersector/p5.rs
    passes through a start point on a boundary it runs along, so the point put the curve's UV image
    on the seam where the intersection, a wall 7e-8 beside the seam's plane, never is.
    For two cylinder surfaces, the marcher first uses start points whose surface positions agree
-   to rounding and whose tangent grazes one domain side and crosses another
+   to rounding and whose tangent grazes at least two domain sides and crosses another
    (`prioritize_grazing_cylinder_starts`, `p5.rs`). The sides can belong to different domains.
    Marching from a known boundary point follows the initialization described in [11, §5.8.2.3].
-   At the rim of a round groove, the cut's intersection approaches the cap with a fourth-order gap.
-   Tracing from the rim keeps the known endpoint. Approaching it with the first-order predictor
-   can stop inside the domain and leave a separate point on the edge.
+   At the rim of a round groove, the intersection grazes the groove and the cutter cap. The
+   gap to the cap closes in fourth order. Starting at the rim keeps the known endpoint.
+   Approaching it from the other end can leave the trace short of the rim, so a later trace
+   from the rim finds its first step on an already traced piece and stops.
 5. **Interior start points.** `find_interior_curves` (`adv_surface_intersector.rs`) takes one
    candidate per intersecting leaf pair from the global solve and traces it when the normals are at
    least 5 degrees apart at the guess and 2 degrees at the solution, and the point is not on a curve
