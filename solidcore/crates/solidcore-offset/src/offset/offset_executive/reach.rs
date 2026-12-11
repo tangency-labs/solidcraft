@@ -4254,16 +4254,7 @@ fn corner(
                 // a plane); a quadric third falls through to the surfaces' own constructions
                 (_, [_, _, ..], []) => {
                     let faces = [at.own, Some(*fc), Some(*fd)];
-                    let section = match (planes.as_slice(), quadrics.as_slice()) {
-                        (&[plane], [q, r]) => circular_section_reach(p, plane, q)
-                            .or_else(|| circular_section_reach(p, plane, r))
-                            .map(CornerMeeting::Within),
-                        _ => None,
-                    };
-                    match match section {
-                        Some(bound) => Some(bound),
-                        None => kept_straight_edge_corner(b, at, p, is_moved, faces, three)?,
-                    } {
+                    match kept_straight_edge_corner(b, at, p, is_moved, faces, three)? {
                         Some(CornerMeeting::Within(reach)) => Some(reach),
                         Some(CornerMeeting::Nowhere) => None,
                         Some(CornerMeeting::Uncertified) => return Err(refuse()),
@@ -4327,7 +4318,15 @@ fn corner(
                                     match meeting {
                                         CornerMeeting::Within(reach) => Some(reach),
                                         CornerMeeting::Nowhere => None,
-                                        CornerMeeting::Uncertified => return Err(refuse()),
+                                        // Only an uncertified radical-plane meeting needs
+                                        // the whole-section enclosure. A certified local
+                                        // reach (especially a kept straight edge) must stand:
+                                        // extending to the far rim changes the trimming work.
+                                        CornerMeeting::Uncertified => Some(
+                                            circular_section_reach(p, plane, a)
+                                                .or_else(|| circular_section_reach(p, plane, c))
+                                                .ok_or_else(refuse)?,
+                                        ),
                                     }
                                 } else {
                                     let section =
@@ -4972,6 +4971,49 @@ mod tests {
             let bound = circular_section_reach(Vec3::new(20.0, 0.0, 60.0), plane, &q).unwrap();
             assert!(bound >= distance && bound < 50.0);
         }
+    }
+
+    #[test]
+    fn a_top_offset_beside_a_boss_overhanging_the_rim_builds_a_valid_body() {
+        use crate::boolean::api_brep::boolean_union;
+        use crate::offset::offset_faces::OffsetFacesExecutive;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::surface::plane::Plane;
+        use crate::topology::brep::p2;
+
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let drum = create_cylinder(&mut k, Point3::ZERO, 20.0, 60.0).unwrap();
+        let boss = create_cylinder(&mut k, Point3::new(17.60001, 0.0, 60.0), 2.4, 4.8).unwrap();
+        let mut b = boolean_union(&mut k, drum, boss).unwrap();
+        // Pick the exposed upward cap, excluding the boss underside at the same z.
+        let top: Vec<_> = bp1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&f| {
+                let face = b.face(f).unwrap();
+                let s = face.surface.as_ref().unwrap();
+                let SurfaceKind::Plane(plane) = s.kind() else {
+                    return false;
+                };
+                let fu = super::super::p2::select_offset_faceuse(&b, f, false, false, OP).unwrap();
+                let normal = if b.faceuse(fu).unwrap().orientation == OrientType::Opposite {
+                    -plane.position().z_axis()
+                } else {
+                    plane.position().z_axis()
+                };
+                s.is_kind_of(Plane::TYPE).unwrap()
+                    && (s.evaluate_point(&k, face.uv_domain.mid()).unwrap().z - 60.0).abs() < 1e-9
+                    && normal.z > 0.0
+            })
+            .collect();
+        assert_eq!(top.len(), 1);
+        let mut ex = OffsetFacesExecutive::new();
+        ex.offset_faces(&mut k, &mut b, &top, 2.4).unwrap();
+        assert!(p2::is_closed_manifold(&b).unwrap());
+        assert!(p2::is_manifold_solid(&b).unwrap());
     }
 
     #[test]
