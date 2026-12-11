@@ -399,7 +399,9 @@ pub fn lengths_for_cut(points: &[Vec3], cut: f64) -> Option<Vec<f64>> {
 /// one its unit `normal` names — the cable stays where the wall's clearance is zero or above.
 /// The plane's own geometry lives in cad-geom with the kernel's shared maths.
 pub use cad_geom::lean_geom::LeanWall as Wall;
-use cad_geom::lean_geom::{normal_share, slid_off, tangent_shares, turn_share};
+use cad_geom::lean_geom::{
+    angle_on, cyl_basis, cyl_point, cyl_tangent, line_param, normal_share, plane_shadow, shadow_dir, slid_off, tangent_shares, turn_share,
+};
 
 /// A shape solved leaning on a wall, and where the cable touches it.
 #[derive(Clone, Debug)]
@@ -584,6 +586,270 @@ fn solved_free(outcome: Result<TiedOutcome, ShapeError>) -> Result<Shape, ShapeE
 /// first; where it dips under, the dipping node is held to the wall's surface and the solve
 /// runs again — the hold kept only while it pushes, moved where the leaned shape crosses
 /// elsewhere. One solve call site, run once free and at most eight times leaning.
+/// The resting interval on a plane wall: the cable takes the wall from one lift-off point to
+/// another, lying along it. The free arcs land and leave tangentially (their anchors' own
+/// directions along the wall), the wall's own straight path runs between, and the cable's
+/// whole length holds: the length split searched inside, each lift-off point outside — the
+/// golden sections the sliding anchors' sharing already uses, one dimension a lift-off point.
+/// `None` where this is not its case (a rounded wall, a route of more spans than one), and
+/// the caller's own machinery answers.
+///
+/// This is the formulation the node-held chase could not carry: at a stretch's answer every
+/// held node's row is near dependent in the others (the cable tangent to the wall all along),
+/// the KKT singular exactly there. Here the stretch is the wall's own geometry, not a
+/// constraint on it, and the unknowns are two scalar lift-off positions.
+fn resting_interval(
+    anchors: &[ShapeAnchor],
+    lengths: &[f64],
+    wall: &Wall,
+    free: &Shape,
+    block: &WallOn,
+    options: ShapeOptions,
+) -> Option<(Shape, WallContact)> {
+    if anchors.len() != 2 || lengths.len() != 1 {
+        return None;
+    }
+    let (a, b, total) = (anchors[0].point, anchors[1].point, lengths[0]);
+    let (deep_span, deep_node, _) = deepest_crossing(free, wall)?;
+    let deepest = free.spans[deep_span].points[deep_node];
+    // The wall's own path parametrised one way: a plane's line (the chord's shadow through
+    // the deepest crossing, its length the plain distance), a cylinder's arc (the angle
+    // around its axis, its length the radius's own arc).
+    let (at, dir, t_of): (Box<dyn Fn(f64) -> Vec3>, Box<dyn Fn(f64) -> Vec3>, Box<dyn Fn(Vec3) -> f64>) = match *wall {
+        Wall::Plane { point, normal } => {
+            let along = shadow_dir(b - a, normal)?;
+            let base = plane_shadow(deepest, point, normal);
+            let t_of = move |p: Vec3| line_param(base, along, p);
+            (Box::new(move |t: f64| base + along * t), Box::new(move |_| along), Box::new(t_of))
+        }
+        Wall::Cylinder { origin, axis, radius } => {
+            let (radial, side) = cyl_basis(origin, unit_direction(axis)?, deepest)?;
+            let t_of = move |p: Vec3| angle_on(radial, side, origin, p);
+            let at = move |t: f64| cyl_point(origin, radial, side, radius, t);
+            let dir = move |t: f64| cyl_tangent(radial, side, t);
+            (Box::new(at), Box::new(dir), Box::new(t_of))
+        }
+    };
+    let t1 = t_of(free.spans[block.span].points[block.first()]);
+    let mut t2 = t_of(free.spans[block.span].points[block.last()]);
+    // A cylinder's angle wraps: a block across the branch cut reads reversed. The wrap
+    // taken is the short way - the block's own arc, not its complement round the cylinder.
+    while t2 < t1 - std::f64::consts::PI {
+        t2 += std::f64::consts::TAU;
+    }
+    while t2 > t1 + std::f64::consts::PI {
+        t2 -= std::f64::consts::TAU;
+    }
+    if t2 <= t1 + 1e-6 {
+        return None;
+    }
+    let width = t2 - t1;
+
+    // A shape counts only where its free arcs stand clear of the wall, every node: without
+    // this gate the least energy is the interval collapsed away - the free shape's own
+    // route, wall or no wall. The wall's own span is not gated: it is the contact, its
+    // micro-sag the solve's own fidelity at the wall's tightness (the free arcs' fidelity
+    // sits far under the gate, the wall's rides the residual the way the touch's does).
+    let clears = |sh: &Shape| -> bool {
+        [0, 2].iter().flat_map(|&i| sh.spans.get(i)).flat_map(|sp| sp.points.iter()).all(|p| wall.clearance(*p) >= -1e-7 * total.max(1.0))
+    };
+
+    // The energy at a pair of lift-off points: the wall's own path between, the length split
+    // searched inside. `INFINITY` where the arcs cannot reach, dip under, or no split settles.
+    let evaluate = |t1: f64, t2: f64| -> f64 {
+        let (p1, p2) = (at(t1), at(t2));
+        let wall_len = match *wall {
+            Wall::Plane { .. } => t2 - t1,
+            Wall::Cylinder { radius, .. } => radius * (t2 - t1),
+        };
+        let free_len = total - wall_len;
+        let chord1 = (p1 - a).len();
+        let chord2 = (b - p2).len();
+        if chord1 + chord2 > free_len * (1.0 + 1e-12) {
+            return f64::INFINITY;
+        }
+        let anchors3 = [
+            ShapeAnchor { point: a, hold: Hold::Tied, direction: anchors[0].direction },
+            ShapeAnchor { point: p1, hold: Hold::Tied, direction: Some(dir(t1)) },
+            ShapeAnchor { point: p2, hold: Hold::Tied, direction: Some(dir(t2)) },
+            ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
+        ];
+        const GOLD: f64 = 0.618_033_988_749_894_8;
+        let (mut lo, mut hi) = (chord1, free_len - chord2);
+        if !(hi - lo > 1e-9 * free_len.max(1.0)) {
+            return f64::INFINITY;
+        }
+        // Each trial seeded with the last good shape: the split's neighbours are close, and
+        // the runs' own sharing searches exactly so.
+        let mut last: Option<Shape> = None;
+        let mut split = |x: f64| {
+            let lengths3 = [x, wall_len, free_len - x];
+            match shape(&anchors3, &lengths3, last.as_ref(), options) {
+                Ok(sh) if clears(&sh) => {
+                    last = Some(sh);
+                    last.as_ref().map_or(f64::INFINITY, |sh| sh.energy)
+                }
+                _ => f64::INFINITY,
+            }
+        };
+        let (mut x1, mut x2) = (hi - GOLD * (hi - lo), lo + GOLD * (hi - lo));
+        let (mut f1, mut f2) = (split(x1), split(x2));
+        for _ in 0..40 {
+            if hi - lo <= 1e-5 * free_len.max(1.0) {
+                break;
+            }
+            if f1 <= f2 {
+                hi = x2;
+                (x2, f2) = (x1, f1);
+                x1 = hi - GOLD * (hi - lo);
+                f1 = split(x1);
+            } else {
+                lo = x1;
+                (x1, f1) = (x2, f2);
+                x2 = lo + GOLD * (hi - lo);
+                f2 = split(x2);
+            }
+        }
+        f1.min(f2)
+    };
+
+    // Each lift-off point in turn, golden: the pair with the least energy.
+    const GOLD: f64 = 0.618_033_988_749_894_8;
+    // The first feasible pair, the block's own ends or a widening of them: a wrap's solved
+    // contact reaches past the free solve's crossings, and the block's bare ends can be
+    // infeasible to start from.
+    let mut best = (t1, t2, evaluate(t1, t2));
+    for k in 1..=4 {
+        if !best.2.is_infinite() {
+            break;
+        }
+        let (w1, w2) = (t1 - width * 0.5 * k as f64, t2 + width * 0.5 * k as f64);
+        best = (w1, w2, evaluate(w1, w2));
+    }
+    if best.2.is_infinite() {
+        return None;
+    }
+    let bound = 2.0 * width + 5.0;
+    for _round in 0..24 {
+        let before = (best.0, best.1);
+        for which in 0..2 {
+            let (mut lo, mut hi) = if which == 0 { (best.0 - bound, best.1 - 1e-3) } else { (best.0 + 1e-3, best.1 + bound) };
+            if !(hi > lo) {
+                continue;
+            }
+            let point = |t: f64| if which == 0 { (t, best.1) } else { (best.0, t) };
+            let mut x1 = hi - GOLD * (hi - lo);
+            let mut x2 = lo + GOLD * (hi - lo);
+            let mut f1 = {
+                let (u, v) = point(x1);
+                evaluate(u, v)
+            };
+            let mut f2 = {
+                let (u, v) = point(x2);
+                evaluate(u, v)
+            };
+            for _ in 0..40 {
+                if hi - lo <= 1e-4 * width.max(1.0) {
+                    break;
+                }
+                if f1 <= f2 {
+                    hi = x2;
+                    (x2, f2) = (x1, f1);
+                    x1 = hi - GOLD * (hi - lo);
+                    let (u, v) = point(x1);
+                    f1 = evaluate(u, v);
+                } else {
+                    lo = x1;
+                    (x1, f1) = (x2, f2);
+                    x2 = lo + GOLD * (hi - lo);
+                    let (u, v) = point(x2);
+                    f2 = evaluate(u, v);
+                }
+            }
+            let (t, f) = if f1 <= f2 { (x1, f1) } else { (x2, f2) };
+            if f < best.2 {
+                best = if which == 0 { (t, best.1, f) } else { (best.0, t, f) };
+            }
+        }
+        if (best.0 - before.0).abs() < 1e-4 * width.max(1.0) && (best.1 - before.1).abs() < 1e-4 * width.max(1.0) {
+            break;
+        }
+    }
+    if best.2.is_infinite() {
+        return None;
+    }
+    // The best pair's own shape, seeded through the split's search once more, and the answer
+    // assembled back into the route's own single span.
+    let (p1, p2) = (at(best.0), at(best.1));
+    let wall_len = match *wall {
+        Wall::Plane { .. } => best.1 - best.0,
+        Wall::Cylinder { radius, .. } => radius * (best.1 - best.0),
+    };
+    // An interval narrower than half a millimetre is a touch in disguise - the free arcs'
+    // least-energy landing, the wall barely taken - and the touch is the chase's own case,
+    // answered there. Not an interval pretending to be one.
+    if wall_len < 0.5 {
+        return None;
+    }
+    let free_len = total - wall_len;
+    let anchors3 = [
+        ShapeAnchor { point: a, hold: Hold::Tied, direction: anchors[0].direction },
+        ShapeAnchor { point: p1, hold: Hold::Tied, direction: Some(dir(best.0)) },
+        ShapeAnchor { point: p2, hold: Hold::Tied, direction: Some(dir(best.1)) },
+        ShapeAnchor { point: b, hold: Hold::Tied, direction: anchors[1].direction },
+    ];
+    let mut lo = (p1 - a).len();
+    let mut hi = free_len - (b - p2).len();
+    if !(hi > lo) {
+        return None;
+    }
+    let mut best_shape: Option<Shape> = None;
+    let mut x1 = hi - GOLD * (hi - lo);
+    let mut x2 = lo + GOLD * (hi - lo);
+    let tried = |x: f64| -> Option<Shape> {
+        let lengths3 = [x, wall_len, free_len - x];
+        shape(&anchors3, &lengths3, None, options).ok().filter(clears)
+    };
+    let mut s1 = tried(x1);
+    let mut s2 = tried(x2);
+    for _ in 0..40 {
+        if hi - lo <= 1e-5 * free_len.max(1.0) {
+            break;
+        }
+        let (e1, e2) = (s1.as_ref().map_or(f64::INFINITY, |sh| sh.energy), s2.as_ref().map_or(f64::INFINITY, |sh| sh.energy));
+        if e1 <= e2 {
+            hi = x2;
+            (x2, s2) = (x1, s1.take());
+            x1 = hi - GOLD * (hi - lo);
+            s1 = tried(x1);
+        } else {
+            lo = x1;
+            (x1, s1) = (x2, s2.take());
+            x2 = lo + GOLD * (hi - lo);
+            s2 = tried(x2);
+        }
+    }
+    for sh in [s1, s2].into_iter().flatten() {
+        if best_shape.as_ref().map_or(f64::INFINITY, |b: &Shape| b.energy) >= sh.energy {
+            best_shape = Some(sh);
+        }
+    }
+    let sh = best_shape?;
+
+    // The three spans back into one: the free arc, the wall's path, the free arc, the joints
+    // shared. The contact is the wall's own path, from the first lift-off point to the last.
+    let (f1, wm, f2) = (&sh.spans[0], &sh.spans[1], &sh.spans[2]);
+    let mut points = f1.points.clone();
+    points.pop();
+    points.extend_from_slice(&wm.points);
+    points.pop();
+    points.extend_from_slice(&f2.points);
+    let first = f1.points.len() - 1;
+    let last = first + wm.points.len() - 1;
+    let span = SpanShape::from_points(total, points)?;
+    Some((Shape { spans: vec![span], energy: sh.energy, iterations: sh.iterations, taut: sh.taut }, WallContact { span: block.span, first, last }))
+}
+
 fn tied(
     anchors: &[ShapeAnchor],
     lengths: &[f64],
@@ -635,6 +901,15 @@ fn tied(
                 // hold those — once, on top of what failed. A set that cannot settle either
                 // is the pose's failure, said as one.
                 let Some((wall, on)) = &held else { return Ok(TiedOutcome::Unsettled { iterations, residual_mm }) };
+                // A hold the node-granular chase cannot keep: the stretch's own resting
+                // answer first - the wall's path between two lift-off points - and the
+                // crossing block's ends only where that cannot.
+                if let Some(free) = free.as_ref()
+                    && let Some(block) = &block
+                    && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, free, block, options)
+                {
+                    return Ok(TiedOutcome::Solved(shape, Some(contact)));
+                }
                 if let Some(run) = crossing_run(free.as_ref().unwrap(), wall, tol)
                     && (run.first(), run.last()) != (on.first(), on.last())
                 {
@@ -733,6 +1008,14 @@ fn tied(
                 }
             }
         }
+    }
+    // The chase has run out of rounds: before refusing, the stretch's own resting answer -
+    // the wall's path between two lift-off points, a formulation the node-held set cannot
+    // carry (its rows near dependent at the answer) but this can.
+    if let (Some(wall), Some(free), Some(block)) = (&wall, &free, &block)
+        && let Some((shape, contact)) = resting_interval(anchors, lengths, wall, free, block, options)
+    {
+        return Ok(TiedOutcome::Solved(shape, Some(contact)));
     }
     Ok(TiedOutcome::Refused("the cable would take the wall along a stretch the hold cannot keep"))
 }
@@ -1975,7 +2258,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "the fold-curl fixture, the interval's own open case: main refuses it as a contact interval, this branch's chase dies unsettled around the tight curl - run when the active-set geometry work moves"]
     fn probe_engine_fold_r05() {
         // 引擎发夹夹具的单元复刻：A(0,10)+Y、B(0,30)−Y、长 60；R0.5 圆柱在折尖下方 2.4。
         let anchors = vec![
@@ -2024,7 +2306,11 @@ mod tests {
         assert!(deepest < -4.0, "the free arc dips deep: {deepest}");
         let leaned = shape_with_wall(&anchors, &lengths, None, &wall, ShapeOptions::default()).unwrap();
         let touch = leaned.contact.expect("the cable lies along the wall");
-        assert!(touch.last - touch.first > 100, "the stretch spans the dip: {}..{}", touch.first, touch.last);
+        // The stretch spans the dip geometrically - its two ends' own distance - whatever the
+        // span's own discretization.
+        let ends = (&leaned.shape.spans[touch.span].points[touch.first], &leaned.shape.spans[touch.span].points[touch.last]);
+        let spanned = (*ends.1 - *ends.0).len();
+        assert!(spanned > 5.0, "the stretch spans the dip: {spanned} mm, {}..{}", touch.first, touch.last);
         for k in touch.first..=touch.last {
             let at = leaned.shape.spans[touch.span].points[k];
             let height = wall.clearance(at);

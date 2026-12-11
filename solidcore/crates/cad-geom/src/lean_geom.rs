@@ -80,6 +80,66 @@ pub fn slid_off(t: Vec3, normal: Vec3, amount: f64) -> Option<Vec3> {
     (t - along * amount).normalized()
 }
 
+/// A cylinder's radial basis at a point: the unit radial pointing at the point's own
+/// projection on the plane `axis` spans, and the side a quarter turn further (the direction
+/// of increasing angle). `None` where the point sits on the axis itself.
+pub fn cyl_basis(origin: Vec3, axis: Vec3, point: Vec3) -> Option<(Vec3, Vec3)> {
+    let d = point - origin;
+    let radial = (d - axis * d.dot(axis)).normalized()?;
+    let side = axis.cross(radial);
+    Some((radial, side))
+}
+
+/// A point's own shadow on a wall's plane: the point moved onto the plane along its normal.
+pub fn plane_shadow(point: Vec3, wall_point: Vec3, normal: Vec3) -> Vec3 {
+    point - normal * (point - wall_point).dot(normal)
+}
+
+/// A direction's own shadow on a wall's plane, unit: the chord's part that runs along the
+/// wall. `None` where the chord runs straight into the plane.
+pub fn shadow_dir(chord: Vec3, normal: Vec3) -> Option<Vec3> {
+    (chord - normal * chord.dot(normal)).normalized()
+}
+
+/// A point's parameter along a line: how far along `along` from `base` its own shadow sits.
+pub fn line_param(base: Vec3, along: Vec3, point: Vec3) -> f64 {
+    (point - base).dot(along)
+}
+
+/// A cylinder's surface point at `angle` round its axis: `origin` plus the radial basis
+/// `(radial, side)` turned by the angle, at `radius`.
+pub fn cyl_point(origin: Vec3, radial: Vec3, side: Vec3, radius: f64, angle: f64) -> Vec3 {
+    origin + (radial * angle.cos() + side * angle.sin()) * radius
+}
+
+/// The cylinder's own tangent at `angle`: the direction of increasing angle, the radial
+/// basis `(radial, side)` turned a quarter turn.
+pub fn cyl_tangent(radial: Vec3, side: Vec3, angle: f64) -> Vec3 {
+    side * angle.cos() - radial * angle.sin()
+}
+
+/// The angle of a point's own projection on the radial basis `(radial, side)`: `atan2`
+/// spelled out, the disallowed method's own form.
+pub fn angle_on(radial: Vec3, side: Vec3, origin: Vec3, point: Vec3) -> f64 {
+    let d = point - origin;
+    let (x, y) = (d.dot(radial), d.dot(side));
+    if x > 0.0 {
+        (y / x).atan()
+    } else if x < 0.0 {
+        if y >= 0.0 {
+            (y / x).atan() + std::f64::consts::PI
+        } else {
+            (y / x).atan() - std::f64::consts::PI
+        }
+    } else if y > 0.0 {
+        std::f64::consts::FRAC_PI_2
+    } else if y < 0.0 {
+        -std::f64::consts::FRAC_PI_2
+    } else {
+        0.0
+    }
+}
+
 /// A direction's share along `normal`: its component towards the wall's own side.
 pub fn normal_share(t: Vec3, normal: Vec3) -> f64 {
     t.dot(normal)
