@@ -1,0 +1,1 @@
+boolean: check ellipse sub-interval degeneracy via control-polygon enclosure during curve classification (#30044)

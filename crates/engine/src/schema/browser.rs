@@ -1521,7 +1521,8 @@ pub struct BodyRenameParams {
     #[serde(default, deserialize_with = "some_bodies", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BodyNames")]
     pub bodies: Option<BodyNames>,
-    /// The new name, 1 to 128 characters once surrounding spaces are cut; no other body may have it.
+    /// The new name, 1 to 128 characters once surrounding spaces are cut, without control
+    /// characters; no other body may have it.
     #[serde(default, deserialize_with = "some_new_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NewName")]
     pub name: Option<NewName>,
@@ -1816,6 +1817,19 @@ pub struct ViewEntry {
     /// World axis pointing up, serialized as "z" or "y".
     #[schemars(with = "String")]
     pub up: solidcraft_viewport::UpAxis,
+    /// The design frame the angles are in: the design's own FRONT and TOP when the view was
+    /// saved, or the frame its camera named. Left out: the up axis.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame: Option<ViewEntryFrame>,
+}
+
+/// The design frame a named view's angles are in: two world axes at right angles.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ViewEntryFrame {
+    /// Out of the FRONT face, a world axis: [x, y, z].
+    pub front: [f64; 3],
+    /// Out of the TOP face, a world axis: [x, y, z].
+    pub top: [f64; 3],
 }
 
 /// What `view.list` returns.

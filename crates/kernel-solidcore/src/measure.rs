@@ -1,49 +1,11 @@
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use crate::Result;
 use crate::body::Body;
-use crate::topo::{TopoCounts, merged_topology};
-
-/// Measured properties of a body.
-#[derive(Clone, Debug, Serialize)]
-pub struct BodyMeasure {
-    pub volume: f64,
-    pub area: f64,
-    pub centroid: Vec3,
-    pub bbox: Aabb3,
-    /// Raw kernel topology counts (closed curves and surfaces may be split in pieces).
-    pub faces: usize,
-    pub edges: usize,
-    pub vertices: usize,
-    pub shells: usize,
-    /// Counts after merging split pieces of the same analytic surface/curve (comparable with
-    /// systems that use periodic faces and edges).
-    pub merged: TopoCounts,
-    /// What volume, area and centre come from: `smlib` (exact, integrated on the surfaces),
-    /// `mesh` (a mesh body's own triangles), or the name of the kernel holding the body.
-    pub measured_by: &'static str,
-    /// Anything the measurement says about itself.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
-
-/// Volume, area, centre and box of a body, as [`measure`] works them out, without the topology
-/// counts.
-#[derive(Clone, Debug, Serialize)]
-pub struct MassMeasure {
-    pub volume: f64,
-    pub area: f64,
-    pub centroid: Vec3,
-    pub bbox: Aabb3,
-    /// As [`BodyMeasure::measured_by`].
-    pub measured_by: &'static str,
-    /// As [`BodyMeasure::notes`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
+use crate::topo::merged_topology;
+pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
 
 /// The relative accuracy SMLib integrates at: the finest the C API takes
 /// ([`solidcraft_smlib::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
@@ -322,13 +284,6 @@ pub fn reaches_past_plane(b: &Body, plane: &solidcore_record::Plane, tol: f64) -
         Some(past) => Ok(past),
         None => Ok(levels_along(b, plane)?[1] > tol),
     }
-}
-
-/// The cosine of the angle between the directions `a` and `b` in a plane, held to `[-1, 1]`
-/// (solidcore-ops' `measure::direction_cosine_2d`). `None` when either has no length or a
-/// coordinate is not finite.
-pub fn direction_cosine_2d(a: [f64; 2], b: [f64; 2]) -> Option<f64> {
-    solidcore_ops::measure::direction_cosine_2d(a, b).ok().flatten()
 }
 
 /// Whether the endless line through `o` along `d` meets the box `b`, its sides included (never an

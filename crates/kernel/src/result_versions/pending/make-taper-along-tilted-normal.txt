@@ -1,0 +1,1 @@
+make: a tapered extrude rises along its sketch plane's normal, not straight up, on a plane tilted less than about 11.5° off horizontal (#29562)

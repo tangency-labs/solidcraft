@@ -237,8 +237,8 @@ impl std::fmt::Debug for Picture {
 /// again when the design or the chips change.
 #[derive(Default)]
 pub struct Gone {
-    /// The design (its address) and the chips' version the flags below are for.
-    key: Option<(usize, u64)>,
+    /// The design (its session and address) and the chips' version the flags below are for.
+    key: Option<(u64, usize, u64)>,
     /// Per sent message (its place in the conversation): a flag per chip.
     pub sent: std::collections::HashMap<usize, Vec<bool>>,
     /// A flag per pill in the box (parallel to [`AgentChat::pills`]): one of its items has gone.
@@ -376,7 +376,13 @@ pub struct UndoMark {
 
 impl UndoMark {
     pub fn of(undo: &[solidcraft_engine::Snapshot]) -> Self {
-        UndoMark { depth: undo.len(), top: undo.last().cloned().map(Box::new) }
+        // Not the model the step goes back to: the history drops that with the step or past its
+        // memory budget, and the chat keeps a mark for every message that changed the design.
+        let top = undo.last().cloned().map(|mut step| {
+            step.evaluated = None;
+            Box::new(step)
+        });
+        UndoMark { depth: undo.len(), top }
     }
 
     /// `undo` as it is now, as the chat keeps it.
@@ -610,8 +616,8 @@ pub struct AgentChat {
     /// Send what is selected in the model with the next message. On unless turned off.
     pub attach_selection: OnByDefault,
     /// How many things the current selection is by clicks, kept while the selection and the design
-    /// stay as they are: (the selection, the design's address, the count).
-    selected_count: Option<(Vec<solidcraft_engine::Sel>, usize, usize)>,
+    /// stay as they are: (the selection, the design's session and address, the count).
+    selected_count: Option<(Vec<solidcraft_engine::Sel>, (u64, usize), usize)>,
     /// What the chip under the pointer stands for, lit up in the model while the pointer is on it.
     pub hover: Vec<solidcraft_engine::Sel>,
     /// The completion card whose changes are shown, and the design revision at the click.
@@ -2128,6 +2134,12 @@ pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // A model check still running has an agent of its own.
+    app.agent_chat.pending_model_probes.clear();
+    if let Some(mut probe) = app.agent_chat.active_model_probe.take() {
+        probe.backend.cancel();
+        handles.extend(probe.backend.shutdown_async());
+    }
     // Chats disconnected earlier may still be stopping their helpers: the host waits for those
     // with the rest (#23311).
     handles.extend(process::take_cleanups());
@@ -2697,7 +2709,7 @@ fn switched_design_note(prev_name: &str, now_name: &str, now_path: Option<&str>)
 /// Work out again which chips point at things that have left the design, when the design or the
 /// chips changed since last time.
 pub fn refresh_gone(app: &mut SolveApp) {
-    let key = (Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
+    let key = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize, app.agent_chat.chips_version);
     if app.agent_chat.gone.key == Some(key) {
         return;
     }
@@ -2770,7 +2782,7 @@ pub(crate) fn lit<'a>(
     use std::hash::{Hash, Hasher};
     let entries: Vec<&context::Entry> = entries.collect();
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
+    (session.uid, Arc::as_ptr(&session.doc) as usize).hash(&mut hasher);
     for e in &entries {
         // What it stands for too: two entries that read the same can point at different things
         // (an entry without persistent names lights its selection as it was picked). `Sel` holds
@@ -2795,7 +2807,7 @@ pub fn selected_count(app: &mut SolveApp) -> usize {
     if app.session.all_bodies_selected() {
         return app.session.selected_count().unwrap_or(0);
     }
-    let doc = Arc::as_ptr(&app.session.doc) as usize;
+    let doc = (app.session.uid, Arc::as_ptr(&app.session.doc) as usize);
     if let Some((selection, at, count)) = &app.agent_chat.selected_count
         && *at == doc
         && *selection == app.session.selection

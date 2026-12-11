@@ -4,7 +4,7 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::{Sel, Session};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, Kind, Vec3, construct_ref, occurrence_path_of_body, occurrence_paths, plane_value, sels};
+use crate::dialogs::{Dialog, Kind, Vec3, construct_ref, plane_value, sels};
 use crate::selection::{SelectionExt as _, point_value as pt};
 
 /// The Align dialog's command and its parameters: `solid.align` for bodies, `occurrence.align`
@@ -22,12 +22,7 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
     let picked = sels(d, 0);
     let mut moved = Vec::new();
     let mut p = if *components {
-        let paths =
-            if picked.is_empty() { owner.and_then(|b| occurrence_path_of_body(s, b)).into_iter().collect() } else { occurrence_paths(s, picked) };
-        if paths.is_empty() {
-            let why = if picked.is_empty() { "the From pick is on no component: pick the components to move" } else { "select components first" };
-            return Err(why.into());
-        }
+        let paths = crate::dialogs::align_components(app, d)?;
         json!({"paths": paths, "flip": flip})
     } else {
         moved = if picked.is_empty() {

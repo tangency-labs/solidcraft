@@ -1,0 +1,1 @@
+blend: an ellipse sub-interval shorter than tolerance is recognised as degenerate rather than closed, so a hole-rim chamfer meeting a rim round on a small part builds cleanly (#30044)

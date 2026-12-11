@@ -1,0 +1,23 @@
+[
+  {"note": "Make symmetric on a two-quad sheet with one corner pulled: the panel's defaults mirror the +X side about the Form's YZ plane, so the left corner takes the pulled corner's mirror image, and symmetry stays on. Apply is one Undo step."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
+  {"call": "ui.prefs", "params": {"forms_compact_editor": true}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [24, 18, 1], "segments": [2, 1, 1], "levels": 1}}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.set_vertices", "params": {"vertices": [5], "positions": [[16, 11, 3]]}}},
+  {"until": {"shown_handles": ["forms.prototype.symmetry_pivot"]}},
+  {"until": {"not_shown": "No current CAD fit report."}},
+  {"until": {"not_shown": "The CAD fit report is updating…"}},
+  {"click": {"handle": "forms.prototype.symmetry_pivot"}},
+  {"until": {"shown_handles": ["forms_make_symmetric"]}},
+  {"frames": 20},
+  {"click": {"handle": "forms_make_symmetric"}},
+  {"expect": {"shown_handles": ["forms_mirror_plane", "forms_mirror_keep", "forms_tool_apply"]}},
+  {"until": {"not_shown": "Updating preview…", "query": {"command": "form.prototype.inspect", "path": ["symmetry"], "value": 0}}},
+  {"click": {"handle": "forms_tool_apply"}},
+  {"until": {"hidden_handles": ["forms_tool_apply"]}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["symmetry"], "value": 0}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 3, 0], "value": -16}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 3, 1], "value": 11}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 3, 2], "value": 3}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 2}}}
+]
