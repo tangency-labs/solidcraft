@@ -627,6 +627,29 @@ pub fn point_frames(
     }
 }
 
+/// The frames of a cross-section held by position alone (an interior section, or an end at G0):
+/// one frame at each of `stations`, leaving along `leave` made a unit vector, with no bend. The
+/// stations are used as given; a section picked from a body's edges takes them from the chain.
+///
+/// # Errors
+/// [`Error::Argument`] for a `leave` that is not finite or has no length.
+pub fn position_frames(stations: &[[f64; 3]], leave: [f64; 3]) -> Result<Vec<BlendFrame>> {
+    let l = Vec3::new(leave[0], leave[1], leave[2]);
+    let unit = l.unitize().ok().filter(|u| u.x.is_finite() && u.y.is_finite() && u.z.is_finite());
+    let Some(unit) = unit.filter(|_| leave.iter().all(|x| x.is_finite())) else {
+        return Err(Error::Argument);
+    };
+    Ok(stations
+        .iter()
+        .map(|&p| BlendFrame {
+            p,
+            leave: [unit.x, unit.y, unit.z],
+            bend: [0.0; 3],
+            bend_change: [0.0; 3],
+        })
+        .collect())
+}
+
 /// Which open cross-sections of a blend to turn round so that each runs the way the one before
 /// it does, given each one's first and last point in the blend's order
 /// ([`solidcore::sweep::section_blend::open_section_turns`]): `true` for a section whose frames

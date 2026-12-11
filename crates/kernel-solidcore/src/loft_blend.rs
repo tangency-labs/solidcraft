@@ -148,12 +148,11 @@ pub fn section_frames(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize)
 /// body is read, so the run may leave the chain in any direction.
 pub fn section_positions(body: &Body, edges: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<Frame>> {
     let chain = crate::bridge::chain(body, edges)?;
-    let leave =
-        leave.normalized().filter(|l| l.is_finite()).ok_or_else(|| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
-    Ok(crate::bridge::chain_stations(body, &chain, stations)?
-        .into_iter()
-        .map(|p| Frame { p, leave, bend: Vec3::ZERO, bend_change: Vec3::ZERO })
-        .collect())
+    let points: Vec<[f64; 3]> = crate::bridge::chain_stations(body, &chain, stations)?.into_iter().map(|p| [p.x, p.y, p.z]).collect();
+    let frames = railed::position_frames(&points, [leave.x, leave.y, leave.z])
+        .map_err(|_| KernelError::Invalid("the leave direction must be a finite vector".into()))?;
+    let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
+    Ok(frames.into_iter().map(|f| Frame { p: v(f.p), leave: v(f.leave), bend: v(f.bend), bend_change: v(f.bend_change) }).collect())
 }
 
 #[cfg(test)]

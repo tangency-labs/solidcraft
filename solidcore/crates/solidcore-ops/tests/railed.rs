@@ -13,7 +13,8 @@ mod common;
 use common::edge_at;
 use solidcore_ops::make_cylinder;
 use solidcore_ops::sweep::railed::{
-    loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, section_frames,
+    loft_blend, loft_rails, open_section_turns, point_frames, polyline_rail, position_frames,
+    section_frames,
     BlendFrame, Continuity, RailFit, RailLoft, RailSection,
 };
 use solidcore_ops::sweep::Curve;
@@ -286,4 +287,21 @@ fn a_polyline_rail_is_a_degree_one_nurbs_and_guides_a_loft() {
     .unwrap();
     assert!(body.volume(1e-10).unwrap() > 0.0);
     assert!(polyline_rail(&[[0.0, 0.0, 0.0]]).is_err());
+}
+
+/// A section held by position alone keeps its stations, leaves along the unit of `leave`, and
+/// bends nowhere; a `leave` with no length or no finite value is refused.
+#[test]
+fn position_frames_leave_along_the_unit_direction_and_bend_nowhere() {
+    let stations = [[0.0, 0.0, 0.0], [1.0, 2.0, 3.0]];
+    let frames = position_frames(&stations, [0.0, 0.0, 5.0]).unwrap();
+    assert_eq!(frames.len(), 2);
+    for (f, p) in frames.iter().zip(stations) {
+        assert_eq!(f.p, p);
+        assert_eq!(f.leave, [0.0, 0.0, 1.0]);
+        assert_eq!((f.bend, f.bend_change), ([0.0; 3], [0.0; 3]));
+    }
+    for bad in [[0.0; 3], [f64::NAN, 0.0, 1.0], [f64::INFINITY, 0.0, 0.0]] {
+        assert_eq!(position_frames(&stations, bad).err(), Some(Error::Argument));
+    }
 }
