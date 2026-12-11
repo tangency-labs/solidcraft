@@ -3573,6 +3573,7 @@ mod tests {
                 turn: Default::default(),
                 tangent_chain: true,
                 edge_radii: Vec::new(),
+                overflow: solidcraft_doc::FilletOverflow::RollPast,
             },
             None,
         )
@@ -3883,6 +3884,7 @@ mod tests {
                 turn: Default::default(),
                 tangent_chain: true,
                 edge_radii: Vec::new(),
+                overflow: solidcraft_doc::FilletOverflow::RollPast,
             },
             None,
         )

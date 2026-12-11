@@ -13175,6 +13175,16 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                     }
                 }
             }
+            // the fillet's own overflow, so editing it keeps it (a fillet saved before the option
+            // rolls past, #30466)
+            if let FeatureKind::Fillet { overflow, .. } = &f.kind {
+                use solidcraft_engine::doc::FilletOverflow;
+                let word = match overflow {
+                    FilletOverflow::KeepEdges => "keep_edges",
+                    FilletOverflow::RollPast => "roll_past",
+                };
+                d.extra.insert("overflow".into(), json!(word));
+            }
             // A fillet that reduces or tapers a radius too large for its edges.
             if let FeatureKind::Fillet { fit, .. } = &f.kind {
                 use solidcraft_engine::doc::FilletFit;
