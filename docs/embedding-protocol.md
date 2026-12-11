@@ -123,7 +123,13 @@ host   TextureReleased { id: u32, free_at: Option<FencePoint> }
 The guest creates textures and gives each an id of its choosing, unique among its live textures.
 Every texture has the format `Bgra8Unorm` and is used as a render target by the guest and sampled
 by the host. There is no fixed pool: the guest adds textures when it needs them (three is the usual
-number) and removes them when it is done, for example after a resize.
+number) and removes them when it is done.
+
+Textures are larger than the panel, and a frame fills the top-left part of its texture
+([Frames](#frames)). A resize that stays inside the textures therefore needs no new ones: the next
+frame just fills more or less of them. The guest makes larger textures when the panel outgrows
+them, and smaller ones when it shrinks well under them. The prototype rounds each side up to the
+next multiple of 256 pixels with a quarter to spare.
 
 Each texture belongs to one side at a time:
 
@@ -150,8 +156,8 @@ Each texture belongs to one side at a time:
 Wayland: `wl_surface.attach`, `damage_buffer`, `commit` and `frame`.
 
 ```
-guest  FrameReady { surface: Surface, texture: u32, changed: Option<Rect>, size_for: u32,
-                    ready_at: Option<FencePoint> }
+guest  FrameReady { surface: Surface, texture: u32, size: Size, changed: Option<Rect>,
+                    size_for: u32, ready_at: Option<FencePoint> }
 guest  RequestFrame
 host   DrawNext { time_ms: u32 }
 ```
@@ -159,7 +165,9 @@ host   DrawNext { time_ms: u32 }
 `Surface` is `Panel` or `Popup(u32)`.
 
 - `FrameReady` is one atomic change: from the host's next drawn frame on, the surface shows this
-  texture. `changed` is the part that differs from the previous frame (all of it when `None`); the
+  texture. `size` is the part of the texture the frame fills, from its top-left corner; it is never
+  larger than the texture, and the host shows exactly that part at one texture pixel per screen
+  pixel, never stretched. `changed` is the part that differs from the previous frame (all of it when `None`); the
   host may use it to redraw less. `size_for` is the serial of the last `Resize` the guest drew for,
   0 before any.
 - Without `fences`, the guest has waited for its GPU work to finish before it sends `FrameReady`.
@@ -182,10 +190,12 @@ host   Resize { serial: u32, size: Size, scale: f32 }
 host   Shown { shown: bool }
 ```
 
-- The host sends `Resize` once the panel's size has settled (it waits about 80 ms while a splitter
-  is being dragged), with a serial one higher than the last.
-- The guest answers with a `FrameReady` whose `size_for` is that serial, drawn into a texture of
-  that size. Until then the host shows the last frame stretched to the panel.
+- The host sends `Resize` as soon as the panel's size changes, with a serial one higher than the
+  last. While a splitter is dragged this is once per host frame: a resize inside the textures
+  costs the guest only the redraw.
+- The guest answers with a `FrameReady` whose `size_for` is that serial and whose `size` is the
+  new size. Until then the host shows the last frame at its own size, unstretched, with the
+  background filling the rest of the panel.
 - `Shown { shown: false }` means the panel is hidden (another tab is in front, the window is
   minimized). The guest keeps its state and draws nothing until `Shown { shown: true }`.
 
@@ -336,15 +346,18 @@ either ProtocolError { message: String }
 
 ## Version 1, the prototype
 
-Version 1 is the prototype in `craft-embed` today (protocol version 1, one exact-match number). It
-proved the transport: a two-process test passes on macOS, where the guest clears a shared IOSurface
-texture and the host reads the same pixels back. Version 2 changes these things:
+Version 1 is the prototype in `crates/craft-embed` (protocol version 1, one exact-match number),
+with three parts of version 2 already in: frame pacing (`RequestFrame` / `DrawNext`), textures
+larger than the panel with the drawn size in each frame, and textures handed back only after the
+host's GPU has read them. Its ten two-process tests (`tests/paths.rs`) pass on Linux (Vulkan) and
+macOS (Metal); Windows is not compiled yet. Version 2 changes these things from the original
+version 1:
 
 | Version 1 | Version 2 | Why |
 |---|---|---|
 | `FrameRelease` for the previous frame as soon as a new one arrives | `TextureReleased` after the host's GPU is done reading | the guest could overwrite a texture the host's GPU still reads |
 | the guest draws on a 16 ms timer | `RequestFrame` / `DrawNext`, none while hidden | a hidden panel kept drawing |
-| `SurfaceSet` pools with generation numbers | `TextureAdded` / `TextureRemoved` | no pools to replace on resize |
+| `SurfaceSet` pools with generation numbers, one pool per panel size | `TextureAdded` / `TextureRemoved`, textures larger than the panel, `FrameReady { size }` | a resize redraws at once instead of stretching the last frame |
 | `Resize` with no answer | `Resize { serial }` answered by `size_for` | the host knows which frame has the new size |
 | one `PROTOCOL_VERSION`, exact match | features with versions | an older and a newer release can still work together |
 | JSON, `egui::Event` input | postcard, W3C key names, own pointer events | both apps needed the same egui build |
