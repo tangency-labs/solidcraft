@@ -243,6 +243,7 @@ impl Request {
     }
     fn command(&self) -> (&'static str, Value) {
         match &self.kind {
+            Kind::Open if self.options.contains_key("converter") => ("file.open_with_converter", self.params()),
             Kind::Open if self.plugin_import => ("file.import", self.params()),
             Kind::Open => ("doc.open", self.open_params()),
             Kind::Insert if self.pcb => {
@@ -540,6 +541,7 @@ fn update_running_summary(file_load: &FileLoad) {
 }
 
 pub struct FileLoad {
+    converter_question: Option<(Request, solidcraft_engine::converters::Converter)>,
     summary_id: u64,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
     import_question: Option<solidcraft_engine::plugin::import_consent::Question>,
@@ -571,6 +573,7 @@ pub struct FileLoad {
 impl Default for FileLoad {
     fn default() -> Self {
         Self {
+            converter_question: None,
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
             import_question: None,
@@ -639,10 +642,11 @@ impl FileLoad {
     }
     /// No active or queued request; cancelled import workers may still be unwinding.
     pub fn idle(&self) -> bool {
-        self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
+        self.converter_question.is_none() && self.running.is_none() && self.waiting.is_empty() && self.queued.is_empty()
     }
     /// Signal cancellation, release the import slot and drop queued requests.
     pub fn cancel(&mut self) {
+        self.converter_question = None;
         self.cancel_running();
         for w in std::mem::take(&mut self.waiting) {
             w.request.answer(Err("file operation cancelled".into()));
@@ -901,6 +905,19 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
 
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
+    solidcraft_engine::converters::set_approved(&app.preferences.approved_converters);
+    if interactive_import_prompt(&request) && !request.plugin_import && !request.options.contains_key("converter") {
+        let extension = std::path::Path::new(&request.path).extension().and_then(|e| e.to_str()).unwrap_or_default();
+        let native = solidcraft_engine::io::formats::open_extensions(true).iter().any(|e| e.eq_ignore_ascii_case(extension))
+            || extension.eq_ignore_ascii_case("json")
+            || solidcraft_engine::io::is_design_ext(extension);
+        if !native {
+            if let Some(c) = solidcraft_engine::converters::discover().into_iter().find(|c| c.accepts(&request.path)) {
+                app.file_load.converter_question = Some((request, c));
+                return Ok(());
+            }
+        }
+    }
     // Starting `doc.open` closed Home before the file was chosen: `home_at_start` remembers it.
     let started_from_home = std::mem::take(&mut app.file_load.home_at_start);
     if request.kind == Kind::Open && request.reply.is_none() {
@@ -919,14 +936,17 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
         request.answer(Err("the agent chat turn ended".into()));
         return Ok(());
     }
-    default_reuse_import(app, &mut request);
+    if !request.options.contains_key("converter") {
+        default_reuse_import(app, &mut request);
+    }
     if !app.file_picker_busy()
         && app.file_load.idle()
+        && !request.options.contains_key("converter")
         && let Some(reused) = reuse_open(app, &request)
     {
         return if request.reply.is_some() { Ok(()) } else { reused };
     }
-    if matches!(request.kind, Kind::Open | Kind::Insert) && !request.plugin_import {
+    if matches!(request.kind, Kind::Open | Kind::Insert) && !request.plugin_import && !request.options.contains_key("converter") {
         // After `reuse_open`: an already open tab is kept whatever the import preferences say,
         // as the folder option is.
         for (k, v) in preferred_options(app, &request.path) {
@@ -1241,7 +1261,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
         return Some(req);
     };
     let kind = match id {
-        "doc.open" | "file.import" => Kind::Open,
+        "doc.open" | "file.import" | "file.open_with_converter" => Kind::Open,
         "file.insert_step" | "file.insert_mesh" | "pointcloud.insert" => Kind::Insert,
         "file.export_view_dxf" => Kind::ExportDxf,
         "drawing.export" => Kind::ExportSheet,
@@ -1461,7 +1481,9 @@ fn start(app: &mut SolveApp) {
         request.answer(Err(e));
         return;
     }
-    if let Some(reused) = reuse_open(app, &request) {
+    if !request.options.contains_key("converter")
+        && let Some(reused) = reuse_open(app, &request)
+    {
         let outcome = match reused {
             Ok(()) => Outcome::Done,
             Err(e) => Outcome::Failed(e),
@@ -2455,6 +2477,7 @@ fn provisional_tab(app: &SolveApp, r: &Running) -> Option<u64> {
 
 /// The app's shared message card, with plugin-controlled content rendered as plain text.
 pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
+    show_converter_question(app, ctx);
     show_import_question(app, ctx);
 
     let Some(refusal) = app.file_load.refusals.front().cloned() else { return };
@@ -2474,6 +2497,35 @@ pub(crate) fn show_refusal(app: &mut SolveApp, ctx: &egui::Context) {
     app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
     if closed || action != crate::ui_kit::Action::None {
         app.file_load.refusals.pop_front();
+    }
+}
+
+fn show_converter_question(app: &mut SolveApp, ctx: &egui::Context) {
+    let Some((_, c)) = app.file_load.converter_question.as_ref() else { return };
+    let title = tr!(app, "converter.offer", name = &c.name);
+    let detail = tr!(app, "converter.consent");
+    let (closed, action) = ui_kit::Confirm::new(egui::Id::unique("sc_converter"), "status_warning", &title)
+        .actions(tr!(app, "converter.convert"), tr!(app, "ui.cancel"), None)
+        .show(ctx, true, |ui| {
+            ui.label(detail);
+            ui.label(solidcraft_engine::apps::command_text(&std::iter::once(c.program.clone()).chain(c.args.clone()).collect::<Vec<_>>()));
+        });
+    app.viewport.dialog_rect = crate::scenario::rect_of("dialog:window");
+    if closed || action == ui_kit::Action::Cancel {
+        app.file_load.converter_question = None;
+    } else if action == ui_kit::Action::Ok {
+        if let Some((mut request, c)) = app.file_load.converter_question.take() {
+            if !app.preferences.approved_converters.contains(&c) {
+                app.preferences.approved_converters.push(c.clone());
+            }
+            solidcraft_engine::converters::set_approved(&app.preferences.approved_converters);
+            request.new_tab = true;
+            request.options.clear();
+            request.options.insert("converter".into(), json!(c.name));
+            if let Err(e) = begin_request(app, request) {
+                app.set_localized_status(e, true);
+            }
+        }
     }
 }
 
@@ -5561,4 +5613,15 @@ M30
         let _ = release_tx.send(());
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn converter_requests_use_the_file_worker_contract() {
+    let mut request = Request::new("/designs/input.unknowncad", Kind::Open);
+    request.options.insert("converter".into(), json!("Local converter"));
+    let (command, params) = request.command();
+    assert_eq!(command, "file.open_with_converter");
+    assert_eq!(params, json!({"path": "/designs/input.unknowncad", "converter": "Local converter"}));
+    assert!(request.opens_own_tab() == request.new_tab);
 }

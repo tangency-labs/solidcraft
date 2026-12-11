@@ -10,6 +10,35 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         let labels = t.space_24 * 6.0 + t.space_6;
         ui_kit::settings_heading_with_tag(ui, tr!(app, "prefs.general"), tr!(app, "prefs.general_note"), Some(crate::settings_profiles::tag));
         crate::settings_profiles::section(app, ui);
+        #[cfg(not(target_arch = "wasm32"))]
+        ui_kit::settings_section(ui, "converters", tr!(app, "converter.settings"), |ui| {
+            ui.label(tr!(app, "converter.settings_help"));
+            let mut remove = None;
+            for (i, c) in app.preferences.approved_converters.iter_mut().enumerate() {
+                ui.push_id(i, |ui| {
+                    ui_kit::text_row(ui, tr!("converter.name"), &mut c.name, "");
+                    ui_kit::text_row(ui, tr!("converter.program"), &mut c.program, "");
+                    let mut extensions = c.extensions.join(",");
+                    if ui_kit::text_row(ui, tr!("converter.extensions"), &mut extensions, "").0 {
+                        c.extensions = extensions.split(',').map(|e| e.trim().to_ascii_lowercase()).filter(|e| !e.is_empty()).collect();
+                    }
+                    if ui_kit::button(ui, tr!("converter.remove"), ui_kit::Button::Normal).clicked() {
+                        remove = Some(i);
+                    }
+                });
+            }
+            if let Some(i) = remove {
+                app.preferences.approved_converters.remove(i);
+            }
+            if app.preferences.approved_converters.len() < 24 && ui_kit::button(ui, tr!("converter.add"), ui_kit::Button::Normal).clicked() {
+                app.preferences.approved_converters.push(solidcraft_engine::converters::Converter {
+                    name: String::new(),
+                    program: String::new(),
+                    args: Vec::new(),
+                    extensions: Vec::new(),
+                });
+            }
+        });
         ui_kit::settings_section(ui, "language", tr!(app, "ui.language"), |ui| {
             ui_kit::settings_form(ui, labels, |ui| {
                 let locked = app.policy.locks("language");

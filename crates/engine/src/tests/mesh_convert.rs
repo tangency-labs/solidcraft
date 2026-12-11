@@ -1723,3 +1723,109 @@ fn a_needle_flat_with_its_neighbour_converts_to_a_solid_that_takes_a_hole() {
         assert!((removed - drilled).abs() < 1e-6, "{name}: removed {removed}, a 1 x 2 mm hole is {drilled}");
     }
 }
+
+/// The converter is a local fake protocol peer, never a product-specific importer.
+#[cfg(unix)]
+#[test]
+fn converters_open_unsaved_and_bound_untrusted_processes() {
+    use crate::converters::{self, Converter, FailureKind};
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+    let _turn = crate::apps::TEST_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            converters::set_approved(&[]);
+        }
+    }
+    let _reset = Reset;
+    let temp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(temp.path()).unwrap();
+    let input = root.join("input.unknowncad");
+    std::fs::write(&input, b"input").unwrap();
+    let source = root.join("source.sc");
+    let mut original = Session::default();
+    run(&mut original, "solid.box", json!({"length": 2, "width": 3, "height": 4}));
+    run(&mut original, "file.save_as", json!({"path": source}));
+    let script = |name: &str, body: &str| {
+        let path = root.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let program = script(
+        "convert",
+        r#"source=$1
+shift
+while [ "$#" -gt 0 ]; do
+case "$1" in
+--input) input=$2;;
+--output) output=$2;;
+--report) report=$2;;
+esac
+shift 2
+done
+cp "$source" "$output"
+printf '%s' '{"warnings":["Some metadata was omitted"],"losses":["No history"]}' > "$report""#,
+    );
+    let mut c =
+        Converter { name: "Local converter".into(), program, args: vec![source.to_str().unwrap().into()], extensions: vec!["unknowncad".into()] };
+    converters::set_approved(&[]);
+    assert_eq!(converters::run(&c, &input, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::Unapproved);
+    let manifests = root.join("manifests");
+    std::fs::create_dir(&manifests).unwrap();
+    std::fs::write(manifests.join("local.json"), serde_json::to_vec(&c).unwrap()).unwrap();
+    assert_eq!(converters::discover_in(&[manifests.clone()], &[]), vec![c.clone()]);
+    assert_eq!(converters::discover_in(&[], &[c.clone()]), vec![c.clone()]);
+    assert!(!converters::is_approved(&c), "a manifest never grants consent");
+    converters::set_approved(&[c.clone()]);
+    let converted = converters::run(&c, &input, Duration::from_secs(5), || false).unwrap();
+    assert_eq!(converted.warnings, ["Some metadata was omitted", "No history"]);
+    let output = converted.path.clone();
+    drop(converted);
+    assert!(!output.exists(), "the output belongs to the conversion lifetime");
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "file.open_with_converter", json!({"path": input, "converter": c.name}));
+    assert_eq!(reply["warnings"].as_array().unwrap().len(), 2);
+    assert!(opened.path.is_none());
+    assert_eq!(opened.model.state().bodies.len(), 1);
+    // A rectangular solid has volume 2 * 3 * 4 = 24 mm³.
+    assert!((volume(&mut opened) - 24.0).abs() < 1e-8);
+    for path in [std::path::PathBuf::from("relative.unknowncad"), root.join("../input.unknowncad")] {
+        assert_eq!(converters::run(&c, &path, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::InvalidPath);
+    }
+    let link = root.join("linked.unknowncad");
+    std::os::unix::fs::symlink(&input, &link).unwrap();
+    assert_eq!(converters::run(&c, &link, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::InvalidPath);
+    use std::os::unix::ffi::OsStringExt;
+    let non_utf8 = root.join(std::ffi::OsString::from_vec(vec![0xff]));
+    assert_eq!(converters::run(&c, &non_utf8, Duration::from_secs(5), || false).err().unwrap().kind, FailureKind::InvalidPath);
+    for (name, body, expected) in [
+        ("failed", "echo refused >&2; exit 7", FailureKind::Exit),
+        ("missing", "exit 0", FailureKind::Output),
+        ("symlink", "ln -s \"$1\" \"$5\"", FailureKind::Output),
+    ] {
+        c.program = script(name, body);
+        converters::set_approved(&[c.clone()]);
+        let failure = converters::run(&c, &input, Duration::from_secs(5), || false).err().unwrap();
+        assert_eq!(failure.kind, expected);
+        if name == "failed" {
+            assert!(failure.stderr.contains("refused"));
+        }
+    }
+    let pid = root.join("pid");
+    c.program = script("hang", "echo $$ > \"$1\"; while :; do :; done");
+    c.args = vec![pid.to_str().unwrap().into()];
+    converters::set_approved(&[c.clone()]);
+    let e = converters::run(&c, &input, Duration::from_millis(100), || false).err().unwrap();
+    assert_eq!(e.kind, FailureKind::Timeout);
+    // Cancellation is driven by the peer's readiness file, without a timing-dependent sleep.
+    let _ = std::fs::remove_file(&pid);
+    let e = converters::run(&c, &input, Duration::from_secs(5), || pid.exists()).err().unwrap();
+    assert_eq!(e.kind, FailureKind::Cancelled);
+    #[cfg(target_os = "linux")]
+    {
+        let id = std::fs::read_to_string(&pid).unwrap();
+        assert!(!std::path::Path::new("/proc").join(id.trim()).exists(), "cancel waits for the child to be reaped");
+    }
+}

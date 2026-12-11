@@ -1,0 +1,1 @@
+CI-FILTERS: solidcraft-engine converter; solidcraft-engine tests::mesh_convert; solidcraft-ui-egui converter_requests; solidcraft-ui-egui file_load::tests

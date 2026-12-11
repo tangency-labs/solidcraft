@@ -18,6 +18,7 @@ pub mod capture;
 pub mod cmd;
 pub mod control_auth;
 pub mod control_pending;
+pub mod converters;
 pub mod cosmetic_threads;
 pub mod crash;
 pub mod crash_share;
@@ -145,6 +146,8 @@ pub const MAX_LINE: usize = 16 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("{0}")]
+    Converter(#[from] converters::Failure),
     #[error("{text}", text = panels::commands::error_text(.0.clone()))]
     Panel(#[from] panels::PanelError),
     #[error("unknown command `{0}`{hint}", hint = cmd::did_you_mean(.0))]

@@ -82,7 +82,8 @@ fn classify(e: &EngineError) -> Outcome {
     let msg = e.to_string();
     match e {
         EngineError::Internal(..) => Outcome::new("panic", msg),
-        EngineError::Panel(_)
+        EngineError::Converter(_)
+        | EngineError::Panel(_)
         | EngineError::BadParams { .. }
         | EngineError::Disabled(..)
         | EngineError::FileChangedOnDisk(_)

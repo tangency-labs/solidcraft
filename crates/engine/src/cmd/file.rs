@@ -429,6 +429,18 @@ pub static COMMANDS: &[CommandSpec] = &[
             "format?: 3mf|stl (default 3mf, in millimetres) → uploads the bodies to EasyPrint, Printables' slicer in the browser, and opens it in the browser. 100 MB at most. Works in the desktop app and the browser build; ",
             "the CLI has no way to upload yet",
         )),
+    CommandSpec::new("file.converters", "Installed Converters", crate::checked!("file.converters", converters))
+        .icon("export").noundo()
+        .contract(&CONVERTERS_CONTRACT)
+        .output(output_schema_for::<crate::schema::converters::ConvertersResult>)
+        .params("→ converters: installed local converters; discovery does not approve execution"),
+    CommandSpec::new("file.open_with_converter", "Open with Converter", crate::checked!("file.open_with_converter", open_with_converter))
+        .any_part()
+        .noundo()
+        .icon("open")
+        .contract(&OPEN_CONVERTER_CONTRACT)
+        .output(output_schema_for::<crate::schema::converters::OpenConverterResult>)
+        .params("path: absolute input path; converter: exact name from file.converters; requires prior desktop approval → opened, warnings"),
     CommandSpec::new("file.slicers", "Installed Slicers", crate::checked!("file.slicers", slicers))
         .icon("export")
         .noundo()
@@ -532,6 +544,8 @@ const EXPORT_STEP_CONTRACT: crate::schema::TypedContract<crate::schema::file::Ex
 const EXPORT_STL_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportStlParams> = crate::schema::TypedContract::new();
 const EXPORT_3MF_CONTRACT: crate::schema::TypedContract<crate::schema::file::Export3mfParams> = crate::schema::TypedContract::new();
 const EXPORT_OBJ_CONTRACT: crate::schema::TypedContract<crate::schema::file::ExportMeshParams> = crate::schema::TypedContract::new();
+const CONVERTERS_CONTRACT: TypedContract<crate::schema::converters::ConvertersParams> = TypedContract::new();
+const OPEN_CONVERTER_CONTRACT: TypedContract<crate::schema::converters::OpenConverterParams> = TypedContract::new();
 const SLICERS_CONTRACT: TypedContract<SlicersParams> = TypedContract::new();
 const SEND_TO_APP_CONTRACT: TypedContract<SendToAppParams> = TypedContract::new();
 const APPS_CONTRACT: TypedContract<AppsParams> = TypedContract::new();
@@ -2806,7 +2820,7 @@ pub fn runs_plugin_exporter(s: &Session, command: &str, params: &Value) -> bool 
 }
 
 /// SolidCraft opens this file with its own readers (a design, drawing, CAD, mesh or point cloud file).
-fn reads_natively(path: &str) -> bool {
+pub(crate) fn reads_natively(path: &str) -> bool {
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
     super::drawing_import_command(path).is_some()
         || solidcraft_io::is_kicad_path(path)
@@ -10786,4 +10800,40 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!((other.model.recomputed > 0, read), (true, 1), "a kept model not taken: the stale cache is read and compared");
         assert_eq!(volumes(&other), volumes(&first));
     }
+}
+
+fn converters(_: &mut Session, _: &Value) -> Result<Value> {
+    serde_json::to_value(crate::schema::converters::ConvertersResult { converters: crate::converters::discover() })
+        .map_err(|e| bad("file.converters", e.to_string()))
+}
+fn open_with_converter(s: &mut Session, p: &Value) -> Result<Value> {
+    if cfg!(target_arch = "wasm32") {
+        return Err(EngineError::Converter(crate::converters::Failure {
+            kind: crate::converters::FailureKind::Unavailable,
+            detail: "converters need the desktop app; browsers cannot start local programs".into(),
+            stderr: String::new(),
+        }));
+    }
+    let params: crate::schema::converters::OpenConverterParams =
+        serde_json::from_value(p.clone()).map_err(|e| bad("file.open_with_converter", e.to_string()))?;
+    let all = crate::converters::discover();
+    let mut matching = all.iter().filter(|c| c.name == params.converter && c.accepts(&params.path));
+    let c = matching.next().ok_or_else(|| bad("file.open_with_converter", "no converter declares this extension"))?;
+    if matching.next().is_some() {
+        return Err(bad("file.open_with_converter", "converter name is ambiguous"));
+    }
+    let output =
+        crate::converters::run(c, std::path::Path::new(&params.path), std::time::Duration::from_secs(120), solidcraft_doc::progress::cancelled)?;
+    // The ordinary design reader validates before replacing the document. Keep session settings
+    // and command history, and discard the temporary saved-file identity after reading.
+    let root = output.path.parent().ok_or_else(|| bad("file.open_with_converter", "no output directory"))?;
+    let scope = solidcraft_io::vfs::PathScope::new([root.to_path_buf()]);
+    solidcraft_io::vfs::scoped(Some(scope), || open(s, &json!({"path": output.path.to_str(), "linked_bodies": false})))?;
+    s.path = None;
+    s.disk = None;
+    s.source_path = None;
+    s.opened_from_import();
+    s.log.extend(output.warnings.iter().cloned());
+    serde_json::to_value(crate::schema::converters::OpenConverterResult { opened: true, warnings: output.warnings.clone() })
+        .map_err(|e| bad("file.open_with_converter", e.to_string()))
 }

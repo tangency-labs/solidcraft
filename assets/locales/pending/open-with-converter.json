@@ -1,0 +1,16 @@
+{
+  "en": {
+    "cmd.file.converters": "Installed Converters",
+    "cmd.file.open_with_converter": "Open with Converter",
+    "converter.add": "Add and approve a converter",
+    "converter.consent": "This starts a local program with access to your files. Convert approves this exact program and its arguments for future requests. Only approve programs you trust.",
+    "converter.convert": "Convert",
+    "converter.extensions": "Input extensions (separated by commas)",
+    "converter.name": "Display name",
+    "converter.offer": "Convert with {name}",
+    "converter.program": "Absolute program path",
+    "converter.remove": "Remove approval",
+    "converter.settings": "Installed converters",
+    "converter.settings_help": "Choose a local converter you trust. Adding its program approves it to read files and create converted designs. Remove its entry to revoke approval."
+  }
+}
