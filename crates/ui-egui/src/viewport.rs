@@ -5742,9 +5742,13 @@ pub fn origin_axes(app: &SolveApp) -> Vec<(&'static str, Vec3)> {
     if !app.origin_visible() {
         return Vec::new();
     }
+    // While the Origin is hidden, a dialog picking an axis brings every axis back, as one picking
+    // a plane brings the planes (#28555); otherwise only those not hidden one by one. Project and
+    // Measure leave a hidden Origin's items as they were (#10778, #25368).
+    let reveal = !app.origin_shown() && app.picking_axis() && !app.keeps_hidden_origin_planes();
     [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)]
         .into_iter()
-        .filter(|(n, _)| !app.session.visibility.hidden_origin.iter().any(|h| h == n))
+        .filter(|(n, _)| reveal || !app.session.visibility.hidden_origin.iter().any(|h| h == n))
         .collect()
 }
 
@@ -6453,6 +6457,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         }
     }
     origin_point_shown(app).hash(&mut h);
+    // The origin axes a click can pick: a hidden Origin brings them back while an axis is wanted.
+    origin_axes(app).iter().for_each(|(name, _)| name.hash(&mut h));
     crate::dialogs_frame::hash_picks(app, &mut h);
     // Where each woken point shows (a Move preview moves them), on which body and of what kind:
     // a hit of the same place on another body is another hit.
@@ -7424,10 +7430,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // and handles and bodies keep their picks. Where a face hides it (it runs behind the bodies
     // it passes, unless reference geometry is drawn through them) a click there is the face's.
     let mut far_axes = Near::new(all).keeping(scope);
-    let axis_wanted = crate::sketch_view::active_sketch(app).is_some()
-        || app.dialog.as_ref().and_then(|dl| dl.active_input()).is_some_and(|i| i.accept & crate::selection::AXES != 0);
+    let axis_wanted = crate::sketch_view::active_sketch(app).is_some() || app.picking_axis();
     if app.preferences.origin_axes_across_view && axis_wanted {
-        let axes_through = through || wireframe || app.picking_plane() || app.preferences.reference_geometry_through_bodies;
+        let axes_through = through || wireframe || app.picking_plane() || app.picking_axis() || app.preferences.reference_geometry_through_bodies;
         for (name, dir) in origin_axes(app) {
             let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) else { continue };
             if !axes_through && hidden_from.is_some_and(|t| (axis_point_nearest_ray(dir, o, d) - o).dot(d) > t + slack) {
@@ -7549,10 +7554,20 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // The sort is stable, so planes moved ahead of the face keep their order.
     surf.extend(planes.into_iter().map(|(t, h)| (through.unwrap_or(t + slack), h)));
     surf.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // While a dialog waits for an axis the axes are drawn over the bodies (#28555), so one drawn
+    // across a face is picked ahead of it, as planes drawn over the bodies are (#5431); elsewhere
+    // the rest of an axis is the last thing a click picks.
+    let far: Vec<Hit> = far_axes.hits().collect();
+    let far_first = app.picking_axis();
+    if far_first {
+        hits.extend(far.iter().filter(|h| !hits.contains(h)).cloned().collect::<Vec<_>>());
+    }
     hits.extend(surf.into_iter().map(|x| x.1));
-    for far in far_axes.hits() {
-        if !hits.contains(&far) {
-            hits.push(far);
+    if !far_first {
+        for h in far {
+            if !hits.contains(&h) {
+                hits.push(h);
+            }
         }
     }
     Some(hits)
@@ -9412,6 +9427,8 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     crate::dialogs_move::drawn_as_layer(app).hash(&mut h);
     app.origin_visible().hash(&mut h);
     app.picking_plane().hash(&mut h);
+    app.picking_axis().hash(&mut h);
+    app.origin_shown().hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.session.visibility.hidden_origin.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
@@ -10104,7 +10121,10 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Some((_, HoveredOrigin::Point(_))) | None => {}
         }
         // Origin axes: solid near the origin, then either one thinner line on both sides to the
-        // edges of the view (#11123), or dashed a little beyond (the preference off).
+        // edges of the view (#11123), or dashed a little beyond (the preference off). Drawn
+        // through the model while a dialog waits for an axis, as the planes are for a plane: an
+        // axis inside a body stays visible to pick (#28555).
+        let axes_through = through || app.picking_axis();
         let axes: Vec<_> = origin_axes(app).into_iter().chain(hidden_axis).collect();
         let across = (app.preferences.origin_axes_across_view && !axes.is_empty()).then(projection);
         for (name, dir) in axes {
@@ -10117,12 +10137,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 || matches!(hover, Some(Hit::Axis { name: n, .. }) if n == name)
                 || browser_lit == Some(name);
             let w = if on { 4.0 } else { 2.0 };
-            reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, through);
+            reference_line(&mut sc, [0.0; 3], (dir * size).to_f32(), c4(col), w, axes_through);
             if let Some(proj) = &across {
                 if let Some((t0, t1)) = line_in_view(&proj.vp, Vec3::ZERO, dir) {
                     for (start, end) in [(t0, t1.min(0.0)), (t0.max(size), t1)] {
                         if start < end {
-                            reference_line(&mut sc, (dir * start).to_f32(), (dir * end).to_f32(), c4(col), w * 0.75, through);
+                            reference_line(&mut sc, (dir * start).to_f32(), (dir * end).to_f32(), c4(col), w * 0.75, axes_through);
                         }
                     }
                 }
@@ -10131,7 +10151,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             let dash = size * 0.08;
             let mut a = size + dash;
             while a < size * AXIS_LEN {
-                reference_line(&mut sc, (dir * a).to_f32(), (dir * (a + dash)).to_f32(), c4(col), w * 0.75, through);
+                reference_line(&mut sc, (dir * a).to_f32(), (dir * (a + dash)).to_f32(), c4(col), w * 0.75, axes_through);
                 a += dash * 2.0;
             }
         }
@@ -28292,6 +28312,53 @@ mod grid_plane_tests {
         assert!(!build_highlight(&app).xray.is_empty(), "drawn through the model");
         app.dialog = None;
         assert!(origin_planes(&app).is_empty());
+    }
+
+    /// #28555: a dialog waiting for an axis (here Circular Pattern's) shows the origin axes in the
+    /// view while the Origin is hidden, as #2581 shows the planes for a plane: every axis, one
+    /// hidden on its own too, drawn through the box around the origin, and a click on one picks
+    /// it. The origin planes stay hidden, and while the dialog waits for its objects, or once it
+    /// is closed, nothing comes back.
+    #[test]
+    fn a_dialog_picking_an_axis_shows_the_origin_axes() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":200,"width":200,"height":40,"corner":[-100,-100,-20]})).unwrap();
+        app.ui.perspective = false;
+        app.cam = top_view(Vec3::ZERO, 200.0, 0.0);
+        app.set_origin_shown(false);
+        app.session.visibility.hidden_origin.push("Z".into());
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let proj = projection(&app, rect);
+        let at = proj.to_screen(Vec3::X * (origin_axis_size_at(&app, Vec3::ZERO) * 0.5)).unwrap();
+        let x_axis = |app: &SolveApp| pick(app, &proj, at).iter().any(|h| matches!(h, Hit::Axis { name, .. } if name == "X"));
+        app.start("solid.pattern.circular");
+        let d = app.dialog.as_ref().expect("the Circular Pattern dialog");
+        assert_eq!(d.active, 0, "it starts on its objects");
+        assert!(!app.picking_axis() && origin_axes(&app).is_empty(), "no axes while picking objects");
+        assert!(!x_axis(&app), "nor a pick of one");
+        app.dialog.as_mut().unwrap().active = 1;
+        assert!(app.picking_axis());
+        let names: Vec<_> = origin_axes(&app).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, ["X", "Y", "Z"], "every origin axis is offered for the pattern's axis");
+        assert!(origin_planes(&app).is_empty(), "the origin planes stay hidden");
+        let scene = build_highlight(&app);
+        assert!(!scene.overlay.is_empty() && scene.guide_lines.is_empty(), "drawn through the model");
+        assert!(x_axis(&app), "a click on the X axis picks it");
+        let picked = candidate(&app, &pick(&app, &proj, at)).map(|(_, sel)| sel);
+        assert_eq!(picked, Some(Sel::Axis { name: "X".into(), feature: None }), "the axis wins over the face behind it");
+        // Drawn across the view, the rest of the X axis, under the box's top face, is picked
+        // ahead of that face too: it is drawn over it.
+        app.preferences.origin_axes_across_view = true;
+        let far_x = origin_axis_size_at(&app, Vec3::ZERO) * AXIS_LEN * 1.5;
+        assert!(far_x < 100.0, "the far point is over the box: {far_x}");
+        let far = proj.to_screen(Vec3::X * far_x).unwrap();
+        assert!(
+            matches!(pick(&app, &proj, far).first(), Some(Hit::Axis { name, .. }) if name == "X"),
+            "the far stretch of the X axis is picked ahead of the face it is drawn over"
+        );
+        app.preferences.origin_axes_across_view = false;
+        app.dialog = None;
+        assert!(origin_axes(&app).is_empty() && !x_axis(&app), "closed, the Origin is hidden again");
     }
 
     /// #10778: Project's pick takes origin planes, but it must not bring hidden origin planes
