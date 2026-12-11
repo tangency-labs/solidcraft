@@ -10840,3 +10840,176 @@ fn nurbs_arc_seam_self_loop_inside_absorbed_ball_booleans_validly() {
         assert!(near(vs_ba, vb - vi), "dy={dy:e}: sub B-A conservation");
     }
 }
+
+/// tangency-labs/solidcraft#29959: a cylinder of radius `R/2` centred at `(R/2 + g, 0, 0)`
+/// cutting or intersecting a sphere of radius `R` at the origin (Viviani's curve at `g = 0`)
+/// must build as a valid manifold solid across the near-tangent tolerance band on both sides
+/// of `g = 0`, at both `R = 10` and `R = 10_000` (and across cylinder seam orientations and
+/// rigid rotations).
+///
+/// Exact Viviani volumes and first-order slope at `g = 0` (by Reynolds transport theorem on
+/// the circle `x = (R/2)(1 + cos θ), y = (R/2) sin θ`, where `√(R² - x² - y²) = R|sin(θ/2)|`):
+/// - `V(ball) = (4/3) π R³`
+/// - `V(ball ∩ cyl) = R³ (2π/3 − 8/9) − (4/3) R² g + O(R g²)` (`1205.506213504` at `R = 10, g = 0`)
+/// - `V(ball \ cyl) = R³ (2π/3 + 8/9) + (4/3) R² g + O(R g²)` (`2983.283991282` at `R = 10, g = 0`)
+#[test]
+fn near_tangent_cylinder_through_sphere_builds_across_tolerance_band() {
+    all_fixes();
+
+    // 1. R = 10 full sweep (both default seam 0 and SolidCraft's odd seam angle 0.6131 rad),
+    // verifying exact g = 0 Viviani volumes, first-order linear expansion in g, and
+    // V(sub) + V(int) = V(ball).
+    let r = 10.0_f64;
+    let v_ball = (4.0 / 3.0) * PI * r * r * r;
+    let v_sub_0 = r * r * r * (2.0 * PI / 3.0 + 8.0 / 9.0);
+    let v_int_0 = r * r * r * (2.0 * PI / 3.0 - 8.0 / 9.0);
+    let dv_dg = (4.0 / 3.0) * r * r;
+    let offsets = [
+        -1e-3, -1e-4, -2e-5, -1e-5, 0.0, 1e-6, 1e-5, 2e-5, 5e-5, 1e-4, 1e-3,
+    ];
+    for seam_rad in [0.0_f64, 0.6131_f64] {
+        for &g in &offsets {
+            let make_pair = || {
+                let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+                let cyl =
+                    solidcore_ops::make_cylinder([0.5 * r + g, 0.0, -1.5 * r], 0.5 * r, 3.0 * r)
+                        .unwrap();
+                if seam_rad != 0.0 {
+                    let xfm = solidcore_ops::affine::rotation(
+                        [0.5 * r + g, 0.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        seam_rad,
+                    )
+                    .unwrap();
+                    cyl.transform(&xfm).unwrap();
+                }
+                (ball, cyl)
+            };
+
+            let (b_sub, c_sub) = make_pair();
+            let sub = boolean(b_sub, c_sub, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("R=10 seam={seam_rad} g={g:+.1e} sub err: {e:?}"))
+                .expect("non-empty subtract");
+            let chk_sub = sub.check(CheckLevel::All).unwrap();
+            assert_eq!(
+                chk_sub.failures, 0,
+                "R=10 seam={seam_rad} g={g:+.1e} sub failed check:\n{}",
+                chk_sub.text
+            );
+            assert!(
+                sub.is_manifold_solid().unwrap(),
+                "R=10 seam={seam_rad} g={g:+.1e} sub not manifold"
+            );
+            let v_sub = sub.volume(1e-6).unwrap();
+
+            let (b_int, c_int) = make_pair();
+            let inter = boolean(b_int, c_int, BooleanOp::Intersect)
+                .unwrap_or_else(|e| panic!("R=10 seam={seam_rad} g={g:+.1e} int err: {e:?}"))
+                .expect("non-empty intersect");
+            let chk_int = inter.check(CheckLevel::All).unwrap();
+            assert_eq!(
+                chk_int.failures, 0,
+                "R=10 seam={seam_rad} g={g:+.1e} int failed check:\n{}",
+                chk_int.text
+            );
+            assert!(
+                inter.is_manifold_solid().unwrap(),
+                "R=10 seam={seam_rad} g={g:+.1e} int not manifold"
+            );
+            let v_int = inter.volume(1e-6).unwrap();
+
+            assert!(
+                (v_sub + v_int - v_ball).abs() < 1e-2,
+                "R=10 seam={seam_rad} g={g:+.1e}: V(sub)+V(int)={} != V(ball)={v_ball}",
+                v_sub + v_int
+            );
+            let exp_sub = v_sub_0 + dv_dg * g;
+            let exp_int = v_int_0 - dv_dg * g;
+            let tol = if g == 0.0 { 1e-4 } else { 5e-3 };
+            assert!(
+                (v_sub - exp_sub).abs() < tol,
+                "R=10 seam={seam_rad} g={g:+.1e} sub vol {v_sub} != {exp_sub} (tol {tol})"
+            );
+            assert!(
+                (v_int - exp_int).abs() < tol,
+                "R=10 seam={seam_rad} g={g:+.1e} int vol {v_int} != {exp_int} (tol {tol})"
+            );
+        }
+    }
+
+    // 2. Rigid rotation control at R = 10 across the near-tangent band.
+    let rot = solidcore_ops::affine::rotation([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], 37.0 * PI / 180.0)
+        .unwrap();
+    for g in [-1e-5, 1e-6, 1e-5, 2e-5] {
+        for op in [BooleanOp::Subtract, BooleanOp::Intersect] {
+            let ball = make_sphere([0.0, 0.0, 0.0], r).unwrap();
+            let cyl = solidcore_ops::make_cylinder([0.5 * r + g, 0.0, -1.5 * r], 0.5 * r, 3.0 * r)
+                .unwrap();
+            ball.transform(&rot).unwrap();
+            cyl.transform(&rot).unwrap();
+            let res = boolean(ball, cyl, op).unwrap().unwrap();
+            let chk = res.check(CheckLevel::All).unwrap();
+            assert_eq!(
+                chk.failures, 0,
+                "R=10 rot37 g={g:+.1e} {op:?} failed:\n{}",
+                chk.text
+            );
+            assert!(res.is_manifold_solid().unwrap());
+        }
+    }
+
+    // 3. Large scale R = 10_000 (SolidCraft's odd cylinder seam 0.6131 rad) across the
+    // near-tangent band [-2e-5, +2e-5].
+    let r_big = 10_000.0_f64;
+    let v_big_ball = (4.0 / 3.0) * PI * r_big * r_big * r_big;
+    for g in [-2e-5, -1e-5, 0.0, 1e-6, 1e-5, 2e-5] {
+        let make_big = || {
+            let ball = make_sphere([0.0, 0.0, 0.0], r_big).unwrap();
+            let cyl = solidcore_ops::make_cylinder(
+                [0.5 * r_big + g, 0.0, -1.5 * r_big],
+                0.5 * r_big,
+                3.0 * r_big,
+            )
+            .unwrap();
+            let xfm = solidcore_ops::affine::rotation(
+                [0.5 * r_big + g, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                0.6131_f64,
+            )
+            .unwrap();
+            cyl.transform(&xfm).unwrap();
+            (ball, cyl)
+        };
+        let (b_sub, c_sub) = make_big();
+        let sub = boolean(b_sub, c_sub, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("R=10000 g={g:+.1e} sub err: {e:?}"))
+            .expect("non-empty subtract");
+        let chk_sub = sub.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_sub.failures, 0,
+            "R=10000 g={g:+.1e} sub failed check:\n{}",
+            chk_sub.text
+        );
+        assert!(sub.is_manifold_solid().unwrap());
+        let v_sub = sub.volume(1e-6).unwrap();
+
+        let (b_int, c_int) = make_big();
+        let inter = boolean(b_int, c_int, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("R=10000 g={g:+.1e} int err: {e:?}"))
+            .expect("non-empty intersect");
+        let chk_int = inter.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_int.failures, 0,
+            "R=10000 g={g:+.1e} int failed check:\n{}",
+            chk_int.text
+        );
+        assert!(inter.is_manifold_solid().unwrap());
+        let v_int = inter.volume(1e-6).unwrap();
+
+        assert!(
+            ((v_sub + v_int - v_big_ball) / v_big_ball).abs() < 1e-4,
+            "R=10000 g={g:+.1e}: V(sub)+V(int)={} vs V(ball)={v_big_ball}",
+            v_sub + v_int
+        );
+    }
+}
