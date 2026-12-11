@@ -1628,3 +1628,154 @@ fn gizmo_orbit_keeps_tracking_after_the_cursor_hits_the_window_edge() {
     assert!(h.app.viewport.axis_drag.is_none());
     assert!(h.app.viewport.axis_warp.is_none());
 }
+
+/// #28233: `Layout::with_content_at` and `Layout::host_at` place the navigator in each corner
+/// without overlapping the navigation bar, confirm pair, or panels, and stay inside the viewport
+/// even on tiny screens.
+#[test]
+fn navigator_position_places_in_each_corner_without_overlap() {
+    use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+    use crate::prefs::{NavigatorPosition, NavigatorStyle};
+
+    let vp = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 720.0));
+    let nav_bottom = bar_rect(vp);
+    let nav_top = Rect::from_min_size(pos2(vp.center().x - nav_bottom.width() * 0.5, vp.top() + 8.0), nav_bottom.size());
+    let confirm = vec2(92.0, 48.0);
+    let left_panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(240.0, 720.0));
+    let bottom_panel = Rect::from_min_size(pos2(240.0, 660.0), vec2(1040.0, 60.0));
+    let usable = resolve_usable_region(logical_rect(vp), &[logical_rect(left_panel), logical_rect(bottom_panel)]).unwrap();
+
+    for style in NavigatorStyle::ALL {
+        let mut content_centers = Vec::new();
+        let mut host_centers = Vec::new();
+        for pos in NavigatorPosition::ALL {
+            for nav in [nav_bottom, nav_top] {
+                let c_layout = Layout::with_content_at(vp, vp, &[], 1.0, style, pos, confirm, nav);
+                assert!(c_layout.axis_view.is_positive(), "{style:?} {pos:?}");
+                assert!(vp.contains_rect(c_layout.axis_view), "{style:?} {pos:?}");
+                assert!(!c_layout.axis_view.intersect(nav).is_positive(), "{style:?} {pos:?}");
+                assert!(!c_layout.axis_view.intersect(c_layout.confirm).is_positive(), "{style:?} {pos:?}");
+                if pos.is_left() {
+                    assert!(c_layout.axis_view.center().x < vp.center().x, "{style:?} {pos:?}");
+                } else {
+                    assert!(c_layout.axis_view.center().x > vp.center().x, "{style:?} {pos:?}");
+                }
+                if pos.is_top() {
+                    assert!(c_layout.axis_view.center().y < vp.center().y, "{style:?} {pos:?}");
+                } else {
+                    assert!(c_layout.axis_view.center().y > vp.center().y, "{style:?} {pos:?}");
+                }
+
+                let h_layout = Layout::host_at(vp, &usable, style, pos, confirm, nav);
+                assert!(h_layout.axis_view.is_positive(), "host {style:?} {pos:?}");
+                assert!(vp.contains_rect(h_layout.axis_view), "host {style:?} {pos:?}");
+                assert!(!h_layout.axis_view.intersect(left_panel).is_positive(), "host clears left panel {pos:?}");
+                assert!(!h_layout.axis_view.intersect(bottom_panel).is_positive(), "host clears bottom panel {pos:?}");
+                assert!(!h_layout.axis_view.intersect(h_layout.navigation).is_positive(), "host clears nav {pos:?}");
+                assert!(!h_layout.axis_view.intersect(h_layout.confirm).is_positive(), "host clears confirm {pos:?}");
+                assert!(usable.contains_rect(logical_rect(h_layout.axis_view)), "host usable contains axis {pos:?}");
+                assert!(egui_rect(usable.domain).contains_rect(h_layout.axis_view));
+            }
+            content_centers.push(Layout::with_content_at(vp, vp, &[], 1.0, style, pos, egui::Vec2::ZERO, nav_bottom).axis_view.center());
+            host_centers.push(Layout::host_at(vp, &usable, style, pos, egui::Vec2::ZERO, nav_bottom).axis_view.center());
+        }
+        // All four corners produce distinct positions.
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                assert_ne!(content_centers[i], content_centers[j], "{style:?}: corners {i} and {j} must differ");
+                assert_ne!(host_centers[i], host_centers[j], "host {style:?}: corners {i} and {j} must differ");
+            }
+        }
+    }
+
+    // Tiny viewports never overlap navigation or confirm in any corner.
+    for pos in NavigatorPosition::ALL {
+        for (width, height) in [(160.0, 140.0), (240.0, 180.0), (320.0, 200.0)] {
+            let tiny = Rect::from_min_size(pos2(10.0, 20.0), vec2(width, height));
+            let nav = bar_rect(tiny);
+            let placed = Layout::with_content_at(tiny, tiny, &[], 1.0, NavigatorStyle::Axes, pos, confirm, nav);
+            if placed.axis_view.is_positive() {
+                assert!(tiny.contains_rect(placed.axis_view), "{pos:?} {width}x{height}");
+                assert!(!placed.axis_view.intersect(nav).is_positive(), "{pos:?} {width}x{height}");
+                assert!(!placed.axis_view.intersect(placed.confirm).is_positive(), "{pos:?} {width}x{height}");
+            }
+        }
+    }
+}
+
+/// #28233: Switching `navigator_position` moves both the signed-axes and custom View Navigator to
+/// each corner in the running app without overlapping panels, navigation bar, view angles readout,
+/// or viewport status pills, and clicking an axis tip still turns the view.
+#[test]
+fn navigator_position_moves_both_axes_and_custom_navigator_and_keeps_overlays_clear() {
+    use crate::prefs::{NavigatorPosition, NavigatorStyle};
+
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1280, "height": 720}));
+        h.call("ui.set", json!({"layout": mode}));
+        h.call("ui.prefs", json!({"look_at_anim": false, "show_view_angles": true}));
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+        h.settle();
+        let body_name = h.app.session.world_state().unwrap().bodies[0].name.clone();
+        // Prepare a custom navigator body so Custom style renders the custom body gizmo too.
+        h.app.run("view.navigator", json!({"body": body_name, "arrows": true, "home": true})).unwrap();
+        h.settle();
+
+        for style in [NavigatorStyle::Axes, NavigatorStyle::Custom] {
+            let style_id = match style {
+                NavigatorStyle::Axes => "axes",
+                NavigatorStyle::Custom => "custom",
+            };
+            h.call("ui.prefs", json!({"navigator_style": style_id}));
+            h.settle();
+
+            let mut centers = Vec::new();
+            for (pos, id) in [
+                (NavigatorPosition::TopLeft, "top_left"),
+                (NavigatorPosition::TopRight, "top_right"),
+                (NavigatorPosition::BottomLeft, "bottom_left"),
+                (NavigatorPosition::BottomRight, "bottom_right"),
+            ] {
+                h.call("ui.prefs", json!({"navigator_position": id}));
+                h.settle();
+
+                let vp = h.app.viewport.rect.expect("viewport rect");
+                let layout = h.app.viewport.layout.as_ref().expect("viewport layout");
+                let outer = crate::scenario::rect_of("axis_view:outer").expect("navigator outer rect");
+                assert!(vp.contains_rect(outer), "{mode:?} {style:?} {pos:?}: {outer:?} inside {vp:?}");
+                assert!(!outer.intersect(layout.navigation).is_positive(), "{mode:?} {style:?} {pos:?}: clears nav bar");
+                let usable = crate::shell::host_usable(&h.app).unwrap();
+                assert!(usable.contains_rect(crate::panel_runtime::logical_rect(outer)), "{mode:?} {style:?} {pos:?}: clears panels");
+
+                let readout = crate::scenario::rect_of("view_angles:readout").expect("view angles readout visible in every corner");
+                assert!(vp.contains_rect(readout), "{mode:?} {style:?} {pos:?}: readout inside viewport");
+                assert!(!readout.intersect(outer).is_positive(), "{mode:?} {style:?} {pos:?}: readout clears navigator");
+                if pos.is_top() {
+                    assert!(readout.top() >= outer.bottom(), "{mode:?} {style:?} {pos:?}: readout below top navigator");
+                } else {
+                    assert!(readout.bottom() <= outer.top(), "{mode:?} {style:?} {pos:?}: readout above bottom navigator");
+                }
+
+                if style == NavigatorStyle::Axes {
+                    // Clicking an axis tip in the moved corner still turns the view.
+                    h.call("ui.view", json!({"view": "home"}));
+                    h.settle();
+                    let before = h.app.cam.back();
+                    let tip = crate::scenario::handle_at("axis_view:z").expect("Z tip in moved corner");
+                    h.step(&json!({"click": [tip.x, tip.y]})).unwrap();
+                    h.settle();
+                    assert!(h.app.cam.back().dist(before) > 0.1, "{mode:?} {pos:?}: clicking Z tip turns view");
+                }
+
+                centers.push(outer.center());
+            }
+            // TopLeft is left of TopRight, BottomLeft is left of BottomRight,
+            // Top* are above Bottom*.
+            assert!(centers[0].x < centers[1].x, "{mode:?} {style:?}: top_left left of top_right");
+            assert!(centers[2].x < centers[3].x, "{mode:?} {style:?}: bottom_left left of bottom_right");
+            assert!(centers[0].y < centers[2].y, "{mode:?} {style:?}: top_left above bottom_left");
+            assert!(centers[1].y < centers[3].y, "{mode:?} {style:?}: top_right above bottom_right");
+        }
+    }
+}

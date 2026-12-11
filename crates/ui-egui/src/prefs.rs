@@ -864,6 +864,39 @@ impl NavigatorStyle {
     }
 }
 
+/// Which corner of the 3D viewport displays the view navigator (#28233).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigatorPosition {
+    TopLeft,
+    /// The default corner, as before. Also what a value this version doesn't know reads as (`lenient`).
+    #[default]
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl NavigatorPosition {
+    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+
+    pub fn is_left(self) -> bool {
+        matches!(self, Self::TopLeft | Self::BottomLeft)
+    }
+
+    pub fn is_top(self) -> bool {
+        matches!(self, Self::TopLeft | Self::TopRight)
+    }
+
+    pub fn label_id(self) -> &'static str {
+        match self {
+            Self::TopLeft => "navbar.custom.anchor.top_left",
+            Self::TopRight => "navbar.custom.anchor.top_right",
+            Self::BottomLeft => "navbar.custom.anchor.bottom_left",
+            Self::BottomRight => "navbar.custom.anchor.bottom_right",
+        }
+    }
+}
+
 /// How the custom view gizmo colours its body.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -5747,6 +5780,40 @@ mod tests {
             assert_eq!(super::lenient(&saved).length_decimals, 4, "{removed}");
             assert!(serde_json::to_value(&p).unwrap().get(removed).is_none(), "{removed} is not written back");
         }
+    }
+
+    #[test]
+    fn navigator_position_defaults_persists_validates_and_resets() {
+        assert_eq!(Prefs::default().navigator_position, NavigatorPosition::TopRight);
+        assert_eq!(serde_json::from_value::<Prefs>(json!({})).unwrap().navigator_position, NavigatorPosition::TopRight);
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        for (id, value) in [
+            ("top_left", NavigatorPosition::TopLeft),
+            ("bottom_left", NavigatorPosition::BottomLeft),
+            ("bottom_right", NavigatorPosition::BottomRight),
+            ("top_right", NavigatorPosition::TopRight),
+        ] {
+            let reply = control(&mut app, &json!({"navigator_position": id})).unwrap();
+            assert_eq!(reply["navigator_position"], id);
+            assert_eq!(app.preferences.navigator_position, value);
+            let saved = serde_json::to_value(&app.preferences).unwrap();
+            assert_eq!(saved["navigator_position"], id);
+            assert_eq!(lenient(&saved).navigator_position, value);
+            let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            restored.load_prefs(&app.prefs());
+            assert_eq!(restored.preferences.navigator_position, value);
+        }
+        for invalid in [json!("center"), json!("upper_left"), json!(1), json!(true)] {
+            assert!(control(&mut app, &json!({"navigator_position": invalid})).is_err());
+            assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+            assert_eq!(lenient(&json!({"navigator_position": invalid})).navigator_position, NavigatorPosition::TopRight);
+        }
+        app.load_prefs(&json!({"preferences": {"navigator_position": "future_corner"}}).to_string());
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
+        app.preferences.navigator_position = NavigatorPosition::BottomLeft;
+        defaults(&mut app, PAGE_NAVIGATION);
+        assert_eq!(app.preferences.navigator_position, NavigatorPosition::TopRight);
     }
 
     #[test]

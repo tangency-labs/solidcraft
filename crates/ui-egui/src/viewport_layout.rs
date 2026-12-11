@@ -105,6 +105,7 @@ fn free_rect_search(view: Rect, obstacles: &[Rect]) -> Rect {
 impl Layout {
     /// Place independent controls within the whole contour. No placement step
     /// changes camera state or reduces the rendering/picking domain.
+    #[cfg(test)]
     pub fn host(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
@@ -112,9 +113,21 @@ impl Layout {
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
-        Self::host_with_axis(viewport, usable, style, corner, navigation, true)
+        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, true)
     }
 
+    pub(crate) fn host_at(
+        viewport: Rect,
+        usable: &crate::panel_runtime::HostUsableRegion,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        corner: egui::Vec2,
+        navigation: Rect,
+    ) -> Self {
+        Self::host_with_axis_at(viewport, usable, style, position, corner, navigation, true)
+    }
+
+    #[cfg(test)]
     pub(crate) fn host_with_axis(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
@@ -123,9 +136,22 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, corner, navigation, show_axis, None)
+        Self::host_with_axis_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation, show_axis)
     }
 
+    pub(crate) fn host_with_axis_at(
+        viewport: Rect,
+        usable: &crate::panel_runtime::HostUsableRegion,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        corner: egui::Vec2,
+        navigation: Rect,
+        show_axis: bool,
+    ) -> Self {
+        Self::host_impl(viewport, usable, style, position, corner, navigation, show_axis, None)
+    }
+
+    #[cfg(test)]
     pub(crate) fn host_with_retained_confirm(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
@@ -134,19 +160,34 @@ impl Layout {
         navigation: Rect,
         show_axis: bool,
     ) -> Self {
-        Self::host_impl(viewport, usable, style, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
+        Self::host_with_retained_confirm_at(viewport, usable, style, crate::prefs::NavigatorPosition::TopRight, confirm, navigation, show_axis)
     }
 
+    pub(crate) fn host_with_retained_confirm_at(
+        viewport: Rect,
+        usable: &crate::panel_runtime::HostUsableRegion,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        confirm: Rect,
+        navigation: Rect,
+        show_axis: bool,
+    ) -> Self {
+        Self::host_impl(viewport, usable, style, position, egui::Vec2::ZERO, navigation, show_axis, Some(confirm))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn host_impl(
         viewport: Rect,
         usable: &crate::panel_runtime::HostUsableRegion,
         style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
         corner: egui::Vec2,
         navigation: Rect,
         show_axis: bool,
         retained_confirm: Option<Rect>,
     ) -> Self {
         use crate::panel_runtime::{egui_rect, logical_rect, resolve_usable_region};
+        use crate::prefs::NavigatorPosition;
         use solidcraft_engine::panels::{Point, Size};
         let clearance = solidcraft_theme::Tokens::get().space_4;
         let mut obstacles = usable.obstacles.clone();
@@ -177,16 +218,18 @@ impl Layout {
         }
         let before_axis = resolve_usable_region(usable.domain, &obstacles).ok();
         let extent = super::viewport::axis_view_size(style);
+        let preferred_center = match position {
+            NavigatorPosition::TopLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.top() + extent / 2.0 + clearance },
+            NavigatorPosition::TopRight => Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.top() + extent / 2.0 + clearance },
+            NavigatorPosition::BottomLeft => Point { x: viewport.left() + extent / 2.0 + clearance, y: viewport.bottom() - extent / 2.0 - clearance },
+            NavigatorPosition::BottomRight => {
+                Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.bottom() - extent / 2.0 - clearance }
+            }
+        };
         let axis_view = before_axis
             .as_ref()
             .filter(|_| show_axis)
-            .and_then(|region| {
-                region.place_footprint(
-                    Size { width: extent, height: extent },
-                    Point { x: viewport.right() - extent / 2.0 - clearance, y: viewport.top() + extent / 2.0 + clearance },
-                    clearance,
-                )
-            })
+            .and_then(|region| region.place_footprint(Size { width: extent, height: extent }, preferred_center, clearance))
             .map(egui_rect)
             .unwrap_or(Rect::NOTHING);
         if axis_view.is_positive() {
@@ -265,6 +308,7 @@ impl Layout {
     /// `corner` is the size of the OK and Cancel pair (#6709; zero while it is not shown): it is
     /// held in the top right corner of the content, and the axis view moves down below it.
     /// `navigation` is the measured rectangle of the navigation bar (nothing while it is hidden).
+    #[cfg(test)]
     pub fn with_content(
         viewport: Rect,
         content: Rect,
@@ -274,6 +318,21 @@ impl Layout {
         corner: egui::Vec2,
         navigation: Rect,
     ) -> Self {
+        Self::with_content_at(viewport, content, docks, scale, style, crate::prefs::NavigatorPosition::TopRight, corner, navigation)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_content_at(
+        viewport: Rect,
+        content: Rect,
+        docks: &[Rect],
+        scale: f32,
+        style: crate::prefs::NavigatorStyle,
+        position: crate::prefs::NavigatorPosition,
+        corner: egui::Vec2,
+        navigation: Rect,
+    ) -> Self {
+        use crate::prefs::NavigatorPosition;
         let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let mut obstacles: Vec<_> = docks.iter().copied().filter(|r| r.is_finite()).map(|r| r.expand(4.0)).collect();
         // Navigation is anchored to the viewport, never to transient dialog space.
@@ -298,26 +357,66 @@ impl Layout {
             }
         };
         let confirm = below_bar(confirm);
-        // The axis view starts below the pair while it is shown.
-        let top = if confirm.is_positive() { confirm.bottom() + CORNER_GAP } else { available.top() };
         let axis_size = super::viewport::axis_view_size(style);
-        let axis_left = |size| available.right() - size;
-        let top = below_bar(Rect::from_min_size(pos2(axis_left(axis_size), top), vec2(axis_size, axis_size))).top();
-        let mut axis_view = if available.width() >= axis_size && available.bottom() - top >= axis_size {
-            Rect::from_min_size(pos2(axis_left(axis_size), top), vec2(axis_size, axis_size))
-        } else {
-            Rect::NOTHING
-        };
-        // On tiny viewports keep the bottom controls usable rather than overlapping them.
-        // This decision depends only on viewport size, never on an overlay.
-        if axis_view.intersect(navigation).is_positive() {
-            let compact = (navigation.top() - top - 4.0).min(axis_size);
-            axis_view = if style != crate::prefs::NavigatorStyle::Axes && compact >= 96.0 {
-                Rect::from_min_size(pos2(axis_left(compact), top), vec2(compact, compact))
+        let axis_left = |size| if position.is_left() { available.left() } else { available.right() - size };
+        let axis_view = if position.is_top() {
+            // The axis view starts below the pair while it shares the top right corner.
+            let top = if position == NavigatorPosition::TopRight && confirm.is_positive() { confirm.bottom() + CORNER_GAP } else { available.top() };
+            let top = below_bar(Rect::from_min_size(pos2(axis_left(axis_size), top), vec2(axis_size, axis_size))).top();
+            let mut axis_view = if available.width() >= axis_size && available.bottom() - top >= axis_size {
+                Rect::from_min_size(pos2(axis_left(axis_size), top), vec2(axis_size, axis_size))
             } else {
                 Rect::NOTHING
             };
-        }
+            // On tiny viewports keep the bottom controls usable rather than overlapping them.
+            // This decision depends only on viewport size, never on an overlay.
+            if axis_view.intersect(navigation).is_positive() {
+                let compact = (navigation.top() - top - 4.0).min(axis_size);
+                axis_view = if style != crate::prefs::NavigatorStyle::Axes && compact >= 96.0 {
+                    Rect::from_min_size(pos2(axis_left(compact), top), vec2(compact, compact))
+                } else {
+                    Rect::NOTHING
+                };
+            }
+            if axis_view.intersect(confirm).is_positive() {
+                axis_view = Rect::NOTHING;
+            }
+            axis_view
+        } else {
+            let bar_on_bottom = navigation.is_positive() && !bar_on_top;
+            let mut bottom = available.bottom();
+            let candidate = Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size));
+            if bar_on_bottom && candidate.intersect(navigation).is_positive() {
+                bottom = navigation.top() - CORNER_GAP;
+            }
+            let mut top_limit = available.top();
+            if position == NavigatorPosition::BottomRight && confirm.is_positive() {
+                let placed = Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size));
+                if placed.intersect(confirm).is_positive() {
+                    top_limit = top_limit.max(confirm.bottom() + CORNER_GAP);
+                }
+            }
+            if bar_on_top {
+                let placed = Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size));
+                if placed.intersect(navigation).is_positive() {
+                    top_limit = top_limit.max(navigation.bottom() + CORNER_GAP);
+                }
+            }
+            let mut axis_view = if available.width() >= axis_size && bottom - top_limit >= axis_size {
+                Rect::from_min_size(pos2(axis_left(axis_size), bottom - axis_size), vec2(axis_size, axis_size))
+            } else {
+                let compact = (bottom - top_limit).min(axis_size);
+                if available.width() >= compact && style != crate::prefs::NavigatorStyle::Axes && compact >= 96.0 {
+                    Rect::from_min_size(pos2(axis_left(compact), bottom - compact), vec2(compact, compact))
+                } else {
+                    Rect::NOTHING
+                }
+            };
+            if axis_view.intersect(navigation).is_positive() || axis_view.intersect(confirm).is_positive() {
+                axis_view = Rect::NOTHING;
+            }
+            axis_view
+        };
         let within = viewport;
         // Only the panels decide where the middle of the view is; the controls below are drawn
         // over the view and would otherwise push the model into a corner of it.

@@ -76,6 +76,8 @@ macro_rules! navigation_preferences {
             navigator_fit: bool = false, PAGE_NAVIGATION;
             /// The custom view gizmo has the Home button beside it.
             navigator_home: bool = true, PAGE_NAVIGATION;
+            /// Which corner of the 3D viewport shows the view navigator (#28233). Top right by default.
+            navigator_position: NavigatorPosition = NavigatorPosition::default(), PAGE_NAVIGATION;
             /// View orientation widget: original signed axes (default) or a custom body.
             navigator_style: NavigatorStyle = NavigatorStyle::default(), PAGE_NAVIGATION;
             /// The custom view gizmo's colours: the theme's (themed) or the body's own (modeled).

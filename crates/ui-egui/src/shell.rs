@@ -275,7 +275,16 @@ pub(crate) fn panel_top(app: &SolveApp, viewport: Rect, bottom: f32, side: crate
         app.viewport
             .layout
             .as_ref()
-            .map_or(content.top(), |l| if l.axis_view.is_positive() { l.axis_view.bottom().min(bottom) } else { content.top() })
+            .map_or(content.top(), |l| {
+                let mut top = content.top();
+                if l.confirm.is_positive() {
+                    top = top.max(l.confirm.bottom());
+                }
+                if l.axis_view.is_positive() && app.preferences.navigator_position == crate::prefs::NavigatorPosition::TopRight {
+                    top = top.max(l.axis_view.bottom());
+                }
+                top.min(bottom)
+            })
             .min((bottom - 360.0).max(content.top()))
     } else {
         (viewport.top() + crate::viewport::AXIS_VIEW_CLEARANCE).min((bottom - 360.0).max(viewport.top()))

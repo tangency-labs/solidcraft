@@ -4047,6 +4047,7 @@ mod tests {
             "ui.isolateOccurrence",
             "ui.setHome",
             "ui.navigatorStyle",
+            "ui.navigatorPosition",
             "ui.navPreset",
             "ui.findJoint",
             "ui.newView",
