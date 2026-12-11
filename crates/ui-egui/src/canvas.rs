@@ -3214,10 +3214,7 @@ fn measure_spacing(
         // starts no gap, takes its own below.
         let number = |k: usize, at: Pos2| {
             let Some(n) = order.get(k).map(|i| (i + 1).to_string()) else { return };
-            let galley = painter.layout_no_wrap(n.clone(), font.clone(), t.text);
-            let rect = egui::Rect::from_center_size(at + vec2(0.0, 16.0), galley.size() + vec2(8.0, 4.0));
-            painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
-            painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
+            let rect = crate::icons::markers::pick_number(painter, &t, at + vec2(0.0, 16.0), &n);
             crate::scenario::publish_target(&format!("measure:item:{n}"), rect);
         };
         number(g, sa);

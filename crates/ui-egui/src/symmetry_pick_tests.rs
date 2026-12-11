@@ -6,6 +6,7 @@
 //! A constraint tool's pick may be a body's edge, a mirrored copy's too (#6348), and Collinear's or
 //! Tangent's an origin axis (#15461).
 
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
@@ -620,4 +621,163 @@ fn a_point_another_sketchs_line_and_a_line_take_the_point_as_the_centre() {
     let sk = h.app.session.doc.sketch(sid).unwrap();
     assert_eq!(sk.links.len(), 1, "the other sketch's line is projected");
     assert!(sk.constraints.len() > before, "the symmetry is made: {:?}", h.app.status);
+}
+
+/// #28169: while a multi-pick constraint waits for its next pick, each curve or point picked so
+/// far carries a small number in the order it was picked, and the numbers go when the constraint
+/// is placed or cancelled. The highlight itself landed in #17330; what was missing is which pick
+/// is which.
+#[test]
+fn pending_constraint_picks_are_numbered_in_pick_order_and_clear_when_placed() {
+    let mut h = two_points_picked();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("viewport:constraint_pick:1").is_some(), "the first pick is numbered");
+    assert!(crate::scenario::rect_of("viewport:constraint_pick:2").is_some(), "the second pick is numbered");
+    assert!(crate::scenario::rect_of("viewport:constraint_pick:3").is_none(), "only the picks taken so far are numbered");
+    // Each number sits on the entity it belongs to, in the order the picks were made.
+    for (n, xy) in [(1, [10.0, 5.0]), (2, [-12.0, -3.0])] {
+        let want = h.at(&json!({ "sketch": xy })).unwrap();
+        let r = crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).unwrap();
+        let got = [f64::from(r.center().x), f64::from(r.center().y)];
+        assert!((got[0] - want[0]).det_hypot(got[1] - want[1]) < 40.0, "number {n} belongs to the point at {xy:?}: {got:?} vs {want:?}");
+    }
+    // The third pick places Symmetry, and the numbers go with it.
+    let at = h.call("ui.at", json!({"sketch":[0,0]}))["result"].clone();
+    h.step(&json!({ "click": at })).unwrap();
+    h.frames(2);
+    for n in 1..=3 {
+        assert!(crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).is_none(), "number {n} goes once the constraint is placed");
+    }
+}
+
+/// #28169: the numbering is not Symmetry's own. A two-pick constraint waits only once — after its
+/// first pick — and is numbered there too; Escape cancels and clears it.
+#[test]
+fn pending_picks_are_numbered_for_a_two_pick_constraint_as_well() {
+    let mut h = between_two_lines();
+    h.app.start("sketch.constraint.equal");
+    h.frames(2);
+    assert!(crate::scenario::rect_of("viewport:constraint_pick:1").is_none(), "nothing is numbered before the first pick");
+    let first = h.call("ui.at", json!({"sketch":[3,10]}))["result"].clone();
+    h.step(&json!({ "click": first })).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("viewport:constraint_pick:2").is_none(), "the pick not yet made is not numbered");
+    // On the curve it belongs to, at its middle, where a one-curve constraint's glyph goes.
+    let r = crate::scenario::rect_of("viewport:constraint_pick:1").expect("the first pick is numbered while the tool waits");
+    let want = h.at(&json!({"sketch":[3.0, 10.0]})).unwrap();
+    let got = [f64::from(r.center().x), f64::from(r.center().y)];
+    assert!((got[0] - want[0]).det_hypot(got[1] - want[1]) < 40.0, "the number sits on the middle of the curve picked: {got:?} vs {want:?}");
+    h.step(&json!({ "key": "Escape" })).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::rect_of("viewport:constraint_pick:1").is_none(), "cancelling clears the numbers");
+}
+
+/// The centre of pick `n`'s number on screen, which must be there.
+fn number_centre(n: usize) -> [f64; 2] {
+    let r = crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}")).unwrap_or_else(|| panic!("pick {n} is numbered"));
+    [f64::from(r.center().x), f64::from(r.center().y)]
+}
+
+fn held_picks(h: &Harness) -> usize {
+    h.app.tool.as_ref().map_or(0, |t| t.picks.len())
+}
+
+/// #28169: an origin axis pick (#15461) is numbered on the axis, where the view shows it, and not
+/// on the origin point, which is a pick of its own.
+#[test]
+fn an_origin_axis_pick_is_numbered_on_the_axis_clear_of_the_origin_point() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(true);
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[10,5],"id":"p"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[-12,-3],"id":"q"})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.app.start("sketch.constraint.symmetry");
+    // The Y axis away from the origin point, then p: two picks, Symmetry still waiting for a third.
+    for xy in [[0.0, 6.0], [10.0, 5.0]] {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+    h.frames(2);
+    assert_eq!(held_picks(&h), 2, "the axis and the point are both held as picks");
+    let (one, two) = (number_centre(1), number_centre(2));
+    // Off the axis as the view shows it, whichever way the view turns the sketch.
+    let (origin, up) = (h.at(&json!({"sketch":[0.0, 0.0]})).unwrap(), h.at(&json!({"sketch":[0.0, 30.0]})).unwrap());
+    let axis = [up[0] - origin[0], up[1] - origin[1]];
+    let off = ((one[0] - origin[0]) * axis[1] - (one[1] - origin[1]) * axis[0]).abs() / axis[0].det_hypot(axis[1]);
+    assert!(off < 25.0, "1 is on the Y axis: {one:?} is {off} px off the line from {origin:?} to {up:?}");
+    assert!((one[0] - origin[0]).det_hypot(one[1] - origin[1]) > 60.0, "1 is clear of the origin point, a pick of its own: {one:?} vs {origin:?}");
+    let p = h.at(&json!({"sketch":[10.0, 5.0]})).unwrap();
+    assert!((two[0] - p[0]).det_hypot(two[1] - p[1]) < 40.0, "2 is beside the point picked second: {two:?} vs {p:?}");
+}
+
+/// #28169: a body's edge picked for a constraint (#6348) is numbered where it was picked, beside
+/// the highlight ring it already has there.
+#[test]
+fn a_body_edge_pick_is_numbered_where_it_was_picked() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","offset":"30 mm"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[20,45],"id":"q"})).unwrap();
+    h.app.cam.target = cad_values::Vec3::new(20.0, 20.0, 20.0);
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.start("sketch.constraint.coincident");
+    // The box's top edge at x = 40, away from its middle, picked first: Coincident waits for q.
+    click_world(&mut h, [40.0, 5.0, 20.0]);
+    h.frames(2);
+    assert_eq!(held_picks(&h), 1, "the edge is held as the first pick: {:?}", h.app.status);
+    // Beside the place on the edge the pick holds, which is where its highlight ring is drawn.
+    let pick: serde_json::Value = serde_json::from_str(&h.app.tool.as_ref().unwrap().picks[0]).unwrap();
+    let want = h.call("ui.at", json!({"world": pick["edge"]}))["result"].clone();
+    let want = [want[0].as_f64().unwrap(), want[1].as_f64().unwrap()];
+    let one = number_centre(1);
+    assert!((one[0] - want[0]).det_hypot(one[1] - want[1]) < 40.0, "1 is beside the edge where it was picked: {one:?} vs {want:?} ({pick})");
+}
+
+/// #28169: a pick the view no longer shows suppresses the numbers for the whole set. Numbering only
+/// the picks in view would leave a 2 on screen with no 1, which reads worse than no numbers at all.
+#[test]
+fn a_pick_out_of_view_suppresses_the_numbers_rather_than_leaving_a_gap() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[2,1],"id":"p"})).unwrap();
+    h.app.run("sketch.point", json!({"point":[20,-15],"id":"q"})).unwrap();
+    h.app.cam.distance = 120.0;
+    h.settle();
+    h.app.start("sketch.constraint.symmetry");
+    for xy in [[2.0, 1.0], [20.0, -15.0]] {
+        let at = h.call("ui.at", json!({ "sketch": xy }))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+    }
+    h.frames(2);
+    assert_eq!(held_picks(&h), 2, "both points are held as picks");
+    let _both_in_view = (number_centre(1), number_centre(2));
+    // Zoom in on the origin: p stays in view, q leaves it, and the tool keeps both picks.
+    h.app.cam.distance = 25.0;
+    h.frames(2);
+    assert_eq!(held_picks(&h), 2, "a camera move keeps the picks");
+    for n in 1..=2 {
+        let r = crate::scenario::rect_of(&format!("viewport:constraint_pick:{n}"));
+        assert!(r.is_none(), "q is out of view, so neither pick is numbered: {n} was at {r:?}");
+    }
+}
+
+/// #28169: a pick's number keeps off the constraint glyph the picked curve already carries. A
+/// glyph sits to one side of its curve's middle, which side depending on the way the curve was
+/// drawn, so "under the pick" is the glyph's own place for half of all curves.
+#[test]
+fn a_picks_number_keeps_off_the_glyph_its_curve_carries() {
+    // `left` and `right` are both fixed and drawn opposite ways, so their Fix glyphs sit on opposite sides.
+    for (line, x) in [("left", 0.0), ("right", 10.0)] {
+        let mut h = between_two_lines();
+        h.app.start("sketch.constraint.equal");
+        let at = h.call("ui.at", json!({"sketch":[x, 10.0]}))["result"].clone();
+        h.step(&json!({ "click": at })).unwrap();
+        h.frames(2);
+        assert_eq!(held_picks(&h), 1, "{line} is held as the first pick");
+        let r = crate::scenario::rect_of("viewport:constraint_pick:1").unwrap_or_else(|| panic!("{line} is numbered"));
+        assert!(crate::sketch_tools::clear_of_glyphs(r), "{line}'s number at {r:?} covers a constraint glyph");
+    }
 }
