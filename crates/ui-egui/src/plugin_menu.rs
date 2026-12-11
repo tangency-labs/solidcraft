@@ -2740,8 +2740,8 @@ pub(crate) fn preview_drawn(app: &mut SolveApp, id: u64, view: Option<Value>) {
     }
 }
 
-/// Make `scratch` a dry run of plugin `id`: none of its folder or command-group grants, so a
-/// previewed run reads and writes no file and reaches nothing past the design. Its changes stay
+/// Make `scratch` a dry run of plugin `id`: only approved read folders and the file group.
+/// The engine permits only scratch-design imports and refuses writers. Its changes stay
 /// in the scratch session, which is thrown away: nothing is committed or published.
 pub(crate) fn dry_run(scratch: &mut solidcraft_engine::Session, id: &str) {
     // Requests stay in the preview reply, which is discarded with the scratch design.
@@ -2750,8 +2750,11 @@ pub(crate) fn dry_run(scratch: &mut solidcraft_engine::Session, id: &str) {
     // The entry can ask (`plugin.preview`) and leave out what the preview does not need.
     scratch.plugin_state.preview = true;
     if let Some(grants) = scratch.plugin_state.grants.get_mut(id) {
-        grants.folders.clear();
-        grants.command_groups.clear();
+        grants.folders.retain(|folder| folder.read);
+        for folder in &mut grants.folders {
+            folder.write = false;
+        }
+        grants.command_groups.retain(|group| group == "file");
         grants.input_folder = false;
     }
     scratch.plugin_state.file_grants.clear();

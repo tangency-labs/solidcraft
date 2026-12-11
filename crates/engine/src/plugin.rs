@@ -448,24 +448,34 @@ pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
     LINK_SCOPES.lock().ok()?.iter().find(|(f, _)| f == file).map(|(_, s)| s.clone())
 }
 
-/// Only reviewed input readers can access a folder granted for read without write.
-/// A new command defaults to needing both permissions until its file effects are audited.
-fn input_only_command(id: &str) -> bool {
+/// Reviewed imports that only populate the scratch design, never write or replace a tab.
+fn preview_input_command(id: &str) -> bool {
     matches!(
         id,
         "component.insert_design"
-            | "component.links"
-            | "component.relink"
-            | "component.replace_with_link"
-            | "component.update_links"
-            | "inspect.where_used"
             | "file.insert_step"
             | "file.insert_mesh"
             | "file.insert_gerber"
-            | "file.gerber_files"
             | "sketch.insert_dxf"
             | "sketch.insert_svg"
+            | "parts.insert"
+            | "canvas.insert"
+            | "pointcloud.insert"
     )
+}
+
+/// Other reviewed readers may access read grants during ordinary runs, but not previews.
+fn input_only_command(id: &str) -> bool {
+    preview_input_command(id)
+        || matches!(
+            id,
+            "component.links"
+                | "component.relink"
+                | "component.replace_with_link"
+                | "component.update_links"
+                | "inspect.where_used"
+                | "file.gerber_files"
+        )
 }
 
 /// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
@@ -987,7 +997,7 @@ fn run_package(
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
-        if read_only {
+        if read_only || session.plugin_state.preview {
             // After the last grant-store refresh, so nothing can restore write access.
             for folder in &mut grants.folders {
                 folder.write = false;
@@ -1272,6 +1282,10 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
         let group = command_group(name);
+        // Only reviewed imports may reach files from the disposable preview design.
+        if self.session.plugin_state.preview && group.is_some() && !preview_input_command(name) {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} from a preview") });
+        }
         if let Some(group) = group
             && !self.groups.contains(group)
         {

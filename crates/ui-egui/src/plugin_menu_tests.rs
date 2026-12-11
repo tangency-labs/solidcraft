@@ -3506,17 +3506,22 @@ fn prefilled_directory_values_keep_extras_and_require_the_install_grant() {
 }
 
 #[test]
-fn a_previewed_run_has_none_of_the_plugins_grants() {
+fn a_previewed_run_keeps_only_approved_read_grants() {
     let mut session = solidcraft_engine_app::session();
     let grants = session.plugin_state.grants.entry("inserts".into()).or_default();
     grants.package_hash = Some("hash".into());
+    grants.command_groups.insert("doc".into());
+    grants.folders.push(serde_json::from_value(json!({"name":"write","folder":"/tmp/write","read":false,"write":true})).unwrap());
     grants.command_groups.insert("file".into());
     grants.folders.push(serde_json::from_value(json!({"name":"out","folder":"/tmp/out","read":true,"write":true})).unwrap());
     grants.input_folder = true;
     session.plugin_state.grants.entry("other".into()).or_default().command_groups.insert("doc".into());
     dry_run(&mut session, "inserts");
     let grants = &session.plugin_state.grants["inserts"];
-    assert!(grants.folders.is_empty() && grants.command_groups.is_empty() && !grants.input_folder, "no files, no groups");
+    assert_eq!(grants.folders.len(), 1);
+    assert!(grants.folders[0].read && !grants.folders[0].write);
+    assert_eq!(grants.command_groups, ["file".to_owned()].into());
+    assert!(!grants.input_folder);
     assert_eq!(grants.package_hash.as_deref(), Some("hash"), "still the approved package");
     assert!(session.plugin_state.file_grants.is_empty());
     assert!(session.plugin_state.grants["other"].command_groups.contains("doc"), "other plugins keep theirs");

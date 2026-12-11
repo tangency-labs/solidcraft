@@ -8205,3 +8205,48 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }
+
+/// Preview imports edit only the scratch design and retain the approved read boundary.
+#[test]
+fn preview_imports_catalogue_parts_without_file_write_authority() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-preview-parts-{}", std::process::id()));
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let part = library.join("bracket.sc");
+    let outside = root.join("outside.sc");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.save_as", &json!({"path":part})).unwrap();
+    std::fs::copy(&part, &outside).unwrap();
+    let live = Session::default();
+    let before = live.doc.clone();
+    let mut host = panel_host();
+    host.session = live.scratch();
+    host.session.plugin_state.preview = true;
+    host.groups.insert("file".into());
+    host.file_read_folders.push(library.clone());
+    host.file_folders.push(library.clone()); // Even ambient write authority cannot enable preview writers.
+    let bytes = std::fs::read(&part).unwrap();
+    host.begin_transaction().unwrap();
+    let inserted = host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    assert!(inserted["component"].as_u64().is_some());
+    assert!(host.run_command("component.insert_design", &json!({"path":outside})).is_err());
+    for command in ["file.save", "file.open", "file.export_step", "doc.new"] {
+        let error = host.run_command(command, &json!({"path":library.join("written.sc")})).unwrap_err();
+        assert!(error.to_string().contains("from a preview"), "{command}: {error}");
+    }
+    host.commit_transaction().unwrap();
+    assert!(!host.session.doc.links.is_empty(), "the scratch design contains the fitting");
+    assert!(std::sync::Arc::ptr_eq(&live.doc, &before));
+    assert!(live.doc.links.is_empty());
+    assert!(live.undo.is_empty());
+    assert!(!library.join("written.sc").exists());
+    assert_eq!(std::fs::read(&part).unwrap(), bytes);
+
+    // Approval remains mandatory even for an input reader in preview.
+    host.groups.clear();
+    host.begin_transaction().unwrap();
+    let error = host.run_command("component.insert_design", &json!({"path":part})).unwrap_err();
+    assert!(error.to_string().contains("`file` permission"), "{error}");
+    std::fs::remove_dir_all(root).unwrap();
+}

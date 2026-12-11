@@ -882,8 +882,7 @@ consent when Run, Open file or Choose file… submits the entry. A default, incl
 default, or a stored form value is not consent: the user must select or edit it, or it must already have read approval. The path
 must name an existing absolute local directory. Empty optional fields grant nothing. A hidden field
 is omitted and grants nothing; a disabled field cannot create new consent. Replacing the value
-replaces that field's root. Cancelling the entry or file picker grants nothing. Preview receives no
-folder grants. Closing or reopening a dialog starts fresh.
+replaces that field's root. Cancelling the entry or file picker grants nothing. Preview receives only previously approved read folders; it receives no new folder consent. Closing or reopening a dialog starts fresh.
 
 Consent is bound to the reviewed package's content hash, entry and field, carried separately from
 parameters to that request's worker and consumed for that invocation. It is never saved to the design,
@@ -1286,8 +1285,11 @@ for field validation. Nothing runs until Apply or an explicit Preview request.
 
 - The preview is a dry run of the same `plugin.run`: the plugin's code is unchanged. It runs on
   a scratch session that is thrown away, so the design, the undo history and the selection never
-  change. The run has none of the plugin's folder or command-group grants, so it reads and writes
-  no file and reaches nothing past the design. Run still runs it with its grants.
+  change. With the approved `file` command group and approved read folders, it may run
+  `component.insert_design`, `file.insert_step`, `file.insert_mesh`, `file.insert_gerber`,
+  `sketch.insert_dxf`, `sketch.insert_svg`, `canvas.insert`, `pointcloud.insert`, and `parts.insert`.
+  File reads retain the normal folder boundary. Other grouped commands and file writes remain
+  refused, even with a write grant. Run still runs it with its grants.
 - A preview that fails shows "Preview:" and the run's error at the top of the dialog, above the
   fields, in the error colour: the plugin's own refusal ("doors must be 0, 1 or 2") or a missing
   grant. The error belongs to the current inputs, and it goes when they change.
