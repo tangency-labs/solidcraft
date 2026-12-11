@@ -745,7 +745,11 @@ mod tests {
         }
         // Every key SolidCraft took on the design and on a component before the table still is.
         let rows = "project, part_number, revision, author, organization, description, material, finish, license";
-        assert_eq!(key_list(Design), format!("{rows}, {CACHE_LEVEL}"), "a design also takes its saved model level");
+        assert_eq!(
+            key_list(Design),
+            format!("{rows}, {CACHE_LEVEL}, {ALSO_EXPORT}"),
+            "a design also takes its saved model level and its also-export formats"
+        );
         assert_eq!(
             key_list(Component),
             format!("{rows}, {BOM_TYPE}, {BOM_QUANTITY}, {VIRTUAL}"),
@@ -776,9 +780,9 @@ mod tests {
         assert_eq!(
             refusal(Design, "colour"),
             "`colour` is not a design property: SolidCraft's are project, part_number, revision, author, organization, \
-             description, material, finish, license, cache_level; another tool's data goes under a reverse-DNS key such as \
+             description, material, finish, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
              `com.example.tool`",
-            "the design's wording, with its saved model level"
+            "the design's wording, with its saved model level and also-export formats"
         );
         assert_eq!(
             refusal(Component, "colour"),
