@@ -166,7 +166,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (replace the design's file even though another program or computer changed it since it was opened or saved; without it that save is refused); ",
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
-            "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed",
+            "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed; ",
+            "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none)",
         )),
     CommandSpec::new("file.save_as", "Save As", crate::checked!("file.save_as", save_as)).any_part()
         .icon("save")
@@ -183,7 +184,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "linked_bodies?: bool (the bodies of linked designs and linked STEP files, with a linked design's mesh bodies; false: the file keeps each link without its bodies, opening the design reads them from the linked files again, and a container has no saved model; a link whose file cannot be read now keeps its bodies and is named in warnings; default: as the design was last saved or opened, true for a new design); ",
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
-            "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save)",
+            "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
+            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported)",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
         .icon("save")
@@ -3610,6 +3612,7 @@ fn write_bytes(
         not_kept: None,
         param_warnings: Vec::new(),
         signature,
+        also_exported: None,
     };
     // A newer SolidCraft's file keeps what this version can't read, and its format number. What
     // couldn't go back, because the design was changed around it, is said.
@@ -4430,7 +4433,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         Some(x) if !x.trim().is_empty() => x.to_string(),
         _ => s.path.clone().ok_or_else(|| bad("file.save", "the design has no file yet: give a `path`"))?,
     };
-    write(
+    let also = super::also_export::formats("file.save", p, s)?;
+    let saved = write(
         s,
         "file.save",
         &path,
@@ -4443,7 +4447,22 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
-    )
+    )?;
+    Ok(also_export(s, &path, &also, saved))
+}
+
+/// The reply of a save that wrote the design, with the files `also_export` asked for written
+/// beside it ([`super::also_export::export_beside`]). Called once the design file is written: an
+/// export that fails is listed with its error in `also_exported`, and the save still succeeded.
+fn also_export(s: &mut Session, path: &str, formats: &[&str], mut reply: Value) -> Value {
+    if formats.is_empty() {
+        return reply;
+    }
+    let written = super::also_export::export_beside(s, path, formats, None);
+    if let (Some(fields), Ok(list)) = (reply.as_object_mut(), serde_json::to_value(written)) {
+        fields.insert("also_exported".into(), list);
+    }
+    reply
 }
 
 /// A save's `cache_level`: the Deflate level of the saved model, for that save. Left out, the
@@ -4467,7 +4486,8 @@ fn default_design_format(path: &str) -> &'static str {
 
 fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_arg(p, "file.save_as")?.to_string();
-    write(
+    let also = super::also_export::formats("file.save_as", p, s)?;
+    let saved = write(
         s,
         "file.save_as",
         &path,
@@ -4480,7 +4500,8 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         bool_(p, "overwrite").unwrap_or(false),
         bool_(p, "sign").unwrap_or(false),
         str_(p, "signing_key"),
-    )
+    )?;
+    Ok(also_export(s, &path, &also, saved))
 }
 
 /// `file.package` (#23178): the design with every link broken
@@ -4963,7 +4984,8 @@ fn export_laid_to(
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
-fn export(s: &mut Session, p: &Value) -> Result<Value> {
+/// `file.export`; also what a save's `also_export` writes beside the design ([`super::also_export`]).
+pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.export";
     let path = path_arg(p, cmd)?;
     // An installed exporter id takes precedence over native file-name formats such as `part.step`.

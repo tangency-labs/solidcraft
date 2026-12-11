@@ -192,6 +192,20 @@ fn perforated_panel_expected() -> (f64, f64, [f64; 3]) {
     (volume, area, [(160.0 * 10.0 - removed * 7.0) / volume, (160.0 * 5.0 - removed * 2.0) / volume, 0.4])
 }
 
+/// Center of Mass takes a perforated sheet's holes off too, as Measure and Properties do.
+#[test]
+fn center_of_mass_of_a_perforated_sheet_includes_its_holes() {
+    let mut s = Session::default();
+    perforated_panel(&mut s);
+    let (volume, _, center) = perforated_panel_expected();
+    let r = run(&mut s, "inspect.center_of_mass", json!({}));
+    close(&r["volume"], volume);
+    close(&r["bodies"][0]["volume"], volume);
+    for (axis, want) in center.into_iter().enumerate() {
+        close(&r["center"][axis], want);
+    }
+}
+
 #[test]
 fn perforated_sheet_properties_include_holes_and_their_off_centre_volume_moment() {
     let mut s = Session::default();
