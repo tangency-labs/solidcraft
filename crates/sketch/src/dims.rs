@@ -319,7 +319,7 @@ pub fn encode_text(f: &DimFrame, at: Vec2) -> Vec2 {
 /// The text centre a stored text position `stored` stands for: the inverse of [`encode_text`].
 pub fn decode_text(f: &DimFrame, stored: Vec2) -> Vec2 {
     match *f {
-        DimFrame::Linear { p0, p1, dir } => (p0 + p1) * 0.5 + dir * stored.x + dir.perp() * stored.y,
+        DimFrame::Linear { p0, p1, dir } => cad_geom::label_place::from_frame((p0 + p1) * 0.5, dir, stored),
         DimFrame::Radial { center, .. } | DimFrame::ArcLength { center, .. } | DimFrame::HalfAxis { center, .. } => center + stored,
         DimFrame::Angular { vertex, .. } => vertex + stored,
     }

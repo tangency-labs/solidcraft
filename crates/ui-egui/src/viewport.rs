@@ -12657,7 +12657,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // the pointer has moved past a click's reach: a press held still past egui's click timeout
     // also reports a drag, and its release must still open the value as a click.
     let click_reach = ui.ctx().options(|o| o.input_options.max_click_dist);
-    let moved_from_press = ui.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos()).is_some_and(|(o, p)| o.distance(p) > click_reach));
+    let moved_from_press = ui.input(|i| i.pointer.press_origin().zip(i.pointer.interact_pos())).is_some_and(|(o, p)| {
+        solidcraft_kernel::points::point_distance([f64::from(o.x), f64::from(o.y), 0.0], [f64::from(p.x), f64::from(p.y), 0.0])
+            .is_ok_and(|d| d.value > f64::from(click_reach))
+    });
     if app.tool.as_ref().is_some_and(|t| crate::dim_view::tool_reaches_existing(app, t))
         && app.dialog.is_none()
         && !ink_drag

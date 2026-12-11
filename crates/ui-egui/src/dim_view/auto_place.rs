@@ -16,6 +16,7 @@
 //! Only the dimension being placed is chosen for: the others were placed by the user and stay.
 //! Everything is in screen points, against what was drawn this frame.
 
+use cad_geom::label_place;
 use cad_values::Vec2;
 use egui::{Pos2, Rect};
 use solidcraft_engine::geom::prelude::*;
@@ -75,7 +76,7 @@ pub(super) fn candidates(frame: &DimFrame, pointer: Vec2, px: f64, half: Vec2) -
                     out.push(Vec2::new(0.0, s * (off + row * f64::from(k))));
                 }
             }
-            let len = (p1 - p0).dot(dir).abs();
+            let len = label_place::span_along(p0, p1, dir);
             if len < 2.0 * half.x + 24.0 * px {
                 let beside = len * 0.5 + half.x + 14.0 * px;
                 out.extend([Vec2::new(beside, side * off), Vec2::new(-beside, side * off)]);
@@ -195,10 +196,10 @@ fn cost(lay: &DimLayout, size: egui::Vec2, to: &dyn Fn(Vec2) -> Option<Pos2>, sc
         }
     }
     cost += 10.0 * scene.curves.iter().flat_map(|c| c.windows(2)).filter(|w| seg_hits_rect(w[0], w[1], text)).count() as f64;
-    let reach: f32 = extensions.iter().filter_map(screen).flat_map(|p| p.windows(2).map(|w| w[0].distance(w[1])).collect::<Vec<_>>()).sum();
-    cost += f64::from(reach / size.y.max(1.0)) * 0.5;
+    let reach: f64 = extensions.iter().filter_map(screen).map(|p| label_place::polyline_length(&p.into_iter().map(plain).collect::<Vec<_>>())).sum();
+    cost += reach / f64::from(size.y.max(1.0)) * 0.5;
     // In line with another value: parallel dimensions read as a row.
-    if scene.texts.iter().any(|r| (r.center().y - text.center().y).abs() < 1.5 || (r.center().x - text.center().x).abs() < 1.5) {
+    if scene.texts.iter().any(|r| label_place::in_row(plain(r.center()), plain(text.center()), 1.5)) {
         cost -= 1.0;
     }
     Some(cost)
@@ -209,25 +210,19 @@ fn crossings(a: Pos2, b: Pos2, curves: &[Vec<Pos2>]) -> usize {
     curves.iter().flat_map(|c| c.windows(2)).filter(|w| segs_cross(a, b, w[0], w[1])).count()
 }
 
+/// A screen point as a plain value, for the placement maths in solidcore.
+fn plain(p: Pos2) -> Vec2 {
+    Vec2::new(f64::from(p.x), f64::from(p.y))
+}
+
 /// Whether the segments `a`–`b` and `c`–`d` cross or touch.
 fn segs_cross(a: Pos2, b: Pos2, c: Pos2, d: Pos2) -> bool {
-    let side = |p: Pos2, q: Pos2, r: Pos2| (q - p).x * (r - p).y - (q - p).y * (r - p).x;
-    let (d1, d2) = (side(c, d, a), side(c, d, b));
-    let (d3, d4) = (side(a, b, c), side(a, b, d));
-    if ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0)) && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0)) {
-        return true;
-    }
-    let within = |p: Pos2, q: Pos2, r: Pos2| r.x >= p.x.min(q.x) && r.x <= p.x.max(q.x) && r.y >= p.y.min(q.y) && r.y <= p.y.max(q.y);
-    (d1 == 0.0 && within(c, d, a)) || (d2 == 0.0 && within(c, d, b)) || (d3 == 0.0 && within(a, b, c)) || (d4 == 0.0 && within(a, b, d))
+    label_place::segments_meet(plain(a), plain(b), plain(c), plain(d))
 }
 
 /// Whether the segment `a`–`b` runs into the rectangle `r`.
 fn seg_hits_rect(a: Pos2, b: Pos2, r: Rect) -> bool {
-    if r.contains(a) || r.contains(b) {
-        return true;
-    }
-    let [lt, rt, rb, lb] = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
-    [(lt, rt), (rt, rb), (rb, lb), (lb, lt)].iter().any(|(c, d)| segs_cross(a, b, *c, *d))
+    label_place::segment_meets_box(plain(a), plain(b), plain(r.min), plain(r.max))
 }
 
 #[cfg(test)]

@@ -1658,6 +1658,14 @@ pub(crate) fn set_auto_place(on: bool) {
     AUTO_PLACE.with(|a| a.set(Some(on)));
 }
 
+/// Whether Automatic placement moves a dimension laid out as `frame`. Not an angle: where its
+/// value is chooses which of the four sectors at the vertex it measures, and the command reads the
+/// sector from the spot against the sketch before the solve, so a spot chosen on the solved
+/// preview could measure another sector than the one the pointer chose (review of #29997).
+fn auto_places(frame: &DimFrame) -> bool {
+    !matches!(frame, DimFrame::Angular { .. })
+}
+
 /// See `AUTO_SPOT`: the parameter, the spot in its stored form, the dimension, the measurement
 /// it showed, and the spot as a sketch point in the preview's frame.
 type AutoSpot = (String, Vec2, ConstraintKind, Option<&'static str>, Vec2);
@@ -1736,9 +1744,21 @@ pub fn drag_start(app: &SolveApp, view: View, press: Pos2, press_sketch: Vec2, o
 }
 
 /// Whether the value drag under way is `view`'s: another tile or window, painted with its own
-/// camera, must not move it or take its camera for the drag's.
+/// camera, must not move it or take its camera for the drag's. A layout change mid-drag (a panel
+/// opened, the window resized) gives the drag's view a new canvas: the view of the same window
+/// whose canvas now covers the middle of the drag's old one is that view, and the drag takes its
+/// canvas. Tiles of one window do not overlap, so no other tile covers that point.
 pub(crate) fn value_drag_in(view: View) -> bool {
-    DRAG.with(|g| g.borrow().as_ref().is_some_and(|d| d.view.is_none_or(|(owner, _)| owner == view)))
+    DRAG.with(|g| {
+        g.borrow_mut().as_mut().is_some_and(|d| match d.view.as_mut() {
+            None => true,
+            Some(((owner, canvas), _)) if *owner == view.0 && (*canvas == view.1 || view.1.contains(canvas.center())) => {
+                *canvas = view.1;
+                true
+            }
+            Some(_) => false,
+        })
+    })
 }
 
 /// Whether the drag's view has a camera other than `cam`'s since its last step (a pan, an
@@ -1987,7 +2007,6 @@ pub(crate) fn canvas_label(label: String, design_unit: &str, hide_design_unit: b
 /// Draw the active sketch's dimensions and remember where they are for picking.
 pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj) {
     DRAFT_TEXT.with(|d| d.set(None));
-    AUTO_SPOT.with(|s| *s.borrow_mut() = None);
     HOVER_TIP.with(|t| *t.borrow_mut() = None);
     let mut drawn = Vec::new();
     let editor_draft = EDIT.with(|edit| {
@@ -2059,6 +2078,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         }
         return;
     };
+    // The spot Automatic placement chose is the view's that draws the sketch: a view without it
+    // (a Model card beside it) painted between the preview and the click must not clear it.
+    AUTO_SPOT.with(|s| *s.borrow_mut() = None);
     // Editing a sketch closes a value opened from the model view.
     EDIT.with(|e| {
         let mut e = e.borrow_mut();
@@ -2155,7 +2177,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         // on the pointer's side, against everything drawn before it (it is drawn last), and
         // that spot is what Enter or the check adds.
         // Only the Dimension tool's draft: a quick-size tap's draft keeps its usual spot.
-        if is_draft && auto_place(app) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+        if is_draft && auto_place(app) && auto_places(&frame) && app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
             let others: Vec<([Pos2; 2], bool)> =
                 drawn.iter().flat_map(|d: &Drawn| d.segs.iter().enumerate().map(|(i, s)| (*s, i < d.extension_segs))).collect();
             let covering = crate::shell::covered_rects(app);
@@ -3283,6 +3305,34 @@ mod tests {
         assert!(value_drag_owned_by(second) && !value_drag_owned_by(first), "the drag is the second window's");
         drag_end();
         assert!(value_drag_owned_by(first), "ended: no owner left");
+    }
+
+    /// #29997 review: a layout change mid-drag (the canvas moved or resized) keeps the drag in its
+    /// view: the view of the same window covering the old canvas's middle takes it, and its new
+    /// canvas is the drag's; another tile of that window and another window do not. Before, the
+    /// new canvas no longer matched and the drag stopped following the pointer.
+    #[test]
+    fn a_value_drag_follows_its_view_through_a_layout_change() {
+        let h = crate::scenario::Harness::new();
+        let canvas = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+        let resized = Rect::from_min_size(Pos2::new(0.0, 40.0), egui::vec2(700.0, 560.0));
+        let beside = Rect::from_min_size(Pos2::new(800.0, 0.0), egui::vec2(400.0, 600.0));
+        let window = egui::ViewportId::ROOT;
+        begin_drag(&h.app, Dragged::Sketch("c3".into()), Vec2::ZERO, Vec2::ZERO);
+        DRAG.with(|g| g.borrow_mut().as_mut().unwrap().view = Some(((window, canvas), h.app.cam)));
+        assert!(!value_drag_in((window, beside)), "another tile");
+        assert!(!value_drag_in((egui::ViewportId::from_hash_of("second window"), canvas)), "another window");
+        assert!(value_drag_in((window, resized)), "the same view, resized");
+        assert_eq!(DRAG.with(|g| g.borrow().as_ref().unwrap().view.map(|(v, _)| v)), Some((window, resized)), "it now holds the new canvas");
+        drag_end();
+    }
+
+    /// Automatic placement leaves an angle where the pointer put it: its spot chooses the sector
+    /// it measures (review of #29997). Lengths, radii and arc lengths are placed.
+    #[test]
+    fn automatic_placement_leaves_angles_alone() {
+        assert!(!auto_places(&DimFrame::Angular { vertex: Vec2::ZERO, d0: Vec2::new(1.0, 0.0), sweep: 0.3 }));
+        assert!(auto_places(&DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(10.0, 0.0), dir: Vec2::new(1.0, 0.0) }));
     }
 
     /// #29997 review: a dimension a closed group holds is not dragged, as a click on it does not
