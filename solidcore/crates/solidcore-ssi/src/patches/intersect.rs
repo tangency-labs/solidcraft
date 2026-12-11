@@ -104,12 +104,34 @@ pub struct CurvePoint {
     pub b: Param,
 }
 
+/// How the two surfaces meet along an intersection curve, recorded where the
+/// curve was proved rather than guessed later from sampled normals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveKind {
+    /// The surfaces cross transversally along the curve.
+    Crossing,
+    /// The surfaces are tangent along the curve (a proved valley or higher-order
+    /// contact curve).
+    Tangent,
+    /// The boundary of a region where the two surfaces coincide.
+    RegionBoundary,
+}
+
+/// One traced arc before joining, carrying the kind proved for it.
+#[derive(Clone, Debug)]
+pub(crate) struct Arc {
+    pub(crate) kind: CurveKind,
+    pub(crate) points: Vec<CurvePoint>,
+}
+
 /// An intersection curve. A closed curve does not repeat its first point.
 #[derive(Clone, Debug)]
 pub struct Curve {
     /// Whether the curve closes on itself.
     pub closed: bool,
-    /// Its points, in order along nA × nB.
+    /// How the surfaces meet along the curve.
+    pub kind: CurveKind,
+    /// Its points, in order along nA × nB (along the sweep for a tangent curve).
     pub points: Vec<CurvePoint>,
 }
 
@@ -443,7 +465,7 @@ fn intersect_with(
         max_turn: ctx.max_turn,
     };
     let mut coincident: Vec<(usize, usize)> = Vec::new();
-    let mut shared = Vec::new();
+    let mut shared: Vec<Arc> = Vec::new();
     let mut loops: Vec<Curve> = Vec::new();
     let mut points: Vec<CurvePoint> = Vec::new();
     let mut vertices: Vec<V3> = Vec::new();
@@ -501,7 +523,7 @@ fn intersect_with(
 
     // B's patches for inverting a local field's points, made when first needed.
     let mut sides_b: Vec<Option<Side>> = (0..body_b.len()).map(|_| None).collect();
-    let mut local_arcs: Vec<Vec<CurvePoint>> = Vec::new();
+    let mut local_arcs: Vec<Arc> = Vec::new();
 
     // Pairs of pieces, halved until apart or loop-free; depth first, so a
     // tangency is found, and refused, before the search spreads. A pair that
@@ -1075,7 +1097,7 @@ fn trace_leaf(
     surf_a: Option<&Surf>,
     surf_b: Option<&Surf>,
     ctx: &mut Ctx,
-) -> Result<Vec<Vec<CurvePoint>>, Error> {
+) -> Result<Vec<Arc>, Error> {
     let mut found = Vec::new();
     for e in 0..4 {
         let edge = a.edge(e);
@@ -1182,7 +1204,10 @@ fn trace_leaf(
                 .zip(points.last())
                 .is_some_and(|(first, last)| norm(sub(first.p, last.p)) > ctx.link)
         {
-            arcs.push(points);
+            arcs.push(Arc {
+                kind: CurveKind::Crossing,
+                points,
+            });
         }
     }
     Ok(arcs)
@@ -1541,16 +1566,18 @@ fn unfolded(arc: Vec<CurvePoint>, link: f64) -> Vec<CurvePoint> {
 
 /// Arcs joined end to start into curves; an arc traced twice (along a piece
 /// boundary, either way) is kept once. No curve runs through a vertex (where branches
-/// cross): curves end there, as the edges of the intersection's graph.
-fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
+/// cross): curves end there, as the edges of the intersection's graph. Arcs of
+/// different [`CurveKind`] are never merged into one curve.
+fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
     let at_vertex = |p: V3| vertices.iter().any(|&v| norm(sub(v, p)) < ctx.link);
     let cell = ctx.link * 4.0;
     let key_of = |p: V3| p.map(|x| (x / cell).floor() as i64);
-    let mut unique: Vec<Vec<CurvePoint>> = Vec::new();
+    let mut unique: Vec<Arc> = Vec::new();
     for arc in arcs {
-        let arc = unfolded(arc, ctx.link);
+        let kind = arc.kind;
+        let points = unfolded(arc.points, ctx.link);
         let (Some(first), Some(last), Some(middle)) =
-            (arc.first(), arc.last(), arc.get(arc.len() >> 1))
+            (points.first(), points.last(), points.get(points.len() >> 1))
         else {
             continue;
         };
@@ -1560,9 +1587,11 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
         // a closed loop of twice its length (ssi-corpus
         // y23_t6_ex6_four_boundary_curves).
         let twin = unique.iter().any(|other| {
-            let (Some(o_first), Some(o_last), Some(o_middle)) =
-                (other.first(), other.last(), other.get(other.len() >> 1))
-            else {
+            let (Some(o_first), Some(o_last), Some(o_middle)) = (
+                other.points.first(),
+                other.points.last(),
+                other.points.get(other.points.len() >> 1),
+            ) else {
                 return false;
             };
             let (o_first, o_last) = (o_first.p, o_last.p);
@@ -1571,12 +1600,12 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             ends && norm(sub(o_middle.p, middle)) < ctx.link * 1e3
         });
         if !twin {
-            unique.push(arc);
+            unique.push(Arc { kind, points });
         }
     }
     let mut starts: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
     for (index, arc) in unique.iter().enumerate() {
-        let Some(start) = arc.first() else {
+        let Some(start) = arc.points.first() else {
             continue;
         };
         let key = key_of(start.p);
@@ -1593,7 +1622,8 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
     }
     let mut used = vec![false; unique.len()];
     let following = |index: usize, used: &[bool]| -> Option<usize> {
-        let end = unique.get(index)?.last()?.p;
+        let arc = unique.get(index)?;
+        let end = arc.points.last()?.p;
         if at_vertex(end) {
             return None;
         }
@@ -1603,10 +1633,13 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             .copied()
             .find(|&candidate| {
                 used.get(candidate).is_some_and(|&u| !u)
-                    && unique
-                        .get(candidate)
-                        .and_then(|arc| arc.first())
-                        .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
+                    && unique.get(candidate).is_some_and(|other| {
+                        other.kind == arc.kind
+                            && other
+                                .points
+                                .first()
+                                .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
+                    })
             })
     };
     let mut curves: Vec<Curve> = Vec::new();
@@ -1615,6 +1648,9 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             Some(u) if !*u => *u = true,
             _ => continue,
         }
+        let Some(kind) = unique.get(first).map(|arc| arc.kind) else {
+            continue;
+        };
         let mut chain = vec![first];
         let mut next = following(first, &used);
         while let Some(n) = next {
@@ -1627,7 +1663,7 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
         let mut points: Vec<CurvePoint> = Vec::new();
         for index in chain {
             let skip = usize::from(!points.is_empty());
-            if let Some(part) = unique.get(index).and_then(|arc| arc.get(skip..)) {
+            if let Some(part) = unique.get(index).and_then(|arc| arc.points.get(skip..)) {
                 points.extend_from_slice(part);
             }
         }
@@ -1638,7 +1674,11 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
         if closed {
             points.pop();
         }
-        curves.push(Curve { closed, points });
+        curves.push(Curve {
+            closed,
+            kind,
+            points,
+        });
     }
     // An open chain may have been started in its middle: join chains whose ends meet.
     loop {
@@ -1656,6 +1696,7 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             for (j, other) in curves.iter().enumerate() {
                 if j != i
                     && !other.closed
+                    && other.kind == curve.kind
                     && other
                         .points
                         .first()
@@ -1761,7 +1802,11 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
             let away_of =
                 |i: usize, at_end: bool| curves.get(i).map_or([f64::NAN; 3], |c| away(c, at_end));
             for (a, &(i, i_end)) in ends.iter().enumerate() {
+                let kind_i = curves.get(i).map(|c| c.kind);
                 for &(j, j_end) in ends.iter().skip(a + 1) {
+                    if curves.get(j).map(|c| c.kind) != kind_i {
+                        continue;
+                    }
                     let d = dot(away_of(i, i_end), away_of(j, j_end));
                     if d < -std::f64::consts::FRAC_1_SQRT_2 && best.is_none_or(|b| d < b.0) {
                         best = Some((d, i, i_end, j, j_end));
@@ -1783,6 +1828,7 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
         let (Some(curve_i), Some(curve_j)) = (curves.get(i), curves.get(j)) else {
             break;
         };
+        let kind = curve_i.kind;
         // i's paired end last, j's paired end first.
         let mut head = curve_i.points.clone();
         if !i_end {
@@ -1797,6 +1843,7 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
         if let Some(slot) = curves.get_mut(keep) {
             *slot = Curve {
                 closed: false,
+                kind,
                 points: head,
             };
         }
@@ -1850,5 +1897,55 @@ mod tests {
             })
             .collect();
         assert_eq!(unfolded(arc(&circle), 1e-9).len(), circle.len());
+    }
+
+    /// Arcs of different `CurveKind` meeting end-to-end (directly or straight
+    /// through a vertex) are never merged into one curve, while matching kinds join.
+    #[test]
+    fn join_arcs_never_merges_different_curve_kinds() {
+        let ctx = Ctx {
+            tolerance: 1e-11,
+            link: 1e-7,
+            resolution: 1e-5,
+            pad: 1e-12,
+            max_step: 0.02,
+            max_turn: 0.06,
+            budget: 1000,
+            visits: 0,
+        };
+        let crossing_1 = Arc {
+            kind: CurveKind::Crossing,
+            points: arc(&[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]),
+        };
+        let crossing_2 = Arc {
+            kind: CurveKind::Crossing,
+            points: arc(&[[0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        };
+        let tangent = Arc {
+            kind: CurveKind::Tangent,
+            points: arc(&[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
+        };
+
+        // Without vertex: crossing_1 + crossing_2 merge, tangent stays separate.
+        let curves = join_arcs(
+            vec![crossing_1.clone(), crossing_2.clone(), tangent.clone()],
+            &[],
+            &ctx,
+        );
+        assert_eq!(curves.len(), 2);
+        assert_eq!(curves[0].kind, CurveKind::Crossing);
+        assert_eq!(curves[0].points.len(), 3);
+        assert_eq!(curves[1].kind, CurveKind::Tangent);
+        assert_eq!(curves[1].points.len(), 2);
+
+        // Collinear through a vertex at [1, 0, 0]: crossing and tangent still stay separate.
+        let through = join_arcs(
+            vec![crossing_1, crossing_2, tangent],
+            &[[1.0, 0.0, 0.0]],
+            &ctx,
+        );
+        assert_eq!(through.len(), 2);
+        assert_eq!(through[0].kind, CurveKind::Crossing);
+        assert_eq!(through[1].kind, CurveKind::Tangent);
     }
 }

@@ -408,6 +408,11 @@ fn write_steps(path: &Path, bytes: &[u8], backup: bool, stop: Option<Step>, writ
         return write_in_place(path, bytes, true).map(|file| written(&file));
     }
     let permissions = fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.permissions());
+    // Windows never replaces a read-only file (Unix does). Refused before anything is written, so
+    // the backup is not refreshed (or made read-only) by a save that can't go through.
+    if cfg!(windows) && permissions.as_ref().is_some_and(fs::Permissions::readonly) {
+        return Err(explain_refusal(std::io::Error::from_raw_os_error(5), true, true));
+    }
     let tmp = temp_beside(path, "new");
     if let Err(e) =
         write_synced(&tmp, bytes, true, permissions.as_ref()).map(|file| written(&file)).and_then(|_| keep_permissions(&permissions, &tmp))
@@ -2072,6 +2077,38 @@ mod rename_retry_tests {
         assert!(stale_temps(&path).is_empty());
         fs::set_permissions(&path, writable).unwrap();
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// A save Windows refuses because the design is read-only leaves its backup as it was: still
+    /// the version before, linked or copied, and not made read-only, so the save after the file is
+    /// made writable again goes through.
+    #[cfg(windows)]
+    #[test]
+    fn a_refused_save_of_a_read_only_design_keeps_its_backup() {
+        for refused in [false, true] {
+            super::tests::LINKS_REFUSED.with(|r| r.set(refused));
+            let d = std::env::temp_dir().join(format!("solidcraft-read-only-bak-{refused}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir(&d).unwrap();
+            let p = d.join("plate.sc");
+            write_atomic(&p, b"one", true).unwrap();
+            write_atomic(&p, b"two", true).unwrap();
+            let writable = fs::metadata(&p).unwrap().permissions();
+            let mut read_only = writable.clone();
+            read_only.set_readonly(true);
+            fs::set_permissions(&p, read_only).unwrap();
+            let error = write_atomic(&p, b"three", true).unwrap_err();
+            assert!(error.to_string().contains("the file is read-only"), "refused {refused}: {error}");
+            assert_eq!(fs::read(&p).unwrap(), b"two", "refused {refused}");
+            assert_eq!(fs::read(backup_path(&p)).unwrap(), b"one", "refused {refused}: the backup is the version before");
+            assert!(stale_temps(&p).is_empty(), "refused {refused}");
+            fs::set_permissions(&p, writable).unwrap();
+            let again = write_atomic(&p, b"four", true);
+            assert!(again.is_ok(), "refused {refused}: {again:?}");
+            assert_eq!((fs::read(&p).unwrap(), fs::read(backup_path(&p)).unwrap()), (b"four".to_vec(), b"two".to_vec()), "refused {refused}");
+            fs::remove_dir_all(d).unwrap();
+        }
+        super::tests::LINKS_REFUSED.with(|r| r.set(false));
     }
 
     #[cfg(windows)]

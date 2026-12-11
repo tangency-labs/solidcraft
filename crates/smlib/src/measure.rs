@@ -103,6 +103,7 @@ impl Brep {
 /// The closed forms of the primitives' measures, for the tests.
 #[cfg(test)]
 pub(crate) mod closed {
+    use cad_geom::det::DetMath;
     use std::f64::consts::PI;
 
     /// Area, volume, centroid, Ixx, Iyy, Izz about it (products are 0 for all), and the exact box.
@@ -168,7 +169,7 @@ pub(crate) mod closed {
         }
         let zc = mz / v;
         let ixx = izz / 2.0 + zz - v * zc * zc;
-        let s = ((rb - rt).powi(2) + h * h).sqrt();
+        let s = ((rb - rt).det_powi(2) + h * h).sqrt();
         let m = rb.max(rt);
         Closed {
             area: PI * (rb * rb + rt * rt + (rb + rt) * s),

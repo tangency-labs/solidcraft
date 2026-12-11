@@ -3,6 +3,7 @@
 
 #![allow(clippy::indexing_slicing, clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::float_cmp)]
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_PI_3, FRAC_PI_4};
 
 use crate::weld_symbol::*;
@@ -27,7 +28,7 @@ fn arc(face: Point2, tangent: Vec2, outward: Vec2, contour: WeldContour) -> (Poi
 }
 
 fn point_at(center: Point2, radius: f64, angle: f64) -> Point2 {
-    center + Vec2::new(angle.cos(), angle.sin()) * radius
+    center + Vec2::new(angle.det_cos(), angle.det_sin()) * radius
 }
 
 /// A butt face on the x axis facing up, and a fillet face tilted a quarter of a right angle.
@@ -93,7 +94,7 @@ fn convex_bulges_outward_and_concave_inward() {
             let bulge = (crown - chord_middle).dot(outward);
             assert!(side * bulge > 0.0, "{contour:?} bulge {bulge}");
             // The sagitta of a sixty-degree arc is r (1 - cos 30 degrees).
-            assert!((bulge.abs() - radius * (1.0 - (FRAC_PI_3 / 2.0).cos())).abs() < 1e-9);
+            assert!((bulge.abs() - radius * (1.0 - (FRAC_PI_3 / 2.0).det_cos())).abs() < 1e-9);
         }
     }
 }
@@ -143,7 +144,7 @@ fn v_groove_height_of_an_equilateral_groove() {
     for width in [1e-6, 1.0, 5.0, 123.4] {
         let height = v_groove_height(width).unwrap();
         // Two sides of length `w` and an opening `w` make an equilateral triangle.
-        let side = (height * height + (width / 2.0).powi(2)).sqrt();
+        let side = (height * height + (width / 2.0).det_powi(2)).sqrt();
         assert!((side - width).abs() < 1e-9 * width.max(1.0));
     }
 }

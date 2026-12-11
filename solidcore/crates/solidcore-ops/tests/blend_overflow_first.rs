@@ -241,9 +241,12 @@ fn a_plate_s_whole_top_rounded_past_its_thickness_is_trimmed_at_its_bottom() {
 
 /// The same plate's front side alone, rounded 1.3, is refused naming the radius that fits: its
 /// round would overflow the wall and run on past its ends onto the corners' cylindrical walls,
-/// which do not cut it (an open end is cut only by a plane). The largest radius that fits keeps
-/// its rail on the wall: the thickness less the fit margin (a thousand of the edge's
-/// tolerances, 0.01 here), 1.09, which builds.
+/// which do not cut it (an open end is cut only by a plane). A radius that fits keeps its rail
+/// on the wall, so is under the thickness: the kernel's estimate is the thickness less the fit
+/// margin (a thousand of the edge's tolerances, 0.01 here), 1.09, and the size named is the
+/// one next under the thickness that a search for the largest takes (its steps are 0.001 for
+/// a round asked at 1.3), 1.099, which builds (#27832: the refusal named 1.09 and the search
+/// then built 1.099).
 #[test]
 fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickness() {
     use solidcore_ops::{Error, FitKind};
@@ -260,14 +263,72 @@ fn a_plate_s_side_alone_rounded_past_its_thickness_is_refused_naming_its_thickne
         other => panic!("{other:?}"),
     };
     let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), front);
+    let step = solidcore_ops::fit_step(1.3);
+    assert!(step < margin, "{step} {margin}");
     assert!(
-        (size - (h - margin)).abs() <= 1e-10,
+        (size - (h - step)).abs() <= 1e-10,
         "{size} against {}",
-        h - margin
+        h - step
     );
     blend(&b, Blend::Round, &[front], &[size], &[], Corners::Filled).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+/// A single corner arc on the same plate should give the usable radius when the
+/// rolling ball would carry its rail past the bottom.
+#[test]
+fn a_plate_s_corner_arc_alone_reports_the_radius_that_fits() {
+    use solidcore_ops::{Error, FitKind, RoomReason};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let h = 1.1;
+    let (b, edges) = rounded_plate(h);
+    let arc = edges[4];
+    let size = match blend(&b, Blend::Round, &[arc], &[1.3], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size,
+            kind: FitKind::Radius,
+            why: Some(RoomReason::RailLeavesFace),
+            ..
+        }) => size,
+        other => panic!("{other:?}"),
+    };
+    // under the thickness by a step of a search for the largest (0.001 for a round asked at
+    // 1.3), not by the kernel's margin (0.01), which that search then passed (#27832)
+    let margin = 1000.0 * edge_tolerance(&b.to_smb(false).unwrap(), arc);
+    assert!(size > h - margin && size < h, "size {size}");
+    assert!((size - 1.099).abs() <= 1e-12, "size {size}");
+    let made = blend(&b, Blend::Round, &[arc], &[size], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.solid_count().unwrap(), 1);
+}
+
+#[test]
+fn a_bore_near_the_corner_blocks_the_wall_height_certificate() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cylinder, BooleanOp, Error, FitKind};
+
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let (plate, _) = rounded_plate(1.1);
+    let diagonal = std::f64::consts::FRAC_1_SQRT_2;
+    let z = 7.4 * diagonal;
+    let bore = make_cylinder([22.0 + z, -12.0 - z, -1.0], 0.18, 3.0).unwrap();
+    let plate = boolean(plate, bore, BooleanOp::Subtract).unwrap().unwrap();
+    let corner = [22.0 + 8.0 * diagonal, -12.0 - 8.0 * diagonal, 1.1];
+    let arc = edges_at(&plate.to_smb(false).unwrap(), &[corner])[0];
+    let refusal = blend(&plate, Blend::Round, &[arc], &[1.3], &[], Corners::Filled).unwrap_err();
+    if let Error::TooLarge {
+        size,
+        kind: FitKind::Radius,
+        ..
+    } = refusal
+    {
+        assert!(
+            (size - 1.09).abs() > 1e-9,
+            "the cap rail meets the bore before the wall's foot sets its limit"
+        );
+    }
 }
 
 /// A round whose G^n section certificate starts with every first span unproved builds within

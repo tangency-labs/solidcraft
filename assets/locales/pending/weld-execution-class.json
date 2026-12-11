@@ -1,0 +1,9 @@
+{
+  "en": { "cmd.weld.execution_class": "Execution Class" },
+  "ar": { "cmd.weld.execution_class": "فئة التنفيذ" },
+  "de": { "cmd.weld.execution_class": "Ausführungsklasse" },
+  "he": { "cmd.weld.execution_class": "דרגת ביצוע" },
+  "ja": { "cmd.weld.execution_class": "施工クラス" },
+  "vi": { "cmd.weld.execution_class": "Cấp thi công" },
+  "zh": { "cmd.weld.execution_class": "执行等级" }
+}

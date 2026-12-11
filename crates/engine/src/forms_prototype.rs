@@ -1,9 +1,9 @@
 //! Transactional Forms editing sessions. Saved source lives in doc::forms::Definition.
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
+use solidcraft_feature_forms::{Cage, SurfacePreview, primitives::Parameters};
 use solidcraft_geom::prelude::*;
-use solidcraft_geom::subdivision::{Cage, SurfacePreview, primitives::Parameters};
-use solidcraft_kernel::api::record::Vec3;
+use solidcraft_kernel::api::Vec3;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -28,10 +28,10 @@ type InsertRecord = ([usize; 2], f64);
 struct Snapshot {
     repair: Option<String>,
     imported: Option<Box<crate::doc::forms::Imported>>,
-    pipe_segments: Vec<crate::geom::subdivision::pipe_network::SegmentGeometry>,
+    pipe_segments: Vec<solidcraft_feature_forms::pipe_network::SegmentGeometry>,
     pipe: Option<Box<crate::doc::forms::Pipe>>,
     profile: Option<Box<crate::doc::forms::Profile>>,
-    report: Option<solidcraft_geom::subdivision::matching::Report>,
+    report: Option<solidcraft_feature_forms::matching::Report>,
     matching: Option<Box<crate::doc::forms::Matching>>,
     parts: std::collections::BTreeMap<u64, Part>,
     consumed: std::collections::BTreeMap<u64, std::sync::Arc<crate::doc::Feature>>,
@@ -40,14 +40,14 @@ struct Snapshot {
     cage: Cage,
     levels: usize,
     parameters: Parameters,
-    symmetry: Option<solidcraft_geom::subdivision::symmetry::Symmetry>,
-    hierarchy: Option<solidcraft_geom::subdivision::hierarchy::Hierarchy>,
+    symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
+    hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
 }
 
 #[derive(Clone)]
 enum ExtrusionSource {
     Base(Cage),
-    Hierarchical(Box<solidcraft_geom::subdivision::hierarchy::Hierarchy>, Option<solidcraft_geom::subdivision::symmetry::Symmetry>),
+    Hierarchical(Box<solidcraft_feature_forms::hierarchy::Hierarchy>, Option<solidcraft_feature_forms::symmetry::Symmetry>),
 }
 
 #[derive(Clone)]
@@ -73,10 +73,10 @@ pub struct Form {
     pub repair: Option<String>,
     pub(crate) repair_context: Option<RepairContext>,
     pub imported: Option<Box<crate::doc::forms::Imported>>,
-    pub pipe_segments: Vec<crate::geom::subdivision::pipe_network::SegmentGeometry>,
+    pub pipe_segments: Vec<solidcraft_feature_forms::pipe_network::SegmentGeometry>,
     pub pipe: Option<Box<crate::doc::forms::Pipe>>,
     pub profile: Option<Box<crate::doc::forms::Profile>>,
-    pub match_report: Option<solidcraft_geom::subdivision::matching::Report>,
+    pub match_report: Option<solidcraft_feature_forms::matching::Report>,
     pub matching: Option<Box<crate::doc::forms::Matching>>,
     pub parts: std::collections::BTreeMap<u64, Part>,
     pub(crate) consumed: std::collections::BTreeMap<u64, std::sync::Arc<crate::doc::Feature>>,
@@ -88,9 +88,9 @@ pub struct Form {
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
     pub cage: Cage,
     pub logical: Cage,
-    pub hierarchy: Option<solidcraft_geom::subdivision::hierarchy::Hierarchy>,
+    pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
     pub parameters: Parameters,
-    pub symmetry: Option<solidcraft_geom::subdivision::symmetry::Symmetry>,
+    pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     pub editing_feature: Option<u64>,
     pub surface: Arc<SurfacePreview>,
     pub levels: usize,
@@ -128,7 +128,7 @@ impl ResponseCache {
 pub(crate) struct DimensionShape {
     pub definition: crate::doc::forms::Definition,
     pub bounds: crate::geom::Aabb3,
-    pub match_report: Option<solidcraft_geom::subdivision::matching::Report>,
+    pub match_report: Option<solidcraft_feature_forms::matching::Report>,
 }
 
 impl Form {
@@ -278,8 +278,10 @@ impl Form {
                 return Err(error("the Form Surface CAD rim is fixed"));
             }
         }
-        let symmetry =
-            self.symmetry.as_ref().map(|s| solidcraft_geom::subdivision::symmetry::Symmetry::new(&cage, s.axis)).transpose().map_err(error)?;
+        let symmetry = self.symmetry.as_ref().map(|s| s.rederive(&cage)).transpose().map_err(error)?;
+        self.install_base(cage, symmetry)
+    }
+    fn install_base(&mut self, cage: Cage, symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>) -> Result<()> {
         if let Some(symmetry) = &symmetry {
             symmetry.validate_reflection(&cage).map_err(error)?;
             symmetry::validate_layout(&cage, None, symmetry)?;
@@ -289,7 +291,7 @@ impl Form {
             return Err(error("changing a matched opening's topology requires matching the new opening again"));
         }
         let surface = Self::preview(&cage, None, self.matching.as_deref(), self.profile.as_deref(), levels)?.0;
-        if cage == self.cage && self.hierarchy.is_none() {
+        if cage == self.cage && symmetry == self.symmetry && self.hierarchy.is_none() {
             return Ok(());
         }
         self.checkpoint();
@@ -403,7 +405,7 @@ impl Form {
     }
     fn preview(
         cage: &Cage,
-        hierarchy: Option<&solidcraft_geom::subdivision::hierarchy::Hierarchy>,
+        hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>,
         matching: Option<&crate::doc::forms::Matching>,
         profile: Option<&crate::doc::forms::Profile>,
         levels: usize,
@@ -417,7 +419,7 @@ impl Form {
             }
             matching.validate(cage, hierarchy)?;
             let order = matching.evaluation_order(cage, hierarchy)?;
-            let surface = solidcraft_geom::subdivision::matching::preview(cage, order, levels).map_err(error)?;
+            let surface = solidcraft_feature_forms::matching::preview(cage, order, levels).map_err(error)?;
             return match hierarchy {
                 Some(h) => h.layout_surface(cage, surface).map_err(error),
                 None => Ok((surface, cage.clone())),
@@ -447,11 +449,7 @@ impl Form {
             hierarchy: self.hierarchy.clone(),
         }
     }
-    pub fn apply_matching(
-        &mut self,
-        definition: crate::doc::forms::Definition,
-        report: solidcraft_geom::subdivision::matching::Report,
-    ) -> Result<()> {
+    pub fn apply_matching(&mut self, definition: crate::doc::forms::Definition, report: solidcraft_feature_forms::matching::Report) -> Result<()> {
         self.install_matching(definition, report, true)
     }
     /// Incorporate a qualified release solve into the existing edit gesture.
@@ -459,7 +457,7 @@ impl Form {
     pub fn refresh_match_preview(
         &mut self,
         definition: crate::doc::forms::Definition,
-        report: solidcraft_geom::subdivision::matching::Report,
+        report: solidcraft_feature_forms::matching::Report,
     ) -> Result<()> {
         if self.definition() == definition {
             self.match_report = Some(report);
@@ -501,7 +499,7 @@ impl Form {
     fn install_matching(
         &mut self,
         definition: crate::doc::forms::Definition,
-        report: solidcraft_geom::subdivision::matching::Report,
+        report: solidcraft_feature_forms::matching::Report,
         checkpoint: bool,
     ) -> Result<()> {
         let (surface, logical) = Self::preview(
@@ -656,9 +654,9 @@ impl Form {
         Ok(())
     }
 
-    fn insertion_topology_chains(&self, chains: &[&[InsertRecord]]) -> Result<(solidcraft_geom::subdivision::hierarchy::Hierarchy, Vec<usize>)> {
+    fn insertion_topology_chains(&self, chains: &[&[InsertRecord]]) -> Result<(solidcraft_feature_forms::hierarchy::Hierarchy, Vec<usize>)> {
         let hierarchy =
-            self.hierarchy.clone().map_or_else(|| solidcraft_geom::subdivision::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
+            self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         let mut plans = Vec::new();
         let mut union = std::collections::BTreeMap::new();
         for records in chains {
@@ -776,7 +774,7 @@ impl Form {
         candidate.matching = None;
         candidate.match_report = None;
         if checkpoint && candidate.hierarchy.is_none() {
-            candidate.hierarchy = Some(solidcraft_geom::subdivision::hierarchy::Hierarchy::new(candidate.cage.clone()).map_err(error)?);
+            candidate.hierarchy = Some(solidcraft_feature_forms::hierarchy::Hierarchy::new(candidate.cage.clone()).map_err(error)?);
         }
         candidate.extrude_drag(faces, edges, displacement, checkpoint)?;
         Ok((candidate, original))
@@ -808,7 +806,7 @@ impl Form {
         let displacement = self.placement.local_vector(displacement);
         let source = if checkpoint {
             let hierarchy = if self.hierarchy.is_none() && self.symmetry.is_some() {
-                Some(solidcraft_geom::subdivision::hierarchy::Hierarchy::new(self.cage.clone()).map_err(error)?)
+                Some(solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()).map_err(error)?)
             } else {
                 self.hierarchy.clone()
             };
@@ -898,8 +896,7 @@ impl Form {
         self.delete_logical_faces_at_tolerance(faces, 0.01)
     }
     pub(crate) fn delete_logical_faces_at_tolerance(&mut self, faces: &[usize], tolerance: f64) -> Result<()> {
-        let h =
-            self.hierarchy.clone().map_or_else(|| solidcraft_geom::subdivision::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
+        let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         let deleting_cap = faces.iter().any(|&id| h.is_quad_cap_face(id));
         let next = h.delete_faces(faces).map_err(error)?;
         if !deleting_cap {
@@ -921,8 +918,7 @@ impl Form {
         self.adopt_hierarchy(next, true)
     }
     pub fn dissolve_logical_edges(&mut self, edges: &[[usize; 2]]) -> Result<()> {
-        let h =
-            self.hierarchy.clone().map_or_else(|| solidcraft_geom::subdivision::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
+        let h = self.hierarchy.clone().map_or_else(|| solidcraft_feature_forms::hierarchy::Hierarchy::new(self.cage.clone()), Ok).map_err(error)?;
         self.adopt_hierarchy(h.dissolve_edges(edges).map_err(error)?, true)
     }
     pub(crate) fn collapse_boundary(&mut self, vertices: [usize; 2], tolerance: f64) -> Result<()> {
@@ -934,17 +930,12 @@ impl Form {
         self.adopt_hierarchy(hierarchy, true)
     }
 
-    fn adopt_hierarchy(&mut self, h: solidcraft_geom::subdivision::hierarchy::Hierarchy, checkpoint: bool) -> Result<()> {
+    fn adopt_hierarchy(&mut self, h: solidcraft_feature_forms::hierarchy::Hierarchy, checkpoint: bool) -> Result<()> {
         if self.profile.is_some() {
             return Err(error("Form Surface keeps its original regular guide grid"));
         }
         let cage = h.evaluate().map_err(error)?;
-        let symmetry = self
-            .symmetry
-            .as_ref()
-            .map(|s| solidcraft_geom::subdivision::symmetry::Symmetry::at(&cage, s.axis, s.origin))
-            .transpose()
-            .map_err(error)?;
+        let symmetry = self.symmetry.as_ref().map(|s| s.rederive(&cage)).transpose().map_err(error)?;
         let levels = cage.preview_level(self.levels).map_err(error)?;
         let (surface, logical) = Self::preview(&cage, Some(&h), self.matching.as_deref(), self.profile.as_deref(), levels)?;
         if let Some(symmetry) = &symmetry {
@@ -1115,12 +1106,9 @@ impl Form {
                 let mut basis = self.cage.clone();
                 basis.points.fill(Vec3::ZERO);
                 basis.points.get_mut(control).ok_or_else(|| error("invalid surface control"))?.x = 1.0;
-                let evaluated = solidcraft_geom::subdivision::matching::evaluated_vertices(
-                    &basis,
-                    self.matching.as_ref().map_or(0, |m| m.config.order),
-                    self.levels,
-                )
-                .map_err(error)?;
+                let evaluated =
+                    solidcraft_feature_forms::matching::evaluated_vertices(&basis, self.matching.as_ref().map_or(0, |m| m.config.order), self.levels)
+                        .map_err(error)?;
                 for (row, &vertex) in indices.iter().enumerate() {
                     let coefficient = evaluated.get(vertex).ok_or_else(|| error("invalid response vertex"))?.x;
                     *matrix.get_mut(row).and_then(|r| r.get_mut(column)).ok_or_else(|| error("invalid response matrix"))? = coefficient;
@@ -1196,7 +1184,7 @@ impl Form {
                 for (column, &vertex) in indices.iter().enumerate() {
                     let basis = h.basis(vertex).map_err(error)?;
                     let evaluated = if surface {
-                        solidcraft_geom::subdivision::matching::evaluated_vertices(&basis, order, self.levels).map_err(error)?
+                        solidcraft_feature_forms::matching::evaluated_vertices(&basis, order, self.levels).map_err(error)?
                     } else {
                         basis.points
                     };
@@ -1293,7 +1281,8 @@ impl Form {
             "consumed_features":self.consumed.keys().copied().collect::<Vec<_>>(),
             "imported":self.imported,"hierarchy":self.hierarchy,"pipe":self.pipe,"pipe_segments":self.pipe_segments,"profile":self.profile,"matching":self.matching,"match_report":self.match_report,
             "edge_creases":self.cage.edge_creases,"vertex_creases":self.cage.vertex_creases,
-            "symmetry":self.symmetry.as_ref().map(|s|s.axis),
+            "symmetry":self.symmetry.as_ref().and_then(|s|s.own_plane()),
+            "symmetry_plane":self.symmetry_plane().map(|(origin,normal)|json!({"origin":[origin.x,origin.y,origin.z],"normal":[normal.x,normal.y,normal.z]})),
             "levels":self.levels,"triangles":self.surface.mesh.triangles.len(),"undo":self.undo.len(),"redo":self.redo.len(),"revision":self.revision})
     }
     pub fn set_symmetry(&mut self, axis: Option<usize>) -> Result<()> {
@@ -1306,7 +1295,7 @@ impl Form {
         if self.profile.is_some() && axis.is_some() {
             return Err(error("Form Surface keeps its fixed source boundary"));
         }
-        let symmetry = axis.map(|axis| solidcraft_geom::subdivision::symmetry::Symmetry::new(&self.cage, axis)).transpose().map_err(error)?;
+        let symmetry = axis.map(|axis| solidcraft_feature_forms::symmetry::Symmetry::new(&self.cage, axis)).transpose().map_err(error)?;
         if let Some(symmetry) = &symmetry {
             self.validate_logical_symmetry(symmetry)?;
             symmetry.validate_reflection(&self.cage).map_err(error)?;
@@ -1386,6 +1375,7 @@ pub(crate) fn checked_finish_options(
     if let Some(operation) = &options.operation {
         use crate::doc::Operation;
         let operation = match (operation.len() <= 32).then(|| Operation::parse(operation)).flatten() {
+            Some(Operation::NewBody) if Operation::names_new_component(operation) => "new_component",
             Some(Operation::NewBody) => "new",
             Some(Operation::Join) => "join",
             Some(Operation::Cut) => "cut",

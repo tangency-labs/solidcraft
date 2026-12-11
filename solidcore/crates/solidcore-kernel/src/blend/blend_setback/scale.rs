@@ -214,8 +214,8 @@ impl Model<'_> {
         Ok(out)
     }
 
-    /// `model`: the model's fill at scale k, its probe at degree 9 (`probe`), or the fill
-    /// itself (taken certified: `true`).
+    /// `model`: the model's fill at scale k, its probe at degree 9 (`probe`), or whether the
+    /// fill itself is certified at some degree (`true`; [`Probe::certify_only`]).
     fn run(
         &self,
         k: f64,
@@ -228,6 +228,7 @@ impl Model<'_> {
         let tol = 1.0e-9 * (1.0 + k * self.size);
         let mut as_fill = Probe {
             fill: true,
+            certify_only: true,
             ..Probe::default()
         };
         let is_probe = probe.is_some();
@@ -271,6 +272,33 @@ pub fn certified_scale(
     setbacks: &[f64],
     most: Option<&[f64]>,
 ) -> core::result::Result<CertifiedScale, Refusal> {
+    certified_scale_on(kernel, faces, edges, setbacks, most, round_depth())
+}
+
+/// How many steps of the search a round looks ahead: 1 (one attempt at a time) on wasm or
+/// with fewer than three threads, else the most whose attempts (`2^depth - 1`) the threads
+/// hold, at most [`MOST_ROUND_DEPTH`].
+fn round_depth() -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let mut depth = 1;
+    while depth < MOST_ROUND_DEPTH && (1_usize << (depth + 1)) - 1 <= threads {
+        depth += 1;
+    }
+    depth
+}
+
+/// [`certified_scale`], its rounds looking `depth` steps ahead (the same result for any).
+fn certified_scale_on(
+    kernel: &Kernel,
+    faces: &[Face],
+    edges: &[Edge],
+    setbacks: &[f64],
+    most: Option<&[f64]>,
+    depth: usize,
+) -> core::result::Result<CertifiedScale, Refusal> {
     let mut work = FillStats::default();
     let mut size = 0.0;
     for &x in setbacks {
@@ -289,47 +317,209 @@ pub fn certified_scale(
         most,
         size,
     };
+    // The search's attempts in rounds of `depth` steps: every index the next steps could ask,
+    // whatever the verdicts, side by side, then the path the verdicts take (solidcore#3574).
+    // An attempt reads only its index, so the path's attempts are the same on any number of
+    // threads, and only theirs are counted.
+    let mut search = Search::First;
     let mut attempts = 0;
-    let mut certified = |i: i32| {
-        attempts += 1;
-        ctx.run(f64::from(i) / 1000.0, None, &mut work)
-    };
-    if certified(1000)? {
-        return Ok(CertifiedScale {
-            scale: 1.0,
-            solves: work.solves,
-            attempts,
-            qp_rows_built: work.qp_rows_built,
-            qp_peak_rows_held: work.qp_peak_rows_held,
-            qp_steps: work.qp_steps,
-            reason: None,
-        });
+    while search.index().is_some() {
+        let (path, next) = ctx.round(search, depth)?;
+        for attempt in &path {
+            attempts += 1;
+            work.add(&attempt.work);
+        }
+        search = next;
     }
-    if !certified(2000)? {
-        return Ok(CertifiedScale {
-            scale: 0.0,
-            solves: work.solves,
-            attempts,
-            qp_rows_built: work.qp_rows_built,
-            qp_peak_rows_held: work.qp_peak_rows_held,
-            qp_steps: work.qp_steps,
-            reason: Some(
+    let (scale, reason) = match search {
+        Search::Done(1000) => (1.0, None),
+        Search::Done(0) => (
+            0.0,
+            Some(
                 "SmBlendSetback: no G1 fill is certified convex at the corner's setbacks up to twice them",
             ),
-        });
-    }
-    // The smallest certifying scale on the grid whose neighbour below fails;
-    // monotonicity checked, not proved. Both ends of the final bracket were tested.
-    let hi = bisect_thousandths(1000, 2000, &mut certified)?;
+        ),
+        Search::Done(hi) => (f64::from(hi) / 1000.0, None),
+        _ => return Err(scale_search_ended()),
+    };
     Ok(CertifiedScale {
-        scale: f64::from(hi) / 1000.0,
+        scale,
         solves: work.solves,
         attempts,
         qp_rows_built: work.qp_rows_built,
         qp_peak_rows_held: work.qp_peak_rows_held,
         qp_steps: work.qp_steps,
-        reason: None,
+        reason,
     })
+}
+
+/// Where [`certified_scale`]'s search stands: the grid index it asks next, or its answer.
+/// From the setbacks themselves (1000) it returns 1 if they certify; else from twice them
+/// (2000) 0 if that fails; else it bisects as [`bisect_thousandths`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Search {
+    /// At the setbacks themselves.
+    First,
+    /// At twice them, the setbacks having failed.
+    Second,
+    /// Between `lo`, which fails, and `hi`, which certifies.
+    Bisect { lo: i32, hi: i32 },
+    /// The answer's index: 1000, 0 (none up to twice), or the bisection's `hi`.
+    Done(i32),
+}
+
+impl Search {
+    /// The index asked next; `None` once done.
+    fn index(self) -> Option<i32> {
+        match self {
+            Search::First => Some(1000),
+            Search::Second => Some(2000),
+            Search::Bisect { lo, hi } => Some((lo + hi) / 2),
+            Search::Done(_) => None,
+        }
+    }
+
+    /// The search after the index asked gave `certified`.
+    fn next(self, certified: bool) -> Search {
+        let (lo, hi) = match (self, certified) {
+            (Search::First, true) => return Search::Done(1000),
+            (Search::First, false) => return Search::Second,
+            (Search::Second, false) => return Search::Done(0),
+            (Search::Second, true) => (1000, 2000),
+            (Search::Bisect { lo, hi }, true) => (lo, (lo + hi) / 2),
+            (Search::Bisect { lo, hi }, false) => ((lo + hi) / 2, hi),
+            (Search::Done(i), _) => return Search::Done(i),
+        };
+        if hi - lo > 1 {
+            Search::Bisect { lo, hi }
+        } else {
+            Search::Done(hi)
+        }
+    }
+}
+
+/// One fill of the search: its verdict and its work.
+struct Attempt {
+    certified: bool,
+    work: FillStats,
+}
+
+impl FillStats {
+    /// Adds an attempt's work to the search's.
+    fn add(&mut self, other: &FillStats) {
+        self.solves = self.solves.saturating_add(other.solves);
+        self.qp_rows_built = self.qp_rows_built.saturating_add(other.qp_rows_built);
+        self.qp_peak_rows_held = self.qp_peak_rows_held.max(other.qp_peak_rows_held);
+        self.qp_steps = self.qp_steps.saturating_add(other.qp_steps);
+    }
+}
+
+/// The most steps a round of the search looks ahead: 15 attempts side by side.
+const MOST_ROUND_DEPTH: usize = 4;
+
+/// A worker's stack: the fills' frames are not deep, but a plain thread's 2 MiB leaves
+/// little room.
+pub(super) const WORKER_STACK: usize = 16 << 20;
+
+impl Model<'_> {
+    /// The fill at index `i` of the grid.
+    fn attempt(&self, i: i32) -> core::result::Result<Attempt, Refusal> {
+        let mut work = FillStats::default();
+        let certified = self.run(f64::from(i) / 1000.0, None, &mut work)?;
+        Ok(Attempt { certified, work })
+    }
+
+    /// A round of the search from `search`: up to `depth` steps of it, and where it stands
+    /// after them. With `depth` above 1 (never on wasm), every index the steps could ask is
+    /// tried side by side first, each on its own thread with its own kernel
+    /// ([`Kernel::metadata_view`]) but the first, and the verdicts pick the path; the rest are
+    /// dropped. Each attempt reads only its index, so the path is the same as one step at a
+    /// time.
+    fn round(
+        &self,
+        search: Search,
+        depth: usize,
+    ) -> core::result::Result<(Vec<Attempt>, Search), Refusal> {
+        // the steps' tree, breadth first: node k's verdicts lead to 2k + 1 (fails) and
+        // 2k + 2 (certifies)
+        let nodes = (1_usize << depth.max(1)) - 1;
+        let mut tree: Vec<Search> = Vec::new();
+        tree.push(search);
+        while tree.len() < nodes {
+            let parent = *tree
+                .get((tree.len() - 1) / 2)
+                .ok_or_else(scale_search_ended)?;
+            tree.push(parent.next(tree.len() % 2 == 0));
+        }
+        let mut done: Vec<Option<core::result::Result<Attempt, Refusal>>> =
+            (0..nodes).map(|_| None).collect();
+        if nodes > 1 {
+            self.try_beside(&tree, &mut done);
+        }
+        // the path, its attempts made here where no worker made them
+        let mut path = Vec::new();
+        let mut k = 0;
+        let mut at = search;
+        while let (Some(i), Some(slot)) = (at.index(), done.get_mut(k)) {
+            let attempt = match slot.take() {
+                Some(made) => made?,
+                None => self.attempt(i)?,
+            };
+            at = at.next(attempt.certified);
+            k = 2 * k + 1 + usize::from(attempt.certified);
+            path.push(attempt);
+        }
+        Ok((path, at))
+    }
+
+    /// The attempts of `tree` (but its first, made on the path) on worker threads, into
+    /// `done`; a worker that did not start or finish leaves its slot empty.
+    fn try_beside(
+        &self,
+        tree: &[Search],
+        done: &mut [Option<core::result::Result<Attempt, Refusal>>],
+    ) {
+        let (faces, edges, setbacks, most, size) =
+            (self.faces, self.edges, self.setbacks, self.most, self.size);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = tree
+                .iter()
+                .skip(1)
+                .map(|node| {
+                    let i = node.index()?;
+                    let kernel = self.kernel.metadata_view(&self.kernel.context);
+                    std::thread::Builder::new()
+                        .stack_size(WORKER_STACK)
+                        .spawn_scoped(scope, move || {
+                            let model = Model {
+                                kernel: &kernel,
+                                faces,
+                                edges,
+                                setbacks,
+                                most,
+                                size,
+                            };
+                            model.attempt(i)
+                        })
+                        .ok()
+                })
+                .collect();
+            // the first on this thread meanwhile
+            if let (Some(i), Some(slot)) = (tree.first().and_then(|s| s.index()), done.first_mut())
+            {
+                *slot = Some(self.attempt(i));
+            }
+            // every worker joined here, the dropped ones too (a panic in one stays its own)
+            for (slot, worker) in done.iter_mut().skip(1).zip(workers) {
+                *slot = worker.and_then(|w| w.join().ok());
+            }
+        });
+    }
+}
+
+/// The search left in a state it cannot be in.
+fn scale_search_ended() -> Refusal {
+    Refusal::invalid("SmBlendSetback: the scale search did not end")
 }
 
 /// The bisection of [`certified_scale`]'s search on the grid of thousandths, shared by the
@@ -381,6 +571,71 @@ mod tests {
             })
             .collect();
         (faces, edges)
+    }
+
+    /// The search's rounds looking ahead on threads give what one step at a time gives:
+    /// every field, the work counts too (solidcore#3574), on corners that certify at once,
+    /// bisect, and certify nowhere.
+    #[test]
+    fn a_search_on_threads_is_the_search_on_one() {
+        let kernel = Kernel::default();
+        for (radii, setbacks, most) in [
+            ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0], None),
+            ([2.0, 3.0, 4.0], [4.5, 4.75, 4.5], Some([20.0, 20.0, 4.5])),
+            ([2.0, 3.0, 4.0], [4.25; 3], None),
+            ([5.0; 3], [8.0; 3], None),
+            ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0], Some([4.5, 4.75, 6.0])),
+        ] {
+            let (faces, edges) = corner(radii, 0, false);
+            let most = most.as_ref().map(<[_; 3]>::as_slice);
+            let one = certified_scale_on(&kernel, &faces, &edges, &setbacks, most, 1).unwrap();
+            for depth in 2..=MOST_ROUND_DEPTH {
+                let ahead =
+                    certified_scale_on(&kernel, &faces, &edges, &setbacks, most, depth).unwrap();
+                assert_eq!(one, ahead, "{radii:?} {setbacks:?} depth {depth}");
+                assert_eq!(one.scale.to_bits(), ahead.scale.to_bits());
+            }
+        }
+    }
+
+    /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
+    /// degrees one at a time: the same fill or refusal and the same work, built or certify
+    /// only, on corners whose fills certify at 9, below 9 only, or nowhere.
+    #[test]
+    fn lower_degrees_beside_nine_are_the_degrees_one_at_a_time() {
+        let kernel = Kernel::default();
+        for (radii, setbacks) in [
+            ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0]),
+            ([2.0, 3.0, 4.0], [4.25; 3]),
+            ([5.0; 3], [8.0; 3]),
+            ([5.0; 3], [5.5; 3]),
+        ] {
+            let (faces, edges) = corner(radii, 0, false);
+            for k in [1.0, 1.03, 1.06, 1.11, 1.3, 2.0] {
+                let ks: Vec<f64> = setbacks.iter().map(|s| s * k).collect();
+                let surfaces = model_rounds(&faces, &edges, &ks).unwrap();
+                let rounds: Vec<_> = surfaces.iter().map(ModelRound::round).collect();
+                for certify_only in [false, true] {
+                    let run = |lower_beside| {
+                        let mut probe = Probe {
+                            fill: true,
+                            certify_only,
+                            lower_beside,
+                            ..Probe::default()
+                        };
+                        let mut stats = FillStats::default();
+                        let made =
+                            fill_hole_probe(&kernel, &faces, &rounds, 1e-9, &mut probe, &mut stats);
+                        (format!("{made:?}"), stats)
+                    };
+                    assert_eq!(
+                        run(false),
+                        run(true),
+                        "{radii:?} {setbacks:?} at {k}, certify only {certify_only}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -480,7 +735,8 @@ mod tests {
     }
 
     /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`):
-    /// degree 9 first, then up from the least degree. An attempt whose degree 9 proves the
+    /// degree 9 first, then up from the least degree, and gives the same verdict; one that
+    /// certifies stops at its first certified degree. An attempt whose degree 9 proves the
     /// sector conditions unmet stops there with that one programme, its verdict that of every
     /// degree by degree raising (from the least degree up, each failing attempt of the first
     /// corner solved five, and on aarch64 one of degree 7 took 120,513 steps).
@@ -512,8 +768,17 @@ mod tests {
                 search.solves, search.qp_steps, own.solves, own.qp_steps
             );
             assert_eq!(fill.is_ok(), certifies, "scale {k}");
-            assert_eq!(search.solves, own.solves, "scale {k}");
-            assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+            if certifies {
+                // the attempt asks only whether a degree certifies (`Probe::certify_only`):
+                // it stops at the first that does, degree 9 where it is, and the corner's
+                // own fill goes on to its least certified degree, so the attempt does the
+                // same programmes up to there and none after
+                assert!(search.solves <= own.solves, "scale {k}");
+                assert!(search.qp_steps <= own.qp_steps, "scale {k}");
+            } else {
+                assert_eq!(search.solves, own.solves, "scale {k}");
+                assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+            }
             if !certifies {
                 assert_eq!(search.solves, 1, "degree 9's proof ends the attempt");
             }

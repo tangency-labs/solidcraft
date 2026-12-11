@@ -180,6 +180,9 @@ pub struct Strip<'u, 'b> {
     quiet: Option<(Option<egui::Id>, bool)>,
 }
 
+/// Points a second the strip scrolls under a drag held at its very end.
+const DRAG_SCROLL_SPEED: f32 = 600.0;
+
 /// Draws the steps in `rect`, scrolled sideways (`scroll` keeps its own scroll offset), the bar's
 /// rect being `bar_rect`; the drop of a dragged chip is returned when it is released, a dragged
 /// marker's slot each time it changes and on release.
@@ -275,6 +278,23 @@ fn lay_out(ui: &mut egui::Ui, bar: Bar, rect: Rect, contents: &mut dyn Contents)
     // dragged steps show the closed hand.
     if let Some(active) = &drag {
         ui.ctx().set_cursor_icon(if matches!(active, Drag::Marker) { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::Grabbing });
+    }
+    // A drag held near an end of the strip scrolls it that way, faster the nearer the end
+    // (#28536).
+    if drag.is_some()
+        && let Some(pp) = pointer
+        && rect.y_range().contains(pp.y)
+    {
+        let view = ui.clip_rect();
+        let near = |depth: f32| (depth / t.space_24).clamp(0.0, 1.0);
+        let back = near(view.left() + t.space_24 - pp.x);
+        let on = near(pp.x - (view.right() - t.space_24));
+        let pull = back - on;
+        if pull != 0.0 {
+            let step = pull * DRAG_SCROLL_SPEED * ui.input(|i| i.stable_dt).min(0.1);
+            ui.scroll_with_delta_animation(vec2(step, 0.0), egui::style::ScrollAnimation::none());
+            ui.ctx().request_repaint();
+        }
     }
     // At the marker's slot, which side of the marker the pointer is on: before it, a dropped
     // step stays in the model; after it, the step is rolled back.

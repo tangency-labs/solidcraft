@@ -97,12 +97,6 @@ impl Brep {
         core::trim::face_points(self.core())
     }
 
-    /// [`Brep::face_points`] for `faces` alone (indices in SMLib's face order), in their order: a
-    /// face SMLib finds no point inside refuses when it is one of them, and no other.
-    pub fn face_points_of(&self, faces: &[usize]) -> Result<Vec<[f64; 3]>> {
-        core::trim::face_points_of(self.core(), faces)
-    }
-
     /// A copy cut along `chains` (each a list of curves meeting end to end) dropped square onto its
     /// faces (each point of a curve to its foot on the face's surface, within `tolerance`), keeping
     /// the regions the faces nearest `points` lie in: solidcore's `trim::trim_by_dropped_curves`. A

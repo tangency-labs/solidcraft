@@ -1,0 +1,79 @@
+{
+  "composed_scene": {
+    "added_bodies": 92,
+    "base_bodies": 511,
+    "base_triangles": 729874,
+    "groups": [
+      "optical",
+      "materials",
+      "mechanical",
+      "vehicle",
+      "backdrop"
+    ],
+    "name": "Opus V",
+    "original_saved_setup_unchanged": true,
+    "original_unchanged": true,
+    "phase": 0.35,
+    "total_triangles": 795290,
+    "whole_scene_check": {
+      "actual_first_refusal": "LimitExceeded: Penumbra geometry exceeds admission: 795290 triangles > 750000",
+      "admitted": false,
+      "whole_render_started": false
+    }
+  },
+  "native_radeon": {
+    "label": "Penumbra on Radeon RX 9070 XT; no denoising",
+    "refusals": {
+      "all-additions": {
+        "actual_error": "all-additions native preflight: InvalidScene: Penumbra closed mesh: camera outside bounds and a bounded camera-relative shell are required"
+      },
+      "optical": {
+        "actual_error": "optical native preflight: LimitExceeded: Penumbra placed mesh requires bounded exact interface-plane keys"
+      }
+    },
+    "successful": {
+      "materials": {
+        "bodies": 15,
+        "elapsed_s": 2.222893125,
+        "extension_only": true,
+        "native_render": true,
+        "triangles": 41730
+      },
+      "mechanical": {
+        "bodies": 25,
+        "elapsed_s": 3.355439806,
+        "extension_only": true,
+        "native_render": true,
+        "triangles": 6748
+      },
+      "vehicle-jump": {
+        "bodies": 15,
+        "elapsed_s": 0.697748982,
+        "extension_only": true,
+        "native_render": true,
+        "triangles": 14718
+      },
+      "vehicle-loop": {
+        "bodies": 15,
+        "elapsed_s": 0.855408101,
+        "extension_only": true,
+        "native_render": true,
+        "triangles": 14718
+      },
+      "vehicle-overview": {
+        "bodies": 15,
+        "elapsed_s": 1.006280676,
+        "extension_only": true,
+        "native_render": true,
+        "triangles": 14718
+      }
+    }
+  },
+  "vehicle": {
+    "airborne_frames": 14,
+    "deterministic_regeneration": true,
+    "frames": 282,
+    "schema": "opus-v-vehicle-v1",
+    "track_points": 390
+  }
+}

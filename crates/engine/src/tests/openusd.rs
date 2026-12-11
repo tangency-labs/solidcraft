@@ -3,6 +3,7 @@
 //! file, the prim tree as nested components. Expected boxes are those the design's own
 //! dimensions give; nothing is taken from SolidCraft's output.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 use super::run;
@@ -842,7 +843,7 @@ fn render_setup_optics_are_written_as_transmission() {
     assert_eq!(value_after(&text, pbr, "float inputs:transmission_weight = "), [1.0]);
     let colour = value_after(&text, pbr, "color3f inputs:transmission_color = ");
     assert_eq!(colour.len(), 3, "{colour:?}");
-    for (got, want) in colour.iter().zip([(-0.1f64).exp(), 1.0, (-2.0f64).exp()]) {
+    for (got, want) in colour.iter().zip([(-0.1f64).det_exp(), 1.0, (-2.0f64).det_exp()]) {
         assert!((got - want).abs() < 1e-6, "{colour:?}");
     }
     assert!((value_after(&text, pbr, "float inputs:transmission_depth = ")[0] - 0.001).abs() < 1e-9, "{text}");

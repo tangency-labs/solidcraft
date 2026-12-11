@@ -17,6 +17,14 @@ const DOC_CHARS: usize = 400;
 const MAX_QUERY_CHARS: usize = 200;
 /// Most issues one refused `call_command` names.
 const MAX_ISSUES: usize = 5;
+/// Query words that ask for a picture of the design. The picture is the `screenshot` tool, not a
+/// command, so a search for one says so beside the commands it matches (`render.*` queues a
+/// render job that writes a file).
+const PICTURE_WORDS: &[&str] =
+    &["screenshot", "screenshots", "picture", "pictures", "image", "images", "render", "snapshot", "png", "photo", "preview"];
+/// What a search for a picture adds to its reply.
+const PICTURE_HINT: &str =
+    "to see the design, call the `screenshot` tool (no arguments needed): it returns a picture of the design as an image, with no window too";
 
 /// The lower-case words of `s`: its runs of ASCII letters and digits.
 fn words(s: &str) -> Vec<String> {
@@ -80,6 +88,9 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
     let total = ranked.len();
     let matches: Vec<Value> = ranked.iter().take(limit).map(|(_, spec)| entry(spec, detail)).collect();
     let mut reply = json!({"matches": matches, "total": total});
+    if q.iter().any(|w| PICTURE_WORDS.contains(&w.as_str())) {
+        reply["screenshot"] = json!(PICTURE_HINT);
+    }
     if total == 0 {
         reply["hint"] = json!("no command matched: try other words (an id part such as \"extrude\", a label, a toolbar panel)");
     }
@@ -243,7 +254,7 @@ mod tests {
     use super::*;
 
     fn specs() -> Vec<&'static CommandSpec> {
-        solidcraft_engine::command_specs()
+        solidcraft_engine_app::command_specs()
     }
 
     fn find(a: Value) -> Value {
@@ -272,6 +283,19 @@ mod tests {
         assert!(find_commands(&specs(), json!({}).as_object().unwrap()).is_err());
     }
 
+    /// A search for a picture points at the `screenshot` tool, which no command stands for; other
+    /// searches don't.
+    #[test]
+    fn a_search_for_a_picture_names_the_screenshot_tool() {
+        for query in ["screenshot", "render image", "show me a picture", "png snapshot"] {
+            let reply = find(json!({"query": query}));
+            assert_eq!(reply["screenshot"], PICTURE_HINT, "{query}: {reply}");
+        }
+        assert!(find(json!({"query": "fillet"})).get("screenshot").is_none());
+        // The matches are what they were: `render image` still finds the render commands.
+        assert_eq!(ids(&find(json!({"query": "render image"})))[0], "render.start");
+    }
+
     #[test]
     fn a_match_carries_its_parameters_compactly() {
         let reply = find(json!({"query": "solid.box", "limit": 1}));
@@ -284,10 +308,11 @@ mod tests {
         assert_eq!(m["types"]["LengthExpr"], "num | str", "{m}");
         assert!(m["types"]["Operation"].as_str().unwrap().starts_with("new|join|cut|intersect"), "{m}");
         // Far smaller than the full description.
-        let full = serde_json::to_string(&solidcraft_engine::find_command("solid.box").unwrap().contract.unwrap().input_schema().to_value()).unwrap();
+        let full =
+            serde_json::to_string(&solidcraft_engine_app::find_command("solid.box").unwrap().contract.unwrap().input_schema().to_value()).unwrap();
         assert!(m.to_string().len() * 3 < full.len(), "{} vs {}", m.to_string().len(), full.len());
         // The notes are cut unless asked for in full.
-        let fillet = solidcraft_engine::find_command("solid.fillet").unwrap();
+        let fillet = solidcraft_engine_app::find_command("solid.fillet").unwrap();
         assert!(fillet.params.chars().count() > DOC_CHARS);
         let short = find(json!({"query": "solid.fillet", "limit": 1}));
         assert_eq!(short["matches"][0]["doc"].as_str().unwrap().chars().count(), DOC_CHARS);
@@ -327,6 +352,7 @@ mod tests {
 
     #[test]
     fn refusal_names_the_field() {
+        solidcraft_engine_app::install();
         let why = refusal("solid.box", &json!({"lenght": 10, "width": 20, "height": 30})).unwrap();
         assert!(why.starts_with("invalid parameters for `solid.box`:") && why.contains("lenght"), "{why}");
         assert!(refusal("solid.box", &json!({"length": 10, "width": 20, "height": 30})).is_none());

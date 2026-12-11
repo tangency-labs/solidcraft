@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect_control_net_check": "Check Control Net"
+  },
+  "ar": {
+    "cmd.inspect_control_net_check": "فحص شبكة التحكم"
+  },
+  "de": {
+    "cmd.inspect_control_net_check": "Kontrollnetz prüfen"
+  },
+  "he": {
+    "cmd.inspect_control_net_check": "בדיקת רשת בקרה"
+  },
+  "ja": {
+    "cmd.inspect_control_net_check": "制御ネットを確認"
+  },
+  "ko": {
+    "cmd.inspect_control_net_check": "제어망 검사"
+  },
+  "vi": {
+    "cmd.inspect_control_net_check": "Kiểm tra lưới điều khiển"
+  },
+  "zh": {
+    "cmd.inspect_control_net_check": "检查控制网"
+  }
+}

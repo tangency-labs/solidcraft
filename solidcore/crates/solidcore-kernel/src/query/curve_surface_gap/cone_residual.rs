@@ -75,6 +75,8 @@ use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
 use crate::curve::ellipse::Ellipse;
+use crate::geom::certificates::{self, Proof, Rigor};
+use crate::geom::content::{Content, ContentId, Digest};
 use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -1104,19 +1106,108 @@ pub(super) fn cone_net_residual(k: &Kernel, cone: &Cone, net: &Nurbs) -> Result<
 /// toward it (halves outside it dropped), each half's bound capped by the piece's own, so
 /// the bound is at most the whole net's. The whole net where `window` is `None`, or where its sweep range
 /// does not meet the net's (a bound over the whole net holds over any part of it).
+///
+/// A bound found is kept in the kernel's certificates ([`Proof::ConeNetResidual`]) under the
+/// cone, its out-of-bounds flag, the net and the window's sweep range (all the sweep reads of
+/// the window), with the kernel's tolerances (the
+/// seam's reach reads its zone tolerance), and given back for the same inputs: a face move
+/// carries every trim of its body again, and each trim's bound asks for this residual before
+/// it looks for its own kept answer, so a plate's later holes swept the cylinder nets of every
+/// hole before them again (#21609, #27064). The sweep reads nothing else (of the kernel, only
+/// its cancelled status), so a kept bound is the one the sweep gives. `None` and a cancelled
+/// sweep are not kept.
 pub(super) fn cone_net_residual_within(
     k: &Kernel,
     cone: &Cone,
     net: &Nurbs,
     window: Option<[[f64; 2]; 2]>,
 ) -> Result<Option<f64>> {
+    let base = residual_base(k, cone, net);
+    let key = base.map(|base| residual_key(base, cone, window));
+    if let Some(key) = key {
+        let kept = certificates::lock(k).get(key, Rigor::Proved);
+        if let Some(kept) = kept {
+            k.check_cancelled(OP)?;
+            return Ok(Some(kept));
+        }
+    }
+    k.work_counters.add_cone_net_residual();
     let mut cancelled = false;
-    let bound = enclose(k, cone, net, window, &mut cancelled);
+    let bound = enclose(k, cone, net, window, base, &mut cancelled);
     if cancelled {
         k.check_cancelled(OP)?;
     }
+    if let (Some(key), Some(value)) = (key, bound) {
+        certificates::keep_proved(k, key, value);
+    }
     Ok(bound)
 }
+
+/// What every key [`cone_net_residual_within`] keeps a bound under starts with: everything the
+/// sweep reads but the window (the cone's content, its out-of-bounds flag, which the content
+/// leaves out as a solve's scope and which decides the clamp, the net's degrees, counts, knots
+/// and control points), with the kernel's tolerances and fixes. `None` for a kernel that keeps
+/// no memo or a cone with no digest.
+fn residual_base(k: &Kernel, cone: &Cone, net: &Nurbs) -> Option<Digest> {
+    certificates::key_digest(k, Proof::ConeNetResidual, true, |d| {
+        cone.content(d)?;
+        d.bool(cone.rev.is_out_of_bounds_enabled());
+        let Nurbs {
+            p,
+            q,
+            nu,
+            nv,
+            u,
+            v,
+            pw,
+        } = net;
+        for count in [*p, *q, *nu, *nv] {
+            d.usize(count);
+        }
+        for numbers in [u, v, pw] {
+            d.f64s(numbers);
+        }
+        Some(())
+    })
+}
+
+/// The key [`cone_net_residual_within`] keeps its bound under: [`residual_base`] and the
+/// window's sweep range.
+fn residual_key(base: Digest, cone: &Cone, window: Option<[[f64; 2]; 2]>) -> ContentId {
+    let mut d = base;
+    // (of the window, the sweep reads only its sweep range: [`enclose`] takes the pieces of
+    // the whole net's sweep partition that meet it and keeps the linear direction's whole
+    // range. So boxes that differ only along the linear direction, the trims of a thread's
+    // turns on its cylinder, share one bound)
+    d.bool(window.is_some());
+    if let Some([u, v]) = window {
+        let swap = cone.rev.swap_uv;
+        let [lo, hi] = if swap { v } else { u };
+        d.bool(swap);
+        d.f64(lo);
+        d.f64(hi);
+    }
+    d.finish()
+}
+
+/// The keys a piece `[s0, s1]` of the whole net's sweep partition keeps its bound and its
+/// count of cuts under: [`residual_base`], then a word no window key writes there (a window
+/// key writes one or eighteen bytes after the base, a piece key twenty-four, so the two never
+/// share bytes), and the piece.
+fn piece_keys(base: Digest, [s0, s1]: [f64; 2]) -> [ContentId; 2] {
+    [PIECE_BOUND, PIECE_CUTS].map(|what| {
+        let mut d = base;
+        d.u64(what);
+        d.f64(s0);
+        d.f64(s1);
+        d.finish()
+    })
+}
+
+/// The words [`piece_keys`] writes after the base: a piece's bound, and how many times its
+/// bisection cut a piece.
+const PIECE_BOUND: u64 = 0x5049_4543_4542_4e44;
+const PIECE_CUTS: u64 = 0x5049_4543_4543_5554;
 
 /// [`cone_net_residual`]'s enclosure; `cancelled` set (and `None`) where the kernel was
 /// cancelled during the sweep.
@@ -1125,6 +1216,7 @@ fn enclose(
     cone: &Cone,
     net: &Nurbs,
     window: Option<[[f64; 2]; 2]>,
+    base: Option<Digest>,
     cancelled: &mut bool,
 ) -> Option<f64> {
     let rev = &cone.rev;
@@ -1322,33 +1414,117 @@ fn enclose(
             cuts = kept.to_vec();
         }
     }
-    // (each piece with `cap`, the least bound of the pieces it was cut from because they
-    // reach past the window: the distance over the piece's part in the window is under both)
-    let mut stack: Vec<([f64; 2], u32, f64)> = cuts
+    let partition: Vec<[f64; 2]> = cuts
         .windows(2)
         .filter_map(|w| match w {
-            [a, b] if a < b => Some(([*a, *b], 0, f64::INFINITY)),
+            [a, b] if a < b => Some([*a, *b]),
             _ => None,
         })
         .collect();
     // (#20643 review: a partition past the budget is not evaluated piece by piece; the loose
     // bound holds over the whole net)
-    if stack.len() >= MAX_PIECES {
+    if partition.len() >= MAX_PIECES {
         return setup.loose.is_finite().then_some(setup.loose);
     }
-    // a piece meets the window's sweep range (closed), or there is none
-    let meets = |[s0, s1]: [f64; 2]| sweep.is_none_or(|[w0, w1]| s0 <= w1 && w0 <= s1);
-    // a piece reaches past it
+    // a piece reaches past the window's sweep range
     let reaches_past = |[s0, s1]: [f64; 2]| sweep.is_some_and(|[w0, w1]| s0 < w0 || w1 < s1);
+    // (the answer is the largest bound of all, so it is the largest of each piece's own, in
+    // any order. The pieces inside the window come first, the last first, each with every
+    // half cut from it before the next, and the window's two end pieces after them: an end
+    // piece is halved toward the window's edge only while its halves' caps are over the
+    // largest bound found so far, so with the inside's bounds found first an end piece whose
+    // cap falls under them takes one bound, not one for each halving)
+    let (inside, ends): (Vec<_>, Vec<_>) =
+        partition.into_iter().rev().partition(|p| !reaches_past(*p));
     let mut worst = 0.0_f64;
-    let mut pieces = stack.len();
-    while let Some(([s0, s1], depth, cap)) = stack.pop() {
+    let mut pieces = inside.len() + ends.len();
+    for piece in inside.into_iter().chain(ends) {
         if k.check_cancelled(OP).is_err() {
             *cancelled = true;
             return None;
         }
+        // (a piece inside the window is bounded with no cap and every half of it meets the
+        // window, so its bound reads nothing of the window: it is kept for the piece, over the
+        // cone and the net, and read back by every window holding it, a thread's helix trims
+        // each holding most of the turns' pieces. Its cuts are kept with it: the bisection's
+        // budget counts them, so a bound is read back only where the budget let every cut of
+        // it be made again, and the count goes on as if it were)
+        let keys = base
+            .filter(|_| !reaches_past(piece))
+            .map(|base| piece_keys(base, piece));
+        if let Some([bound_key, cuts_key]) = keys {
+            let kept = {
+                let mut store = certificates::lock(k);
+                store
+                    .get(bound_key, Rigor::Proved)
+                    .zip(store.get(cuts_key, Rigor::Proved))
+            };
+            if let Some((b, cuts)) = kept {
+                let cuts = cuts as usize;
+                if pieces + cuts + 1 < MAX_PIECES {
+                    worst = worst.max(b);
+                    pieces += cuts;
+                    continue;
+                }
+            }
+        }
+        let before = pieces;
+        k.work_counters.add_cone_residual_piece();
+        let (b, budget_cut) = bisect(k, &setup, piece, sweep, worst, &mut pieces, cancelled)?;
+        worst = worst.max(b);
+        if let (Some([bound_key, cuts_key]), false) = (keys, budget_cut) {
+            certificates::keep_proved(k, bound_key, b);
+            certificates::keep_proved(k, cuts_key, (pieces - before) as f64);
+        }
+    }
+    worst.is_finite().then_some(worst)
+}
+
+/// The largest bound over the part of `piece` in the window's sweep range `sweep` (all of it
+/// for none), cutting it in halves where [`Setup::piece`] asks (halves outside the range
+/// dropped), with `pieces` the count of pieces so far (each cut adds one; no cut past
+/// [`MAX_PIECES`]). `floor` is the largest bound of the pieces before it. A piece whose cap is
+/// at most the larger of `floor` and the bounds found so far is not bounded: every bound under
+/// it is taken at most at its cap, so it cannot raise the answer. That ends the halving toward
+/// a window's end once the halves' caps fall below the rest of the window's bounds (halved to
+/// depth [`MAX_DEPTH`], a window's end took about a hundred piece bounds). A piece inside the
+/// window has no cap and is never skipped, so its own bound, which [`enclose`] keeps, is whole.
+/// Also whether the budget may have stopped a cut: some piece was bounded with the count at the
+/// budget, so the answer may differ from one with room left. `None` (and `cancelled` set)
+/// where the kernel was cancelled.
+fn bisect(
+    k: &Kernel,
+    setup: &Setup<'_>,
+    piece: [f64; 2],
+    sweep: Option<[f64; 2]>,
+    floor: f64,
+    pieces: &mut usize,
+    cancelled: &mut bool,
+) -> Option<(f64, bool)> {
+    // a piece meets the window's sweep range (closed), or there is none
+    let meets = |[s0, s1]: [f64; 2]| sweep.is_none_or(|[w0, w1]| s0 <= w1 && w0 <= s1);
+    // a piece reaches past it
+    let reaches_past = |[s0, s1]: [f64; 2]| sweep.is_some_and(|[w0, w1]| s0 < w0 || w1 < s1);
+    // (each piece with `cap`, the least bound of the pieces it was cut from because they
+    // reach past the window: the distance over the piece's part in the window is under both)
+    let mut stack: Vec<([f64; 2], u32, f64)> = vec![(piece, 0, f64::INFINITY)];
+    let mut worst = 0.0_f64;
+    let mut budget_cut = false;
+    let mut first = true;
+    while let Some(([s0, s1], depth, cap)) = stack.pop() {
+        if !first && k.check_cancelled(OP).is_err() {
+            *cancelled = true;
+            return None;
+        }
+        first = false;
+        // (`worst` and `floor` only grow, and a piece's halves take its cap or less)
+        if cap <= worst.max(floor) {
+            continue;
+        }
+        k.work_counters.add_cone_residual_evaluation();
         let m = 0.5 * (s0 + s1);
-        let can_split = depth < MAX_DEPTH && pieces + 1 < MAX_PIECES && s0 < m && m < s1;
+        budget_cut |= *pieces + 1 >= MAX_PIECES;
+        let can_split = depth < MAX_DEPTH && *pieces + 1 < MAX_PIECES && s0 < m && m < s1;
         let (b, cut_cap) = match setup.piece([s0, s1], can_split) {
             Piece::Bound(b) if can_split && reaches_past([s0, s1]) => (None, cap.min(b)),
             Piece::Bound(b) => (Some(b), cap),
@@ -1358,15 +1534,23 @@ fn enclose(
         if let Some(b) = b {
             worst = worst.max(b.min(cap));
         } else {
-            pieces += 1;
-            for half in [[s0, m], [m, s1]] {
+            *pieces += 1;
+            // (the last pushed is taken first: a half inside the range is bounded before one
+            // reaching past it, so its bound can end the other's halving sooner; the answer is
+            // the largest bound, whatever the order)
+            let halves = if reaches_past([m, s1]) && !reaches_past([s0, m]) {
+                [[m, s1], [s0, m]]
+            } else {
+                [[s0, m], [m, s1]]
+            };
+            for half in halves {
                 if meets(half) {
                     stack.push((half, depth + 1, cut_cap));
                 }
             }
         }
     }
-    worst.is_finite().then_some(worst)
+    Some((worst, budget_cut))
 }
 
 /// The farthest, in degrees (rounded up), the direction `â` of the polar circle's exact point
@@ -2059,5 +2243,202 @@ mod tests {
             None,
             "{name}"
         );
+    }
+
+    /// (#21609) A residual is kept under everything its sweep reads: asked again with the same
+    /// cone, out-of-bounds flag, net and window, it is given back, bit for bit what a kernel
+    /// that keeps nothing sweeps, with no second sweep; the cone's flag flipped, the net lifted
+    /// or another window is swept on its own. The flag is flipped both ways a kernel flips it:
+    /// on the cone and its generator, and on the cone's own surface only, in place, as the
+    /// mass integration's unclamped scope does, which leaves the cone's content as it was. A
+    /// `None` is never kept. A cancelled kernel gets its error, not the kept bound.
+    #[test]
+    fn a_kept_residual_is_the_swept_one_for_its_cone_flag_net_and_window() {
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let keeps_none = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let bits = |b: Option<f64>| b.map(f64::to_bits);
+        let all = cones(&k);
+        let mut checked = 0;
+        for (name, s, _, _) in &all {
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let (net, lifted) = nets(&k, s, 1.0e-3);
+            let (u0, u1) = (net.u[net.p], net.u[net.nu]);
+            let (v0, v1) = (net.v[net.q], net.v[net.nv]);
+            let mid = 0.5 * (u0 + u1);
+            let windows = [
+                None,
+                Some([[u0, mid], [v0, v1]]),
+                Some([[mid, u1], [v0, v1]]),
+            ];
+            let mut flipped = c.clone();
+            flipped.set_out_of_bounds_enabled(!c.rev.is_out_of_bounds_enabled());
+            let scoped = c.clone();
+            scoped
+                .rev
+                .base
+                .set_out_of_bounds_enabled_in_place(!c.rev.is_out_of_bounds_enabled());
+            assert_ne!(
+                scoped.rev.is_out_of_bounds_enabled(),
+                c.rev.is_out_of_bounds_enabled(),
+                "{name}"
+            );
+            let mut asked = Vec::new();
+            for (ci, cone) in [c, &flipped, &scoped].into_iter().enumerate() {
+                for (ni, n) in [&net, &lifted].into_iter().enumerate() {
+                    for w in windows {
+                        let swept = super::cone_net_residual_within(&keeps_none, cone, n, w);
+                        let swept = swept.unwrap();
+                        let before = k.work_counters.cone_net_residuals();
+                        let first = super::cone_net_residual_within(&k, cone, n, w).unwrap();
+                        let again = super::cone_net_residual_within(&k, cone, n, w).unwrap();
+                        let sweeps = k.work_counters.cone_net_residuals() - before;
+                        assert_eq!(bits(first), bits(swept), "{name} {w:?}");
+                        assert_eq!(bits(again), bits(swept), "{name} {w:?}");
+                        // (a window is keyed by its sweep range: one whose sweep range an
+                        // earlier window of this cone and net had reads that one's bound)
+                        let sweep = w.map(|[u, v]| {
+                            let [lo, hi] = if cone.rev.swap_uv { v } else { u };
+                            [lo.to_bits(), hi.to_bits()]
+                        });
+                        let seen = asked.contains(&(ci, ni, sweep));
+                        asked.push((ci, ni, sweep));
+                        let expected = match swept {
+                            Some(_) if seen => 0,
+                            Some(_) => 1,
+                            None => 2,
+                        };
+                        assert_eq!(sweeps, expected, "{name} {w:?}: {swept:?}");
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, all.len() * 18);
+
+        let (name, s, _, _) = &all[0];
+        let SurfaceKind::Cone(c) = s.kind() else {
+            unreachable!()
+        };
+        let (net, _) = nets(&k, s, 0.0);
+        let kept = super::cone_net_residual_within(&k, c, &net, None).unwrap();
+        assert!(kept.is_some(), "{name}");
+        let token = crate::kernel::CancelToken::default();
+        k.set_cancel_token(token.clone());
+        token.cancel();
+        let stopped = super::cone_net_residual_within(&k, c, &net, None);
+        assert!(
+            matches!(&stopped, Err(e) if e.is_cancelled()),
+            "{name}: {stopped:?}"
+        );
+    }
+
+    /// check-once: windows that differ only along the net's linear direction (the trims of a
+    /// thread's turns on its cylinder, one turn above the other) read one kept residual. The
+    /// sweep reads only the window's sweep range ([`super::enclose`]), so the second window's
+    /// answer is bit for bit what a kernel that keeps nothing sweeps for it, with no second
+    /// sweep; a window with another sweep range is swept on its own.
+    #[test]
+    fn windows_along_the_linear_direction_share_one_residual() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let keeps_none = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let bits = |b: Option<f64>| b.map(f64::to_bits);
+        let mut checked = 0;
+        for (name, s, _, _) in &cones(&k) {
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let (net, _) = nets(&k, s, 1.0e-3);
+            let (u0, u1) = (net.u[net.p], net.u[net.nu]);
+            let (v0, v1) = (net.v[net.q], net.v[net.nv]);
+            let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+            // the same sweep range, two ranges along the linear direction
+            let (low, high) = if c.rev.swap_uv {
+                ([[u0, um], [v0, vm]], [[um, u1], [v0, vm]])
+            } else {
+                ([[u0, um], [v0, vm]], [[u0, um], [vm, v1]])
+            };
+            let first = super::cone_net_residual_within(&k, c, &net, Some(low)).unwrap();
+            if first.is_none() {
+                continue;
+            }
+            let before = k.work_counters.cone_net_residuals();
+            let read = super::cone_net_residual_within(&k, c, &net, Some(high)).unwrap();
+            assert_eq!(
+                k.work_counters.cone_net_residuals(),
+                before,
+                "{name}: no second sweep"
+            );
+            let swept = super::cone_net_residual_within(&keeps_none, c, &net, Some(high)).unwrap();
+            assert_eq!(bits(read), bits(swept), "{name}");
+            assert_eq!(bits(first), bits(swept), "{name}");
+            // another sweep range is swept on its own
+            let other = if c.rev.swap_uv {
+                [[u0, u1], [vm, v1]]
+            } else {
+                [[um, u1], [v0, v1]]
+            };
+            super::cone_net_residual_within(&k, c, &net, Some(other)).unwrap();
+            assert_eq!(k.work_counters.cone_net_residuals(), before + 1, "{name}");
+            checked += 1;
+        }
+        assert!(checked > 0, "some cone's residual was found");
+    }
+
+    /// check-once: a piece of the whole net's sweep partition inside a window is bounded once
+    /// and read back by every later window holding it. After the whole net (every piece kept),
+    /// a window bisects only the pieces reaching past its sweep range, at most its two ends,
+    /// and its bound is bit for bit the one a kernel keeping nothing sweeps.
+    #[test]
+    fn a_partition_piece_is_bounded_once_for_every_window_holding_it() {
+        use crate::surface::surface::SurfaceKind;
+        let k = Kernel::default();
+        let keeps_none = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let bits = |b: Option<f64>| b.map(f64::to_bits);
+        let mut checked = 0;
+        for (name, s, _, _) in &cones(&k) {
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let (net, _) = nets(&k, s, 1.0e-3);
+            if super::cone_net_residual(&k, c, &net).unwrap().is_none() {
+                continue;
+            }
+            let (u0, u1) = (net.u[net.p], net.u[net.nu]);
+            let (v0, v1) = (net.v[net.q], net.v[net.nv]);
+            for f in [0.1, 0.37, 0.5, 0.83] {
+                let window = if c.rev.swap_uv {
+                    let vm = v0 + f * (v1 - v0);
+                    [[u0, u1], [v0 + 0.5 * f * (v1 - v0), vm + 0.1 * (v1 - vm)]]
+                } else {
+                    let um = u0 + f * (u1 - u0);
+                    [[u0 + 0.5 * f * (u1 - u0), um + 0.1 * (u1 - um)], [v0, v1]]
+                };
+                let before = k.work_counters.cone_residual_pieces();
+                let read = super::cone_net_residual_within(&k, c, &net, Some(window)).unwrap();
+                let bisected = k.work_counters.cone_residual_pieces() - before;
+                assert!(
+                    bisected <= 2,
+                    "{name} {window:?}: {bisected} pieces bisected"
+                );
+                let swept =
+                    super::cone_net_residual_within(&keeps_none, c, &net, Some(window)).unwrap();
+                assert_eq!(bits(read), bits(swept), "{name} {window:?}");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "some cone's residual was found");
     }
 }

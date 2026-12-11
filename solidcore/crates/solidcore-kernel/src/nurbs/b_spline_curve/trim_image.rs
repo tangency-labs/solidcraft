@@ -83,13 +83,13 @@
 
 use std::collections::VecDeque;
 
-use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
 use crate::blend::fillet_section::station::{as_b_spline, ders_basis, span, Nurbs};
 use crate::error::Result;
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
+use crate::nurbs::curve_enclosure::{curve_derivs_over, curve_derivs_over_about, NurbsCurve};
 use crate::surface::surface::{Surface, SurfaceKind};
 
 /// The operation path for cancellation.
@@ -359,6 +359,17 @@ pub(crate) fn sliver_within(
     hi: f64,
     length: f64,
 ) -> Result<bool> {
+    sliver_within_impl(k, trim, Some(surface), lo, hi, length)
+}
+
+fn sliver_within_impl(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    surface: Option<&Surface>,
+    lo: f64,
+    hi: f64,
+    length: f64,
+) -> Result<bool> {
     // (written to accept: a NaN fails)
     let ordered = lo <= hi;
     if !ordered || !length.is_finite() {
@@ -390,16 +401,23 @@ pub(crate) fn sliver_within(
     let (Some(d0), mut ru, mut rv) = (d.first().copied(), Ivl::from(0.0), Ivl::from(0.0)) else {
         return Ok(false);
     };
+    let mut rz = Ivl::from(0.0);
     let mut scale = Ivl::from(1.0);
     for (j, dj) in d.iter().enumerate().skip(1) {
         scale = scale * h / Ivl::from(j as f64);
         ru = ru + Ivl::from((dj.x * scale).mag());
         rv = rv + Ivl::from((dj.y * scale).mag());
+        if surface.is_none() {
+            rz = rz + Ivl::from((dj.z * scale).mag());
+        }
     }
-    let diameter = Ivl::from(2.0) * (ru * ru + rv * rv).sqrt();
+    let diameter = Ivl::from(2.0) * (ru * ru + rv * rv + rz * rz).sqrt();
     if !(diameter.hi.is_finite() && diameter.hi <= length) {
         return Ok(false);
     }
+    let Some(surface) = surface else {
+        return Ok(true);
+    };
     // the image: the surface's Jacobian over the piece's UV box
     match surface.kind_with_nurb(k) {
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -533,7 +551,27 @@ fn piece_clears(
     let gap = if b - m > m - a { b - m } else { m - a };
     let h = Ivl::from(round_up(gap));
     let span_t = span(&curve.u, curve.p, curve.n, m);
-    let Ok(d) = curve_derivs_over(curve, Ivl::from(m), curve.p, Some(span_t)) else {
+    // Not upstream (tangency-labs/solidcraft#26442): the derivatives are summed about the
+    // control point at the nearer end of the trim, which is where a zero-speed end's stretch
+    // lies. A trim far from its parameter origin has controls of the size of that distance,
+    // and the derivatives of a collapsed end (controls the same point) are small differences
+    // of them: summed from the origin, their rounding is larger than the turn the radius
+    // reads (the cross product of the first two derivatives, of order `u^2` at the distance
+    // `u` from the end), summed about the end the collapsed controls subtract to exact
+    // zeros. The derivatives above order 0 are those of the trim; the position is added back.
+    let derivs = match nearer_end_control(curve, m) {
+        Some(about) => curve_derivs_over_about(curve, Ivl::from(m), curve.p, Some(span_t), about)
+            .map(|mut d| {
+                if let Some(d0) = d.first_mut() {
+                    d0.x = d0.x + Ivl::from(about[0]);
+                    d0.y = d0.y + Ivl::from(about[1]);
+                    d0.z = d0.z + Ivl::from(about[2]);
+                }
+                d
+            }),
+        None => curve_derivs_over(curve, Ivl::from(m), curve.p, Some(span_t)),
+    };
+    let Ok(d) = derivs else {
         return Some(false);
     };
     // the trim's power coefficients in s: D_j h^j / j!
@@ -562,6 +600,25 @@ fn piece_clears(
         }
     }
     Some(true)
+}
+
+/// The control point (as `x, y, z`) at the end of the polynomial `curve` that the parameter
+/// `m` is nearer to, to sum its derivatives about ([`piece_clears`],
+/// [`radius_clears_in_space`]); `None` for a curve without controls at both ends.
+fn nearer_end_control(curve: &NurbsCurve, m: f64) -> Option<[f64; 3]> {
+    let (first, last) = (
+        curve.u.get(curve.p).copied()?,
+        curve.u.get(curve.n).copied()?,
+    );
+    let index = if m <= 0.5 * (first + last) {
+        0
+    } else {
+        curve.pw.len().checked_sub(4)?
+    };
+    match curve.pw.get(index..index + 4)? {
+        &[x, y, z, _] => Some([x, y, z]),
+        _ => None,
+    }
 }
 
 /// The (u, v) range of a piece of the polynomial trim `curve` inside its knot span `k`:
@@ -738,16 +795,20 @@ fn patch_clears(
             add_into(&mut w, &basis, hab[3]);
         }
     }
-    let wd = deriv(&w);
-    let n: [Poly; 3] = q.clone().map(|qe| {
-        let mut ne = mul(&deriv(&qe), &w);
+    polynomial_image_clears(q, &w, h, bound)
+}
+
+fn polynomial_image_clears(q: [Poly; 3], w: &Poly, h: Ivl, bound: ImageBound) -> bool {
+    let wd = deriv(w);
+    let n: [Poly; 3] = q.map(|qe| {
+        let mut ne = mul(&deriv(&qe), w);
         add_into(&mut ne, &mul(&qe, &wd), Ivl::from(-1.0));
         ne
     });
 
     // the bounds over s in [-1, 1]
-    let w_lo = lower_bound(&w);
-    let w_hi = upper_magnitude(&w);
+    let w_lo = lower_bound(w);
+    let w_hi = upper_magnitude(w);
     let dir = n.clone().map(|c| c.first().map_or(f64::NAN, |x| x.mid()));
     let dir_len = dir
         .iter()
@@ -860,4 +921,84 @@ fn upper_magnitude(p: &Poly) -> f64 {
     p.iter()
         .fold(Ivl::from(0.0), |s, x| s + Ivl::from(x.mag()))
         .hi
+}
+
+/// Certify a polynomial space curve directly, using the same homogeneous
+/// polynomial radius enclosure as a surface image.
+pub(crate) fn radius_clears_in_space(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    lo: f64,
+    hi: f64,
+    tol: f64,
+) -> Result<bool> {
+    let curve = NurbsCurve::of(trim)?;
+    if curve.pw.len() % 4 != 0
+        || !curve.pw.iter().skip(3).step_by(4).all(|w| *w == 1.0)
+        || has_corner_knot(&curve, lo, hi)
+    {
+        return Ok(false);
+    }
+    // Center the enclosure at the nearer endpoint. Its collapsed controls
+    // then subtract to zero before basis derivatives are summed, preserving
+    // the tiny cross product near a zero-speed end far from the origin.
+    let Some(about) = nearer_end_control(&curve, 0.5 * (lo + hi)) else {
+        return Ok(false);
+    };
+    let mut cuts = vec![lo];
+    for &u in &curve.u {
+        if u > lo && u < hi && cuts.last().is_some_and(|&v| u > v) {
+            cuts.push(u);
+        }
+    }
+    cuts.push(hi);
+    let mut pieces: VecDeque<_> = cuts
+        .windows(2)
+        .filter_map(|w| match w {
+            [a, b] => Some((*a, *b, 0)),
+            _ => None,
+        })
+        .collect();
+    let mut count = 0;
+    while let Some((a, b, depth)) = pieces.pop_front() {
+        k.check_cancelled(OP)?;
+        count += 1;
+        if count > MAX_PIECES {
+            return Ok(false);
+        }
+        let m = 0.5 * (a + b);
+        let h = Ivl::from(round_up((b - m).max(m - a)));
+        let span_t = span(&curve.u, curve.p, curve.n, m);
+        let d = curve_derivs_over_about(&curve, Ivl::from(m), curve.p, Some(span_t), about)?;
+        let mut q = [Poly::new(), Poly::new(), Poly::new()];
+        let mut scale = Ivl::from(1.0);
+        for (j, dj) in d.iter().enumerate() {
+            if j > 0 {
+                scale = scale * h / Ivl::from(j as f64);
+            }
+            for (p, coord) in q.iter_mut().zip([dj.x, dj.y, dj.z]) {
+                p.push(coord * scale);
+            }
+        }
+        let one: Poly = vec![Ivl::from(1.0)];
+        if polynomial_image_clears(q, &one, h, ImageBound::Radius(tol)) {
+            continue;
+        }
+        if depth >= MAX_HALVINGS || !(a < m && m < b) {
+            return Ok(false);
+        }
+        pieces.push_back((a, m, depth + 1));
+        pieces.push_back((m, b, depth + 1));
+    }
+    Ok(true)
+}
+
+pub(crate) fn sliver_within_space(
+    k: &Kernel,
+    trim: &BSplineCurve,
+    lo: f64,
+    hi: f64,
+    length: f64,
+) -> Result<bool> {
+    sliver_within_impl(k, trim, None, lo, hi, length)
 }

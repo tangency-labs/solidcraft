@@ -145,7 +145,7 @@ use crate::geom::tol::{are_same, is_zero};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
-use crate::math::{min3, EFF_ZERO, EFF_ZERO_SQ};
+use crate::math::{min3, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::KnotType;
 use crate::nurbs::b_spline_surface::{
     BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData, LocationType, SurfParamType,
@@ -667,6 +667,39 @@ impl OffsetSurface {
         self.singularities
     }
 
+    /// Not upstream (check-once): the content digest of what this offset reads besides its
+    /// base: the distance, whether it may extend its base, its periodicity and singularities,
+    /// and the extension it holds now (pending, else stored; an evaluation past the base's
+    /// domain reads it), through `extension` ([`Surface`]'s content or evaluation digest). The
+    /// caller writes the base. Whether it owns its base says who frees it, not what it is.
+    pub(crate) fn content_head(
+        &self,
+        d: &mut crate::geom::content::Digest,
+        extension: impl FnOnce(&Surface, &mut crate::geom::content::Digest) -> Option<()>,
+    ) -> Option<()> {
+        let Self {
+            offset_distance,
+            allow_extension,
+            owns_surface: _,
+            surface: _,
+            extended_surface: _,
+            pending_extension: _,
+            is_periodic_on_u,
+            is_periodic_on_v,
+            singularities,
+        } = self;
+        d.tag(0x000F_F5E7);
+        d.f64(offset_distance.get());
+        d.bool(*allow_extension);
+        d.hashed(is_periodic_on_u);
+        d.hashed(is_periodic_on_v);
+        d.hashed(singularities);
+        self.with_current_extension(|e| {
+            d.bool(e.is_some());
+            e.map_or(Some(()), |e| extension(e, d))
+        })
+    }
+
     /// `GetMaxAnalyticDomain`: the base surface's.
     ///
     /// # Errors
@@ -1182,6 +1215,40 @@ impl OffsetSurface {
         r
     }
 
+    /// Not upstream: the signed offset distance from [`OffsetSurface::base_surface`] along
+    /// `base_normal` (its unit normal at the evaluated UV point), without adding the offset to
+    /// the base point and subtracting it back.
+    ///
+    /// Far from the origin, `(offset.evaluate_point(uv) - base.evaluate_point(uv)).dot(n)`
+    /// rounds `base + d * norm` to the ULP of the base point's coordinates before subtracting
+    /// `base` back off. Evaluating only the unit offset direction `norm` (the same normal
+    /// [`OffsetSurface::evaluate_point`] steps along) and projecting `offset_distance * norm`
+    /// onto `base_normal` keeps full `f64` precision at any distance from the origin.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`OffsetSurface::evaluate_point`].
+    pub fn signed_offset_along(&self, k: &Kernel, uv: Point2, base_normal: Vec3) -> Result<f64> {
+        self.with_extension(|ext| self.signed_offset_along_with(k, ext, uv, base_normal))
+    }
+
+    /// [`OffsetSurface::signed_offset_along`], storing any extension it makes in
+    /// `m_pExtendedSurface`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`OffsetSurface::signed_offset_along`].
+    pub fn signed_offset_along_extending(
+        &mut self,
+        k: &Kernel,
+        uv: Point2,
+        base_normal: Vec3,
+    ) -> Result<f64> {
+        let r = self.signed_offset_along(k, uv, base_normal);
+        self.fold_pending_extension();
+        r
+    }
+
     /// The point and partial derivatives at `uv` (`Evaluate`): `D[i][j]` is the
     /// derivative `i` times in `u` and `j` times in `v`, at most [`MAX_DERIVS`] in total
     /// (in the larger of the two directions with `flags.only_upper_half`). Exact
@@ -1542,6 +1609,33 @@ impl OffsetSurface {
 
         // compute and return the point
         Ok(pnt + offset_distance * norm)
+    }
+
+    fn signed_offset_along_with(
+        &self,
+        k: &Kernel,
+        ext: &mut Extension<'_>,
+        uv: Point2,
+        base_normal: Vec3,
+    ) -> Result<f64> {
+        let (base, _) = self.nested_base(OP_POINT)?;
+        let step = self.offset_distance.get();
+        if step == 0.0 {
+            return Ok(0.0);
+        }
+        let (surface, uv) = self.surface_in_use(k, ext, base, uv)?;
+        let (_, du, dv) = surface.evaluate_1st_derivatives(k, uv, true, true)?;
+        let mut norm = du.cross(dv);
+        if norm.length_squared() < EFF_ZERO_SQ {
+            norm = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        }
+        let norm = norm.unitize()?;
+        let dot = norm.dot(base_normal);
+        if dot.abs() >= 1.0 - EFF_ZERO_SQRT {
+            Ok(if dot < 0.0 { -step } else { step })
+        } else {
+            Ok(step * dot)
+        }
     }
 
     /// The derivative matrix `D[i][j]` of `EvaluatePlainOrSimple` with the extension of
@@ -3977,6 +4071,54 @@ mod tests {
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })));
     }
 
+    /// check-once: an offset surface has a content and an evaluation digest, so an edge's gap
+    /// to a face on it is sampled once and the body check keeps the face clean: the same for its
+    /// copy, another for another distance, base or extension.
+    #[test]
+    fn an_offset_surface_has_a_digest() {
+        use crate::geom::content::{Content, Digest};
+        let k = Kernel::default();
+        let content = |s: &Surface| {
+            let mut d = Digest::new();
+            s.content(&mut d).map(|()| d.finish())
+        };
+        let eval = |s: &Surface| {
+            let mut d = Digest::new();
+            s.eval_content(&mut d).map(|()| d.finish())
+        };
+        let a = Surface::from(offset(2.0));
+        assert!(content(&a).is_some(), "an offset of a plane has a digest");
+        assert!(eval(&a).is_some(), "and an evaluation digest");
+        assert_eq!(content(&a), content(&a.clone()), "its copy has the same");
+        assert_eq!(eval(&a), eval(&a.clone()));
+        let other = Surface::from(offset(3.0));
+        assert_ne!(content(&a), content(&other), "another distance");
+        assert_ne!(eval(&a), eval(&other));
+        let moved = Surface::from(
+            OffsetSurface::new(
+                &k,
+                2.0,
+                Surface::from(Plane::new(
+                    Vec3::new(0.0, 0.0, 1.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(0.0, 1.0, 0.0),
+                    Vec2::new(1.0, 1.0),
+                    &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+                )),
+                true,
+                crate::geom::extent2d::SS_NONE,
+            )
+            .unwrap(),
+        );
+        assert_ne!(content(&a), content(&moved), "another base");
+        assert_ne!(eval(&a), eval(&moved));
+        let extended = offset(2.0);
+        extended.pending_extension.set(Some(Box::new(plane())));
+        let extended = Surface::from(extended);
+        assert_ne!(content(&a), content(&extended), "another extension");
+        assert_ne!(eval(&a), eval(&extended));
+    }
+
     #[test]
     fn nested_offsets_add_and_twice_nested_fails() {
         let k = Kernel::default();
@@ -5658,5 +5800,83 @@ mod tests {
             0.5 * a,
             ev_bdy[0][0]
         );
+    }
+
+    /// Regression for #30042: `signed_offset_along` recovers the exact signed offset distance
+    /// along the base surface's unit normal without adding and subtracting large base-point
+    /// coordinates (which loses ULP precision far from the origin).
+    #[test]
+    fn signed_offset_along_preserves_exact_distance_far_from_origin() {
+        use crate::surface::cone::Cone;
+        use crate::surface::sphere::{Sphere, SphereOptions};
+
+        let k = Kernel::default();
+        for origin in [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(100_000.0, -200_000.0, 50_000.0),
+            Point3::new(1e8, -2e8, 5e7),
+        ] {
+            let cyl = Surface::from(
+                Cone::new_cylinder_unbounded(&k, origin, Vec3::X, Vec3::Y, 5.0, false, false)
+                    .unwrap(),
+            );
+            let mut off = OffsetSurface::new(&k, -5.0, cyl.clone(), true, SS_UNKNOWN).unwrap();
+            let uv = Point2::new(0.25, 0.5);
+            let n = cyl.evaluate_normal(&k, uv, Side::Left, Side::Left).unwrap();
+            let dist = off.signed_offset_along_extending(&k, uv, n).unwrap();
+            assert!(
+                (dist - (-5.0)).abs() == 0.0,
+                "origin {origin:?}: expected exact -5.0, got {dist:.17e}"
+            );
+
+            // Nested offset: outer step is exact even when outer + inner cancels to 0.
+            let nested =
+                OffsetSurface::new(&k, 5.0, Surface::from(off.clone()), true, SS_UNKNOWN).unwrap();
+            let n_inner = Surface::from(off)
+                .evaluate_normal(&k, uv, Side::Left, Side::Left)
+                .unwrap();
+            let step = nested.signed_offset_along(&k, uv, n_inner).unwrap();
+            assert!(
+                (step - 5.0).abs() == 0.0,
+                "origin {origin:?}: nested expected exact +5.0, got {step:.17e}"
+            );
+
+            // Zero offset returns 0.0 directly.
+            let zero = OffsetSurface::new(&k, 0.0, cyl.clone(), true, SS_UNKNOWN).unwrap();
+            assert_eq!(zero.signed_offset_along(&k, uv, n).unwrap(), 0.0);
+
+            // Inside-out sphere: sign matches `(q - p).dot(n)` and magnitude is exact.
+            let domain = Extent2d::from_bounds(0.0, -90.0, 360.0, 90.0);
+            let sphere = Sphere::new(
+                &k,
+                origin,
+                Vec3::X,
+                Vec3::Y,
+                domain,
+                5.0,
+                SphereOptions {
+                    swap_uv: false,
+                    inside_out: true,
+                    circle_nurb: None,
+                },
+            )
+            .unwrap();
+            let s_surf = Surface::from(sphere);
+            let s_off = OffsetSurface::new(&k, -5.0, s_surf.clone(), true, SS_UNKNOWN).unwrap();
+            let s_uv = Point2::new(0.25, 0.5);
+            let s_p = s_surf.evaluate_point(&k, s_uv).unwrap();
+            let s_q = s_off.evaluate_point(&k, s_uv).unwrap();
+            let s_n = s_surf
+                .evaluate_normal(&k, s_uv, Side::Left, Side::Left)
+                .unwrap();
+            let s_dist = s_off.signed_offset_along(&k, s_uv, s_n).unwrap();
+            let approx = (s_q - s_p).dot(s_n);
+            assert_eq!(s_dist.abs(), 5.0);
+            assert_eq!(
+                s_dist.signum(),
+                approx.signum(),
+                "origin {origin:?}: sign mismatch s_dist={s_dist} approx={approx}"
+            );
+        }
     }
 }

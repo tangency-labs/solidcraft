@@ -7,8 +7,9 @@
 //! weighted points and their weights, as `[x w, y w, z w, w]`, which is how both hold it), so
 //! nothing is divided or multiplied on the way.
 
+use solidcore::math::Point3;
 use solidcore::surface::procedural_blend::record::NurbsCurveRecord;
-use solidcore::surface::procedural_sweep::record as ks;
+use solidcore::surface::procedural_sweep::{record as ks, NormalOffsetSource};
 use solidcore_record::brep::sweep as r;
 use solidcore_record::brep::Curve;
 
@@ -56,6 +57,11 @@ pub fn record_sweep(d: &ks::SweepRecord) -> Option<r::SweepDefinition> {
             swapped: d.map.2,
         },
         bound: d.bound,
+        normal_offset: d.normal_offset.map(|normal| r::NormalOffset {
+            points: normal.points.map(|point| [point.x, point.y, point.z]),
+            parameters: normal.parameters,
+            distance: normal.distance,
+        }),
     })
 }
 
@@ -100,5 +106,79 @@ pub fn sweep(d: &r::SweepDefinition) -> Option<ks::SweepRecord> {
         halves: d.half_angles.clone(),
         map: (d.map.a, d.map.b, d.map.swapped),
         bound: d.bound,
+        normal_offset: d.normal_offset.map(|normal| NormalOffsetSource {
+            points: normal.points.map(|[x, y, z]| Point3::new(x, y, z)),
+            parameters: normal.parameters,
+            distance: normal.distance,
+        }),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore::kernel::Kernel;
+    use solidcore::math::{Point2, Vec3};
+    use solidcore::nurbs::b_spline_curve::{
+        BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+    };
+    use solidcore::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+    use solidcore::sweep::screw::{offset_retained_screw_support, offset_screw_support};
+
+    #[test]
+    fn a_native_screw_record_retains_the_exact_offset_source() {
+        let points = [Vec3::new(4.0, 0.0, -0.3), Vec3::new(5.0, 0.0, 0.25)];
+        let profile = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 1,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[2, 2],
+            knots: &[2.0, 4.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::Z, 1.5, None).unwrap();
+        let k = Kernel::default();
+        let initial = ProceduralSweep::create(&profile, motion, &[0.0, 0.02], &[0.01]).unwrap();
+        let moved = offset_screw_support(&k, &initial, 0.05, 1e-5).unwrap();
+        let kernel = ks::face_sweep(&k, &moved).unwrap().unwrap();
+        let written = record_sweep(&kernel).unwrap();
+        let decoded: r::SweepDefinition =
+            serde_json::from_slice(&serde_json::to_vec(&written).unwrap()).unwrap();
+        let decoded_kernel = sweep(&decoded).unwrap();
+        let restored = ks::sweep_of(&decoded_kernel).unwrap();
+        let uv = Point2::new(2.71, 0.016);
+        let expect = moved
+            .kept_sweep()
+            .unwrap()
+            .evaluate_definition_point(uv)
+            .unwrap();
+        let actual = restored.evaluate_definition_point(uv).unwrap();
+        let [dx, dy, dz] = [
+            actual.x - expect.x,
+            actual.y - expect.y,
+            actual.z - expect.z,
+        ];
+        assert!(dx * dx + dy * dy + dz * dz < 1e-28);
+        assert_eq!(restored.normal_offset_source().unwrap().distance, 0.05);
+        assert_eq!(restored.normal_offset_source().unwrap().points, points);
+        let mut reopened = moved.clone();
+        reopened.set_sweep_definition(restored);
+        let continued = offset_retained_screw_support(&k, &reopened, 0.01, 1e-5)
+            .unwrap()
+            .unwrap();
+        let distance = continued
+            .kept_sweep()
+            .unwrap()
+            .normal_offset_source()
+            .unwrap()
+            .distance;
+        assert!((distance - 0.06).abs() < 1e-15);
+        let mut malformed = decoded_kernel;
+        malformed.normal_offset.as_mut().unwrap().parameters = [2.0, 2.0];
+        assert!(ks::sweep_of(&malformed).is_err());
+    }
 }

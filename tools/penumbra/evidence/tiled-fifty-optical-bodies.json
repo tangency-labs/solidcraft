@@ -1,0 +1,44 @@
+{
+  "scope": "native final tiled lane for certified disjoint analytic and triangulated optics; synthetic scenes",
+  "max_certified_optical_bodies": 50,
+  "rejects_51": true,
+  "rejects_touching": true,
+  "no_new_finite_light_transport": true,
+  "original_opus_rendered": false,
+  "original_asset_modified": false,
+  "backends": {
+    "radeon": {
+      "captured_analytic_bodies": 50,
+      "analytic_beer_max_abs_ratio_error": 7.481793473651521e-08,
+      "slot50_analytic_red_ratio": 0.1043504849076271,
+      "slot50_directional_shadow_rgb_ratio": [
+        0.8394570350646973,
+        0.7408182621002197,
+        0.5769498348236084
+      ],
+      "slot50_IOR152_oblique_red_ratio": 0.10393062233924866,
+      "slot50_IOR152_primary_chord_ratio_abs_difference": 7.039672941799857e-09,
+      "slot50_shadow_reordered_png_exr_byte_identical": true,
+      "max_range_32_native_regression_identical_files": 26,
+      "tiled_regression_identical_files": 9,
+      "original_opus_next_gate": "opaque triangle rejected during camera-relative geometry capture"
+    },
+    "software": {
+      "captured_analytic_bodies": 50,
+      "analytic_beer_max_abs_ratio_error": 7.481793473651521e-08,
+      "slot50_analytic_red_ratio": 0.1043504923582077,
+      "slot50_directional_shadow_rgb_ratio": [
+        0.8394570350646973,
+        0.7408182621002197,
+        0.5769497752189636
+      ],
+      "slot50_IOR152_oblique_red_ratio": 0.10393062233924866,
+      "slot50_IOR152_primary_chord_ratio_abs_difference": 7.039672941799857e-09,
+      "slot50_shadow_reordered_png_exr_byte_identical": true,
+      "max_range_32_native_regression_identical_files": 26,
+      "tiled_regression_identical_files": 7,
+      "original_opus_next_gate": "opaque triangle rejected during camera-relative geometry capture"
+    }
+  },
+  "gallery_sha256": "d4e20862238b85dcfcc3090723618d387595c4ab61d8e96bfcd45446e45e89a4"
+}

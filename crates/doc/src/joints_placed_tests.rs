@@ -1,4 +1,7 @@
+use std::cell::Cell;
+
 use super::*;
+use crate::rigid;
 
 fn occurrence(id: u64, component: u64, parent: u64, x: f64) -> Occurrence {
     let mut transform = IDENTITY;
@@ -66,6 +69,17 @@ fn a_pose_is_for_one_occurrence_and_evaluation_does_not_see_it() {
 }
 
 #[test]
+fn a_pose_a_hair_from_the_design_is_still_posed_for_picks() {
+    let mut doc = two_of_one();
+    doc.occurrences.iter_mut().find(|o| o.id == 20).unwrap().transform = IDENTITY;
+    doc.assembly.poses = vec![PlacedPose { occurrence: 11, through: Vec::new(), inner: 20, transform: rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 2e-7) }];
+    // The viewport shows this pose, so a frame read from the design would not match the face
+    // under the pointer: it is posed, although the joint writer would treat the step as rounding.
+    assert!(doc.path_is_posed(&[11, 20]));
+    assert!(!doc.path_is_posed(&[10, 20]), "the other copy stands as designed");
+}
+
+#[test]
 fn poses_are_kept_in_order_one_for_each_pair() {
     let mut doc = two_of_one();
     doc.assembly.poses = vec![pose(11, 20, 1.0), pose(10, 20, 2.0), pose(11, 20, 3.0)];
@@ -75,13 +89,13 @@ fn poses_are_kept_in_order_one_for_each_pair() {
     let mut world = IDENTITY;
     world[3][0] = 250.0;
     let copy = |occurrence: u64, inner: u64, world: Mat| PlacedCopy { occurrence, through: Vec::new(), inner, world };
-    assert!(doc.apply_placed(&[copy(11, 20, world)]));
+    assert!(Document::apply_placed(&mut doc, &[copy(11, 20, world)]));
     assert_eq!(doc.assembly.poses, [pose(10, 20, 2.0), pose(11, 20, 50.0)]);
-    assert!(!doc.apply_placed(&[copy(11, 20, world)]), "the same again changes nothing");
+    assert!(!Document::apply_placed(&mut doc, &[copy(11, 20, world)]), "the same again changes nothing");
     // One that is no placement of an occurrence is not kept.
     world[3][0] = f64::NAN;
-    assert!(!doc.apply_placed(&[copy(11, 20, world)]));
-    assert!(!doc.apply_placed(&[copy(11, 99, IDENTITY), copy(99, 20, IDENTITY)]), "occurrences the design has not got");
+    assert!(!Document::apply_placed(&mut doc, &[copy(11, 20, world)]));
+    assert!(!Document::apply_placed(&mut doc, &[copy(11, 99, IDENTITY), copy(99, 20, IDENTITY)]), "occurrences the design has not got");
 }
 
 #[test]
@@ -101,6 +115,7 @@ fn a_side_on_an_inner_occurrence_names_it_through_its_subassembly() {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -138,6 +153,7 @@ fn two_flexible() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -172,6 +188,7 @@ fn two_flexible() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -319,6 +336,7 @@ fn two_hinges_in_a_unit() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -352,6 +370,7 @@ fn two_hinges_in_a_unit() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -443,6 +462,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
         captured: None,
         base_values: None,
         base_exprs: Vec::new(),
+        starts_at: None,
         constraint: None,
         dynamics: Vec::new(),
     };
@@ -475,6 +495,7 @@ fn an_arm_on_a_carriage_that_moves() -> Document {
             inherited_metadata: Default::default(),
             file_sha256: None,
             step_names: None,
+            canvases: None,
             importer: None,
             tree: Some(tree),
         },
@@ -535,4 +556,278 @@ fn a_pose_kept_from_the_linked_design_is_listed_where_the_flexible_occurrence_ab
     assert_eq!(listed(&doc), [(10, vec![], 21, 105.0, 5.0), (10, vec![21], 31, 105.0, 9.0), (21, vec![], 31, 105.0, 9.0)]);
     // The same transform as the placement the world shows, to the last bit.
     assert_eq!(doc.posed_worlds().last().map(|c| c.world), doc.path_placement(&[10, 21, 31]).map(|(_, m)| m));
+}
+
+/// `with_joint_solution` writes what `apply_joint_solution` writes, to the bit, on a copy it makes
+/// at the first write, and makes none when nothing moves (#28896): poses of copies, placements,
+/// and joint values (a joint the design has, or not).
+#[test]
+fn a_solution_written_to_a_copy_is_the_one_applied_in_place() {
+    let st = ModelState::default();
+    let bits = |d: &Document| format!("{:?} {:?}", d.occurrences, d.assembly);
+    for mut doc in [two_flexible(), two_hinges_in_a_unit(), an_arm_on_a_carriage_that_moves()] {
+        let first = doc.assembly.joints.first().map_or(0, |j| j.id);
+        let values = |id: u64| Solution { values: BTreeMap::from([(id, vec![0.25])]), ..Solution::default() };
+        // The solve's solution twice (the second time it moves nothing), then values alone.
+        let solved = super::super::solve(&doc, &st);
+        for sol in [solved.clone(), solved, values(9999), values(first)] {
+            let copy = doc.with_joint_solution(&sol);
+            let moved = doc.apply_joint_solution(&sol);
+            assert_eq!(copy.is_some(), moved);
+            assert!(copy.is_none_or(|copy| copy == doc && bits(&copy) == bits(&doc)));
+        }
+    }
+}
+
+// `occurrence_worlds` against `occurrence_world` called once for each occurrence, which is what
+// it replaces (#27896): the same matrices to the bit, and far fewer steps for them.
+
+thread_local! {
+    /// How many times `occurrence_worlds` built its lookups.
+    pub(super) static PASSES: Cell<usize> = const { Cell::new(0) };
+    /// How many lookups the walks of `occurrence_worlds` made in them, without poses.
+    pub(super) static PROBES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n.max(1)
+    }
+
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64 * 4.0 - 2.0
+    }
+}
+
+/// [`occurrence`] with a whole transform.
+fn placed_at(id: u64, component: u64, parent: u64, transform: Mat) -> Occurrence {
+    Occurrence { transform, ..occurrence(id, component, parent, 0.0) }
+}
+
+fn random_transform(rng: &mut Rng) -> Mat {
+    let mut m = IDENTITY;
+    for row in &mut m {
+        for x in row.iter_mut() {
+            *x = rng.unit();
+        }
+    }
+    m
+}
+
+/// A random design. Ids and components are drawn from small ranges, so some come twice, and
+/// parents are components that may not exist; `acyclic` keeps every parent below its occurrence's
+/// component, so that no chain loops.
+fn random_design(rng: &mut Rng, acyclic: bool, with_poses: bool) -> Document {
+    let n = 1 + rng.below(40);
+    let mut occurrences = Vec::new();
+    for k in 0..n {
+        let id = if rng.below(8) == 0 { 1 + rng.below(n) } else { k + 1 };
+        let component = 1 + rng.below(n / 2 + 1);
+        let parent = match rng.below(4) {
+            0 => 0,
+            1 => 100 + rng.below(3),
+            _ if acyclic => rng.below(component),
+            _ => rng.below(n / 2 + 2),
+        };
+        occurrences.push(placed_at(id, component, parent, random_transform(rng)));
+    }
+    let mut doc = Document { occurrences, ..Document::default() };
+    if with_poses {
+        let ids: Vec<u64> = doc.occurrences.iter().map(|o| o.id).collect();
+        let pick = |rng: &mut Rng| ids[rng.below(ids.len() as u64) as usize];
+        for _ in 0..1 + rng.below(6) {
+            let (top, inner) = (pick(rng), pick(rng));
+            let through = if rng.below(3) == 0 { vec![pick(rng)] } else { Vec::new() };
+            doc.assembly.poses.push(PlacedPose { occurrence: top, through, inner, transform: random_transform(rng) });
+        }
+        doc.assembly.order_poses();
+    }
+    doc
+}
+
+fn worlds_same_as_old(doc: &Document) {
+    let bits = |m: &Mat| m.iter().flatten().map(|x| x.to_bits()).collect::<Vec<u64>>();
+    let new = occurrence_worlds(doc);
+    assert_eq!(new.len(), doc.occurrences.len());
+    for (o, got) in doc.occurrences.iter().zip(&new) {
+        assert_eq!(bits(got), bits(&crate::joints::occurrence_world(doc, o.id)), "occurrence {} (component {})", o.id, o.component);
+    }
+}
+
+#[test]
+fn the_worlds_are_those_of_one_search_for_each() {
+    let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+    for round in 0..600 {
+        worlds_same_as_old(&random_design(&mut rng, round % 2 == 0, round % 3 == 0));
+    }
+}
+
+#[test]
+fn a_long_chain_stops_where_the_old_walk_stopped() {
+    // Deeper than either walk goes: 70 nested components, and one that is its own parent.
+    let mut rng = Rng(7);
+    let mut occurrences: Vec<Occurrence> = (1..=70).map(|k| placed_at(k, k, k - 1, random_transform(&mut rng))).collect();
+    occurrences.push(placed_at(71, 71, 71, random_transform(&mut rng)));
+    let mut doc = Document { occurrences, ..Document::default() };
+    worlds_same_as_old(&doc);
+    doc.assembly.poses = vec![PlacedPose { occurrence: 3, through: Vec::new(), inner: 70, transform: random_transform(&mut rng) }];
+    worlds_same_as_old(&doc);
+}
+
+#[test]
+fn doubles_and_degenerate_transforms_keep_the_first() {
+    let mut rng = Rng(11);
+    let mut nan = IDENTITY;
+    nan[0][0] = f64::NAN;
+    let mut inf = IDENTITY;
+    inf[1][3] = f64::INFINITY;
+    let mut huge = IDENTITY;
+    huge[2][2] = 1e300;
+    let doc = Document {
+        occurrences: vec![
+            placed_at(1, 1, 0, random_transform(&mut rng)),
+            // The same id and the same component again, placed elsewhere: neither is the first.
+            placed_at(1, 1, 5, random_transform(&mut rng)),
+            placed_at(2, 2, 1, nan),
+            placed_at(3, 3, 2, inf),
+            placed_at(4, 4, 3, huge),
+            placed_at(5, 4, 1, huge),
+            placed_at(6, 6, 9, IDENTITY),
+        ],
+        ..Document::default()
+    };
+    worlds_same_as_old(&doc);
+    worlds_same_as_old(&Document::default());
+}
+
+/// The occurrences the old walk compared with for every occurrence of `doc`: a search of the
+/// design for its id, then one for each parent's component on the way up, as
+/// `occurrence_world_as_designed` walks (a search that finds nothing goes through the design).
+fn old_comparisons(doc: &Document) -> usize {
+    let found = |hit: Option<usize>| hit.map_or(doc.occurrences.len(), |at| at + 1);
+    let mut old = 0;
+    for o in &doc.occurrences {
+        let mut cur = doc.occurrences.iter().position(|x| x.id == o.id);
+        old += found(cur);
+        for _ in 0..1000 {
+            let Some(x) = cur.and_then(|at| doc.occurrences.get(at)) else { break };
+            if x.parent == 0 {
+                break;
+            }
+            cur = doc.occurrences.iter().position(|y| y.component == x.parent);
+            old += found(cur);
+        }
+    }
+    old
+}
+
+/// The steps `occurrence_worlds` takes for `doc`, counted as it runs: one for each occurrence it
+/// puts in its lookups, then one for each lookup its walks make.
+fn new_steps(doc: &Document) -> usize {
+    PASSES.with(|passes| passes.set(0));
+    PROBES.with(|probes| probes.set(0));
+    occurrence_worlds(doc);
+    assert_eq!(PASSES.with(Cell::get), 1, "one set of lookups for the whole design");
+    doc.occurrences.len() + PROBES.with(Cell::get)
+}
+
+/// `n` occurrences in 3 levels: 20 at the root, 100 in them, the rest in those.
+fn three_levels(n: u64) -> Document {
+    let mut rng = Rng(5);
+    let mut occurrences = Vec::new();
+    for id in 1..=n {
+        let parent = match id {
+            1..=20 => 0,
+            21..=120 => 1 + id % 20,
+            _ => 21 + id % 100,
+        };
+        occurrences.push(placed_at(id, id, parent, random_transform(&mut rng)));
+    }
+    Document { occurrences, ..Document::default() }
+}
+
+#[test]
+fn the_design_is_searched_once_and_the_steps_drop_by_a_large_factor() {
+    let doc = three_levels(1000);
+    worlds_same_as_old(&doc);
+    let (old, new) = (old_comparisons(&doc), new_steps(&doc));
+    // One step for each occurrence put in the lookups, then one lookup for each of its 1, 2 or 3
+    // levels.
+    assert_eq!(new, 1000 + 20 + 2 * 100 + 3 * 880);
+    assert!(old > 100 * new, "{old} steps before, {new} after");
+}
+
+#[test]
+#[ignore = "prints the step counts of the 5000-occurrence design"]
+fn bench_three_levels() {
+    let doc = three_levels(5000);
+    let (old, new) = (old_comparisons(&doc), new_steps(&doc));
+    println!("| Scenario | Before | After | Speedup |");
+    println!("|---|---|---|---|");
+    for (name, calls) in [("positions, one call (5000 occurrences, 3 levels)", 1), ("joint.reach, one frame (2 calls)", 2)] {
+        let (before, after) = (old * calls, new * calls);
+        println!("| {name} | {before} | {after} | {:.0}x |", before as f64 / after as f64);
+    }
+}
+
+/// A solve places the grounded parts, and holds one part of each group of joined parts nothing
+/// grounded reaches, where the design has them: each was found by a search of the design, so a
+/// solve of 100,000 placements, 80,000 of them grounded and the rest joined in pairs, took
+/// seconds on every change to the design.
+#[test]
+fn a_solve_of_the_most_placements_finds_its_grounded_and_held_parts_in_one_look() {
+    let pair = |id: u64, a: u64, b: u64| Joint {
+        id,
+        name: format!("J{id}"),
+        kind: crate::joints::JointKind::Revolute,
+        a: JointOrigin::new(a, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(b, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let n = crate::assembly::MAX_OCCURRENCES as u64;
+    let pairs = crate::joints::MAX_JOINTS as u64;
+    // The pairs are the last placements, so a search for one goes through the whole design.
+    let mut doc = Document {
+        occurrences: (1..=n).map(|id| Occurrence { grounded: id <= n - 2 * pairs, ..occurrence(id, 1, 0, id as f64) }).collect(),
+        ..Document::default()
+    };
+    doc.assembly.joints = (0..pairs).map(|k| pair(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
+    let started = std::time::Instant::now();
+    let sol = crate::joints::solve_holding_with_analysis(&doc, &ModelState::default(), &BTreeMap::new(), crate::joints::Analysis::Placement);
+    let took = started.elapsed();
+    assert!(sol.errors.is_empty(), "{:?}", sol.errors.first());
+    // The root, every grounded placement and the A side of each pair are held where they are.
+    let fixed: BTreeSet<u64> = sol.fixed.iter().copied().collect();
+    let expected: BTreeSet<u64> = std::iter::once(0).chain(1..=n - 2 * pairs).chain((0..pairs).map(|k| n - 2 * k)).collect();
+    assert_eq!(fixed, expected);
+    // Each pair's B side is turned onto its A side, where the design has the A side.
+    for k in [0, pairs / 2, pairs - 1] {
+        let (a, b) = (n - 2 * k, n - 2 * k - 1);
+        let placed = sol.world.get(&b).copied().unwrap_or_else(|| crate::joints::occurrence_world(&doc, b));
+        assert_eq!(placed[3][0], a as f64, "pair {k}");
+    }
+    // Before, it took about 6 s on an Apple M-series laptop; now some milliseconds.
+    assert!(took < std::time::Duration::from_secs(2), "the solve took {took:?}");
 }

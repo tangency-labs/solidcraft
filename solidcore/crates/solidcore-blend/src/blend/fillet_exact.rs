@@ -87,8 +87,8 @@
 //!   a deeper one is a surface of no kind.
 
 use crate::blend::fillet_exact::class::{
-    across, classify_faces, coaxial, curve_crosses_quadric, inscribed_radius, lines_meet, meet,
-    meridian, meridians_cross, pair_plane_form, point_and_normal, OP,
+    across, circle_offset_meridian, classify_faces, coaxial, curve_crosses_quadric,
+    inscribed_radius, lines_meet, meet, meridians_cross, pair_plane_form, point_and_normal, OP,
 };
 pub use crate::blend::fillet_exact::class::{
     arc_section_implicit, chord_implicit, circle_chord_feet, circle_chord_implicit, class_surface,
@@ -470,8 +470,8 @@ pub fn circle_spine_station(blend: &ExactBlend, near: Point3) -> Option<Point3> 
         return None;
     }
     let (a, d) = (blend.point, blend.dir);
-    let ma = meridian(&blend.offsets[0], a, d)?;
-    let mb = meridian(&blend.offsets[1], a, d)?;
+    let ma = circle_offset_meridian(blend, 0, a, d)?;
+    let mb = circle_offset_meridian(blend, 1, a, d)?;
     let w = near - a;
     let radial = across(w, d);
     let at = Point2::new(radial.length(), w.dot(d));
@@ -629,7 +629,7 @@ pub fn ball_zone_state(
                 BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
             )
         })?;
-        let (face, p, n, uv) = {
+        let (face, n, uv) = {
             let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
@@ -639,11 +639,13 @@ pub fn ball_zone_state(
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = slot.surface.surface.evaluate_point_extending(k, uv)?;
-        let mut off = (q - p).dot(n);
+        let mut off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let Some(r) = radius {
             off = if off < 0.0 { -r } else { r };
         }
@@ -1158,7 +1160,7 @@ fn judge_faces_at_the_edge_middle(
     let tol = b.tolerance();
     let mid = curve.evaluate_point(k, ivl.evaluate(0.5))?;
     for i in 0..2 {
-        let (base, p, n, uv) = {
+        let (base, n, uv) = {
             let Some(off) = ops.solver().surface(i)? else {
                 return Ok(());
             };
@@ -1170,16 +1172,18 @@ fn judge_faces_at_the_edge_middle(
                 return Ok(());
             }
             let uv = dropped.result_uv;
-            let (p, n) = point_and_normal(k, &base, uv)?;
-            (base, p, n, uv)
+            let (_, n) = point_and_normal(k, &base, uv)?;
+            (base, n, uv)
         };
         // the ball's side of the face: its centre's signed offset along the face's normal
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
-        let off = if (q - p).dot(n) < 0.0 {
-            -radius
-        } else {
-            radius
+        let Some(slot) = ops.solver_mut().surface_mut(i)? else {
+            return Ok(());
         };
+        let signed = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
+        let off = if signed < 0.0 { -radius } else { radius };
         if judge(&base, uv, off, tol)? {
             return Ok(());
         }
@@ -1328,12 +1332,12 @@ pub fn ball_past_an_end(
     let mut faces = [BlendQuadric::default(); 2];
     let mut offs = [0.0; 2];
     for i in 0..2 {
-        let (face, p, n, uv) = {
-            let off = ops
-                .solver()
-                .surface(i)?
-                .ok_or_else(|| SolidError::port_invariant(OP, "the solver's support surface"))?;
-            let base = off.surface.base_surface();
+        let slot = ops
+            .solver_mut()
+            .surface_mut(i)?
+            .ok_or_else(|| SolidError::port_invariant(OP, "the solver's support surface"))?;
+        let (face, n, uv) = {
+            let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
@@ -1342,11 +1346,13 @@ pub fn ball_past_an_end(
             }
             let uv = dropped.result_uv;
             let face = BlendQuadric::from_surface(k, base, uv, tol)?;
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
-        let mut off = (q - p).dot(n);
+        let mut off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let Some(r) = radius {
             off = if off < 0.0 { -r } else { r };
         }
@@ -1594,15 +1600,17 @@ pub struct RailBelowResolution {
     pub past_axis: bool,
 }
 
-/// A coaxial quadric's trace in the meridian half-plane of `axis` through the edge, as a
-/// line `(point, unit direction)` in `(r, h)`: `r` the signed distance from the axis
-/// along `radial`, `h` along the axis from `axis_point`. A plane square to the axis, a
-/// cylinder or its axis, and a cone are lines there; a sphere, a torus or a plane at an
-/// angle to the axis have none (`None`). `radius` is the cylinder's signed radius (an
-/// offset taken through the axis stays on its far side, as `r < 0`).
+/// A coaxial quadric's trace (offset by `off` along its normal) in the meridian
+/// half-plane of `axis` through the edge, as a line `(point, unit direction)` in `(r, h)`:
+/// `r` the signed distance from the axis along `radial`, `h` along the axis from
+/// `axis_point`. A plane square to the axis, a cylinder or its axis, and a cone are lines
+/// there; a sphere, a torus or a plane at an angle to the axis have none (`None`). An
+/// offset of a cylinder taken through the axis stays on its far side as `r < 0`. Shifting
+/// directly in `(r, h)` avoids rounding `q.point + offset` in world coordinates far from
+/// the origin.
 fn meridian_line(
     q: &BlendQuadric,
-    radius: f64,
+    off: f64,
     axis_point: Point3,
     axis: Vec3,
     ang_tol: f64,
@@ -1612,15 +1620,16 @@ fn meridian_line(
             if q.dir.cross(axis).length() > ang_tol {
                 return None;
             }
-            Some(([0.0, (q.point - axis_point).dot(axis)], [1.0, 0.0]))
+            let h = (q.point - axis_point).dot(axis) + q.dir.dot(axis) * off;
+            Some(([0.0, h], [1.0, 0.0]))
         }
-        QuadricKind::Cylinder | QuadricKind::Line => Some(([radius, 0.0], [0.0, 1.0])),
+        QuadricKind::Cylinder => Some(([q.radius + q.side * off, 0.0], [0.0, 1.0])),
+        QuadricKind::Line => Some(([off.abs(), 0.0], [0.0, 1.0])),
         QuadricKind::Cone => {
             let s = if q.dir.dot(axis) < 0.0 { -1.0 } else { 1.0 };
-            Some((
-                [0.0, (q.point - axis_point).dot(axis)],
-                [det::sin(q.angle), s * det::cos(q.angle)],
-            ))
+            let h = (q.point - axis_point).dot(axis)
+                - q.dir.dot(axis) * (q.side * off / det::sin(q.angle));
+            Some(([0.0, h], [det::sin(q.angle), s * det::cos(q.angle)]))
         }
         _ => None,
     }
@@ -1702,14 +1711,14 @@ pub fn rail_below_resolution(
     let mut faces = [BlendQuadric::default(); 2];
     let mut offs = [0.0; 2];
     for i in 0..2 {
-        let (face, p, n, uv) = {
-            let off = ops.solver().surface(i)?.ok_or_else(|| {
-                SolidError::blend(
-                    OP,
-                    BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
-                )
-            })?;
-            let base = off.surface.base_surface();
+        let slot = ops.solver_mut().surface_mut(i)?.ok_or_else(|| {
+            SolidError::blend(
+                OP,
+                BlendFailure::InputMissing(BlendInput::SupportSurface { rail: i }),
+            )
+        })?;
+        let (face, n, uv) = {
+            let base = slot.surface.base_surface();
             let domain = base.natural_uv_domain_with_nurb(k)?;
             let dropped =
                 base.drop_point::<NoObject>(k, mid, &domain, &DropPointOptions::default())?;
@@ -1721,13 +1730,16 @@ pub fn rail_below_resolution(
             if face.kind == QuadricKind::None {
                 return Ok(None);
             }
-            let (p, n) = point_and_normal(k, base, uv)?;
-            (face, p, n, uv)
+            let (_, n) = point_and_normal(k, base, uv)?;
+            (face, n, uv)
         };
-        let q = crate::blend::fillet_solver::p2::eval_offset(k, ops.solver_mut(), i, uv)?;
+        let off = slot
+            .surface
+            .surface
+            .signed_offset_along_extending(k, uv, n)?;
         if let (Some(f), Some(o)) = (faces.get_mut(i), offs.get_mut(i)) {
             *f = face;
-            *o = (q - p).dot(n);
+            *o = off;
         }
     }
     let [fa, fb] = faces;
@@ -1751,16 +1763,7 @@ pub fn rail_below_resolution(
     if edge_radius <= tol || edge_chord <= tol {
         return Ok(None);
     }
-    let lines = |q: &BlendQuadric, off: f64| {
-        let moved = if q.kind == QuadricKind::Cylinder {
-            let mut m = *q;
-            m.radius = q.radius + q.side * off;
-            m
-        } else {
-            q.offset(off, 0.0)
-        };
-        meridian_line(&moved, moved.radius, axis_point, axis, ang_tol)
-    };
+    let lines = |q: &BlendQuadric, off: f64| meridian_line(q, off, axis_point, axis, ang_tol);
     let (Some(face_a), Some(face_b), Some(off_a), Some(off_b)) = (
         lines(&fa, 0.0),
         lines(&fb, 0.0),
@@ -2523,6 +2526,114 @@ mod tests {
             matches!(refused, Err(SolidError::InvalidInput { .. })),
             "{refused:?}"
         );
+    }
+
+    /// #29930: a near-full rim fillet on an R = 10 cylinder (r = 9.99999, leaving a 1e-5
+    /// flat on top, and r = 9.999995 within `inputs.tol = 1e-5`) keeps the exact positive
+    /// remaining cylinder offset radius in its circle-class torus instead of collapsing
+    /// `major` to 0, so `supports_distance` stays at rounding level before and after any
+    /// rigid rotation (quarter turn about Z, quarter turn about X, and general rotation),
+    /// while a full r = 10.0 round still certifies at `major = 0`.
+    #[test]
+    fn near_full_rim_round_certifies_before_and_after_rotation() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::surface::procedural_blend::BlendRef;
+        use crate::topology::face;
+
+        let rot_z = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(-1.0, 0.0, 0.0),
+        );
+        let rot_x = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+        );
+        let gen_x = Vec3::new(0.36, 0.48, -0.8).unitize().unwrap();
+        let gen_y = Vec3::new(-0.8, 0.6, 0.0).unitize().unwrap();
+        let rot_gen = crate::geom::axis2_placement::Axis2Placement::new(
+            Point3::new(5.0, -7.0, 3.0),
+            gen_x,
+            gen_y,
+        );
+
+        for (r, expected_faces) in [
+            (9.9999_f64, 4_usize),
+            (9.99999_f64, 3_usize),
+            (9.999995_f64, 3_usize),
+            (10.0_f64, 3_usize),
+        ] {
+            let mut k = Kernel {
+                fixes: crate::kernel::UpstreamFixes::all(),
+                ..Kernel::default()
+            };
+            let mut b = crate::primitive::api_primitives::create_cylinder(
+                &mut k,
+                Point3::new(0.0, 0.0, 0.0),
+                10.0,
+                30.0,
+            )
+            .unwrap();
+            let rim = *b
+                .edge_list()
+                .iter()
+                .min_by(|&&x, &&y| {
+                    let d = |e| {
+                        crate::query::api_queries::edge_closest_point(
+                            &k,
+                            &b,
+                            e,
+                            Point3::new(6.0, 8.0, 30.0),
+                        )
+                        .unwrap()
+                        .closest
+                        .distance
+                    };
+                    d(x).total_cmp(&d(y))
+                })
+                .unwrap();
+            {
+                let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+                s.prepare_constant_radius_edges(&mut k, &[rim], r, 1, 1, 1.0)
+                    .unwrap();
+                s.do_fillet(&mut k).unwrap();
+            }
+            assert_eq!(
+                b.face_list().len(),
+                expected_faces,
+                "r={r}: unexpected face count"
+            );
+            let surf = b
+                .face_list()
+                .iter()
+                .find_map(|&f| {
+                    let s = face::surface(&b, f).ok()??;
+                    matches!(
+                        s.procedural_blend(),
+                        Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Circle
+                    )
+                    .then(|| s.clone())
+                })
+                .expect("circle-class round face");
+            let Some(BlendRef::Exact { round, .. }) = surf.procedural_blend() else {
+                unreachable!()
+            };
+            let d0 = round.supports_distance(&k, &surf).unwrap();
+            assert!(d0 < 1e-11, "r={r}: unrotated supports_distance {d0:e}");
+            assert_eq!(round.recertify(&k, &surf).unwrap(), 0.0);
+
+            for (label, place) in [("rot_z", &rot_z), ("rot_x", &rot_x), ("rot_gen", &rot_gen)] {
+                let mut moved = surf.clone();
+                moved.transform(&k, place, None).unwrap();
+                let Some(BlendRef::Exact { round: mr, .. }) = moved.procedural_blend() else {
+                    panic!("r={r} {label}: lost exact round after transform");
+                };
+                let dm = mr.supports_distance(&k, &moved).unwrap();
+                assert!(dm < 1e-11, "r={r} {label}: supports_distance {dm:e}");
+                assert_eq!(mr.recertify(&k, &moved).unwrap(), 0.0);
+            }
+        }
     }
 
     fn plane(point: Point3, normal: Vec3) -> BlendQuadric {

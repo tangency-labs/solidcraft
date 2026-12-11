@@ -1641,6 +1641,34 @@ mod moved_rows {
         }
     }
 
+    /// The row that became an `InvalidInput` refusal when the torus builders began to
+    /// refuse a radius that is not above zero at their entry point
+    /// (tangency-labs/solidcraft#20427): upstream's `torus_minor0`, major radius 5 and
+    /// minor radius 0. Main refused it too, deeper in, in `Torus::create_canonical` with
+    /// status 1001 and a message that named neither radius; its status is now 1007 and
+    /// the refusal names `radius_minor`.
+    #[test]
+    fn the_moved_torus_row_is_refused_naming_its_minor_radius() {
+        let name = "torus_minor0";
+        let i: Inputs = crate::case::regression_case(&Runner, name).parse().unwrap();
+        assert_eq!(i.op, OpName::Torus, "{name}");
+        let (major, minor) = (i.arg(3).unwrap(), i.arg(4).unwrap());
+        assert!(major > EFF_ZERO && minor <= EFF_ZERO, "{name}: {major} {minor}");
+        let k = &mut Kernel::default();
+        let error = api::create_torus(k, i.point(0).unwrap(), major, minor).expect_err(name);
+        match &error {
+            SolidError::InvalidInput { reason, .. } => {
+                assert!(reason.contains("radius_minor"), "{name}: {reason}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(
+            error.operation(),
+            "primitive::api_primitives::create_torus",
+            "{name}: {error:?}"
+        );
+    }
+
     /// (row, refusal site)
     const BLENDS: [(&str, &str); 12] = [
         ("blend_corner_opposite_dir", SAMPLE),

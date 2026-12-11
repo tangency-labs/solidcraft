@@ -597,6 +597,8 @@ fn gpu_orthographic_volume_every_preview_raw_and_cancel_are_quantum_safe() {
     let token = CancelToken::default();
     let mut task = Task::new(executor.context, source, image, options, token.clone()).unwrap();
     task.preview_enabled = true;
+    // A device warm start can cover a 256-pixel image in one tile; this control needs a partial pass.
+    task.dispatch_budget = dispatch::Budget::default();
     task.dispatch().unwrap();
     assert_eq!(task.sample, 0);
     assert!(task.offset > 0 && task.offset < 256, "cancel a real partial pass");

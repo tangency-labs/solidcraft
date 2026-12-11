@@ -188,6 +188,7 @@ fn boundary_edges(mesh: &Mesh, mut edges: Vec<usize>, faces: &BTreeSet<usize>, p
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A cube's outline from above is its four sides whatever normals its mesh carries: none, too
     /// few, zero or not numbers fall back to each triangle's own normal, and so do normals
@@ -242,7 +243,7 @@ mod tests {
     fn coarsely_tessellated_round_silhouette_fits_an_arc() {
         use solidcraft_kernel::api::Vec2;
         use solidcraft_sketch::LinkGeom;
-        let on = |deg: f64| Vec2::new(5. + 5. * deg.to_radians().cos(), 5. + 5. * deg.to_radians().sin());
+        let on = |deg: f64| Vec2::new(5. + 5. * deg.to_radians().det_cos(), 5. + 5. * deg.to_radians().det_sin());
         let mut chain = vec![Vec2::new(0., -20.)];
         chain.extend([180., 169.5, 135., 100.5, 90.].map(on));
         chain.push(Vec2::new(45., 10.));
@@ -391,7 +392,7 @@ mod tests {
         let c = v(7.9995, 7.9995);
         let (p, q) = (v(10., c.y), v(c.x, 10.));
         let exact: Vec<Vec2> =
-            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.cos(), 8. + 2. * t.sin())).collect();
+            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.det_cos(), 8. + 2. * t.det_sin())).collect();
         let square = |top: Vec<LinkGeom>| {
             let mut out = vec![LinkGeom::Line(v(0., 0.), v(10., 0.)), LinkGeom::Line(v(10., 0.), p), LinkGeom::Arc { c, a: p, b: q }];
             out.extend(top);
@@ -400,7 +401,7 @@ mod tests {
         };
         // The top side a line, or an arc of radius 10 (a shallow round on it) and then a line.
         let bulge = v(c.x, 20.);
-        let from = bulge + v(-(10f64.to_radians().sin()), -(10f64.to_radians().cos())) * 10.;
+        let from = bulge + v(-(10f64.to_radians().det_sin()), -(10f64.to_radians().det_cos())) * 10.;
         let cases =
             [square(vec![LinkGeom::Line(q, v(0., 10.))]), square(vec![LinkGeom::Arc { c: bulge, a: from, b: q }, LinkGeom::Line(from, v(0., 10.))])];
         // Ends as the sketch takes them: an arc ends on the circle through its start.
@@ -437,12 +438,12 @@ mod tests {
         // the 1e-4 a profile joins ends across, the round is refitted as before the fix for
         // tangency-labs/solidcore#2908, and the profile still closes.
         let exact: Vec<Vec2> =
-            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.cos(), 8. + 2. * t.sin())).collect();
+            (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.det_cos(), 8. + 2. * t.det_sin())).collect();
         for s in [1e-8, 1e-6, 1e-5, 5e-5, 9e-5] {
             let c = v(8., 8. + s);
             let (p, q) = (v(10., c.y), v(8., 10. + s));
             let bulge = v(8., 20. + s);
-            let from = bulge + v(-(10f64.to_radians().sin()), -(10f64.to_radians().cos())) * 10.;
+            let from = bulge + v(-(10f64.to_radians().det_sin()), -(10f64.to_radians().det_cos())) * 10.;
             let fitted = vec![
                 LinkGeom::Line(v(0., 0.), v(10., 0.)),
                 LinkGeom::Line(v(10., 0.), p),
@@ -467,14 +468,14 @@ mod tests {
         // their circles (centres (8, 8) and (8, 20)) by `s` in the same direction. Both refits move
         // their joint from (8, 10 + s) to (8, 10), so the two refitted arcs still meet, as they do
         // before the fix for tangency-labs/solidcore#2908, even where `s` is past a profile's 1e-4.
-        let round = (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.cos(), 8. + 2. * t.sin()));
-        let side = [261., 263., 265., 267., 269.].map(|d: f64| v(8. + 10. * d.to_radians().cos(), 20. + 10. * d.to_radians().sin()));
+        let round = (0..=8).map(|k| f64::from(k) * std::f64::consts::FRAC_PI_8 / 2.).map(|t| v(8. + 2. * t.det_cos(), 8. + 2. * t.det_sin()));
+        let side = [261., 263., 265., 267., 269.].map(|d: f64| v(8. + 10. * d.to_radians().det_cos(), 20. + 10. * d.to_radians().det_sin()));
         let exact: Vec<Vec2> = round.chain(side).collect();
         for s in [1e-5, 2e-4, 5e-4] {
             let c = v(8., 8. + s);
             let (p, q) = (v(10., c.y), v(8., 10. + s));
             let bulge = v(8., 20. + s);
-            let from = bulge + v(-(10f64.to_radians().sin()), -(10f64.to_radians().cos())) * 10.;
+            let from = bulge + v(-(10f64.to_radians().det_sin()), -(10f64.to_radians().det_cos())) * 10.;
             let fitted = vec![
                 LinkGeom::Line(v(0., 0.), v(10., 0.)),
                 LinkGeom::Line(v(10., 0.), p),

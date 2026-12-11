@@ -259,7 +259,7 @@ fn mirror_in(
 ///
 /// Those of the underlying B-rep editing notifications, curve/surface replacements, trim
 /// curve rebuild, and region classification.
-pub(crate) fn apply_deformed_geometry(
+pub fn apply_deformed_geometry(
     k: &mut Kernel,
     b: &mut Brep,
     mapped_vertices: &std::collections::BTreeMap<crate::topology::VertexId, crate::math::Point3>,

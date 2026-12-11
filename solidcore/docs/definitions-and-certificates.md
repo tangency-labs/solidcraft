@@ -393,8 +393,20 @@ it by sampling the definition instead, and nothing they build is refused for wan
   its definition on a 33 × 33 grid was at most half the bound so stored.
 - **A Coons corner patch** (`face_sided_patch`): the seam check's readings at its stations stand
   for the proved lower bounds, and a candidate the readings take is not proved too.
+- **A variable round's skin between its stations** (`fillet_intersector.rs`, `skin_splits`, #15256):
+  a span its nine samples against the section's envelope pass is kept on them; the Bernstein bound
+  of the span against the interpolated ball family (`skin_bound::span_bound`, §7.6) is not proved.
+  Spans the samples fail are split as before.
 - **An offset sheet** keeps the bound its construction proved (`certified_offset`), not proved
   again on the sheet (`sheet_bound`).
+- **A UV trim's raise of its edge's tolerance** (`trim_raise_distance`,
+  `sampled_trim_raise_distance`): the trim's distance from the edge curve is sampled instead of
+  enclosed (`sampled_trim_gap`: the ends of 32 even pieces of the edge's interval and of four
+  pieces of each knot span of the trim and of a B-spline edge curve, each projected onto the
+  curve by Newton steps), and the tolerance left covers twice the largest distance seen; a
+  lowering below the drop's raise also needs twice the sampled distance of the edge's other
+  trims, and of the curve to its untrimmed faces, within it. A trim whose samples fail is proved
+  as with the setting on.
 - **Reading a record:** a stated bound is taken as it is (`ProceduralBlend::recertify`, an exact
   round's in `definition_surface`, an offset sheet's), and no proof is remembered
   (`Kernel::recertify_memo` holds only proofs).
@@ -637,7 +649,7 @@ A reviewer checks each of these on a change that touches a definition, a net or 
     the surface and parameters within `Extended::source` (§6.2).
 12. **Bounded work.** Certificates run fixed loop counts (8 Krawczyk steps, levels 0 to 6, budgets
     on cells and mirror steps) with no recursion, and poll the kernel's cancel token. The Gⁿ
-    section's certificate (`fillet_section::section`) halves at most 3 spans per first span (two
+    section's certificate (`fillet_section::section`) halves at most 15 spans per first span (four
     full levels of halving; first spans are the solver's stations and the knot-line crossings)
     plus 128 (`GN_HALVINGS_PER_SPAN`, `GN_HALVING_BUDGET`). A round of halvings that would pass
     that budget, or a certificate past the fork's 4096 stations, is refused as not certified

@@ -136,8 +136,8 @@ pub struct HostOptions {
     /// Content toolbar space, separate from the shared title and tabs. The
     /// content/body split may fit transiently within the bounded outer host.
     pub content_header_height: f32,
-    /// Panels that Float leaves where they show, at their shown size; any other
-    /// panel floats at the free area's top-left corner at its saved size.
+    /// Panels that Float leaves at their shown size. Every panel floats from where
+    /// it shows; one not listed here floats at its saved size.
     pub float_in_place: Vec<InstanceId>,
 }
 impl Default for HostOptions {
@@ -345,6 +345,10 @@ pub struct WorkspacePanelHost {
     side_card_key: Option<(InstanceId, u64, LogicalRect, u64)>,
     drag_paint: DragPaint,
     pending_escape: bool,
+    /// Input events of a pass that egui discards during a drag. egui runs that pass again without
+    /// its events, so the host reads them in the repeated pass; a release there still ends the
+    /// drag (#27762).
+    carried_events: Vec<egui::Event>,
     last_rejection: Option<PanelError>,
     overlays: BTreeMap<InstanceId, Vec<RegisteredOverlay>>,
     observed_focus: Option<InstanceId>,
@@ -390,14 +394,12 @@ impl WorkspacePanelHost {
         self.options.float_in_place = panels;
     }
 
-    /// Where Float starts from for `instance`: its card as shown, while it is expanded and
-    /// listed in `HostOptions::float_in_place`.
-    fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<LogicalRect> {
-        if !self.options.float_in_place.contains(instance) {
-            return None;
-        }
+    /// Where Float starts from for `instance`: its card as shown. It keeps the shown size only
+    /// while it is expanded and listed in `HostOptions::float_in_place`.
+    fn float_from(&self, runtime: &PanelRuntime, instance: &InstanceId, layout: &HostLayout) -> Option<FloatFrom> {
         let section = runtime.layout().layout().containing(instance).ok()?;
-        layout.sections.iter().find(|card| card.section == section.id && !card.collapsed).map(|card| card.outer)
+        let card = layout.sections.iter().find(|card| card.section == section.id)?;
+        Some(FloatFrom { shown: card.outer, keep_size: !card.collapsed && self.options.float_in_place.contains(instance) })
     }
 
     /// Override host paint opacity for this runtime only, without changing saved layout.
@@ -443,6 +445,18 @@ impl WorkspacePanelHost {
         };
         if changed {
             self.invalidate_geometry();
+        }
+    }
+
+    /// `keep_clear`: where side columns start below and floats stay clear of, the
+    /// axis navigator's places. `navigator`: its own place, the only one a drop covers.
+    pub fn set_keep_clear(&mut self, keep_clear: Option<LogicalRect>, navigator: Option<LogicalRect>) {
+        let keep_clear = keep_clear.filter(|bounds| bounds.validate().is_ok());
+        let navigator = navigator.filter(|bounds| bounds.validate().is_ok()).filter(|_| keep_clear.is_some());
+        if self.options.geometry.keep_clear != keep_clear || self.options.geometry.navigator != navigator {
+            self.invalidate_geometry();
+            self.options.geometry.keep_clear = keep_clear;
+            self.options.geometry.navigator = navigator;
         }
     }
 
@@ -588,6 +602,7 @@ impl WorkspacePanelHost {
             side_card_key: None,
             drag_paint: DragPaint::default(),
             pending_escape: false,
+            carried_events: Vec::new(),
             last_rejection: None,
             overlays: BTreeMap::new(),
             observed_focus: None,
@@ -1500,6 +1515,7 @@ impl WorkspacePanelHost {
             pointer_events.clear();
             self.clear_menu();
             self.pending_escape = false;
+            self.carried_events.clear();
             self.preview_started = None;
             self.focus_request = None;
             self.last_input_frame = Some(frame_number);
@@ -1586,9 +1602,22 @@ impl WorkspacePanelHost {
                     frame.events.push(HostEvent::Focus { target: control.target.clone() });
                 }
             }
-        } else if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
-            self.interaction.cancel();
-            frame.preview = None;
+        } else if ui.is_enabled() && ui.ctx().will_discard() && ui.input(|input| input.focused) {
+            // A pass that content asked to discard also reads as not visible. egui runs it again
+            // with the held buttons and the pointer position, but without its events: keep a drag
+            // in progress and hand its events to the repeated pass, so a release there still ends
+            // the drag (#27762).
+            if self.interaction.is_captured() {
+                let room = 4097usize.saturating_sub(self.carried_events.len());
+                let events = ui.input(|input| input.events.iter().take(room).cloned().collect::<Vec<_>>());
+                self.carried_events.extend(events);
+            }
+        } else {
+            self.carried_events.clear();
+            if !ui.is_enabled() || !ui.is_visible() || !ui.input(|input| input.focused) {
+                self.interaction.cancel();
+                frame.preview = None;
+            }
         }
         if let Some(preview) = &frame.preview
             && !(self.live_drag && self.interaction.move_source().is_some())
@@ -2110,7 +2139,9 @@ impl WorkspacePanelHost {
         extra: Vec<(egui::Id, HostPointerEvent)>,
     ) {
         self.interaction.set_drag_out(self.drag_out_context(ui));
-        let raw = ui.input(|input| input.events.iter().take(4097).cloned().collect::<Vec<_>>());
+        let mut raw = std::mem::take(&mut self.carried_events);
+        let room = 4097usize.saturating_sub(raw.len());
+        raw.extend(ui.input(|input| input.events.iter().take(room).cloned().collect::<Vec<_>>()));
         if raw.len() > 4096 {
             self.interaction.cancel();
             frame.preview = None;
@@ -2841,7 +2872,14 @@ impl PanelHost for WorkspaceContentHost<'_> {
                                         | HostPointerTarget::HeaderAction { .. }
                                 ),
                                 attention: data.is_some_and(|value| value.attention),
-                                selected: matches!(target, HostPointerTarget::Tab { instance } if *instance == section.instance),
+                                selected: match target {
+                                    HostPointerTarget::Tab { instance } => *instance == section.instance,
+                                    HostPointerTarget::HeaderAction { action, .. } => data
+                                        .and_then(|presentation| presentation.actions.iter().find(|entry| entry.id == *action))
+                                        .and_then(|entry| entry.pressed)
+                                        .unwrap_or(false),
+                                    _ => false,
+                                },
                                 enabled: control.enabled,
                                 drag: matches!(target, HostPointerTarget::Header { .. } | HostPointerTarget::Tab { .. }),
                                 title: matches!(target, HostPointerTarget::Header { .. }),
@@ -3849,13 +3887,20 @@ fn floated(shown: LogicalRect, capacity: LogicalRect) -> (Point, Size) {
     (Point { x: shown.origin.x + step, y: shown.origin.y - step }, Size { width, height: shown.size.height })
 }
 
+/// The card Float lifts a panel from, and whether the panel keeps the card's size.
+#[derive(Clone, Copy, Debug)]
+struct FloatFrom {
+    shown: LogicalRect,
+    keep_size: bool,
+}
+
 fn shared_action(
     runtime: &PanelRuntime,
     instance: &InstanceId,
     action: &HostSharedAction,
     native: &HostCapabilities,
     capacity: LogicalRect,
-    float_from: Option<LogicalRect>,
+    float_from: Option<FloatFrom>,
     reservations: &HostIdentityReservations,
 ) -> PanelResult<LayoutAction> {
     let service = runtime.layout();
@@ -3888,12 +3933,14 @@ fn shared_action(
             let location = if zone.docked() {
                 SectionLocation::Dock { zone: *zone }
             } else if *zone == Zone::Floating {
-                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |shown| floated(shown, capacity).0) }
+                // From where the panel shows, not the free area's top-left corner, where a
+                // left-docked Browser starts and the float would cover it (#17047).
+                SectionLocation::Floating { origin: float_from.map_or(capacity.origin, |from| floated(from.shown, capacity).0) }
             } else {
                 return Err(error(Rule::Capability, "window movement needs native pop-out"));
             };
             let size = match float_from {
-                Some(shown) if *zone == Zone::Floating => floated(shown, capacity).1,
+                Some(from) if *zone == Zone::Floating && from.keep_size => floated(from.shown, capacity).1,
                 _ => section.size,
             };
             vec![

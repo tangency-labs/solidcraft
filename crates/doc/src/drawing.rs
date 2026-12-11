@@ -49,15 +49,15 @@
 //! [`Drawing::from_json`] reads a drawing in this order: at most [`MAX_DRAWING_BYTES`] of text,
 //! the family's format check, every number in range, the upgrade, the typed record with its views,
 //! dimensions, balloons, images and notes by id, then [`Drawing::validate`] and each image's file
-//! ([`Drawing::check_image_files`]); [`Drawing::from_value`] the same from the format check on.
+//! ([`Drawing::read_image_files`]); [`Drawing::from_value`] the same from the format check on.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec2;
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::{self, DrawingBorderProfile};
@@ -191,6 +191,11 @@ pub struct Drawing {
     /// ([`Drawing::resolve_view`]). Always written, so a later default can't change an old drawing.
     #[serde(default)]
     pub line_group: LineGroup,
+    /// Whether its views draw tangent edges unless a view chooses ([`Drawing::resolve_view`]). None:
+    /// the built-in default, hide. Saved only when chosen, so a template can carry the choice into
+    /// every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tangent_edges: Option<crate::drawing_view::TangentEdges>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -272,6 +277,7 @@ const RECORD_FIELDS: &[&str] = &[
     "language",
     "font",
     "line_group",
+    "tangent_edges",
     "view_letters",
     "sheets",
     "views",
@@ -522,6 +528,7 @@ impl Drawing {
             language: language.into(),
             font: String::new(),
             line_group: LineGroup::DEFAULT,
+            tangent_edges: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -723,7 +730,7 @@ impl Drawing {
             record.sketch.validate_spline_handles().map_err(damaged)?;
         }
         d.validate().map_err(damaged)?;
-        d.check_image_files().map_err(damaged)?;
+        d.read_image_files().map_err(damaged)?;
         Ok(d)
     }
 
@@ -1271,6 +1278,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     line_group: LineGroup,
     #[serde(default)]
+    tangent_edges: Option<crate::drawing_view::TangentEdges>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1333,6 +1342,7 @@ impl DrawingWire<'_> {
             language: self.language,
             font: self.font,
             line_group: self.line_group,
+            tangent_edges: self.tangent_edges,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
@@ -1389,6 +1399,133 @@ impl crate::Document {
     pub fn has_something_to_draw(&self) -> bool {
         !self.features.is_empty()
     }
+}
+
+impl Drawing {
+    /// Follow a body rename in every saved model reference, including closed drawings.
+    /// A view's hidden bodies (#22107) and a flat view's body stay as saved: neither follows a
+    /// rename.
+    pub(crate) fn rename_body(&mut self, old: &str, new: &str) {
+        use dimension::{DimensionKind as K, ModelLine, ModelPoint};
+        use note::{Anchor, Branch};
+        fn name(body: &mut String, old: &str, new: &str) {
+            if body == old {
+                *body = new.to_string();
+            }
+        }
+        fn point(p: &mut ModelPoint, old: &str, new: &str) {
+            match p {
+                ModelPoint::Body(p) => name(&mut p.body, old, new),
+                ModelPoint::Intersection(p) => {
+                    for line in [&mut p.intersection.a, &mut p.intersection.b] {
+                        match line {
+                            ModelLine::Edge(e) => name(&mut e.body, old, new),
+                            ModelLine::Axis(f) => name(&mut f.body, old, new),
+                        }
+                    }
+                }
+            }
+        }
+        fn anchor(a: &mut Anchor, old: &str, new: &str) {
+            match a {
+                Anchor::Edge { edge, .. } => name(&mut edge.body, old, new),
+                Anchor::Corner { point: p, .. } => point(p, old, new),
+                Anchor::Sheet(_) | Anchor::View(_) => {}
+            }
+        }
+        fn controls(c: &mut gdt::Controls, old: &str, new: &str) {
+            match c {
+                gdt::Controls::Edge { edge, .. } => name(&mut edge.body, old, new),
+                gdt::Controls::Face { face, .. } => name(&mut face.body, old, new),
+                gdt::Controls::Dimension(_) => {}
+            }
+        }
+        for view in &mut self.views {
+            let v = Arc::make_mut(view);
+            if let Some(marks) = &mut v.centre_marks {
+                for e in &mut marks.exclude {
+                    name(&mut e.body, old, new);
+                }
+            }
+        }
+        for d in &mut self.dimensions {
+            match &mut Arc::make_mut(d).kind {
+                K::Linear { a, b, .. } => {
+                    point(a, old, new);
+                    point(b, old, new);
+                }
+                K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
+                K::Angle { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Chain { points, .. } => {
+                    for p in points {
+                        point(p, old, new);
+                    }
+                }
+                K::Baseline { origin, targets, .. } | K::Ordinate { origin, targets, .. } => {
+                    point(origin, old, new);
+                    for p in targets {
+                        point(p, old, new);
+                    }
+                }
+                K::Cylinder { face } | K::Sphere { face } | K::Cone { face } => name(&mut face.body, old, new),
+                K::Faces { a, b, .. } => {
+                    name(&mut a.body, old, new);
+                    name(&mut b.body, old, new);
+                }
+                K::Silhouettes { a, b, .. } => {
+                    name(&mut a.face.body, old, new);
+                    name(&mut b.face.body, old, new);
+                }
+            }
+        }
+        for b in self.balloons.iter_mut() {
+            name(&mut Arc::make_mut(b).edge.body, old, new);
+        }
+        for m in self.centre_marks.iter_mut() {
+            name(&mut Arc::make_mut(m).edge.body, old, new);
+        }
+        for l in self.centre_lines.iter_mut() {
+            let l = Arc::make_mut(l);
+            point(&mut l.a, old, new);
+            point(&mut l.b, old, new);
+        }
+        for n in self.notes.iter_mut() {
+            let n = Arc::make_mut(n);
+            anchor(&mut n.anchor, old, new);
+            for b in &mut n.branches {
+                match b {
+                    Branch::Edge(e) => name(&mut e.body, old, new),
+                    Branch::Corner(p) => point(p, old, new),
+                }
+            }
+        }
+        for s in self.placed_symbols.iter_mut() {
+            anchor(&mut Arc::make_mut(s).anchor, old, new);
+        }
+        for f in self.feature_frames.iter_mut() {
+            controls(&mut Arc::make_mut(f).controls, old, new);
+        }
+        for d in self.datum_features.iter_mut() {
+            controls(&mut Arc::make_mut(d).controls, old, new);
+        }
+    }
+}
+
+/// `drawing` with the bodies of `renames` (name to new name) renamed in its model references, all
+/// at once, so names may chain or swap. `None` when it refers to none of them.
+pub(crate) fn with_bodies_renamed(drawing: &Drawing, renames: &[(&str, &str)]) -> Option<Drawing> {
+    let mut out = drawing.clone();
+    // A name no body can have holds each body while the others move.
+    for (i, (old, _)) in renames.iter().enumerate() {
+        out.rename_body(old, &format!("\0{i}"));
+    }
+    for (i, (_, new)) in renames.iter().enumerate() {
+        out.rename_body(&format!("\0{i}"), new);
+    }
+    (out != *drawing).then_some(out)
 }
 
 #[cfg(test)]

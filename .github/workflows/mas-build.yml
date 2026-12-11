@@ -1,5 +1,6 @@
 # The Mac App Store build (issue #26091): SolidCraft.app with the `mas` feature, sandboxed and
 # signed for the store, in a signed installer package (packaging/macos/mas.sh).
+# Each architecture builds on its own runner (mas-build); the mas job joins, signs and packages them.
 #
 # Manual only: it never runs on a push, a pull request or a schedule. Without the store secrets
 # (MAS_APP_CERT_PEM, MAS_INSTALLER_CERT_PEM, MAS_API_KEY_ID, MAS_API_KEY_P8, with the existing
@@ -30,38 +31,87 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  mas:
-    name: Mac App Store package
-    runs-on: blacksmith-6vcpu-macos-15
-    timeout-minutes: 150
+  mode:
+    name: Decide what runs
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      mode: ${{ steps.mode.outputs.mode }}
     env:
       HAVE_SECRETS: ${{ secrets.MAS_APP_CERT_PEM != '' && secrets.MAS_INSTALLER_CERT_PEM != '' && secrets.MAS_API_KEY_ID != '' && secrets.MAS_API_KEY_P8 != '' && secrets.APPLE_API_ISSUER != '' && secrets.APPLE_TEAM_ID != '' }}
       ADHOC: ${{ inputs.adhoc }}
-      UPLOAD: ${{ inputs.upload }}
     steps:
-      - name: Decide what runs
+      - id: mode
         run: |
           if [ "$ADHOC" = true ]; then
-            echo "MODE=adhoc" >>"$GITHUB_ENV"
+            echo "mode=adhoc" >>"$GITHUB_OUTPUT"
             echo "Ad-hoc signed sandboxed app, not for the store." >>"$GITHUB_STEP_SUMMARY"
           elif [ "$HAVE_SECRETS" = true ]; then
-            echo "MODE=store" >>"$GITHUB_ENV"
+            echo "mode=store" >>"$GITHUB_OUTPUT"
           else
-            echo "MODE=skip" >>"$GITHUB_ENV"
+            echo "mode=skip" >>"$GITHUB_OUTPUT"
             echo "The Mac App Store secrets aren't set (issue #26091 lists them): nothing built." >>"$GITHUB_STEP_SUMMARY"
           fi
+
+  # The two halves of the universal app build in parallel on their own runners, as the release
+  # workflow's macos-build does; `mas` below joins, signs and packages them.
+  mas-build:
+    name: Mac App Store build ${{ matrix.arch }}
+    needs: mode
+    if: needs.mode.outputs.mode != 'skip'
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, target: aarch64-apple-darwin }
+          - { arch: x86_64, target: x86_64-apple-darwin }
+    steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: env.MODE != 'skip'
       - uses: dtolnay/rust-toolchain@1.99.1
-        if: env.MODE != 'skip'
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        if: env.MODE != 'skip'
         with:
-          key: mas
+          key: mas-${{ matrix.arch }}
       - name: Version
-        if: env.MODE != 'skip'
+        run: |
+          . packaging/env.sh
+          {
+            echo "SOLIDCRAFT_VERSION=$VERSION"
+            echo "SOLIDCRAFT_BUILD_DATE=$(date -u +%F)"
+          } >>"$GITHUB_ENV"
+      - name: Build
+        run: packaging/macos/mas.sh --build-only ${{ matrix.target }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mas-bin-${{ matrix.arch }}
+          path: |
+            target/${{ matrix.target }}/release/solidcraft
+            target/${{ matrix.target }}/release/solidcraft-cli-bundle
+            target/${{ matrix.target }}/release/solidcraft-thumbnail-extension
+            target/${{ matrix.target }}/release/solidcraft-preview-extension
+          if-no-files-found: error
+
+  mas:
+    name: Mac App Store package
+    needs: [mode, mas-build]
+    runs-on: blacksmith-6vcpu-macos-15
+    timeout-minutes: 60
+    env:
+      MODE: ${{ needs.mode.outputs.mode }}
+      UPLOAD: ${{ inputs.upload }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mas-bin-aarch64
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mas-bin-x86_64
+          path: target/x86_64-apple-darwin/release
+      - name: Version
         run: |
           . packaging/env.sh
           {
@@ -79,8 +129,7 @@ jobs:
           MAS_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: packaging/macos/mas-signing.sh --setup
-      - name: Build, sign and package
-        if: env.MODE != 'skip'
+      - name: Join, sign and package
         env:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           MAS_API_KEY_ID: ${{ secrets.MAS_API_KEY_ID }}
@@ -89,12 +138,13 @@ jobs:
           args=()
           if [ "$MODE" = adhoc ]; then args+=(--adhoc); fi
           if [ "$MODE" = store ] && [ "$UPLOAD" = true ]; then args+=(--upload); fi
-          packaging/macos/mas.sh "${args[@]}"
+          # Artifacts don't keep the executable bit.
+          chmod +x target/*-apple-darwin/release/solidcraft*
+          packaging/macos/mas.sh --skip-build "${args[@]}"
       - name: Remove the keychain, API key and profiles
         if: always() && env.MODE == 'store'
         run: packaging/macos/mas-signing.sh --cleanup
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: env.MODE != 'skip'
         with:
           name: mas-${{ env.MODE }}
           path: |
