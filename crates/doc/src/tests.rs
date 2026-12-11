@@ -4330,6 +4330,7 @@ fn a_split_of_a_body_of_two_pieces_gives_the_halves_of_both() {
             FeatureKind::Split {
                 body: "Body1".into(),
                 plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: "5".into() },
+                keep_name_at: None,
                 tool: None,
                 tool_plane: false,
                 tool_sheet: Default::default(),
@@ -9255,4 +9256,17 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
         body_depth.classify_points(&[Vec3::new(0.0, 0.0, 7.5), Vec3::new(0.0, 0.0, 0.0)]).unwrap(),
         vec![solidcraft_kernel::PointClass::Inside, solidcraft_kernel::PointClass::Outside]
     );
+}
+
+/// A moved point keeps a coordinate typed as `=4` or `2,5` in millimetres. Written into a larger
+/// expression it was read in the design's units: 4 became 4 in.
+#[test]
+fn a_moved_points_marked_number_stays_in_millimetres() {
+    let mut d = Document::new("t");
+    d.units = "in".into();
+    let mut m = IDENTITY;
+    m[3][0] = 10.0;
+    let mut p: PointExpr = ["=4".into(), "2,5".into(), "0".into()];
+    map_point_expr(&m, &mut p);
+    assert_eq!(d.eval_point(&p).unwrap(), Vec3::new(14.0, 2.5, 0.0), "{p:?}");
 }

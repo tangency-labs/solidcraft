@@ -3193,6 +3193,153 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
     assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
+#[test]
+fn a_thread_and_its_rounded_top_offset_and_reopen_as_one_solid() {
+    check_rounded_thread_offset(-0.05);
+}
+
+#[test]
+fn an_outward_thread_offset_crosses_the_round_seam_and_reopens() {
+    check_rounded_thread_offset(0.05);
+}
+
+/// Move both flanks, the lands, the circular round and the flat top as one selection.
+fn check_rounded_thread_offset(distance: f64) {
+    use solidcraft_kernel::api::record::brep::{Loop, Surface};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 15, "body_name": "Rod"}));
+    run(&mut s, "solid.fillet", json!({"body": "Rod", "edges": [[10, 0, 15]], "radius": 2}));
+    run(&mut s, "solid.thread", json!({"face": [10, 0, 7.5], "designation": "Custom 20x2.5x60", "modeled": true}));
+    let before = exact_volume(&s, "Rod");
+    let (picks, model_tolerance) = {
+        let state = s.model.state();
+        let body = state.body("Rod").unwrap();
+        let bottom = solidcraft_doc::naming::locate_one(&state, Some("Rod"), "F1:bottom").unwrap().face;
+        let picks: Vec<_> =
+            solidcraft_doc::naming::face_names(body).iter().enumerate().filter(|(index, _)| *index != bottom).map(|(_, name)| name.clone()).collect();
+        (picks, body.body.record().tolerance)
+    };
+    run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": picks, "distance": distance.to_string()}));
+    let after = exact_volume(&s, "Rod");
+    assert!((after - before) * distance > 0.0, "offset {distance}: volume {before} to {after}");
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened_volume = exact_volume(&reopened, "Rod");
+    assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume {after} after reopen {reopened_volume}");
+    for session in [&s, &reopened] {
+        assert!(session.model.results.iter().all(|result| result.error.is_none()));
+        let state = session.model.state();
+        let rod = &state.body("Rod").unwrap().body;
+        assert!(rod.validity().is_empty(), "{:?}", rod.validity());
+        let record = rod.record();
+        assert_eq!(record.shells.len(), 1);
+        let offsets: Vec<_> = record
+            .faces
+            .iter()
+            .filter_map(|face| match &face.surface {
+                Surface::Sweep { definition } => definition.normal_offset.map(|offset| offset.distance),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(offsets, [distance, distance]);
+        let mut caps: Vec<_> = record
+            .faces
+            .iter()
+            .filter_map(|face| match &face.surface {
+                Surface::Plane { origin, u_axis, v_axis } => {
+                    assert!(u_axis[2].abs() < 1e-12 && v_axis[2].abs() < 1e-12, "cap axes {u_axis:?}, {v_axis:?}");
+                    Some((origin[2], face))
+                }
+                _ => None,
+            })
+            .collect();
+        caps.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(caps.len(), 2);
+        let top = 15.0 + distance;
+        for ((height, face), expected) in caps.into_iter().zip([0.0, top]) {
+            assert!((height - expected).abs() < 1e-8, "cap plane at {height}, expected {expected}");
+            for boundary in &face.loops {
+                let Loop::Edges { edges } = boundary else { panic!("expected an edge loop on the cap") };
+                for edge in edges {
+                    for index in record.edges[edge.edge as usize].vertices {
+                        let vertex = &record.vertices[index as usize];
+                        assert!(
+                            (vertex.point[2] - height).abs() <= model_tolerance.min(vertex.tolerance),
+                            "cap vertex {index} at {:?}, cap at {height}",
+                            vertex.point
+                        );
+                    }
+                }
+            }
+        }
+        for vertex in &record.vertices {
+            let tol = model_tolerance.min(vertex.tolerance);
+            assert!((-tol..=top + tol).contains(&vertex.point[2]), "vertex {:?} outside the two caps", vertex.point);
+        }
+    }
+}
+
+/// A rounded, threaded tool cuts through a sleeve flush with its top. The R2 tool
+/// round meets that plane on a circle of radius 5 - 2, also after both move.
+#[test]
+fn the_rounded_thread_meets_the_offset_sleeve_cap_on_its_contact_circle() {
+    use solidcraft_kernel::api::record::brep::{Curve, Loop, Surface, blend::BlendDefinition};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 7.5, "body_name": "Rod"}));
+    run(&mut s, "solid.fillet", json!({"body": "Rod", "edges": [[5, 0, 7.5]], "radius": 2}));
+    run(&mut s, "solid.thread", json!({"face": [5, 0, 2.75], "designation": "Custom 10x2.5x60", "modeled": true}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 7.5, "body_name": "Sleeve"}));
+    run(&mut s, "solid.fillet", json!({"body": "Sleeve", "edges": [[8, 0, 7.5]], "radius": 1}));
+    run(&mut s, "solid.combine", json!({"target": "Sleeve", "tools": ["Rod"], "operation": "cut"}));
+
+    let picks: Vec<_> = {
+        let state = s.model.state();
+        let sleeve = state.body("Sleeve").unwrap();
+        let names = solidcraft_doc::naming::face_names(sleeve);
+        sleeve
+            .body
+            .record()
+            .faces
+            .iter()
+            .zip(names.iter())
+            .filter_map(|(face, name)| {
+                let selected = match &face.surface {
+                    Surface::Plane { origin, .. } => origin[2] > 7.0,
+                    Surface::Cylinder { radius, .. } => *radius < 6.0,
+                    Surface::Blend { definition } => matches!(definition.as_ref(), BlendDefinition::ExactRound(r) if r.radius == 2.0),
+                    Surface::Sweep { .. } => true,
+                    _ => false,
+                };
+                selected.then_some(name.clone())
+            })
+            .collect()
+    };
+    run(&mut s, "solid.offset_face", json!({"body": "Sleeve", "faces": picks, "distance": "-0.10"}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for model in [&s, &reopened] {
+        assert!(model.model.results.iter().all(|feature| feature.error.is_none()));
+        let state = model.model.state();
+        let body = &state.body("Sleeve").unwrap().body;
+        assert!(body.validity().is_empty());
+        let record = body.record();
+        let within = |a: f64, b: f64| (a - b).abs() <= record.tolerance;
+        let upper = record.faces.iter().find(|f| matches!(&f.surface, Surface::Plane { origin, .. } if within(origin[2], 7.4))).unwrap();
+        let [_, Loop::Edges { edges }] = upper.loops.as_slice() else { panic!("the sleeve cap must have an inner boundary") };
+        assert!(!edges.is_empty());
+        for use_ref in edges {
+            let edge = &record.edges[use_ref.edge as usize];
+            for v in edge.vertices {
+                let [x, y, z] = record.vertices[v as usize].point;
+                assert!(within(x.det_hypot(y), 3.0) && within(z, 7.4), "cap rim vertex at {x}, {y}, {z}");
+            }
+            let Curve::Circle { frame, radius } = &edge.curve else { panic!("the tangent rim must retain its circular curve") };
+            assert!(within(*radius, 3.0) && within(frame.origin[0].det_hypot(frame.origin[1]), 0.0) && within(frame.origin[2], 7.4));
+            assert!(within(frame.x_axis[2], 0.0) && within(frame.y_axis[2], 0.0));
+        }
+    }
+}
+
 /// Offset Face moves a modelled thread's flank where the pieces of the thread's root cylinder have
 /// axes a few roundings apart, instead of refusing it for "no certified bound" (#30105): on an M16
 /// rod along Z, and on an M10 rod turned off the world axes, whose volume is the Z rod's.
@@ -6185,5 +6332,35 @@ fn m8_thread_below_a_screw_head_keeps_the_head_whole() {
         assert!(s.model.state().body("Screw").unwrap().body.validity().is_empty());
         let want = PI * 6.5 * 6.5 * 8.0;
         assert!((exact_volume(&s, "Screw") - want).abs() < 1e-6, "the head must remain whole: {length:?}");
+    }
+}
+
+/// #3130: an M5 tapped hole (its Ø4.2 drill) in the middle of the top of a 1 or 2 mm cube, whose
+/// corners lie 0.71 and 1.41 from the hole's axis, inside the drill's radius 2.1, would remove the
+/// whole block and leave no wall to thread. It is
+/// refused with that, not with "no cylindrical face there to thread" at a point nobody picked,
+/// for a modelled and a cosmetic thread alike, and the block is left as it was. In a block wide
+/// enough for the drill the same hole is threaded.
+#[test]
+fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
+    for modeled in [true, false] {
+        for (side, fits) in [(1.0_f64, false), (2.0, false), (10.0, true)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": side, "width": side, "height": side, "base": [0, 0, 0], "body_name": "Body1"}));
+            let hole =
+                json!({"diameter": "4.2 mm", "position": [side / 2.0, side / 2.0, side], "thread": "M5", "type": "drilled", "modeled": modeled});
+            let result = s.execute("solid.hole", &hole);
+            let what = format!("a {side} mm block, modelled {modeled}");
+            if fits {
+                assert!(result.is_ok(), "{what}: {result:?}");
+                continue;
+            }
+            let error = result.expect_err(&what).to_string();
+            assert!(error.contains("the hole leaves no wall to thread: no Ø4.2 mm cylindrical wall is left around it"), "{what}: {error}");
+            let block = s.model.state().body("Body1").map(|b| b.body.validity().is_empty());
+            assert_eq!(block, Some(true), "{what}: the block is kept");
+            let cube = side * side * side;
+            assert!((volume(&mut s, "Body1") - cube).abs() < 1e-6 * cube, "{what}");
+        }
     }
 }

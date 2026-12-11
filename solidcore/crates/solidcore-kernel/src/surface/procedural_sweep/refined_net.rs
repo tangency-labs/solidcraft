@@ -168,16 +168,23 @@ pub(super) fn chart_distance(actual: &Nurbs, rebuilt: &Nurbs) -> Result<Option<I
     Ok(Some(error.bound()))
 }
 
-/// Build a refined net in definition coordinates and return its complete bound.
-/// The exact evaluator uses the stored axis, while the ideal net uses its exact
-/// normalization. Enclose that difference separately before accepting the net.
+pub(super) struct RefinedNet {
+    pub(super) net: BSplineSurface,
+    pub(super) normal_offset_error: f64,
+    pub(super) fitted_profile_error: f64,
+}
+
+/// Construct the refined net with bounds to the exact offset and the ideal
+/// sweep of its fitted profile. The exact evaluator uses the stored axis,
+/// while the net uses its exact normalization. Enclose that difference in
+/// both bounds.
 pub(super) fn build(
     k: &Kernel,
     d: &ProceduralSweep,
     divisions: usize,
     max_spans: usize,
     max_points: usize,
-) -> Result<(BSplineSurface, f64)> {
+) -> Result<RefinedNet> {
     let motion = d.screw().ok_or_else(|| bad("expected a screw motion"))?;
     let normal = d
         .normal
@@ -332,16 +339,20 @@ pub(super) fn build(
         + Ivl::from(2.0) * Ivl::from((axis_sq - one).mag()))
         * (Ivl::from(reach) + profile_error)
         + Ivl::from(lambda.mag()) * Ivl::from((length - one).mag()) * Ivl::from(angles);
-    let bound = error.bound()
-        + profile_error
-        + axis_error
-        + Ivl::from(lambda.mag()) * Ivl::from(lift_error)
-        + Ivl::from(net_evaluation_rounding(&net)?)
-        + Ivl::from(d.floor()?);
-    if !bound.is_finite() || bound.hi <= 0.0 {
+    let controls = error.bound();
+    let lift = Ivl::from(lambda.mag()) * Ivl::from(lift_error);
+    let evaluation = Ivl::from(net_evaluation_rounding(&net)?);
+    let floor = Ivl::from(d.floor()?);
+    let normal_offset = controls + profile_error + axis_error + lift + evaluation + floor;
+    let fitted_profile = controls + axis_error + lift + evaluation + floor;
+    if !normal_offset.is_finite() || normal_offset.hi <= 0.0 || !fitted_profile.is_finite() {
         return Err(bad("refined screw bound is not finite"));
     }
-    Ok((net, bound.hi))
+    Ok(RefinedNet {
+        net,
+        normal_offset_error: normal_offset.hi,
+        fitted_profile_error: fitted_profile.hi,
+    })
 }
 
 /// Enclose evaluation rounding of a degree-(1,2) tensor net with simple
