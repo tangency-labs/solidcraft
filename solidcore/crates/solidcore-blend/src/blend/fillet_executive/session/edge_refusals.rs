@@ -201,7 +201,14 @@ impl FilletSession<'_> {
                 Some(corner) => self.objects.corner_object(corner)?.tangency_tol_radians,
                 None => DEFAULT_TANGENCY,
             };
-            let next = continuation_at(k, self.objects.target, edge, v, tangency, &blended)?;
+            let next = continuation_at(
+                k,
+                self.objects.target,
+                edge,
+                v,
+                tangency.min(k.tolerances.ang_tol_rad()),
+                &blended,
+            )?;
             if let Some(continues_into) = next {
                 return Err(BlendRefusal::ContinuesInto {
                     edge,

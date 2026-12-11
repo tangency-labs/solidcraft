@@ -615,6 +615,10 @@ pub fn continuing_edges(
     first: bool,
     run_out: bool,
 ) -> Result<Vec<EdgeId>> {
+    // A chain's approximation angle is not geometric tangency. A real turn has
+    // a transverse end face, even when the executive groups it into a smooth band.
+    // Use the kernel's parallel-vector tolerance for End classification (#9451).
+    let tan_tol_deg = tan_tol_deg.min(k.tolerances.ang_tol_deg);
     let mut found = Vec::new();
     let fil_edge = edge_of(target, fil_eu)?;
     let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
