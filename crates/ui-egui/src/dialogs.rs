@@ -1538,7 +1538,7 @@ impl Dialog {
                     operation: usize::from(has_bodies),
                     auto_op: true,
                     smart: crate::smart_extrude::Smart { auto_to_object: app.preferences.extrude_auto_to_object, ..Default::default() },
-                    distance2: length_default(s, "10"),
+                    distance2: crate::length_input::default(&s.doc, "10"),
                     taper: "0 deg".into(),
                     taper_present: false,
                     taper2: String::new(),
@@ -2051,8 +2051,9 @@ impl Dialog {
             {
                 if let Ok(names) = s.occurrence_bodies(path, true) {
                     let whole = names.clone();
+                    let mut added = Vec::new();
                     for name in names {
-                        let body = Sel::Body { name };
+                        let body = Sel::Body { name: name.clone() };
                         if !inp.multi {
                             if inp.items.is_empty() {
                                 inp.items.push(body);
@@ -2060,10 +2061,11 @@ impl Dialog {
                             break;
                         }
                         if !inp.items.contains(&body) {
+                            added.push(name);
                             inp.items.push(body);
                         }
                     }
-                    crate::dialogs_assembly::picked_whole_component(&mut d, path, &whole);
+                    crate::dialogs_assembly::picked_whole_component(&mut d, path, &whole, &added);
                 }
                 continue;
             }
@@ -2393,6 +2395,8 @@ impl Dialog {
                 | Kind::Midplane
                 | Kind::Construct { .. }
                 | Kind::Move { .. }
+                // Its editor shows each part where the feature puts it (#28548).
+                | Kind::CapturePosition(_)
                 | Kind::Hole { .. }
                 | Kind::Primitive { .. }
                 | Kind::Combine { .. }
@@ -7399,7 +7403,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let was = (placed_around, plate_window(&d));
     if let Kind::EndPlate(k) = &mut d.kind {
-        crate::end_plate_canvas::show_window(app, ctx, k);
+        crate::end_plate_canvas::show_window(app, ctx, k, ok_enabled);
+        // Make EP-n… applies the type as edited first: its ends move once that is in.
+        if crate::end_plate_canvas::split_asks_ok(k) && ok_enabled {
+            ok = true;
+            apply_again = false;
+        }
     }
     // The OK and Cancel pair in the view's corner was placed this frame around where the dialog
     // and the window stood last frame: once they move, it takes its place on the next.
@@ -7700,6 +7709,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if applied && matches!(d.kind, Kind::Text(_) | Kind::TextMove(_)) {
         let _ = app.session.execute("select.clear", &json!({}));
     }
+    let split = match &mut d.kind {
+        Kind::EndPlate(k) => crate::end_plate_canvas::split_due(k, applied, app.applying.is_some()),
+        _ => None,
+    };
     if keep && !cancel {
         // The canvas follows Edit Text's fields.
         if let Kind::Text(k) = &mut d.kind
@@ -7721,6 +7734,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // The shortcut that asked for this sketch starts its tool in it.
     if let Some(id) = then_start {
         app.start(id);
+    }
+    if let Some(split) = split {
+        crate::end_plate_canvas::split(app, split);
     }
 }
 
@@ -8506,12 +8522,13 @@ fn fillet_kind(size: &str, chamfer: bool) -> Kind {
 /// field shows it as the other dialogs show theirs ("20 mm", "20 in"). OK makes the size the bare
 /// number would.
 pub(crate) fn length_default(s: &Session, number: &str) -> String {
-    crate::length_input::default(&s.doc, number)
+    crate::length_input::in_design_unit(&s.doc, number)
 }
 
-/// The distance a new Extrude dialog opens with (`extrude_start`): 10 in the design's unit, as
-/// before, unless the preference asks for the last new extrude's distance or a typed one. A value
-/// that isn't a usable length (none remembered yet, a custom entry that doesn't read) gives the 10.
+/// The distance a new Extrude dialog opens with (`extrude_start`): 10 mm, shown in the design's
+/// unit snapped to a round number of it (#7407), unless the preference asks for the last new
+/// extrude's distance or a typed one. A value that isn't a usable length (none remembered yet, a
+/// custom entry that doesn't read) gives the 10 mm.
 pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     use crate::prefs::ExtrudeStart;
     let p = &app.preferences;
@@ -8522,7 +8539,7 @@ pub(crate) fn extrude_start_distance(app: &SolveApp) -> String {
     };
     match wanted {
         Some(text) if usable_extrude_distance(app, text).is_some() => text.to_string(),
-        _ => length_default(&app.session, "10"),
+        _ => crate::length_input::default(&app.session.doc, "10"),
     }
 }
 
@@ -8550,7 +8567,11 @@ fn fillet_radius_default(app: &SolveApp) -> String {
     if let Some(text) = usable_fillet_radius(app, app.last_fillet_radius.trim()) {
         return text;
     }
-    if app.preferences.fillet_legacy_radius { length_default(&app.session, "2") } else { crate::length_input::shown(&app.session.doc, 2.0) }
+    if app.preferences.fillet_legacy_radius {
+        crate::length_input::in_design_unit(&app.session.doc, "2")
+    } else {
+        crate::length_input::shown(&app.session.doc, 2.0)
+    }
 }
 
 /// `text` as a length a new Fillet can start at (finite, greater than zero).
@@ -8591,7 +8612,7 @@ pub(crate) fn stored_length(s: &Session, e: &str) -> String {
 fn round_size(s: &Session, radius: &str) -> (&'static str, String) {
     use solidcraft_engine::doc::expr::is_bare_number;
     match crate::length_input::diameter_of(radius) {
-        Some(diameter) if is_bare_number(diameter) => ("diameter", crate::length_input::default(&s.doc, diameter)),
+        Some(diameter) if is_bare_number(diameter) => ("diameter", crate::length_input::in_design_unit(&s.doc, diameter)),
         Some(diameter) => ("diameter", diameter.to_string()),
         None => ("radius", stored_length(s, radius)),
     }
@@ -14862,9 +14883,8 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;
-    if matches!(f.kind, FeatureKind::ConstructionPlane { .. }) {
-        auto::for_edit(&mut d);
-    }
+    // A construction plane, axis or point: its tool's Type row (#30164).
+    auto::for_edit(&mut d);
     Some(d)
 }
 

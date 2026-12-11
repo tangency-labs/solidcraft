@@ -635,6 +635,15 @@ impl<'s> Browser<'s> {
                 done: Done::default(),
             };
             rows(&mut list);
+            // Rows dragged near the top or bottom edge of the rows' scroll area scroll them, so they
+            // can be dropped where they were out of view (#30727).
+            if scroll
+                && egui::DragAndDrop::has_payload_of_type::<Dragged>(list.ui.ctx())
+                && let Some(p) = list.ui.input(|i| i.pointer.primary_down().then(|| i.pointer.latest_pos()).flatten())
+                && crate::in_held_drag_reach(list.ui, p)
+            {
+                crate::held_drag_scroll(list.ui, p, true);
+            }
             list.done
         };
         let (done, panel, content_height) = if scroll {

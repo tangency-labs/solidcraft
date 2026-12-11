@@ -6724,8 +6724,6 @@ dependencies = [
  "cad-values",
  "rayon",
  "serde",
- "solidcore-ops",
- "solidcore-record",
  "solidcraft-kernel",
  "solidcraft-kernel-api",
  "solidcraft-math",

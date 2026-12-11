@@ -15970,6 +15970,289 @@ fn a_round_under_a_taller_wall_that_runs_out_of_fuel_says_so() {
     assert!(out > 0);
 }
 
+/// #29741: a round along a tangent chain that crosses a corner cylinder where a face cuts the
+/// cylinder at a shallow angle builds, in either mirror image and either order of its edges.
+///
+/// The body: the box x -20..20, y 0..40, z 0..30 with its edge x = -20, z = 30 rounded at
+/// radius 5 (axis x = -15, z = 25, along y), cut down to a trough: y >= 10 and z <= 29.95, the
+/// trough's edge y = 10, z = 29.95 rounded at radius 2.4 (axis y = 12.4, z = 27.55, along x).
+/// The trough's floor z = 29.95 cuts the corner cylinder 0.05 below its tangent line, 8.5
+/// degrees from it, at x = -15 - sqrt(25 - 4.95^2) = -15.7053. The chain: the trough's wall
+/// on the end face, the wall, its arc and its floor on the cylinder, rounded at 2.2.
+///
+/// Where the floor's round ends at the vertex on the floor's tangent edge with the arc, the
+/// ball's centre lies on both faces' offsets: z = 27.75 and the cylinder of radius 2.8, which
+/// cross at x = -15 -+ sqrt(2.8^2 - 2.75^2) = -15 -+ 0.5268. Its rail ends at -15.5268, 0.178
+/// along the edge from the vertex; the other crossing touches the cylinder where the floor
+/// cut it away. The edge parameters the end was sought from start the radius along the edge,
+/// 2.2, past the middle of the two (0.705): where the floor's round was the vertex's second
+/// geometry, which seeks its end only there, it ended on the other crossing and its exact
+/// surface lay on the far side of the cylinder's axis ("Corner Edge Computation Failure", or
+/// with the edges in the other order "larger than the faces beside its edges allow").
+///
+/// The removed volume is the body's opening by the ball (the round of convex edges is the
+/// union of the balls inside the body): a point of the body stays where it is within 2.2 of the
+/// ball centres' set, the body eroded by 2.2 (y >= 12.2, z <= 27.75 rounded at 0.2 about the
+/// arc's axis; x >= -17.8, z <= 27.8 rounded at 2.8 about the cylinder's). Along the wall's
+/// edge on the end face (z <= 25 - 2.2) the band is the prism (1 - pi/4) 2.2^2 per unit; past
+/// y = 12.4 + 2.2 the floor's band is the same in every slice. In between, each slice's removed
+/// length along x is solved for, and integrated by tanh-sinh quadrature between the slices'
+/// breaks (where the band starts or ends, and the faces' tangent lines).
+#[test]
+fn a_round_across_a_corner_cylinder_cut_at_a_shallow_angle_ends_its_rails_together() {
+    all_fixes();
+    let r = 2.2_f64;
+    // 61 points a panel: 30.8989636; 91 give 30.8989637 and 121 30.8989641 (the band's length
+    // has kinks inside the panels, where its nearest centre moves from one piece to another)
+    let expected = trough_across_a_rounded_corner_opening(r, 30, 0.1, 400);
+    let mut removed = Vec::new();
+    for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        for reversed in [false, true] {
+            let body = trough_across_a_rounded_corner(sx, sy);
+            let before = volume(&body);
+            let y = |y: f64| if sy > 0.0 { y } else { 40.0 - y };
+            let on_wall = 15_f64.to_radians();
+            let on_arc = 45_f64.to_radians();
+            let arc_z = 27.55 + 2.4 * on_arc.sin();
+            let mut chain = vec![
+                edge_at(&body, [-20.0 * sx, y(10.0), 12.5]),
+                edge_at(
+                    &body,
+                    [
+                        sx * (-15.0 - 5.0 * on_wall.cos()),
+                        y(10.0),
+                        25.0 + 5.0 * on_wall.sin(),
+                    ],
+                ),
+                // the crossing of the two cylinders is a fitted curve: its nearest edge
+                nearest_edge(
+                    &body,
+                    [
+                        sx * (-15.0 - (25.0 - (arc_z - 25.0).powi(2)).sqrt()),
+                        y(12.4 - 2.4 * on_arc.cos()),
+                        arc_z,
+                    ],
+                ),
+                edge_at(
+                    &body,
+                    [
+                        sx * (-15.0 - (25.0_f64 - 4.95 * 4.95).sqrt()),
+                        y(25.0),
+                        29.95,
+                    ],
+                ),
+            ];
+            if reversed {
+                chain.reverse();
+            }
+            let at = format!("mirror ({sx}, {sy}), reversed {reversed}");
+            let made = blend(&body, Blend::Round, &chain, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+            assert_eq!(made.dropped, [false; 4], "{at}");
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{at}: {check:?}");
+            let took = before - volume(&body);
+            assert!(
+                (took - expected).abs() < 1e-6,
+                "{at}: {took} against {expected}"
+            );
+            removed.push(took);
+        }
+    }
+    // mirror images and orders of one round: one volume
+    let (lo, hi) = removed
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    assert!(hi - lo < 1e-7, "{removed:?}");
+}
+
+/// The body of [`a_round_across_a_corner_cylinder_cut_at_a_shallow_angle_ends_its_rails_together`],
+/// mirrored by `sx` in x and by `sy` in y about y = 20.
+fn trough_across_a_rounded_corner(sx: f64, sy: f64) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let y0 = |lo: f64, len: f64| if sy > 0.0 { lo } else { 40.0 - lo - len };
+    let x0 = |lo: f64, len: f64| if sx > 0.0 { lo } else { -lo - len };
+    let inner = make_box([x0(-20.0, 40.0), 0.0, 0.0], [40.0, 40.0, 30.0]).unwrap();
+    let rim = edge_at(&inner, [-20.0 * sx, 20.0, 30.0]);
+    blend(&inner, Blend::Round, &[rim], &[5.0], &[], Corners::Filled).unwrap();
+    let trough = make_box([-25.0, y0(10.0, 40.0), -5.0], [50.0, 40.0, 34.95]).unwrap();
+    let lip = edge_at(&trough, [0.0, if sy > 0.0 { 10.0 } else { 30.0 }, 29.95]);
+    blend(&trough, Blend::Round, &[lip], &[2.4], &[], Corners::Filled).unwrap();
+    boolean(trough, inner, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap()
+}
+
+/// The volume the round of radius `r` takes off the chain of
+/// [`trough_across_a_rounded_corner`] (unmirrored), as the body's opening by the ball:
+/// a point stays where it lies within `r` of the body eroded by `r`. Tanh-sinh quadrature of
+/// `2 n + 1` points at step `h` a panel; each slice's breaks are sought in `steps` steps.
+fn trough_across_a_rounded_corner_opening(r: f64, n: i32, h: f64, steps: i32) -> f64 {
+    // A quadrant u >= c[0] - rad, v <= c[1] + rad with its corner rounded at `rad` about `c`.
+    #[derive(Clone, Copy)]
+    struct Corner {
+        c: [f64; 2],
+        rad: f64,
+    }
+    impl Corner {
+        fn contains(self, u: f64, v: f64) -> bool {
+            let e = 1e-12;
+            u >= self.c[0] - self.rad - e
+                && v <= self.c[1] + self.rad + e
+                && !(u < self.c[0]
+                    && v > self.c[1]
+                    && det::hypot(u - self.c[0], v - self.c[1]) > self.rad + e)
+        }
+        fn project(self, u: f64, v: f64) -> (f64, f64) {
+            if u < self.c[0] && v > self.c[1] {
+                let (du, dv) = (u - self.c[0], v - self.c[1]);
+                let n = det::hypot(du, dv);
+                if n <= self.rad {
+                    return (u, v);
+                }
+                return (self.c[0] + du / n * self.rad, self.c[1] + dv / n * self.rad);
+            }
+            (u.max(self.c[0] - self.rad), v.min(self.c[1] + self.rad))
+        }
+        // the boundary's u at height v (v up to the top)
+        fn side(self, v: f64) -> f64 {
+            if v <= self.c[1] {
+                self.c[0] - self.rad
+            } else {
+                self.c[0]
+                    - (self.rad * self.rad - (v - self.c[1]).powi(2))
+                        .max(0.0)
+                        .sqrt()
+            }
+        }
+    }
+    // the body: the trough in (y, z), the box's rounded corner in (x, z)
+    let trough = Corner {
+        c: [12.4, 27.55],
+        rad: 2.4,
+    };
+    let inner = Corner {
+        c: [-15.0, 25.0],
+        rad: 5.0,
+    };
+    // the ball's centres: each eroded by r
+    let t = Corner {
+        c: trough.c,
+        rad: trough.rad - r,
+    };
+    let i = Corner {
+        c: inner.c,
+        rad: inner.rad - r,
+    };
+    let top = t.c[1] + t.rad; // 27.75, below the cylinder's eroded top 27.8
+    let dist = |x: f64, y: f64, z: f64| -> f64 {
+        if t.contains(y, z) && i.contains(x, z) {
+            return 0.0;
+        }
+        let mut best = f64::MAX;
+        let (ty, tz) = t.project(y, z);
+        if i.contains(x, tz) {
+            best = best.min(det::hypot(y - ty, z - tz));
+        }
+        let (ix, iz) = i.project(x, z);
+        if t.contains(y, iz) {
+            best = best.min(det::hypot(x - ix, z - iz));
+        }
+        if best < f64::MAX {
+            return best;
+        }
+        // else the nearest centre is on the spine, where both eroded sides meet: z up to the
+        // top on (i.side(z), t.side(z), z), then along y at the top
+        let d2 = |s: f64| (x - i.side(s)).powi(2) + (y - t.side(s)).powi(2) + (z - s).powi(2);
+        let (mut lo, mut hi) = (-50.0, top);
+        for _ in 0..100 {
+            let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if d2(m1) < d2(m2) {
+                hi = m2;
+            } else {
+                lo = m1;
+            }
+        }
+        let along = (x - i.side(top)).powi(2) + (y - y.max(t.c[0])).powi(2) + (z - top).powi(2);
+        d2(0.5 * (lo + hi)).min(along).sqrt()
+    };
+    // how far in from the body's side along x the band reaches at (y, z)
+    let removed = |y: f64, z: f64| -> f64 {
+        if !trough.contains(y, z) {
+            return 0.0;
+        }
+        let from = inner.side(z) + 1e-13;
+        if dist(from, y, z) <= r {
+            return 0.0;
+        }
+        let (mut lo, mut hi) = (from, inner.c[0] + 3.0 * r);
+        for _ in 0..64 {
+            let m = 0.5 * (lo + hi);
+            if dist(m, y, z) > r {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        0.5 * (lo + hi) - from
+    };
+    // tanh-sinh nodes on [-1, 1]
+    let nodes: Vec<(f64, f64)> = (-n..=n)
+        .map(|j| {
+            let k = f64::from(j) * h;
+            let s = 0.5 * PI * k.sinh();
+            (s.tanh(), 0.5 * PI * h * k.cosh() / s.cosh().powi(2))
+        })
+        .collect();
+    let integrate = |a: f64, b: f64, f: &dyn Fn(f64) -> f64| -> f64 {
+        nodes
+            .iter()
+            .map(|&(x, w)| w * f(0.5 * (b - a) * x + 0.5 * (a + b)))
+            .sum::<f64>()
+            * 0.5
+            * (b - a)
+    };
+    let (z0, z1) = (inner.c[1] - r, trough.c[1] + trough.rad);
+    // a slice's integral over z, broken where its band starts or ends and at the tangent lines
+    let slice = |y: f64| -> f64 {
+        let reaches = |z: f64| removed(y, z) > 0.0;
+        let mut breaks = vec![z0, z1, inner.c[1], trough.c[1], top, i.c[1] + i.rad];
+        let at = |s: i32| z0 + (z1 - z0) * f64::from(s) / f64::from(steps);
+        for s in 0..steps {
+            let (a, b) = (at(s), at(s + 1));
+            if reaches(a) != reaches(b) {
+                let (mut lo, mut hi) = (a, b);
+                for _ in 0..60 {
+                    let m = 0.5 * (lo + hi);
+                    if reaches(m) == reaches(a) {
+                        lo = m;
+                    } else {
+                        hi = m;
+                    }
+                }
+                breaks.push(0.5 * (lo + hi));
+            }
+        }
+        breaks.retain(|&b| (z0..=z1).contains(&b));
+        breaks.sort_by(f64::total_cmp);
+        breaks.dedup();
+        breaks
+            .windows(2)
+            .map(|w| integrate(w[0], w[1], &|z| removed(y, z)))
+            .sum()
+    };
+    let ys = [10.0, 12.2, 12.2, 12.4, 12.4 + r];
+    let middle: f64 = ys
+        .windows(2)
+        .filter(|w| w[1] > w[0])
+        .map(|w| integrate(w[0], w[1], &slice))
+        .sum();
+    let wall = (1.0 - PI / 4.0) * r * r * z0;
+    let floor = slice(12.4 + r + 1.0) * (40.0 - (12.4 + r));
+    wall + middle + floor
+}
+
 /// #29160: the same where the edge's wall goes on past the touch point and the taller wall
 /// leaves it inwards (a boss flush with the wall it stands over), at both ends of the flush
 /// stretch in one call.
@@ -20613,5 +20896,84 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
             matches!(err, Error::TooLarge { .. }),
             "{label}: expected TooLarge at 229m, got {err:?}"
         );
+    }
+}
+
+/// #30822: rounding all 12 outer edges of a thin-walled hollow block with a closed cavity far
+/// from the origin (~230 m away) must keep the cavity shell inside the solid region rather than
+/// leaving it in the infinite region when `nest_shells` classifies it against the newly closed
+/// outer shell.
+#[test]
+fn rounding_all_outer_edges_of_hollow_block_far_from_origin_keeps_cavity() {
+    use std::f64::consts::PI;
+
+    let cases = [
+        ("0.6x0.4x0.25", [0.6_f64, 0.4, 0.25], 0.03_f64, 0.05_f64),
+        ("0.2x0.16x0.12", [0.2_f64, 0.16, 0.12], 0.02_f64, 0.03_f64),
+    ];
+
+    for (size_label, [lx, ly, lz], wall, r) in cases {
+        let expected_outer = lx * ly * lz
+            - (4.0 - PI) * r * r * ((lx - 2.0 * r) + (ly - 2.0 * r) + (lz - 2.0 * r))
+            - (8.0 - 4.0 * PI / 3.0) * r * r * r;
+        let expected_cavity = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - 2.0 * wall);
+        let expected_vol = expected_outer - expected_cavity;
+
+        for (place_label, origin) in [
+            ("origin", [0.0_f64, 0.0, 0.0]),
+            ("far-229m", [100_000.0_f64, -200_000.0, 50_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+            let b = make_box(origin, [lx, ly, lz]).unwrap();
+            let (rec, _) = b.to_record().unwrap();
+            let (b, order) = Body::from_record(&rec, true).unwrap();
+            solidcore_ops::offset::shell(&b, &order, &[], -wall).unwrap();
+            // Round-trip through a record so face order matches SolidCraft's canonical order.
+            let (rec, _) = b.to_record().unwrap();
+            let (b, _) = Body::from_record(&rec, true).unwrap();
+
+            let outer_edge_pts = [
+                [ox + 0.5 * lx, oy, oz],
+                [ox + 0.5 * lx, oy, oz + lz],
+                [ox + 0.5 * lx, oy + ly, oz],
+                [ox + 0.5 * lx, oy + ly, oz + lz],
+                [ox, oy + 0.5 * ly, oz],
+                [ox, oy + 0.5 * ly, oz + lz],
+                [ox + lx, oy + 0.5 * ly, oz],
+                [ox + lx, oy + 0.5 * ly, oz + lz],
+                [ox, oy, oz + 0.5 * lz],
+                [ox, oy + ly, oz + 0.5 * lz],
+                [ox + lx, oy, oz + 0.5 * lz],
+                [ox + lx, oy + ly, oz + 0.5 * lz],
+            ];
+            let edges: Vec<usize> = outer_edge_pts.iter().map(|&p| edge_at(&b, p)).collect();
+            blend(&b, Blend::Round, &edges, &[r; 12], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size_label} {place_label}: blend failed: {e:?}"));
+
+            let check = b.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "{size_label} {place_label}: invalid: {}",
+                check.text
+            );
+            let (out_rec, _) = b.to_record().unwrap();
+            assert_eq!(
+                (out_rec.shells.len(), out_rec.faces.len()),
+                (2, 32),
+                "{size_label} {place_label}: expected 2 shells and 32 faces, got {:?}",
+                out_rec.regions
+            );
+            assert_eq!(
+                out_rec.regions.iter().filter(|reg| reg.void).count(),
+                1,
+                "{size_label} {place_label}: expected 1 void cavity region, got {:?}",
+                out_rec.regions
+            );
+            let vol = b.volume(1e-9).unwrap();
+            assert!(
+                (vol - expected_vol).abs() <= 1e-6 * expected_vol,
+                "{size_label} {place_label}: volume {vol:.12} != expected {expected_vol:.12}"
+            );
+        }
     }
 }

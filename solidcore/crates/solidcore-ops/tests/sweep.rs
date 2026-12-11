@@ -4497,6 +4497,83 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
     );
 }
 
+/// A circular meridian meets the axis at a pole and the flat end at a circular rim.
+#[test]
+fn full_revolve_closes_a_circular_arc_at_the_axis() {
+    use solidcore::surface::surface::SurfaceKind;
+    use solidcore_ops::eval_surface::ExactSurface;
+    use solidcore_record::brep::Surface;
+
+    rig_fixes();
+    let shift = 1e-10_f64;
+    let center_x = 4.0 + shift;
+    let profile = [
+        line([0.0; 3], [4.0, 0.0, 0.0]),
+        line([4.0, 0.0, 0.0], [4.0, 2.0, 0.0]),
+        Curve::Arc {
+            center: [center_x, -3.0, 0.0],
+            axis: Z,
+            reference: [1.0, 0.0, 0.0],
+            radius: shift.hypot(5.0),
+            start: 5.0_f64.atan2(-shift),
+            end: 3.0_f64.atan2(-center_x),
+        },
+    ];
+    let body = revolve(&profile, [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    let report = body.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert!(body.is_manifold_solid().unwrap());
+    // The revolved arc has a seam from its pole to its rim. The rim bounds the flat disc.
+    assert_eq!(body.counts().unwrap(), [2, 2, 2]);
+    {
+        let native = body.kernel();
+        let revolved = native
+            .face_list()
+            .iter()
+            .filter(|&&id| {
+                native
+                    .face(id)
+                    .unwrap()
+                    .surface
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.kind(), SurfaceKind::SurfOfRevolution(_)))
+            })
+            .count();
+        assert_eq!(revolved, 1, "the arc sweeps a surface of revolution");
+    }
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let wall = record
+        .faces
+        .iter()
+        .find(|face| matches!(face.surface, Surface::RationalSpline { .. }))
+        .expect("the revolved wall exports its rational surface");
+    let surface = ExactSurface::new(&wall.surface).unwrap();
+    let [[u0, u1], [v0, v1]] = wall.domain;
+    // At one boundary corner the circumference collapses to a point on the X axis.
+    // The local profile radius is at most 5 mm. This bound allows evaluation rounding
+    // and is smaller than the radial discrepancy in the input.
+    let rounding = 32.0 * f64::EPSILON * 5.0;
+    assert!([[u0, v0], [u0, v1], [u1, v0], [u1, v1]]
+        .into_iter()
+        .any(|uv| {
+            surface.pole(uv).unwrap().into_iter().any(|pole| pole)
+                && surface
+                    .point(uv)
+                    .is_some_and(|p| p.y.hypot(p.z) <= rounding)
+        }));
+    // Integrate pi * (sqrt(25 - x*x) - 3)^2 from 0 to 4 for the unshifted meridian.
+    // The shift changes its height by at most 1.34e-10 mm (maximum slope 4/3),
+    // and the squared radius by at most 4.01 times that. The volume change is
+    // below 7e-9 mm^3, within the bound for the requested 1e-9 relative accuracy.
+    let expected = PI * (236.0 / 3.0 - 75.0 * 0.8_f64.asin());
+    let volume = body.volume(1e-9).unwrap();
+    assert!(
+        (volume - expected).abs() < 1e-8 * expected,
+        "{volume} != {expected}"
+    );
+}
+
 /// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
 /// to the axis a full turn must be refused, matching partial turns and never returning a
 /// broken zero-volume body.

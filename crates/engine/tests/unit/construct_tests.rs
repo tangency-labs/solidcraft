@@ -2726,3 +2726,53 @@ fn an_offset_plane_redefined_through_three_points_keeps_what_is_built_on_it() {
     assert!(on_plane(&plane(&s, "Upper"), Vec3::new(10.0, 10.0, 30.0)), "the offset plane follows: {:?}", plane(&s, "Upper"));
     assert!(s.doc.find_feature("Profile").is_some(), "the sketch stays");
 }
+
+/// #30164: Edit Feature can make an axis through two points into the axis where two planes meet.
+/// It stays the same feature, so the plane square to it follows it.
+#[test]
+fn an_axis_redefined_where_two_planes_meet_keeps_what_is_built_on_it() {
+    let mut s = part();
+    let spine = run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 20]}, "name": "Spine"}))["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Spine"}, "point": {"point": [10, 0, 5]}, "name": "Ward"}));
+    run(&mut s, "timeline.redefine", json!({"feature": "Spine", "command": "construct.axis.two_planes", "params": {"a": "XY", "b": "XZ"}}));
+    let f = s.doc.find_feature("Spine").unwrap();
+    assert_eq!(f.id, spine, "the same feature");
+    assert!(
+        matches!(&f.kind, crate::doc::FeatureKind::ConstructionAxis { def: solidcraft_doc::construct::AxisDef::TwoPlanes { .. } }),
+        "{:?}",
+        f.kind
+    );
+    assert!(parallel(axis(&s, "Spine").1, Vec3::new(1.0, 0.0, 0.0)), "{:?}", axis(&s, "Spine"));
+    let ward = plane(&s, "Ward");
+    assert!(parallel(ward.normal(), Vec3::new(1.0, 0.0, 0.0)), "the plane square to it follows: {ward:?}");
+    assert!(on_plane(&ward, Vec3::new(10.0, 7.0, 3.0)), "{ward:?}");
+}
+
+/// #30164: Edit Feature can make a point at a vertex into the point where three planes meet. It
+/// stays the same feature, so the axis through it follows it.
+#[test]
+fn a_point_redefined_where_three_planes_meet_keeps_what_is_built_on_it() {
+    let mut s = part();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Lid"}));
+    let pin = run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [40, 30, 20]}, "name": "Pin"}))["feature"].as_u64().unwrap();
+    run(&mut s, "construct.axis.two_points", json!({"a": {"construct_point": "Pin"}, "b": {"point": [40, 30, 0]}, "name": "Brace"}));
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature": "Pin", "command": "construct.point.three_planes", "params": {"a": "Lid", "b": "XZ", "c": "YZ"}}),
+    );
+    let f = s.doc.find_feature("Pin").unwrap();
+    assert_eq!(f.id, pin, "the same feature");
+    assert!(
+        matches!(&f.kind, crate::doc::FeatureKind::ConstructionPoint { def: solidcraft_doc::construct::PointDef::ThreePlanes { .. } }),
+        "{:?}",
+        f.kind
+    );
+    assert!(near(point(&s, "Pin"), Vec3::new(0.0, 0.0, 20.0)), "{:?}", point(&s, "Pin"));
+    let (origin, dir) = axis(&s, "Brace");
+    for p in [Vec3::new(0.0, 0.0, 20.0), Vec3::new(40.0, 30.0, 0.0)] {
+        assert!((p - origin).cross(dir).len() / dir.len() < 1e-3, "the axis through it follows: {origin:?} {dir:?}");
+    }
+}
