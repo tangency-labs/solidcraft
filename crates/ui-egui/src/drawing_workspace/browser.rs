@@ -8,7 +8,7 @@ use solidcraft_engine::doc::drawing_view::{HiddenBody, Shows};
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::geom::{PlaneGeom, drawing_view::NamedView};
 use solidcraft_theme::Tokens;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::SolveApp;
@@ -565,16 +565,13 @@ fn set_eye(app: &mut SolveApp, eye: &Eye) -> Result<(), String> {
             }
         }
     }
-    let (new_hide, new_bodies) = list.lists();
-    // Compare each list with the view's list as saved, not with the list's own reading of it: one body left out on its
-    // own that is all of its component reads as that component left out whole, and then both lists differ and both go.
-    let same_paths = new_hide.iter().collect::<BTreeSet<_>>() == hide.iter().collect::<BTreeSet<_>>();
-    let same_bodies = new_bodies.iter().collect::<BTreeSet<_>>() == hide_bodies.iter().collect::<BTreeSet<_>>();
+    // Each list that the click changes from the view's list as saved, as Edit View's Apply sends it (#30849).
+    let (new_hide, new_bodies) = list.changes();
     let mut set = serde_json::Map::new();
-    if !same_paths {
+    if let Some(new_hide) = new_hide {
         set.insert("hide".into(), serde_json::json!(new_hide));
     }
-    if !same_bodies {
+    if let Some(new_bodies) = new_bodies {
         set.insert("hide_bodies".into(), serde_json::json!(new_bodies));
     }
     if set.is_empty() {

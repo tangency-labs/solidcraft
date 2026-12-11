@@ -4504,9 +4504,9 @@ fn browser_eye_under_a_view_hides_a_body_in_that_view_only() {
     assert!(status.contains("no bodies to draw"), "{status}");
 }
 
-/// A body left out of a view on its own stays out when an eye on another body is clicked. A
-/// component whose only body is left out reads as left out whole, and its eye still keeps the body
-/// out, because each eye click sends both lists (#30220).
+/// A body left out of a view on its own stays out, and stays left out on its own, when an eye on
+/// another body is clicked, also when it is the only body of its component (#30849). The
+/// component's eye shows it, and a second click leaves the component out whole (#30220).
 #[test]
 fn browser_eye_keeps_a_body_left_out_on_its_own_and_hides_a_component_whole() {
     let (mut h, view, part) = cabinet_sheet();
@@ -4526,6 +4526,11 @@ fn browser_eye_keeps_a_body_left_out_on_its_own_and_hides_a_component_whole() {
         vec![("Carcass".to_owned(), true), ("Door".to_owned(), false), ("Knob".to_owned(), false)],
         "the Knob stays out when the door's eye is clicked"
     );
+    let saved = h.app.session.drawing("drawing.inspect").unwrap().resolve_view(view).unwrap();
+    assert!(saved.hide.value.as_deref().unwrap_or_default().is_empty(), "no component is left out whole");
+    let mut own: Vec<String> = saved.hide_bodies.value.as_deref().unwrap_or_default().iter().map(|b| b.body.clone()).collect();
+    own.sort();
+    assert_eq!(own, ["Door", "Knob"], "the door and the knob, each on its own");
 
     let component_eye = format!("eye:{key}:bodies:c:{part}");
     click_handle(&mut h, &component_eye);
