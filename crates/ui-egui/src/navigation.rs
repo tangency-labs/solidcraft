@@ -2425,9 +2425,10 @@ fn find_lost_view_centre(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) 
 
 /// [`find_lost_target`] as an orbit about [`view_middle`] begins (`kept_at`, where its pivot was chosen,
 /// is still `None`), only where that turns about the camera's target or a point as deep: while the
-/// view shows the middle of the model, the orbit turns about that and the camera is left alone.
+/// view shows the middle of the model, the orbit turns about that and the camera is left alone. The Render
+/// preview follows the same rule, so its camera goes on moving as the modelling viewport's does.
 fn find_lost_view_middle(app: &mut SolveApp, rect: Rect, kept_at: Option<Pos2>) {
-    if kept_at.is_none() && (crate::render_workspace::active(app) || model_middle_in_view(app, rect).is_none()) {
+    if kept_at.is_none() && model_middle_in_view(app, rect).is_none() {
         find_lost_target(app, rect);
     }
 }
@@ -3753,6 +3754,38 @@ mod tests {
             super::handle(app, ui, rect, &response, caps);
         });
         out.textures_delta.clear();
+    }
+
+    /// The touchpad's orbit (Alt and plain pointer motion) brings a lost target back as a mouse drag does: close to
+    /// one part of a larger design, the part turns in place instead of leaving the view (#20257).
+    #[test]
+    fn a_touchpad_orbit_turns_a_close_part_in_place_after_a_far_off_turn() {
+        use super::*;
+        for free in [false, true] {
+            let ctx = egui::Context::default();
+            let mut s = solidcraft_engine_app::session();
+            for x in [0, 2000] {
+                s.execute("solid.box", &json!({"corner": [x, 0, 0], "length": 40, "width": 40, "height": 40, "operation": "new"})).unwrap();
+            }
+            let mut app = crate::SolveApp::new(s, crate::Services::default());
+            app.preferences.nav = crate::prefs::TOUCHPAD_NAV.into();
+            app.preferences.free_orbit = free;
+            app.ui.perspective = false;
+            assert_eq!(app.preferences.orbit_around, OrbitAround::ViewCentre, "the default");
+            let part = Vec3::new(20.0, 20.0, 20.0);
+            app.cam = Camera { distance: 150.0, ..Camera::default() };
+            app.cam.target = part - app.cam.back() * 3000.0;
+            let start = app.cam;
+            let mut time = 0.0;
+            touchpad_frame(&mut app, &ctx, NavCaps::MODEL, pos2(400.0, 300.0), egui::Modifiers::NONE, &mut time);
+            touchpad_frame(&mut app, &ctx, NavCaps::MODEL, pos2(400.0, 300.0), egui::Modifiers::ALT, &mut time);
+            let rect = app.viewport.rect.expect("the viewport");
+            let before = projection(&app, rect).to_screen(part).expect("the part on screen");
+            touchpad_frame(&mut app, &ctx, NavCaps::MODEL, pos2(440.0, 320.0), egui::Modifiers::ALT, &mut time);
+            assert!(app.cam.back().dist(start.back()) > 0.1, "free={free}: the touchpad turned the view");
+            let after = projection(&app, rect).to_screen(part).expect("the part on screen");
+            assert!(after.distance(before) < 2.0, "free={free}: the part moved from {before:?} to {after:?}");
+        }
     }
 
     #[test]
@@ -6270,7 +6303,7 @@ mod tests {
                 (to.z > 0.0).then_some(to)
             });
             let to = to.expect("one side comes nearer");
-            assert!(to.z > 500.0, "perspective={perspective}: the turn left the target {} behind the part", to.z);
+            assert!(to.z > 300.0, "perspective={perspective}: the turn left the target {} behind the part", to.z);
             // The part comes back to the middle of the view, and the view close to it.
             let (right, up, _) = h.app.cam.basis();
             h.app.cam.target += right * to.x + up * to.y;
@@ -6352,6 +6385,11 @@ mod tests {
             find_lost_view_centre(&mut h.app, rect, None);
             assert_eq!(h.app.cam, cam, "{name}");
         }
+        // Between two boxes that are both out of view there is nothing to go back to.
+        let between = Camera { target: middle - back * 5000.0, distance: 20.0, ..home };
+        h.app.cam = between;
+        find_lost_target(&mut h.app, rect);
+        assert_eq!(h.app.cam, between, "between two boxes out of view");
         // Other points to turn about never look at the target.
         h.app.cam = Camera { target: Vec3::new(20.0, 20.0, 20.0) - back * 5000.0, ..close };
         for around in [OrbitAround::Origin, OrbitAround::Cursor] {

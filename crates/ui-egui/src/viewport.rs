@@ -1303,23 +1303,31 @@ pub(crate) fn in_view_centre(app: &SolveApp, proj: &Proj) -> Option<Vec3> {
 
 /// The boxes of the shown bodies the view shows part of.
 fn bodies_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::Aabb3> {
+    let mut boxes = shown_body_boxes(app);
+    boxes.retain(|b| in_view(proj, b));
+    boxes
+}
+
+/// The boxes of the shown bodies, in view or not.
+fn shown_body_boxes(app: &SolveApp) -> Vec<solidcraft_engine::geom::Aabb3> {
     let st = crate::open_meshing::shown_world(app);
     body_bounds(app, &st)
         .iter()
-        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0 && in_view(proj, b))
+        .filter(|(name, b)| !b.is_empty() && app.session.body_visible(name) && app.display_opacity(name) > 0.0)
         .map(|(_, b)| *b)
         .collect()
 }
 
-/// The boxes of what the view shows part of: its bodies, or with none in view the box of everything
-/// shown (a design of sketches only). Empty when the view shows nothing.
+/// The boxes of what the view shows part of: its bodies, or in a design that shows none (sketches only)
+/// the box of everything shown. Empty when the view shows nothing, also between bodies that are all out
+/// of view.
 pub(crate) fn boxes_in_view(app: &SolveApp, proj: &Proj) -> Vec<solidcraft_engine::geom::Aabb3> {
-    let bodies = bodies_in_view(app, proj);
-    if !bodies.is_empty() {
-        return bodies;
+    let mut boxes = shown_body_boxes(app);
+    if boxes.is_empty() {
+        boxes.push(view_bounds(app));
     }
-    let all = view_bounds(app);
-    if !all.is_empty() && all.min.is_finite() && all.max.is_finite() && in_view(proj, &all) { vec![all] } else { Vec::new() }
+    boxes.retain(|b| !b.is_empty() && b.min.is_finite() && b.max.is_finite() && in_view(proj, b));
+    boxes
 }
 
 /// Does the view show part of box `b`? A box partly behind the eye counts.
