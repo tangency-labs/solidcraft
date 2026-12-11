@@ -2978,6 +2978,8 @@ pub struct RailUvCurveIntersectEnfo<'a> {
     pub uv_curve: &'a Curve,
     /// `m_vInterval`.
     pub interval: Extent1d,
+    /// The end face's continued seam in the rail's UV chart beyond `interval`.
+    pub(crate) seam: Option<&'a Curve>,
     /// `m_lRailIndex`.
     pub rail_index: usize,
     solver: &'a mut dyn FilletSolverOps,
@@ -2995,6 +2997,7 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         Self {
             uv_curve,
             interval,
+            seam: None,
             rail_index,
             solver,
         }
@@ -3017,7 +3020,12 @@ impl<'a> RailUvCurveIntersectEnfo<'a> {
         mut jacobian: Option<&mut Matrix>,
     ) -> Result<bool> {
         const OP_E: &str = "blend::fillet_solver::p1::RailUvCurveIntersectEnfo::evaluate";
-        let pv = self.uv_curve.evaluate(k, x_at(x, 0)?, 1, true, false)?;
+        let t = x_at(x, 0)?;
+        let curve = match self.seam {
+            Some(seam) if !self.interval.contains_value(t, 0.0) => seam,
+            _ => self.uv_curve,
+        };
+        let pv = curve.evaluate(k, t, 1, true, false)?;
         let p0 = pv
             .first()
             .copied()
