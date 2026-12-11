@@ -32,5 +32,8 @@ Every label, tooltip and message goes through the catalogs: `.agents/skills/soli
 ## Drawing workspace
 Follow `docs/design/drawing-ui/README.md` and `docs/design/drawing-ui/decisions.md` for layout, ribbon, panel footers and state words. Cite the boards and decision numbers in the PR; explain deviations.
 
+## Start-page samples
+A built-in sample is a command script in `crates/engine/src/sample.rs` plus its card picture in `assets/samples/exports/<n>.png`, listed in `SAMPLE_PICTURES` (`crates/ui-egui/src/home.rs`). Never draw or resize the picture by hand: SolidCraft's own renderer makes it with `home::tests::regenerate_sample_thumbnails` (the command is in `assets/samples/README.md`). A card picture is a 512 x 384 PNG of at most 512 KiB, the same rule as a design's portable picture (`docs/design-container.md`, "Portable thumbnail"). A picture that breaks it shows a placeholder cube and logs a warning with the reason; `shipped_sample_pictures_are_bounded_and_match_the_current_scripts` fails naming the sample and the size it found.
+
 ## Look at the result
 Run the app, drive it and read the screenshot: `.agents/skills/solidcraft-agent-tools/SKILL.md`. A UI scenario (`crates/ui-egui/tests/scenarios/*.json`) covers the clicks; see `.agents/skills/solidcraft-tests/SKILL.md`. Work that takes long must not block the window: `.agents/skills/solidcraft-performance/SKILL.md`.

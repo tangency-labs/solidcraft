@@ -15,6 +15,8 @@ cargo test --profile ci -p solidcraft-ui-egui --lib home::tests::regenerate_samp
 ```
 
 `exports/scripts.json` records SHA-256 hashes of the scripts. The regular tests
-check the hashes and decode all six pictures with the same bounds as Recent.
+check the hashes and decode all six pictures with the same bounds as Recent; a
+picture that fails names its sample and why (for example its size). At run time the
+card shows a placeholder and the log says why.
 The generated PNGs and hash file are necessary shipped exports; benchmark
 screenshots and other review output stay outside the asset tree.
