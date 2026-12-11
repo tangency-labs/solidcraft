@@ -641,6 +641,42 @@ fn split_face_by_a_3d_line_follows_its_body_offset() {
     assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
 }
 
+/// The same with a flat sketch's line at x = 10 on the root's XY plane: moving only the body 2 mm
+/// along +X puts the line at x = 8 in the body's own frame, so the split is built again there
+/// (240 and 960 mm²), and the design opened afresh gives the same faces. Moving another body leaves
+/// the split as it was.
+#[test]
+fn split_face_by_a_flat_sketch_line_follows_its_body_offset() {
+    use solidcraft_kernel::api::record::Vec3;
+    let mut s = boxed();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "Other"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Cuts"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"faces": [[20, 15, 20]], "body": "B", "sketch": "Cuts"}));
+    let a = body_faces(&mut s, "B");
+    assert!(close(a[0], 300.0) && close(a[5], 900.0), "{a:?}");
+
+    let offset = solidcraft_doc::rigid(Vec3::new(2.0, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0);
+    s.doc_mut().body_offsets.insert("B".into(), offset);
+    s.refresh();
+    assert!(s.model.last_recomputed >= 1, "the split is built again");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let incremental = body_faces(&mut s, "B");
+    assert_eq!(incremental.len(), 7, "{incremental:?}");
+    assert!(close(incremental[0], 240.0) && close(incremental[5], 960.0), "{incremental:?}");
+    let mut fresh = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let fresh = body_faces(&mut fresh, "B");
+    assert_eq!(fresh.len(), incremental.len(), "{fresh:?} against {incremental:?}");
+    assert!(fresh.iter().zip(&incremental).all(|(a, b)| close(*a, *b)), "{fresh:?} against {incremental:?}");
+
+    s.doc_mut().body_offsets.insert("Other".into(), solidcraft_doc::rigid(Vec3::new(0.0, 50.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0));
+    s.refresh();
+    assert_eq!(s.model.last_recomputed, 0, "an unchanged placement of B reuses the split");
+    let a = body_faces(&mut s, "B");
+    assert!(close(a[0], 240.0) && close(a[5], 960.0), "{a:?}");
+}
+
 /// A canopy-like boundary surface from a 5 × 4 network of 3D sketch splines, its top split by a
 /// closed 3D spline of 23 points swept along +Y. Each boundary curve of a strip of the tool's sheet
 /// meets the face through a copy of the face's cache tree, and each copy used to compute again the
