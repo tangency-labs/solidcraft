@@ -1,5 +1,6 @@
 //! IGES 5.3 import, written from the published specification. The file's manifold solid B-reps
-//! (186) and trimmed or bounded surfaces (144, 143, sewn into shells by their shared edges) are
+//! (186), shells (514) that no solid holds (open bodies, or solids when they close) and trimmed
+//! or bounded surfaces (144, 143, sewn into shells by their shared edges) are
 //! restated as an equivalent STEP exchange and read by the STEP reader, so both formats share
 //! one geometry and topology path.
 //!
@@ -1489,12 +1490,14 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
     let mut n = 0usize;
     let mut fallback = String::new();
     let watch = crate::watch::current();
+    let held = shells_held_by_solids(&t, &seqs)?;
     for &s in &seqs {
         if watch.as_ref().is_some_and(|w| w.cancelled()) {
             return Err("IGES import cancelled".into());
         }
         let Some(de) = f.des.get(&s) else { continue };
-        if de.typ != 186 {
+        let free_shell = de.typ == 514 && !held.contains(&(s as i64));
+        if de.typ != 186 && !free_shell {
             continue;
         }
         n += 1;
@@ -1505,7 +1508,8 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
             let _ = write!(fallback, "Body{n}");
             fallback.as_str()
         };
-        match brep(&mut t, s as i64, &mut styles) {
+        let read = if free_shell { shell_body(&mut t, s as i64, &mut styles) } else { brep(&mut t, s as i64, &mut styles) };
+        match read {
             Ok((id, color)) => {
                 if let Some(l) = t.o.lines.get_mut(id as usize - 1) {
                     *l = l.replacen("('',", &format!("('{}',", name.replace('\'', "''")), 1);
@@ -1890,6 +1894,35 @@ fn brep(t: &mut Tr, seq: i64, face_styles: &mut Vec<(u64, [f32; 3])>) -> R<(u64,
         let voids: Vec<String> = shells.iter().skip(1).map(|s| format!("#{s}")).collect();
         t.o.add(format!("BREP_WITH_VOIDS('',#{s0},({}))", voids.join(",")))
     };
+    Ok((id, color_of(t, seq)))
+}
+
+/// The shells (514) that manifold solid B-reps (186) hold, as outer shell or void: every other
+/// shell is a body of its own, as SolidCraft's IGES export writes a surface body.
+/// A void count larger than the fields the record holds reads only the fields there are.
+fn shells_held_by_solids(t: &Tr, seqs: &[usize]) -> R<std::collections::HashSet<i64>> {
+    let mut held = std::collections::HashSet::new();
+    let watch = crate::watch::current();
+    for &s in seqs {
+        if watch.as_ref().is_some_and(|w| w.cancelled()) {
+            return Err("IGES import cancelled".into());
+        }
+        if t.f.des.get(&s).is_none_or(|de| de.typ != 186) {
+            continue;
+        }
+        let Some(p) = t.f.params.get(&s) else { continue };
+        held.extend(p.get(1).and_then(|v| int(v)));
+        let nv = p.get(3).and_then(|v| int(v)).and_then(|n| usize::try_from(n).ok()).unwrap_or(0);
+        held.extend(p.iter().skip(4).step_by(2).take(nv).filter_map(|v| int(v)));
+    }
+    Ok(held)
+}
+
+/// A shell (514) that no solid holds: a solid when it closes, else an open body.
+fn shell_body(t: &mut Tr, seq: i64, face_styles: &mut Vec<(u64, [f32; 3])>) -> R<(u64, Option<[f32; 3]>)> {
+    let xf = t.own_xf(seq, 0)?;
+    let (shell, closed) = brep_shell(t, seq, true, &xf, face_styles)?;
+    let id = if closed { t.o.add(format!("MANIFOLD_SOLID_BREP('',#{shell})")) } else { t.o.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))")) };
     Ok((id, color_of(t, seq)))
 }
 
