@@ -57,8 +57,8 @@ use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 pub(super) use crate::surface::surface::trim_row_gap::bezier_chain;
 use crate::surface::surface::trim_row_gap::{
-    end_row, minus, norm_upper, point_of, psi_shift, row_lipschitz,
-    row_piece_trim_gap_bound, swapped_uv,
+    end_row, minus, norm_upper, point_of, psi_shift, row_lipschitz, row_piece_trim_gap_bound,
+    swapped_uv,
 };
 use crate::surface::surface::Surface;
 use crate::{Result, SolidError};
