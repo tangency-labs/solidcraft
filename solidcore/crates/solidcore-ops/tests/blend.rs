@@ -3183,6 +3183,74 @@ fn a_chamfer_wider_than_the_round_its_edge_ends_on_runs_out_under_either_contrac
     }
 }
 
+/// A chamfer deeper than the flat face its edge ends on runs on past that face's far edge into
+/// the curved wall the face turns into tangentially, until it leaves the part: no wall is left
+/// standing where the edge ends. The part is half a ring (radii 6 and 11, 12 high, x <= 0) with
+/// a 3 x 5 tab on its end (x 0..3, y 6..11), whose top outer edge at x = 3 is chamfered 4. The
+/// tab's face at y = 6 is tangent to the inner wall at (0, 6). The chamfer takes the 4 x 4
+/// triangle along the tab's 5 (40), and of the inner wall's rim past y = 6, where the chamfer's
+/// plane z = 11 - x is below the top for x in -1..0, the sliver
+/// int_-1^0 (1 + x)(6 - sqrt(36 - x^2)) dx
+/// = 3 - (sqrt 35 / 2 + 18 asin(1/6)) - (35^1.5 - 216) / 3.
+#[test]
+fn a_chamfer_deeper_than_the_face_its_edge_ends_on_runs_on_into_the_wall_past_it() {
+    use solidcore::math::Point3;
+    use solidcore::topology::brep::mirror::transform_matrix;
+    all_fixes();
+    // the tab's end square to its sides, then turned 7.6e-6 rad about its corner on the inner
+    // wall as a sketch solved to its precision leaves it: the end face's plane then holds the
+    // contact point only to within that angle
+    for skew in [0.0f64, 7.6e-6] {
+        let arm = built(|k| {
+            let outer = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 11.0, 12.0)?;
+            let inner = create_cylinder(k, Point3::new(0.0, 0.0, 0.0), 6.0, 12.0)?;
+            let ring = boolean_difference(k, outer, inner)?;
+            let half = create_box(k, Point3::new(0.0, -12.0, 0.0), 12.0, 24.0, 12.0)?;
+            let half = boolean_difference(k, ring, half)?;
+            let tab = create_box(k, Point3::new(0.0, 6.0, 0.0), 4.0, 5.0, 12.0)?;
+            let mut end = create_box(k, Point3::new(-20.0, -20.0, -1.0), 23.0, 50.0, 14.0)?;
+            let (s, c) = skew.sin_cos();
+            let turn = [
+                [c, s, 0.0, 0.0],
+                [-s, c, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [
+                    3.0 - (3.0 * c - 6.0 * s),
+                    6.0 - (3.0 * s + 6.0 * c),
+                    0.0,
+                    1.0,
+                ],
+            ];
+            transform_matrix(k, &mut end, &turn, true)?;
+            let tab = boolean_intersection(k, tab, end)?;
+            boolean_union(k, half, tab)
+        });
+        // the turned end takes a 5 x 5 tan(skew) / 2 triangle along the 12 of the tab
+        let turned = 12.0 * 12.5 * skew.tan();
+        let before = PI * (121.0 - 36.0) / 2.0 * 12.0 + 180.0 - turned;
+        assert!(rel(volume(&arm), before) < 1e-9, "{}", volume(&arm));
+        let sliver = 3.0
+            - (35f64.sqrt() / 2.0 + 18.0 * (1.0f64 / 6.0).asin())
+            - (35f64.powf(1.5) - 216.0) / 3.0;
+        // where x < 0 the outer wall curves in before y = 11, so the 4 x 4 triangle along the
+        // tab's 5 misses int_-1^0 (1 + x)(11 - sqrt(121 - x^2)) dx of air there
+        let gap = 5.5
+            - (120f64.sqrt() / 2.0 + 60.5 * (1.0f64 / 11.0).asin())
+            - (120f64.powf(1.5) - 1331.0) / 3.0;
+        let capped = before - 40.0 + gap;
+        let e = nearest_edge(&arm, [3.0, 8.5, 12.0]);
+        blend(&arm, Blend::Chamfer, &[e], &[4.0], &[], Corners::Filled).unwrap();
+        let after = volume(&arm);
+        // turned, the chamfer's own volume moves by far less than the 0.007 of the sliver
+        let near = if skew == 0.0 { 1e-9 * after } else { 5e-4 };
+        assert!(
+            (after - (capped - sliver)).abs() < near,
+            "skew {skew}: {after} vs {} (the capped chamfer leaves {capped})",
+            capped - sliver,
+        );
+    }
+}
+
 /// #24691: on the slot whose rims run into the post's foot tangentially, the chamfers by sides
 /// (as the application builds them, the first distance along the face facing up) are built in
 /// two turns as the chamfer of one distance is. Every wedge is a right angle, so Two Distances
@@ -11160,12 +11228,20 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
                 builds,
                 ..
             }) if reason.is_some() => {
-                // the kernel's 2.99 (the full round less its margin), built at; with the
-                // setback 2.99 does not build at its corner, so no size is named (0)
+                // a round: 2.999, built at: the size next under the full round's 3 that a
+                // search for the largest takes (its steps are 0.001 for these rounds), not the
+                // kernel's 2.99 (3 less its margin), which that search then passed (#27832);
+                // with the setback neither builds at its corner, so no size is named (0). A
+                // chamfer: the kernel's 2.99, built at
                 if *case == "plate setback" {
                     assert!(!*builds && *size == 0.0, "{case}: {r:?}");
                 } else {
-                    assert!(*builds && (size - 2.99).abs() < 1e-9, "{case}: {r:?}");
+                    let named = if *kind == FitKind::Radius {
+                        2.999
+                    } else {
+                        2.99
+                    };
+                    assert!(*builds && (size - named).abs() < 1e-9, "{case}: {r:?}");
                 }
                 assert_eq!((kind, why), (&fit, &reason), "{case}: {r:?}");
             }
@@ -19335,6 +19411,328 @@ fn tab_overhanging_rounded_edge_takes_bottom_front_round() {
         assert!(
             (got_removed - want_removed).abs() <= 1e-6,
             "bevel: removed {got_removed} vs exact {want_removed}"
+        );
+    }
+}
+
+/// #29954: a cylinder standing far from the origin in both X and Y takes unequal-distance
+/// chamfers on its rim (both solid and shelled) with the same exact volume as at the origin.
+#[test]
+fn cylinder_far_from_origin_in_x_and_y_takes_unequal_distance_chamfer() {
+    use solidcore_ops::offset::shell;
+    use std::f64::consts::PI;
+
+    all_fixes();
+
+    // Solid r=20, h=30 cylinder at (100000, -200000, 0) and (100000, -200000, 50000):
+    // top rim chamfered by (d1, d2) with d1 along the top face ([0, 0, 1]). Ring removed
+    // has triangular section d1 * d2 / 2 with centroid radius (20 - d1 / 3), so
+    // V_removed = PI * d1 * d2 * (20 - d1 / 3).
+    for (base, d1, d2) in [
+        ([100000.0, -200000.0, 0.0], 3.0, 4.0),
+        ([100000.0, -200000.0, 50000.0], 3.0, 4.0),
+        ([100000.0, -200000.0, 50000.0], 4.0, 3.0),
+        ([100000.0, -200000.0, 50000.0], 8.0, 6.0),
+        ([100000.0, -200000.0, 50000.0], 3.0, 3.001),
+    ] {
+        let b = make_cylinder(base, 20.0, 30.0).unwrap();
+        let top_z = base[2] + 30.0;
+        let rim = edge_at(&b, [base[0] + 12.0, base[1] + 16.0, top_z]);
+        chamfer_sides_facing(&b, &[rim], d1, ChamferSecond::Distance(d2), [0.0, 0.0, 1.0])
+            .unwrap_or_else(|e| panic!("base={base:?} d1={d1} d2={d2}: {e:?}"));
+        assert!(b.is_manifold_solid().unwrap());
+        let report = b.check(CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "base={base:?}: {}", report.text);
+        let expected = PI * (20.0 * 20.0 * 30.0 - d1 * d2 * (20.0 - d1 / 3.0));
+        let measured = b.volume(1e-8).unwrap();
+        assert!(
+            (measured - expected).abs() / expected < 1e-9,
+            "base={base:?} d1={d1} d2={d2}: measured={measured} expected={expected}"
+        );
+    }
+
+    // Corpus form: r=20, h=30 cylinder at (100000, -200000, 50000) shelled 2 mm inward with
+    // the bottom open, then top rim chamfered 3 mm on top and 4 mm down the side -> 2700 * PI.
+    let base = [100000.0, -200000.0, 50000.0];
+    let b = make_cylinder(base, 20.0, 30.0).unwrap();
+    let (_, order0) = b.to_record().unwrap();
+    let bottom = b
+        .face_at(&order0, [base[0], base[1], base[2]], 1.0)
+        .unwrap()
+        .unwrap();
+    shell(&b, &order0, &[bottom], -2.0).unwrap();
+    let top_z = base[2] + 30.0;
+    let rim = edge_at(&b, [base[0] + 12.0, base[1] + 16.0, top_z]);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        3.0,
+        ChamferSecond::Distance(4.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "shelled: {}", report.text);
+    let expected = 2700.0 * PI;
+    let measured = b.volume(1e-8).unwrap();
+    assert!(
+        (measured - expected).abs() / expected < 1e-8,
+        "shelled: measured={measured} expected={expected}"
+    );
+}
+
+/// Regression for #30044: a hole-rim chamfer on a 0.3 mm bossed plate that uses up the 0.01 mm
+/// flat ring beside a 0.03 mm rim round — where the boss seam (0.6131 rad) and hole seam
+/// (0.613 rad) sit 1.1e-5 mm apart on the shared r = 0.11 circle — must build a valid closed
+/// solid matching the exact analytical volume, along with narrow-ring and scaled variants.
+#[test]
+fn hole_rim_chamfer_meeting_rim_round_on_small_boss_builds() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    rig_fixes();
+    let expected_vol = |s: f64, hole_r: f64, d: f64| {
+        let r_plate = 0.3 * s;
+        let h_plate = 0.08 * s;
+        let r_boss = 0.14 * s;
+        let h_boss = 0.2 * s;
+        let r_base = 0.04 * s;
+        let r_top = 0.03 * s;
+        let v_plate = PI * r_plate * r_plate * h_plate;
+        let v_boss = PI * r_boss * r_boss * h_boss;
+        let v_base_fillet =
+            PI * r_base * r_base * (2.0 * (r_boss + r_base) * (1.0 - PI / 4.0) - r_base / 3.0);
+        let v_top_fillet =
+            PI * r_top * r_top * (2.0 * (r_boss - r_top) * (1.0 - PI / 4.0) + r_top / 3.0);
+        let v_hole = PI * hole_r * hole_r * (h_plate + h_boss);
+        let v_chamfer = PI * (hole_r * d * d + d * d * d / 3.0);
+        v_plate + v_boss + v_base_fillet - v_top_fillet - v_hole - v_chamfer
+    };
+
+    for (label, s, hole_r, d, hole_seam) in [
+        (
+            "10x exact ring (0.6131 vs 0.613)",
+            10.0,
+            1.0,
+            0.1,
+            0.613_f64,
+        ),
+        ("1x exact ring (0.6131 vs 0.613)", 1.0, 0.1, 0.01, 0.613_f64),
+        (
+            "1x 0.00001 ring (0.6131 vs 0.613)",
+            1.0,
+            0.09999,
+            0.01,
+            0.613_f64,
+        ),
+        (
+            "1x 0.00002 ring (0.6131 vs 0.613)",
+            1.0,
+            0.09998,
+            0.01,
+            0.613_f64,
+        ),
+        (
+            "1x 0.00999 chamfer (0.6131 vs 0.613)",
+            1.0,
+            0.1,
+            0.00999,
+            0.613_f64,
+        ),
+        (
+            "1x 0.0099 chamfer (0.6131 vs 0.613)",
+            1.0,
+            0.1,
+            0.0099,
+            0.613_f64,
+        ),
+        ("1x exact ring same seam", 1.0, 0.1, 0.01, 0.6131_f64),
+        ("1x exact ring opposite seam", 1.0, 0.1, 0.01, 0.0_f64),
+    ] {
+        let rt = |b: Body| {
+            let (rec, _) = b.to_record().unwrap();
+            Body::from_record(&rec, true).unwrap().0
+        };
+        let cyl_at = |z0: f64, r: f64, h: f64, seam: f64| {
+            let circle = [Curve::Arc {
+                center: [0.0, 0.0, z0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: r,
+                start: seam,
+                end: seam + 2.0 * PI,
+            }];
+            rt(extrude(
+                &circle,
+                [0.0, 0.0, 1.0],
+                h,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap())
+        };
+        let plate = cyl_at(0.0, 0.3 * s, 0.08 * s, 0.6131);
+        let boss = cyl_at(0.08 * s, 0.14 * s, 0.2 * s, 0.6131);
+        let b = rt(boolean(plate, boss, BooleanOp::Union).unwrap().unwrap());
+        let base_e = edge_at(&b, [0.084 * s, 0.112 * s, 0.08 * s]);
+        blend(
+            &b,
+            Blend::Round,
+            &[base_e],
+            &[0.04 * s],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let b = rt(b);
+        let top_e = edge_at(&b, [0.084 * s, 0.112 * s, 0.28 * s]);
+        blend(
+            &b,
+            Blend::Round,
+            &[top_e],
+            &[0.03 * s],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        let b = rt(b);
+        let size = 0.6 * s;
+        let lo = -(size * 2.0 + 1.0);
+        let hi = (size * 0.01).max(0.1);
+        let drill = cyl_at(0.28 * s + lo, hole_r, hi - lo, hole_seam);
+        let b = rt(boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap());
+        let rim = edge_at(&b, [0.6 * hole_r, 0.8 * hole_r, 0.28 * s]);
+        blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: chamfer failed: {e:?}"));
+
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: invalid result:\n{check}");
+        let want = expected_vol(s, hole_r, d);
+        let got = b.volume(1e-10).unwrap();
+        assert!(
+            (got - want).abs() <= want * 1e-10,
+            "{label}: volume mismatch got={got:.15} want={want:.15} diff={:.3e}",
+            (got - want).abs()
+        );
+    }
+}
+
+/// #29999: rounding three or all twelve edges of a box far from the origin (or a large
+/// block whose far corners lie tens of metres from the origin) must build a valid closed
+/// solid matching the exact closed-form volume. At a ball-patch corner pole far from the
+/// origin, evaluating the rational homogeneous boundary `(w_i * P, w_i)` introduces
+/// `O(eps * |P|)` rounding which previously exceeded `EFF_ZERO * (1 + size_along)` in
+/// `Surface::find_singularities` and tripped `Bad Surf Pole Approximation`.
+#[test]
+fn corner_rounds_far_from_origin_pass_pole_check_and_build() {
+    rig_fixes();
+    let corner_vol = |a: f64, b: f64, c: f64, r: f64, all_twelve: bool| {
+        let strip = (1.0 - PI / 4.0) * r * r;
+        let ball = (1.0 - PI / 6.0) * r * r * r;
+        if all_twelve {
+            a * b * c - strip * 4.0 * (a + b + c - 6.0 * r) - 8.0 * ball
+        } else {
+            a * b * c - strip * ((a - r) + (b - r) + (c - r)) - ball
+        }
+    };
+    let all_edge_picks = |o: [f64; 3], s: [f64; 3]| -> Vec<[f64; 3]> {
+        let [ox, oy, oz] = o;
+        let [lx, ly, lz] = s;
+        vec![
+            [ox + 0.5 * lx, oy, oz],
+            [ox + 0.5 * lx, oy, oz + lz],
+            [ox + 0.5 * lx, oy + ly, oz],
+            [ox + 0.5 * lx, oy + ly, oz + lz],
+            [ox, oy + 0.5 * ly, oz],
+            [ox, oy + 0.5 * ly, oz + lz],
+            [ox + lx, oy + 0.5 * ly, oz],
+            [ox + lx, oy + 0.5 * ly, oz + lz],
+            [ox, oy, oz + 0.5 * lz],
+            [ox, oy + ly, oz + 0.5 * lz],
+            [ox + lx, oy, oz + 0.5 * lz],
+            [ox + lx, oy + ly, oz + 0.5 * lz],
+        ]
+    };
+
+    let cases = [
+        (
+            "20mm cube far 3 edges r=8",
+            [100000.0, -200000.0, 50000.0],
+            [20.0, 20.0, 20.0],
+            8.0,
+            false,
+        ),
+        (
+            "20mm cube far all 12 r=8",
+            [100000.0, -200000.0, 50000.0],
+            [20.0, 20.0, 20.0],
+            8.0,
+            true,
+        ),
+        (
+            "20mm cube far all 12 r=2",
+            [100000.0, -200000.0, 50000.0],
+            [20.0, 20.0, 20.0],
+            2.0,
+            true,
+        ),
+        (
+            "0.2mm cube far all 12 r=0.08",
+            [10000.0, -20000.0, 5000.0],
+            [0.2, 0.2, 0.2],
+            0.08,
+            true,
+        ),
+        (
+            "60x40x25m block all 12 r=2",
+            [0.0, 0.0, 0.0],
+            [60000.0, 40000.0, 25000.0],
+            2.0,
+            true,
+        ),
+        (
+            "30x20x12.5m block all 12 r=2",
+            [0.0, 0.0, 0.0],
+            [30000.0, 20000.0, 12500.0],
+            2.0,
+            true,
+        ),
+        (
+            "15x10x6.25m block all 12 r=2",
+            [0.0, 0.0, 0.0],
+            [15000.0, 10000.0, 6250.0],
+            2.0,
+            true,
+        ),
+    ];
+
+    for (label, origin, size, r, all_twelve) in cases {
+        let b = make_box(origin, size).unwrap();
+        let (rec, _) = b.to_record().unwrap();
+        let (b, _) = Body::from_record(&rec, true).unwrap();
+        let picks = if all_twelve {
+            all_edge_picks(origin, size)
+        } else {
+            vec![
+                [origin[0] + 0.5 * size[0], origin[1], origin[2]],
+                [origin[0], origin[1] + 0.5 * size[1], origin[2]],
+                [origin[0], origin[1], origin[2] + 0.5 * size[2]],
+            ]
+        };
+        let edges: Vec<_> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+        let radii = vec![r; edges.len()];
+        blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: blend failed: {e:?}"));
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{label}: check failed: {check}");
+        assert!(b.is_manifold_solid().unwrap(), "{label}: not manifold");
+        let vol = b.volume(1e-9).unwrap();
+        let want = corner_vol(size[0], size[1], size[2], r, all_twelve);
+        assert!(
+            (vol - want).abs() <= 1e-8 * want.abs(),
+            "{label}: volume {vol:.12} != expected {want:.12}"
         );
     }
 }

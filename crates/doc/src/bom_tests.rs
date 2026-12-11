@@ -1317,3 +1317,24 @@ fn parallel_bom_mass_matches_sequential_body_volumes_bit_for_bit() {
     assert_eq!(mass_bits(par_comp.0), mass_bits(seq_comp.0));
     assert_eq!(par_comp.1, seq_comp.1);
 }
+
+/// A body weighed while its watcher asked to stop (a bill of materials listed in a job that was
+/// cancelled) gets no volume, and keeps none: the next list, not stopped, weighs it, as a body
+/// shares its measure with every copy of the model.
+#[test]
+fn a_volume_a_cancel_stopped_is_measured_again() {
+    let mut doc = Document::default();
+    let (part, _) = add(&mut doc, "Part", 0);
+    boxed(&mut doc, part, false);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let state = model.state();
+    let progress = std::sync::Arc::new(crate::progress::Progress::default());
+    progress.cancel();
+    let stopped = crate::progress::watch(progress, || state.bodies.iter().map(ModelBody::volume).collect::<Vec<_>>());
+    assert_eq!(stopped, vec![None]);
+    let mut tree = Tree::new(&doc, &state);
+    let bom = list(&mut tree, &Request { mass: true, ..Request::default() }).unwrap();
+    assert!(matches!(bom.total.mass, Mass::Grams(g) if g > 0.0), "{:?}", bom.total.mass);
+    assert!(state.bodies.iter().all(|b| b.volume().is_some_and(|v| (v - 1000.0).abs() < 1e-6)));
+}
