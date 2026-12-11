@@ -311,8 +311,8 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         return unkept;
     };
     // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
-    // is kept, as when its tab is closed (#15111). A restart the app forces keeps it.
-    let quit = app.quit_requested;
+    // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
+    let quit = app.docs.quit_chosen;
     let looked_at = |session: &Session| quit && session.unchanged_import();
     for slot in app.docs.background_mut() {
         if looked_at(&slot.session) {
@@ -1204,11 +1204,13 @@ mod tests {
         let mut maker = solidcraft_engine_app::session();
         maker.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         maker.execute("file.export", &json!({"path": step.to_string_lossy()})).unwrap();
-        for quit in [false, true] {
-            let (mut app, dir) = app(if quit { "import-quit" } else { "import-shutdown" }, Duration::ZERO);
+        for (tag, quit, forced) in [("import-shutdown", false, false), ("import-forced", false, true), ("import-quit", true, false)] {
+            let (mut app, dir) = app(tag, Duration::ZERO);
             app.run("doc.open", json!({"path": step.to_string_lossy()})).unwrap();
             tick_and_wait(&mut app);
             assert_eq!(entries(&dir).len(), 1, "a crash now brings the import back");
+            // As a system shutdown or a lost GPU closes the app: nobody was asked.
+            app.quit_requested = forced;
             if quit {
                 documents::request_quit(&mut app);
                 assert!(app.quit_requested, "nothing to ask about");

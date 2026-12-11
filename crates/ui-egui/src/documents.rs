@@ -316,6 +316,9 @@ pub struct Documents {
     pub reverting: bool,
     /// Quitting: the tabs answered so far with Don't Save (`None`: not quitting).
     pub quitting: Option<Vec<usize>>,
+    /// The person (or `app.quit`) chose to quit. A close the host forces (a system shutdown, a
+    /// lost GPU) sets only `SolveApp::quit_requested`.
+    pub(crate) quit_chosen: bool,
     /// The "save changes?" button the arrow keys have picked; Enter gives it.
     pub choice: Answer,
     /// A grouped prompt and its save queue; row actions update the remaining tab indices.
@@ -3745,6 +3748,7 @@ fn quit_step(app: &mut SolveApp) {
                 app.session.mark_saved();
             }
             app.docs.quitting = None;
+            app.docs.quit_chosen = true;
             app.quit_requested = true;
             for i in 0..app.docs.count() {
                 remember_views(app, i);
