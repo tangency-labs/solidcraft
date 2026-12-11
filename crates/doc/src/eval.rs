@@ -239,17 +239,21 @@ fn name_grazing_cut_face<'a>(error: kernel::KernelError, _inputs: impl IntoItera
     error
 }
 
-/// A Delete Face refusal with the faces the pick took on its own (`took`, the rest of a picked
-/// face's surface) named: nobody picked them, so without their names a plane beside the pick
-/// seems to be left out of the heal when it was deleted with it.
+/// A Delete Face refusal or failure with the faces the pick took on its own (`took`, the rest of a
+/// picked face's surface) named: nobody picked them, so without their names a plane beside the pick
+/// seems to be left out of the heal when it was deleted with it. Errors that are neither (a body
+/// too large, say) stay as they are.
 fn name_faces_taken_along(error: kernel::KernelError, took: &[usize]) -> kernel::KernelError {
-    let kernel::KernelError::Invalid(why) = error else { return error };
     let list = took.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
-    kernel::KernelError::Invalid(match took {
-        [] => why,
-        [_] => format!("{why} (the pick also takes face {list}, which joins it on the same surface)"),
-        _ => format!("{why} (the pick also takes faces {list}, which join it on the same surface)"),
-    })
+    let note = match took {
+        [] => return error,
+        [_] => format!(" (the pick also takes face {list}, which joins it on the same surface)"),
+        _ => format!(" (the pick also takes faces {list}, which join it on the same surface)"),
+    };
+    match error {
+        kernel::KernelError::Invalid(why) => kernel::KernelError::Invalid(why + &note),
+        e => e.failed_and(&note),
+    }
 }
 
 #[cfg(all(test, feature = "solidcore"))]
