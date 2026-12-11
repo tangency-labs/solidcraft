@@ -12197,8 +12197,13 @@ fn world_sel(
 /// face there, such as a second placement or a root body at the component's origin, and the
 /// nearest of them could be that other body (#15903).
 fn body_face_sels(s: &Session, body: Option<&str>, faces: &[solidcraft_engine::doc::FacePick]) -> Vec<Sel> {
+    faces.iter().filter_map(|p| saved_face_sel(s, body, p.0)).collect()
+}
+
+/// One of [`body_face_sels`]' picks: the face at `p` on the body the feature names.
+pub(crate) fn saved_face_sel(s: &Session, body: Option<&str>, p: Vec3) -> Option<Sel> {
     let only = body.filter(|name| crate::open_meshing::session_world(s).body(name).is_some());
-    faces.iter().filter_map(|p| face_sel_on(s, only, p.0)).collect()
+    face_sel_on(s, only, p)
 }
 
 fn emboss_face_sel(s: &Session, component: u64, face: &solidcraft_engine::doc::EmbossFace, persistent: &str) -> Option<Sel> {

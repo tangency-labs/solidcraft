@@ -2426,6 +2426,34 @@ fn fillet_editor_keeps_a_setback_on_a_moved_part() {
     assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
 }
 
+/// A surface lies on a solid's face: Edit Feature of a feature on the surface keeps it there, not
+/// on the solid under the same point.
+#[test]
+fn surface_editor_keeps_the_surface_where_it_lies_on_a_solid() {
+    for (command, params) in [
+        ("surface.reverse_normal", json!({"faces": [[20, 15, 20]]})),
+        ("surface.offset", json!({"faces": [[20, 15, 20]], "distance": 1})),
+        ("surface.untrim", json!({"holes": [], "outer": true})),
+        ("solid.split_face", json!({"faces": [[20, 15, 20]], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}})),
+    ] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 0})).unwrap();
+        let copy = h.app.session.model.state().bodies.last().unwrap().name.clone();
+        let mut params = params;
+        if command == "surface.untrim" {
+            params["face"] = json!({"body": copy, "point": [20, 15, 20]});
+        } else {
+            params["body"] = json!(copy);
+        }
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        h.app.edit_feature(id);
+        let sent = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1["params"].clone();
+        let body = sent.get("body").or_else(|| sent.pointer("/face/body")).and_then(Value::as_str);
+        assert_eq!(body, Some(copy.as_str()), "{command}: {sent}");
+    }
+}
+
 #[test]
 fn face_editor_refills_named_faces_after_sketch_resize() {
     for (command, params) in
