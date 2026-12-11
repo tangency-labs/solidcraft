@@ -10,6 +10,10 @@ use crate::{KernelError, Result};
 
 /// The most turns a helical sweep takes: the kernel's, as many as its spans hold.
 pub const MAX_HELIX_TURNS: f64 = solidcore_ops::sweep::SCREW_MAX_TURNS;
+/// The fewest turns a helical sweep takes: the screw sweep's lower bound.
+pub const MIN_HELIX_TURNS: f64 = 1e-3;
+/// The size a helical sweep's pitch must exceed: the screw sweep's lower bound.
+pub const MIN_HELIX_PITCH: f64 = 1e-6;
 
 /// Rotate `v` about the unit axis `k` by `ang` (Rodrigues).
 fn rot(v: Vec3, k: Vec3, ang: f64) -> Vec3 {
@@ -106,6 +110,15 @@ fn helix_profile(region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, tu
     let k = axis.normalized().ok_or_else(|| KernelError::Invalid("helix axis".into()))?;
     if !(pitch.is_finite() && turns.is_finite() && turns > 0.0 && turns <= MAX_HELIX_TURNS && pitch.abs() < 1e7 && axis_origin.is_finite()) {
         return Err(KernelError::Invalid(format!("helix: turns must be in (0, {MAX_HELIX_TURNS}] and the pitch finite")));
+    }
+    // The screw sweep's own bounds: past them it refuses only as an invalid argument.
+    if turns < MIN_HELIX_TURNS {
+        return Err(KernelError::Invalid(format!("a coil makes at least {MIN_HELIX_TURNS} turns (it was given {turns})")));
+    }
+    if pitch.abs() <= MIN_HELIX_PITCH {
+        return Err(KernelError::Invalid(format!(
+            "a coil's pitch must be more than {MIN_HELIX_PITCH} mm (it was given {pitch} mm): at a pitch of zero every turn lies on the first"
+        )));
     }
     if region.area().abs() < 1e-9 {
         return Err(KernelError::Invalid("profile has no area".into()));

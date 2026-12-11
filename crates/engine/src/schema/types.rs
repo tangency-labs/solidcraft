@@ -262,8 +262,8 @@ target_point!(
     "must be a point [x, y, z] on the face, vertex or point to extrude to"
 );
 
-/// Extrude's `to`, `from` and `to2`: a [`Point3`], or a construction plane or point the extent
-/// follows (#8527), as `object_param` reads them. Kept as given, for the handler.
+/// Extrude's `to`, `from` and `to2` and Revolve's `to`: a [`Point3`], or a construction plane or
+/// point the feature follows (#8527), as `object_param` reads them. Kept as given, for the handler.
 /// The schema says what a plane and a construction point do: by default, for an extrude's `to`.
 macro_rules! object_target {
     ($(#[$doc:meta])* $name:ident, $message:literal) => {
@@ -337,10 +337,12 @@ object_target!(
     "A construction point by name: the second side ends on the plane through it, parallel to the sketch, and follows it when it moves."
 );
 
-target_point!(
-    /// Revolve's `to`: a [`Point3`], with the handler's message.
+object_target!(
+    /// Revolve's `to`: a point, a plane or a construction point, with the handler's message.
     RevolveToPoint,
-    "must be a point [x, y, z] to turn to"
+    "must be a point [x, y, z] to turn to, a plane ({plane: XY|name}) or a construction point ({construct_point: name})",
+    "A plane through the revolve's axis, followed when it moves: XY, XZ, YZ or a construction plane's name. The revolve stops at the first half of the plane it meets, turning its own way; a plane that does not hold the axis is refused.",
+    "A construction point by name: the revolve turns to it, and follows it when it moves."
 );
 
 target_point!(
@@ -505,7 +507,7 @@ impl JsonSchema for CameraParam {
                 "distance": {"description": "From the target to the eye, in mm.", "type": "number", "exclusiveMinimum": 0},
                 "fov": {"description": "Vertical field of view; 0 is orthographic. Default: 0.", "type": "number", "minimum": 0, "exclusiveMaximum": std::f64::consts::PI, "default": 0.0},
                 "up": {"description": "The world's up axis. Default: z.", "enum": ["z", "y"], "default": "z"},
-                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two world axes at right angles. Omitted or null: the up axis. A frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
+                "frame": {"description": "The design's own frame the angles are in (#6455): {front, top}, two principal world axes at right angles, or null for none (the up axis). Every camera the view commands and `ui.camera` give back has it, null for none. Given to a command that takes this camera: omitted or null is the up axis, and a frame that is not two principal axes at right angles reads as none.", "type": ["object", "null"]}
             },
             "required": ["target", "yaw", "pitch", "distance"]
         })
@@ -971,6 +973,14 @@ keyword_param!(
     &["rolling", "g2"],
     "rolling or g2",
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
+);
+keyword_param!(
+    /// `solid.fillet`'s `overflow`.
+    FilletOverflowParam,
+    "overflow",
+    &["keep_edges", "roll_past"],
+    "keep_edges or roll_past",
+    "What a round bigger than a face beside its edge does at that face's far edge: keep_edges (the default for a new fillet) ends the round on that edge, so the edge and the face beyond it stay where they are; roll_past rolls the round past the edge on the face continued and swallows it, as fillets were built before the option (and as a fillet in a design saved without it rebuilds). Applies to a lone constant round; other fillets roll past. Matching ignores case."
 );
 keyword_param!(
     /// `solid.fillet`'s `turn`.

@@ -194,7 +194,7 @@ pub(crate) fn rebuild_degenerate_trims_on_valid_edges(
 
 /// Finds an interior parameter on `curve` over `ivl` closest to `point`, returning `None` when
 /// the closest point lies at or too close to either interval endpoint.
-fn closest_interior_param(
+pub(super) fn closest_interior_param(
     k: &Kernel,
     curve: &Curve,
     ivl: &Extent1d,
@@ -355,9 +355,72 @@ fn params_for_vertices(
     }
 }
 
+/// One way to read consecutive edges meeting at `v_tip` on `face` as a partially coincident
+/// hairpin: `e_short` runs from `v_tip` to `v_mid`, which lies in the interior of `e_long`
+/// (from `v_tip` to `v_far`). Each edge's single other face is `other_short` / `other_long`.
+#[derive(Clone, Copy)]
+pub(super) struct SplitHairpinSides {
+    pub(super) e_long: EdgeId,
+    pub(super) e_short: EdgeId,
+    pub(super) other_long: FaceId,
+    pub(super) other_short: FaceId,
+    pub(super) v_tip: VertexId,
+    pub(super) v_far: VertexId,
+    pub(super) v_mid: VertexId,
+}
+
+/// The two readings ([`SplitHairpinSides`]) of the consecutive edge uses `(eu_a, eu_b)` of
+/// `loop_id` on `face` as a split hairpin (either edge as the long one): empty unless `eu_a` ends
+/// where `eu_b` starts, at a vertex neither returns to, and both edges are manifold solid edges
+/// with distinct other faces ([`verify_hairpin_manifold`]).
+pub(super) fn split_hairpin_sides(
+    b: &Brep,
+    face: FaceId,
+    loop_id: LoopId,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+) -> Result<Vec<SplitHairpinSides>> {
+    let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
+        return Ok(Vec::new());
+    };
+    let (Some((v_a, v_tip_a)), Some((v_tip_b, v_b))) =
+        (edgeuse_endpoints(b, eu_a)?, edgeuse_endpoints(b, eu_b)?)
+    else {
+        return Ok(Vec::new());
+    };
+    if v_tip_a != v_tip_b || v_a == v_tip_a || v_b == v_tip_a {
+        return Ok(Vec::new());
+    }
+    let Some((other_a, other_b)) = verify_hairpin_manifold(b, face, loop_id, eu_a, eu_b, e_a, e_b)?
+    else {
+        return Ok(Vec::new());
+    };
+    let v_tip = v_tip_a;
+    Ok(vec![
+        SplitHairpinSides {
+            e_long: e_a,
+            e_short: e_b,
+            other_long: other_a,
+            other_short: other_b,
+            v_tip,
+            v_far: v_a,
+            v_mid: v_b,
+        },
+        SplitHairpinSides {
+            e_long: e_b,
+            e_short: e_a,
+            other_long: other_b,
+            other_short: other_a,
+            v_tip,
+            v_far: v_b,
+            v_mid: v_a,
+        },
+    ])
+}
+
 /// Certified plan for splitting `e_long` at `t_split`, snapping the split vertex to `v_mid`,
 /// and folding `(e_near, e_short)` out of `face`.
-struct SplitHairpinPlan {
+pub(super) struct SplitHairpinPlan {
     e_long: EdgeId,
     e_short: EdgeId,
     other_long: FaceId,
@@ -375,19 +438,24 @@ struct SplitHairpinPlan {
 
 /// Certifies a split-and-fold plan where `v_mid` (the non-shared end of `e_short`) lies in the
 /// interior of `e_long` within tolerance, and the near piece of `e_long` matches `e_short`.
-#[allow(clippy::too_many_arguments)]
-fn certify_split_hairpin(
+/// The one split-hairpin construction of the heal: [`heal_coincident_hairpins`] runs it as it
+/// finds the hairpin, and [`super::partial_coincidence`] runs it after moving `v_mid` onto the
+/// midpoint of its gap to `e_long`, or with a two-edge face collapse after the fold.
+pub(super) fn certify_split_hairpin(
     k: &Kernel,
     b: &Brep,
     face: FaceId,
-    e_long: EdgeId,
-    e_short: EdgeId,
-    other_long: FaceId,
-    other_short: FaceId,
-    v_tip: VertexId,
-    v_far: VertexId,
-    v_mid: VertexId,
+    sides: &SplitHairpinSides,
 ) -> Result<Option<SplitHairpinPlan>> {
+    let SplitHairpinSides {
+        e_long,
+        e_short,
+        other_long,
+        other_short,
+        v_tip,
+        v_far,
+        v_mid,
+    } = *sides;
     if v_far == v_mid || v_far == v_tip || v_mid == v_tip {
         return Ok(None);
     }
@@ -632,7 +700,7 @@ fn hairpin_edgeuses_on_face(
 }
 
 /// Applies a certified [`SplitHairpinPlan`].
-fn apply_split_hairpin(
+pub(super) fn apply_split_hairpin(
     k: &mut Kernel,
     b: &mut Brep,
     env: &mut NotifyEnv<'_>,
@@ -797,22 +865,15 @@ fn fold_face_hairpin_once(
             }
 
             // Asymmetric partially coincident hairpin: split `e_a` at `v_b`, or `e_b` at `v_a`.
-            for (e_long, e_short, other_long, other_short, v_far, v_mid) in [
-                (e_a, e_b, other_a, other_b, v_a, v_b),
-                (e_b, e_a, other_b, other_a, v_b, v_a),
-            ] {
-                if let Some(plan) = certify_split_hairpin(
-                    k,
-                    b,
-                    face,
+            for sides in split_hairpin_sides(b, face, loop_id, eu_a, eu_b)? {
+                let SplitHairpinSides {
                     e_long,
                     e_short,
-                    other_long,
-                    other_short,
-                    v_tip,
                     v_far,
                     v_mid,
-                )? {
+                    ..
+                } = sides;
+                if let Some(plan) = certify_split_hairpin(k, b, face, &sides)? {
                     let check_faces =
                         affected_faces(b, &[e_long, e_short], &[v_tip, v_far, v_mid])?;
                     let scope = EditCheckScope {
