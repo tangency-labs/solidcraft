@@ -4509,7 +4509,8 @@ mod tests {
             })
             .collect();
         // Not knowing the body before the window, the round does not come off.
-        let round_only: Vec<Option<crate::Body>> = before.iter().map(|b| b.as_ref().filter(|b| b.face_count() == windowed.face_count()).cloned()).collect();
+        let round_only: Vec<Option<crate::Body>> =
+            before.iter().map(|b| b.as_ref().filter(|b| b.face_count() == windowed.face_count()).cloned()).collect();
         assert!(crate::knowing_earlier_bodies(round_only, || delete_faces(&input, &[upright])).is_err());
         let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
         assert!(crate::validation::failing_check(&healed).unwrap().is_none());

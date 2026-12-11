@@ -145,9 +145,8 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
     };
     // 2. The selection off.
     let first: Vec<&History> = steps.iter().collect();
-    let picked: Vec<usize> = (0..unrounded.face_count())
-        .filter(|&g| traced_body_face(&first, g).is_some_and(|origins| origins.iter().any(|o| del.contains(o))))
-        .collect();
+    let picked: Vec<usize> =
+        (0..unrounded.face_count()).filter(|&g| traced_body_face(&first, g).is_some_and(|origins| origins.iter().any(|o| del.contains(o)))).collect();
     if picked.len() != del.len() {
         return Ok(None);
     }
@@ -284,12 +283,19 @@ pub(super) fn heal_through_later_round(body: &Body, rec: &Brep, del: &BTreeSet<u
 /// from the timeline, is not the selection's), its change there undone ([`undo_near`]), the
 /// selection off, and the change done again, the same pieces cut away or put back. The first
 /// that goes: the body and each step's history over the one before it; `None` where none does.
-fn past_later_neighbour(body: &Body, del: &BTreeSet<usize>, current: &Body, steps: &[History], picked: &[usize]) -> Result<Option<(Body, Vec<History>)>> {
+fn past_later_neighbour(
+    body: &Body,
+    del: &BTreeSet<usize>,
+    current: &Body,
+    steps: &[History],
+    picked: &[usize],
+) -> Result<Option<(Body, Vec<History>)>> {
     let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
     let refs: Vec<&History> = steps.iter().collect();
     let crec = current.record();
     let origin = |g: usize| traced_body_face(&refs, g).filter(|o| o.len() == 1).and_then(|o| o.into_iter().next());
-    let before = |f: usize| EARLIER.with(|e| e.borrow().as_ref().filter(|e| e.faces == body.face_count()).and_then(|e| e.before.get(f).cloned().flatten()));
+    let before =
+        |f: usize| EARLIER.with(|e| e.borrow().as_ref().filter(|e| e.faces == body.face_count()).and_then(|e| e.before.get(f).cloned().flatten()));
     let same = |a: &Body, b: &Body| std::ptr::eq(a.record(), b.record()) || a.record() == b.record();
     let own: Vec<Body> = del.iter().filter_map(|&d| before(d)).collect();
     let mut tried: Vec<Body> = Vec::new();
@@ -306,9 +312,8 @@ fn past_later_neighbour(body: &Body, del: &BTreeSet<usize>, current: &Body, step
                 .collect();
             let Some(u) = undo_near(current, &made, 10.0 * tol, &earlier, false)? else { continue };
             let urefs: Vec<&History> = u.steps.iter().collect();
-            let again: Vec<usize> = (0..u.body.face_count())
-                .filter(|&g| traced_body_face(&urefs, g).is_some_and(|o| o.iter().any(|f| picked.contains(f))))
-                .collect();
+            let again: Vec<usize> =
+                (0..u.body.face_count()).filter(|&g| traced_body_face(&urefs, g).is_some_and(|o| o.iter().any(|f| picked.contains(f)))).collect();
             if again.len() != picked.len() {
                 continue;
             }
@@ -402,7 +407,9 @@ fn undo_near(body: &Body, made: &BTreeSet<usize>, margin: f64, earlier: &Body, a
     let mut steps = Vec::new();
     let mut redo = Vec::new();
     // what the feature added, then what it removed
-    for (from, less, op, again) in [(body, earlier, crate::BoolOp::Cut, crate::BoolOp::Union), (earlier, body, crate::BoolOp::Union, crate::BoolOp::Cut)] {
+    for (from, less, op, again) in
+        [(body, earlier, crate::BoolOp::Cut, crate::BoolOp::Union), (earlier, body, crate::BoolOp::Union, crate::BoolOp::Cut)]
+    {
         let Some(diff) = boolean(from, less, crate::BoolOp::Cut)? else { return Ok(None) };
         let Some(diff) = diff else { continue };
         let Some(part) = boolean(&diff, &near, crate::BoolOp::Intersect)? else { return Ok(None) };
@@ -535,10 +542,14 @@ fn traced_body_face(steps: &[&History], face: usize) -> Option<BTreeSet<usize>> 
         let mut before = BTreeSet::new();
         for f in faces {
             let p = h.faces.get(f)?;
-            let mine: Vec<usize> = p.origins.iter().filter_map(|o| match *o {
-                FaceOrigin::Face { operand: 0, face } => Some(face),
-                _ => None,
-            }).collect();
+            let mine: Vec<usize> = p
+                .origins
+                .iter()
+                .filter_map(|o| match *o {
+                    FaceOrigin::Face { operand: 0, face } => Some(face),
+                    _ => None,
+                })
+                .collect();
             if mine.is_empty() {
                 return None;
             }
