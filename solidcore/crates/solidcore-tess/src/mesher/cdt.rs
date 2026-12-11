@@ -1509,6 +1509,49 @@ fn region(
     parity.into_iter().map(|p| p.unwrap_or(false)).collect()
 }
 
+/// Chords that neither cross a trim constraint nor pass through the region it bounds.
+pub(crate) fn exterior_chords(
+    boundary: &[[f64; 2]],
+    loops: &[std::ops::Range<usize>],
+    chords: &[[[f64; 2]; 2]],
+) -> Option<Vec<bool>> {
+    let Bounded { cdt, slits, .. } = bounded(boundary, loops, [1.0; 2], false, false)?;
+    let inside = region(&cdt, &slits);
+    let exterior = |[a, b]: [[f64; 2]; 2]| {
+        if !a.iter().chain(&b).all(|x| x.is_finite()) || a == b {
+            return false;
+        }
+        let mid = Point2::new(0.5 * a[0] + 0.5 * b[0], 0.5 * a[1] + 0.5 * b[1]);
+        let a = to(&a, [1.0; 2]);
+        let b = to(&b, [1.0; 2]);
+        let hit = LineIntersectionIterator::new(&cdt, a, b).any(|event| match event {
+            Intersection::EdgeIntersection(edge) | Intersection::EdgeOverlap(edge) => {
+                edge.is_constraint_edge()
+            }
+            Intersection::VertexIntersection(v) => {
+                v.position() != a
+                    && v.position() != b
+                    && v.out_edges().any(|e| e.is_constraint_edge())
+            }
+        });
+        !hit && match cdt.locate(mid) {
+            PositionInTriangulation::OutsideOfConvexHull(_) => true,
+            PositionInTriangulation::OnFace(f) => inside.get(f.index()) == Some(&false),
+            PositionInTriangulation::OnEdge(e) => {
+                let edge = cdt.directed_edge(e);
+                !edge.is_constraint_edge()
+                    && [edge, edge.rev()]
+                        .iter()
+                        .all(|side| inside.get(side.face().fix().index()) != Some(&true))
+            }
+            PositionInTriangulation::OnVertex(_) | PositionInTriangulation::NoTriangulation => {
+                false
+            }
+        }
+    };
+    Some(chords.iter().copied().map(exterior).collect())
+}
+
 /// Seeds for a face: an equilateral (hexagonal) lattice over the parameter box `bbox` with
 /// side `step` in each parameter (rows `step[1]·√3/2` apart, every other row shifted half a
 /// step), keeping the points inside the region bounded by the loops (even–odd, so holes are
