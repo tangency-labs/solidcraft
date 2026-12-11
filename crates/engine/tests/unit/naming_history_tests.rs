@@ -2531,3 +2531,52 @@ fn saved_fillet_on_numbered_half_cylinder_rim_requires_reselect_on_reopen() {
     // Refusing the missing half-rim leaves the cylinder: pi r² h = 2000 pi mm³.
     assert!((volume_of(&cold, "Body1") - 2000.0 * std::f64::consts::PI).abs() < 1e-7);
 }
+
+#[test]
+fn numbered_round_wall_pattern_axis_reopens_on_the_same_rim() {
+    let mut s = crate::session_new(solidcraft_doc::Document::default());
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Cylinder"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 2, "operation": "join", "name": "Boss"}));
+    run(&mut s, "solid.pattern.circular", json!({"features": ["Boss"], "axis": {"edge": [10, 0, 5]}, "count": 4, "name": "Ring"}));
+    let check = |s: &Session| {
+        assert_eq!(error(s, "Ring"), None);
+        assert_eq!(reselect(s, "Ring"), None);
+        // Cylinder pi*10²*5 plus four bosses pi*1²*2 = 508*pi mm³.
+        assert!(has_volume(s, "Body1", 508.0 * std::f64::consts::PI), "{:?}", volumes(s));
+        for at in [[5.0, 0.0, 6.0], [0.0, 5.0, 6.0], [-5.0, 0.0, 6.0], [0.0, -5.0, 6.0]] {
+            assert!(solid_at(s, at), "missing boss at {at:?}");
+        }
+        assert!(!solid_at(s, [0.0, 0.0, 6.0]));
+    };
+    check(&s);
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let ring = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ring").unwrap();
+    let axis = &mut ring["pattern"]["axis_ref"];
+    let canonical = axis["name"].as_str().unwrap().to_string();
+    assert!(canonical.contains(":side:c1") && canonical.contains(":top"), "{canonical}");
+    let old = canonical.replace(":side:c1", ":side:c1#2");
+    axis["name"] = json!(old);
+    let reopen = |saved: &Value| {
+        let mut cold = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+        cold.model.no_cache = true;
+        cold.refresh();
+        cold
+    };
+    let cold = reopen(&saved);
+    check(&cold);
+    let state = cold.model.state();
+    let body = state.body("Body1").unwrap();
+    assert!(solidcraft_doc::naming::locate_edge(body, &canonical, Vec3::new(10.0, 0.0, 5.0)).is_ok());
+    assert!(solidcraft_doc::naming::locate_edge(body, &old, Vec3::new(10.0, 0.0, 5.0)).is_err());
+    // Same saved name, but a pick halfway down the wall cannot recover the rim axis.
+    let ring = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Ring").unwrap();
+    ring["pattern"]["axis_ref"]["at"] = json!([10, 0, 2.5]);
+    let refused = reopen(&saved);
+    assert_eq!(reselect(&refused, "Ring").as_deref(), Some(old.as_str()));
+}
