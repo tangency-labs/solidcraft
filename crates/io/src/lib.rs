@@ -496,7 +496,16 @@ fn generic_name(n: &str) -> bool {
 pub fn translator_name(n: &str) -> bool {
     let n = n.trim();
     let lower = n.to_ascii_lowercase();
-    lower.contains("step translator") || lower.contains("step processor") || n.starts_with("=>[")
+    // The words are a translator's label only as words of their own followed by its version
+    // number or nothing: a "Two-step processor housing" is a part.
+    let label = |words: &str| {
+        lower.match_indices(words).any(|(i, _)| {
+            let before = lower.get(..i).unwrap_or_default();
+            let after = lower.get(i + words.len()..).unwrap_or_default().trim_start();
+            (before.is_empty() || before.ends_with(' ')) && after.chars().next().is_none_or(|c| c.is_ascii_digit())
+        })
+    };
+    label("step translator") || label("step processor") || n.starts_with("=>[")
 }
 
 /// The name an imported body gets under the `names` choice; the solid's name when the chosen
@@ -2807,6 +2816,16 @@ mod tests {
         }
         for n in ["Terminal", "R63ARK FPV", "SM08B-GHS-TB", "Mid_Body", "0603 capacitor"] {
             assert!(!placeholder_name(n), "{n:?}");
+        }
+    }
+
+    #[test]
+    fn translator_names_are_labels_not_any_name_with_those_words() {
+        for n in ["Open CASCADE STEP translator 7.8 1", "open cascade step translator 6.8 1.1", "Open CASCADE STEP translator", "=>[0:1:1:2]"] {
+            assert!(translator_name(n), "{n:?}");
+        }
+        for n in ["Two-step processor housing", "Two step processor housing", "3-step translator bracket", "Footstep translator 2"] {
+            assert!(!translator_name(n), "{n:?}");
         }
     }
 
