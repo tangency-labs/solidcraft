@@ -5256,6 +5256,20 @@ fn partially_coincident_multi_edge_wedge_heals_without_short_edges() {
     assert!(report.refused.is_empty(), "{report:?}");
 }
 
+/// At this offset the split with the wedge's interior vertex left in place is refused, and the
+/// heal folds the wedge by first moving that vertex onto the midpoint of its gap to the long
+/// edge (the snap `partial_coincidence` adds before the certified split of `coincident_edges`).
+#[test]
+fn partially_coincident_wedge_heals_after_moving_its_vertex_to_the_gap_midpoint() {
+    let rec = partial_wedge_box(3.0e-4, TOLS);
+    let (body, _) = Body::from_record(&rec, true).unwrap();
+    let before = failed(&body);
+    assert!(before.contains(&34) && !before.contains(&7), "{before:?}");
+    let report = heals(&rec, [6, 14, 10]);
+    assert!(report.collapsed_faces >= 1, "{report:?}");
+    assert!(report.refused.is_empty(), "{report:?}");
+}
+
 #[test]
 fn two_edge_curved_sliver_lens_heals_to_valid_solid_without_tolerance_growth() {
     let rec = two_edge_bowed_lens_box(1.5e-4, TOLS);

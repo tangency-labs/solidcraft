@@ -31,7 +31,6 @@ use crate::query::curve_surface_gap::{
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1;
 use crate::topology::brep::p3::delete_face_preserving_edges_in_edit;
-use crate::topology::brep::p9::{self, CurveIdentity};
 use crate::topology::brep::validation::{validate_pointers, PointerCheck};
 use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
@@ -45,6 +44,7 @@ use crate::topology::{
     LoopuseId, LoopuseStart, NamingScheme, VertexId,
 };
 
+use super::coincident_edges;
 use super::tolerance_defects::{
     affected_faces, b_spline_of, curve_of, face_incident_edges, grow_plane_domain_for_trim,
     invalid, local_check, midpoint, plane_map, positive, rebind_affected_edges,
@@ -2037,126 +2037,6 @@ fn try_fold_equal_pair(
     fold_three_face_equal_pair(k, b, env, face, loop_id, eu_a, eu_b, allow_midline)
 }
 
-/// Finds the parameter `t_split` strictly interior to `long`'s interval minimizing squared
-/// distance to `p_target`, returning `None` if no strictly interior minimum exists.
-fn closest_interior_param(
-    k: &Kernel,
-    c_long: &Curve,
-    ivl: Extent1d,
-    p_target: Point3,
-) -> Result<Option<(f64, Point3)>> {
-    let (a, b) = (ivl.min(), ivl.max());
-    let span = b - a;
-    if !positive(span) {
-        return Ok(None);
-    }
-    let eps = 1e-6 * span;
-    if let CurveKind::Line(_) = c_long.kind() {
-        let pa = c_long.evaluate_point(k, a)?;
-        let pb = c_long.evaluate_point(k, b)?;
-        let d = pb - pa;
-        let len_sq = d.dot(d);
-        if !positive(len_sq) {
-            return Ok(None);
-        }
-        let u = (p_target - pa).dot(d) / len_sq;
-        if u <= 1e-6 || u >= 1.0 - 1e-6 {
-            return Ok(None);
-        }
-        let t = a + u * span;
-        let pt = c_long.evaluate_point(k, t)?;
-        return Ok(Some((t, pt)));
-    }
-
-    let samples = 64_usize;
-    let mut best_i = 0_usize;
-    let mut best_d2 = f64::INFINITY;
-    for i in 0..=samples {
-        let t = a + (i as f64 / samples as f64) * span;
-        let pt = c_long.evaluate_point(k, t)?;
-        let diff = pt - p_target;
-        let d2 = diff.dot(diff);
-        if d2 < best_d2 {
-            best_d2 = d2;
-            best_i = i;
-        }
-    }
-    if best_i == 0 || best_i == samples {
-        // Still allow golden-section inside [a + eps, b - eps] ONLY if interior beats endpoint.
-        let (mut lo, mut hi) = if best_i == 0 {
-            (a + eps, a + span / samples as f64)
-        } else {
-            (b - span / samples as f64, b - eps)
-        };
-        if !strictly_lt(lo, hi) {
-            return Ok(None);
-        }
-        let mut x1 = lo + GOLDEN_INV * (hi - lo);
-        let mut x2 = hi - GOLDEN_INV * (hi - lo);
-        let d2 = |t: f64| -> Result<f64> {
-            let diff = c_long.evaluate_point(k, t)? - p_target;
-            Ok(diff.dot(diff))
-        };
-        let (mut f1, mut f2) = (d2(x1)?, d2(x2)?);
-        for _ in 0..32 {
-            if f1 < f2 {
-                hi = x2;
-                x2 = x1;
-                f2 = f1;
-                x1 = lo + GOLDEN_INV * (hi - lo);
-                f1 = d2(x1)?;
-            } else {
-                lo = x1;
-                x1 = x2;
-                f1 = f2;
-                x2 = hi - GOLDEN_INV * (hi - lo);
-                f2 = d2(x2)?;
-            }
-        }
-        let t = 0.5 * (lo + hi);
-        let pt = c_long.evaluate_point(k, t)?;
-        let f_min = (pt - p_target).dot(pt - p_target);
-        if f_min >= best_d2 {
-            return Ok(None);
-        }
-        return Ok(Some((t, pt)));
-    }
-
-    let mut lo = (a + ((best_i - 1) as f64 / samples as f64) * span).max(a + eps);
-    let mut hi = (a + ((best_i + 1) as f64 / samples as f64) * span).min(b - eps);
-    if !strictly_lt(lo, hi) {
-        return Ok(None);
-    }
-    let mut x1 = lo + GOLDEN_INV * (hi - lo);
-    let mut x2 = hi - GOLDEN_INV * (hi - lo);
-    let d2 = |t: f64| -> Result<f64> {
-        let diff = c_long.evaluate_point(k, t)? - p_target;
-        Ok(diff.dot(diff))
-    };
-    let (mut f1, mut f2) = (d2(x1)?, d2(x2)?);
-    for _ in 0..36 {
-        if f1 < f2 {
-            hi = x2;
-            x2 = x1;
-            f2 = f1;
-            x1 = lo + GOLDEN_INV * (hi - lo);
-            f1 = d2(x1)?;
-        } else {
-            lo = x1;
-            x1 = x2;
-            f1 = f2;
-            x2 = hi - GOLDEN_INV * (hi - lo);
-            f2 = d2(x2)?;
-        }
-    }
-    let t = 0.5 * (lo + hi);
-    if t <= a + eps || t >= b - eps {
-        return Ok(None);
-    }
-    let pt = c_long.evaluate_point(k, t)?;
-    Ok(Some((t, pt)))
-}
-
 /// Checks if any edge in `b` directly connects distinct vertices `va` and `vb`.
 fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
     for e in vertex::edges(b, va, None)? {
@@ -2362,10 +2242,17 @@ fn try_vertex_close_merge_and_fold(
     Ok(None)
 }
 
-/// Attempts an asymmetric split-hairpin fold on consecutive edges `(eu_a, eu_b)` where one edge
-/// is shorter (`v_shared <-> v_mid`) and the other edge (`v_shared <-> v_far`) runs alongside it,
-/// optionally snapping `v_mid` to the midpoint with `c_long(t_split)` when keeping `v_mid` fixed
-/// exceeds half the edge tolerance.
+/// Attempts an asymmetric split-hairpin fold on consecutive edges `(eu_a, eu_b)`: one edge
+/// (`v_tip -> v_mid`) runs alongside part of the other (`v_tip -> v_far`), with `v_mid` near the
+/// other's interior. The split, merge and fold are [`coincident_edges`]'s certified
+/// construction ([`coincident_edges::certify_split_hairpin`]), which
+/// [`coincident_edges::heal_coincident_hairpins`] has already tried on this face as found. This
+/// pass adds what that one does not try, inside its own rollback (pointers, crossings, seams,
+/// tolerance growth, held-back notifications):
+/// - first moving `v_mid` onto the midpoint of its gap to the long edge (when that is within
+///   [`GAP_SHARE`] of `v_mid`'s tolerance), re-ending its edges, so the gap left is half;
+/// - a three-edge loop, whose fold leaves a two-edge face, collapsed in the same edit
+///   ([`plan_two_edge_face_collapse`]). Returns the fold's bound and the collapse's, if any.
 fn try_split_hairpin(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2375,52 +2262,25 @@ fn try_split_hairpin(
     eu_a: EdgeuseId,
     eu_b: EdgeuseId,
 ) -> Result<Option<(f64, Option<f64>)>> {
-    let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
-        return Ok(None);
-    };
-    if e_a == e_b {
-        return Ok(None);
-    }
-    let Some(v_shared) = eu_vertex(b, eu_b)? else {
-        return Ok(None);
-    };
-    let Some(v_other_a) = eu_vertex(b, eu_a)? else {
-        return Ok(None);
-    };
-    let Some(eu_next) = eu1::ccw_edgeuse(b, eu_b)? else {
-        return Ok(None);
-    };
-    let Some(v_other_b) = eu_vertex(b, eu_next)? else {
-        return Ok(None);
-    };
-    if v_other_a == v_other_b || v_other_a == v_shared || v_other_b == v_shared {
-        return Ok(None);
-    }
-
-    let pairs = [
-        (eu_a, e_a, v_other_a, eu_b, e_b, v_other_b),
-        (eu_b, e_b, v_other_b, eu_a, e_a, v_other_a),
-    ];
-
-    for (eu_short, e_short, v_mid, eu_long, e_long, v_far) in pairs {
-        let o_short = other_face_edge_uses(b, e_short, face)?;
-        let o_long = other_face_edge_uses(b, e_long, face)?;
-        if o_short.is_none() || o_long.is_none() {
-            continue;
-        }
+    for sides in coincident_edges::split_hairpin_sides(b, face, loop_id, eu_a, eu_b)? {
+        let coincident_edges::SplitHairpinSides {
+            e_long,
+            e_short,
+            v_tip,
+            v_far,
+            v_mid,
+            ..
+        } = sides;
         let p_mid = vertex::point(b, v_mid)?;
         let ivl_long = edge::interval(b, e_long)?;
         let c_long = curve_of(b, e_long)?.clone();
-        let Some((t_split, p_split)) = closest_interior_param(k, &c_long, ivl_long, p_mid)? else {
+        let Some(t_split) = coincident_edges::closest_interior_param(k, &c_long, &ivl_long, p_mid)?
+        else {
             continue;
         };
+        let p_split = c_long.evaluate_point(k, t_split)?;
         let long_tol = edge::tolerance(b, e_long)?;
-        let short_tol = edge::tolerance(b, e_short)?;
         let mid_tol = vertex::tolerance(b, v_mid)?;
-        let sep = bounds::points(p_mid, p_split)?;
-        if !within(sep, long_tol.max(short_tol).max(mid_tol)) {
-            continue;
-        }
 
         let mut watch = vec![face];
         for e_watch in [e_long, e_short] {
@@ -2430,7 +2290,7 @@ fn try_split_hairpin(
                 }
             }
         }
-        for f in affected_faces(b, &[], &[v_mid, v_shared, v_far])? {
+        for f in affected_faces(b, &[], &[v_mid, v_tip, v_far])? {
             if !watch.contains(&f) {
                 watch.push(f);
             }
@@ -2448,100 +2308,48 @@ fn try_split_hairpin(
                 }
             }
         }
-        let max_v_tol = vertex::tolerance(b, v_shared)?
+        let max_v_tol = vertex::tolerance(b, v_tip)?
             .max(mid_tol)
             .max(vertex::tolerance(b, v_far)?)
             .max(long_tol);
 
-        // Try fixing `v_mid` at `p_mid` first, then snapping `v_mid` to `midpoint(p_mid, p_split)`.
-        let p_mid_snap = midpoint(p_mid, p_split);
-        let snap_targets = [None, Some(p_mid_snap)];
-
-        for snap_opt in snap_targets {
-            if let Some(p_snap) = snap_opt {
-                if !within(bounds::points(p_mid, p_snap)?, GAP_SHARE * mid_tol) {
-                    continue;
-                }
+        // As found first (which the coincident pass tried only on loops of four or more edges),
+        // then with `v_mid` moved onto the midpoint of its gap to the long edge.
+        let p_snap = midpoint(p_mid, p_split);
+        let snap = p_snap != p_mid && within(bounds::points(p_mid, p_snap)?, GAP_SHARE * mid_tol);
+        let tried_as_found = loop_has_at_least_four_edges(b, loop_id)?;
+        for snap_to in [None, Some(p_snap)] {
+            if (snap_to.is_some() && !snap) || (snap_to.is_none() && tried_as_found) {
+                continue;
             }
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
             let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
-                let mut split_res = p9::make_vertex_split_edge_with_curve_identity(
-                    k,
-                    b,
-                    e_long,
-                    t_split,
-                    env,
-                    CurveIdentity::Actual(&p9::issue_curve_identity),
-                )?;
-                if !split_res.split {
-                    return Ok(false);
+                if let Some(p) = snap_to {
+                    if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
+                        return Ok(false);
+                    }
                 }
-                let Some([e1, e2]) = split_res.edges.take() else {
+                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+                else {
                     return Ok(false);
                 };
-                rebind_affected_edges(b, env, &[e1, e2])?;
-                let Some(v_split) = split_res.vertex else {
+                let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
+                else {
                     return Ok(false);
                 };
-                if v_split == v_mid || v_split == v_shared || v_split == v_far {
-                    return Ok(false);
-                }
-                if b.edge(e1)?.tolerance > long_tol || b.edge(e2)?.tolerance > long_tol {
-                    return Ok(false);
-                }
-                let is_near = |e: EdgeId| -> Result<bool> {
-                    let (s, t) = edge::start_end_vertices(b, e)?;
-                    Ok((s == Some(v_shared) && t == Some(v_split))
-                        || (s == Some(v_split) && t == Some(v_shared)))
-                };
-                let e_near = if is_near(e1)? {
-                    e1
-                } else if is_near(e2)? {
-                    e2
-                } else {
-                    return Ok(false);
-                };
-
-                let target_p = snap_opt.unwrap_or(p_mid);
-                if !certify_and_reend_vertex_group(
-                    k,
-                    b,
-                    env,
-                    v_mid,
-                    Some(v_split),
-                    target_p,
-                    &[e_short, e_near],
-                )? {
-                    return Ok(false);
-                }
-
-                let Some(lu_short) = eu1::loopuse(b, eu_short)? else {
-                    return Ok(false);
-                };
-                let eu_near = lu1::edgeuses(b, lu_short, None, None)?
-                    .into_iter()
-                    .find(|&eu| eu1::edge(b, eu).ok().flatten() == Some(e_near));
-                let Some(eu_near) = eu_near else {
-                    return Ok(false);
-                };
-                let (eu1, eu2) = if eu1::ccw_edgeuse(b, eu_short)? == Some(eu_near) {
-                    (eu_short, eu_near)
-                } else if eu1::ccw_edgeuse(b, eu_near)? == Some(eu_short) {
-                    (eu_near, eu_short)
-                } else {
-                    return Ok(false);
-                };
-                let Some(d) = try_fold_equal_pair(k, b, env, face, loop_id, eu1, eu2, true)? else {
-                    return Ok(false);
-                };
+                let live: Vec<FaceId> = watch
+                    .iter()
+                    .copied()
+                    .filter(|&f| b.face(f).is_ok())
+                    .collect();
+                rebind_affected_edges(b, env, &face_incident_edges(b, &live)?)?;
                 if let Some(cplan) = plan_two_edge_face_collapse(k, b, face)? {
                     collapsed_bound_out = Some(cplan.bound);
                     delete_face_preserving_edges_in_edit(k, b, env, face)?;
                     apply_three_face_stitch(k, b, env, cplan)?;
                 }
                 bound_out = d;
-                let _ = eu_long;
                 Ok(true)
             })?;
             if ok {
@@ -2549,8 +2357,14 @@ fn try_split_hairpin(
             }
         }
     }
-
     Ok(None)
+}
+
+/// Whether the first loop use of `loop_id` has at least four edge uses (where
+/// [`coincident_edges::heal_coincident_hairpins`] has already tried the split as found).
+fn loop_has_at_least_four_edges(b: &Brep, loop_id: LoopId) -> Result<bool> {
+    let (lu0, _) = lu1::loop_loopuses(b, loop_id)?;
+    Ok(lu1::edgeuses(b, lu0, None, None)?.len() >= 4)
 }
 
 /// Fast endpoint-sharing check for two edges before paying for a full B-rep rollback snapshot.
@@ -3853,12 +3667,11 @@ fn count_tightened(
 #[cfg(test)]
 mod tests {
     use super::{
-        bounded_curve_distance_within, closest_interior_param, cut_one_trim_pole_piece,
-        midline_curve, midline_curve_with_blend,
+        bounded_curve_distance_within, cut_one_trim_pole_piece, midline_curve,
+        midline_curve_with_blend,
     };
     use crate::curve::curve::Curve;
     use crate::curve::line::Line;
-    use crate::geom::extent1d::Extent1d;
     use crate::kernel::Kernel;
     use crate::math::{Point3, Vec3};
     use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -3931,26 +3744,6 @@ mod tests {
             too_far.is_none_or(|b| b > 2e-3),
             "expected refusal, got {too_far:?}"
         );
-    }
-
-    #[test]
-    fn closest_interior_param_finds_interior_projection_and_rejects_endpoints() {
-        let k = Kernel::default();
-        let c = cubic_through([
-            [0.0, 0.0, 0.0],
-            [3.0, 0.0, 0.0],
-            [7.0, 0.0, 0.0],
-            [10.0, 0.0, 0.0],
-        ]);
-        let ivl = Extent1d::from_min_max(0.0, 1.0);
-        let (t, p) = closest_interior_param(&k, &c, ivl, Point3::new(4.0, 1e-4, 0.0))
-            .expect("ok")
-            .expect("interior hit");
-        assert!(t > 0.3 && t < 0.5, "t={t}");
-        assert!((p.x - 4.0).abs() < 1e-3, "p={p:?}");
-
-        let end = closest_interior_param(&k, &c, ivl, Point3::new(0.0, 1e-4, 0.0)).expect("ok");
-        assert!(end.is_none(), "expected endpoint None, got {end:?}");
     }
 
     #[test]
