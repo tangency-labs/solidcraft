@@ -641,17 +641,21 @@ fn shapes(
                 if let Some(wall_samples) = &mut wall_samples {
                     wall_samples.push(match touch {
                         Some(touch) => {
-<<<<<<< HEAD
-                            let bend = solved.bends().into_iter().find(|b| b.span == touch.span && b.node == touch.node).map(|b| b.radius_mm);
-                            RouteWallSample::Contact { sample, at: world(touch.at), bend_mm: bend }
-=======
                             let empty = Vec::new();
                             let points = solved.spans.get(touch.span).map(|sp| &sp.points).unwrap_or(&empty);
                             match (points.get(touch.first), points.get(touch.last)) {
-                                (Some(from), Some(to)) => RouteWallSample::Contact { sample, from: world(*from), to: world(*to) },
+                                (Some(from), Some(to)) => {
+                                    let bend = solved
+                                        .bends()
+                                        .into_iter()
+                                        .filter(|b| b.span == touch.span && b.node >= touch.first && b.node <= touch.last)
+                                        .map(|b| b.radius_mm)
+                                        .fold(f64::INFINITY, f64::min);
+                                    let bend = (bend < f64::INFINITY).then_some(bend);
+                                    RouteWallSample::Contact { sample, from: world(*from), to: world(*to), bend_mm: bend }
+                                }
                                 _ => RouteWallSample::NotSolved { sample },
                             }
->>>>>>> a8048977b2 (Cable shape: the wall a cable lies along, held sparse (#3719))
                         }
                         None => RouteWallSample::Free { sample },
                     });
