@@ -5325,8 +5325,9 @@ fn a_deep_parallel_dip_is_held_along_the_wall() {
     // The stretch spans the dip, its two ends named, every node between resting on the wall.
     let from = wall[0]["from"].as_array().unwrap();
     let to = wall[0]["to"].as_array().unwrap();
-    let spread =
-        ((from[0].as_f64().unwrap() - to[0].as_f64().unwrap()).powi(2) + (from[1].as_f64().unwrap() - to[1].as_f64().unwrap()).powi(2)).sqrt();
+    let dx = from[0].as_f64().unwrap() - to[0].as_f64().unwrap();
+    let dy = from[1].as_f64().unwrap() - to[1].as_f64().unwrap();
+    let spread = (dx * dx + dy * dy).sqrt();
     assert!(spread > 5.0, "the stretch spans the dip: {spread}, {checked}");
 }
 
