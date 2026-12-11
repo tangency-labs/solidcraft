@@ -13396,3 +13396,21 @@ fn undo_superseded_payload_budget_evicts_oldest_and_respects_sharing_and_min_ste
     assert_eq!(s.undo.first().unwrap().label, "rec-2");
     assert_eq!(s.undo.last().unwrap().label, "rec-5");
 }
+
+/// Refs #10965: equal-radius cylinders meet a half torus at its cut ends.
+#[test]
+fn tangent_cylinder_legs_join_a_half_torus() {
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major":35.5,"minor":5}));
+    run(&mut s, "solid.box", json!({"length":100,"width":50,"height":20,"corner":[-50,-50,-10],"operation":"cut"}));
+    for x in [35.5, -35.5] {
+        run(&mut s, "solid.cylinder", json!({"diameter":10,"height":30,"base":[x,0,0],"axis":[0,-1,0],"operation":"join"}));
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // Half of 2 pi² R r² plus two disjoint legs of pi r² h.
+    let want = PI * PI * 35.5 * 25.0 + 2.0 * PI * 25.0 * 30.0;
+    let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+}
