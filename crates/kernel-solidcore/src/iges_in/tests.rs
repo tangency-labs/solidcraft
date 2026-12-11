@@ -397,6 +397,8 @@ fn trim_loops_with_small_gaps_still_close() {
     assert!(rel(m.volume, 6000.0) < 1e-3 && rel(m.area, 2200.0) < 1e-3, "{} {}", m.volume, m.area);
     if let Ok(imp) = with_gap(0.5) {
         assert!(imp.bodies.iter().all(|b| !b.closed), "a 0.5 mm gap was closed");
+        // What is left open is named, with its size.
+        assert!(imp.warnings.iter().any(|w| w.contains("trim-loop joins stay open") && w.contains("0.500 mm")), "{:?}", imp.warnings);
     }
 }
 
@@ -944,4 +946,105 @@ fn separate_named_surfaces_keep_their_names() {
     let ents = vec![(t, form, format!("{a},0,1,5")), (t, form, format!("{b},0,1,5")), (406, 15, "1,5HPanel".into())];
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Panel"]);
+}
+
+/// A cylinder of radius `r` and height `h` on the z axis as separate trimmed surfaces: its side
+/// in two halves (y > 0 and y < 0, a cylinder surface each) and two caps (planes), every
+/// boundary a composite of lines and arcs written again for each face that uses it. With
+/// `respaced`, the seam lines of the second half are written as quadratic B-splines whose
+/// control point is a quarter of the way up: the same straight line, but its middle parameter
+/// is at 3/8 of the height, not 1/2.
+fn split_cylinder(ents: &mut Vec<(i64, i64, String)>, r: f64, h: f64, respaced: bool) {
+    fn push(ents: &mut Vec<(i64, i64, String)>, e: (i64, i64, String)) -> usize {
+        ents.push(e);
+        2 * ents.len() - 1
+    }
+    let origin = push(ents, (116, 0, "0.,0.,0.".into()));
+    let axis = push(ents, (123, 0, "0.,0.,1.".into()));
+    let side = push(ents, (192, 0, format!("{origin},{axis},{r:?}")));
+    let floor = push(ents, (108, 0, "0.,0.,1.,0.".into()));
+    let roof = push(ents, (108, 0, format!("0.,0.,1.,{h:?}")));
+    // An arc round the axis at height z, from (x0, 0) to (x1, 0) counter-clockwise.
+    let arc = |ents: &mut Vec<(i64, i64, String)>, z: f64, x0: f64, x1: f64| push(ents, (100, 0, format!("{z:?},0.,0.,{x0:?},0.,{x1:?},0.")));
+    let seam = |ents: &mut Vec<(i64, i64, String)>, x: f64, spline: bool| {
+        if spline {
+            let quarter = h / 4.0;
+            let p = format!("2,2,0,0,1,0,0.,0.,0.,1.,1.,1.,1.,1.,1.,{x:?},0.,0.,{x:?},0.,{quarter:?},{x:?},0.,{h:?},0.,1.,0.,0.,1.");
+            push(ents, (126, 0, p))
+        } else {
+            push(ents, (110, 0, format!("{x:?},0.,0.,{x:?},0.,{h:?}")))
+        }
+    };
+    let face = |ents: &mut Vec<(i64, i64, String)>, surface: usize, pieces: &[usize]| {
+        let list = pieces.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(",");
+        let comp = push(ents, (102, 0, format!("{},{list}", pieces.len())));
+        let on = push(ents, (142, 0, format!("0,{surface},0,{comp},2")));
+        push(ents, (144, 0, format!("{surface},1,0,{on}")));
+    };
+    // The half with y > 0, then the half with y < 0.
+    for (upper, spline) in [(true, false), (false, respaced)] {
+        let (x0, x1) = if upper { (r, -r) } else { (-r, r) };
+        let (bottom, top) = (arc(ents, 0.0, x0, x1), arc(ents, h, x0, x1));
+        let (near, far) = (seam(ents, x1, spline), seam(ents, x0, spline));
+        face(ents, side, &[bottom, near, top, far]);
+    }
+    for (surface, z) in [(floor, 0.0), (roof, h)] {
+        let (up, down) = (arc(ents, z, r, -r), arc(ents, z, -r, r));
+        face(ents, surface, &[up, down]);
+    }
+}
+
+/// Faces that write one shared edge with different parameters sew along it. A cylinder from
+/// four trimmed surfaces, the second half of its side with its seam lines written as
+/// respaced splines, imports as one closed solid of volume pi r^2 h, not as an open body of
+/// faces whose middle points miss each other (the edge was matched by its curve's middle
+/// parameter, and a trimmed surface from another exporter has its own).
+#[test]
+fn a_cylinder_of_split_trimmed_surfaces_is_one_closed_solid() {
+    let (r, h) = (5.0, 10.0);
+    for respaced in [false, true] {
+        let mut ents = Vec::new();
+        split_cylinder(&mut ents, r, h, respaced);
+        let imp = iges_import(&iges_file(&ents)).unwrap();
+        assert!(imp.warnings.is_empty(), "respaced {respaced}: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "respaced {respaced}");
+        assert!(imp.bodies[0].closed, "respaced {respaced}: the cylinder stayed an open body");
+        let m = measure(&imp.bodies[0].body).unwrap();
+        // V = integral_0^h pi r² dz = 250 pi mm³; A = 2 pi r h + 2 pi r² = 150 pi mm².
+        let (volume, area) = (250.0 * std::f64::consts::PI, 150.0 * std::f64::consts::PI);
+        assert!(rel(m.volume, volume) < 1e-5 && rel(m.area, area) < 1e-5, "respaced {respaced}: {} {} vs {volume} {area}", m.volume, m.area);
+    }
+}
+
+/// The same edge written twice with a different parameter run is one edge only when it is one
+/// curve: a straight seam and an arc between the same two corners stay apart.
+#[test]
+fn different_curves_between_the_same_corners_do_not_sew() {
+    let line = |a: V3, b: V3| Seg::along(0, |t| add(a, mul(sub(b, a), t)));
+    let (a, b) = ([5.0, 0.0, 0.0], [-5.0, 0.0, 0.0]);
+    let half = Seg::along(0, |t| [5.0 * (t * std::f64::consts::PI).det_cos(), 5.0 * (t * std::f64::consts::PI).det_sin(), 0.0]);
+    let straight = (Curve::Line { start: a, end: b }, [0.0, 1.0]);
+    let circle = (
+        Curve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 5.0 },
+        [0.0, std::f64::consts::PI],
+    );
+    assert!(same_curve(&line(a, b).pts, &straight, &line(a, b).reversed().pts, &straight, 1e-4));
+    assert!(!same_curve(&line(a, b).pts, &straight, &half.pts, &circle, 1e-4));
+    // A half circle written with its parameter run unevenly is still that half circle.
+    let uneven = Seg::along(0, |t| {
+        let u = t * t * (3.0 - 2.0 * t);
+        [5.0 * (u * std::f64::consts::PI).det_cos(), 5.0 * (u * std::f64::consts::PI).det_sin(), 0.0]
+    });
+    assert!(same_curve(&half.pts, &circle, &uneven.pts, &circle, 1e-6));
+    // Same endpoints and almost the same arc, but outside the file resolution.
+    let ellipse = (
+        Curve::Ellipse { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radii: [5.0, 5.001] },
+        [0.0, std::f64::consts::PI],
+    );
+    let bowed = Seg::along(0, |t| [5.0 * (t * std::f64::consts::PI).det_cos(), 5.001 * (t * std::f64::consts::PI).det_sin(), 0.0]);
+    assert!(!same_curve(&half.pts, &circle, &bowed.pts, &ellipse, 1e-6));
+    // Projection onto the full circle must not merge complementary half arcs.
+    let lower = Seg::along(0, |t| [5.0 * (t * std::f64::consts::PI).det_cos(), -5.0 * (t * std::f64::consts::PI).det_sin(), 0.0]);
+    let lower_curve = (circle.0.clone(), [std::f64::consts::PI, std::f64::consts::TAU]);
+    assert!(!same_curve(&half.pts, &circle, &lower.pts, &lower_curve, 1e-6));
 }

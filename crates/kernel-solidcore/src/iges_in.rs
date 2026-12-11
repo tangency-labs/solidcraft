@@ -7,6 +7,7 @@
 //! that cannot be read becomes a warning.
 
 use cad_geom::det::DetMath;
+use solidcore_record::brep::{Curve, Frame};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -406,10 +407,16 @@ fn units(flag_text: &str, label_text: &str, warnings: &mut Vec<String>) -> f64 {
     unit
 }
 
+/// Points a segment keeps along its curve, ends included: the curve's parameter run split in
+/// `SAMPLES - 1` equal steps. Two faces may write the one curve with different parameters (a
+/// conic as a rational spline in one, an arc in the other), so the points of two copies are not
+/// the same points, but each copy's points lie on the other curve ([`same_curve`]).
+const SAMPLES: usize = 17;
+
 /// A model curve segment ready for an edge: STEP curve id, its end points, points a quarter and
-/// three quarters of the way along and one at the middle (for matching shared edges), and
-/// whether the curve runs from `b` to `a`; and its geometry, for a curve that has to be made to
-/// end where its piece meets the next ([`Tr::closed`]).
+/// three quarters of the way along and one at the middle, `SAMPLES` points all along it (for
+/// matching shared edges), and whether the curve runs from `b` to `a`; and its geometry, for a
+/// curve that has to be made to end where its piece meets the next ([`Tr::closed`]).
 #[derive(Clone, Copy, Debug)]
 struct Seg {
     curve: u64,
@@ -418,6 +425,7 @@ struct Seg {
     q: V3,
     q3: V3,
     mid: V3,
+    pts: [V3; SAMPLES],
     rev: bool,
     shape: Shape,
 }
@@ -433,7 +441,19 @@ enum Shape {
 
 impl Seg {
     fn along(curve: u64, f: impl Fn(f64) -> V3) -> Seg {
-        Seg { curve, a: f(0.0), b: f(1.0), q: f(0.25), q3: f(0.75), mid: f(0.5), rev: false, shape: Shape::Other }
+        let step = (SAMPLES - 1) as f64;
+        let pts: [V3; SAMPLES] = std::array::from_fn(|k| f(k as f64 / step));
+        Seg {
+            curve,
+            a: pts[0],
+            b: pts[SAMPLES - 1],
+            q: pts[SAMPLES / 4],
+            q3: pts[3 * SAMPLES / 4],
+            mid: pts[SAMPLES / 2],
+            pts,
+            rev: false,
+            shape: Shape::Other,
+        }
     }
     fn with(self, shape: Shape) -> Seg {
         Seg { shape, ..self }
@@ -443,7 +463,9 @@ impl Seg {
         norm(sub(self.q, self.a)) + norm(sub(self.mid, self.q)) + norm(sub(self.q3, self.mid)) + norm(sub(self.b, self.q3))
     }
     fn reversed(self) -> Seg {
-        Seg { a: self.b, b: self.a, q: self.q3, q3: self.q, rev: !self.rev, ..self }
+        let mut pts = self.pts;
+        pts.reverse();
+        Seg { a: self.b, b: self.a, q: self.q3, q3: self.q, pts, rev: !self.rev, ..self }
     }
 }
 
@@ -572,6 +594,7 @@ struct Tr<'a> {
     composites: Vec<i64>,
     /// The B-splines of segments ([`Shape::Spline`]).
     splines: Vec<Nurbs>,
+    curves: HashMap<u64, (Curve, [f64; 2])>,
 }
 
 fn xf_key(x: &Xf) -> [u64; 12] {
@@ -686,6 +709,7 @@ impl<'a> Tr<'a> {
                 let dd = self.o.dir(d);
                 let v = self.o.add(format!("VECTOR('',#{dd},{})", r(norm(sub(b, a)))));
                 let c = self.o.add(format!("LINE('',#{pa},#{v})"));
+                self.curves.insert(c, (Curve::Line { start: a, end: b }, [0.0, 1.0]));
                 Ok(vec![Seg::along(c, |t| add(a, mul(sub(b, a), t))).with(Shape::Line)])
             }
             100 => {
@@ -696,6 +720,16 @@ impl<'a> Tr<'a> {
                 let xa = unit(x.dir([1.0, 0.0, 0.0])).ok_or("degenerate arc frame")?;
                 let ax = self.o.placement(x.point(c), z, xa);
                 let cid = self.o.add(format!("CIRCLE('',#{ax},{})", r(rad * x.scale())));
+                self.curves.insert(
+                    cid,
+                    (
+                        Curve::Circle {
+                            frame: Frame { origin: x.point(c), x_axis: xa, y_axis: unit(x.dir([0.0, 1.0, 0.0])).ok_or("degenerate arc frame")? },
+                            radius: rad * x.scale(),
+                        },
+                        [a0, a1],
+                    ),
+                );
                 Ok(vec![Seg::along(cid, |t| at(a0 + (a1 - a0) * t))])
             }
             102 => {
@@ -754,6 +788,20 @@ impl<'a> Tr<'a> {
                 } else {
                     self.o.add(format!("ELLIPSE('',#{ax},{},{})", r(ra * k), r(rb * k)))
                 };
+                self.curves.insert(
+                    cid,
+                    (
+                        Curve::Ellipse {
+                            frame: Frame {
+                                origin: x.point([0.0, 0.0, zt]),
+                                x_axis: xa,
+                                y_axis: unit(x.dir([0.0, 1.0, 0.0])).ok_or("degenerate ellipse frame")?,
+                            },
+                            radii: [ra * k, rb * k],
+                        },
+                        [t0, t1],
+                    ),
+                );
                 Ok(vec![Seg::along(cid, |t| at(t0 + (t1 - t0) * t))])
             }
             130 => Err(format!("entity {seq}: offset curves are not read")),
@@ -883,7 +931,7 @@ impl<'a> Tr<'a> {
         let ids: Vec<String> = nb.pts.iter().map(|h| format!("#{}", self.o.point([h[0] / h[3], h[1] / h[3], h[2] / h[3]]))).collect();
         let (ms, ks) = Self::knot_text(&nb.knots);
         let rational = nb.pts.iter().any(|h| (h[3] - 1.0).abs() > 1e-12);
-        if rational {
+        let c = if rational {
             let ws: Vec<String> = nb.pts.iter().map(|h| r(h[3])).collect();
             self.o.add(format!(
                 "(BOUNDED_CURVE()B_SPLINE_CURVE({},({}),.UNSPECIFIED.,.U.,.U.)B_SPLINE_CURVE_WITH_KNOTS(({ms}),({ks}),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE(({}))REPRESENTATION_ITEM(''))",
@@ -893,7 +941,10 @@ impl<'a> Tr<'a> {
             ))
         } else {
             self.o.add(format!("B_SPLINE_CURVE_WITH_KNOTS('',{},({}),.UNSPECIFIED.,.U.,.U.,({ms}),({ks}),.UNSPECIFIED.)", nb.deg, ids.join(",")))
-        }
+        };
+        let (lo, hi) = nb.range();
+        self.curves.insert(c, (Curve::RationalSpline { knots: nb.knots.clone(), homogeneous: nb.pts.clone() }, [lo, hi]));
+        c
     }
 
     /// A surface entity as a STEP surface id.
@@ -1134,6 +1185,7 @@ impl<'a> Tr<'a> {
                 let dd = self.o.dir(d);
                 let v = self.o.add(format!("VECTOR('',#{dd},{})", r(norm(sub(pb, pa)))));
                 let c = self.o.add(format!("LINE('',#{p},#{v})"));
+                self.curves.insert(c, (Curve::Line { start: pa, end: pb }, [0.0, 1.0]));
                 return Seg::along(c, |t| add(pa, mul(sub(pb, pa), t))).with(Shape::Line);
             }
             Shape::Spline(i) => {
@@ -1214,14 +1266,31 @@ impl<'a> Tr<'a> {
     }
 }
 
+/// Probe both copies against the kernel's exact bounded curve projection. Probe parameters
+/// need not agree; endpoints must agree in either direction within the file's tolerance.
+fn same_curve(a: &[V3], ac: &(Curve, [f64; 2]), b: &[V3], bc: &(Curve, [f64; 2]), tol: f64) -> bool {
+    let ends = |x: &[V3], y: &[V3]| {
+        x.first().zip(y.first()).is_some_and(|(p, q)| norm(sub(*p, *q)) <= tol)
+            && x.last().zip(y.last()).is_some_and(|(p, q)| norm(sub(*p, *q)) <= tol)
+    };
+    let mut reversed = b.to_vec();
+    reversed.reverse();
+    let on = |points: &[V3], c: &(Curve, [f64; 2])| {
+        points
+            .iter()
+            .all(|p| solidcore_ops::curve::closest_point_over(&c.0, c.1, *p, tol).ok().flatten().is_some_and(|q| norm(sub(*p, q.point)) <= tol))
+    };
+    (ends(a, b) || ends(a, &reversed)) && on(a, bc) && on(b, ac)
+}
+
 /// An edge after sewing: STEP curve, end vertices, sample points (curve direction).
 struct Edge {
     curve: u64,
     /// The curve runs from `v[1]` to `v[0]`.
     rev: bool,
     v: [usize; 2],
-    q: V3,
-    mid: V3,
+    /// Points along the curve, in the direction of the segment the edge was made from.
+    pts: [V3; SAMPLES],
 }
 
 /// A face being assembled: surface, sense, loops of (edge, forward), colour.
@@ -1278,30 +1347,33 @@ impl Sewer {
     }
     /// The edge for a segment (an existing one when another face already has it) and whether
     /// the segment runs along it.
-    fn edge(&mut self, s: &Seg) -> (usize, bool) {
+    fn edge(&mut self, s: &Seg, t: &Tr) -> (usize, bool) {
         let (a, b) = (self.vertex(s.a), self.vertex(s.b));
-        self.edge_between(s, a, b)
+        self.edge_between(s, a, b, t)
     }
     /// [`Sewer::edge`] for a segment from vertex `a` to vertex `b`.
-    fn edge_between(&mut self, s: &Seg, a: usize, b: usize) -> (usize, bool) {
+    fn edge_between(&mut self, s: &Seg, a: usize, b: usize, t: &Tr) -> (usize, bool) {
         let key = (a.min(b), a.max(b));
-        let close = |x: V3, y: V3| norm(sub(x, y)) <= self.tol * 10.0 + 1e-9;
         if let Some(list) = self.by_ends.get(&key) {
             for &e in list {
                 let Some(ed) = self.edges.get(e) else { continue };
-                if !close(ed.mid, s.mid) {
+                let (Some(ac), Some(bc)) = (t.curves.get(&ed.curve), t.curves.get(&s.curve)) else { continue };
+                if !same_curve(&ed.pts, ac, &s.pts, bc, self.tol) {
                     continue;
                 }
                 let fwd = if a != b {
                     ed.v[0] == a
                 } else {
-                    // A closed edge: compare a point a quarter of the way along.
-                    close(ed.q, s.q)
+                    // A closed edge: which way round does the segment go the edge's curve?
+                    solidcore_ops::curve::closest_point_over(&ac.0, ac.1, s.q, self.tol)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|q| ((q.parameter - ac.1[0]) / (ac.1[1] - ac.1[0]) < 0.5) != ed.rev)
                 };
                 return (e, fwd);
             }
         }
-        self.edges.push(Edge { curve: s.curve, rev: s.rev, v: [a, b], q: s.q, mid: s.mid });
+        self.edges.push(Edge { curve: s.curve, rev: s.rev, v: [a, b], pts: s.pts });
         let e = self.edges.len() - 1;
         self.by_ends.entry(key).or_default().push(e);
         (e, true)
@@ -1469,6 +1541,7 @@ fn translate(bytes: &[u8], decode: &dyn Fn(&[u8]) -> String) -> std::result::Res
         curve_work: 0,
         composites: Vec::new(),
         splines: Vec::new(),
+        curves: HashMap::new(),
     };
     // Header: units and context.
     let mm = t.o.add("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
@@ -1590,11 +1663,59 @@ fn sew_surfaces(
         items.push(if closed {
             t.o.add(format!("MANIFOLD_SOLID_BREP('{name}',#{shell})"))
         } else {
-            t.warn("the surfaces do not close into a solid: imported as an open body");
+            t.warn(format!("the surfaces do not close into a solid: imported as an open body{}", open_edges_text(sw, &piece)));
             t.o.add(format!("SHELL_BASED_SURFACE_MODEL('{name}',(#{shell}))"))
         });
     }
     Ok(items)
+}
+
+/// A gap in millimetres for a message: three decimals, or three significant digits when small.
+fn gap_text(g: f64) -> String {
+    if g >= 0.01 { format!("{g:.3}") } else { format!("{g:.3e}") }
+}
+
+/// What keeps `faces` from closing: the edges only one face uses, and how far apart the nearest
+/// of their ends are, so that a gap wider than the sewing tolerance is named (empty when every
+/// edge is shared).
+fn open_edges_text(sw: &Sewer, faces: &[FaceB]) -> String {
+    let mut uses: HashMap<usize, (usize, usize)> = HashMap::new();
+    for &(e, d) in faces.iter().flat_map(|f| f.loops.iter().flatten()) {
+        let c = uses.entry(e).or_insert((0, 0));
+        if d {
+            c.0 += 1;
+        } else {
+            c.1 += 1;
+        }
+    }
+    let mut loose: Vec<usize> = uses.iter().filter(|(_, c)| **c != (1, 1)).map(|(e, _)| *e).collect();
+    loose.sort_unstable();
+    if loose.is_empty() {
+        return String::new();
+    }
+    let mut ends: Vec<usize> = loose.iter().filter_map(|e| sw.edges.get(*e)).flat_map(|ed| ed.v).collect();
+    ends.sort_unstable();
+    ends.dedup();
+    // Each loose end's distance to the nearest other loose end.
+    let mut near: Vec<f64> = Vec::new();
+    for &a in &ends {
+        let Some(pa) = sw.verts.get(a) else { continue };
+        let nearest = ends.iter().filter(|b| **b != a).filter_map(|b| sw.verts.get(*b)).map(|pb| norm(sub(*pa, *pb))).fold(f64::INFINITY, f64::min);
+        if nearest.is_finite() {
+            near.push(nearest);
+        }
+    }
+    let count = format!("{} edge{} used by one face only", loose.len(), if loose.len() == 1 { " is" } else { "s are" });
+    if near.is_empty() {
+        return format!(" ({count})");
+    }
+    let (lo, hi) = near.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
+    format!(
+        " ({count}; their nearest unmatched ends are {} mm (smallest) to {} mm (largest) apart, sewing tolerance {} mm)",
+        gap_text(lo),
+        gap_text(hi),
+        gap_text(sw.tol)
+    )
 }
 
 /// The faces in groups that share edges, taken out of `faces`.
@@ -1676,12 +1797,17 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
         }
         i
     }
+    // The gaps between loop pieces that are too wide to close.
+    let mut open_gaps: Vec<f64> = Vec::new();
     for (f, fe) in faces.iter().zip(&ends) {
         for (l, le) in f.loops.iter().zip(fe) {
             for (k, (prev, e)) in l.iter().zip(le).enumerate() {
                 let (Some(next), Some(next_ends)) = (l.get((k + 1) % l.len()), le.get((k + 1) % le.len())) else { continue };
                 let gap = norm(sub(next.a, prev.b));
                 if gap > MAX_TRIM_GAP || gap > MAX_TRIM_GAP_SHARE * prev.length().min(next.length()) {
+                    if gap > sw.tol {
+                        open_gaps.push(gap);
+                    }
                     continue;
                 }
                 let (a, b) = (root(&mut same, e[1]), root(&mut same, next_ends[0]));
@@ -1690,6 +1816,16 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
                 }
             }
         }
+    }
+    if !open_gaps.is_empty() {
+        let (lo, hi) = open_gaps.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), g| (lo.min(*g), hi.max(*g)));
+        t.warn(format!(
+            "{} trim-loop joins stay open: their pieces miss each other by {} mm (smallest) to {} mm (largest), more than the sewing tolerance of {} mm and too wide to close",
+            open_gaps.len(),
+            gap_text(lo),
+            gap_text(hi),
+            gap_text(sw.tol)
+        ));
     }
     // The piece ends at each joined vertex, and the vertex where most of them are.
     let mut at: HashMap<usize, Vec<V3>> = HashMap::new();
@@ -1730,7 +1866,7 @@ fn sew(t: &mut Tr, sw: &mut Sewer, faces: Vec<Draft>) -> Vec<FaceB> {
                             let (a, b) = (root(&mut same, a), root(&mut same, b));
                             let (pa, pb) = (sw.verts.get(a).copied().unwrap_or(s.a), sw.verts.get(b).copied().unwrap_or(s.b));
                             let s = t.closed(s, pa, pb);
-                            sw.edge_between(&s, a, b)
+                            sw.edge_between(&s, a, b, t)
                         })
                         .collect()
                 })
@@ -2007,7 +2143,7 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
     let mut s = if along { *s } else { s.reversed() };
     s.a = a;
     s.b = b;
-    Ok(sw.edge(&s))
+    Ok(sw.edge(&s, t))
 }
 
 /// Read IGES text: its solids, or its surfaces sewn into shells, as the STEP reader gives them.
