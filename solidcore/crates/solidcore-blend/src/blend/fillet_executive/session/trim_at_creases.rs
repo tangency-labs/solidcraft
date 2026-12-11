@@ -2735,7 +2735,9 @@ impl FilletSession<'_> {
                     .any(|&(at, outward)| (inner - at).dot(outward) > tol);
                 let mut inside_obstacle = false;
                 for &wall in &obstacle_walls {
-                    if point_inside_curved_wall(k, self.objects.target, wall, inner, tol)? {
+                    if outward_face_side(k, self.objects.target, wall, inner, tol)?
+                        == Some(crate::query::continuity::FaceSide::Back)
+                    {
                         inside_obstacle = true;
                         break;
                     }
@@ -3498,8 +3500,8 @@ fn curved_obstacle_walls_for_sheet_face(
                     // on-face stretch lies) into the wall's inward/solid side. This excludes
                     // concave bores whose outward normals face inward toward the axis.
                     if v_out.dot(n_wall) < -1e-6
-                        && signed_side_of_curved_wall(k, target, wall, on_mid)?
-                            .is_some_and(|s| s > tol)
+                        && outward_face_side(k, target, wall, on_mid, tol)?
+                            == Some(crate::query::continuity::FaceSide::Front)
                     {
                         walls.insert(wall);
                     }
@@ -3510,54 +3512,36 @@ fn curved_obstacle_walls_for_sheet_face(
     Ok(walls)
 }
 
-/// Signed offset of `point` along `wall`'s outward normal at its closest point on `wall`'s
-/// underlying surface: positive on `wall`'s outward (air) side, negative on its inward (solid)
-/// side, or `None` when `wall` lacks a surface, outer faceuse, drop point, or unit normal.
-fn signed_side_of_curved_wall(
-    k: &Kernel,
-    b: &Brep,
-    wall: FaceId,
-    point: Point3,
-) -> Result<Option<f64>> {
-    let Some(surface) = face::p2::surface(b, wall)? else {
-        return Ok(None);
-    };
-    let Some(fu) = face::p2::outer_faceuse(b, wall)? else {
-        return Ok(None);
-    };
-    let sign = if b.faceuse(fu)?.orientation
-        == crate::nurbs::b_spline_surface_n_lib::p2::OrientType::Same
-    {
-        1.0
-    } else {
-        -1.0
-    };
-    let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let dropped =
-        surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
-    if !dropped.success {
-        return Ok(None);
-    }
-    let foot = surface.evaluate_point(k, dropped.result_uv)?;
-    let normal = surface.evaluate_normal(k, dropped.result_uv, Side::Left, Side::Left)?;
-    let len = normal.length();
-    if !(len > 0.0 && len.is_finite()) {
-        return Ok(None);
-    }
-    let outward = normal * (sign / len);
-    Ok(Some((point - foot).dot(outward)))
-}
-
-/// Whether `point` lies strictly on the inward (solid) side of curved face `wall` (more than
-/// `tol` behind `wall`'s outward normal at its closest point on `wall`'s underlying surface).
-fn point_inside_curved_wall(
+/// Side of `point` relative to `wall`'s outward faceuse (`Front` = air/outward, `Back` =
+/// solid/inward), delegating the surface drop and normal query to
+/// [`crate::query::continuity::point_side`] and accounting for faces whose outer faceuse is
+/// opposite to their upward faceuse.
+fn outward_face_side(
     k: &Kernel,
     b: &Brep,
     wall: FaceId,
     point: Point3,
     tol: f64,
-) -> Result<bool> {
-    Ok(signed_side_of_curved_wall(k, b, wall, point)?.is_some_and(|s| s < -tol))
+) -> Result<Option<crate::query::continuity::FaceSide>> {
+    use crate::query::continuity::FaceSide;
+
+    let Some(outer) = face::p2::outer_faceuse(b, wall)? else {
+        return Ok(None);
+    };
+    let Some(upward) = face::p2::upward_faceuse(b, wall)? else {
+        return Ok(None);
+    };
+    let side = crate::query::continuity::point_side(k, b, wall, point, tol)?;
+    let flipped = b.faceuse(outer)?.orientation != b.faceuse(upward)?.orientation;
+    Ok(if flipped {
+        side.map(|s| match s {
+            FaceSide::Front => FaceSide::Back,
+            FaceSide::Back => FaceSide::Front,
+            FaceSide::On => FaceSide::On,
+        })
+    } else {
+        side
+    })
 }
 
 /// Nearest blended edge to an unstitched lamina edge after a failed crease-trim stitch,

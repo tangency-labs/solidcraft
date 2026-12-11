@@ -1792,14 +1792,7 @@ pub fn make_extension_face(
         }
         let area = twice_area(&uv);
         if area < 0.0 {
-            ext.lp.reverse();
-            for c in &mut ext.lp {
-                c.orient = if c.orient == OrientType::Same {
-                    OrientType::Opposite
-                } else {
-                    OrientType::Same
-                };
-            }
+            reverse_loop(&mut ext.lp);
         }
         let margin = 0.01 * bbox.size().length() + 10.0 * tol;
         let domain = Extent2d::from_bounds(
