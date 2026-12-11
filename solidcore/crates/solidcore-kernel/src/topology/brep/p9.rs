@@ -413,7 +413,8 @@ thread_local! {
 /// of nearest sample, ties by edge order as upstream's strict `<` keeps them, so edges are
 /// sampled first and ranked nearest first, each only when reached: usually one.
 ///
-/// An edge whose samples cannot all be evaluated is kept with its error, not aimed at:
+/// An edge whose samples cannot all be evaluated, or with no curve, is kept with its error, not
+/// aimed at:
 /// upstream evaluates only the edges of the rounds it reaches, so the error is returned exactly
 /// where upstream meets it, an edge of a round up to the one aimed in (or of any round where no
 /// edge has a sample), the lowest round first and then the first in edge order, as upstream's
@@ -439,7 +440,15 @@ fn aim_nearest_first(
     'edges: for (index, edge_id) in edges.iter().enumerate() {
         k.check_cancelled(OP)?;
         let record = b.edge(*edge_id)?;
-        let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+        // an edge with no curve is kept with its error as one that cannot be evaluated: upstream
+        // meets it where it ranks the edge (#28923 review)
+        let curve = match required(record.curve.as_ref(), "ray target edge without curve") {
+            Ok(curve) => curve,
+            Err(e) => {
+                failed.push((index, *edge_id, e));
+                continue 'edges;
+            }
+        };
         let mut nearest = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
         for parameter in parameters {
             let point = match curve.evaluate_point(k, record.interval.evaluate(*parameter)) {
@@ -480,11 +489,15 @@ fn aim_nearest_first(
             }
         }
     }
-    // the failure upstream meets first: the lowest round up to the one aimed in, then edge order
+    // the failure upstream meets first: the lowest round up to the one aimed in, then edge order;
+    // an edge it cannot rank fails in its first pass, where it ranks every edge
     let mut first: Option<(usize, usize, SolidError)> = None;
     for (index, edge_id, e) in failed {
         k.check_cancelled(OP)?;
-        let round = ray_target_round(k, b, edge_id)?;
+        let (round, e) = match ray_target_round(k, b, edge_id) {
+            Ok(round) => (round, e),
+            Err(rank) => (0, rank),
+        };
         let earlier = first
             .as_ref()
             .is_none_or(|&(r, i, _)| (round, index) < (r, i));
@@ -3420,6 +3433,53 @@ mod tests {
     /// a sphere and the seams of a torus; and it ranks fewer edges than there are (upstream
     /// ranks all of them, a seam test each, which was most of a check's aiming time on a body
     /// of 618 edges: 5.7 of 6.5 ms).
+    /// #28923 review: an edge whose samples cannot be evaluated (a composite curve, which has
+    /// no evaluation of its own) before an edge with no curve: upstream's first pass meets the
+    /// first one's error, in edge order, and so must the nearest-first aiming, not the later
+    /// edge's missing curve. (Before, the missing curve ended the sampling at once.)
+    #[test]
+    fn aiming_nearest_first_meets_the_failure_upstream_meets_first() {
+        use crate::curve::composite_curve::CompositeCurve;
+        use crate::primitive::api_primitives as prim;
+        let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
+        let mut k = Kernel::default();
+        let mut b = prim::create_box(&mut k, Point3::new(1.0, 2.0, 3.0), 10.0, 20.0, 30.0).unwrap();
+        let edges = brep_edges(&b).unwrap();
+        let (unevaluable, curveless) = (edges[1], edges[5]);
+        b.edge_mut(unevaluable).unwrap().curve = Some(Curve::from(CompositeCurve::new(3)));
+        b.edge_mut(curveless).unwrap().curve = None;
+        let start = Point3::new(40.0, 50.0, 60.0);
+        // Upstream's loop: each pass ranks every edge in order and samples those of its round.
+        let mut upstream = || -> Result<Vec3> {
+            let mut aimed = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
+            for pass in 0..6 {
+                if pass >= 1 && aimed.0 != crate::math::BIG_DOUBLE {
+                    break;
+                }
+                for edge_id in &edges {
+                    if ray_target_round(&k, &mut b, *edge_id)? != pass {
+                        continue;
+                    }
+                    let record = b.edge(*edge_id)?;
+                    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+                    for parameter in parameters {
+                        let ray =
+                            curve.evaluate_point(&k, record.interval.evaluate(parameter))? - start;
+                        if ray.length_squared() < aimed.0 {
+                            aimed = (ray.length_squared(), ray);
+                        }
+                    }
+                }
+            }
+            Ok(aimed.1)
+        };
+        let expected = upstream().expect_err("upstream fails on the first broken edge");
+        let got = aim_nearest_first(&k, &mut b, &edges, start, &parameters)
+            .expect_err("so does the aiming");
+        assert_eq!(format!("{got}"), format!("{expected}"));
+        assert!(!format!("{got}").contains("without curve"), "{got}");
+    }
+
     #[test]
     fn aiming_nearest_first_picks_upstreams_direction_and_ranks_fewer_edges() {
         use crate::primitive::api_primitives as prim;
