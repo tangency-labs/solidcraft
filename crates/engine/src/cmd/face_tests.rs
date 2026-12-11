@@ -1853,15 +1853,21 @@ fn qualified_round_wall_edge_reopens_when_the_wall_is_whole() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius":5,"height":10,"body_name":"Pin"}));
     s.refresh();
-    let saved = "F1:bottom|F1:side#[F1:top]";
+    // The old wall piece was bounded by a blend that is absent from the rebuilt
+    // whole cylinder. F1:top still bounds it and would give an exact piece match.
+    let saved = "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]";
     let state = s.model.state();
     let body = &state.bodies[0];
     let original = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side", Vec3::new(5., 0., 0.)).unwrap();
     let recovered = solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 0.)).unwrap();
     assert_eq!(original.edge, recovered.edge);
-    // The unique name is insufficient: the saved point must lie on its exact curve.
+    // A surviving qualifier still identifies the edge even when the pick moved.
+    let supported = solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F1:top]", Vec3::new(5., 0., 5.)).unwrap();
+    assert_eq!(original.edge, supported.edge);
+    assert!(!supported.on_point);
+    // With the qualifying blend gone, the saved point must lie on the exact curve.
     assert!(solidcraft_doc::naming::locate_edge(body, saved, Vec3::new(5., 0., 5.)).is_err());
-    assert!(solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side@F9.1#[F1:top]", Vec3::new(5., 0., 0.)).is_err());
+    assert!(solidcraft_doc::naming::locate_edge(body, "F1:bottom|F1:side#[F2:blend(F1:side|F1:top)]@F9.1", Vec3::new(5., 0., 0.)).is_err());
     run(&mut s, "solid.chamfer", json!({"edges":[[5,0,0]],"distance":1}));
     let mut stored: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     stored["features"][1]["edge_names"][0] = json!(saved);
