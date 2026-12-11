@@ -871,10 +871,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         for rows in crate::dialogs_shaft_spline::shown_picks(&d.inputs) {
             picks_range(host, d, &app.session, rows, PickLayout::Inline);
         }
-    } else if let Kind::CellGrid(c) = &d.kind {
-        // The cell's profile shows with the Sketch shape only.
-        let shown = crate::dialogs_cell_grid::shown_picks(c);
-        picks_range(host, d, &app.session, shown, PickLayout::Inline);
+    } else if let Kind::CellGrid(c) = &mut d.kind {
+        // The cell's profile shows with the Sketch shape only, the profiles without a wall only.
+        crate::dialogs_cell_grid::follow_wall(c, &d.inputs, &mut d.active);
+        for i in crate::dialogs_cell_grid::shown_picks(c) {
+            picks_range(host, d, &app.session, i..i + 1, PickLayout::Inline);
+        }
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
         // A list of a network's curves names each curve, with its own continuity and strength (#24168).
         enter |= crate::boundary_curves::input_rows(app, d, host);
