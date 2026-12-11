@@ -74,6 +74,7 @@ fn schemas_and_the_key_check_agree() {
             "color",
             "components",
             "copper",
+            "entry",
             "folder",
             "format",
             "geometry",
