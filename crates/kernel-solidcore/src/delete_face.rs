@@ -603,7 +603,9 @@ pub struct Grown {
 
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
 /// selection heals. The plain pick always runs first and its result is the answer, so no
-/// selection that heals on its own changes; if no rule heals, the plain refusal stands.
+/// selection that heals on its own changes; if no rule heals, the plain refusal stands. A rule
+/// whose result keeps less than half the body's volume does not count as healing (see
+/// [`kept_share`]); if only such results exist, the refusal says to delete the body.
 pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     let refused = match delete_faces(body, faces) {
         Ok(body) => return Ok(Grown { body, added: Vec::new(), growth: None }),
@@ -623,18 +625,36 @@ pub fn delete_faces_grown(body: &Body, faces: &[usize]) -> Result<Grown> {
     // refusal has already healed with them.
     let rules: [(Growth, &dyn Fn() -> Vec<Vec<usize>>); 4] =
         [(Growth::Enclosed, &enclosed), (Growth::Stranded, &stranded), (Growth::Emptied, &emptied), (Growth::Lump, &lump)];
+    let mut sliver = None;
     for (growth, sets) in rules {
         for added in sets() {
             if added.is_empty() {
                 continue;
             }
             let with: Vec<usize> = del.iter().chain(&added).copied().collect();
-            if let Ok(body) = delete_faces(body, &with) {
-                return Ok(Grown { body, added, growth: Some(growth) });
+            if let Ok(healed) = delete_faces(body, &with) {
+                match kept_share(body, &healed) {
+                    Some(share) if share < 0.5 => sliver = sliver.or(Some(share)),
+                    _ => return Ok(Grown { body: healed, added, growth: Some(growth) }),
+                }
             }
         }
     }
-    Err(refused)
+    match sliver {
+        Some(share) => Err(fail(format!(
+            "healing this would remove most of the body (about {:.0}% of its volume goes); delete the body instead",
+            (1.0 - share) * 100.0
+        ))),
+        None => Err(refused),
+    }
+}
+
+/// The share of `before`'s volume `after` keeps. A grown pick that keeps less than half has taken
+/// more than it left, which is a pick for the whole body, not for a face, so it is refused.
+/// `None` where a volume cannot be had, which does not refuse.
+fn kept_share(before: &Body, after: &Body) -> Option<f64> {
+    let (v0, v1) = (before.volume_at(1e-3)?, after.volume_at(1e-3)?);
+    (v0 > 0.0).then(|| v1 / v0)
 }
 
 /// The faces [`Growth::Emptied`] adds, round by round (at most 3): each round the neighbours
