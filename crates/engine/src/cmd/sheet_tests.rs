@@ -13824,3 +13824,18 @@ fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
     let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
     assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
 }
+
+/// A Join operation does not bridge empty space between a tab and a sheet panel.
+#[test]
+fn a_flange_pick_on_a_disconnected_tab_explains_the_gap() {
+    let mut s = Session::default();
+    base(&mut s, 80.0, 50.0);
+    rectangle_tool(&mut s, "Tab", [82.0, 10.0], [92.0, 20.0]);
+    let joined = run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 2.5, "operation": "join"}));
+    assert!(joined["warning"].as_str().unwrap_or_default().contains("separate pieces"), "{joined}");
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("joined piece that is not connected to the sheet"), "{error}");
+    // An unrelated point outside both solids still gets the ordinary edge-pick diagnostic.
+    let error = s.execute("sheet.flange", &json!({"edges": [[120, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
+}
