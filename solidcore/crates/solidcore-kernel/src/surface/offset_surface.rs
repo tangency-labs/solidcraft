@@ -4443,6 +4443,42 @@ mod tests {
         assert_collapsed_limit(&off, Point2::new(0.0, 0.0), Point2::new(1e-6, 0.0));
     }
 
+    /// The gate reads the base's record, not the offset's: a record that names no side, its
+    /// `copy`, and an offset reversed or swapped after it was built (whose record is not
+    /// refreshed) all take the limit.
+    #[test]
+    fn issue_13610_limit_does_not_depend_on_the_offsets_record() {
+        let k = &Kernel::default();
+        let dome = [
+            ((0, 1), 0, DOME_13610_A),
+            ((1, 0), 1, DOME_13610_B),
+            ((1, 1), 0, DOME_13610_C),
+        ];
+        let off = dome_13610_with(&DOME_13610_ROWS, 0.2, crate::geom::extent2d::SS_NONE);
+        assert_dome_limit(&off, Point2::new(0.0, 0.5), dome);
+        assert_dome_limit(&off.copy(k).unwrap(), Point2::new(0.0, 0.5), dome);
+
+        let mut reversed = dome_13610();
+        reversed.reverse(k, SurfParamType::U).unwrap();
+        assert_collapsed_limit(
+            &reversed,
+            Point2::new(1.0, 0.5),
+            Point2::new(1.0 - 1e-6, 0.5),
+        );
+
+        let mut swapped = dome_13610();
+        swapped.swap_uv(k).unwrap();
+        assert_dome_limit(
+            &swapped,
+            Point2::new(0.5, 0.0),
+            [
+                ((1, 0), 0, DOME_13610_A),
+                ((0, 1), 1, DOME_13610_B),
+                ((1, 1), 0, DOME_13610_C),
+            ],
+        );
+    }
+
     /// A third-order limit needs base derivatives of order 5, past the evaluator's largest
     /// order: the request keeps main's path and values (not the limits, #13610 stays open
     /// for them), recorded on main cc04a168c4e.
@@ -4569,8 +4605,8 @@ mod tests {
 
     /// At a pole of a base that stops at order 3: `evaluate_point` is within 1e-6 of
     /// `want_point`; requests of orders 0 and 1 succeed with that point (to 1e-12) and first
-    /// derivatives within 1e-6 of those at `inside`; second-order ones need the base's order 4, so the limit declines and they
-    /// keep main's status, `NoNormal`.
+    /// derivatives within 1e-6 of those at `inside`; second-order ones need the base's order
+    /// 4, so the limit declines and they keep main's status, `NoNormal`.
     fn assert_capped_base_pole(off: &OffsetSurface, uv: Point2, inside: Point2, want_point: Vec3) {
         let k = &Kernel::default();
         assert_eq!(
@@ -6443,8 +6479,8 @@ mod tests {
             ev_bdy[0][0]
         );
 
-        // The same boundary 100 up, where `|S_u x S_v| = 100 a` falls under `tol` and the record
-        // flags `SS_VMIN`: the collapsed-side limit must not take it for a pole either.
+        // The same boundary 100 up, where `|S_u x S_v| = 100 a` falls under `tol` and the base's
+        // record flags `SS_VMIN`: the collapsed-side limit must not take it for a pole either.
         let p_up = |u: f64, v: f64| CPoint::new(a * (1.0 - 2.0 * v) * u, 100.0 * v, 100.0, NOW);
         let net_up = vec![
             vec![p_up(0.0, 0.0), p_up(0.0, 1.0)],
@@ -6453,6 +6489,7 @@ mod tests {
         let base_up = Surface::from(
             BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net_up, &knots, &knots).unwrap(),
         );
+        assert_ne!(base_singularities(&k, &base_up).unwrap() & SS_VMIN, 0);
         let off_up = Surface::from(OffsetSurface::new(&k, d, base_up, true, SS_VMIN).unwrap());
         let ev_up = off_up
             .evaluate_simple(&k, Point2::new(0.5, 0.0), 0, 0, EvaluateFlags::default())
