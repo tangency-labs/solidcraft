@@ -60,7 +60,6 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec2, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
-use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::brep::{BrepFaceServices, BrepQuery, SideObject, SidedFaceServices};
@@ -73,8 +72,9 @@ use crate::topology::brep::p7::{make_face_with_curves, FaceCurvesInput};
 use crate::topology::brep::planar_section::face_planar_section_curves;
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edge::NotifyEnv;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2::classify_free_curve_on_face;
-use crate::topology::{edge, face, vertex, Brep, BrepId, EdgeId, FaceId, VertexId};
+use crate::topology::{edge, face, vertex, Brep, BrepId, EdgeId, EdgeuseId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_overflow";
 
@@ -721,49 +721,111 @@ fn edge_arcs(
     Ok(arcs)
 }
 
-/// A loop's sampled 3D points and unwrapped UV polygon on a curved `surface`, in order (16
-/// points per curve, its end left out). Returns `None` if a sample fails to drop onto `surface`.
-fn loop_polygon_on_surface(
+/// Determines whether a curved extension's candidate loop `lp` is oriented anticlockwise with
+/// respect to the parent face `f`'s natural surface normal (`OrientType::Same`), from exact
+/// boundary-edge topology and curve tangents (no sampled polygon).
+///
+/// On `f`'s `OrientType::Same` faceuse, `f` lies on the left of every non-seam boundary edgeuse.
+/// An extension face adjacent to `f` outside `f` therefore lies on the left of `lp` (anticlockwise
+/// w.r.t. the surface normal) iff `lp` traverses each shared non-seam boundary edge opposite to
+/// `f`'s `OrientType::Same` edgeuse. Returns `None` if no non-seam boundary edge establishes the
+/// orientation or if two boundary pieces disagree.
+fn curved_loop_ccw(
     k: &Kernel,
+    target: &Brep,
+    same_fu_eus: &[EdgeuseId],
+    boundary: &[(EdgeId, usize)],
     lp: &[LoopCurve],
-    surface: &Surface,
-    natural: &Extent2d,
-    periodic: [bool; 2],
-    pts_3d: &mut Vec<Point3>,
-    uv: &mut Vec<Point2>,
-) -> Result<bool> {
-    let period_u = natural.max().x - natural.min().x;
-    let period_v = natural.max().y - natural.min().y;
-    let mut prev: Option<Point2> = None;
-    for c in lp {
-        let ivl = c.curve.natural_interval();
-        for i in 0..16_u32 {
-            let t = if c.orient == OrientType::Same {
-                f64::from(i) / 16.0
-            } else {
-                1.0 - f64::from(i) / 16.0
-            };
-            let p = c.curve.evaluate_point(k, ivl.evaluate(t))?;
-            let dropped =
-                surface.drop_point::<NoObject>(k, p, natural, &DropPointOptions::default())?;
-            if !dropped.success {
-                return Ok(false);
-            }
-            let mut q = dropped.result_uv;
-            if let Some(last) = prev {
-                if periodic[0] && period_u > 0.0 {
-                    q.x -= ((q.x - last.x) / period_u).round() * period_u;
+) -> Result<Option<bool>> {
+    let mut decided: Option<bool> = None;
+    for &(e, lp_idx) in boundary {
+        let mut matched: Option<EdgeuseId> = None;
+        let mut multiple = false;
+        for &eu in same_fu_eus {
+            if eu1::edge(target, eu)? == Some(e) {
+                if matched.is_some() {
+                    multiple = true;
+                    break;
                 }
-                if periodic[1] && period_v > 0.0 {
-                    q.y -= ((q.y - last.y) / period_v).round() * period_v;
-                }
+                matched = Some(eu);
             }
-            prev = Some(q);
-            pts_3d.push(p);
-            uv.push(q);
+        }
+        // Skip seam/slit edges (two opposite edgeuses on the same faceuse) and edges not on `f`.
+        let (Some(eu), false) = (matched, multiple) else {
+            continue;
+        };
+        let Some(lp_curve) = lp.get(lp_idx) else {
+            return Ok(None);
+        };
+        let lp_ivl = lp_curve.curve.natural_interval();
+        let d_lp = lp_curve
+            .curve
+            .evaluate(k, lp_ivl.evaluate(0.5), 1, true, false)?;
+        let [p_mid, d1_lp, ..] = *d_lp.as_slice() else {
+            return Ok(None);
+        };
+        let t_loop_raw = if lp_curve.orient == OrientType::Same {
+            d1_lp
+        } else {
+            -d1_lp
+        };
+        let Ok(t_loop) = t_loop_raw.unitize() else {
+            return Ok(None);
+        };
+        let e_curve =
+            edge::curve(target, e)?.ok_or_else(|| input_missing(OverflowInput::EdgeCurve))?;
+        let e_ivl = edge::interval(target, e)?;
+        let dropped = e_curve.drop_point(
+            k,
+            &e_ivl,
+            p_mid,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !dropped.success {
+            return Ok(None);
+        }
+        let d_e = e_curve.evaluate(k, dropped.parameter, 1, true, false)?;
+        let [_, d1_e, ..] = *d_e.as_slice() else {
+            return Ok(None);
+        };
+        let eu_orient = eu1::orientation(target, eu)?;
+        let t_eu_raw = if eu_orient == OrientType::Same {
+            d1_e
+        } else {
+            -d1_e
+        };
+        let Ok(t_eu) = t_eu_raw.unitize() else {
+            return Ok(None);
+        };
+        let dot = t_loop.dot(t_eu);
+        if dot.abs() <= 0.5 {
+            return Ok(None);
+        }
+        let piece_ccw = dot < 0.0;
+        if let Some(prev) = decided {
+            if prev != piece_ccw {
+                return Ok(None);
+            }
+        } else {
+            decided = Some(piece_ccw);
         }
     }
-    Ok(true)
+    Ok(decided)
+}
+
+/// Reverses a loop in place, flipping every curve's traversal orientation.
+fn reverse_loop(lp: &mut [LoopCurve]) {
+    lp.reverse();
+    for c in lp {
+        c.orient = if c.orient == OrientType::Same {
+            OrientType::Opposite
+        } else {
+            OrientType::Same
+        };
+    }
 }
 
 /// `sm_LoopPolygon`: a loop's sampled polygon on the plane `(at, x, y)`, in order (16
@@ -871,7 +933,7 @@ enum ExtendSurface {
     Curved {
         surface: Box<Surface>,
         natural: Extent2d,
-        periodic: [bool; 2],
+        same_fu_eus: Vec<EdgeuseId>,
     },
 }
 
@@ -1001,14 +1063,22 @@ pub fn extend(
         None if allow_curved => {
             let cloned = surface.clone_for_evaluation()?;
             let natural = cloned.natural_uv_domain_with_nurb(k)?;
-            let periodic = [
-                cloned.is_periodic(k, &natural, SurfParamType::U)?,
-                cloned.is_periodic(k, &natural, SurfParamType::V)?,
-            ];
+            let (fu0, fu1) = face::p2::faceuses(target, f)?;
+            let same_fu = [fu0, fu1].into_iter().flatten().find(|&fu| {
+                target
+                    .faceuse(fu)
+                    .is_ok_and(|rec| rec.orientation == OrientType::Same)
+            });
+            let Some(same_fu) = same_fu else {
+                return Ok(ExtendOutcome::Refused(
+                    "Fillet Error: a curved face to extend has no naturally oriented faceuse",
+                ));
+            };
+            let same_fu_eus = eu1::faceuse_edgeuses(target, same_fu, false, None)?;
             ExtendSurface::Curved {
                 surface: Box::new(cloned),
                 natural,
-                periodic,
+                same_fu_eus,
             }
         }
         None => {
@@ -1276,6 +1346,7 @@ pub fn extend(
                 for arc in arcs {
                     let mut ext = make_ext(&ext_surf)?;
                     chain_loop(&mut ext)?;
+                    let mut boundary: Vec<(EdgeId, usize)> = Vec::new();
                     let mut from = ends[1];
                     for piece in arc {
                         let (a, bb) = curve_ends(k, &piece)?;
@@ -1284,7 +1355,9 @@ pub fn extend(
                         } else {
                             a
                         };
+                        let idx = ext.lp.len();
                         add_curve(k, &mut ext.lp, piece, from, to)?;
+                        boundary.push((c1, idx));
                         ext.along_pieces.push((from, to));
                         from = to;
                     }
@@ -1302,11 +1375,29 @@ pub fn extend(
                         ExtendSurface::Curved {
                             surface,
                             natural,
-                            periodic,
-                        } => takes_off_on_surface(
-                            k, target, &ext, &runs, &chain, surface, natural, *periodic, blended,
-                            fills_void,
-                        )?,
+                            same_fu_eus,
+                        } => {
+                            if let Some(ccw) = takes_off_on_surface(
+                                k,
+                                target,
+                                &ext,
+                                &runs,
+                                &chain,
+                                surface,
+                                natural,
+                                same_fu_eus,
+                                &boundary,
+                                blended,
+                                fills_void,
+                            )? {
+                                if !ccw {
+                                    reverse_loop(&mut ext.lp);
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        }
                     };
                     if accepted {
                         candidates.push(ext);
@@ -1321,6 +1412,7 @@ pub fn extend(
             }
             let mut ext = make_ext(&ext_surf)?;
             chain_loop(&mut ext)?;
+            let mut boundary: Vec<(EdgeId, usize)> = Vec::new();
             // the end to the way's first vertex
             let here = ends[1];
             let first_v = way.verts.first().ok_or_else(|| null_defect(WAY_VERTS))?;
@@ -1334,7 +1426,11 @@ pub fn extend(
                     Some(line)
                 };
                 if let Some(piece) = piece {
+                    let idx = ext.lp.len();
                     add_curve(k, &mut ext.lp, piece, here, first_p)?;
+                    if let Some(c) = crosses[1] {
+                        boundary.push((c, idx));
+                    }
                 }
                 if crosses[1].is_some() {
                     ext.along_pieces.push((here, first_p));
@@ -1347,7 +1443,9 @@ pub fn extend(
                     way.verts.get(i + 1).ok_or_else(|| null_defect(WAY_VERTS))?,
                 );
                 let (pa, pb) = (vertex::point(target, *va)?, vertex::point(target, *vb)?);
+                let idx = ext.lp.len();
                 add_curve(k, &mut ext.lp, curve, pa, pb)?;
+                boundary.push((e, idx));
                 ext.along.push(e);
             }
             // the way's last vertex to the start
@@ -1362,7 +1460,11 @@ pub fn extend(
                     Some(line)
                 };
                 if let Some(piece) = piece {
+                    let idx = ext.lp.len();
                     add_curve(k, &mut ext.lp, piece, last_p, ends[0])?;
+                    if let Some(c) = crosses[0] {
+                        boundary.push((c, idx));
+                    }
                 }
                 if crosses[0].is_some() {
                     ext.along_pieces.push((last_p, ends[0]));
@@ -1382,11 +1484,29 @@ pub fn extend(
                 ExtendSurface::Curved {
                     surface,
                     natural,
-                    periodic,
-                } => takes_off_on_surface(
-                    k, target, &ext, &runs, &chain, surface, natural, *periodic, blended,
-                    fills_void,
-                )?,
+                    same_fu_eus,
+                } => {
+                    if let Some(ccw) = takes_off_on_surface(
+                        k,
+                        target,
+                        &ext,
+                        &runs,
+                        &chain,
+                        surface,
+                        natural,
+                        same_fu_eus,
+                        &boundary,
+                        blended,
+                        fills_void,
+                    )? {
+                        if !ccw {
+                            reverse_loop(&mut ext.lp);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
             };
             if accepted {
                 candidates.push(ext);
@@ -1505,9 +1625,13 @@ fn takes_off(
     Ok(belongs)
 }
 
-/// Curved-surface counterpart of [`takes_off`]: classifies the interior side of a candidate
-/// loop on `surface` in unwrapped UV space, steps onto `surface` beside the chain's middle,
+/// Curved-surface counterpart of [`takes_off`]: establishes loop orientation exactly from the
+/// parent face's `OrientType::Same` boundary edgeuses ([`curved_loop_ccw`]), steps onto `surface`
+/// beside the chain's middle (rejecting the candidate if the probe does not drop onto `surface`),
 /// and checks that the step lies in the material and on the blended edge's side of the chain.
+///
+/// Returns `Ok(Some(ccw))` when accepted (where `ccw` is `true` if `ext.lp` is already
+/// anticlockwise w.r.t. `surface`'s natural normal), or `Ok(None)` when rejected.
 #[allow(clippy::too_many_arguments)]
 fn takes_off_on_surface(
     k: &Kernel,
@@ -1517,19 +1641,14 @@ fn takes_off_on_surface(
     chain: &[(usize, bool)],
     surface: &Surface,
     natural: &Extent2d,
-    periodic: [bool; 2],
+    same_fu_eus: &[EdgeuseId],
+    boundary: &[(EdgeId, usize)],
     blended: &[EdgeId],
     fills_void: bool,
-) -> Result<bool> {
-    let mut pts_3d = Vec::new();
-    let mut uv = Vec::new();
-    if !loop_polygon_on_surface(k, &ext.lp, surface, natural, periodic, &mut pts_3d, &mut uv)? {
-        return Ok(false);
-    }
-    let area = twice_area(&uv);
-    if area.abs() <= 1e-18 {
-        return Ok(false);
-    }
+) -> Result<Option<bool>> {
+    let Some(ccw) = curved_loop_ccw(k, target, same_fu_eus, boundary, &ext.lp)? else {
+        return Ok(None);
+    };
     let &(r, rev) = chain.first().ok_or_else(|| null_defect(CHAIN_RUNS))?;
     let mid_run = runs.get(r).ok_or_else(|| null_defect(CHAIN_RUNS))?;
     let ivl = mid_run.curve.natural_interval();
@@ -1544,7 +1663,7 @@ fn takes_off_on_surface(
     };
     let dropped_p = surface.drop_point::<NoObject>(k, p, natural, &DropPointOptions::default())?;
     if !dropped_p.success {
-        return Ok(false);
+        return Ok(None);
     }
     let normal = surface
         .evaluate_normal(k, dropped_p.result_uv, Side::Left, Side::Left)?
@@ -1562,25 +1681,33 @@ fn takes_off_on_surface(
     let tan = if rev { -d1 } else { d1 };
     let len = mid_run.ends[0].distance(mid_run.ends[1]);
     let Ok(inward) = normal.cross(tan).unitize() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let side = if area > 0.0 { 1.0 } else { -1.0 };
+    let side = if ccw { 1.0 } else { -1.0 };
     let mut step = 0.01 * len;
-    let width = pts_3d
-        .iter()
-        .map(|&q| (q - p).dot(inward * side))
-        .fold(0.0_f64, f64::max);
-    if width > 0.0 {
-        step = step.min(0.5 * width);
+    if let Some(rest) = ext.lp.get(chain.len()..) {
+        for c in rest {
+            let dropped = c.curve.drop_point(
+                k,
+                &c.curve.natural_interval(),
+                p,
+                None,
+                BIG_DOUBLE,
+                None,
+                SolverOperation::Minimize,
+            )?;
+            if dropped.success && dropped.distance > 0.0 {
+                step = step.min(0.5 * dropped.distance);
+            }
+        }
     }
     let raw_probe = p + inward * (side * step);
     let dropped_probe =
         surface.drop_point::<NoObject>(k, raw_probe, natural, &DropPointOptions::default())?;
-    let probe = if dropped_probe.success {
-        surface.evaluate_point(k, dropped_probe.result_uv)?
-    } else {
-        raw_probe
-    };
+    if !dropped_probe.success {
+        return Ok(None);
+    }
+    let probe = surface.evaluate_point(k, dropped_probe.result_uv)?;
     let location = material_location(k, target, probe)?;
     let mut belongs = location
         == if fills_void {
@@ -1619,7 +1746,7 @@ fn takes_off_on_surface(
     if off.dot(inward) * side <= 0.0 {
         belongs = false;
     }
-    Ok(belongs)
+    Ok(belongs.then_some(ccw))
 }
 
 /// `sm_MakeExtensionFace`: the face on the plane through `ext.at` square to `ext.normal`
@@ -1642,37 +1769,10 @@ pub fn make_extension_face(
     tol: f64,
 ) -> Result<FaceId> {
     let (surface, natural) = if let Some(surface) = ext.surface.take() {
+        if ext.lp.is_empty() {
+            return Err(defect("a curved extension's loop is empty"));
+        }
         let natural = surface.natural_uv_domain_with_nurb(k)?;
-        let periodic = [
-            surface.is_periodic(k, &natural, SurfParamType::U)?,
-            surface.is_periodic(k, &natural, SurfParamType::V)?,
-        ];
-        let mut pts_3d = Vec::new();
-        let mut uv = Vec::new();
-        if !loop_polygon_on_surface(
-            k,
-            &ext.lp,
-            &surface,
-            &natural,
-            periodic,
-            &mut pts_3d,
-            &mut uv,
-        )? || uv.is_empty()
-        {
-            return Err(defect(
-                "a curved extension's loop gives no UV points on its surface",
-            ));
-        }
-        if twice_area(&uv) < 0.0 {
-            ext.lp.reverse();
-            for c in &mut ext.lp {
-                c.orient = if c.orient == OrientType::Same {
-                    OrientType::Opposite
-                } else {
-                    OrientType::Same
-                };
-            }
-        }
         (surface, natural)
     } else {
         let (x, y) = plane_axes(ext.normal)?;

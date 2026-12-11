@@ -20734,7 +20734,7 @@ fn chamfer_upright_edges_ending_on_narrow_strip_beside_cross_cylinders() {
         if all_on {
             all_fixes();
         } else {
-            solidcore_ops::session::set_fixes(std::iter::empty::<&str>()).unwrap();
+            solidcore_ops::session::set_thread_fixes(std::iter::empty::<&str>()).unwrap();
         }
         let shaft = make_box([-6.5, -6.75, -33.0], [13.0, 13.5, 29.0]).unwrap();
         let part = boolean(rod(0.0, 7.5, 15.0), shaft, BooleanOp::Union)
