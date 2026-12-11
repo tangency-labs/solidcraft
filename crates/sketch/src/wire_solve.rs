@@ -262,6 +262,8 @@ pub enum WireConstraintKind {
     Coincident { a: WirePoint, b: WirePoint },
     /// A fit point on the infinite line through a drawn 3D line.
     PointOnLine { p: WirePoint, line: String },
+    /// A point held at the middle of a straight line in three dimensions.
+    Midpoint { p: WirePoint, line: String },
     /// A fit point held where it was fixed. With `exprs`, those coordinates follow the design's
     /// parameters (applied before each solve).
     Fix {
@@ -349,7 +351,7 @@ impl WireConstraintKind {
         let ends = |line: &str| [WirePoint { wire: line.to_string(), index: 0 }, WirePoint { wire: line.to_string(), index: 1 }];
         match self {
             WireConstraintKind::Coincident { a, b } => vec![a.clone(), b.clone()],
-            WireConstraintKind::PointOnLine { p, line } => {
+            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } => {
                 let mut v = vec![p.clone()];
                 v.extend(ends(line));
                 v
@@ -380,7 +382,7 @@ impl WireConstraintKind {
     pub fn wires(&self) -> Vec<&str> {
         match self {
             WireConstraintKind::Coincident { a, b } => vec![&a.wire, &b.wire],
-            WireConstraintKind::PointOnLine { p, line } => vec![&p.wire, line],
+            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } => vec![&p.wire, line],
             WireConstraintKind::Fix { p, .. } => vec![&p.wire],
             WireConstraintKind::AlongAxis { line, .. } => vec![line],
             WireConstraintKind::Distance { a, b, .. } | WireConstraintKind::AxisDistance { a, b, .. } => vec![&a.wire, &b.wire],
@@ -522,6 +524,7 @@ impl WireConstraintKind {
         let zero = V { x: T::num(0.0), y: T::num(0.0), z: T::num(0.0) };
         let p = |i: usize| at.get(i).copied().unwrap_or(zero);
         match self {
+            WireConstraintKind::Midpoint { .. } => out.extend(constraint::values::midpoint(p(0), p(1), p(2))),
             WireConstraintKind::Coincident { .. } => out.extend((p(0) - p(1)).xyz()),
             WireConstraintKind::PointOnLine { .. } => {
                 out.extend(constraint::values::point_on_curve(p(0), at.get(1..).unwrap_or(&[])));
@@ -636,7 +639,7 @@ impl WireConstraintKind {
         use WireConstraintKind::*;
         match (self, o) {
             (Coincident { a, b }, Coincident { a: c, b: d }) => (a == c && b == d) || (a == d && b == c),
-            (PointOnLine { p, line }, PointOnLine { p: q, line: m }) => p == q && line == m,
+            (Midpoint { p, line }, Midpoint { p: q, line: m }) | (PointOnLine { p, line }, PointOnLine { p: q, line: m }) => p == q && line == m,
             (Fix { p, .. }, Fix { p: q, .. }) => p == q,
             (AlongAxis { line, axis }, AlongAxis { line: m, axis: b }) => line == m && axis == b,
             (Parallel { a, b }, Parallel { a: c, b: d })
@@ -1871,7 +1874,11 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
                 && ids.curves.get(id).is_some_and(|i| matches!(sk.curves.get(*i).map(|c| &c.kind), Some(crate::model::CurveKind::Line { .. }))))
     };
     match k {
-        WireConstraintKind::PointOnLine { line: l, .. } | WireConstraintKind::AlongAxis { line: l, .. } if !line(l) => {
+        WireConstraintKind::Midpoint { line: l, .. }
+        | WireConstraintKind::PointOnLine { line: l, .. }
+        | WireConstraintKind::AlongAxis { line: l, .. }
+            if !line(l) =>
+        {
             return bad(format!("`{l}` is not a 3D line, an included straight model edge or a 2D line"));
         }
         WireConstraintKind::PointOnCurve { p, curve } => {

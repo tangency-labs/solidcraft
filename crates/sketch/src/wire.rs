@@ -855,7 +855,8 @@ impl Sketch {
                     remap(a)?;
                     remap(b)?;
                 }
-                WireConstraintKind::PointOnLine { p, .. }
+                WireConstraintKind::Midpoint { p, .. }
+                | WireConstraintKind::PointOnLine { p, .. }
                 | WireConstraintKind::Fix { p, .. }
                 | WireConstraintKind::OnPlane { p, .. }
                 | WireConstraintKind::PlaneDistance { p, .. }
