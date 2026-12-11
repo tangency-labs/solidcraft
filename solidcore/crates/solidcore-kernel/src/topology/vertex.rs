@@ -970,6 +970,88 @@ pub fn is_seam_edge(b: &Brep, e: EdgeId) -> Result<bool> {
     Ok(false)
 }
 
+/// Not upstream (#29959): the singular poles of closed faces incident to `v` that `point`
+/// lies on, as `(face, side_bit)`: `point` is within the seam near-miss distance (scaled
+/// with the point's coordinates) of a pole side returned by `GetSingularities` on a
+/// surface that is closed in the transverse parameter direction (so a seam ends at that
+/// pole). Moving a vertex off such a pole along its seam exposes an unedged seam stub and
+/// triggers `SmFace::Test #31` (`Face missing SeamEdge`). Open pinched patches (no seam)
+/// are excluded.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; those of [`faces`] and of unported or
+/// cancelled surface queries.
+pub(crate) fn poles_at(
+    k: &Kernel,
+    b: &Brep,
+    v: VertexId,
+    point: Point3,
+) -> Result<Vec<(FaceId, u32)>> {
+    use crate::geom::extent2d::{SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX, SS_VMIN};
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    let near_miss =
+        (1000.0 * crate::math::EFF_ZERO).max(crate::math::EFF_ZERO * (1.0 + point.max_dimension()));
+    let mut poles = Vec::new();
+    for f in faces(b, v)? {
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        // Fast path: surfaces that cannot have a singular pole side skip `get_singularities`,
+        // `natural_uv_domain_with_nurb`, and `is_closed`.
+        match surface.kind() {
+            SurfaceKind::Plane(_) | SurfaceKind::SurfOfExtrusion(_) => continue,
+            SurfaceKind::Cone(c) if c.cylinder => continue,
+            SurfaceKind::Torus(t) if t.minor_radius < t.major_radius => continue,
+            _ => {}
+        }
+        let sing = match surface.get_singularities(k, true, false) {
+            Ok(r) => r,
+            Err(e) if !e.is_unported_or_cancelled() => continue,
+            Err(e) => return Err(e),
+        };
+        if sing.singular == SS_NONE {
+            continue;
+        }
+        let Some(pole_pts) = sing.pole_points else {
+            continue;
+        };
+        let mut dom = None;
+        for (bit, pole_pt, seam_dir) in [
+            (SS_UMIN, pole_pts[0], SurfParamType::V),
+            (SS_VMIN, pole_pts[1], SurfParamType::U),
+            (SS_UMAX, pole_pts[2], SurfParamType::V),
+            (SS_VMAX, pole_pts[3], SurfParamType::U),
+        ] {
+            let d = point.distance(pole_pt);
+            if (sing.singular & bit) == 0 || d >= near_miss || d.is_nan() {
+                continue;
+            }
+            let domain = match dom {
+                Some(existing) => existing,
+                None => match surface.natural_uv_domain_with_nurb(k) {
+                    Ok(d) => {
+                        dom = Some(d);
+                        d
+                    }
+                    Err(e) if !e.is_unported_or_cancelled() => break,
+                    Err(e) => return Err(e),
+                },
+            };
+            let closed = match surface.is_closed(k, &domain, seam_dir, None, false) {
+                Ok((c, _)) => c,
+                Err(e) if !e.is_unported_or_cancelled() => false,
+                Err(e) => return Err(e),
+            };
+            if closed && !poles.contains(&(f, bit)) {
+                poles.push((f, bit));
+            }
+        }
+    }
+    Ok(poles)
+}
+
 /// `IsTopologicalVertex`: whether the vertex could be removed without changing the
 /// B-rep's shape: it joins exactly two different edges, is not on a pole, the edges'
 /// curves meet at the same parameter (unless both are lines) and leave the vertex
@@ -3734,5 +3816,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn poles_at_finds_closed_sphere_poles_and_ignores_off_pole_points() {
+        let mut k = Kernel::default();
+        let ball =
+            crate::primitive::api_primitives::create_sphere(&mut k, Point3::ZERO, 10.0).unwrap();
+        let pole_v = ball
+            .vertices()
+            .ids()
+            .find(|&v| ball.vertex(v).unwrap().point.z > 0.0)
+            .unwrap();
+        let north = Point3::new(0.0, 0.0, 10.0);
+        let at_pole = poles_at(&k, &ball, pole_v, north).unwrap();
+        assert_eq!(at_pole.len(), 1, "north pole should report one pole side");
+        let off_pole = Point3::new(1e-5, 0.0, 10.0);
+        assert!(
+            poles_at(&k, &ball, pole_v, off_pole).unwrap().is_empty(),
+            "point 1e-5 off the north pole must not classify as on-pole"
+        );
     }
 }

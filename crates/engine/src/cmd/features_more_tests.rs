@@ -1470,20 +1470,24 @@ fn emboss_more_faces_refuse_the_top_a_round_pick_was_moved_to() {
 }
 
 #[test]
-fn emboss_with_no_face_on_a_tangent_plane_beside_a_drilled_wall_is_refused_not_raised_flat() {
-    // #21195: a wall the wrap cannot take (a hole through it, so not two arcs and two lines) is
-    // still the wall the sketch touches. With no flat face under the profile, the emboss is
-    // refused; it must not become a flat block standing off the cylinder on the sketch's plane.
+fn emboss_on_a_tangent_plane_beside_a_drilled_wall_wraps_round_it_not_raised_flat() {
+    // #21195: a wall with a hole through it is still the wall the sketch touches; the emboss
+    // must not become a flat block standing off the cylinder on the sketch's plane. #29571: the
+    // hole's rims are a quarter turn from the profile, so they do not stop the wrap either.
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 40, "operation": "new", "body_name": "Can"}));
     run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 60, "base": [-30, 0, 20], "axis": "X", "operation": "cut", "targets": ["Can"]}));
     run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Label"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, 15], "p1": [5, 25]}));
     run(&mut s, "sketch.finish", json!({}));
-    let saved = s.doc.to_json();
-    let e = s.execute("solid.emboss", &json!({"sketch": "Label", "depth": 1})).unwrap_err().to_string();
-    assert!(e.contains("cylinder"), "{e}");
-    assert_eq!(s.doc.to_json(), saved);
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "Label", "depth": 1}));
+    let after = volume(&mut s);
+    // The 10 x 10 mm profile wrapped 1 mm out from radius 20: 100 * (21^2 - 20^2) / (2 * 20).
+    assert!(rel(after - before, 102.5) < 1e-6, "{before} -> {after}");
+    // Inside the wrapped band, and outside it where a flat block's corner would stand.
+    assert!(in_body(&s, "Can", round_z(20.5, 0.2, 20.0)));
+    assert!(!in_body(&s, "Can", [-4.9, 20.9, 24.9]));
 }
 
 #[test]
@@ -6782,6 +6786,36 @@ fn a_draft_past_where_a_short_walls_sides_meet_ends_the_wall_in_a_point() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #30176: a block's four sides drafted in about the bottom at atan 0.8 (38.6598... deg) lean in
+/// 0.8 per unit of height. On a 40 × 40 × 25 block they meet in one point at the top, so the
+/// top closes to nothing and the block becomes a pyramid, 40² × 25 / 3 = 13333.333333333 with
+/// 5 faces, 8 edges and 5 vertices. Each edge of the top is cut by both its neighbours only at
+/// the apex, so none was mated: the top kept its old loop, and the sides' edges that closed
+/// at the apex were refused as edges that vanish. On a 60 × 40 block the sides meet in a ridge
+/// 20 long instead (the top's long edges mate, its short ones close): 40 × 20 × 25 / 2
+/// (the prism under the ridge) + 40² × 25 / 3 (the two half pyramids) = 23333.333333333,
+/// which built before.
+#[test]
+fn a_draft_whose_sides_meet_in_a_point_at_the_top_makes_a_pyramid() {
+    let angle = format!("{} deg", cad_geom::det::atan(0.8).to_degrees());
+    for (length, want, counts) in
+        [(40.0, 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 8, 5]), (60.0, 40.0 * 20.0 * 25.0 / 2.0 + 40.0 * 40.0 * 25.0 / 3.0, [1, 5, 9, 6])]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": length, "width": 40, "height": 25, "corner": [0, 0, 0], "body_name": "Block"}));
+        let sides = [[0.0, 20.0, 12.5], [length, 20.0, 12.5], [length / 2.0, 0.0, 12.5], [length / 2.0, 40.0, 12.5]];
+        let draft =
+            json!({"body": "Block", "faces": sides, "angle": angle, "neutral": {"origin": [0, 0, 0], "normal": [0, 0, 1]}, "pull": [0, 0, 1]});
+        s.execute("solid.draft", &draft).unwrap_or_else(|e| panic!("{length} long: {e}"));
+        let v = body_volume(&s, "Block");
+        assert!((v - want).abs() < 1e-9 * want, "{length} long: {v} against {want}");
+        let state = s.model.state();
+        let b = &state.body("Block").unwrap().body;
+        assert_eq!([b.shell_count(), b.face_count(), b.edge_count(), b.vertex_count()], counts, "{length} long");
+        assert!(b.validity().is_empty(), "{length} long: {:?}", b.validity());
+    }
+}
+
 /// #25712: drafting walls extruded from a slot sketch whose semicircular arc ends sit ~1e-11 mm
 /// off their circles (ordinary sketch-solver rounding) must succeed instead of failing
 /// `AnalyticSupport::build`.
@@ -8156,5 +8190,64 @@ fn bench_edge_mid_sampled_bodies() {
     println!("|---|---|---|---|");
     for r in &rows {
         println!("{r}");
+    }
+}
+
+// Refs #8842: the annular end of a revolved tube must accept a sketch.
+#[test]
+fn revolved_tube_end_accepts_an_exact_face_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,-20],"p1":[15,0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":1,"axis":"Z"}));
+    let attached = run(&mut s, "sketch.create", json!({"plane":{"face":[12,0,20]}}));
+    assert_eq!(attached["attachment"], "exact_face");
+    run(&mut s, "sketch.finish", json!({}));
+    // Annulus radii 15 and 10, height 20: pi * (225 - 100) * 20.
+    let expected = 2500.0 * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5);
+}
+
+// Refs #8890: reference distances can put a larger shallow hole over a bore.
+#[test]
+fn referenced_shallow_hole_can_enlarge_an_existing_bore() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-25,-35],"p1":[25,35]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":1,"distance":"15"}));
+    run(&mut s, "solid.hole", json!({"position":[0,0,15],"diameter":"10","depth":"15"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "depth":"5", "diameter":"22", "position":[23,0,15], "type":"simple",
+            "references":[{"distance":"25","edge":[25,0,15]},
+                          {"distance":"35","edge":[0,-35,15]}]
+        }),
+    );
+    // Stock 50*70*15, radius 5 for the lower 10, radius 11 for the upper 5.
+    let expected = 52500.0 - (25.0 * 10.0 + 121.0 * 5.0) * std::f64::consts::PI;
+    assert!((volume(&mut s) - expected).abs() < 1e-5);
+}
+
+/// #29619: a feature made from a face can be redefined: the new sketch of the face goes before
+/// the feature that reads it.
+#[test]
+fn redefining_a_sweep_or_extrude_of_a_face_keeps_its_sketch_before_it() {
+    for (command, params) in [
+        ("solid.extrude", json!({"face": [5, 5, 5], "face_body": "Base", "distance": 3, "operation": "new"})),
+        ("solid.sweep", json!({"face": [5, 5, 5], "face_body": "Base", "path_sketch": "Sketch1", "path": ["l1"], "operation": "new"})),
+    ] {
+        let mut s = Session::default();
+        let mut run = |id: &str, p: serde_json::Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        run("solid.box", json!({"length": 10, "width": 10, "height": 5, "corner": [0, 0, 0], "body_name": "Base"}));
+        run("sketch.create", json!({"plane": "XZ"}));
+        run("sketch.line", json!({"points": [[5, 5], [5, 25]]}));
+        run("sketch.finish", json!({}));
+        let made = run(command, params.clone())["feature"].as_u64().unwrap();
+        run("timeline.redefine", json!({"feature": made, "command": command, "params": params}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
     }
 }

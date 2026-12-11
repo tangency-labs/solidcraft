@@ -1,0 +1,1 @@
+make: a solid loft along three or more guide rails makes one wall face from each closed spline or ellipse in its sections, as along fewer rails, not one face per span (#25084)

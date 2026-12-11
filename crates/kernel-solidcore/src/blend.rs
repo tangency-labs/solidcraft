@@ -186,7 +186,8 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 /// `plain` (a blend of `edges` as SMLib builds it), and where SMLib refuses the blend of a
 /// single edge as too large or fails it as an operation, the concave blend whose contact line
 /// runs off the flat face it rolls on, built by carrying that face on
-/// ([`concave_overflow_round`]) as [`fillet_removing`] builds such a round; where that does not
+/// ([`concave_overflow_round`]) as [`fillet_removing`] builds such a round, or for a closed loop
+/// of edges round a boss's foot, by carrying the foot's face on ([`concave_loop_round`]); where that does not
 /// apply, SMLib's error, and where a step of it fails, that step's failure (SMLib's refusal
 /// would name a largest size that fits, which a larger one may still beat). `reach` and `blend`
 /// as for [`concave_overflow_round`].
@@ -195,6 +196,7 @@ pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], re
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
             concave_overflow_round(body, *pick, reach, blend)?.ok_or(e)
         }
+        (Err(e), [_, _, ..]) if loop_may_carry(&e) => concave_loop_round(body, edges, reach, blend)?.ok_or(e),
         (plain, _) => plain,
     }
 }
@@ -219,7 +221,18 @@ fn closed(input: &Body, b: Body) -> Result<Body> {
     }
 }
 
+pub use solidcraft_kernel_api::FilletOverflow;
 pub use solidcraft_kernel_api::FilletTurn;
+
+/// Every fillet this thread makes takes `overflow` until the returned scope is dropped (with
+/// none held, [`FilletOverflow::RollPast`], as fillets were built before the choice, #30466):
+/// what a lone round bigger than a face beside its edge does at that face's far edge.
+pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::OverflowScope {
+    solidcraft_smlib::overflow_scope(match overflow {
+        FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
+        FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
+    })
+}
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
 /// faces around the edges is refused with [`KernelError::TooLarge`] ([`fillet_max`] finds the
@@ -240,7 +253,9 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 /// one of them removes whole is not rounded (the others round what is left of their edges).
 /// Where SMLib refuses the round of a single edge as too large or fails it as an operation, the
 /// concave round whose contact line runs off the flat face it rolls on is built by carrying that
-/// face on ([`concave_overflow_round`]); where that does not apply, SMLib's error.
+/// face on ([`concave_overflow_round`]), and the round of a closed loop of edges round a boss's
+/// foot by carrying the foot's face on ([`concave_loop_round`]); where that does not apply,
+/// SMLib's error.
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
@@ -256,6 +271,9 @@ pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
                     None => Err(crate::failure::remember(e, code)),
                 }
             }
+            _ if loop_may_carry(&e) => concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))?
+                .map(|b| (b, Vec::new()))
+                .ok_or(e),
             _ => Err(e),
         },
         Err(e) => Err(e),
@@ -392,6 +410,52 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, blend: impl Fn(&Body) -
     }
 }
 
+/// Whether a refusal of a round of several edges may be a loop round a boss's foot running off
+/// its flat face ([`concave_loop_round`]): SMLib sized it as too large (a contact line leaves
+/// the face it rolls on). Never a refusal of the input, and not a failure of the operation,
+/// whose cause may lie elsewhere (a rollover at a notch beside the foot, which carrying the
+/// face on would build over).
+fn loop_may_carry(e: &KernelError) -> bool {
+    matches!(e, KernelError::TooLarge(_))
+}
+
+/// A concave round of a closed loop of edges round a boss standing on a flat face (its foot),
+/// whose contact line runs off that face where the face turns away within the round's width (a
+/// boss's foot near a block's rounded edge), which SMLib refuses: [`concave_overflow_round`]
+/// for a whole loop. The kernel says where it applies and measures the slab
+/// ([`solidcore_ops::carried_loop_ordered`]); the face is carried on behind its plane as that
+/// slab, the loop rounded on that body, and of the material the round adds, what stands over the
+/// plane's faces joined to the body ([`solidcore_ops::carry_on_loop`]). So the round ends where
+/// the face ends, carried on square to it. `Ok(None)` where that does not apply or the round
+/// fails on the carried-on body too. Its steps are checked as they are built whatever the
+/// evaluation checks.
+fn concave_loop_round(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_loop(body, picks, reach, blend)).0
+}
+
+/// [`concave_loop_round`]'s steps: where it applies, the kernel's recipe
+/// ([`solidcore_ops::carry_on_loop`]) on this body's operations.
+fn carried_on_loop(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    if picks.len() < 2 {
+        return Ok(None);
+    }
+    let Ok((mut picked, _)) = crate::blend_smlib::picked_edges(body, picks) else { return Ok(None) };
+    // several picks along one edge are that edge once
+    picked.sort_unstable();
+    picked.dedup();
+    let Some(&first) = picked.first() else { return Ok(None) };
+    let Some(form) = body.ops_body() else { return Ok(None) };
+    let (ops, order) = &*form;
+    let Ok(Some(plan)) = solidcore_ops::carried_loop_ordered(ops, order, &picked, reach) else { return Ok(None) };
+    let rec = Faces::of(body)?;
+    let steps = CarryOn { body, faces: Some((&rec, first)) };
+    match solidcore_ops::carry_on_loop(&steps, body, &plan, body.size(), blend) {
+        Ok(Some(b)) => Ok(Some(b.without_history())),
+        Ok(None) => Ok(None),
+        Err(f) => Err(carried_on_failure(failed_step(f))),
+    }
+}
+
 /// The operations [`solidcore_ops::carry_on`] and [`solidcore_ops::fill_past_rim`] run on
 /// `body`'s blend: this adapter's own, each recording its history. `faces`: `body`'s faces and
 /// the picked edge, for the steps that read them.
@@ -429,6 +493,13 @@ impl solidcore_ops::CarryOnOps for CarryOn<'_> {
         let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
         // the face itself, by its index, for its sheet
         crate::surfaces::taken(self.body, &rec.rec, &[(face, false)])
+    }
+
+    fn faces_sheet(&self, faces: &[usize]) -> Result<Body> {
+        let (rec, _) = self.faces.ok_or_else(|| KernelError::Invalid("no faces to take a sheet of".into()))?;
+        // the faces themselves, by their indices, for one sheet
+        let picked: Vec<(usize, bool)> = faces.iter().map(|&f| (f, false)).collect();
+        crate::surfaces::taken(self.body, &rec.rec, &picked)
     }
 
     fn thicken_both_sides(&self, sheet: &Body, thickness: f64) -> Result<Body> {
@@ -1818,6 +1889,48 @@ mod tests {
             assert!(m.shells == 1 && (full - added).abs() < 0.05, "r {r}: added {added} of {full}");
             assert!(m.bbox.min.dist(before.bbox.min) < 1e-9 && m.bbox.max.dist(before.bbox.max) < 1e-9, "r {r}: {:?}", m.bbox);
         }
+    }
+
+    /// A D-shaped boss (R17.5, flats 16.5 from its axis, 18.5 tall) on a block 67.5 x 40.5 x 47
+    /// whose face it stands on is rounded R6.5 at its edges, so the face is flat only to 17 from
+    /// its middle. Its whole base rounded R4: the round's contact runs 4 mm out on the face, past
+    /// the flat part along the flats and the arcs' ends, which SMLib refuses; carried on round
+    /// the whole loop it builds. Bounds by hand: no more than the round on an unbounded face,
+    /// A L0 + M x turning = 395.30 (A = (1 - pi/4) 16, M = 64 (5/6 - pi/4), L0 the D outline
+    /// 109.5011, turning 4.9238 rad of arc and four mitres of 2 tan(0.16985)); no less than the
+    /// arcs' stretches whose whole section stays on the flat face, 21.5 |sin phi| <= 17,
+    /// |phi| <= 52.25 deg each side: 4 x 0.91193 x (17.5 A + M) = 230.4. One closed shell, in
+    /// the block and boss's box.
+    #[test]
+    fn a_round_round_a_boss_foot_runs_on_past_where_its_face_turns_into_a_round() {
+        let (cx, cz, back) = (33.75, 23.5, 40.5);
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(67.5, back, 47.0)).unwrap();
+        let block =
+            fillet(&block, &[Vec3::new(cx, back, 0.0), Vec3::new(cx, back, 47.0), Vec3::new(0.0, back, cz), Vec3::new(67.5, back, cz)], 6.5).unwrap();
+        let boss = crate::cylinder(Vec3::new(cx, back, cz), Vec3::Y, 17.5, 18.5).unwrap();
+        let mut body = crate::boolean(&block, &boss, crate::BoolOp::Union).unwrap().unwrap();
+        for (lo, hi) in [(cz + 16.5, cz + 40.0), (cz - 40.0, cz - 16.5)] {
+            let cut = crate::box_solid(Vec3::new(cx - 25.0, back, lo), Vec3::new(cx + 25.0, back + 25.0, hi)).unwrap();
+            body = crate::boolean(&body, &cut, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        let before = crate::measure(&body).unwrap();
+        let at = |deg: f64| Vec3::new(cx + 17.5 * deg.to_radians().det_cos(), back, cz + 17.5 * deg.to_radians().det_sin());
+        // every piece of the loop (the cuts split the base's arcs): points along both arcs, and
+        // the flats' lines
+        let mut picks: Vec<Vec3> =
+            (-6..=6).map(|k| at(f64::from(k) * 10.0 + 5.0)).chain((-6..=6).map(|k| at(180.0 + f64::from(k) * 10.0 + 5.0))).collect();
+        picks.retain(|p| (p.z - cz).abs() < 16.0);
+        picks.extend([Vec3::new(cx, back, cz + 16.5), Vec3::new(cx, back, cz - 16.5)]);
+        assert!(crate::blend_smlib::fillet(&body, &picks, 4.0, FilletTurn::Mitre).is_err(), "SMLib alone refuses it");
+        let (rounded, gone) = fillet_removing(&body, &picks, 4.0, FilletTurn::Mitre).unwrap();
+        assert!(gone.is_empty());
+        let m = crate::measure(&rounded).unwrap();
+        let added = m.volume - before.volume;
+        eprintln!("D boss R4 carried on round its foot: added {added:.4} mm3");
+        assert!(m.shells == 1 && (230.4..=395.31).contains(&added), "added {added}");
+        assert!(m.bbox.min.dist(before.bbox.min) < 1e-6 && m.bbox.max.dist(before.bbox.max) < 1e-6, "{:?}", m.bbox);
+        let valid = crate::validity(&rounded);
+        assert!(valid.ok(), "{valid:?}");
     }
 
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].

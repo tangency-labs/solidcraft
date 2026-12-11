@@ -172,6 +172,7 @@ impl Design {
                         let kind = solidcraft_doc::FeatureKind::Split {
                             body: solidcraft_doc::BodyName(body.0.clone()),
                             plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
+                            keep_name_at: None,
                             tool: None,
                             tool_plane: false,
                             tool_sheet: solidcraft_doc::SplitSheet::default(),

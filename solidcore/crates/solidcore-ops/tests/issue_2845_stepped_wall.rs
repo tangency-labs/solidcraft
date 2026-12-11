@@ -23,7 +23,10 @@ use solidcore::kernel::Kernel;
 use solidcore::surface::procedural_blend::BlendRef;
 use solidcore::topology::face;
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{blend, make_box, session, Blend, Body, BooleanOp, CheckLevel, Corners};
+use solidcore_ops::{
+    blend, blend_with, make_box, session, Blend, BlendOptions, Body, BooleanOp, CheckLevel,
+    Corners, EdgeOverflow,
+};
 use solidcore_record::brep::Brep as Record;
 use std::io::Read as _;
 
@@ -55,10 +58,10 @@ fn both_rounds_that_fit_build_their_closed_form() {
     }
 }
 
-/// Past the wall's 4 mm the round overflows the wall and is trimmed at its crease with the
-/// wall's inner face ([`trimmed_at_its_crease`]), as on the record body below.
+/// Past the wall's 4 mm the round keeps the back face's inner edge
+/// ([`keeping_the_inner_edge`]), as on the record body below.
 #[test]
-fn the_wall_alone_past_its_width_is_trimmed_at_its_crease() {
+fn the_wall_alone_past_its_width_keeps_the_inner_edge() {
     all_fixes();
     for r in [4.5, 5.0, 6.0] {
         let b = stepped_wall();
@@ -67,7 +70,7 @@ fn the_wall_alone_past_its_width_is_trimmed_at_its_crease() {
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let v = volume(&b);
         assert!(
-            (v - trimmed_at_its_crease(r)).abs() <= 1e-9 * v,
+            (v - keeping_the_inner_edge(r)).abs() <= 1e-9 * v,
             "r {r}: {v}"
         );
     }
@@ -103,14 +106,27 @@ fn recorded_stepped_wall() -> Body {
     Body::from_record(&record, true).unwrap().0
 }
 
-/// The overflow trimmed at its crease (docs/generic-blend.md section 3.4): the round on the
-/// continued faces, centred on x = y = 20 - r, is
-/// trimmed at its crease with the wall's inner face x = 16. Each section z in (-40, 2) loses
-/// the square [16, 20] x [20 - r, 20] less the disc's part in it,
+/// The overflow trimmed at its crease (docs/generic-blend.md section 3.4), as a round of
+/// several is: the round on the continued faces, centred on x = y = 20 - r, is trimmed at
+/// its crease with the wall's inner face x = 16. Each section z in (-40, 2) loses the square
+/// [16, 20] x [20 - r, 20] less the disc's part in it,
 /// A(r) = 4 r - int_{r - 4}^{r} sqrt(r^2 - t^2) dt, over the wall's 42.
 fn trimmed_at_its_crease(r: f64) -> f64 {
     let under = |u: f64| u / 2.0 * (r * r - u * u).max(0.0).sqrt() + r * r / 2.0 * det::asin(u / r);
     9520.0 - 42.0 * (4.0 * r - (under(r) - under(r - 4.0)))
+}
+
+/// The round past the 4 mm back face keeps that face's inner edge (x = 16, y = 20;
+/// docs/generic-blend.md section 3.4, #30466): the ball is tangent to the outer face x = 20,
+/// its centre x = 20 - r, and passes through the inner edge, its centre
+/// y = 20 - xc with xc = sqrt(r^2 - (r - 4)^2). Each section z in (-40, 2) loses the region
+/// above that arc, `A(r) = r xc - int_0^xc sqrt(r^2 - t^2) dt`, over the wall's 42. (On the
+/// back face continued past the inner edge and trimmed at its crease with x = 16, it lost
+/// 4 r - int_{r - 4}^{r} sqrt(r^2 - t^2) dt and swallowed that edge.)
+fn keeping_the_inner_edge(r: f64) -> f64 {
+    let under = |u: f64| u / 2.0 * (r * r - u * u).max(0.0).sqrt() + r * r / 2.0 * det::asin(u / r);
+    let xc = (r * r - (r - 4.0) * (r - 4.0)).sqrt();
+    9520.0 - 42.0 * (r * xc - under(xc))
 }
 
 /// Past the wall's width on the record body: the round's End on the ledge's top caps along
@@ -129,7 +145,7 @@ fn the_recorded_wall_s_round_past_the_wall_overflows() {
         assert!(report.is_valid(), "r {r}: {report}");
         let v = volume(&b);
         assert!(
-            (v - trimmed_at_its_crease(r)).abs() <= 1e-9 * v,
+            (v - keeping_the_inner_edge(r)).abs() <= 1e-9 * v,
             "r {r}: {v}"
         );
     }
@@ -200,4 +216,29 @@ fn pair_at_the_step_with_only_the_ledge_round_past_its_face() {
 fn pair_at_the_step_with_the_wall_round_reaching_its_rim() {
     // The top section at R4 has four vertices: the back segment vanishes.
     check_pair_at_the_step(4.0, [10, 23, 15]);
+}
+
+/// Rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build), the wall's
+/// round past its 4 mm is trimmed at its crease with the wall's inner face
+/// ([`trimmed_at_its_crease`]), on the boxes and on the record body.
+#[test]
+fn rolling_past_the_wall_alone_past_its_width_is_trimmed_at_its_crease() {
+    all_fixes();
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    for r in [4.5, 5.0, 6.0] {
+        for b in [stepped_wall(), recorded_stepped_wall()] {
+            let e = edge_at(&b, WALL);
+            blend_with(&b, Blend::Round, &[e], &[r], &[], Corners::Filled, rolling)
+                .unwrap_or_else(|e| panic!("r {r}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+            let v = volume(&b);
+            assert!(
+                (v - trimmed_at_its_crease(r)).abs() <= 1e-9 * v,
+                "r {r}: {v}"
+            );
+        }
+    }
 }
