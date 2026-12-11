@@ -331,47 +331,32 @@ pub fn find_infinite_region(
             if edges.is_empty() {
                 return Err(failure(TopologyFailure::NoEdgeToAimAt));
             }
-            let mut distance = crate::math::BIG_DOUBLE;
-            for pass in 0..6 {
-                if pass >= 1 && distance != crate::math::BIG_DOUBLE {
-                    break;
-                }
-                for edge_id in &edges {
-                    // (not upstream) cooperative cancellation once per edge (solidcore#3247)
-                    k.check_cancelled(OP)?;
-                    let record = b.edge(*edge_id)?;
-                    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
-                    let big_tolerance = record.tolerance > 1.01 * b.tolerance();
-                    let repeated =
-                        curve.has_repeated_end_control_points(k, crate::geom::tol::ZONE_TOL_3D)?;
-                    // IsSeam may create UV trim curves; reborrow the edge afterwards.
-                    let seam = edge::is_seam(k, b, *edge_id)?;
-                    let record = b.edge(*edge_id)?;
-                    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
-                    let approximated = is_intersector_approx(curve)?;
-                    let round = if !big_tolerance && !repeated && !seam && !approximated {
-                        0
-                    } else if !big_tolerance && !repeated && !seam && approximated {
-                        1
-                    } else if big_tolerance && !repeated && !seam && approximated {
-                        2
-                    } else if big_tolerance && !repeated && seam && approximated {
-                        3
-                    } else if repeated {
-                        4
-                    } else {
-                        5
-                    };
-                    if pass != round {
-                        continue;
+            if let Some(nearest) = aim_nearest_first(k, b, &edges, ray_start, &parameters)? {
+                direction = nearest;
+            } else {
+                let mut distance = crate::math::BIG_DOUBLE;
+                for pass in 0..6 {
+                    if pass >= 1 && distance != crate::math::BIG_DOUBLE {
+                        break;
                     }
-                    for parameter in parameters {
-                        let point = curve.evaluate_point(k, record.interval.evaluate(parameter))?;
-                        let ray = point - ray_start;
-                        let squared = ray.length_squared();
-                        if squared < distance {
-                            direction = ray;
-                            distance = squared;
+                    for edge_id in &edges {
+                        // (not upstream) cooperative cancellation once per edge (solidcore#3247)
+                        k.check_cancelled(OP)?;
+                        if ray_target_round(k, b, *edge_id)? != pass {
+                            continue;
+                        }
+                        let record = b.edge(*edge_id)?;
+                        let curve =
+                            required(record.curve.as_ref(), "ray target edge without curve")?;
+                        for parameter in parameters {
+                            let point =
+                                curve.evaluate_point(k, record.interval.evaluate(parameter))?;
+                            let ray = point - ray_start;
+                            let squared = ray.length_squared();
+                            if squared < distance {
+                                direction = ray;
+                                distance = squared;
+                            }
                         }
                     }
                 }
@@ -409,6 +394,108 @@ pub fn find_infinite_region(
 
 fn brep_regions(b: &Brep) -> Result<Vec<RegionId>> {
     crate::topology::brep::p1::regions(b, None)
+}
+
+/// The round (0 first) in which `FindInfiniteRegion` aims its ray at `edge_id`: clean edges
+/// first, then approximated intersection curves, then edges of large tolerance, seams and
+/// edges with repeated end control points.
+///
+/// # Errors
+///
+/// Those of the edge, curve and seam queries.
+fn ray_target_round(k: &Kernel, b: &mut Brep, edge_id: EdgeId) -> Result<usize> {
+    #[cfg(test)]
+    RANKED.with(|n| n.set(n.get() + 1));
+    let record = b.edge(edge_id)?;
+    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+    let big_tolerance = record.tolerance > 1.01 * b.tolerance();
+    let repeated = curve.has_repeated_end_control_points(k, crate::geom::tol::ZONE_TOL_3D)?;
+    // IsSeam may create UV trim curves; reborrow the edge afterwards.
+    let seam = edge::is_seam(k, b, edge_id)?;
+    let record = b.edge(edge_id)?;
+    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+    let approximated = is_intersector_approx(curve)?;
+    Ok(if !big_tolerance && !repeated && !seam && !approximated {
+        0
+    } else if !big_tolerance && !repeated && !seam && approximated {
+        1
+    } else if big_tolerance && !repeated && !seam && approximated {
+        2
+    } else if big_tolerance && !repeated && seam && approximated {
+        3
+    } else if repeated {
+        4
+    } else {
+        5
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many edges [`ray_target_round`] ranked on this thread: the aiming's work.
+    static RANKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// (not upstream, #11615) The direction `FindInfiniteRegion` aims at, found without ranking
+/// every edge: upstream ranks all edges into rounds (a seam test each, which on a body of a
+/// few hundred edges is nearly all the aiming time) and takes the nearest sample of the first
+/// round that has one. The nearest sample of a round is the first edge of that round in order
+/// of nearest sample, ties by edge order as upstream's strict `<` keeps them, so edges are
+/// sampled first and ranked nearest first, each only when reached: usually one.
+///
+/// `None` when a sample cannot be evaluated: upstream samples only the edges of the rounds it
+/// reaches, so the caller then aims as upstream does, with the same result or error.
+///
+/// # Errors
+///
+/// Those of [`ray_target_round`] for the edges ranked, and cancellation.
+fn aim_nearest_first(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    ray_start: Point3,
+    parameters: &[f64],
+) -> Result<Option<Vec3>> {
+    // Each edge's nearest sample (the first of equal ones) and its round once ranked.
+    let mut samples: Vec<(f64, usize, EdgeId, Vec3, Option<usize>)> = Vec::new();
+    for (index, edge_id) in edges.iter().enumerate() {
+        k.check_cancelled(OP)?;
+        let record = b.edge(*edge_id)?;
+        let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+        let mut nearest = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
+        for parameter in parameters {
+            let Ok(point) = curve.evaluate_point(k, record.interval.evaluate(*parameter)) else {
+                return Ok(None);
+            };
+            let ray = point - ray_start;
+            let squared = ray.length_squared();
+            if squared < nearest.0 {
+                nearest = (squared, ray);
+            }
+        }
+        // An edge with no sample nearer than BIG_DOUBLE is never aimed at upstream.
+        if nearest.0 < crate::math::BIG_DOUBLE {
+            samples.push((nearest.0, index, *edge_id, nearest.1, None));
+        }
+    }
+    samples.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.cmp(&q.1)));
+    for pass in 0..6 {
+        for (_, _, edge_id, ray, ranked) in &mut samples {
+            let round = if let Some(known) = *ranked {
+                known
+            } else {
+                k.check_cancelled(OP)?;
+                let known = ray_target_round(k, b, *edge_id)?;
+                *ranked = Some(known);
+                known
+            };
+            if round == pass {
+                return Ok(Some(*ray));
+            }
+        }
+    }
+    // No edge has a sample nearer than BIG_DOUBLE: upstream keeps the default direction.
+    Ok(Some(Vec3::new(1.0, 1.0, 1.0)))
 }
 
 fn brep_edges(b: &Brep) -> Result<Vec<EdgeId>> {
@@ -3298,6 +3385,97 @@ fn drop_curve(
 mod tests {
     use super::*;
     use crate::math::det;
+
+    /// #11615: aiming nearest edge first picks bit for bit the direction upstream's ranking
+    /// of every edge picks (the reference below is that loop), on bodies whose nearest edge
+    /// is of each kind: lines (box), circles and a seam (cylinder, cone), the poles and seam of
+    /// a sphere and the seams of a torus; and it ranks fewer edges than there are (upstream
+    /// ranks all of them, a seam test each, which was most of a check's aiming time on a body
+    /// of 618 edges: 5.7 of 6.5 ms).
+    #[test]
+    fn aiming_nearest_first_picks_upstreams_direction_and_ranks_fewer_edges() {
+        use crate::primitive::api_primitives as prim;
+        let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
+        let mut k = Kernel::default();
+        let bodies = [
+            (
+                "box",
+                prim::create_box(&mut k, Point3::new(1.0, 2.0, 3.0), 10.0, 20.0, 30.0),
+            ),
+            (
+                "cylinder",
+                prim::create_cylinder(&mut k, Point3::new(-4.0, 0.0, 1.0), 5.0, 12.0),
+            ),
+            (
+                "cone",
+                prim::create_cone(&mut k, Point3::ZERO, 6.0, 2.0, 9.0),
+            ),
+            (
+                "sphere",
+                prim::create_sphere(&mut k, Point3::new(0.0, 7.0, 0.0), 4.0),
+            ),
+            ("torus", prim::create_torus(&mut k, Point3::ZERO, 8.0, 2.0)),
+        ];
+        let mut ranked_fewer = 0;
+        for (name, body) in bodies {
+            let mut b = body.unwrap();
+            let edges = brep_edges(&b).unwrap();
+            let bounds =
+                qbrep::calculate_bounding_box(&k, &mut b, BoundingBoxOptions::default()).unwrap();
+            let start = bounds.max() + (bounds.max() - bounds.min()) * 0.5;
+            // Upstream's loop: rank every edge each round, the nearest sample of the first
+            // round that has one.
+            let (mut expected, mut distance) = (Vec3::new(1.0, 1.0, 1.0), crate::math::BIG_DOUBLE);
+            let rounds: Vec<usize> = edges
+                .iter()
+                .map(|e| ray_target_round(&k, &mut b, *e).unwrap())
+                .collect();
+            for pass in 0..6 {
+                if pass >= 1 && distance != crate::math::BIG_DOUBLE {
+                    break;
+                }
+                for (edge_id, round) in edges.iter().zip(&rounds) {
+                    if *round != pass {
+                        continue;
+                    }
+                    let record = b.edge(*edge_id).unwrap();
+                    let curve = record.curve.as_ref().unwrap();
+                    for parameter in parameters {
+                        let ray = curve
+                            .evaluate_point(&k, record.interval.evaluate(parameter))
+                            .unwrap()
+                            - start;
+                        if ray.length_squared() < distance {
+                            (expected, distance) = (ray, ray.length_squared());
+                        }
+                    }
+                }
+            }
+            RANKED.with(|n| n.set(0));
+            let got = aim_nearest_first(&k, &mut b, &edges, start, &parameters)
+                .unwrap()
+                .unwrap();
+            let ranked = RANKED.with(std::cell::Cell::get);
+            let bits = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+            assert_eq!(
+                bits(got),
+                bits(expected),
+                "{name}: {got:?} upstream {expected:?} (rounds {rounds:?})"
+            );
+            assert!(
+                ranked >= 1 && ranked <= edges.len(),
+                "{name}: ranked {ranked} of {}",
+                edges.len()
+            );
+            if ranked < edges.len() {
+                ranked_fewer += 1;
+            }
+        }
+        assert!(
+            ranked_fewer >= 3,
+            "most bodies need fewer edges ranked than they have: {ranked_fewer} of 5"
+        );
+    }
 
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
