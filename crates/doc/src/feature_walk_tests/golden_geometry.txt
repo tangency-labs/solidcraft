@@ -13,6 +13,8 @@ dogbone
   face points: [0, 0, 0]
 frame_gusset
   moves: supports[0].plane.axis_dir[0], supports[0].plane.axis_dir[1], supports[0].plane.axis_origin[0], supports[0].plane.axis_origin[1], supports[0].plane.axis_origin[2], supports[1].plane.axis_dir[0], supports[1].plane.axis_dir[1], supports[1].plane.axis_origin[0], supports[1].plane.axis_origin[1], supports[1].plane.axis_origin[2]
+frame_joint_plate
+  moves: joints[0].plane.axis_dir[0], joints[0].plane.axis_dir[1], joints[0].plane.axis_origin[0], joints[0].plane.axis_origin[1], joints[0].plane.axis_origin[2]
 body_transfer
 sketch
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
