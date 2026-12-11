@@ -13179,3 +13179,59 @@ fn offset_non_uniformly_scaled_sphere_stays_closed_solid() {
         "cut volume {cut_vol} should be strictly between 0 and disc volume {disc_vol}"
     );
 }
+
+/// solidcraft#27457: a 34 x 20 x 12 block with a countersunk hole as Hole cuts it: a 90 degree
+/// cone from its rim of radius `rim` on the top face to 0.9 `bore`, then a cylinder of radius
+/// `bore` from z = 2 up. The cylinder's seam is `turn` radians round from the cone's.
+#[allow(clippy::disallowed_methods)] // the bore's placement, not ops geometry
+fn tapped_countersink_block(bore: f64, rim: f64, turn: f64) -> Body {
+    let cut = |b: Body, tool: Body| {
+        crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let block = make_box([-17.0, -10.0, 0.0], [34.0, 20.0, 12.0]).unwrap();
+    let deep = rim - 0.9 * bore;
+    let cone = crate::make_cone([0.0, 0.0, 12.0 - deep], 0.9 * bore, rim, deep).unwrap();
+    let drill = make_cylinder([0.0, 0.0, 2.0], bore, 14.0).unwrap();
+    drill
+        .transform(&crate::affine::rotation([0.0; 3], [0.0, 0.0, 1.0], turn).unwrap())
+        .unwrap();
+    cut(cut(block, cone), drill)
+}
+
+/// solidcraft#27457: the bore of a countersunk hole is moved to another radius, as a modelled
+/// Thread moves it from its tap drill to its minor diameter (M3, M5 and M8 here), or 1.5 in.
+/// The cut that made the bore ends its seam's UV trim where it found the cone: up to 3.5e-11
+/// off the seam (`turn` 0), or at the cone's seam, 2.1e-6 off it (`turn` 1e-6), both within the
+/// seam edge's tolerance of 1e-5. The move was refused, "its surface opens across its seam".
+/// With the bore at radius r the 90 degree cone is s - r high for a rim of radius s, so the hole
+/// takes out pi r^2 (10 - (s - r)) + pi (s - r) (s^2 + s r + r^2) / 3. The block's 6 faces, the
+/// cone, the bore and its floor; its 12 edges, 3 circles and 2 seams; its 8 vertices and one on
+/// each circle.
+#[test]
+fn a_countersunk_holes_bore_moves_to_another_radius() {
+    all_fixes();
+    for (bore, rim, to, turn) in [
+        (1.25, 3.25, 1.229_367, 0.0),
+        (2.1, 5.0, 2.066_987_5, 1e-6),
+        (3.4, 7.5, 3.323_417_5, 0.0),
+        (2.1, 5.0, 0.6, 0.0),
+    ] {
+        let case = format!("bore {bore} to {to}, turn {turn}");
+        let b = tapped_countersink_block(bore, rim, turn);
+        // (the face is found on a twin: the kernel moved the bore of a body already searched by
+        // point before this was fixed, and Hole's body is not)
+        let twin = tapped_countersink_block(bore, rim, turn);
+        let wall = through(&twin, &order(&twin), [0.0, bore, 4.0]);
+        offset_faces(&b, &order(&b), &[wall], bore - to).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let cone = rim - to;
+        let hole =
+            PI * to * to * (10.0 - cone) + PI * cone * (rim * rim + rim * to + to * to) / 3.0;
+        let (got, want) = (volume(&b), 8160.0 - hole);
+        assert!(rel(got, want) < 1e-9, "{case}: {got} {want}");
+        assert_eq!(b.counts().unwrap(), [9, 17, 11], "{case}");
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        assert_eq!(failures, 0, "{case}");
+    }
+}

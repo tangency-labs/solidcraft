@@ -3242,9 +3242,18 @@ fn uv_line(k: &Kernel, curve: &crate::curve::curve::Curve) -> Result<Option<UvLi
     }))
 }
 
-/// The end of `[low, high]` every control point of `line` lies on in the seam's direction
-/// (`in_u`), to [`uv_rounding`]; `None` when it is neither.
-fn seam_end(line: &UvLine, in_u: bool, low: f64, high: f64) -> Option<SeamEnd> {
+/// The end of `[low, high]` a seam use's `line` lies on in the seam's direction (`in_u`), and
+/// its reach: the coordinate of its control point farthest from that end. When every control
+/// point lies on the end to [`uv_rounding`], the reach is the end itself. Otherwise, only
+/// where `off_the_end` is allowed, the line lies inside the domain, all of it nearer that end
+/// than the other: a cut can leave a trim a little off its seam (a trim's end is where an
+/// intersection was found). `None` when it is neither.
+fn seam_end(
+    line: &UvLine,
+    in_u: bool,
+    (low, high): (f64, f64),
+    off_the_end: bool,
+) -> Option<(SeamEnd, f64)> {
     let r = uv_rounding(low.abs().max(high.abs()).max((high - low).abs()));
     let on = |end: f64| {
         line.points
@@ -3252,9 +3261,27 @@ fn seam_end(line: &UvLine, in_u: bool, low: f64, high: f64) -> Option<SeamEnd> {
             .all(|&p| (coordinate(p, in_u) - end).abs() <= r)
     };
     if on(low) {
-        Some(SeamEnd::Low)
-    } else if on(high) {
-        Some(SeamEnd::High)
+        return Some((SeamEnd::Low, low));
+    }
+    if on(high) {
+        return Some((SeamEnd::High, high));
+    }
+    if !off_the_end {
+        return None;
+    }
+    let (least, most) = line
+        .points
+        .iter()
+        .map(|&p| coordinate(p, in_u))
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), c| {
+            (a.min(c), b.max(c))
+        });
+    if !(least >= low - r && most <= high + r) {
+        None
+    } else if most - low < high - most {
+        Some((SeamEnd::Low, most))
+    } else if high - least < least - low {
+        Some((SeamEnd::High, least))
     } else {
         None
     }
@@ -3286,7 +3313,7 @@ fn line_extent(line: &UvLine, in_u: bool, r: f64) -> Option<(f64, f64)> {
 ///   one positive weight. Then `C_lo(v) - C_hi(v) = sum_j R_j(v) (P_j - Q_j)` with `R_j`
 ///   the one rational basis of both, non-negative and summing to one, so the gap is at
 ///   most `max_j |P_j - Q_j|` (plus twice a blend's bound);
-/// - a cone or cylinder ([`cone_seam_gap`]).
+/// - a cone or cylinder ([`rulings_apart`]).
 ///
 /// A plane is never closed; a curve-bounded, STEP, offset or in-volume surface has no
 /// certificate here. Neither is accepted.
@@ -3309,7 +3336,14 @@ fn seam_gap(
         | SurfaceKind::Step(_)
         | SurfaceKind::OffsetSurface(_)
         | SurfaceKind::SrfInVolume(_) => return Ok(None),
-        SurfaceKind::Cone(c) => return cone_seam_gap(k, surface, c, in_u, domain),
+        SurfaceKind::Cone(c) => {
+            let ends = if in_u {
+                (domain.min.x, domain.max.x)
+            } else {
+                (domain.min.y, domain.max.y)
+            };
+            return rulings_apart(k, surface, c, in_u, domain, ends);
+        }
         SurfaceKind::ProceduralBlend(pb) => pb.def.bound,
         SurfaceKind::BSpline(_)
         | SurfaceKind::BallPatch(_)
@@ -3392,51 +3426,94 @@ fn seam_gap(
     }))
 }
 
-/// [`seam_gap`] of a cone or cylinder, evaluated by its STEP angle and height: the seam
-/// must be its sweep coordinate (`u`, or `v` when its NURB's u is the linear direction).
-/// Its point is `A + r(h) (cos θ X + sin θ Y) + h Z`, the angle `θ` a function of the
-/// sweep parameter alone and the height `h` and radius `r(h)` affine in the other
-/// (`cone_convert_uv_from_nurbs_to_step`), so the two rulings' gap at a height,
-/// `|r(h)| 2 |sin(Δθ / 2)|`, is convex along them: its largest is at one of the domain's
-/// two ends, the larger of the two corner distances. Each corner point is within
-/// `gamma(16)` of its size (the angle's conversion, `cos` and `sin` at two roundings
-/// each, the products and sums), added to the distance's own bound.
+/// The sweep coordinate `t` and the height `h` of a cone or cylinder as a UV point, the sweep
+/// in u when `in_u`.
+fn swept(in_u: bool, t: f64, h: f64) -> crate::geom::vector2d::Point2 {
+    if in_u {
+        crate::geom::vector2d::Point2::new(t, h)
+    } else {
+        crate::geom::vector2d::Point2::new(h, t)
+    }
+}
+
+/// The distance between the points of a cone or cylinder at `a` and `b`, with a bound.
+///
+/// A point is `A + r(h) (cos θ X + sin θ Y) + h Z`, and its evaluation is within `gamma(64)`
+/// of `|A| + r(h) + |h|`, at most `|A| + 2 |P - A|`: the angle of a parameter inside the domain
+/// is its point on the degree-2 rational circle (two levels of de Boor's blends and a quotient,
+/// about 14 roundings), turned into the cone's frame (6), its `atan2` and the conversions to
+/// and from degrees (7), and then, as at the domain's ends, `cos` and `sin` at two roundings
+/// each and the products and sums (10). That is added to the distance's own bound.
 ///
 /// # Errors
 ///
 /// Those of the evaluations.
-fn cone_seam_gap(
+fn cone_points_apart(
+    k: &Kernel,
+    surface: &Surface,
+    cone: &crate::surface::cone::Cone,
+    a: crate::geom::vector2d::Point2,
+    b: crate::geom::vector2d::Point2,
+) -> Result<crate::geom::certified::Bounded> {
+    use crate::geom::certified::{distance, gamma, Bounded};
+    let origin = cone.rev().position().origin();
+    let size = |p: Point3| origin.length() + 2.0 * (p - origin).length();
+    let (p, q) = (surface.evaluate_point(k, a)?, surface.evaluate_point(k, b)?);
+    let d = distance(p, q);
+    Ok(Bounded {
+        value: d.value,
+        bound: d.bound + gamma(64) * (size(p) + size(q)),
+    })
+}
+
+/// A certified bound on the distance between the two rulings of a cone or cylinder at the
+/// sweep parameters `from` and `to` (its seam's two, for [`seam_gap`]), over `domain`: the
+/// seam must be its sweep coordinate (`u`, or `v` when its NURB's u is the linear direction),
+/// else `None`. The angle `θ` is a function of the sweep parameter alone and the height `h` and
+/// radius `r(h)` affine in the other (`cone_convert_uv_from_nurbs_to_step`), so the two
+/// rulings' gap at a height, `|r(h)| 2 |sin(Δθ / 2)|`, is convex along them: its largest is at
+/// one of the domain's two ends, the larger of the two corner distances
+/// ([`cone_points_apart`]). `θ` is monotone in the sweep parameter, so where the two lie less
+/// than half a turn apart no ruling between them is farther from either.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn rulings_apart(
     k: &Kernel,
     surface: &Surface,
     cone: &crate::surface::cone::Cone,
     in_u: bool,
     domain: &crate::geom::extent2d::Extent2d,
+    (from, to): (f64, f64),
 ) -> Result<Option<crate::geom::certified::Bounded>> {
-    use crate::geom::certified::{distance, gamma, Bounded};
-    use crate::geom::vector2d::Point2;
     if in_u == cone.rev().swap_uv() {
         return Ok(None);
     }
-    let (lo, hi) = (domain.min, domain.max);
-    let corners = if in_u {
-        [
-            (Point2::new(lo.x, lo.y), Point2::new(hi.x, lo.y)),
-            (Point2::new(lo.x, hi.y), Point2::new(hi.x, hi.y)),
-        ]
+    let heights = if in_u {
+        [domain.min.y, domain.max.y]
     } else {
-        [
-            (Point2::new(lo.x, lo.y), Point2::new(lo.x, hi.y)),
-            (Point2::new(hi.x, lo.y), Point2::new(hi.x, hi.y)),
-        ]
+        [domain.min.x, domain.max.x]
     };
-    let (mut value, mut bound) = (0.0_f64, 0.0_f64);
-    for (a, b) in corners {
-        let (p, q) = (surface.evaluate_point(k, a)?, surface.evaluate_point(k, b)?);
-        let d = distance(p, q);
-        value = value.max(d.value);
-        bound = bound.max(d.bound + gamma(16) * (p.length() + q.length()));
+    let [a, b] = heights
+        .map(|h| cone_points_apart(k, surface, cone, swept(in_u, from, h), swept(in_u, to, h)));
+    let (a, b) = (a?, b?);
+    Ok(Some(crate::geom::certified::Bounded {
+        value: a.value.max(b.value),
+        bound: a.bound.max(b.bound),
+    }))
+}
+
+/// `a + b`, its one rounding added to their bounds.
+fn sum(
+    a: crate::geom::certified::Bounded,
+    b: crate::geom::certified::Bounded,
+) -> crate::geom::certified::Bounded {
+    let value = a.value + b.value;
+    crate::geom::certified::Bounded {
+        value,
+        bound: a.bound + b.bound + crate::geom::certified::gamma(1) * value.abs(),
     }
-    Ok(Some(Bounded { value, bound }))
 }
 
 /// Whether `surface` keeps every seam `face` meets itself across (none for a face that
@@ -3450,10 +3527,16 @@ fn cone_seam_gap(
 ///    ([`seam_end`]), and both ends are taken: the lines are the new surface's own seam
 ///    (a radius-0.5 cylinder's arc-length u of period π puts u = 2π off its domain, a
 ///    swapped cylinder puts the lines across its seam);
-/// 2. the lines cover one interval across the seam ([`line_extent`]);
+/// 2. the lines cover one interval across the seam ([`line_extent`]), to the same rounding;
 /// 3. the surface's two boundary isos there are within the edge's tolerance, by a
 ///    certified bound ([`seam_gap`], or [`offset_seam_within`] for an offset of a bare
 ///    B-spline net; no certificate refuses).
+///
+/// On a cone or cylinder the lines may lie off their ends and cover uneven intervals by more
+/// than rounding (#27457: a cut ends a trim where it found the intersection, 3.5e-11 off the
+/// seam, and the body is valid). How far each lifts off the boundary iso ([`rulings_apart`])
+/// and past the other ([`cone_points_apart`]) is then added to the gap of 3: by the triangle
+/// inequality the lines lift within the edge's tolerance of each other.
 ///
 /// A use without a UV trim curve has one made on a scratch copy of `b` (as
 /// `NormalizedEvaluate` makes it), so `b` is not changed. An edge whose uses all share one
@@ -3466,6 +3549,10 @@ fn cone_seam_gap(
 fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Result<bool> {
     use crate::topology::edgeuse::{get_or_create_uv_trim_curve, p1 as eu1};
     let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let cone = match surface.kind_with_nurb(k)? {
+        SurfaceKind::Cone(c) => Some(c),
+        _ => None,
+    };
     let mut scratch: Option<Brep> = None;
     for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
         let mut uses = Vec::new();
@@ -3516,14 +3603,24 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             };
             let Some(ends) = lines
                 .iter()
-                .map(|l| seam_end(l, in_u, low, high))
+                .map(|l| seam_end(l, in_u, (low, high), cone.is_some()))
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
             };
-            if !(ends.contains(&SeamEnd::Low) && ends.contains(&SeamEnd::High)) {
+            // (the lines on each end, and the farthest any of them reaches from it)
+            let reach = |end: SeamEnd, farther: fn(f64, f64) -> f64| {
+                ends.iter()
+                    .filter(|(e, _)| *e == end)
+                    .map(|&(_, reach)| reach)
+                    .reduce(farther)
+            };
+            let (Some(from_low), Some(from_high)) = (
+                reach(SeamEnd::Low, f64::max),
+                reach(SeamEnd::High, f64::min),
+            ) else {
                 continue;
-            }
+            };
             let r = uv_rounding(
                 across_lo
                     .abs()
@@ -3540,10 +3637,27 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
             let Some(&(lo, hi)) = extents.first() else {
                 return Ok(false);
             };
-            if !extents
+            // (how far the lines' intervals differ, where they do by more than rounding)
+            let uneven = extents
                 .iter()
-                .all(|&(a, c)| (a - lo).abs() <= r && (c - hi).abs() <= r)
-            {
+                .flat_map(|&(a, c)| [(lo, a), (hi, c)])
+                .filter(|&(x, y)| !((x - y).abs() <= r));
+            let mut apart = Vec::new();
+            if let Some(c) = cone {
+                for (end, reach) in [(low, from_low), (high, from_high)] {
+                    if reach != end {
+                        let Some(off) = rulings_apart(k, surface, c, in_u, &domain, (end, reach))?
+                        else {
+                            return Ok(false);
+                        };
+                        apart.push(off);
+                    }
+                }
+                for (x, y) in uneven {
+                    let (x, y) = (swept(in_u, low, x), swept(in_u, low, y));
+                    apart.push(cone_points_apart(k, surface, c, x, y)?);
+                }
+            } else if uneven.count() > 0 {
                 return Ok(false);
             }
             let closed_within = match surface.kind_with_nurb(k)? {
@@ -3551,7 +3665,7 @@ fn keeps_seams(k: &Kernel, b: &mut Brep, face: FaceId, surface: &Surface) -> Res
                     offset_seam_within(k, offset, in_u, &domain, tolerance)?
                 }
                 _ => match seam_gap(k, surface, in_u, &domain)? {
-                    Some(gap) => gap.at_most(tolerance).is_yes(),
+                    Some(gap) => apart.into_iter().fold(gap, sum).at_most(tolerance).is_yes(),
                     None => false,
                 },
             };
@@ -5949,6 +6063,33 @@ mod tests {
                 matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
                 "{radius}: {why:?}"
             );
+        }
+    }
+
+    /// #27457: a seam's lines may lie off the new surface's seam by what the seam edge's
+    /// tolerance t leaves. A cylinder's side of radius 1 given a coaxial one of radius 1 + d
+    /// keeps its line at u = 2 pi, 2 pi d short of the new seam's parameter 2 pi (1 + d). The
+    /// circle is four degree-2 rational quarters, the middle weight cos 45, whose speed at a
+    /// quarter's end is 2 cos 45 |P1 - P0| / (pi / 2) = 2 sqrt 2 / pi, so the line lifts
+    /// 4 sqrt 2 d off the seam to first order in d: kept just below t, refused just above it.
+    #[test]
+    fn a_seam_line_off_the_new_seam_is_kept_to_the_seam_edges_tolerance() {
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let t = crate::topology::face::p4::edges(&b, face, None, false, None)
+            .unwrap()
+            .into_iter()
+            .map(|e| crate::topology::edge::tolerance(&b, e).unwrap())
+            .fold(0.0, f64::max);
+        assert!(t > 0.0 && t < 1e-3, "{t}");
+        for (share, kept) in [(0.5, true), (0.99, true), (1.01, false), (100.0, false)] {
+            let radius = 1.0 + share * t / (4.0 * std::f64::consts::SQRT_2);
+            let s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), radius, 4.0).unwrap(),
+            );
+            assert_eq!(keeps_seams(&k, &mut b, face, &s).unwrap(), kept, "{share}");
         }
     }
 

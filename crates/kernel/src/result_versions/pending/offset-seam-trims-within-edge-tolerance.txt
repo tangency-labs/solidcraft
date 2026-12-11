@@ -1,0 +1,1 @@
+offset: a face that meets itself across a seam moves where the trims on its seam lie off it within the seam edge's tolerance, as a cut leaves them on a countersunk hole's bore, instead of being refused as opening across its seam (#27457)
