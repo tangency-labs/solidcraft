@@ -1563,16 +1563,18 @@ fn rounded_square_path() -> Vec<Curve> {
     ]
 }
 
-/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path.
+/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path by the
+/// curve sweep (`sweep_placed` takes the exact sweep piece by piece round a closed path of lines
+/// and arcs; this is the curve sweep's joining of the profile's lines).
 fn box_cut_by_the_foot(split: bool) -> Body {
-    let (tool, _, route) = sweep_placed(
+    let (tool, _) = curve_sweep(
         &foot_profile(split),
         &rounded_square_path(),
         SweepFrame::Follow,
         true,
+        Contract::Proved,
     )
     .unwrap();
-    assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
     let bin = make_box([0.0; 3], [41.5, 41.5, 35.0]).unwrap();
     solidcore_ops::boolean::boolean(bin, tool, solidcore_ops::boolean::BooleanOp::Subtract)
         .unwrap()
@@ -4492,5 +4494,77 @@ fn large_revolved_half_disc_with_south_pole_at_origin_builds() {
     assert!(
         (vol - want).abs() <= 1e-8 * want,
         "volume {vol} != expected {want}"
+    );
+}
+
+/// Regression for #30535: revolving a whole circle (or closed square) lying in a plane square
+/// to the axis a full turn must be refused, matching partial turns and never returning a
+/// broken zero-volume body.
+#[test]
+fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
+    rig_fixes();
+    let circle_xy = [Curve::Arc {
+        center: [5.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], PI / 2.0, true).is_err(),
+        "quarter-turn circle in z=0 about Z must be refused"
+    );
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).is_err(),
+        "full-turn capped circle in z=0 about Z must be refused"
+    );
+    assert!(
+        revolve(&circle_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, false).is_err(),
+        "full-turn uncapped circle in z=0 about Z must be refused"
+    );
+
+    let square_xy = [
+        Curve::Line {
+            start: [4.0, -1.0, 0.0],
+            end: [6.0, -1.0, 0.0],
+        },
+        Curve::Line {
+            start: [6.0, -1.0, 0.0],
+            end: [6.0, 1.0, 0.0],
+        },
+        Curve::Line {
+            start: [6.0, 1.0, 0.0],
+            end: [4.0, 1.0, 0.0],
+        },
+        Curve::Line {
+            start: [4.0, 1.0, 0.0],
+            end: [4.0, -1.0, 0.0],
+        },
+    ];
+    assert!(
+        revolve(&square_xy, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).is_err(),
+        "full-turn square in z=0 about Z must be refused"
+    );
+
+    // Positive control: same circle in XZ plane revolves cleanly into a torus.
+    let circle_xz = [Curve::Arc {
+        center: [5.0, 0.0, 0.0],
+        axis: [0.0, 1.0, 0.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: 2.0 * PI,
+    }];
+    let torus = revolve(&circle_xz, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true)
+        .expect("torus circle in XZ about Z must succeed");
+    let report = torus.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "torus check failed: {}", report.text);
+    assert!(torus.is_manifold_solid().unwrap());
+    let vol = torus.volume(1e-8).unwrap();
+    let want = 2.0 * PI * PI * 5.0;
+    assert!(
+        (vol - want).abs() <= 1e-6 * want,
+        "torus volume {vol} != expected {want}"
     );
 }

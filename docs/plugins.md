@@ -453,6 +453,30 @@ pinned to the ribbon keeps its button.
 Pair a label with an [icon](#icons-and-pictures), and put several entries behind one button with
 [`ribbon_groups`](#grouping-ribbon-buttons).
 
+### Entries for agents and scripts
+
+Some commands are made for MCP agents and scripts, not for clicking: a scripting entry that takes a
+`code` string, or one that returns a text summary. Set `"host_ui": false` on the entry to keep it
+out of the Model tab's **Plugins** group and the **Plugins** menu:
+
+```json
+{"name": "run", "effect": "edit", "host_ui": false,
+ "input_schema": {"type": "object", "properties": {"code": {"type": "string"}}}}
+```
+
+The entry stays an ordinary `<plugin>.<entry>` command: MCP lists it as a tool, and scripts,
+`find_commands`, `call_command` and the plugin's own panels run it. **Preferences › Plugins** still
+lists it on the plugin's card, and `plugin.check` reports the entry with `host_ui` as declared.
+Because the entry has no host item, it declares no `slots` and is not in a
+[`ribbon_groups`](#grouping-ribbon-buttons); the manifest is invalid otherwise. A saved ribbon pin
+for it brings no button. A [workspace](#plugin-workspaces)'s own ribbon group still places an entry it
+names. Leaving `host_ui` out, or `true`, changes nothing, and `"slots": []` still means "no slots",
+not "hidden".
+
+Releases before this field existed refuse a manifest that sets it, like any unknown entry field,
+so the plugin does not load there; set `min_host_version` to match. The field is meant for
+command entries: an importer or exporter keeps its File › Open or Export row.
+
 ### Grouping ribbon buttons
 
 By default, every entry has its own button in the Model tab's **Plugins** group, including a
@@ -775,6 +799,13 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
 The manifest is refused when a heading is not text or is longer than 80 characters, when
 `x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
 number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
+
+### Command button label
+
+A command entry can set `"x-solidcraft-submit-label": "Create Sign"` on the root
+`input_schema` object to label its dialog's Run button. Use a single line of
+1 to 60 characters. Omit the annotation to use the translated **Run** label.
+Specialised file and Apply buttons keep their own labels.
 
 ### Font fields
 
@@ -1573,6 +1604,14 @@ Lists and tables scroll virtually. A list or table leaves room for the controls 
 in its group or vertical split and scrolls in the height that is left, so a button below a long
 table stays in the panel. It keeps at least four rows, so a panel too short for four rows and the
 controls after it can still hide them.
+
+When a run of the plugin fails, or the host stops it (a fuel, memory or time limit, a refused
+permission, a trap), each of the plugin's panels shows the reason in a banner at the top, with
+**Copy** and a close (×). The banner goes when the user closes it or when a run of the plugin
+succeeds. On its next run the plugin can read that failure itself: the command
+`plugin.last_failure` answers `{"failure": {"entry", "at_ms", "message"}}`, or
+`{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
+The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
 
 ### Panels from the UI kit's own controls (preview)
 

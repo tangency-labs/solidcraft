@@ -42,8 +42,8 @@ use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner, SweepFram
 use solidcore_ops::{
     blend, blend_ordered, blend_with, chamfer_sides, chamfer_sides_facing, edge_faces_along,
     edges_share_wedge, fillet_variable, fillet_variable_from, make_box, make_cone, make_cylinder,
-    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, Error, FitKind,
-    Order, SetBack, Turn, Unblendable,
+    tangent_chain, Blend, BlendOptions, Body, ChamferSecond, CheckLevel, Corners, EdgeOverflow,
+    Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
 #[test]
@@ -9755,11 +9755,14 @@ fn issue_17616_cylinders(b: &Body) -> Vec<Cylinder> {
 }
 
 /// #17616: an R10 round on the 50 mm tab's top outside edge (x = 90, z = 50, y 35 to 70)
-/// overflows the 3 mm top face and runs onto the inside face x = 87. Its ball's centre is
-/// (80, 40) in x, z, so the round takes off, per unit length, the tab's 3 x 10 corner less the
-/// disc strip under the arc: `30 - I(7, 10; 10)`, over the 35 of the tab. The top face goes and
-/// the round comes in its place, bounded by its rail on x = 90, its crease on x = 87 and its
-/// arcs on the tab's ends: 45 faces, 93 edges, 50 vertices, as before.
+/// overflows the 3 mm top face and keeps its inside edge (x = 87, z = 50; #30466): the ball
+/// is tangent to x = 90 and passes through that edge, its centre (80, 50 - xc) in x, z with
+/// xc = sqrt(100 - 49) = sqrt 51, so the round takes off, per unit length, the region above
+/// that arc, `10 xc - int_0^xc sqrt(100 - u^2) du`, over the 35 of the tab. The top face goes
+/// and the round comes in its place, bounded by its rail on x = 90, the kept edge on x = 87
+/// and its arcs on the tab's ends: 45 faces, 93 edges, 50 vertices, as before. (On the top
+/// continued past the inside edge, centre (80, 40), it took `30 - I(7, 10; 10)` per unit
+/// length and swallowed that edge.)
 ///
 /// On main the round's last step (sewn faces on one surface made one face) tested the edge
 /// between the two bends of the split flange, which lie on one cylinder, for removal although
@@ -9829,13 +9832,16 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     assert_eq!(b.counts().unwrap(), [45, 93, 50]);
-    let removed = 35.0 * (30.0 - disc_strip(7.0, 10.0, 10.0));
+    let xc = 51.0_f64.sqrt();
+    let quarter = (xc * (100.0 - xc * xc).sqrt() + 100.0 * det::asin(xc / 10.0)) / 2.0;
+    let removed = 35.0 * (10.0 * xc - quarter);
     let after = volume(&b);
     assert!(
         rel(before - after, removed) < 1e-6,
         "{before} - {after} vs {removed}"
     );
-    // the round: one exact cylinder of radius 10 about the ball centres' line x = 80, z = 40
+    // the round: one exact cylinder of radius 10 about the ball centres' line x = 80,
+    // z = 50 - sqrt 51
     let rounds: Vec<_> = issue_17616_cylinders(&b)
         .into_iter()
         .filter(|c| c.0 >= 6.0)
@@ -9848,7 +9854,7 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
         "the round's axis {axis:?}"
     );
     assert!(
-        (origin.x - 80.0).abs() <= 1e-9 && (origin.z - 40.0).abs() <= 1e-9,
+        (origin.x - 80.0).abs() <= 1e-9 && (origin.z - (50.0 - xc)).abs() <= 1e-9,
         "{origin:?}"
     );
     // the bends the round does not reach as they were: each on its own surface, unexpanded
@@ -9861,6 +9867,40 @@ fn a_round_overflowing_a_split_flange_s_tab_top_leaves_the_bends_on_their_surfac
             );
         }
     }
+}
+
+/// #17616 rolling past (`EdgeOverflow::RollPast`, how fillets saved before #30466 build): the
+/// R10 round on the tab's top outside edge runs onto the inside face x = 87 and is trimmed at its
+/// crease there, its ball's centre (80, 40) in x, z: it takes off, per unit length, the tab's
+/// 3 x 10 corner less the disc strip under the arc, `30 - I(7, 10; 10)`, over the 35 of the tab.
+#[test]
+fn rolling_past_a_round_overflowing_a_split_flange_s_tab_top_runs_onto_the_inside_face() {
+    rig_fixes();
+    let b = issue_17616_body();
+    let before = volume(&b);
+    let e = edge_at(&b, [90.0, 52.5, 50.0]);
+    let rolling = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &b,
+        Blend::Round,
+        &[e],
+        &[10.0],
+        &[],
+        Corners::Filled,
+        rolling,
+    )
+    .unwrap_or_else(|e| panic!("the tab's top edge does not round: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.counts().unwrap(), [45, 93, 50]);
+    let removed = 35.0 * (30.0 - disc_strip(7.0, 10.0, 10.0));
+    let after = volume(&b);
+    assert!(
+        rel(before - after, removed) < 1e-6,
+        "{before} - {after} vs {removed}"
+    );
 }
 
 /// The volume a round of radius `f` adds where a sphere of radius `r` stands with its centre
@@ -14294,6 +14334,176 @@ fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
         start,
         end,
     }
+}
+
+/// A tab inside a tube. Round the tab's end into the bore first, then round the
+/// right-hand side into the bore up to that first round.
+#[test]
+fn small_tab_side_round_ends_on_its_earlier_round() {
+    use solidcore::blend::fillet_section::station::as_b_spline;
+    use solidcore::surface::implicit::{lies_on, Implicit};
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    use std::f64::consts::TAU;
+
+    all_fixes();
+    let bore: f64 = 29.0;
+    let half_width: f64 = 2.5;
+    let end_round = 3.0;
+    let radius = 1.0;
+    let tube = extrude(
+        &[
+            tube_arc([0.0; 2], bore + 2.0, 0.0, TAU),
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: bore,
+                start: -TAU,
+                end: 0.0,
+            },
+        ],
+        TUBE_Z,
+        35.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tab_outline = [
+        [-half_width, -bore],
+        [half_width, -bore],
+        [half_width, -24.0],
+        [-half_width, -24.0],
+    ];
+    let tab_profile = (0..4)
+        .map(|i| tube_line(tab_outline[i], tab_outline[(i + 1) % 4]))
+        .collect::<Vec<_>>();
+    let tab = extrude(
+        &tab_profile,
+        TUBE_Z,
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(tube, tab, BooleanOp::Union).unwrap().unwrap();
+    let end = edge_at(&body, [0.0, -bore, 10.0]);
+    let options = BlendOptions {
+        turn: Turn::MitreFirst,
+        ..BlendOptions::default()
+    };
+    let round = |edge, size| {
+        solidcore_ops::session::certifying(false, || {
+            blend_with(
+                &body,
+                Blend::Round,
+                &[edge],
+                &[size],
+                &[],
+                Corners::Filled,
+                options,
+            )
+        })
+    };
+    round(end, end_round).unwrap();
+    let before = volume(&body);
+    let topology = || {
+        let record = body.to_record().unwrap().0;
+        [
+            record.vertices.len(),
+            record.edges.len(),
+            record.faces.len(),
+            record.shells.len(),
+        ]
+    };
+    assert_eq!(topology(), [14, 21, 9, 1]);
+    let end_height = 10.0 + end_round;
+    // The quarter-circle section touches the bore at end_height and the top
+    // of the tab at 10 mm. Revolving it gives the earlier round's torus.
+    let prior_torus = Implicit::Torus {
+        centre: Vec3::new(0.0, 0.0, end_height),
+        axis: Vec3::Z,
+        major: bore - end_round,
+        minor: end_round,
+    };
+    let on_torus = |k: &Kernel, brep: &solidcore::topology::Brep, f| {
+        let surface = face::surface(brep, f).unwrap().unwrap();
+        let net = as_b_spline(k, surface).unwrap().unwrap();
+        lies_on(&net, &prior_torus).unwrap()
+    };
+    let end_seam = [0.0, -bore, end_height];
+    let (k, unfilleted_side) = kernel_copy(&body);
+    let seam = unfilleted_side.edge_list()[edge_at(&body, end_seam)];
+    assert!(edge::faces(&unfilleted_side, seam, None)
+        .unwrap()
+        .into_iter()
+        .any(|face| on_torus(&k, &unfilleted_side, face)));
+
+    let side = edge_at(
+        &body,
+        [
+            half_width,
+            -(bore * bore - half_width * half_width).sqrt(),
+            5.0,
+        ],
+    );
+    let made = round(side, radius).unwrap_or_else(|error| panic!("r {radius}: {error:?}"));
+    assert_eq!(made.dropped, [false]);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // The bottom corner becomes two rail ends. At the top the old seam vertex
+    // stays and two rail ends are added. The new rails, end ribs and seam
+    // continuation replace the original straight edge and add one face.
+    assert_eq!(topology(), [17, 25, 10, 1]);
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "r {radius}: {check}");
+
+    // The added section between the bore and the R1 arc has area
+    // integral(sqrt(29^2-x^2) - c - sqrt(1-(x-3.5)^2)) over x=2.5..3.625,
+    // where c=sqrt(28^2-3.5^2). It spans at least 10 and at most 13 mm up the tab.
+    let added = volume(&body) - before;
+    let area = 0.277_481_721_81;
+    assert!((10.0 * area..=13.0 * area).contains(&added), "{added}");
+
+    let (k, brep) = kernel_copy(&body);
+    let cylinder_at = |f, expected| {
+        let surface = face::surface(&brep, f).unwrap().unwrap();
+        matches!(surface.kind(), SurfaceKind::Cone(cone)
+            if cone.is_cylinder() && cone.radius(0.0) == expected)
+    };
+    let sides: Vec<_> = brep
+        .face_list()
+        .iter()
+        .copied()
+        .filter(|&f| cylinder_at(f, radius))
+        .collect();
+    assert_eq!(sides.len(), 1, "one cylindrical R1 round");
+
+    // The seam at x=0 still bounds the earlier round and the bore.
+    let seam = edge_at(&body, end_seam);
+    let seam_faces = edge::faces(&brep, brep.edge_list()[seam], None).unwrap();
+    assert_eq!(seam_faces.len(), 2);
+    assert_eq!(
+        seam_faces.iter().filter(|&&f| cylinder_at(f, bore)).count(),
+        1
+    );
+    let end = seam_faces
+        .into_iter()
+        .find(|&f| !cylinder_at(f, bore))
+        .unwrap();
+    assert!(
+        brep.edge_list().iter().any(|&e| {
+            let neighbors = edge::faces(&brep, e, None).unwrap();
+            neighbors.contains(&sides[0]) && neighbors.contains(&end)
+        }),
+        "the side round ends directly on the earlier round"
+    );
+    assert!(
+        on_torus(&k, &brep, end),
+        "the whole extended end face lies on the earlier round's torus"
+    );
 }
 
 fn tube_walls(profile: &[Curve]) -> Body {
@@ -20403,5 +20613,84 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
             matches!(err, Error::TooLarge { .. }),
             "{label}: expected TooLarge at 229m, got {err:?}"
         );
+    }
+}
+
+/// #30822: rounding all 12 outer edges of a thin-walled hollow block with a closed cavity far
+/// from the origin (~230 m away) must keep the cavity shell inside the solid region rather than
+/// leaving it in the infinite region when `nest_shells` classifies it against the newly closed
+/// outer shell.
+#[test]
+fn rounding_all_outer_edges_of_hollow_block_far_from_origin_keeps_cavity() {
+    use std::f64::consts::PI;
+
+    let cases = [
+        ("0.6x0.4x0.25", [0.6_f64, 0.4, 0.25], 0.03_f64, 0.05_f64),
+        ("0.2x0.16x0.12", [0.2_f64, 0.16, 0.12], 0.02_f64, 0.03_f64),
+    ];
+
+    for (size_label, [lx, ly, lz], wall, r) in cases {
+        let expected_outer = lx * ly * lz
+            - (4.0 - PI) * r * r * ((lx - 2.0 * r) + (ly - 2.0 * r) + (lz - 2.0 * r))
+            - (8.0 - 4.0 * PI / 3.0) * r * r * r;
+        let expected_cavity = (lx - 2.0 * wall) * (ly - 2.0 * wall) * (lz - 2.0 * wall);
+        let expected_vol = expected_outer - expected_cavity;
+
+        for (place_label, origin) in [
+            ("origin", [0.0_f64, 0.0, 0.0]),
+            ("far-229m", [100_000.0_f64, -200_000.0, 50_000.0]),
+        ] {
+            let [ox, oy, oz] = origin;
+            let b = make_box(origin, [lx, ly, lz]).unwrap();
+            let (rec, _) = b.to_record().unwrap();
+            let (b, order) = Body::from_record(&rec, true).unwrap();
+            solidcore_ops::offset::shell(&b, &order, &[], -wall).unwrap();
+            // Round-trip through a record so face order matches SolidCraft's canonical order.
+            let (rec, _) = b.to_record().unwrap();
+            let (b, _) = Body::from_record(&rec, true).unwrap();
+
+            let outer_edge_pts = [
+                [ox + 0.5 * lx, oy, oz],
+                [ox + 0.5 * lx, oy, oz + lz],
+                [ox + 0.5 * lx, oy + ly, oz],
+                [ox + 0.5 * lx, oy + ly, oz + lz],
+                [ox, oy + 0.5 * ly, oz],
+                [ox, oy + 0.5 * ly, oz + lz],
+                [ox + lx, oy + 0.5 * ly, oz],
+                [ox + lx, oy + 0.5 * ly, oz + lz],
+                [ox, oy, oz + 0.5 * lz],
+                [ox, oy + ly, oz + 0.5 * lz],
+                [ox + lx, oy, oz + 0.5 * lz],
+                [ox + lx, oy + ly, oz + 0.5 * lz],
+            ];
+            let edges: Vec<usize> = outer_edge_pts.iter().map(|&p| edge_at(&b, p)).collect();
+            blend(&b, Blend::Round, &edges, &[r; 12], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{size_label} {place_label}: blend failed: {e:?}"));
+
+            let check = b.check(CheckLevel::All).unwrap();
+            assert!(
+                check.is_valid(),
+                "{size_label} {place_label}: invalid: {}",
+                check.text
+            );
+            let (out_rec, _) = b.to_record().unwrap();
+            assert_eq!(
+                (out_rec.shells.len(), out_rec.faces.len()),
+                (2, 32),
+                "{size_label} {place_label}: expected 2 shells and 32 faces, got {:?}",
+                out_rec.regions
+            );
+            assert_eq!(
+                out_rec.regions.iter().filter(|reg| reg.void).count(),
+                1,
+                "{size_label} {place_label}: expected 1 void cavity region, got {:?}",
+                out_rec.regions
+            );
+            let vol = b.volume(1e-9).unwrap();
+            assert!(
+                (vol - expected_vol).abs() <= 1e-6 * expected_vol,
+                "{size_label} {place_label}: volume {vol:.12} != expected {expected_vol:.12}"
+            );
+        }
     }
 }

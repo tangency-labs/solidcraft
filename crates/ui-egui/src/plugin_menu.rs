@@ -1046,9 +1046,11 @@ pub(crate) fn entry_shows_in_model_group(entry: &solidcraft_engine::plugin::Entr
 
 /// Whether the Plugins menu and the Model tab's Plugins group list `entry`. An entry that only a
 /// docked panel of the plugin runs (a panel helper) stays out, unless it also declares a `menu` or
-/// `ribbon` slot (#22060). It remains a `<plugin>.<entry>` command for panels, scripts and MCP.
+/// `ribbon` slot (#22060). An entry that declares `"host_ui": false` (#30268) always stays out (the
+/// manifest allows it no slots). Either remains a `<plugin>.<entry>` command for panels, scripts and MCP.
 fn listed_in_menus(plugin: &Listed, entry: &solidcraft_engine::plugin::Entry) -> bool {
-    !plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some()
+    entry.host_ui != Some(false)
+        && (!plugin.panel_entries.contains(&entry.name) || slot_name(entry, "menu").is_some() || slot_name(entry, "ribbon").is_some())
 }
 
 /// Whether the user has `plugin` turned on in Preferences › Plugins (read live, so turning it off
@@ -1111,6 +1113,9 @@ pub(crate) fn ribbon_buttons(app: &SolveApp) -> Vec<RibbonButton> {
         }
         for entry in &plugin.entries {
             let grouped = plugin.ribbon_groups.iter().any(|group| group.entries.contains(&entry.name));
+            if entry.host_ui == Some(false) {
+                continue;
+            }
             if (grouped || !entry_shows_in_model_group(entry) || !listed_in_menus(plugin, entry)) && !individually_pinned(app, plugin, entry) {
                 continue;
             }
@@ -1518,6 +1523,7 @@ pub(crate) struct EntryDialog {
     pub(crate) session: u64,
     pub(crate) entry: String,
     pub(crate) label: String,
+    submit_label: Option<String>,
     /// The command's icon ([`command_icon`]), in the window's header.
     pub(crate) icon: String,
     pub(crate) read: bool,
@@ -1905,6 +1911,7 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>)
     app.plugin_menu.dialogs.push(EntryDialog {
         id,
         label: command_title(&plugin, entry),
+        submit_label: entry.submit_label().map(str::to_owned),
         icon: command_icon(&plugin, entry).to_owned(),
         entry: entry.name.clone(),
         read: entry.effect == solidcraft_engine::plugin::Effect::Read,
@@ -3274,8 +3281,9 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     } else {
         "ui.plugin_dialog_run"
     };
-    let (run_label, close_label) =
-        (app.tr_by_id(run_key).to_owned(), (if dialog.read { tr!(app, "ui.close") } else { tr!(app, "ui.cancel") }).to_owned());
+    let run_label =
+        dialog.submit_label.as_deref().filter(|_| run_key == "ui.plugin_dialog_run").map_or_else(|| app.tr_by_id(run_key).to_owned(), str::to_owned);
+    let close_label = (if dialog.read { tr!(app, "ui.close") } else { tr!(app, "ui.cancel") }).to_owned();
     let mut browse = None;
     let mut choose_file = false;
     // This dialog's picker, when the viewport picks into its fields: drawn here, then put back.

@@ -4199,9 +4199,12 @@ fn corner(
                 // the vertex beside the net bound it over their whole length, ends included
                 // (a moved net's shift is the reach of an edge beside it)
                 (&[], [a, c], [n]) => {
-                    if quadric_pair(a, c, at.tolerance).is_some()
-                        && quadric_pair(c, a, at.tolerance).is_some()
-                    {
+                    // (#30105) parallel as the edges and the corners of quadrics take it: a
+                    // piece's axis a few roundings off its neighbour's (the root of a thread on
+                    // a tilted rod, or of an M16 thread along Z) is one surface within the ball
+                    // its decision holds in
+                    if let Some(near) = two_parallel(&[*a, *c], at.tolerance, p) {
+                        horizons.extend(near);
                         for (on, which) in on_nets.iter_mut().zip(&moved_nets) {
                             if which.is_none_or(|w| w == *fc || w == *fd) {
                                 *on = Some(on.unwrap_or(0.0));

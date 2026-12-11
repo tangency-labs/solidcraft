@@ -11535,6 +11535,187 @@ fn a_base_between_two_sides_leaning_together_keeps_its_inset() {
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
 }
 
+/// A cylinder of radius 20 and height 30 on z = 0 with its top rim chamfered 3 back on the
+/// top and 4 down the side: a cone through (r, z) = (17, 30) and (20, 26). The ring cut away
+/// has the section of area 6 with its centroid at r = 19, so the body is
+/// (12000 - 228) π = 11772 π. Every length is times `s`.
+fn rim_chamfered_cylinder(s: f64) -> Body {
+    let b = make_cylinder([0.0; 3], 20.0 * s, 30.0 * s).unwrap();
+    let o = order(&b);
+    let top = through(&b, &o, [0.0, 0.0, 30.0 * s]);
+    let rim = {
+        let k = Kernel::default();
+        let brep = b.lock();
+        let p = Point3::new(12.0 * s, 16.0 * s, 30.0 * s);
+        o.edges
+            .iter()
+            .position(|&e| {
+                edge_closest_point(&k, &brep, e, p).is_ok_and(|c| c.closest.distance < 1e-9 * s)
+            })
+            .unwrap()
+    };
+    crate::blend::chamfer_sides_ordered(
+        &b,
+        &o,
+        &[rim],
+        &[top],
+        3.0 * s,
+        crate::blend::ChamferSecond::Distance(4.0 * s),
+    )
+    .unwrap();
+    b
+}
+
+/// solidcraft#29963: an inward shell thicker than a cylinder's rim chamfer can survive. The
+/// chamfer of [`rim_chamfered_cylinder`] is the cone 4 r + 3 z = 158; inset by t it is
+/// 4 r + 3 z = 158 - 5 t, which meets the top's inset z = 30 - t at r = 17 - t / 2 and the
+/// side's inset r = 20 - t at z = 26 - t / 3. The two circles are one at t = 6: past it the
+/// cone has no inset between them, the top's and the side's insets meet in a sharp circle and
+/// the cavity is the plain cylinder of radius 20 - t and height 30 - t (open at the bottom).
+/// Short of it the cavity is that cylinder less the ring of the triangle section with legs
+/// 3 - t / 2 and 4 - 2 t / 3, whose centroid is at r = (17 - t / 2 + 2 (20 - t)) / 3.
+///
+/// The shell has the outside's side, cone and top, the cavity's side and top with the cone's
+/// inset between them or not, and the rim at the bottom: 7 faces short of 6, 6 from there
+/// on. Every edge is a whole circle with one vertex or a seam: the outside has 3 circles and
+/// 2 seams, the cavity as many with the cone's inset and 2 circles and 1 seam without it. At
+/// a hundredth and a thousand times the size, the walls of 6 and 6.5 of them.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_thicker_than_a_rim_chamfer_drops_the_cone_from_its_cavity() {
+    all_fixes();
+    let cases = [
+        (5.9, [7, 10, 6]),
+        (6.0, [6, 8, 5]),
+        (6.5, [6, 8, 5]),
+        (8.0, [6, 8, 5]),
+        (10.0, [6, 8, 5]),
+    ];
+    for (s, walls) in [(0.01, 6.0..=6.5), (1.0, 5.9..=10.0), (1000.0, 6.0..=6.5)] {
+        let whole = 11772.0 * PI * s * s * s;
+        for (t, counts) in cases.iter().copied().filter(|c| walls.contains(&c.0)) {
+            let b = rim_chamfered_cylinder(s);
+            assert!(rel(volume(&b), whole) < 1e-9, "{s}: {}", volume(&b));
+            let o = order(&b);
+            let open = through(&b, &o, [0.0, 0.0, 0.0]);
+            shell(&b, &o, &[open], -t * s).unwrap_or_else(|e| panic!("{s}: wall {t}: {e}"));
+            let (a, h) = ((3.0 - t / 2.0).max(0.0), (4.0 - 2.0 * t / 3.0).max(0.0));
+            let ring = 2.0 * PI * (17.0 - t / 2.0 + 2.0 * (20.0 - t)) / 3.0 * (a * h / 2.0);
+            let cavity = PI * (20.0 - t) * (20.0 - t) * (30.0 - t) - ring;
+            let want = (11772.0 * PI - cavity) * s * s * s;
+            let got = volume(&b);
+            assert!((got - want).abs() < 1e-9 * want, "{s}: {t}: {got} {want}");
+            assert_eq!(b.counts().unwrap(), counts, "{s}: {t}");
+            let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+            assert_eq!(failures, 0, "{s}: {t}");
+        }
+    }
+}
+
+/// solidcraft#29963, the chamfer round a hole: a 60 x 60 x 20 block with a hole of radius 5
+/// through its middle, the hole's top rim chamfered 1. The chamfer is the cone z - r = 14;
+/// inset by t it is z - r = 14 - t √2, which meets the top's inset z = 20 - t at
+/// r = 6 + t (√2 - 1) and the hole's inset r = 5 + t at z = 19 - t (√2 - 1): one circle at
+/// t = 1 / (2 - √2) = 1.707. Shelled closed by 2 the cavity is the block's inset
+/// 56 x 56 x 16 less the hole's, a cylinder of radius 7. The ring the chamfer cut away has
+/// the section of area 1/2 with its centroid at r = 16/3, so the body is
+/// 72000 - 500 π - 16 π / 3. The outside has the block's 6 faces, the bore and the cone, 17
+/// edges (the block's 12, 3 circles, 2 seams) and 11 vertices; the cavity the 6 and the bore,
+/// 15 edges and 10 vertices.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_closed_shell_thicker_than_a_holes_rim_chamfer_has_a_plain_bore() {
+    all_fixes();
+    let hole = make_cylinder([30.0, 30.0, -1.0], 5.0, 22.0).unwrap();
+    let b = crate::boolean::boolean(
+        make_box([0.0; 3], [60.0, 60.0, 20.0]).unwrap(),
+        hole,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rim = [edge_at(&b, [35.0, 30.0, 20.0])];
+    blend(&b, Blend::Chamfer, &rim, &[1.0], &[], Corners::Filled).unwrap();
+    let whole = 72000.0 - 500.0 * PI - 16.0 * PI / 3.0;
+    assert!(rel(volume(&b), whole) < 1e-9, "{}", volume(&b));
+    shell(&b, &order(&b), &[], -2.0).unwrap();
+    let want = whole - (56.0 * 56.0 * 16.0 - 49.0 * PI * 16.0);
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [15, 32, 21]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
+/// solidcraft#29963, where the band that closes is not the chamfer. A disc of radius 20 and
+/// height 4 with both rims chamfered 1.5 keeps a side 1 high between the cones r + z = 22.5
+/// and r - z = 18.5; their insets r ± z = c - t √2 cut the side's inset r = 20 - t at
+/// z = 2.5 - t (√2 - 1) and z = 1.5 + t (√2 - 1), one circle at t = 0.5 / (√2 - 1) = 1.207,
+/// while each cone still stands between the side and its flat until t = 1.5 / (2 - √2) =
+/// 2.56. Shelled closed by 1.5 the cones' insets meet in the ridge r = 20.5 - t √2 at z = 2
+/// and the cavity is two frusta of height 2 - t from the flats' circles r = 18.5 - t (√2 - 1)
+/// to it. Each chamfer cut a ring of section 1.125 with its centroid at r = 19.5, so the
+/// body is (1600 - 87.75) π.
+///
+/// A tube of radii 10 and 20 and height 30 with both top rims chamfered 4 keeps a flat ring
+/// from r = 14 to 16 between the cones z - r = 16 and r + z = 46, whose insets cut the
+/// ring's inset at r = 14 + t (√2 - 1) and r = 16 - t (√2 - 1): one circle at
+/// t = 1 / (√2 - 1) = 2.41. Shelled closed by 3 the cones' insets meet in the ridge r = 15,
+/// and the cavity is the ring from r = 10 + t to 20 - t between z = t and 26 - t (√2 - 1),
+/// where the cones' insets leave the walls', with the triangle of base 10 - 2 t and height
+/// 5 - t on top, its centroid at r = 15. Each chamfer cut a ring of section 8, their
+/// centroids at r = 10 + 4/3 and 20 - 4/3, so the body is (9000 - 480) π.
+///
+/// Either cavity has one face less than the outside, the band having no inset: 5 and 4
+/// faces, 7 and 5 edges, 4 and 3 vertices for the disc; 6 and 5 faces, 10 and 9 edges, 6 and
+/// 5 vertices for the tube.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_closed_shell_past_a_band_between_two_rim_chamfers_ends_in_a_ridge() {
+    all_fixes();
+    let r2 = std::f64::consts::SQRT_2;
+
+    let b = make_cylinder([0.0; 3], 20.0, 4.0).unwrap();
+    let rims = [
+        edge_at(&b, [12.0, 16.0, 4.0]),
+        edge_at(&b, [12.0, 16.0, 0.0]),
+    ];
+    blend(&b, Blend::Chamfer, &rims, &[1.5; 2], &[], Corners::Filled).unwrap();
+    let whole = 1512.25 * PI;
+    assert!(rel(volume(&b), whole) < 1e-9, "{}", volume(&b));
+    let t = 1.5;
+    shell(&b, &order(&b), &[], -t).unwrap();
+    let (flat, ridge) = (18.5 - t * (r2 - 1.0), 20.5 - t * r2);
+    let cavity = 2.0 * PI * (2.0 - t) / 3.0 * (flat * flat + flat * ridge + ridge * ridge);
+    let want = whole - cavity;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [9, 12, 7]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+
+    let bore = make_cylinder([0.0, 0.0, -1.0], 10.0, 32.0).unwrap();
+    let b = crate::boolean::boolean(
+        make_cylinder([0.0; 3], 20.0, 30.0).unwrap(),
+        bore,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rims = [
+        edge_at(&b, [12.0, 16.0, 30.0]),
+        edge_at(&b, [6.0, 8.0, 30.0]),
+    ];
+    blend(&b, Blend::Chamfer, &rims, &[4.0; 2], &[], Corners::Filled).unwrap();
+    let whole = 8520.0 * PI;
+    assert!(rel(volume(&b), whole) < 1e-9, "{}", volume(&b));
+    let t = 3.0;
+    shell(&b, &order(&b), &[], -t).unwrap();
+    let (inner, outer, top) = (10.0 + t, 20.0 - t, 26.0 - t * (r2 - 1.0));
+    let cavity =
+        PI * (outer * outer - inner * inner) * (top - t) + 2.0 * PI * 15.0 * (5.0 - t) * (5.0 - t);
+    let want = whole - cavity;
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+    assert_eq!(b.counts().unwrap(), [11, 19, 11]);
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+}
+
 /// #24852: the inset circle no longer reaches the opening. The cavity boundary is
 /// the radius-t circle about the original edge followed by the circle of radius r-t.
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
@@ -12920,4 +13101,81 @@ fn large_tray_with_small_inner_corner_round_shells() {
     );
     let report = final_body.check(crate::CheckLevel::All).unwrap();
     assert_eq!(report.failures, 0, "{}", report.text);
+}
+
+/// Regression for #30453: offsetting a non-uniformly scaled sphere (ellipsoid) must keep it
+/// a closed, valid manifold solid so Combine -> Cut with a non-zero offset succeeds.
+#[test]
+fn offset_non_uniformly_scaled_sphere_stays_closed_solid() {
+    all_fixes();
+    let scales = [(1.0, 1.0, 2.0), (1.0, 1.5, 2.0), (2.0, 2.0, 0.5)];
+    for (sx, sy, sz) in scales {
+        let scale = [
+            [sx, 0.0, 0.0, 0.0],
+            [0.0, sy, 0.0, 0.0],
+            [0.0, 0.0, sz, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Analytic ellipsoid volume: (4/3) pi a b c with a = 10 sx, b = 10 sy, c = 10 sz.
+        let r = 10.0;
+        let expected_base_vol = (4.0 / 3.0) * PI * (r * sx) * (r * sy) * (r * sz);
+        for (d, round) in [(1.0, true), (1.0, false), (-1.0, true), (-1.0, false)] {
+            let s = make_sphere([0.0; 3], r).unwrap();
+            s.transform(&scale).unwrap();
+            assert!(s.is_manifold_solid().unwrap());
+            let base_vol = s.volume(1e-4).unwrap();
+            assert!(
+                (base_vol - expected_base_vol).abs() < 1e-1,
+                "scale=({sx},{sy},{sz}): base vol {base_vol} vs {expected_base_vol}"
+            );
+            let res = offset_solid(&s, d, round);
+            assert!(
+                res.is_ok(),
+                "offset_solid(scale=({sx},{sy},{sz}), d={d}, round={round}) failed: {res:?}"
+            );
+            assert!(s.is_manifold_solid().unwrap());
+            let chk = s.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(
+                chk.failures, 0,
+                "scale=({sx},{sy},{sz}), d={d}, round={round}:\n{}",
+                chk.text
+            );
+            let off_vol = s.volume(1e-4).unwrap();
+            if d > 0.0 {
+                assert!(
+                    off_vol > base_vol,
+                    "outward offset should grow volume: {off_vol} vs {base_vol}"
+                );
+            } else {
+                assert!(
+                    off_vol < base_vol && off_vol > 0.0,
+                    "inward offset should shrink volume: {off_vol} vs {base_vol}"
+                );
+            }
+        }
+    }
+
+    // End-to-end #30453 scenario: Combine -> Cut a disc with an offset non-uniformly scaled sphere.
+    let scale_z2 = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 2.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let disc = make_cylinder([0.0, 0.0, -5.0], 25.0, 10.0).unwrap();
+    let disc_vol = disc.volume(1e-4).unwrap();
+    let tool = make_sphere([0.0; 3], 10.0).unwrap();
+    tool.transform(&scale_z2).unwrap();
+    offset_solid(&tool, 1.0, true).unwrap();
+    let cut = crate::boolean::boolean(disc, tool, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    assert!(cut.is_manifold_solid().unwrap());
+    let chk = cut.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(chk.failures, 0, "Combine Cut check:\n{}", chk.text);
+    let cut_vol = cut.volume(1e-4).unwrap();
+    assert!(
+        cut_vol > 0.0 && cut_vol < disc_vol,
+        "cut volume {cut_vol} should be strictly between 0 and disc volume {disc_vol}"
+    );
 }
