@@ -719,7 +719,14 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // A sweep the meshes found clear to its end (or to a limit or a loop) may still have gone into
     // a part it touched at the start by less than their margin all the way: a fine screw turned a
     // whole turn. The exact volume where it ended tells.
-    if keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop)))) && !out_of_time() {
+    // A deadline that leaves this check undone, or cuts it short, is reported: the sweep's end was
+    // not checked against every pair.
+    let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
+    if checks_end && out_of_time() {
+        if ran.is_none() {
+            ran = Some("time");
+        }
+    } else if checks_end {
         let end = (t.doc.clone(), reached(&t));
         let (placements, gap) = reached_steps(&early, &late, let_go, end);
         // Only pairs their meshes, too, find deeper there than at the start, so most sweeps make no
@@ -729,6 +736,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         // Of those, the one whose exact onset comes first in the sweep's direction stops it.
         let mut onset: Option<(usize, Onset)> = None;
         exact_failed.set(false);
+        let mut cut_by_time = false;
         for i in 0..rest_depth.len() {
             let start_depth = rest_depth.get(i).copied().unwrap_or(0.0);
             if depths.get(i).is_none_or(|d| *d <= start_depth + touch) {
@@ -736,6 +744,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             }
             if out_of_time() {
                 exact_failed.set(true);
+                cut_by_time = true;
                 break;
             }
             if let Some(o) = exact_onset(&mut t, i, &placements, gap)?
@@ -760,6 +769,8 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             if ran.is_none() {
                 ran = short.or(exact_failed.get().then_some(if out_of_time() { "time" } else { "intersections" }));
             }
+        } else if cut_by_time && ran.is_none() {
+            ran = Some("time");
         }
     }
     // Samples the meshes found clear past where the exact volume stops it are not clear.
