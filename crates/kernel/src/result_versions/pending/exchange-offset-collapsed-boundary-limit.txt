@@ -1,1 +1,1 @@
-exchange: an imported offset surface evaluated at a collapsed boundary of its base gets the one-sided limit of its derivatives (#13610)
+exchange: an imported offset surface, where it is evaluated at a collapsed boundary of its base, gets the one-sided limit of its derivatives there (#13610)

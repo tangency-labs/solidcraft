@@ -4455,7 +4455,11 @@ mod tests {
             .evaluate_simple(k, uv, 3, 0, flags(false, false))
             .unwrap();
         assert!((m[0][0] - off.evaluate_point(k, uv).unwrap()).length() < 1e-12);
-        assert!((m[1][0].y - 1.154_697_275_438_388).abs() < 1e-12, "{:?}", m[1][0]);
+        assert!(
+            (m[1][0].y - 1.154_697_275_438_388).abs() < 1e-12,
+            "{:?}",
+            m[1][0]
+        );
         let d3 = -1.103_243_879_687_360_9e22;
         assert!((m[3][0].y - d3).abs() < 1e-9 * d3.abs(), "{:?}", m[3][0]);
     }
@@ -4524,10 +4528,7 @@ mod tests {
         };
         let mut rows = DOME_13610_ROWS;
         rows[1] = rows[0];
-        no_normal(
-            &dome_13610_with(&rows, 0.2, SS_UMIN),
-            Point2::new(0.0, 0.5),
-        );
+        no_normal(&dome_13610_with(&rows, 0.2, SS_UMIN), Point2::new(0.0, 0.5));
 
         let mut rows = DOME_13610_ROWS;
         for row in &mut rows {
