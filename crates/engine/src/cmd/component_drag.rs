@@ -207,7 +207,7 @@ pub(super) fn drag(s: &mut Session, p: &Value) -> Result<Value> {
         s.occurrence_placement(&path).map_err(|e| bad(cmd, e.to_string()))?;
         path
     };
-    // A move by `point - at`, or a turn about a world line (`rotate`, the right-button drag).
+    // A move by `point - at`, or a turn about a world line (`rotate`, Assemble mode's Alt drag).
     let (world_move, t, turn) = if let Some(r) = p.get("rotate") {
         if p.get("at").is_some() || p.get("point").is_some() {
             return Err(bad(cmd, "give either `rotate` or `at` and `point`, not both"));

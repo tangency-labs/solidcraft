@@ -5,8 +5,9 @@ use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::DEFAULT_DPI;
+use solidcraft_doc::drawing::fold::Axonometry;
 use solidcraft_doc::drawing::projection_symbol::title_block_paper_in_line_group;
-use solidcraft_doc::drawing::view::{DetailBoundary, View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::view::{Beside, DetailBoundary, Diagonal, View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{Exploded, ViewDirection, ViewOverrides};
 use solidcraft_geom::cell::Projection;
 use solidcraft_geom::drawing_sheet::DrawingBorderProfile;
@@ -890,6 +891,120 @@ fn a_move_and_its_undo_project_nothing() {
     let undone = extract(&mut s, sheet).unwrap();
     assert_eq!((undone.stale.len(), s.drawing_scenes.projections), (0, projections));
     assert_eq!(bytes(&undone.scene), bytes(&before.scene));
+}
+
+/// The lines of view `id` on `sheet`, in paint order. A projected view that still shows its last
+/// picture has the same text.
+fn view_line_text(sheet: &SheetView, id: u64) -> String {
+    let groups: Vec<_> = sheet.scene.groups.iter().filter(|group| group.object == id).collect();
+    serde_json::to_string(&groups).unwrap_or_default()
+}
+
+/// The basis a projected view on `side` of `parent` resolves to, an aligned side or a pictorial corner.
+fn beside_basis(parent: &Plane, side: &str, projection: Projection) -> Plane {
+    let beside = match side {
+        "left" => Beside::Side(ProjectedSide::Left),
+        "right" => Beside::Side(ProjectedSide::Right),
+        "above" => Beside::Side(ProjectedSide::Above),
+        "below" => Beside::Side(ProjectedSide::Below),
+        "above_right" => Beside::Diagonal(Diagonal::AboveRight),
+        "above_left" => Beside::Diagonal(Diagonal::AboveLeft),
+        "below_right" => Beside::Diagonal(Diagonal::BelowRight),
+        "below_left" => Beside::Diagonal(Diagonal::BelowLeft),
+        _ => panic!("unknown side {side}"),
+    };
+    beside.basis(parent, projection, Axonometry::Isometric).unwrap_or_else(|error| panic!("{side}: {error}"))
+}
+
+/// Changing the base view's orientation redraws every projected view: the four aligned sides and the
+/// four pictorial corners. Each isometric corner, and an isometric view turned in the paper plane, is
+/// a different projection of an asymmetric block, so a view that keeps its old lines has not followed
+/// the base.
+#[test]
+fn projected_views_follow_every_base_orientation() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 25, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let drawing = s.drawing("test").unwrap();
+    let sheet = drawing.sheets[0].id;
+    let base_name = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [180.0, 140.0]}))["view"].clone();
+    let base = ids::decode(base_name.as_str().unwrap()).unwrap();
+    let sides = ["left", "right", "above", "below", "above_right", "above_left", "below_right", "below_left"];
+    let mut children = Vec::new();
+    for side in sides {
+        let mut params = json!({"parent": base_name, "side": side});
+        // A pictorial view is placed apart. The aligned sides take their own place beside the base.
+        if !matches!(side, "left" | "right" | "above" | "below") {
+            let at = match side {
+                "above_right" => [340.0, 230.0],
+                "above_left" => [40.0, 230.0],
+                "below_right" => [340.0, 40.0],
+                _ => [40.0, 40.0],
+            };
+            params["place"] = json!({"at": at});
+        }
+        let made = run(&mut s, "drawing.view.projected", params);
+        children.push((side, ids::decode(made["view"].as_str().unwrap()).unwrap()));
+    }
+    let front = settled(&mut s, sheet);
+    assert!(front.views.iter().all(|view| view.status == Status::Drawn), "front: {:?}", front.views);
+    let front_lines: Vec<_> = children.iter().map(|(_, id)| view_line_text(&front, *id)).collect();
+    assert!(front_lines.iter().all(|lines| !lines.is_empty()));
+
+    // Isometric corners, then the same corners turned in the paper plane. Each one folds every
+    // side off the front view's axes, so none of those pictures may stay.
+    let isometric = [
+        json!("iso_front_right"),
+        json!("iso_front_left"),
+        json!("iso_back_right"),
+        json!("iso_back_left"),
+        serde_json::to_value(ViewDirection::rotated(NamedView::IsoFrontRight, 90.0)).unwrap(),
+        serde_json::to_value(ViewDirection::rotated(NamedView::IsoBackLeft, 35.0)).unwrap(),
+    ];
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    for orientation in isometric {
+        let projections = s.drawing_scenes.projections;
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(base), "set": {"view": orientation}}));
+        let now = settled(&mut s, sheet);
+        assert!(
+            s.drawing_scenes.projections > projections,
+            "{orientation}: changing the base drew no view again (projected views kept their last lines)"
+        );
+        assert!(now.stale.is_empty(), "{orientation}: still stale {:?}", now.stale);
+        assert!(now.views.iter().all(|view| view.status == Status::Drawn), "{orientation}: {:?}", now.views);
+        let drawing = s.drawing("test").unwrap();
+        let parent = drawing.resolve_view(base).unwrap().basis;
+        let mut lines = Vec::new();
+        for (index, (side, id)) in children.iter().enumerate() {
+            let got = drawing.resolve_view(*id).unwrap().basis;
+            let expect = beside_basis(&parent, side, drawing.projection);
+            assert_eq!((got.x, got.y), (expect.x, expect.y), "{orientation} {side}");
+            let text = view_line_text(&now, *id);
+            assert_ne!(text, front_lines[index], "{orientation} {side:?}: the view still shows the front projection");
+            assert!(seen.iter().all(|earlier| earlier[index] != text), "{orientation} {side:?}: same lines as another isometric orientation");
+            lines.push(text);
+        }
+        seen.push(lines);
+    }
+    // The six principal views still fold from the base, and front again is the picture we started with.
+    for orientation in ["top", "bottom", "back", "left", "right", "front"] {
+        let projections = s.drawing_scenes.projections;
+        run(&mut s, "drawing.view.edit", json!({"view": ids::encode(base), "set": {"view": orientation}}));
+        let now = settled(&mut s, sheet);
+        assert!(s.drawing_scenes.projections > projections, "{orientation}: changing the base drew no view again");
+        assert!(now.views.iter().all(|view| view.status == Status::Drawn), "{orientation}: {:?}", now.views);
+        let drawing = s.drawing("test").unwrap();
+        let parent = drawing.resolve_view(base).unwrap().basis;
+        for (side_name, id) in &children {
+            let got = drawing.resolve_view(*id).unwrap().basis;
+            let expect = beside_basis(&parent, side_name, drawing.projection);
+            assert_eq!((got.x, got.y), (expect.x, expect.y), "{orientation} {side_name}");
+            if orientation == "front" {
+                let index = children.iter().position(|(name, _)| *name == *side_name).unwrap();
+                assert_eq!(view_line_text(&now, *id), front_lines[index], "front again draws the original {side_name} projection");
+            }
+        }
+    }
 }
 
 /// A view's picture moves with its lines: its rectangle by exactly the offset, its pixels and
