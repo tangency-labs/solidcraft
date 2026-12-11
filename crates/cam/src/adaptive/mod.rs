@@ -147,6 +147,21 @@ pub enum Warning {
     NarrowLeft { z: f64, area: f64 },
 }
 
+impl Warning {
+    /// What the caller is told, as one line: the depth and the area first, then the cause. The
+    /// commands return this text, so a reader never has to know which warning it came from.
+    pub fn message(&self) -> String {
+        match self {
+            Warning::UnreachableLeft { z, area } => format!("at Z {z:.2} mm: {area:.2} mm² in corners the cutter cannot reach"),
+            Warning::AllowanceLeft { z, area, allowance } => {
+                format!("at Z {z:.2} mm: {area:.2} mm² left standing for the {allowance:.2} mm wall allowance")
+            }
+            Warning::LevelStopped { z, area } => format!("at Z {z:.2} mm: {area:.2} mm² reachable and left, as no step or loop held the limit"),
+            Warning::NarrowLeft { z, area } => format!("at Z {z:.2} mm: {area:.2} mm² left, narrower than the shortest cut"),
+        }
+    }
+}
+
 /// What a plan did.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Stats {

@@ -110,5 +110,8 @@ fn the_engagement_driven_command_publishes_its_contract_and_matches_its_reply() 
     let listed = run(&mut s, "cam.list", json!({}));
     let op = &listed["setups"][0]["operations"][0];
     assert!(op["toolpath"]["cut_length"].as_f64().is_some_and(|v| v > 0.0), "{listed}");
+    // The rest is its own field; the warnings are lines for every kind, never a count.
     assert!(op["rest_area"].as_f64().is_some_and(|v| v > 0.0), "{listed}");
+    let warnings = op["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {listed}"));
+    assert!(!warnings.is_empty() && warnings.iter().all(|w| w.as_str().is_some_and(|w| w.contains("at Z "))), "{listed}");
 }
