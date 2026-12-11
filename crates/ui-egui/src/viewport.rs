@@ -11350,9 +11350,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if !flat {
         crate::browser_canvas::tolerance_wheel(app, ui, rect, &resp);
-        // In Assemble mode a right-button press on a free part spins it, before the camera can
-        // take the drag.
-        crate::occurrence_rotate::track(app, ui, rect);
     } else {
         // The flat view turns nothing: a turn begun before it came up stops where it is.
         crate::occurrence_rotate::end(app);
@@ -12772,6 +12769,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_none()
         && !held
     {
+        // In Assemble mode Alt + left drag on a free part turns it (Shift too: about the grabbed
+        // face's axis); a part that can't turn says why, as a plain drag does. Either way a drag
+        // that starts on a part draws no selection box.
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && app.session.assembling()
+            && let Some(about_face) = crate::occurrence_rotate::keys(mods)
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+            && rect.contains(a)
+            && !crate::shell::covered(app, a)
+            && !axes.contains(a)
+            && !crate::occurrence_rotate::start(app, &proj, a, about_face)
+            && !crate::occurrence_drag::refuse(app, &proj, a)
+            && crate::occurrence_drag::grabbed(app, &proj, a).is_some()
+        {
+            app.viewport.refused_press = true;
+        }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.
@@ -12811,6 +12824,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else if crate::occurrence_drag::active(app) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
                 crate::occurrence_drag::to(app, &proj, p);
+            } else if crate::occurrence_rotate::active(app) {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
+                crate::occurrence_rotate::to(app, &proj, p);
             }
         }
     }
@@ -12829,6 +12845,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A drag whose release never came (focus lost, a tool or dialog took over) ends where it is.
     if crate::occurrence_drag::active(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         crate::occurrence_drag::end(app);
+    }
+    if crate::occurrence_rotate::holds(app) && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+        crate::occurrence_rotate::end(app);
     }
     let refused_press = app.viewport.refused_press;
     if refused_press && (resp.drag_stopped() || !primary_down) {
@@ -12869,6 +12888,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !crate::occurrence_drag::active(app)
+        && !crate::occurrence_rotate::holds(app)
         && !refused_press
         && !crate::drag_extrude::started(app)
         && !crate::dim_view::dragging()
@@ -14363,6 +14383,8 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     {
         crate::snap_wake::glyph(painter, c, snapped.kind);
     }
+    // The ring a part Alt-dragged in Assemble mode turns on.
+    crate::occurrence_rotate::paint(app, painter, proj);
     let t = Tokens::get();
     // An Origin point whose Browser row is under the pointer: lit like a hovered dot, and drawn
     // for the hover only when it is hidden (#15658).
