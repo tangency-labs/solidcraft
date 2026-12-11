@@ -3517,6 +3517,92 @@ mod tests {
         assert!(!format!("{got}").contains("without curve"), "{got}");
     }
 
+    /// #28923 review: an earlier edge whose seam query fails, a later edge with no curve and a
+    /// nearer clean sample. A cylinder whose top cap is cut off its face use: the rim on it
+    /// samples fine but cannot be ranked (`IsSeam` meets an edge use without face), the seam
+    /// has no curve, and the start lies next to the clean bottom rim, which is aimed in the
+    /// first pass. The aiming then ranks the curveless seam among the failed edges, and must
+    /// report what upstream's first pass meets first, the rim's seam-query error, not the
+    /// seam's missing curve (before, the failed edge's own ranking error was returned).
+    #[test]
+    fn aiming_nearest_first_reports_an_earlier_seam_query_failure() {
+        use crate::primitive::api_primitives as prim;
+        use crate::topology::edgeuse::p1 as eu1;
+        let parameters = [0.12345, 0.34567, 0.56789, 0.78912, 0.86571];
+        let mut k = Kernel::default();
+        let mut b = prim::create_cylinder(&mut k, Point3::ZERO, 5.0, 12.0).unwrap();
+        let edges = brep_edges(&b).unwrap();
+        let faces = |b: &Brep, e: EdgeId| edge::faces(b, e, None).unwrap();
+        let (rims, seams): (Vec<(usize, EdgeId)>, Vec<(usize, EdgeId)>) = edges
+            .iter()
+            .copied()
+            .enumerate()
+            .partition(|(_, e)| faces(&b, *e).len() == 2);
+        let (&[(_, low), (_, high)], &[(seam_index, seam)]) = (rims.as_slice(), seams.as_slice())
+        else {
+            panic!("a cylinder has two rims and a seam: {rims:?} {seams:?}");
+        };
+        let z = |b: &Brep, e: EdgeId| {
+            let record = b.edge(e).unwrap();
+            let curve = record.curve.as_ref().unwrap();
+            curve
+                .evaluate_point(&k, record.interval.evaluate(0.5))
+                .unwrap()
+                .z
+        };
+        let (top, bottom) = if z(&b, low) > z(&b, high) {
+            (low, high)
+        } else {
+            (high, low)
+        };
+        let top_index = edges.iter().position(|e| *e == top).unwrap();
+        assert!(
+            top_index < seam_index,
+            "the broken rim comes before the seam: {edges:?}"
+        );
+        // cut the top cap off its face use: the rim's other use is then on no face
+        let lateral = faces(&b, seam)[0];
+        for eu in edge::edgeuses(&b, top, None, None).unwrap() {
+            let lu = eu1::loopuse(&b, eu).unwrap().unwrap();
+            let fu = b.loopuse(lu).unwrap().faceuse.unwrap();
+            if b.faceuse(fu).unwrap().face != Some(lateral) {
+                b.faceuse_mut(fu).unwrap().face = None;
+            }
+        }
+        b.edge_mut(seam).unwrap().curve = None;
+        let start = Point3::new(9.0, 0.0, -1.0);
+        assert!(z(&b, bottom) < 1.0, "the start lies by the bottom rim");
+        // Upstream's loop: each pass ranks every edge in order and samples those of its round.
+        let mut upstream = || -> Result<Vec3> {
+            let mut aimed = (crate::math::BIG_DOUBLE, Vec3::new(1.0, 1.0, 1.0));
+            for pass in 0..6 {
+                if pass >= 1 && aimed.0 != crate::math::BIG_DOUBLE {
+                    break;
+                }
+                for edge_id in &edges {
+                    if ray_target_round(&k, &mut b, *edge_id)? != pass {
+                        continue;
+                    }
+                    let record = b.edge(*edge_id)?;
+                    let curve = required(record.curve.as_ref(), "ray target edge without curve")?;
+                    for parameter in parameters {
+                        let ray =
+                            curve.evaluate_point(&k, record.interval.evaluate(parameter))? - start;
+                        if ray.length_squared() < aimed.0 {
+                            aimed = (ray.length_squared(), ray);
+                        }
+                    }
+                }
+            }
+            Ok(aimed.1)
+        };
+        let expected = upstream().expect_err("upstream fails on the rim it cannot rank");
+        assert!(format!("{expected}").contains("without face"), "{expected}");
+        let got = aim_nearest_first(&k, &mut b, &edges, start, &parameters)
+            .expect_err("so does the aiming");
+        assert_eq!(format!("{got}"), format!("{expected}"));
+    }
+
     #[test]
     fn aiming_nearest_first_picks_upstreams_direction_and_ranks_fewer_edges() {
         use crate::primitive::api_primitives as prim;
