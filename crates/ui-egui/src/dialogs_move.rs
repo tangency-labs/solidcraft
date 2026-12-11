@@ -13,6 +13,7 @@
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -1159,9 +1160,9 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
         }
-        Sel::ConstructionPoint { name } => solidcraft_engine::view::construction_points(&app.session)
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(_, candidate, point)| (candidate == *name).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
         _ => None,
     }
 }
@@ -1546,7 +1547,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
 }
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
-/// cone or torus face (`dialogs::axis_of`), or a straight edge of a body where it was modelled;
+/// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
 /// on a moved body, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
@@ -1566,7 +1567,7 @@ fn turn_about(s: &Sel) -> Option<Value> {
 }
 
 fn modelled_axis(app: &SolveApp, s: &Sel) -> Option<(Vec3, Vec3)> {
-    if let Some(a) = crate::dialogs::axis_of(app, s) {
+    if let Some(a) = crate::dialogs::picked_axis(app, s) {
         return Some(a);
     }
     let Sel::Edge { body, index, .. } = s else { return None };
@@ -1806,12 +1807,12 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     let axis = axis.normalized().unwrap_or(Vec3::Z);
     let m = gizmo::rotation(axis, angle);
     // R = Rz(rz) * Ry(ry) * Rx(rx): row 2 is (-sin ry, cos ry sin rx, cos ry cos rx).
-    let ry = (-m[2][0]).clamp(-1.0, 1.0).asin();
+    let ry = (-m[2][0]).clamp(-1.0, 1.0).det_asin();
     if m[2][1].abs() + m[2][2].abs() < 1e-9 {
         // Half a turn about X or Y: only rx + rz shows; keep rz at zero.
-        ((-m[1][2]).atan2(m[1][1]), ry, 0.0)
+        ((-m[1][2]).det_atan2(m[1][1]), ry, 0.0)
     } else {
-        (m[2][1].atan2(m[2][2]), ry, m[1][0].atan2(m[0][0]))
+        (m[2][1].det_atan2(m[2][2]), ry, m[1][0].det_atan2(m[0][0]))
     }
 }
 

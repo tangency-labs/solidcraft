@@ -1029,7 +1029,7 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
         let pixels = proj
             .to_screen(t.center)
             .zip(proj.to_screen(t.center + right))
-            .map_or(1.0, |(a, b)| solidcraft_kernel::services::forms_view_queries::pixel_distance(a.into(), b.into()).max(1e-6));
+            .map_or(1.0, |(a, b)| solidcraft_kernel::form_maths::pixel_distance(a.into(), b.into()).max(1e-6));
         app.forms_prototype.gizmo_drag = Some(Drag {
             indices: targets.indices,
             points: targets.points,
@@ -1098,12 +1098,10 @@ fn show_gizmo(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, pr
             .zip(&d.weights)
             .map(|(&p, &weight)| {
                 let q = match readout {
-                    transform_feedback::Value::Scale(factors) => {
-                        solidcraft_kernel::services::form_transform::scale(p, d.anchor, d.basis, factors, weight)
-                    }
-                    transform_feedback::Value::Move(delta) => solidcraft_kernel::services::form_transform::translate(p, delta, weight),
+                    transform_feedback::Value::Scale(factors) => solidcraft_kernel::form_maths::scale(p, d.anchor, d.basis, factors, weight),
+                    transform_feedback::Value::Move(delta) => solidcraft_kernel::form_maths::translate(p, delta, weight),
                     transform_feedback::Value::Rotate { axis, angle } => {
-                        solidcraft_kernel::services::form_transform::rotate(p, d.anchor, d.basis[axis], angle, weight)?
+                        solidcraft_kernel::form_maths::rotate(p, d.anchor, d.basis[axis], angle, weight)?
                     }
                 };
                 Some([q.x, q.y, q.z])
@@ -1193,11 +1191,7 @@ fn displacement(d: &Drag, pos: Pos2) -> Option<Vec3> {
         if screen.length_sq() < 1.0 {
             return None;
         }
-        Some(
-            axis * f64::from(
-                solidcraft_kernel::services::forms_view_queries::pixel_component((pos - d.start).into(), screen.into()) / screen.length_sq(),
-            ) * 10.0,
-        )
+        Some(axis * f64::from(solidcraft_kernel::form_maths::pixel_component((pos - d.start).into(), screen.into()) / screen.length_sq()) * 10.0)
     } else {
         let hit = |at| crate::gizmo::on_plane(&d.proj, at, d.anchor, d.proj.cam.back());
         Some(hit(pos)? - hit(d.start)?)
@@ -1265,7 +1259,7 @@ fn pull_with_modifiers(app: &mut SolveApp, pos: Pos2, mods: egui::Modifiers) {
         .iter()
         .zip(&d.weights)
         .map(|(&p, &weight)| {
-            let q = solidcraft_kernel::services::form_transform::translate(p, delta, weight);
+            let q = solidcraft_kernel::form_maths::translate(p, delta, weight);
             [q.x, q.y, q.z]
         })
         .collect();
@@ -1497,6 +1491,7 @@ fn fallback(ui: &egui::Ui, proj: &Proj, mesh: &Mesh, color: egui::Color32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn create_capped_form(app: &mut SolveApp) -> usize {
@@ -1517,6 +1512,7 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn desktop_cap_face_can_be_clicked_with_native_ownership_and_selection_axes() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let mut h = crate::scenario::Harness::new();
         let cap = create_capped_form(&mut h.app);
         assert!(!h.app.preferences.forms_exact_face_picking);
@@ -1532,7 +1528,7 @@ mod tests {
         let native = exact.faces.iter().position(|owner| *owner == live_cad::ExactFaceOwner::Face(cap)).unwrap();
         let face = &exact.body.record().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_kernel::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([(a + b) * 0.5, (c + d) * 0.5]).unwrap();
         let projection = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let at = projection.to_screen(point).unwrap();
@@ -1986,7 +1982,7 @@ mod tests {
                     }
                     transform_feedback::Value::Rotate { angle, .. } => {
                         let p = original - drag.anchor;
-                        let (sin, cos) = angle.sin_cos();
+                        let (sin, cos) = angle.det_sin_cos();
                         drag.anchor + Vec3::new(p.x * cos - p.y * sin, p.x * sin + p.y * cos, p.z)
                     }
                     transform_feedback::Value::Move(_) => panic!("scale and rotation fixtures must not report a move request"),
@@ -2448,7 +2444,7 @@ mod tests {
                 .iter()
                 .zip(&targets.weights)
                 .map(|(&p, &w)| {
-                    let p = solidcraft_kernel::services::form_transform::translate(p, Vec3::Z * distance, w);
+                    let p = solidcraft_kernel::form_maths::translate(p, Vec3::Z * distance, w);
                     [p.x, p.y, p.z]
                 })
                 .collect();
@@ -2488,7 +2484,7 @@ mod tests {
             .iter()
             .zip(&targets.weights)
             .map(|(&p, &w)| {
-                let q = solidcraft_kernel::services::form_transform::translate(p, Vec3::Z * 0.1, w);
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
                 [q.x, q.y, q.z]
             })
             .collect();
@@ -3128,6 +3124,7 @@ mod tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn exact_face_press_fixture_with_segments(segments: [usize; 3]) -> (crate::scenario::Harness, Vec3, Proj) {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let mut h = crate::scenario::Harness::new();
         assert!(!h.app.preferences.forms_exact_face_picking);
         h.app.preferences.forms_exact_face_picking = true;
@@ -3145,7 +3142,7 @@ mod tests {
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(0))).unwrap();
         let face = &exact.body.record().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_kernel::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let point = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
         (h, point, projection)
     }
@@ -3207,12 +3204,13 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn delayed_native_face_clicks_apply_additive_selection_and_toggles_in_order() {
+        use solidcraft_kernel::api::eval::SurfaceEval as _;
         let (mut h, first, projection) = exact_face_press_fixture_with_segments([2, 1, 1]);
         let exact = live_cad::selection_geometry(&h.app).unwrap();
         let native = exact.faces.iter().position(|owner| matches!(owner, live_cad::ExactFaceOwner::Face(1))).unwrap();
         let face = &exact.body.record().faces[native];
         let [[a, b], [c, d]] = face.domain;
-        let chart = solidcraft_kernel::services::brep::eval::SurfaceEval::new(face.parameters()).unwrap();
+        let chart = solidcraft_kernel::record_surface(face.parameters()).unwrap();
         let second = chart.point([a + 0.37 * (b - a), c + 0.63 * (d - c)]).unwrap();
         let points = [projection.to_screen(first).unwrap(), projection.to_screen(second).unwrap()];
         let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();

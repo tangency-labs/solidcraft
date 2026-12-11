@@ -24,6 +24,8 @@ cargo run --release -p solidcraft-gpu --example penumbra_opus_v -- compose /path
 
 Both modes require a new output directory. The private source design must carry the original `OPUS Master` setup. The timeline generator is deterministic and requires no third-party packages. The preview command writes raw linear EXR plus display PNG per completed frame, and explicit failure JSON for refused frames. Rendering the extensions alone does not qualify the full CAD scene.
 
+The checked-in `compose` command saves and reopens the derivative, then submits its whole-scene check to the tiled Final benchmark host. That host has a 1,250,000-geometry-triangle admission ceiling. The recorded 799,032-triangle perimeter derivative is below this ceiling, but this count does not establish that the scene will pass the other admission checks or complete a render. Check `whole-scene.json` for the actual outcome.
+
 ## First qualification and release gates
 
 - The RX 9070 XT rendered real PNG and linear EXR frames for three vehicle views, the material archive, the exploded mechanism, the optical bench, both optical-chicane cameras and all 98 extension bodies together, including six glass bodies. Chicane geometry checks sampled all route segments and found at least 14.69 mm clearance to the car envelope and 20.49 mm to the road envelope. This is a conservative sampled test, not a continuous vehicle simulation.
@@ -79,8 +81,9 @@ uses height only for the two loops and jump. The route runs in the spaces
 between the preserved central assembly and the surrounding stations. It
 keeps the optical S-chicane, suspension, road materials and graphite/slate
 floor. Each span has separate capture bounds, so an optic is no longer
-tested against one box spanning the entire circuit. The historical overhead
-layout is still reproducible with `--layout overhead`.
+tested against one box spanning the entire circuit. The overhead route remains selectable with `--layout overhead`. The current
+generator uses continuous ramp-to-flight centreline speed in both routes;
+recorded previews and clearance statistics below belong to the earlier generator.
 
 The native derivative preserved all 511 original bodies. The ground route
 passed a conservative static clearance check and 344 adjacent-pose car

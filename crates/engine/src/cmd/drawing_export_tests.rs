@@ -166,6 +166,25 @@ fn a_path_gets_the_svg_written_to_it() {
     );
 }
 
+#[test]
+fn a_new_sheet_file_does_not_replace_an_existing_destination() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = Folder::new("drawing-export-new-file");
+    let path = folder.path("sheet.svg");
+    let sheet = ids::encode(sheet);
+    assert!(refused(&mut s, json!({"sheet": sheet, "new_file": true})).contains("needs a `path`"));
+
+    std::fs::write(&path, b"keep this file").unwrap();
+    refused(&mut s, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep this file");
+    // Existing callers still replace the path they selected.
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path}));
+    let expected = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+}
+
 /// A PNG export stopped part way (the window's background export, cancelled once its first band is
 /// drawn) is refused and writes no file: the file is written only once the whole sheet is drawn.
 #[test]

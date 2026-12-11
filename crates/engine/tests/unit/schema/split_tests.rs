@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 
+use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
 
@@ -304,7 +305,7 @@ fn split_body_cuts_with_picked_faces_or_the_whole_surface_body() {
         assert!(near(&cube_parts(&s), [437.5, 562.5]), "{p}: {:?}", cube_parts(&s));
         let saved = s.doc.to_json();
         assert!(saved.contains(&format!("\"tool_sheet\": \"{sheet}\"")), "{saved}");
-        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(reopened.model.result(id).unwrap().error.is_none(), "{p}");
         assert!(near(&cube_parts(&reopened), [437.5, 562.5]), "{p}: {:?}", cube_parts(&reopened));
     }
@@ -337,6 +338,46 @@ fn split_body_by_faces_meets_a_moved_tool_where_it_is_shown() {
         run("solid.split_body", p.clone());
         assert!(near(&cube_parts(&s), [237.5, 762.5]), "{p}: {:?}", cube_parts(&s));
     }
+}
+
+/// #16078: a block 60 high on XY whose outline is the 125 wide back edge at y = 100, two sides
+/// drawn 15° in from its ends, and an arc of radius 75 about (0, 75) through the origin between
+/// them; and a surface swept across it: an arc of radius 160 on the back face (its top at z = 40,
+/// its ends at x = ±62.5, the block's back corners) swept down an arc of radius 170 in YZ to
+/// (y 0, z 7.48). The sheet's side edges only touch the block, at its back corners. Split Body
+/// refused it ("the tool does not split the body"); the sheet extended now splits it into two
+/// valid bodies that make up the block: the outline's area (the trapezoid and the circular
+/// segment under it, cut off by the chord between the arc's ends) × 60.
+#[test]
+fn a_swept_surface_whose_edges_only_touch_the_body_splits_it() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    // Where the sides meet the arc: from (±62.5, 100) at 15° off −y, on the circle about (0, 75).
+    let (x, y): (f64, f64) = (38.565435068231494, 10.674987617583618);
+    run("sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run("sketch.line", json!({"points": [[-x, y], [-62.5, 100], [62.5, 100], [x, y]]}));
+    run("sketch.arc.three_point", json!({"start": [x, y], "through": [0, 0], "end": [-x, y]}));
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"sketch": "Outline", "distance": 60, "body_name": "Block"}));
+    run("sketch.create", json!({"plane": {"origin": [0, 100, 0], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Profile"}));
+    run("sketch.arc.center_point", json!({"center": [0, -120], "start": [62.5, 27.288], "end": [-62.5, 27.288], "id": "across"}));
+    run("sketch.finish", json!({}));
+    run("sketch.create", json!({"plane": "YZ", "name": "Path"}));
+    run("sketch.arc.center_point", json!({"center": [100, -130], "start": [100, 40], "end": [0, 18900f64.sqrt() - 130.0], "id": "down"}));
+    run("sketch.finish", json!({}));
+    run("surface.sweep", json!({"sketch": "Profile", "curves": ["across"], "path_sketch": "Path", "path": ["down"], "body_name": "Sheet"}));
+    run("solid.split_body", json!({"body": "Block", "tool": {"body": "Sheet", "point": [0, 50, 32.4808]}, "tool_sheet": "extended"}));
+    let st = s.model.state();
+    let parts: Vec<_> = st.bodies.iter().filter(|b| b.name.starts_with("Block")).collect();
+    assert_eq!(parts.len(), 2, "{:?}", parts.iter().map(|b| &b.name).collect::<Vec<_>>());
+    for b in &parts {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
+    let half = (x / 75.0).det_asin();
+    let segment = 75.0 * 75.0 * (2.0 * half - (2.0 * half).det_sin()) / 2.0;
+    let area = (125.0 + 2.0 * x) / 2.0 * (100.0 - y) + segment;
+    let total: f64 = parts.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((total - area * 60.0).abs() < 1e-6 * total, "{total} vs {}", area * 60.0);
 }
 
 /// #9305: what Split Body by faces refuses, each leaving the design as it was: the first face
@@ -395,7 +436,7 @@ fn split_body_cuts_with_several_whole_surface_bodies() {
         assert!(near(&cube_parts(&s), &want), "{p}: {:?}", cube_parts(&s));
         let saved = s.doc.to_json();
         assert!(saved.contains("\"tool_bodies\""), "{saved}");
-        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(reopened.model.result(id).unwrap().error.is_none(), "{p}");
         assert!(near(&cube_parts(&reopened), &want), "{p}: {:?}", cube_parts(&reopened));
     }
@@ -443,8 +484,19 @@ fn split_body_cuts_with_a_surface_body_where_its_placement_puts_it() {
     run("component.activate", json!({"component": "root"}));
     run("occurrence.copy", json!({"component": "Part", "translate": [6, 0, 0]}));
     let p = json!({"body": "Cube", "tool": {"body": "AtX3", "point": [3, 2, 10]}, "tool_sheet": "body", "tool_bodies": ["Slice (Part:2)"]});
-    run("solid.split_body", p.clone());
+    let id = run("solid.split_body", p.clone())["feature"].as_u64().unwrap();
     assert!(near(&cube_parts(&s), &[300.0, 300.0, 400.0]), "{p}: {:?}", cube_parts(&s));
+    // The tool keeps the placement's name, which a rename of the component or of the body
+    // changes (`Slice (Panel:2)`, then `Blade (Panel:2)`): the split follows it, and a reopened
+    // design cuts the same slabs, as a combine's tool and a sketch's projection do.
+    for (cmd, p) in [("component.rename", json!({"component": "Part", "name": "Panel"})), ("body.rename", json!({"body": "Slice", "name": "Blade"}))]
+    {
+        s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd} {p}: {e}"));
+        let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let error = reopened.model.result(id).and_then(|r| r.error.clone());
+        assert!(error.is_none(), "{cmd} {p}: {error:?}");
+        assert!(near(&cube_parts(&reopened), &[300.0, 300.0, 400.0]), "{cmd} {p}: {:?}", cube_parts(&reopened));
+    }
 }
 
 /// #22525: Split Body splits a surface body along whole surface bodies into its regions, each a
@@ -478,7 +530,7 @@ fn split_body_splits_a_surface_body_into_its_regions() {
         v
     };
     let whole = 2.0 * std::f64::consts::PI * 50.0 * 100.0;
-    let (pad, pad2) = (2000.0 * 0.2f64.asin(), 1500.0 * 0.2f64.asin());
+    let (pad, pad2) = (2000.0 * 0.2f64.det_asin(), 1500.0 * 0.2f64.det_asin());
     let near = |v: &[f64], want: &[f64]| v.len() == want.len() && v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b);
     assert!(near(&areas(&s), &[whole]));
 
@@ -502,7 +554,7 @@ fn split_body_splits_a_surface_body_into_its_regions() {
     let id = s.execute("solid.split_body", &both).unwrap_or_else(|e| panic!("{both}: {e}"))["feature"].as_u64().unwrap();
     let want = [pad2, pad, whole - pad - pad2];
     assert!(near(&areas(&s), &want), "{:?}", areas(&s));
-    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!(reopened.model.result(id).unwrap().error.is_none());
     assert!(near(&areas(&reopened), &want), "{:?}", areas(&reopened));
 }
@@ -535,8 +587,8 @@ fn split_body_splits_a_closed_surface_body_into_its_regions() {
     let mut areas: Vec<f64> = rings.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).collect();
     areas.sort_by(f64::total_cmp);
     let pi = std::f64::consts::PI;
-    let segment = |r: f64| r * r * (2.0 / r).acos() - 2.0 * (r * r - 4.0).sqrt();
-    let far = 100.0 * (pi - 2.0 * 0.2f64.asin()) + 50.0 * (pi - 2.0 * 0.4f64.asin()) + 2.0 * (segment(10.0) - segment(5.0));
+    let segment = |r: f64| r * r * (2.0 / r).det_acos() - 2.0 * (r * r - 4.0).sqrt();
+    let far = 100.0 * (pi - 2.0 * 0.2f64.det_asin()) + 50.0 * (pi - 2.0 * 0.4f64.det_asin()) + 2.0 * (segment(10.0) - segment(5.0));
     let mut want = [far, 450.0 * pi - far];
     want.sort_by(f64::total_cmp);
     assert!(areas.len() == 2 && areas.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-3 * b), "{areas:?} want {want:?}");
@@ -554,7 +606,8 @@ fn split_body_splits_a_closed_surface_body_into_its_regions() {
 fn split_body_splits_a_surface_body_along_sketch_curves() {
     let pi = std::f64::consts::PI;
     let whole = 2.0 * pi * 50.0 * 100.0;
-    for (cut, past) in [("line", 10000.0 * 0.6f64.acos()), ("line extended", 10000.0 * 0.6f64.acos()), ("arc", 10000.0 * 0.82f64.acos())] {
+    for (cut, past) in [("line", 10000.0 * 0.6f64.det_acos()), ("line extended", 10000.0 * 0.6f64.det_acos()), ("arc", 10000.0 * 0.82f64.det_acos())]
+    {
         let mut s = crate::schema::tests::session_at(ParamCheck::Strict);
         let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
         run("sketch.create", json!({"plane": "XY", "name": "ShellSketch"}));

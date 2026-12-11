@@ -171,6 +171,15 @@ const OP_PARTIAL: &str = "intersect::curve_class::p7::test_for_partial_coinciden
 const OP_FILLET: &str = "intersect::curve_class::p7::set_do_filleting_geometry";
 const OP_GEOM: &str = "intersect::curve_class::p7";
 
+/// How many roundings of a solve onto a seam a vertex may lie off the seam and still be
+/// on it, for [`CurveClassification::has_near_misses`]: the surface intersector solves a
+/// seam crossing to `SM_EFF_ZERO * (1 + size)` (`root_beside_seam`), and a vertex placed
+/// so lies off the seam by that rounding times the crossing's conditioning. Two crossing
+/// cylinders of radius 2000 to 5000 at a sine of 0.8 put their vertices 1.12 roundings
+/// off; 16 leaves a margin of 14 over that, and keeps a real offset of a part's size
+/// (a cut 2e-5 beside a seam 2e5 from the origin) a near miss.
+const SOLVED_SEAM_ROUNDINGS: f64 = 16.0;
+
 /// `SM_UNDEF_ULONG`: the loop index of a touch found without a target list.
 pub const UNDEF_LOOP_INDEX: u64 = 123_456_789;
 
@@ -734,7 +743,9 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `in_surface_gaps` and a surface 1 (see [`PointClassification::gap_3d`]). A vertex
     /// end that far off is measured again across the curve within surface 1, when the
     /// classification has a surface 1 and a UV curve 1 on it ([`Self::gap_across_curve`]),
-    /// and is a near miss only when that gap reaches the threshold too: an offset along
+    /// and is a near miss only when that gap reaches the threshold too, at least the
+    /// rounding of a solve onto the seam at the vertex's size (`SOLVED_SEAM_ROUNDINGS`,
+    /// within the vertex's zone tolerance): an offset along
     /// the curve or off the surface leaves no sliver beside the curve (deviation, see the
     /// file header). A coincident edge's gap is counted as upstream.
     ///
@@ -773,7 +784,23 @@ impl<O: ClassObject> CurveClassification<O> {
                 Some(s) => self.gap_across_curve(k, geometry, pc, t, end, s)?,
                 None => None,
             };
-            if across.is_some_and(|gap| gap < near_miss_dist_3d) {
+            // a vertex the surface intersector solved onto the seam is off it by its
+            // solve's rounding, `SM_EFF_ZERO` times `1 + size`, times the crossing's
+            // conditioning; a large part's vertex is no nearer a miss for that. Past the
+            // fixed floor the floor is `SOLVED_SEAM_ROUNDINGS` of those roundings at the
+            // vertex's size (`max(1, size)`: nothing changes below unit size), never past
+            // the vertex's zone tolerance
+            let mut floor = near_miss_dist_3d;
+            if let Some((_, size)) = across {
+                let solved = SOLVED_SEAM_ROUNDINGS * EFF_ZERO * max2(1.0, size);
+                if solved > floor {
+                    floor = max2(
+                        floor,
+                        min2(solved, object_zone_tol_3d(k, geometry, pc.object())?),
+                    );
+                }
+            }
+            if across.is_some_and(|(gap, _)| gap < floor) {
                 return Ok(false);
             }
             // A shared classification boundary is the same vertex from
@@ -818,14 +845,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
             }
             let threshold = if on_curve && !self.edge_runs_beside(k, geometry, pc)? {
-                max2(
-                    near_miss_dist_3d,
-                    object_zone_tol_3d(k, geometry, pc.object())?,
-                )
+                max2(floor, object_zone_tol_3d(k, geometry, pc.object())?)
             } else {
-                near_miss_dist_3d
+                floor
             };
-            Ok(across.is_none_or(|gap| gap >= threshold))
+            Ok(across.is_none_or(|(gap, _)| gap >= threshold))
         };
 
         for ivl in self.intervals() {
@@ -1108,7 +1132,8 @@ impl<O: ClassObject> CurveClassification<O> {
     /// `end`, its start without) across the curve within `surface`: the component of the
     /// vertex's offset from `C(t)` along `n × C'(t)`, `n` the surface normal at the UV
     /// curve 1's point, which shares the curve's parameter (the seam's `CrvOnSurf` and
-    /// its UV curve). The tangent is the interval's own, from its side of `t`. `None`
+    /// its UV curve), with the vertex's size (its largest coordinate). The tangent is the
+    /// interval's own, from its side of `t`. `None`
     /// where that direction is not available: no curve or UV curve 1, a vanishing
     /// tangent or normal, or an evaluation that fails.
     ///
@@ -1125,7 +1150,7 @@ impl<O: ClassObject> CurveClassification<O> {
         t: f64,
         end: bool,
         surface: &Surface,
-    ) -> Result<Option<f64>> {
+    ) -> Result<Option<(f64, f64)>> {
         let (Some(curve), Some(uv_curve)) = (
             self.curve().and_then(|c| geometry.curve(c)),
             self.uv_curve1().and_then(|c| geometry.curve(c)),
@@ -1151,7 +1176,10 @@ impl<O: ClassObject> CurveClassification<O> {
         let Some(vertex) = ignored(pc.find_obj_point_3d(k, geometry))? else {
             return Ok(None);
         };
-        Ok(Some((vertex - point).dot(across).abs()))
+        Ok(Some((
+            (vertex - point).dot(across).abs(),
+            vertex.max_dimension(),
+        )))
     }
 
     /// Whether interval `index` of `self` or of its partner `other` (`self` again to
