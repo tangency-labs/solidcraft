@@ -13801,3 +13801,45 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
         assert!(both <= alone + 1e-6, "{angle} deg: the corner ran a flange out to x = {both}, the shallow flange alone ends at {alone}");
     }
 }
+
+/// Refs #5306: picks inside a cut notch must hinge there, rather than on the base's outer edge.
+#[test]
+fn notch_edge_flange_keeps_the_picked_edge_after_a_solid_cut() {
+    // The attachment's 100 x 50 base loses a 32 x 20 notch, with 2.5 mm stock:
+    // V = (5000 - 640) * 2.5 = 10900. Each inside flange's outer face stays
+    // on its picked edge; its far cap at z = 10 has area edge length * 2.5.
+    // Its centre lies half a thickness into the remaining plate: -x at the
+    // left notch wall, +y at the back, and +x at the right wall.
+    for (pick, centre, cap_area) in [
+        ([34.5, 10.0, 2.5], [33.25, 10.0, 10.0], 50.0),
+        ([50.5, 20.0, 2.5], [50.5, 21.25, 10.0], 80.0),
+        ([66.5, 10.0, 2.5], [67.75, 10.0, 10.0], 50.0),
+    ] {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name":"Report", "thickness":"2.5 mm", "bend_radius":"2.5 mm", "k_factor":0.4, "gap":"0.5 mm", "active":true}),
+        );
+        base(&mut s, 100.0, 50.0);
+        run(&mut s, "sketch.create", json!({"plane":"XY", "offset":2.5, "name":"Notch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":[34.5,-5.5], "p1":[66.5,20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":"Notch", "distance":-5, "operation":"cut"}));
+        assert!((volume(&mut s) - 10900.0).abs() < 1e-6);
+        run(&mut s, "sheet.flange", json!({"edges":[pick], "height":10, "angle":90, "position":"inside", "flip":false}));
+        assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+        let inspected = run(&mut s, "document.inspect", json!({"measure":true}));
+        assert_eq!(inspected["bodies"].as_array().map(Vec::len), Some(1));
+        assert_eq!(inspected["bodies"][0]["closed"], true);
+        let faces = run(&mut s, "model.faces", json!({"body":"Body1"}));
+        let caps: Vec<_> =
+            faces["faces"].as_array().unwrap().iter().filter(|f| (f["centroid"][2].as_f64().unwrap_or(f64::NAN) - 10.0).abs() < 1e-6).collect();
+        assert_eq!(caps.len(), 1, "{faces}");
+        let cap = caps[0];
+        assert!((cap["area"].as_f64().unwrap_or(f64::NAN) - cap_area).abs() < 1e-6, "{cap}");
+        for (axis, expected) in centre.into_iter().enumerate() {
+            assert!((cap["centroid"][axis].as_f64().unwrap_or(f64::NAN) - expected).abs() < 1e-6, "{cap}");
+        }
+    }
+}
