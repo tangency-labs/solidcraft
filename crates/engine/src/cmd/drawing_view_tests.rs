@@ -6623,12 +6623,8 @@ fn drawn_material_hatches(s: &Session, id: u64) -> (ShownSet, crate::drawing_vie
 
 /// The directions a hatch's strokes run on paper, in degrees from 0 up to 180, each once.
 fn stroke_directions(h: &crate::drawing_view::BodyHatch) -> Vec<i64> {
-    let mut out: Vec<i64> = h
-        .strokes
-        .iter()
-        .map(stroke_ends)
-        .map(|(a, b)| ((b - a).y.atan2((b - a).x).to_degrees().rem_euclid(180.0).round() as i64) % 180)
-        .collect();
+    let mut out: Vec<i64> =
+        h.strokes.iter().map(stroke_ends).map(|(a, b)| ((b - a).y.atan2((b - a).x).to_degrees().rem_euclid(180.0).round() as i64) % 180).collect();
     out.sort_unstable();
     out.dedup();
     out
