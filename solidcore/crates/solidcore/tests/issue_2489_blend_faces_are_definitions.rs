@@ -391,11 +391,7 @@ fn cases() -> Vec<Case> {
         s.do_fillet(&mut k).unwrap();
     }
     stitch_and_orient(&mut k, &mut b, &StitchAndOrientOptions::default()).unwrap();
-    let case = checked(
-        "cone rim, two-distance conic fillet 2 and 1",
-        &b,
-        &self::made(&k),
-    );
+    let case = checked(CONIC_RIM_CASE, &b, &self::made(&k));
     assert!(
         case.bare
             .iter()
@@ -407,6 +403,16 @@ fn cases() -> Vec<Case> {
 
     out
 }
+
+/// Every case, built once for the tests that read them all: building them takes most of this
+/// file's run time.
+fn shared_cases() -> &'static [Case] {
+    static CASES: std::sync::OnceLock<Vec<Case>> = std::sync::OnceLock::new();
+    CASES.get_or_init(cases)
+}
+
+/// The case whose conic face the `exact-round` ledger entry stands for (#30689).
+const CONIC_RIM_CASE: &str = "cone rim, two-distance conic fillet 2 and 1";
 
 /// The ledger: each kind not a definition yet, with its issue (the first `#n` of its
 /// file), by the kind's name (the file's stem, `/` written `-`).
@@ -438,6 +444,27 @@ fn ledger_name(kind: BlendFaceKind) -> String {
     kind.name().replace('/', "-")
 }
 
+/// The `exact-round` ledger entry is for the conic faces of a two-distance fillet only
+/// (#30689): every other exact round stores its definition, so a bare exact round in any
+/// other case fails here, though the ledger lists the kind (review of #29618).
+#[test]
+fn only_the_conic_rim_has_a_bare_exact_round() {
+    let others: Vec<String> = shared_cases()
+        .iter()
+        .filter(|case| case.name != CONIC_RIM_CASE)
+        .flat_map(|case| {
+            case.bare
+                .iter()
+                .filter(|f| f.kind == BlendFaceKind::ExactRound)
+                .map(move |f| format!("{}: face {} ({})", case.name, f.face.index(), f.surface))
+        })
+        .collect();
+    assert!(
+        others.is_empty(),
+        "bare exact rounds outside the conic rim case: {others:#?}"
+    );
+}
+
 /// The check over every case against the ledger: no bare face of an unlisted kind, and no
 /// listed kind that no case makes bare.
 #[test]
@@ -445,7 +472,7 @@ fn every_bare_blend_face_is_of_a_kind_the_ledger_lists() {
     let ledger = ledger();
     let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut unlisted = Vec::new();
-    for case in cases() {
+    for case in shared_cases() {
         for bare in &case.bare {
             let name = ledger_name(bare.kind);
             let what = format!(
