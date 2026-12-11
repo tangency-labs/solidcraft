@@ -5292,16 +5292,24 @@ fn import_options_long_help_does_not_cover_footer() {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = language.into();
         let mut importer = importing_entry();
-        importer.input_schema = json!({"type":"object","properties":{
+        let schema = json!({"type":"object","properties":{
             "axis":{"type":"string","title":"Up axis","enum":["Y","Z"],"default":"Z","description":help}
         }});
+        importer.input_schema = schema.clone();
         h.app.plugin_menu.listed = vec![listed("sample", vec![importer])];
         h.app.plugin_menu.loaded = true;
         h.app.home.open = false;
         open_entry(&mut h.app, 0, 0);
-        h.app.plugin_menu.dialogs.last_mut().unwrap().source = Some("part.smp".into());
+        // The form is read only, and its fields show no help, until the file's answer arrives.
+        // Deliver that answer here instead of racing the "import-dialog" worker (#30693); the
+        // snapshot matches the answer's defaults, so no frame starts a worker of its own.
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        dialog.source = Some("part.smp".into());
+        dialog.hook_values = Some(dialog_values(dialog));
+        finish_import_fields(dialog, schema);
         h.ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
         h.frames(4);
+        assert!(h.app.plugin_menu.dialogs.last().unwrap().file_job.is_none(), "no import-dialog worker is running");
         let at = crate::scenario::handle_at("plugin_dialog:field:axis").expect("axis choice");
         h.frame_with(vec![egui::Event::PointerMoved(at)]);
         h.frames(4);
