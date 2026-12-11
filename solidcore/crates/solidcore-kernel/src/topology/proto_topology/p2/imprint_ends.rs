@@ -506,6 +506,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         ) {
             return Ok(false);
         }
+        let Some(new_3d) = curve_with_end_point_tapered(curve, at_end, pv_pos) else {
+            return Ok(false);
+        };
         let zero = EFF_ZERO * (1.0 + pv_pos.max_dimension());
         let mut new_uv: [Option<Curve>; 2] = [None, None];
         let mut on_pole = false;
@@ -538,6 +541,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             else {
                 return Ok(false);
             };
+            let raw_tol = d.raw_tolerance();
+            let edge_tol = face
+                .and_then(|f| brep.topology_tolerance(f))
+                .map_or(raw_tol, |ft| raw_tol.max(ft));
             let Some(e) = ignore_soft(uv_curve.evaluate_point(k, end_param))? else {
                 return Ok(false);
             };
@@ -594,11 +601,13 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 k,
                 surface,
                 &dom,
+                &new_3d,
+                interval,
                 uv_curve,
                 at_end,
                 Vec3::new(uv.x, uv.y, 0.0),
                 pole_bit,
-                pv_tol,
+                edge_tol,
             )?
             else {
                 return Ok(false);
@@ -608,9 +617,6 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         if !on_pole {
             return Ok(false);
         }
-        let Some(new_3d) = curve_with_end_point_tapered(curve, at_end, pv_pos) else {
-            return Ok(false);
-        };
         self.install_end_fit(brep, ed, Some(new_3d), new_uv, interval)?;
         Ok(true)
     }
@@ -1139,18 +1145,23 @@ fn curve_with_end_point_tapered(curve: &Curve, at_end: bool, point: Vec3) -> Opt
 /// intersector-form B-spline and the end Bezier span forms a pole dog-leg
 /// (`SmEdgeuse::Test #20`), aligns the two pole-side control points with the inner two
 /// along the degenerate pole coordinate (as `surface_drop_lib::straighten_pole` does),
-/// provided the adjusted inner control point stays inside `dom` and moves by at most
-/// `pv_tol` in 3D on `surface`.
+/// provided the adjusted control points stay inside `dom` and
+/// [`trim_same_parameter_gap_bound_within`] certifies that the straightened UV curve stays
+/// within `edge_tol` of `curve_3d` over the entire `interval`. If that whole-span bound
+/// is not proved within `edge_tol`, the straightening is refused and only the pole endpoint
+/// is moved.
 #[allow(clippy::too_many_arguments)]
 fn uv_curve_with_end_point(
     k: &Kernel,
     surface: &crate::surface::surface::Surface,
     dom: &crate::geom::extent2d::Extent2d,
+    curve_3d: &Curve,
+    interval: Extent1d,
     curve: &Curve,
     at_end: bool,
     point: Vec3,
     pole_bit: Option<u32>,
-    pv_tol: f64,
+    edge_tol: f64,
 ) -> Result<Option<Curve>> {
     let CurveKind::BSpline(src) = curve.kind() else {
         return Ok(None);
@@ -1182,8 +1193,28 @@ fn uv_curve_with_end_point(
     };
     *end_slot = point;
 
+    let build_uv = |control_points: &[Vec3]| -> Option<Curve> {
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: src.dim(),
+            degree,
+            control_points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: rational.then_some(wts.as_slice()),
+            trim: None,
+        })
+        .ok()
+        .map(Curve::from)
+    };
+
     if let Some(bit) = pole_bit {
-        if n >= 4 && ignore_soft(src.is_intersector_approx())?.unwrap_or(false) {
+        if edge_tol.is_finite()
+            && edge_tol > 0.0
+            && n >= 4
+            && ignore_soft(src.is_intersector_approx())?.unwrap_or(false)
+        {
             let base = if at_end { n - 4 } else { 0 };
             if let (Some(&c0), Some(&c1), Some(&c2), Some(&c3)) = (
                 pts.get(base),
@@ -1206,7 +1237,6 @@ fn uv_curve_with_end_point(
                     } else {
                         (base, base + 1, c0, c1, c2, c3)
                     };
-                    let old_adj = Point2::new(adj_c.x, adj_c.y);
                     let new_end = if vary_u {
                         Point2::new(far_c.x, end_c.y)
                     } else {
@@ -1218,17 +1248,29 @@ fn uv_curve_with_end_point(
                         Point2::new(adj_c.x, inner_c.y)
                     };
                     if dom.contains_point(new_end, 0.0) && dom.contains_point(new_adj, 0.0) {
-                        if let (Some(a), Some(b)) = (
-                            ignore_soft(surface.evaluate_point(k, old_adj))?,
-                            ignore_soft(surface.evaluate_point(k, new_adj))?,
-                        ) {
-                            if a.distance(b) <= pv_tol {
-                                if let Some(slot_end) = pts.get_mut(end_i) {
-                                    *slot_end = Vec3::new(new_end.x, new_end.y, 0.0);
-                                }
-                                if let Some(slot_adj) = pts.get_mut(adj_i) {
-                                    *slot_adj = Vec3::new(new_adj.x, new_adj.y, 0.0);
-                                }
+                        let mut cand_pts = pts.clone();
+                        if let Some(slot_end) = cand_pts.get_mut(end_i) {
+                            *slot_end = Vec3::new(new_end.x, new_end.y, 0.0);
+                        }
+                        if let Some(slot_adj) = cand_pts.get_mut(adj_i) {
+                            *slot_adj = Vec3::new(new_adj.x, new_adj.y, 0.0);
+                        }
+                        if let Some(candidate) = build_uv(&cand_pts) {
+                            let floor = (1e-3 * edge_tol).max(1e-12);
+                            let span_ok =
+                                crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
+                                    k,
+                                    surface,
+                                    curve_3d,
+                                    &candidate,
+                                    [interval.min(), interval.max()],
+                                    floor,
+                                    [edge_tol, edge_tol],
+                                    None,
+                                )?
+                                .is_some_and(|g| g.is_finite() && g <= edge_tol);
+                            if span_ok {
+                                return Ok(Some(candidate));
                             }
                         }
                     }
@@ -1237,20 +1279,7 @@ fn uv_curve_with_end_point(
         }
     }
 
-    let Ok(moved) = BSplineCurve::create_canonical(&CanonicalData {
-        dim: src.dim(),
-        degree,
-        control_points: &pts,
-        form: BSplineCurveForm::Unspecified,
-        knot_multiplicities: &mults,
-        knots: &knots,
-        knot_type: KnotType::Unspecified,
-        weights: rational.then_some(wts.as_slice()),
-        trim: None,
-    }) else {
-        return Ok(None);
-    };
-    Ok(Some(Curve::from(moved)))
+    Ok(build_uv(&pts))
 }
 
 /// `sm_CreateExactlyExtendedCurve` (a8caccd): a copy of a clamped B-spline curve whose end
@@ -1964,10 +1993,37 @@ mod tests {
         })
         .unwrap();
         let uv_curve = Curve::from(uv_src);
+        let interval = uv_curve.natural_interval();
+        // Matching 3D curve on the sphere with its start snapped to the pole.
+        let sample_ts: Vec<f64> = (0..=16).map(|i| f64::from(i) / 16.0).collect();
+        let mut sample_3d: Vec<Point3> = sample_ts
+            .iter()
+            .map(|&t| {
+                let uv = uv_curve.evaluate_point(&k, t).unwrap();
+                sphere.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap()
+            })
+            .collect();
+        sample_3d[0] = sphere
+            .evaluate_point(&k, Point2::new(pts[0].x, dom.min().y))
+            .unwrap();
+        let curve_3d = Curve::from(
+            BSplineCurve::interpolate_points(
+                &sample_3d,
+                Some(&sample_ts),
+                3,
+                None,
+                None,
+                false,
+                crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            )
+            .unwrap(),
+        );
         let moved = uv_curve_with_end_point(
             &k,
             &sphere,
             &dom,
+            &curve_3d,
+            interval,
             &uv_curve,
             false,
             Vec3::new(pts[0].x, dom.min().y, 0.0),
@@ -1989,5 +2045,73 @@ mod tests {
             35.0,
             45.0,
         ));
+
+        // Counterexample where the two pole-adjacent controls have a tiny 3D chord (well
+        // inside tolerance), yet straightening shifts the mid-span longitude off the 3D
+        // curve by far more than `edge_tol`. The whole-span check must refuse straightening
+        // and leave the interior control untouched.
+        let bad_pts = [
+            Vec3::new(0.25, dom.min().y + 1e-9, 0.0),
+            Vec3::new(0.25, dom.min().y + 2e-9, 0.0),
+            Vec3::new(0.75, dom.min().y + 0.15, 0.0),
+            Vec3::new(0.75, dom.min().y + 0.30, 0.0),
+        ];
+        let bad_uv = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 2,
+                degree: 3,
+                control_points: &bad_pts,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let bad_3d_pts: Vec<Point3> = sample_ts
+            .iter()
+            .map(|&t| {
+                let uv = bad_uv.evaluate_point(&k, t).unwrap();
+                sphere.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap()
+            })
+            .collect();
+        let bad_3d = Curve::from(
+            BSplineCurve::interpolate_points(
+                &bad_3d_pts,
+                Some(&sample_ts),
+                3,
+                None,
+                None,
+                false,
+                crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            )
+            .unwrap(),
+        );
+        let kept = uv_curve_with_end_point(
+            &k,
+            &sphere,
+            &dom,
+            &bad_3d,
+            bad_uv.natural_interval(),
+            &bad_uv,
+            false,
+            Vec3::new(bad_pts[0].x, dom.min().y, 0.0),
+            Some(SS_VMIN),
+            1e-5,
+        )
+        .unwrap()
+        .unwrap();
+        let CurveKind::BSpline(kept_bs) = kept.kind() else {
+            panic!("expected BSplineCurve");
+        };
+        let (kept_pts, _) = kept_bs.control_polygon().unwrap();
+        assert_eq!(kept_pts[0].y, dom.min().y);
+        assert!(
+            (kept_pts[1].x - 0.25).abs() < 1e-12,
+            "straightening that drifts mid-span off 3D curve must be refused; got u1={}",
+            kept_pts[1].x
+        );
     }
 }
