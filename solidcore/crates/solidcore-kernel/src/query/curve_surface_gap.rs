@@ -3449,11 +3449,14 @@ pub fn curve_face_gap_bound_within_counted(
 /// against a surface held by no face, `surface` with its nearest points dropped in `domain`
 /// (a face's surface as extended past its boundary, which no B-rep face carries yet): the
 /// same plane bound first, then the same bisection, with the same meaning of `floor`,
-/// `enough` and `over`. `None` where the gap is not enclosed, as there.
+/// `enough` and `over`. `None` where the gap is not enclosed, as there. With `exact_offset`
+/// (tangency-labs/solidcraft#29124), an offset of a surface with an exact net, which
+/// [`NetSurface::of`] does not take, is bounded through that net ([`NetSurface::of_exact`]).
 ///
 /// # Errors
 ///
 /// The kernel's unported and cancelled statuses.
+#[allow(clippy::too_many_arguments)]
 pub fn curve_surface_gap_bound_within(
     k: &Kernel,
     surface: &Surface,
@@ -3462,6 +3465,7 @@ pub fn curve_surface_gap_bound_within(
     range: [f64; 2],
     floor: f64,
     [enough, over]: [f64; 2],
+    exact_offset: bool,
 ) -> Result<Option<f64>> {
     let [lo, hi] = range;
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
@@ -3495,6 +3499,7 @@ pub fn curve_surface_gap_bound_within(
         floor,
         [enough, over],
         &pieces,
+        exact_offset,
     )
 }
 
@@ -5796,11 +5801,13 @@ fn bisected_face_gap_bound(
         floor,
         [enough, over],
         pieces,
+        false,
     )
 }
 
 /// The bisection of [`bisected_face_gap_bound`] against `surface` (a copy for evaluation)
-/// with its nearest points dropped in `domain`.
+/// with its nearest points dropped in `domain`; with `exact_offset`, through
+/// [`NetSurface::of_exact`] where [`NetSurface::of`] gives no net.
 ///
 /// # Errors
 ///
@@ -5815,6 +5822,7 @@ fn bisected_surface_gap_bound(
     floor: f64,
     [enough, over]: [f64; 2],
     pieces: &Cell<usize>,
+    exact_offset: bool,
 ) -> Result<Option<f64>> {
     use crate::error::ignored;
     use crate::surface::surface::p4::NoObject;
@@ -5897,7 +5905,14 @@ fn bisected_surface_gap_bound(
     }
     let feet: Vec<Point2> = feet.into_iter().flatten().collect();
     let feet_box = uv_window(&feet);
-    let Some(net) = NetSurface::of(k, surface, &feet)? else {
+    // (tangency-labs/solidcraft#29124) an offset of a surface with an exact net is bounded
+    // through that net, as [`point_face_gap_bound`] bounds a point against it
+    let net = match NetSurface::of(k, surface, &feet)? {
+        Some(net) => Some(net),
+        None if exact_offset => NetSurface::of_exact(k, surface, &feet)?,
+        None => None,
+    };
+    let Some(net) = net else {
         return Ok(None);
     };
     // (the bound of the curve data `cn` against the net `net`, with the pieces closing at
@@ -15102,6 +15117,7 @@ mod tests {
                 1e-9,
                 [1e-5, f64::INFINITY],
                 &pieces,
+                false,
             )
             .unwrap()
             .unwrap();

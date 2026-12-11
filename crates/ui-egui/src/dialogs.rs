@@ -1601,19 +1601,30 @@ impl Dialog {
                 Kind::BoundaryFill { operation: 0, cells: Vec::new(), of: Vec::new(), at: None },
                 vec![SelInput::new("Tools", FILL_TOOLS, true)],
             ),
-            "solid.align" => {
-                let components = s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+            "solid.align" | "occurrence.align" => {
+                // Align on the Assemble Mode tab (`occurrence.align`) places components. With none
+                // picked it starts at From: the component is then the one holding the From pick
+                // (`align_components`), so a face on the part, then a face on the target, is enough.
+                let components = id == "occurrence.align" || s.selection.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
+                // Anything selected first becomes the Components pick, as for Align from the model.
+                let picked = !s.selection.is_empty();
                 // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks =
-                    if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS } | selection::SNAP_POINTS;
-                Dialog::new(
+                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
+                // so a click on a face takes the face (flush and facing), not a snap point near it.
+                let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
+                let mut d = Dialog::new(
                     Kind::Align { flip: false, components, axes: [true; 3], angle: String::new() },
                     vec![
                         SelInput::new(if components { "Components" } else { "Bodies" }, BODIES, true),
                         SelInput::new("From", picks, false),
                         SelInput::new("To", picks, false),
                     ],
-                )
+                );
+                if components && !picked {
+                    d.active = 1;
+                }
+                d
             }
             "scan.align" => crate::dialogs_scan_align::start(s),
             "solid.remove" => Dialog::new(Kind::Remove, vec![SelInput::new("Bodies", BODIES, true)]),
@@ -2262,13 +2273,17 @@ impl Dialog {
     /// optional and stays unvisited, so another profile click replaces the profile. A Hole's or
     /// Cylinder's Reference 2 is hidden while Reference 1 is a circle, so another face click
     /// moves the place again; a Hole's optional Target Bodies (#25466) is not visited then
-    /// either, so the Face pick stays active.
+    /// either, so the Face pick stays active. A Joint side's snap between two faces is optional
+    /// too, so a face pick goes on to the next face, not to the snap (#29708).
     fn advance(&mut self) {
         let circled = (0..self.inputs.len()).any(|index| crate::hole_refs::hidden_input(self, index));
         let optional = |index: usize| {
             (index == 1 && matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. }))
+                || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::hole_refs::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
+                // Components are optional in a components Align: the From pick names the part.
+                || (index == 0 && matches!(self.kind, Kind::Align { components: true, .. }))
         };
         if let Some(i) = self.inputs.iter().enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
             self.active = i;
@@ -5082,6 +5097,33 @@ const ALIGN_SHARED_WARNING: &str = "This component is inside a subassembly place
 /// Does aligning these Components picks move a placement shared by several subassembly copies?
 pub(crate) fn align_moves_shared(s: &Session, items: &[Sel]) -> bool {
     occurrence_paths(s, items).iter().any(|path| s.occurrence_shared(path))
+}
+
+/// The components Align moves: those picked, or with none picked the one holding the From pick
+/// (in Assemble mode the placement a drag on it moves, else the one just inside the active
+/// component). The To pick must be on something the move does not carry.
+fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64>>, String> {
+    let s = &app.session;
+    let body_of = |i: usize| match sels(d, i).first() {
+        Some(Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. }) if !body.is_empty() => Some(body.clone()),
+        _ => None,
+    };
+    let mut paths = occurrence_paths(s, sels(d, 0));
+    if paths.is_empty() {
+        let body = body_of(1).ok_or("select components first")?;
+        let path = if s.assembling() {
+            crate::occurrence_drag::assemble_placement_of(app, &body).ok().map(|(path, _)| path)
+        } else {
+            crate::occurrence_drag::placement_of(app, &body)
+        };
+        paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
+    }
+    if let Some(target) = body_of(2)
+        && paths.iter().any(|path| crate::occurrence_drag::moving_bodies(app, path, &[]).binary_search(&target).is_ok())
+    {
+        return Err(tr!("ui.align_faces_same_part").to_string());
+    }
+    Ok(paths)
 }
 
 fn occurrence_paths(s: &Session, items: &[Sel]) -> Vec<Vec<u64>> {
@@ -10537,14 +10579,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
             ("face.delete", with_single_body(json!({"faces": face_points(0), "heal": heal}), sels(d, 0)))
         }
         Kind::Align { flip, components, axes, angle } => {
-            need(0, if *components { "components" } else { "bodies" })?;
+            if !*components {
+                need(0, "bodies")?;
+            }
             need(1, "what to move from")?;
             need(2, "where to move it to")?;
             let mut p = if *components {
-                let paths = occurrence_paths(s, sels(d, 0));
-                if paths.is_empty() {
-                    return Err("select components first".into());
-                }
+                let paths = align_components(app, d)?;
                 json!({"paths": paths, "flip": flip})
             } else {
                 let mut p = json!({"bodies": sels(d, 0).body_names(), "flip": flip});

@@ -7416,6 +7416,83 @@ fn body_min(s: &Session, component: &str) -> (String, Vec3) {
     (body.name.clone(), min)
 }
 
+/// A design of `n` placements, each of its own component (every tenth inside the one before it),
+/// and `joints` hinges from the root's origin to the last placements.
+fn hinged_to_root(n: u64, joints: u64) -> Session {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let hinge = |id: u64, b: u64| Joint {
+        id,
+        name: format!("J{id}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(0, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(b, Snap::Frame { origin: Vec3::new(1.0, 2.0, 3.0), z: Vec3::Z, x: Some(Vec3::X) }),
+        values: vec![0.0],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    // Component c is placed by occurrence c; occurrence c sits in component c - 1 when c ends in 0.
+    doc.components = (1..=n).map(|c| Component { id: c, name: format!("C{c}"), parent: 0, ..Default::default() }).collect();
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let mut transform = IDENTITY;
+            transform[3][0] = id as f64;
+            Occurrence {
+                id,
+                component: id,
+                parent: if id % 10 == 0 { id - 1 } else { 0 },
+                name: format!("O{id}"),
+                transform,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    doc.assembly.joints = (0..joints).map(|k| hinge(n + 1 + k, n - k)).collect();
+    s
+}
+
+/// `joint.inspect` of every joint names each side's placement, component and path, and says where
+/// its origin is, from lookups made once: a search of the design for each took 14 s for 10,000
+/// joints among 100,000 placements.
+#[test]
+fn inspecting_the_most_joints_looks_their_parts_up_once() {
+    let n = 100_000u64;
+    let mut s = hinged_to_root(n, 10_000);
+    let started = std::time::Instant::now();
+    let r = run(&mut s, "joint.inspect", json!({}));
+    let took = started.elapsed();
+    let joints = r["joints"].as_array().expect("joints");
+    assert_eq!(joints.len(), 10_000);
+    // The first joint's B side is on placement 100,000, inside component 99,999's placement.
+    let b = &joints[0]["b"];
+    assert_eq!((b["occurrence"].as_u64(), b["occurrence_name"].as_str()), (Some(n), Some("O100000")), "{b}");
+    assert_eq!((b["component"].as_u64(), b["component_name"].as_str()), (Some(n), Some("C100000")), "{b}");
+    assert_eq!(b["path"], json!("O99999/O100000"));
+    // Its origin is 1, 2, 3 mm from the placement's own, which is 100,000 + 99,999 mm along X.
+    assert_eq!(b["frame"]["origin"], json!([1.0 + 199_999.0, 2.0, 3.0]), "{b}");
+    assert_eq!(joints[0]["a"]["occurrence_name"], json!("root"));
+    let last = &joints[9_999]["b"];
+    assert_eq!((last["occurrence_name"].as_str(), last["path"].as_str()), (Some("O90001"), Some("O90001")), "{last}");
+    // Before, it took 14 s on an Apple M-series laptop.
+    assert!(took < std::time::Duration::from_secs(3), "joint.inspect took {took:?}");
+}
+
 /// #26624: Move/Copy on the body of a part a Mate holds on a plane keeps the move along that
 /// plane, which the Mate leaves free, instead of the joint solve putting the part back.
 #[test]
@@ -7435,6 +7512,85 @@ fn body_move_on_a_mated_part_slides_along_the_plane() {
     run(&mut s, "solid.move", json!({"bodies": [body], "axis": [0, 0, 1], "angle": "90 deg", "origin": corner}));
     let (_, turned) = body_min(&s, "B");
     assert!(near(turned, last - Vec3::new(10.0, 0.0, 0.0)), "{last:?} -> {turned:?}");
+}
+
+/// A body move in a component placed 50,000 times, each placement joined by a hinge to a part
+/// of its own among 100,000 placements: the hold before the solve found each joint end's
+/// component, and each side's place, by a search of the design, which took about 5 s.
+#[test]
+fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
+    use solidcraft_doc::joints::{Joint, JointKind, JointOrigin, Snap};
+    use solidcraft_doc::{Component, IDENTITY, Occurrence};
+    let (part, moved) = (1_000_000_000, 1_000_000_001);
+    let hinge = |id: u64, a: u64, b: u64| Joint {
+        id,
+        name: format!("J{id}"),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(a, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        b: JointOrigin::new(b, Snap::Frame { origin: Vec3::ZERO, z: Vec3::Z, x: Some(Vec3::X) }),
+        // Not the values that hold the parts where they are: the hold sets those.
+        values: vec![0.5],
+        limits: Vec::new(),
+        flip: false,
+        offset: 0.0,
+        offset_xy: [0.0, 0.0],
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    let n = 100_000u64;
+    let mut s = Session::default();
+    let doc = s.doc_mut();
+    doc.components = vec![
+        Component { id: part, name: "Part".into(), parent: 0, ..Default::default() },
+        Component { id: moved, name: "Moved".into(), parent: 0, ..Default::default() },
+    ];
+    // Each pair of placements shares a place, and the odd one is turned about Z by an angle of
+    // its own.
+    doc.occurrences = (1..=n)
+        .map(|id| {
+            let turn = (10 + id % 30) as f64 * std::f64::consts::PI / 180.0;
+            let mut transform = IDENTITY;
+            if id % 2 == 1 {
+                transform[0] = [turn.det_cos(), turn.det_sin(), 0.0, 0.0];
+                transform[1] = [-turn.det_sin(), turn.det_cos(), 0.0, 0.0];
+            }
+            transform[3][0] = id.div_ceil(2) as f64;
+            Occurrence {
+                id,
+                component: if id % 2 == 0 { moved } else { part },
+                parent: 0,
+                name: format!("O{id}"),
+                transform,
+                base_transform: None,
+                grounded: false,
+                bom_type: None,
+                expressed_moves: Vec::new(),
+            }
+        })
+        .collect();
+    // The joints are on the last placements, so a search for one goes through the whole design.
+    doc.assembly.joints = (0..10_000u64).map(|k| hinge(n + 1 + k, n - 2 * k, n - 2 * k - 1)).collect();
+    let st = s.model.state();
+    let samples = [0usize, 5_000, 9_999];
+    let expected: Vec<Option<Vec<f64>>> =
+        samples.iter().map(|&i| solidcraft_doc::joints::values_holding_poses(&s.doc, &st, &s.doc.assembly.joints[i])).collect();
+    let started = std::time::Instant::now();
+    super::hold_after_body_move(&mut s, &[moved].into());
+    let took = started.elapsed();
+    for (&i, want) in samples.iter().zip(&expected) {
+        let want = want.as_ref().expect("a hinge between two placements has values that hold them");
+        assert_eq!(&s.doc.assembly.joints[i].values, want, "joint {i}");
+    }
+    assert_ne!(s.doc.assembly.joints[0].values, vec![0.5], "the first joint takes the values that hold its parts");
+    // Before, it took about 5 s on an Apple M-series laptop.
+    assert!(took < std::time::Duration::from_secs(2), "the hold took {took:?}");
 }
 
 /// A grounded 10 mm cube G with `n` cubes P1…Pn stacked on it, each held to the one below by a
