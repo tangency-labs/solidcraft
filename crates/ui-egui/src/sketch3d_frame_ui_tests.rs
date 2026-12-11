@@ -1243,3 +1243,40 @@ fn a_3d_line_and_an_axis_selected_for_tangent_start_the_tool() {
     let state = crate::open_meshing::session_world(&h.app.session);
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
 }
+
+#[test]
+fn drawn_3d_constraint_picks_are_in_the_renderer_highlights() {
+    let (mut h, sketch, ids) = two_skew_3d_lines("Highlight3d");
+    h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: None }];
+    h.app.start("sketch.constraint.perpendicular");
+    h.frames(2);
+    assert!(h.app.highlighted().contains(&solidcraft_engine::Sel::SketchCurve { id: ids[0].clone(), sketch: Some(sketch) }));
+}
+
+#[test]
+fn mixed_3d_constraint_glyph_is_pickable_and_deletable() {
+    let (mut h, sketch, _, _) = preselected_one_then_click("Glyph3d", "sketch.constraint.perpendicular", true);
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let id = state
+        .sketch(sketch)
+        .unwrap()
+        .sketch
+        .wire_constraints
+        .iter()
+        .find(|c| matches!(c.kind, solidcraft_engine::sketch::WireConstraintKind::Perpendicular { .. }))
+        .unwrap()
+        .id
+        .clone();
+    let glyphs = crate::sketch_tools::glyph_positions();
+    let positions: Vec<_> = glyphs.iter().filter(|(c, _)| c == &id).collect();
+    assert_eq!(positions.len(), 1, "the drawn 3D line carries the mixed constraint badge");
+    let at = positions[0].1;
+    assert_eq!(crate::sketch_tools::glyph_at(at), Some(id.clone()));
+    h.step(&json!({"click":[at.x, at.y]})).unwrap();
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(2);
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(!state.sketch(sketch).unwrap().sketch.wire_constraints.iter().any(|c| c.id == id));
+}
