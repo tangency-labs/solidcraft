@@ -610,26 +610,32 @@ mod tests {
         // of it runs along +y, none converges on the axis. Normal to face wraps it: its walls run
         // along the radius.
         let post = post();
-        let profile = rect(-3., 7.5, 3., 12.5);
+        // Two letters either side of the middle, as in a line of text: each lies off the line
+        // through the axis, where a wrap or a lay at its middle would tilt its walls.
+        let letters = [rect(2., 7.5, 6., 12.5), rect(-6., 7.5, -2., 12.5)];
         let at = Vec3::new(0., 10., 10.);
         let radius_out = |p: Vec3| (p.x * p.x + p.y * p.y).sqrt() - 10.;
-        for direction in [EmbossDirection::Sketch, EmbossDirection::Face] {
-            let result = emboss_on_face(&post, wall(&post), at, &facing_y(30.), std::slice::from_ref(&profile), 1., direction, false).unwrap();
-            let raised = solidcraft_kernel::boolean(&result, &post, BoolOp::Cut).unwrap().unwrap();
-            for (mid, along) in rising_edges(&raised, radius_out, 1.) {
-                let want = match direction {
-                    EmbossDirection::Sketch => Vec3::Y,
-                    EmbossDirection::Face => Vec3::new(mid.x, mid.y, 0.).normalized().unwrap(),
-                };
-                assert!(parallel(along, want), "{direction:?}: the wall edge at {mid:?} runs along {along:?}, not {want:?}");
-            }
-            if direction == EmbossDirection::Sketch {
-                // 6 wide square to the sketch at every height, 5 tall, between radius 10 and 11.
-                let b = raised.exact_bounds().unwrap();
-                assert!((b.min.x + 3.).abs() < 1e-6 && (b.max.x - 3.).abs() < 1e-6, "{b:?}");
-                let area = |r: f64| 3. * (r * r - 9.).sqrt() + r * r * cad_geom::det::asin(3. / r);
-                let want = 5. * (area(11.) - area(10.));
-                assert!((volume(&raised) - want).abs() < 1e-6, "{} vs {want}", volume(&raised));
+        // From a sketch 20 off the wall, and from one touching it.
+        for y in [30., 10.] {
+            for direction in [EmbossDirection::Sketch, EmbossDirection::Face] {
+                let result = emboss_on_face(&post, wall(&post), at, &facing_y(y), &letters, 1., direction, false).unwrap();
+                let raised = solidcraft_kernel::boolean(&result, &post, BoolOp::Cut).unwrap().unwrap();
+                for (mid, along) in rising_edges(&raised, radius_out, 1.) {
+                    let want = match direction {
+                        EmbossDirection::Sketch => Vec3::Y,
+                        EmbossDirection::Face => Vec3::new(mid.x, mid.y, 0.).normalized().unwrap(),
+                    };
+                    assert!(parallel(along, want), "{direction:?} from y {y}: the wall edge at {mid:?} runs along {along:?}, not {want:?}");
+                }
+                if direction == EmbossDirection::Sketch {
+                    // Each 4 wide square to the sketch at every height, 5 tall, from radius 10 to 11.
+                    let b = raised.exact_bounds().unwrap();
+                    assert!((b.min.x + 6.).abs() < 1e-6 && (b.max.x - 6.).abs() < 1e-6, "from y {y}: {b:?}");
+                    let under = |r: f64, h: f64| 0.5 * h * (r * r - h * h).sqrt() + 0.5 * r * r * cad_geom::det::asin(h / r);
+                    let area = |r: f64| under(r, 6.) - under(r, 2.);
+                    let want = 2. * 5. * (area(11.) - area(10.));
+                    assert!((volume(&raised) - want).abs() < 1e-6, "from y {y}: {} vs {want}", volume(&raised));
+                }
             }
         }
         // On a slope, from a level sketch above it: Normal to sketch stands the walls up along z,
