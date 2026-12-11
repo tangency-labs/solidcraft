@@ -811,6 +811,9 @@ fn read_session(
             warn(&warning);
         }
         let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(path), validation);
+        // As a window's `doc.open` sets it: the file's stamp, so `doc.info`'s `disk` says what
+        // was read from the file, on the command line as in the window (#30605).
+        session.disk = solidcraft_engine::io::design_lock::stamp(path);
         session.param_check = check;
         return Ok(session);
     }
@@ -2615,6 +2618,10 @@ mod tests {
             |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::kernel::measure(&b.body).unwrap().volume).sum::<f64>();
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
         assert!(s.model.results.iter().all(|r| r.error.is_none()));
+        // `doc.info`'s `disk` says what was read from the file on the command line too (#30605).
+        let disk = s.disk.expect("the design was opened from a file");
+        assert_eq!(disk.len as usize, bytes.len());
+        assert!(disk.modified_ns.is_some(), "the file's modified time is kept");
         // `--profile` records the evaluation, so the timeline is evaluated as before. Asked of
         // the command, not read off the process-wide profiler: the kernel cases these tests run
         // beside switch it on to count their own work, and a design opened meanwhile was
