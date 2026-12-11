@@ -64,7 +64,7 @@ mod stepper;
 pub(crate) use feed::chip_thinning;
 #[cfg(test)]
 pub(crate) use loops::{far_point, full_turn};
-pub use params::AdaptiveParams;
+pub use params::{AdaptiveParams, MAX_STEPS};
 #[cfg(test)]
 pub(crate) use stepper::measure as measure_candidate;
 
