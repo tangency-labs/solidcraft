@@ -8783,6 +8783,32 @@ fn fillet_face_params(s: &Session, p: &mut Value, picks: &[Sel], owner: Option<&
 
 /// The points a fillet or chamfer takes, grouped by the body each lies on, in the order the
 /// bodies were first picked. A picked face stands for its edges. A point is kept once per body (#12453).
+/// An edited bounding solid's margin for each side, as `for_feature` keeps it in the dialog.
+const KEPT_MARGINS: &str = "kept_margins";
+
+/// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
+const KEPT_EDGE_RADII: &str = "kept_edge_radii";
+
+/// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
+/// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
+/// with another type or smooth corners, or with Tangent Chain.
+fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) -> Option<Value> {
+    let kept = d.extra.get(KEPT_EDGE_RADII)?;
+    let constant = d.extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
+    let chain = !lone_edges && d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(true);
+    if !constant || chain || d.extra.contains_key("fit") || d.extra.contains_key("corner") || kept.get("radius")?.as_str() != Some(radius) {
+        return None;
+    }
+    let point = |v: &Value| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?));
+    let kept = kept.get("edges")?.as_array()?;
+    let radii = edges.as_array()?.iter().map(|e| {
+        let at = point(e);
+        let own = kept.iter().find(|k| at.zip(k.get(0).and_then(point)).is_some_and(|(a, b)| a.dist(b) < 1e-9));
+        own.and_then(|k| k.get(1)).cloned().unwrap_or_else(|| json!(radius))
+    });
+    Some(Value::Array(radii.collect()))
+}
+
 fn edges_by_body(s: &Session, picks: &[Sel]) -> Vec<(String, Vec<Vec3>)> {
     let st = crate::open_meshing::session_world(s);
     let mut groups: Vec<(String, Vec<Vec3>)> = Vec::new();
@@ -9990,6 +10016,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                     json!({"edges": edges, "radius": radius})
                 };
                 let mut p = with_single_body(sizes, sels(d, 0));
+                if let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"]) {
+                    p["edge_radii"] = radii;
+                }
                 fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
@@ -11354,6 +11383,17 @@ fn feature_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, 
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
+                continue;
+            }
+            if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
+                continue;
+            }
+            if k == KEPT_MARGINS {
+                if v.get("margin") == m.get("margin")
+                    && let Some(sides) = v.get("margins")
+                {
+                    m.insert("margins".into(), sides.clone());
+                }
                 continue;
             }
             // Keep the primitive section in the dialog while a sketch supplies the profile. The
@@ -13072,6 +13112,20 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
                 inp.items = edges.iter().enumerate().filter(|(i, _)| !lost.contains(i)).filter_map(|(i, p)| edge_pick(i, p.0)).collect();
                 d.picked_edges = inp.items.clone();
             }
+            // Radii of their own, one per edge (`edge_radii`, set by a command): kept with the point
+            // of the pick each belongs to, for OK to send them in the picks' order.
+            if let FeatureKind::Fillet { edge_radii, .. } = &f.kind
+                && edge_radii.len() == edges.len()
+                && !edge_radii.is_empty()
+            {
+                let kept = edges.iter().enumerate().zip(edge_radii).filter(|((i, _), _)| !lost.contains(i));
+                let kept = kept.filter_map(|((i, p), r)| match edge_pick(i, p.0)? {
+                    Sel::Edge { point, .. } => Some(json!([pt3(point), r.to_string()])),
+                    _ => None,
+                });
+                d.extra
+                    .insert(KEPT_EDGE_RADII.into(), json!({"radius": shown_expr(radius, ValueKind::Length), "edges": Value::Array(kept.collect())}));
+            }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.
             if let FeatureKind::Fillet { setbacks, corner, .. } = &f.kind
@@ -14409,9 +14463,14 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
             crate::dialogs_shaft_spline::reopen(&mut d, s, &f);
             d
         }
-        FeatureKind::BoundingSolid { bodies, contents, .. } => {
+        FeatureKind::BoundingSolid { bodies, contents, margin, margins } => {
             let mut d = start("solid.bounding_solid")?;
             d.kind = Kind::simple_restore(&f.kind)?;
+            // A margin for each side (set by a command), while the Margin field is left alone.
+            if let Some(margins) = margins {
+                let sides: Vec<&str> = margins.iter().map(|m| m.as_ref()).collect();
+                d.extra.insert(KEPT_MARGINS.into(), json!({"margin": shown_expr(margin, ValueKind::Length), "margins": sides}));
+            }
             if let Some(inp) = d.inputs.first_mut() {
                 inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
             }
