@@ -794,7 +794,6 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     let changed = app.space_mouse.raw != axes;
     app.space_mouse.raw = axes;
     app.space_mouse.motion = None;
-    app.space_mouse.mapping = Some(mapping);
     if app.space_mouse.read_device != app.space_mouse.device {
         // Another device: its buttons and its resting hand are not the last one's.
         app.space_mouse.read_device = app.space_mouse.device.clone();
@@ -803,6 +802,11 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
         app.space_mouse.settle = Default::default();
     }
     let calibration = calibration(app);
+    // Calibration already chose the axes and their signs, as shown in its live preview.
+    // A driver profile describes the uncalibrated report: applying its routing again would
+    // swap or reverse the calibrated result. User reassignment, invert and speed still apply.
+    let mapping = if calibration.is_some() { DriverMapping::default() } else { mapping };
+    app.space_mouse.mapping = Some(mapping);
     if app.space_mouse.settled_for != calibration {
         app.space_mouse.settled_for = calibration;
         app.space_mouse.settle = Default::default();
@@ -2001,6 +2005,61 @@ mod tests {
         assert!(!still_moving_after_a_steady_lean(Some(calibration(solidcraft_space_mouse::Kind::ReturnToCenter))), "a leaning hand on a cap");
         assert!(still_moving_after_a_steady_lean(Some(calibration(solidcraft_space_mouse::Kind::Trackball))), "a slow steady roll");
         assert!(still_moving_after_a_steady_lean(None), "a device read as it reports");
+    }
+
+    #[test]
+    fn calibrated_axes_reach_navigation_without_driver_remapping() {
+        let ctx = window(true);
+        // Each canonical output selects a different physical input, including swapped Rx/Rz.
+        let sources = [2, 0, 1, 5, 4, 3];
+        let signs = [false, true, false, true, false, true];
+        let calibration = Calibration {
+            dead_zone_share: 0.0,
+            kind: solidcraft_space_mouse::Kind::ReturnToCenter,
+            axes: std::array::from_fn(|i| AxisCalibration { source: sources[i], reversed: signs[i], rest: 0, dead_zone: 0, full: [350; 2] }),
+        };
+        let mut profile = DriverMapping::object_mode();
+        profile.axes.swap(3, 5);
+        profile.axes[3].reversed = true;
+        for mapping in [DriverMapping::default(), DriverMapping::object_mode(), profile] {
+            for physical in 0..6 {
+                for direction in [-1_i16, 1] {
+                    let mut report = [0; 6];
+                    report[physical] = direction * 350;
+                    let mut app = app();
+                    app.space_mouse.device = Some("test cap".into());
+                    app.preferences.space_mouse_calibrations.insert("test cap".into(), calibration);
+                    assert!(navigate_frame(&mut app, &ctx, mapping, report.into(), 0.02));
+                    let logical = sources.iter().position(|&source| source == physical).unwrap();
+                    let mut expected = [0.0; 6];
+                    expected[logical] = f64::from(direction) * if signs[logical] { -1.0 } else { 1.0 };
+                    let motion = app.viewport.device_motion.unwrap().motion;
+                    assert_eq!(motion.translation, expected[..3], "physical {physical}, {direction}");
+                    assert_eq!(motion.rotation, expected[3..], "physical {physical}, {direction}");
+                    assert_eq!(app.space_mouse.mapping, Some(DriverMapping::default()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn uncalibrated_axes_keep_the_driver_mapping() {
+        let ctx = window(true);
+        // Explicit object-mode default: physical Ry -> -Rz, physical Rz -> -Ry.
+        let outputs = [0, 1, 2, 3, 5, 4];
+        let signs = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0];
+        for physical in 0..6 {
+            let mut app = app();
+            let mut report = [0; 6];
+            report[physical] = 350;
+            assert!(navigate_frame(&mut app, &ctx, DriverMapping::object_mode(), report.into(), 0.02));
+            let mut expected = [0.0; 6];
+            expected[outputs[physical]] = signs[physical];
+            let motion = app.viewport.device_motion.unwrap().motion;
+            assert_eq!(motion.translation, expected[..3]);
+            assert_eq!(motion.rotation, expected[3..]);
+            assert_eq!(app.space_mouse.mapping, Some(DriverMapping::object_mode()));
+        }
     }
 
     #[test]
