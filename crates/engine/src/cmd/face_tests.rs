@@ -1847,3 +1847,24 @@ fn a_face_pick_on_flush_or_moved_bodies_answers_as_before() {
     assert_eq!(same_pick(&world, on_first, None), (1, 2), "the placed box is far");
     same_pick(&world, Pt::new(45.0, 5.0, 40.0), Some(world.bodies[1].name.as_str()));
 }
+
+/// Refs #2939: clearance on a partial spherical pocket must accept both face-edit commands.
+#[test]
+fn spherical_pocket_offset_and_press_pull_preserve_clearance_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-15, -15, 0], "length": 30, "width": 30, "height": 20}));
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 20], "radius": 10, "operation": "cut"}));
+    for (command, params, radius) in [
+        ("solid.offset_face", json!({"faces": [[0, 0, 10]], "distance": -0.5}), 10.5_f64),
+        ("solid.press_pull", json!({"face": [0, 0, 9.5], "distance": 0.5}), 10.0_f64),
+    ] {
+        run(&mut s, command, params);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1);
+        assert_eq!(m["bodies"][0]["closed"], true);
+        // The sphere's centre is on the box's top; its lower hemisphere is the pocket.
+        let want = 30.0 * 30.0 * 20.0 - 2.0 * PI * cad_geom::det::powi(radius, 3) / 3.0;
+        let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-3, "{command}: {got} vs {want}");
+    }
+}
