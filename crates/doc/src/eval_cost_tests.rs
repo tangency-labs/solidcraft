@@ -14108,6 +14108,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         cut_split: None,
         grown: None,
         tab_slot: None,
+        living_hinge: None,
         pattern_left_out: None,
         pattern_body_layout: None,
         member_ends: None,

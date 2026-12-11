@@ -3,7 +3,8 @@
 //! the prisms, apart from each other, are one tool: the plate is cut once, not once per slot.
 
 use super::*;
-use solidcraft_kernel::living_hinge::{HingeClip, LivingHingePlan, LivingHingeSpec, Loop2, SlotKind};
+use solidcraft_feature_cell_grid::living_hinge::data::{HingeClip, LivingHingePlan, LivingHingeSpec, SlotKind};
+use solidcraft_feature_cell_grid::route;
 
 /// The most slots one living hinge cuts into a body. The kernel's boolean and its check take time
 /// that grows faster than the slot count, as for a cell grid's cells. Release, 3 mm plate, the
@@ -83,7 +84,7 @@ pub(crate) fn spec_and_field(doc: &Document, vals: &BTreeMap<String, Value>, f: 
     )?;
     let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?);
     let field: Vec<Loop2> = regions.iter().flat_map(|r| r.loops().cloned()).collect();
-    let defaults = kernel::living_hinge::default_spec();
+    let defaults = route::default_living_hinge();
     let spec = LivingHingeSpec {
         slot_length: val(vals, slot_length, Kind::Length)?,
         bridge: val(vals, bridge, Kind::Length)?,
@@ -118,7 +119,7 @@ pub(crate) fn plate(shown: &ModelState, plane: &Plane, scope: &[String], warning
     let mut any = false;
     for b in shown.bodies.iter().filter(|b| scope.contains(&b.name)) {
         any = true;
-        let outline = kernel::living_hinge::plate_outline(&b.body, plane)?;
+        let outline = route::living_hinge_plate_outline(&b.body, plane)?;
         if outline.regions.is_empty() {
             return Err(DocError::Invalid(format!("{} has no flat face parallel to the sketch: a living hinge cuts a flat plate", b.name)));
         }
@@ -141,7 +142,7 @@ pub(crate) fn plate(shown: &ModelState, plane: &Plane, scope: &[String], warning
 
 /// The slots over `field` in `plate`, checked against the cap.
 pub(crate) fn plan(inputs: &HingeInputs, plate: &[Loop2], warning: &mut Option<String>) -> Result<LivingHingePlan> {
-    let plan = kernel::living_hinge::plan(&inputs.field, plate, &inputs.spec, inputs.angle, inputs.anchor)?;
+    let plan = route::plan_living_hinge(&inputs.field, plate, &inputs.spec, inputs.angle, inputs.anchor)?;
     if inputs.spec.slot_length <= inputs.spec.bridge {
         append_warning(
             warning,
@@ -161,7 +162,7 @@ pub(crate) fn plan(inputs: &HingeInputs, plate: &[Loop2], warning: &mut Option<S
         // A hinge bends only where every row is cut through to the plate's edge (#17484): Whole and
         // Shorten leave the strip uncut where Run out would cut through it.
         let through = LivingHingeSpec { clip: HingeClip::RunOut, ..inputs.spec };
-        let run_out = kernel::living_hinge::plan(&inputs.field, plate, &through, inputs.angle, inputs.anchor)?
+        let run_out = route::plan_living_hinge(&inputs.field, plate, &through, inputs.angle, inputs.anchor)?
             .slots
             .iter()
             .filter(|s| s.kind == SlotKind::RunOut)
@@ -184,11 +185,22 @@ pub(crate) fn plan(inputs: &HingeInputs, plate: &[Loop2], warning: &mut Option<S
 /// The cutting tool of `plan`: every slot a prism from `-reach` to `reach` along the normal of
 /// `plane`, as one body. The slots are in the hinge frame, the sketch frame turned by `angle`.
 pub(crate) fn cut(plane: &Plane, angle: f64, plan: &LivingHingePlan, slot_width: f64, reach: f64) -> Result<Vec<Traced>> {
-    let (s, c) = angle.sin_cos();
-    let frame = Plane { origin: plane.origin, x: plane.x * c + plane.y * s, y: plane.y * c - plane.x * s };
-    // The slots lie apart: the planner keeps material between them.
-    let regions = plan.slots.iter().map(|slot| kernel::living_hinge::slot_region(slot, slot_width)).collect::<std::result::Result<Vec<_>, _>>()?;
-    cell_grid::prism_tool(&frame, &regions, -reach, reach)
+    let frame = plane.turned(angle);
+    extrude_within_reach([-reach, reach])?;
+    let mut tools: Vec<Traced> = Vec::new();
+    for slot in &plan.slots {
+        let region = route::living_hinge_slot_region(slot, slot_width);
+        tools.extend(centered_extrude(&frame, &region, -reach, reach, None, None, CapRoles::ByHeight, None)?);
+    }
+    // The slots lie apart: the planner keeps material between them, so the kernel's own check of
+    // their boxes is not asked, as for a cell grid's cells.
+    if tools.len() > 1 {
+        let bodies: Vec<Body> = tools.iter().map(|t| t.body.clone()).collect();
+        if let Some(one) = kernel::join_apart(&bodies)? {
+            return Ok(vec![Traced::step(one, &tools.iter().collect::<Vec<_>>())]);
+        }
+    }
+    Ok(tools)
 }
 
 /// The tool of a living hinge feature and its report: plan, checks, cut.
