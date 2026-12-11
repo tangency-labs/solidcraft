@@ -145,13 +145,14 @@ pub(super) fn start(app: &SolveApp, tool: &str) -> Option<Dialog> {
     Some(choose(app, tool, picks, None))
 }
 
-/// A construction plane's Edit Feature form gets the Plane tool's Type row (#30164): another
-/// method there makes the same feature that method's plane, so what is built on it stays. The
-/// form's own method is the one asked for, so picks changed in its rows keep it.
+/// A construction plane's, axis's or point's Edit Feature form gets its tool's Type row
+/// (#30164): another method there makes the same feature that method's plane, axis or point, so
+/// what is built on it stays. The form's own method is the one asked for, so picks changed in
+/// its rows keep it. Any other feature's form is left as it is.
 pub(super) fn for_edit(d: &mut Dialog) {
     let Some(method) = d.command() else { return };
-    let tool = "construct.plane";
-    if !solidcraft_engine::cmd::construct_methods(tool).iter().any(|m| m.id == method) {
+    let Some((tool, _)) = method.rsplit_once('.') else { return };
+    if !solidcraft_engine::cmd::is_construct_tool(tool) || !solidcraft_engine::cmd::construct_methods(tool).iter().any(|m| m.id == method) {
         return;
     }
     let picks = d.items();

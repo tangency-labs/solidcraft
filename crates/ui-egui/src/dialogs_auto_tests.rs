@@ -242,3 +242,98 @@ fn automatic_in_edit_feature_lets_the_picks_choose_the_method() {
     let cmds = apply_commands(&h.app, &d).expect("it builds");
     assert_eq!(cmds.first().map(|c| (c.0.as_str(), c.1["feature"].as_u64())), Some(("timeline.redefine", Some(datum))), "{cmds:?}");
 }
+
+/// #30164: an axis's Edit Feature form has the Axis tool's Type row. Another method there makes
+/// the same feature that method's axis, so the plane square to it follows it.
+#[test]
+fn edit_feature_changes_an_axiss_method_and_keeps_what_is_built_on_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let spine = h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,0,20]},"name":"Spine"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    h.app.run("construct.plane.square_to_line", json!({"line":{"axis":"Spine"},"point":{"point":[10,0,5]},"name":"Ward"})).unwrap();
+    h.app.edit_feature(spine);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the axis's editor opens");
+    let (family, now) = methods(&d).expect("the editor has the Type row");
+    assert_eq!(now.map(|i| family[i].id), Some("construct.axis.two_points"), "it shows the axis's own method");
+    set_method(&h.app, &mut d, "construct.axis.two_planes");
+    assert_eq!(d.command(), Some("construct.axis.two_planes"));
+    assert_eq!(d.editing.map(|(id, _)| id), Some(spine), "it is still the edit of the axis");
+    assert_eq!(d.extra.get("feature_edit_name"), Some(&json!("Spine")), "with its name");
+    for (input, name) in d.inputs.iter_mut().zip(["XY", "XZ"]) {
+        input.items = vec![Sel::Plane { name: name.into(), feature: None }];
+    }
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    let f = h.app.session.doc.find_feature("Spine").unwrap();
+    assert_eq!(f.id, spine, "the same feature");
+    assert!(
+        matches!(
+            &f.kind,
+            solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: solidcraft_engine::doc::construct::AxisDef::TwoPlanes { .. } }
+        ),
+        "{:?}",
+        f.kind
+    );
+    let ward = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.1 == "Ward").map(|p| p.2).expect("Ward");
+    assert!(ward.normal().cross(Vec3::new(1.0, 0.0, 0.0)).len() < 1e-6, "the plane square to it follows: {ward:?}");
+    assert!((ward.origin.x - 10.0).abs() < 1e-6, "{ward:?}");
+}
+
+/// #30164: a point's Edit Feature form has the Point tool's Type row. Another method there makes
+/// the same feature that method's point, so the axis through it follows it.
+#[test]
+fn edit_feature_changes_a_points_method_and_keeps_what_is_built_on_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("construct.plane.offset", json!({"base":"XY","offset":20,"name":"Lid"})).unwrap();
+    let pin = h.app.run("construct.point.vertex", json!({"point":{"point":[40,30,20]},"name":"Pin"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("construct.axis.two_points", json!({"a":{"construct_point":"Pin"},"b":{"point":[40,30,0]},"name":"Brace"})).unwrap();
+    h.app.edit_feature(pin);
+    h.settle();
+    h.frames(30);
+    let mut d = h.app.dialog.take().expect("the point's editor opens");
+    let (family, now) = methods(&d).expect("the editor has the Type row");
+    assert_eq!(now.map(|i| family[i].id), Some("construct.point.vertex"), "it shows the point's own method");
+    set_method(&h.app, &mut d, "construct.point.three_planes");
+    assert_eq!(d.command(), Some("construct.point.three_planes"));
+    assert_eq!(d.editing.map(|(id, _)| id), Some(pin), "it is still the edit of the point");
+    assert_eq!(d.extra.get("feature_edit_name"), Some(&json!("Pin")), "with its name");
+    let lid = h.app.session.doc.find_feature("Lid").map(|f| f.id);
+    let planes = [
+        Sel::Plane { name: "Lid".into(), feature: lid },
+        Sel::Plane { name: "XZ".into(), feature: None },
+        Sel::Plane { name: "YZ".into(), feature: None },
+    ];
+    for (input, pick) in d.inputs.iter_mut().zip(planes) {
+        input.items = vec![pick];
+    }
+    h.app.dialog = Some(d);
+    h.frames(2);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    let f = h.app.session.doc.find_feature("Pin").unwrap();
+    assert_eq!(f.id, pin, "the same feature");
+    assert!(
+        matches!(
+            &f.kind,
+            solidcraft_engine::doc::FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::ThreePlanes { .. } }
+        ),
+        "{:?}",
+        f.kind
+    );
+    let at = solidcraft_engine::view::construction_points(&h.app.session).into_iter().find(|p| p.1 == "Pin").map(|p| p.2).expect("Pin");
+    assert!(at.dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-6, "{at:?}");
+    let (origin, dir) =
+        solidcraft_engine::view::construction_axes(&h.app.session).into_iter().find(|a| a.1 == "Brace").map(|a| (a.2, a.3)).expect("Brace");
+    assert!((at - origin).cross(dir).len() / dir.len() < 1e-6, "the axis through it follows: {origin:?} {dir:?}");
+}
