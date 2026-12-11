@@ -11,6 +11,7 @@
 
 use solidcore::geom::vector3d::Vec3;
 use solidcore::kernel::Kernel;
+use solidcore::math::det;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::math::CPoint;
 use solidcore::surface::implicit::Implicit;
@@ -236,7 +237,7 @@ fn an_extruded_non_circular_profile_is_no_torus_at_any_rotation() {
     let k = Kernel::default();
     let profile = [[0.0, 0.0], [10.0, 30.0], [5.0, 60.0], [20.0, 90.0]];
     for degrees in [0.0_f64, 91.0, 181.0, 268.0] {
-        let (c, s) = (degrees.to_radians().cos(), degrees.to_radians().sin());
+        let (s, c) = det::sin_cos(degrees.to_radians());
         let rows: Vec<Vec<CPoint>> = [0.0, 100.0]
             .iter()
             .map(|&x| {
