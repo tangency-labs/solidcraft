@@ -25516,6 +25516,7 @@ fn refilled_cut_tools(
     joined: &[JoinedCopy],
     sources: Option<&SourceStates>,
     separate: bool,
+    whole_when_unknown: bool,
 ) -> Result<Option<Vec<Traced>>> {
     if joined.is_empty() || matches!(src.kind, FeatureKind::Hole { .. } | FeatureKind::Rib { .. } | FeatureKind::Form { .. }) {
         return Ok(None);
@@ -25534,7 +25535,9 @@ fn refilled_cut_tools(
                 // A cancelled rebuild stops here, and is not taken for a part not found.
                 Err(e) if kernel::watch::cancelled() => return Err(e),
                 // Where the part inside a copy cannot be found, the whole tool is cut again: the
-                // cut's own opening stays, as it did before #27418.
+                // cut's own opening stays, as it did before #27418. Cut from other bodies than the
+                // cut was made in (#30184), the part is left out instead.
+                Err(e) if !whole_when_unknown => log::debug!("pattern: {}'s part inside a new body is not known: {e}", src.name),
                 Err(e) => {
                     log::debug!("pattern: cutting {} again with its whole tool: {e}", src.name);
                     refilled.push(tool.clone());
@@ -25574,6 +25577,95 @@ fn refilled_part(tool: &Traced, bounds: Option<&solidcraft_geom::Aabb3>, frame: 
     }
     let Some(inside) = kernel::boolean(&tool.body, &copy.body, BoolOp::Intersect)? else { return Ok(None) };
     Ok((kernel::measure_mass(&inside)?.volume > REFILL_MIN_VOLUME).then(|| Traced::step(inside, &[tool, copy])))
+}
+
+/// The bodies of `st` that carry cut `src`'s own faces, not a copy's: the bodies it was made in.
+fn bodies_cut_by(st: &ModelState, src: &Feature) -> Vec<String> {
+    let original = format!("F{}:", src.id);
+    let carries = |body: &ModelBody| {
+        let names = crate::naming::names(body);
+        names
+            .faces
+            .iter()
+            .enumerate()
+            .any(|(i, name)| names.verified(i) && name.starts_with(&original) && !crate::naming::strip_piece(name).contains("@F"))
+    };
+    st.bodies.iter().filter(|b| !b.envelope && carries(b)).map(|b| b.name.clone()).collect()
+}
+
+/// A new body that a pattern joining its copies made, as its tools were built: a source's own
+/// (`instance` `None`) or one instance's copy, with the feature that made it (#30184).
+struct NewBodyTool {
+    feature: u64,
+    instance: Option<usize>,
+    tool: Traced,
+}
+
+/// The body in `st` that `n` became: the source's own body, or pattern `pattern`'s copy of it for
+/// that instance, found by its history ([`replayed_face_owners`]). `None` unless there is exactly
+/// one, as for a source of one body.
+fn new_body_of<'a>(st: &'a ModelState, pattern: u64, n: &NewBodyTool) -> Option<&'a ModelBody> {
+    let mut made = st.bodies.iter().filter(|b| b.feature == n.feature);
+    let source = made.next()?;
+    if made.next().is_some() {
+        return None;
+    }
+    let Some(instance) = n.instance else { return Some(source) };
+    let mut copies = replayed_face_owners(st, pattern, source).into_iter().filter(|(i, _)| *i == instance);
+    let (_, index) = copies.next()?;
+    if copies.next().is_some() {
+        return None;
+    }
+    st.bodies.get(index)
+}
+
+/// `n`'s tool, placed where its body is shown: a new body is its tool as it was made, so the tool
+/// lies in the frame of that body (`body_world`). `None` when the body is not found.
+fn new_body_tool(doc: &Document, st: &ModelState, pattern: u64, n: &NewBodyTool) -> Option<JoinedCopy> {
+    let body = new_body_of(st, pattern, n)?;
+    let frame = if doc.occurrences.is_empty() && doc.body_offsets.is_empty() { crate::IDENTITY } else { body_world(doc, body) };
+    // A copy's faces are not carried into the bodies its part is cut from: they would then count as
+    // that instance's copies (`replayed_face_owners`).
+    let copy = if n.instance.is_some() { n.tool.clone().uncopied() } else { n.tool.clone() };
+    Some(JoinedCopy { bounds: tool_cut_box(&n.tool.body, 0.0), frame: Some(frame), copy })
+}
+
+/// The parts of copied cut tools `tools` (built in `frame`) inside the new bodies `within`, as
+/// [`refilled_part`] finds them. A part that cannot be found is left out: that copy of the cut is
+/// then filled in by the join, as it was before #30184.
+fn refilled_copy_parts(tools: &[Traced], frame: Option<&crate::Mat>, within: &[&JoinedCopy]) -> Result<Vec<Traced>> {
+    let mut parts = Vec::new();
+    for tool in tools {
+        let bounds = tool_cut_box(&tool.body, 0.0);
+        for j in within {
+            match refilled_part(tool, bounds.as_ref(), frame, j) {
+                Ok(Some(inside)) => parts.push(inside.with_recipe(None)),
+                Ok(None) => {}
+                Err(e) if kernel::watch::cancelled() => return Err(e),
+                Err(e) => log::debug!("pattern: a copied cut's part inside a new body is not known: {e}"),
+            }
+        }
+    }
+    Ok(parts)
+}
+
+/// Cuts the refill `parts` of cut `src` from the bodies `into` (#30184). A cut the kernel refuses
+/// leaves the model as it was, as a part that cannot be found is left out: the pattern still builds,
+/// with that cut filled in by the join as before, and is not refused for the refill.
+fn cut_refill(doc: &Document, st: &mut ModelState, scoped: &Feature, src: &Feature, parts: Vec<Traced>, into: &[String]) -> Result<()> {
+    let saved = st.clone();
+    let frames = ToolFrames::install(doc, src, st);
+    let cut = apply_traced(doc, st, scoped, parts, Operation::Cut, into);
+    drop(frames);
+    match cut {
+        Ok(()) => Ok(()),
+        Err(e) if kernel::watch::cancelled() => Err(e),
+        Err(e) => {
+            log::debug!("pattern: {} is not cut again from its new bodies' copies: {e}", src.name);
+            *st = saved;
+            Ok(())
+        }
+    }
 }
 
 /// Exact box of a cut tool, grown by twice its tolerance plus `extra_tol`: tools whose boxes are
@@ -26451,7 +26543,42 @@ fn replay_planned(
     let mut pending: Option<ReplayCutBatch<'_>> = None;
     // The copies joins of `plan` have joined so far, each with its box (`None`: not known).
     let mut joined: Vec<JoinedCopy> = Vec::new();
-    for (src, mats, placement_count) in &plan {
+    // A pattern that joins its copies joins a new body's copies to it only after the replay
+    // (`join_pattern_copies`), so they would fill in a later cut of the same pattern (#30184). Each
+    // new body is kept as built while a cut follows it; at the cut, the part of the cut inside the
+    // new bodies it was made in is cut from the pattern's other new bodies, as for a join above.
+    let last_cut = if matches!(f.kind, FeatureKind::Pattern { join: true, .. }) {
+        plan.iter().rposition(|(src, _, _)| copy_targets(st, f, src).0 == Operation::Cut)
+    } else {
+        None
+    };
+    let mut new_bodies: Vec<NewBodyTool> = Vec::new();
+    // The bodies each cut of the plan was made in, read before the pattern changes them: a body
+    // an earlier cut's copies or parts reach may no longer name a later cut's faces exactly.
+    let cut_in_before: Vec<Vec<String>> = match last_cut {
+        Some(last) => plan
+            .iter()
+            .take(last + 1)
+            .map(|(src, _, _)| if copy_targets(st, f, src).0 == Operation::Cut { bodies_cut_by(st, src) } else { Vec::new() })
+            .collect(),
+        None => Vec::new(),
+    };
+    // The pattern's copies of `bodies` so far, found by their history, but those of instance `but`.
+    let copies_of = |st: &ModelState, bodies: &[String], but: Option<usize>| -> Vec<String> {
+        let mut names: Vec<String> = Vec::new();
+        for body in st.bodies.iter().filter(|b| bodies.contains(&b.name)) {
+            for (instance, i) in replayed_face_owners(st, f.id, body) {
+                if Some(instance) != but
+                    && let Some(copy) = st.bodies.get(i)
+                    && !names.contains(&copy.name)
+                {
+                    names.push(copy.name.clone());
+                }
+            }
+        }
+        names
+    };
+    for (index, (src, mats, placement_count)) in plan.iter().enumerate() {
         if track_identity {
             record(&mut previous, &mut produced, st);
             if let Some(first) = mats.first() {
@@ -26835,7 +26962,7 @@ fn replay_planned(
         let tools_comp = tools_component(doc, src);
         let (mut op, mut targets, mut scoped) = resolve_replay_targets(doc, st, f, src);
         if op == Operation::Cut
-            && let Some(tools) = refilled_cut_tools(doc, vals, st, &inputs, src, &joined, sources, mats.iter().any(|p| !p.skipped.is_empty()))?
+            && let Some(tools) = refilled_cut_tools(doc, vals, st, &inputs, src, &joined, sources, mats.iter().any(|p| !p.skipped.is_empty()), true)?
         {
             // The cut is made again before its copies, after the cuts waiting to be made.
             if let Some(batch) = pending.take() {
@@ -26846,6 +26973,38 @@ fn replay_planned(
             apply_traced(doc, st, &scoped, tools, Operation::Cut, &targets)?;
             drop(frames);
             (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
+        }
+        // The cut's part inside each new body it was made in, as that body was built, is what the
+        // body's copies put back: it is cut from those copies. Only where the cut's own frame is
+        // known, so that only that part is cut, never the cut's whole tool.
+        if op == Operation::Cut && !new_bodies.is_empty() && tools_frame(doc, src).is_some() {
+            let cut_in = cut_in_before.get(index).cloned().unwrap_or_default();
+            let mut carriers: Vec<String> = Vec::new();
+            let mut made_in: Vec<JoinedCopy> = Vec::new();
+            for n in new_bodies.iter().filter(|n| n.instance.is_none()) {
+                if let Some(body) = new_body_of(st, f.id, n)
+                    && cut_in.contains(&body.name)
+                    && let Some(tool) = new_body_tool(doc, st, f.id, n)
+                {
+                    carriers.push(body.name.clone());
+                    made_in.push(tool);
+                }
+            }
+            if !made_in.is_empty()
+                && !copies_of(st, &carriers, None).is_empty()
+                && let Some(parts) =
+                    refilled_cut_tools(doc, vals, st, &inputs, src, &made_in, sources, mats.iter().any(|p| !p.skipped.is_empty()), false)?
+            {
+                if let Some(batch) = pending.take() {
+                    flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+                    (_, targets, scoped) = resolve_replay_targets(doc, st, f, src);
+                }
+                let into = copies_of(st, &carriers, None);
+                if !into.is_empty() {
+                    cut_refill(doc, st, &scoped, src, parts, &into)?;
+                    (op, targets, scoped) = resolve_replay_targets(doc, st, f, src);
+                }
+            }
         }
         // Copies that change copies of their targets (see `instance_targets`) are applied one
         // instance at a time, never batched, and built against the copies too.
@@ -26886,6 +27045,68 @@ fn replay_planned(
         if op == Operation::Join {
             let frame = tools_frame(doc, src);
             joined.extend(built.copies.iter().map(|t| JoinedCopy { bounds: tool_cut_box(&t.body, 0.0), frame, copy: t.clone() }));
+        }
+        if op == Operation::NewBody && last_cut.is_some_and(|last| index < last) {
+            let own_tools = {
+                let _frames = ToolFrames::install(doc, src, st);
+                source_tools(doc, vals, st, &inputs, src, sources, mats.iter().any(|p| !p.skipped.is_empty()))
+            };
+            // A source whose tools cannot be built again here is left out: its copies join as before.
+            let own_tools = match own_tools {
+                Ok(tools) => tools,
+                Err(e) if kernel::watch::cancelled() => return Err(e),
+                Err(_) => Vec::new(),
+            };
+            new_bodies.extend(own_tools.into_iter().map(|tool| NewBodyTool { feature: src.id, instance: None, tool }));
+            // The copies are read only by a later cut that names its bodies (below).
+            let named_cut_follows = plan.get(index + 1..).into_iter().flatten().any(|(later, _, _)| {
+                let (op, targets, _) = copy_targets(st, f, later);
+                op == Operation::Cut && !targets.is_empty()
+            });
+            if named_cut_follows {
+                for (range, placement) in built.instances.iter().zip(mats.iter()) {
+                    for t in built.copies.get(range.clone()).into_iter().flatten() {
+                        new_bodies.push(NewBodyTool { feature: src.id, instance: Some(placement.instance), tool: t.clone() });
+                    }
+                }
+            }
+        }
+        // A cut that names its bodies cuts with each copy only its own instance's copy of them
+        // (`instance_targets`). The part of that copy inside its instance's copy of a new body it
+        // names is cut from that body and its other copies too, which the join would fill it from.
+        if op == Operation::Cut && new_bodies.iter().any(|n| n.instance.is_some()) && instance_targets(st, f.id, &targets, mats).is_some() {
+            let named: Vec<String> = new_bodies
+                .iter()
+                .filter(|n| n.instance.is_none())
+                .filter_map(|n| new_body_of(st, f.id, n))
+                .filter(|b| targets.contains(&b.name))
+                .map(|b| b.name.clone())
+                .collect();
+            let frame = tools_frame(doc, src);
+            let mut cuts = Vec::new();
+            for (range, placement) in built.instances.iter().zip(mats.iter()) {
+                let within: Vec<JoinedCopy> = new_bodies
+                    .iter()
+                    .filter(|n| n.instance == Some(placement.instance) && st.bodies.iter().any(|b| b.feature == n.feature && named.contains(&b.name)))
+                    .filter_map(|n| new_body_tool(doc, st, f.id, n))
+                    .collect();
+                if within.is_empty() {
+                    continue;
+                }
+                let within: Vec<&JoinedCopy> = within.iter().collect();
+                let parts = refilled_copy_parts(built.copies.get(range.clone()).unwrap_or_default(), frame.as_ref(), &within)?;
+                if !parts.is_empty() {
+                    cuts.push((placement.instance, parts));
+                }
+            }
+            // Each cut's bodies are named just before it, as the cuts before it may have split one.
+            for (instance, parts) in cuts {
+                let mut into: Vec<String> = named.iter().filter(|n| st.body(n).is_some()).cloned().collect();
+                into.extend(copies_of(st, &named, Some(instance)));
+                if !into.is_empty() {
+                    cut_refill(doc, st, &scoped, src, parts, &into)?;
+                }
+            }
         }
         if can_batch && !built.copies.is_empty() {
             let fits_pending = pending.as_ref().is_some_and(|batch| batch.copies.len() + built.copies.len() <= batch_limit);
