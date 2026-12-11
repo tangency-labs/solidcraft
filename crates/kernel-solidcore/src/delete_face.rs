@@ -669,6 +669,15 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     })
 }
 
+/// Run `run` (a [`delete_faces`] or [`delete_faces_grown`]) knowing, for the body it deletes
+/// faces of (of `before.len()` faces), per face the body as it was before the feature that made
+/// that face, where the timeline knows one (`None` otherwise). A round that ends in the corner
+/// patch of a round made after it, which no extension of the neighbours closes, is then taken
+/// off with that later round undone exactly by the body before it, and the later round put back.
+pub fn knowing_earlier_bodies<R>(before: Vec<Option<Body>>, run: impl FnOnce() -> R) -> R {
+    later_round::with_earlier(before, run)
+}
+
 /// Why [`delete_faces_grown`] deleted faces beyond the pick.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Growth {
@@ -4424,5 +4433,45 @@ mod tests {
                 (Ok(_), Err(e)) => panic!("{at:?}: {e}"),
             }
         }
+    }
+
+    /// A step's round (0.37) run along a pocket floor's edge, up a bottom round (R8) and into
+    /// the foot of an upright round (R2), ending there in a three-sided corner patch that
+    /// thins out: no extension of the neighbours takes it off, and fillet removal cannot (its
+    /// rails change faces, it thins to nothing). Knowing the body before it, Delete Face of the
+    /// upright round undoes it exactly, deletes the round and puts the step's round back on
+    /// the edges it ran along: as if the upright round had never been there.
+    #[test]
+    fn deleting_a_round_that_ends_in_a_later_rounds_thinning_corner_patch_undoes_it_by_the_body_before_it() {
+        let block = box_solid(Vec3::new(-50.0, -30.0, -10.0), Vec3::new(0.0, 10.0, 30.0)).unwrap();
+        let pocket = box_solid(Vec3::new(-36.5, -16.5, 0.0), Vec3::new(-23.5, -2.0, 40.0)).unwrap();
+        let slot = box_solid(Vec3::new(-31.5, -18.5, 0.0), Vec3::new(-23.5, -16.4, 40.0)).unwrap();
+        let cut = boolean(&boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap(), &slot, BoolOp::Cut).unwrap().unwrap();
+        let r5 = fillet(&cut, &[Vec3::new(-31.5, -17.5, 0.0)], 5.0).unwrap();
+        let r8 = fillet(&r5, &[Vec3::new(-36.5, -9.0, 0.0)], 8.0).unwrap();
+        let r2 = fillet(&r8, &[Vec3::new(-36.5, -16.5, 15.0)], 2.0).unwrap();
+        let step = crate::tangent_chain(&r2, &[Vec3::new(-27.5, -16.5, 0.0)]).unwrap();
+        let input = fillet(&r2, &step, 0.37).unwrap();
+        let upright = input.nearest_face(Vec3::new(-35.914, -15.914, 15.0)).unwrap().1;
+
+        // Without the body before the step's round, the refusal names it.
+        let refused = delete_faces(&input, &[upright]).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{refused}");
+
+        // The faces the step's round made: none of the body before it.
+        let made = input.history().unwrap();
+        let before: Vec<Option<crate::Body>> = (0..input.face_count())
+            .map(|f| (!matches!(made.faces[f].origins.first(), Some(crate::history::FaceOrigin::Face { .. }))).then(|| r2.clone()))
+            .collect();
+        let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().is_none());
+
+        let ends = [Vec3::new(-27.5, -16.5, 0.0), Vec3::new(-31.667, -16.5, 0.6538)];
+        let expected = fillet(&r8, &ends, 0.37).unwrap();
+        assert_eq!(healed.face_count(), expected.face_count());
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6, "volume {got} against {want}");
+        // the step's round is back, the upright round gone
+        assert!(healed.nearest_face(Vec3::new(-35.914, -15.914, 15.0)).unwrap().0 > 0.5);
     }
 }
