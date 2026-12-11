@@ -3239,9 +3239,13 @@ fn tool_title(name: &str, args: &Value) -> String {
 
 /// Whether a `/models` row can hold a chat. Some endpoints list one row per API a model answers and
 /// name that API in `type` as `<format>/<endpoint>` (`openai/chat-completions`,
-/// `openai/image-generations`, `anthropic/messages`): only chat completions and messages can. A row
-/// without a `type`, or with a bare word (`model`), is kept as before.
+/// `openai/image-generations`, `anthropic/messages`): only chat completions and messages can. Infer
+/// marks a generation model with a `relay.kind` ending in `_generation` (`video_generation`): it
+/// can't either. A row without a `type`, or with a bare word (`model`), is kept as before.
 fn chat_capable(row: &Value) -> bool {
+    if row.pointer("/relay/kind").and_then(Value::as_str).is_some_and(|kind| kind.ends_with("_generation")) {
+        return false;
+    }
     match row.get("type").and_then(Value::as_str).and_then(|t| t.split_once('/')) {
         Some((_, endpoint)) => matches!(endpoint, "chat-completions" | "messages"),
         None => true,
@@ -4500,6 +4504,28 @@ mod tests {
                 [("gpt-x", ""), ("text-embedding-x", ""), ("image-x", "Image X")]
             );
         }
+    }
+
+    /// Infer lists its video generation models beside the chat ones and marks each row's model in
+    /// `relay.kind`: the picker keeps the chat models, in their order, and a row without `relay`
+    /// is kept as before.
+    #[test]
+    fn a_listing_with_generation_kinds_keeps_only_chat_models() {
+        crate::i18n::install();
+        let body = json!({"object": "list", "data": [
+            {"id": "infer/gpt-6.2-sol:low-cost", "object": "model", "relay": {"kind": "exact"}},
+            {"id": "infer/MiniMax-H3:stable", "object": "model", "relay": {"kind": "video_generation"}},
+            {"id": "infer/claude-opus-5-5:low-cost", "object": "model", "relay": {"kind": "exact"}},
+            {"id": "infer/grok-4.7:official", "object": "model"},
+        ]})
+        .to_string()
+        .into_bytes();
+        let http: HttpFn = Arc::new(move |_: &HttpRequest| Ok((200, body.clone())));
+        let list = model_list(&http, "https://infer.flow7.org/v1", Some("k"), false).unwrap();
+        assert_eq!(
+            list.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["infer/gpt-6.2-sol:low-cost", "infer/claude-opus-5-5:low-cost", "infer/grok-4.7:official"]
+        );
     }
 
     /// A 200 that is no model list (a web page where the endpoint should be) is an error, so the
