@@ -3845,18 +3845,9 @@ pub(crate) fn cover_joined_faces(
     b: &mut Brep,
     e: EdgeId,
     faces: &[FaceId],
+    ahead: &mut JoinedBoundsAhead,
 ) -> Result<()> {
-    let mut trimmed: Vec<FaceId> = Vec::new();
-    for &x in &b.edge(e)?.edgeuses {
-        if b.edgeuse(x)?.uv_trim_curve.is_none() {
-            continue;
-        }
-        if let Some(fu) = faceuse(b, x)? {
-            if let Some(f) = faceuse_face(b, fu)? {
-                trimmed.push(f);
-            }
-        }
-    }
+    let trimmed = trimmed_faces(b, e)?;
     let mut done: Vec<FaceId> = Vec::new();
     // (the faces with a proved bound, and whether any face raised)
     let mut settle: Vec<(FaceId, f64)> = Vec::new();
@@ -3871,9 +3862,13 @@ pub(crate) fn cover_joined_faces(
         }
         let tol = b.edge(e)?.tolerance;
         let fit = fit_tolerance(k, b, e)?;
-        let Some(gap) =
-            edge_face_gap_bound(k, b, e, f, fit, [tol, f64::INFINITY])?.filter(|g| g.is_finite())
-        else {
+        // (the bound worked out ahead where it was taken at this tolerance and fit, else here:
+        // the same query on the same curve and surface, so the same bound)
+        let bound = match ahead.take(k, e, f, tol, fit) {
+            Some(taken) => taken.gap,
+            None => edge_face_gap_bound(k, b, e, f, fit, [tol, f64::INFINITY])?,
+        };
+        let Some(gap) = bound.filter(|g| g.is_finite()) else {
             continue;
         };
         // Past the limit (#18166): a bound the B-rep check refuses as an edge tolerance is a
@@ -3917,6 +3912,129 @@ pub(crate) fn cover_joined_faces(
         cover_vertex_ends(k, b, e)?;
     }
     Ok(())
+}
+
+/// The faces of `e` whose edge use has a UV trim (the faces [`cover_joined_faces`] leaves to
+/// [`cover_joined_trims`]).
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn trimmed_faces(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
+    let mut trimmed: Vec<FaceId> = Vec::new();
+    for &x in &b.edge(e)?.edgeuses {
+        if b.edgeuse(x)?.uv_trim_curve.is_none() {
+            continue;
+        }
+        if let Some(fu) = faceuse(b, x)? {
+            if let Some(f) = faceuse_face(b, fu)? {
+                trimmed.push(f);
+            }
+        }
+    }
+    Ok(trimmed)
+}
+
+/// Not upstream: the face bounds [`cover_joined_faces`] takes for the edges a stitch joined,
+/// worked out ahead, beside each other ([`crate::beside::work_out_beside`]), on the B-rep as the
+/// stitch's covers start. Each is kept with the edge tolerance and fit it was taken at
+/// ([`edge_face_gap_bound`]'s only inputs besides the edge's curve and interval and the face's
+/// surface and domain, which no cover changes: a cover only raises edge and vertex
+/// tolerances). The cover takes a bound from here only where its edge's tolerance and fit are
+/// still those, bit for bit, so it takes the same bound it would work out itself, with the work
+/// that bound counted; any other is worked out by the cover as before.
+#[derive(Default)]
+pub(crate) struct JoinedBoundsAhead {
+    bounds: std::collections::BTreeMap<(EdgeId, FaceId), BoundAhead>,
+}
+
+/// A bound [`JoinedBoundsAhead::take`] gave: `gap` as [`edge_face_gap_bound`] answers (`None`
+/// where it is not enclosed).
+struct TakenBound {
+    gap: Option<f64>,
+}
+
+/// One bound of [`JoinedBoundsAhead`]: the tolerance and fit it was taken at (their bits) and
+/// the bound with the work it counted.
+struct BoundAhead {
+    tolerance: u64,
+    fit: u64,
+    bound: crate::beside::Beside<Option<f64>>,
+}
+
+impl JoinedBoundsAhead {
+    /// The bounds of `edges` (each with the faces the stitch joined it to, as
+    /// [`cover_joined_faces`] is given them) worked out beside each other on `b`: those the
+    /// covers will ask for first, each edge's faces that hold it without a UV trim, at the
+    /// edge's tolerance and fit as they stand. Empty where the kernel works alone
+    /// ([`crate::beside::works_alone`]), for fewer than two bounds, or where the workers do
+    /// not run. Nothing here fails: an edge whose faces, trims or fit cannot be read, and a
+    /// bound that fails, are left out, and the cover works them out (and fails) itself.
+    pub(crate) fn new(k: &Kernel, b: &mut Brep, edges: &[(EdgeId, Vec<FaceId>)]) -> Self {
+        if crate::beside::works_alone(k) {
+            return Self::default();
+        }
+        let mut pairs: Vec<(EdgeId, FaceId, f64, f64)> = Vec::new();
+        for (e, faces) in edges {
+            let e = *e;
+            let (Ok(tol), Ok(trimmed), Ok(holding)) = (
+                b.edge(e).map(|edge| edge.tolerance),
+                trimmed_faces(b, e),
+                crate::topology::edge::faces(b, e, None),
+            ) else {
+                continue;
+            };
+            let mut asked: Vec<FaceId> = Vec::new();
+            for &f in faces {
+                if asked.contains(&f) || trimmed.contains(&f) || !holding.contains(&f) {
+                    continue;
+                }
+                asked.push(f);
+            }
+            if asked.is_empty() {
+                continue;
+            }
+            let Ok(fit) = fit_tolerance(k, b, e) else {
+                continue;
+            };
+            pairs.extend(asked.into_iter().map(|f| (e, f, tol, fit)));
+        }
+        if pairs.len() < 2 {
+            return Self::default();
+        }
+        let b: &Brep = b;
+        let made = crate::beside::work_out_beside(k, pairs.len(), |wk, i| {
+            let &(e, f, tol, fit) = pairs.get(i)?;
+            edge_face_gap_bound(wk, b, e, f, fit, [tol, f64::INFINITY]).ok()
+        });
+        let Some(made) = made else {
+            return Self::default();
+        };
+        let mut bounds = std::collections::BTreeMap::new();
+        for (&(e, f, tol, fit), answer) in pairs.iter().zip(made) {
+            if answer.answer().is_none() {
+                continue;
+            }
+            bounds.insert(
+                (e, f),
+                BoundAhead {
+                    tolerance: tol.to_bits(),
+                    fit: fit.to_bits(),
+                    bound: answer.map(Option::flatten),
+                },
+            );
+        }
+        Self { bounds }
+    }
+
+    /// The bound of `e` on face `f` worked out ahead, its counted work added to `k`'s, where it
+    /// was taken at tolerance `tol` and fit `fit`; `None` (and the bound dropped) otherwise.
+    fn take(&mut self, k: &Kernel, e: EdgeId, f: FaceId, tol: f64, fit: f64) -> Option<TakenBound> {
+        let ahead = self.bounds.remove(&(e, f))?;
+        (ahead.tolerance == tol.to_bits() && ahead.fit == fit.to_bits()).then(|| TakenBound {
+            gap: ahead.bound.take(k),
+        })
+    }
 }
 
 /// How many times the largest sampled distance ([`sampled_face_gap`]) a face bound past the
@@ -6923,6 +7041,37 @@ mod tests {
     /// A 1 x 2 x 3 box, one of its line edges with a trim moved `d` off it in UV, square to
     /// the trim and toward the middle of its plane's parameter box (a trim off the box is
     /// not bounded): the box, the edge and the edge use whose trim moved.
+    /// A stitch's face bounds worked out ahead are the bounds the cover works out itself, bit for
+    /// bit, taken only at the tolerance and fit they were worked out at.
+    #[test]
+    fn joined_bounds_ahead_are_the_bounds_the_cover_works_out() {
+        let (k, mut b, e, _) = box_with_moved_trim(0.0);
+        // (an edge the stitch joined: its uses carry no UV trim yet)
+        for eu in b.edge(e).unwrap().edgeuses.clone() {
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        let faces = crate::topology::edge::faces(&b, e, None).unwrap();
+        assert_eq!(faces.len(), 2);
+        let mut ahead = JoinedBoundsAhead::new(&k, &mut b, &[(e, faces.clone())]);
+        if ahead.bounds.is_empty() {
+            // (one core, or another test's call holds the workers: nothing worked out ahead)
+            return;
+        }
+        let tol = b.edge(e).unwrap().tolerance;
+        let fit = fit_tolerance(&k, &mut b, e).unwrap();
+        let here: Vec<Option<f64>> = faces
+            .iter()
+            .map(|&f| edge_face_gap_bound(&k, &b, e, f, fit, [tol, f64::INFINITY]).unwrap())
+            .collect();
+        let taken = ahead
+            .take(&k, e, faces[0], tol, fit)
+            .expect("worked out ahead");
+        assert_eq!(taken.gap.map(f64::to_bits), here[0].map(f64::to_bits));
+        // (at another tolerance the bound is dropped, and the cover works it out)
+        assert!(ahead.take(&k, e, faces[1], 2.0 * tol, fit).is_none());
+        assert!(ahead.take(&k, e, faces[1], tol, fit).is_none());
+    }
+
     fn box_with_moved_trim(d: f64) -> (Kernel, Brep, EdgeId, EdgeuseId) {
         moved_trim_box([1.0, 2.0, 3.0], d, 0).unwrap()
     }
