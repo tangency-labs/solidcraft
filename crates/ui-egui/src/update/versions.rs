@@ -59,6 +59,23 @@ pub fn read_feed(path: &Path) -> Option<Vec<Release>> {
     Release::parse_list(&body).inspect_err(|e| log::warn!("SOLIDCRAFT_VERSIONS_FEED: {e}")).ok()
 }
 
+/// At start: what a Windows switch left behind when it did not go as planned
+/// ([`install::SWITCH_RESULT`] in `staging`), as the message the Versions window shows. The file
+/// is removed once read.
+pub fn take_switch_result(staging: &Path) -> Option<String> {
+    use std::io::Read;
+    let path = staging.join(install::SWITCH_RESULT);
+    let mut text = String::new();
+    std::fs::File::open(&path).ok()?.take(4096).read_to_string(&mut text).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let r = install::read_switch_result(&text)?;
+    Some(match r.state.as_str() {
+        "uninstall_failed" => tr!("versions.uninstall_failed", version = &r.target, code = &r.code),
+        _ if r.restored() => tr!("versions.restored", version = &r.target, current = &r.current, code = &r.code),
+        _ => tr!("versions.restore_failed", version = &r.target, current = &r.current, code = &r.code),
+    })
+}
+
 /// Page `page` (from 1) of the release list.
 pub fn list_url(page: u32) -> String {
     format!("{LIST_API}per_page={PER_PAGE}&page={page}")
@@ -375,6 +392,8 @@ pub struct Versions {
     job: Option<Job>,
     /// The last switch's result, for the version it was to.
     pub installed: Option<(String, Result<install::Outcome, String>)>,
+    /// What the last start found of a switch that did not go as planned ([`take_switch_result`]).
+    pub notice: Option<String>,
     /// A test's release list, in place of GitHub's (`SOLIDCRAFT_UPDATE_FEED` does the same for
     /// the latest release).
     pub feed: Option<Vec<Release>>,
@@ -519,19 +538,6 @@ pub fn poll(app: &mut SolveApp) {
     }
     let version = app.updater.versions.plan.as_ref().map(|p| p.version.clone()).unwrap_or_default();
     let older_msi = app.updater.versions.plan.as_ref().is_some_and(|p| matches!(p.how, How::Install { removes_first: true, .. }));
-    let result = match result {
-        // An older .msi can't install over this one: remove it first, then install (see install::msi_downgrade).
-        Ok(install::Outcome::Installer(_, args)) if older_msi => match (args.get(1), std::env::current_exe()) {
-            (Some(msi), Ok(exe)) => {
-                let per_user = args.iter().any(|a| a == "MSIINSTALLPERUSER=1");
-                let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
-                let (program, args) = install::msi_downgrade(Path::new(msi), per_user, &folder, &exe);
-                Ok(install::Outcome::Installer(program, args))
-            }
-            _ => Err("the installer could not be prepared".into()),
-        },
-        other => other,
-    };
     // Remembered once the new version is in place (or its installer is ready), never for a
     // switch that failed.
     if result.is_ok()
@@ -602,6 +608,20 @@ pub fn switch(app: &mut SolveApp, ctx: &egui::Context) {
     ) else {
         return;
     };
+    // Going back on Windows removes this version before the older one installs: this version's
+    // own package comes first, verified, as the way back (install::msi_downgrade).
+    let wayback = if matches!(plan.how, How::Install { removes_first: true, .. }) {
+        match app.updater.versions.find(current_version()).cloned() {
+            Some(release) => Some(release),
+            None => {
+                let why = format!("this version ({}) is not in the release list, so its installer can't be kept as the way back", current_version());
+                app.updater.versions.installed = Some((plan.version.clone(), Err(why)));
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let kind = app.updater.kind().clone();
     let progress = Arc::new(install::Progress::default());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -613,7 +633,39 @@ pub fn switch(app: &mut SolveApp, ctx: &egui::Context) {
         let staging = std::env::temp_dir().join("solidcraft-update");
         let net = install::Net { get, download, feed: None, feed_url: None };
         let spawned = std::thread::Builder::new().name("versions-switch".into()).spawn(move || {
-            let result = install::install_release(&release, &kind, &method, std::env::consts::ARCH, &net, &staging, &progress);
+            let arch = std::env::consts::ARCH;
+            // Each version in its own folder: the packages have the same file name.
+            let result = install::install_release(&release, &kind, &method, arch, &net, &staging.join(&release.tag), &progress);
+            let result = match (result, wayback) {
+                (Ok(install::Outcome::Installer(_, args)), Some(back)) => {
+                    let way = install::install_release(&back, &kind, &method, arch, &net, &staging.join(format!("wayback-{}", back.tag)), &progress);
+                    match (way, args.get(1), std::env::current_exe()) {
+                        (Ok(install::Outcome::Installer(_, back_args)), Some(target), Ok(exe)) => match back_args.get(1) {
+                            Some(wayback) => {
+                                let per_user = matches!(method, install::Method::Msi { per_user: true });
+                                let folder = exe.parent().map(Path::to_path_buf).unwrap_or_default();
+                                let (program, args) = install::msi_downgrade(&install::MsiSwitch {
+                                    target: Path::new(target),
+                                    wayback: Path::new(wayback),
+                                    target_version: release.version(),
+                                    current_version: back.version(),
+                                    per_user,
+                                    folder: &folder,
+                                    exe: &exe,
+                                    result: &staging.join(install::SWITCH_RESULT),
+                                });
+                                Ok(install::Outcome::Installer(program, args))
+                            }
+                            None => Err("the way back could not be prepared; nothing was changed".into()),
+                        },
+                        (Err(e), ..) => {
+                            Err(format!("{}'s installer, kept as the way back, could not be fetched ({e}); nothing was changed", back.version()))
+                        }
+                        _ => Err("the installer could not be prepared; nothing was changed".into()),
+                    }
+                }
+                (result, _) => result,
+            };
             let _ = tx.send(result);
             ctx.request_repaint();
         });
@@ -727,6 +779,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.versions.open {
         return;
     }
+    // Opened at start by a switch's result: read the list as Help ▸ Versions does.
+    if app.updater.versions.entries.is_empty() && app.updater.versions.rx.is_none() && app.updater.versions.last_fetch == 0.0 {
+        fetch(app, ctx, 1);
+    }
+    let notice = app.updater.versions.notice.clone();
     let can = can_list(app);
     let kind = app.updater.kind().clone();
     let pinned = Some(app.preferences.update.pinned.clone()).filter(|p| app.preferences.update.pinned_to(current_version()) && !p.is_empty());
@@ -779,6 +836,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let (closed, answer) =
         ui_kit::Window::new(id, "update", tr!("versions.title")).cards(2.2).actions(ok, cancel, None).wrap_actions().show(ctx, !blocked, |ui| {
+            if let Some(notice) = &notice {
+                ui_kit::text(ui, notice, ui_kit::Text::Report("versions_notice", true));
+            }
             ui_kit::text(ui, &tr!("versions.you_have", version = &current, kind = kind.label()), ui_kit::Text::Note("versions_have"));
             if let Some(pin) = &pinned {
                 ui.horizontal_wrapped(|ui| {
@@ -941,8 +1001,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        (_, ui_kit::Action::Cancel) => app.updater.versions.open = false,
-        _ if closed => app.updater.versions.open = false,
+        (_, ui_kit::Action::Cancel) => {
+            app.updater.versions.open = false;
+            app.updater.versions.notice = None;
+        }
+        _ if closed => {
+            app.updater.versions.open = false;
+            app.updater.versions.notice = None;
+        }
         _ => {}
     }
 }

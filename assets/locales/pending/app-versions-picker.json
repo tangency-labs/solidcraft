@@ -30,7 +30,7 @@
     "versions.switch": "Switch to {version}",
     "versions.then_dmg": "Then quit SolidCraft and drag that version to Applications, replacing this one.",
     "versions.then_msi": "Then SolidCraft closes (asking about unsaved designs) and the installer runs.",
-    "versions.then_msi_older": "Then SolidCraft closes (asking about unsaved designs), {current} is removed and {version} is installed in the same folder. Your designs and settings stay.",
+    "versions.then_msi_older": "Then SolidCraft closes (asking about unsaved designs), {current} is removed and {version} is installed in the same folder. SolidCraft also downloads and checks {current}'s installer first: if {version} doesn't install, {current} is put back. Your designs and settings stay.",
     "versions.then_restart": "Then restart SolidCraft to use it.",
     "versions.title": "Versions",
     "versions.unavailable": "This copy can't list releases (update checks are off or not available here).",
@@ -42,7 +42,10 @@
     "versions.web_edge": "Edge (built from the latest changes)",
     "versions.web_rc": "Release candidate",
     "versions.web_stable": "Stable",
-    "versions.you_have": "You have {version} ({kind})."
+    "versions.you_have": "You have {version} ({kind}).",
+    "versions.restored": "Switching to {version} didn't finish (Windows Installer error {code}), so SolidCraft {current} was put back. Nothing else changed.",
+    "versions.restore_failed": "Switching to {version} didn't finish (Windows Installer error {code}) and SolidCraft {current} could not be put back. Its installer is kept in the SolidCraft update folder in your temporary files: run it to reinstall.",
+    "versions.uninstall_failed": "Switching to {version} didn't start: Windows Installer could not remove this version (error {code}). Nothing was changed."
   },
   "ar": {
     "ui.agent_tool.app_versions": "إصدارات SolidCraft",
@@ -75,7 +78,7 @@
     "versions.switch": "التبديل إلى {version}",
     "versions.then_dmg": "ثم أغلق SolidCraft واسحب ذلك الإصدار إلى التطبيقات ليحل محل هذا.",
     "versions.then_msi": "ثم يُغلق SolidCraft (مع السؤال عن التصاميم غير المحفوظة) ويعمل المثبّت.",
-    "versions.then_msi_older": "ثم يُغلق SolidCraft (مع السؤال عن التصاميم غير المحفوظة)، ويُزال {current} ويُثبَّت {version} في المجلد نفسه. تبقى تصاميمك وإعداداتك كما هي.",
+    "versions.then_msi_older": "ثم يُغلق SolidCraft (مع السؤال عن التصاميم غير المحفوظة)، ويُزال {current} ويُثبَّت {version} في المجلد نفسه. ينزّل SolidCraft أولًا مثبّت {current} ويتحقق منه أيضًا: إن لم يُثبَّت {version} يُعاد {current}. تبقى تصاميمك وإعداداتك كما هي.",
     "versions.then_restart": "ثم أعد تشغيل SolidCraft لاستخدامه.",
     "versions.title": "الإصدارات",
     "versions.unavailable": "لا تستطيع هذه النسخة عرض الإصدارات (التحقق من التحديثات متوقف أو غير متاح هنا).",
@@ -87,7 +90,10 @@
     "versions.web_edge": "Edge (مبني من أحدث التغييرات)",
     "versions.web_rc": "مرشح الإصدار",
     "versions.web_stable": "مستقر",
-    "versions.you_have": "لديك {version} ({kind})."
+    "versions.you_have": "لديك {version} ({kind}).",
+    "versions.restored": "لم يكتمل التبديل إلى {version} (خطأ Windows Installer رقم {code})، لذا أُعيد SolidCraft {current}. لم يتغير شيء آخر.",
+    "versions.restore_failed": "لم يكتمل التبديل إلى {version} (خطأ Windows Installer رقم {code}) وتعذّرت إعادة SolidCraft {current}. مثبّته محفوظ في مجلد تحديث SolidCraft ضمن ملفاتك المؤقتة: شغّله لإعادة التثبيت.",
+    "versions.uninstall_failed": "لم يبدأ التبديل إلى {version}: تعذّر على Windows Installer إزالة هذا الإصدار (الخطأ {code}). لم يتغير شيء."
   },
   "de": {
     "ui.agent_tool.app_versions": "SolidCraft-Versionen",
@@ -120,7 +126,7 @@
     "versions.switch": "Zu {version} wechseln",
     "versions.then_dmg": "Beende dann SolidCraft und ziehe diese Version in „Programme“, um diese zu ersetzen.",
     "versions.then_msi": "Dann schließt SolidCraft (fragt nach ungespeicherten Designs) und das Installationsprogramm startet.",
-    "versions.then_msi_older": "Dann schließt SolidCraft (fragt nach ungespeicherten Designs), {current} wird entfernt und {version} im selben Ordner installiert. Deine Designs und Einstellungen bleiben erhalten.",
+    "versions.then_msi_older": "Dann schließt SolidCraft (fragt nach ungespeicherten Designs), {current} wird entfernt und {version} im selben Ordner installiert. SolidCraft lädt und prüft vorher auch das Installationsprogramm von {current}: Lässt sich {version} nicht installieren, wird {current} wiederhergestellt. Deine Designs und Einstellungen bleiben erhalten.",
     "versions.then_restart": "Starte SolidCraft dann neu, um sie zu verwenden.",
     "versions.title": "Versionen",
     "versions.unavailable": "Diese Kopie kann keine Releases auflisten (Update-Prüfungen sind aus oder hier nicht verfügbar).",
@@ -132,7 +138,10 @@
     "versions.web_edge": "Edge (aus den neuesten Änderungen gebaut)",
     "versions.web_rc": "Release-Kandidat",
     "versions.web_stable": "Stabil",
-    "versions.you_have": "Du hast {version} ({kind})."
+    "versions.you_have": "Du hast {version} ({kind}).",
+    "versions.restored": "Der Wechsel zu {version} wurde nicht abgeschlossen (Windows Installer-Fehler {code}), daher wurde SolidCraft {current} wiederhergestellt. Sonst hat sich nichts geändert.",
+    "versions.restore_failed": "Der Wechsel zu {version} wurde nicht abgeschlossen (Windows Installer-Fehler {code}) und SolidCraft {current} konnte nicht wiederhergestellt werden. Sein Installationsprogramm liegt im SolidCraft-Update-Ordner deiner temporären Dateien: Führe es aus, um neu zu installieren.",
+    "versions.uninstall_failed": "Der Wechsel zu {version} hat nicht begonnen: Windows Installer konnte diese Version nicht entfernen (Fehler {code}). Nichts wurde geändert."
   },
   "he": {
     "ui.agent_tool.app_versions": "גרסאות SolidCraft",
@@ -165,7 +174,7 @@
     "versions.switch": "מעבר ל-{version}",
     "versions.then_dmg": "לאחר מכן צאו מ-SolidCraft וגררו את הגרסה ליישומים במקום זו.",
     "versions.then_msi": "לאחר מכן SolidCraft ייסגר (וישאל על עיצובים שלא נשמרו) ותוכנית ההתקנה תרוץ.",
-    "versions.then_msi_older": "לאחר מכן SolidCraft ייסגר (וישאל על עיצובים שלא נשמרו), {current} תוסר ו-{version} תותקן באותה תיקייה. העיצובים וההגדרות שלך נשארים.",
+    "versions.then_msi_older": "לאחר מכן SolidCraft ייסגר (וישאל על עיצובים שלא נשמרו), {current} תוסר ו-{version} תותקן באותה תיקייה. SolidCraft גם מוריד ובודק קודם את תוכנית ההתקנה של {current}: אם {version} לא תותקן, {current} תוחזר. העיצובים וההגדרות שלך נשארים.",
     "versions.then_restart": "לאחר מכן הפעילו מחדש את SolidCraft כדי להשתמש בה.",
     "versions.title": "גרסאות",
     "versions.unavailable": "עותק זה לא יכול להציג גרסאות (בדיקת עדכונים כבויה או לא זמינה כאן).",
@@ -177,7 +186,10 @@
     "versions.web_edge": "Edge (נבנה מהשינויים האחרונים)",
     "versions.web_rc": "מועמדת לשחרור",
     "versions.web_stable": "יציבה",
-    "versions.you_have": "יש לך את {version} ({kind})."
+    "versions.you_have": "יש לך את {version} ({kind}).",
+    "versions.restored": "המעבר ל-{version} לא הושלם (שגיאת Windows Installer {code}), ולכן SolidCraft {current} הוחזר. שום דבר אחר לא השתנה.",
+    "versions.restore_failed": "המעבר ל-{version} לא הושלם (שגיאת Windows Installer {code}) ולא ניתן היה להחזיר את SolidCraft {current}. תוכנית ההתקנה שלו נשמרה בתיקיית העדכונים של SolidCraft בקבצים הזמניים: הריצו אותה כדי להתקין מחדש.",
+    "versions.uninstall_failed": "המעבר ל-{version} לא התחיל: Windows Installer לא הצליח להסיר גרסה זו (שגיאה {code}). דבר לא השתנה."
   },
   "ja": {
     "ui.agent_tool.app_versions": "SolidCraft のバージョン",
@@ -210,7 +222,7 @@
     "versions.switch": "{version} に切り替え",
     "versions.then_dmg": "その後 SolidCraft を終了し、そのバージョンをアプリケーションにドラッグしてこのコピーを置き換えてください。",
     "versions.then_msi": "その後 SolidCraft が閉じ(未保存のデザインを確認します)、インストーラーが実行されます。",
-    "versions.then_msi_older": "その後 SolidCraft が閉じ(未保存のデザインを確認します)、{current} が削除され、{version} が同じフォルダーにインストールされます。デザインと設定はそのまま残ります。",
+    "versions.then_msi_older": "その後 SolidCraft が閉じ(未保存のデザインを確認します)、{current} が削除され、{version} が同じフォルダーにインストールされます。SolidCraft は先に {current} のインストーラーもダウンロードして確認します。{version} をインストールできなかった場合は {current} に戻します。デザインと設定はそのまま残ります。",
     "versions.then_restart": "その後 SolidCraft を再起動すると使えます。",
     "versions.title": "バージョン",
     "versions.unavailable": "このコピーではリリースを一覧できません(更新の確認がオフか、利用できません)。",
@@ -222,7 +234,10 @@
     "versions.web_edge": "Edge(最新の変更からビルド)",
     "versions.web_rc": "リリース候補",
     "versions.web_stable": "安定版",
-    "versions.you_have": "現在のバージョン: {version}({kind})"
+    "versions.you_have": "現在のバージョン: {version}({kind})",
+    "versions.restored": "{version} への切り替えが完了しなかったため(Windows Installer エラー {code})、SolidCraft {current} に戻しました。ほかは何も変わっていません。",
+    "versions.restore_failed": "{version} への切り替えが完了せず(Windows Installer エラー {code})、SolidCraft {current} に戻すこともできませんでした。インストーラーは一時ファイル内の SolidCraft 更新フォルダーに残してあります。実行して再インストールしてください。",
+    "versions.uninstall_failed": "{version} への切り替えを開始できませんでした。Windows Installer がこのバージョンを削除できませんでした(エラー {code})。何も変更されていません。"
   },
   "ko": {
     "ui.agent_tool.app_versions": "SolidCraft 버전",
@@ -255,7 +270,7 @@
     "versions.switch": "{version}(으)로 전환",
     "versions.then_dmg": "그런 다음 SolidCraft를 종료하고 그 버전을 응용 프로그램으로 끌어 이 사본을 바꾸세요.",
     "versions.then_msi": "그런 다음 SolidCraft가 닫히고(저장하지 않은 디자인을 묻습니다) 설치 프로그램이 실행됩니다.",
-    "versions.then_msi_older": "그런 다음 SolidCraft가 닫히고(저장하지 않은 디자인을 묻습니다) {current}이(가) 제거된 뒤 {version}이(가) 같은 폴더에 설치됩니다. 디자인과 설정은 그대로입니다.",
+    "versions.then_msi_older": "그런 다음 SolidCraft가 닫히고(저장하지 않은 디자인을 묻습니다) {current}이(가) 제거된 뒤 {version}이(가) 같은 폴더에 설치됩니다. SolidCraft는 먼저 {current}의 설치 프로그램도 내려받아 확인합니다. {version}이(가) 설치되지 않으면 {current}을(를) 되돌려 놓습니다. 디자인과 설정은 그대로입니다.",
     "versions.then_restart": "그런 다음 SolidCraft를 다시 시작하면 사용할 수 있습니다.",
     "versions.title": "버전",
     "versions.unavailable": "이 사본은 릴리스 목록을 볼 수 없습니다(업데이트 확인이 꺼져 있거나 사용할 수 없음).",
@@ -267,7 +282,10 @@
     "versions.web_edge": "Edge (최신 변경으로 빌드)",
     "versions.web_rc": "릴리스 후보",
     "versions.web_stable": "안정판",
-    "versions.you_have": "현재 {version} ({kind})"
+    "versions.you_have": "현재 {version} ({kind})",
+    "versions.restored": "{version}(으)로 전환을 마치지 못해(Windows Installer 오류 {code}) SolidCraft {current}을(를) 되돌려 놓았습니다. 다른 것은 바뀌지 않았습니다.",
+    "versions.restore_failed": "{version}(으)로 전환을 마치지 못했고(Windows Installer 오류 {code}) SolidCraft {current}도 되돌리지 못했습니다. 설치 프로그램은 임시 파일의 SolidCraft 업데이트 폴더에 남아 있으니 실행해 다시 설치하세요.",
+    "versions.uninstall_failed": "{version}(으)로 전환을 시작하지 못했습니다. Windows Installer가 이 버전을 제거하지 못했습니다(오류 {code}). 아무것도 바뀌지 않았습니다."
   },
   "vi": {
     "ui.agent_tool.app_versions": "Các phiên bản SolidCraft",
@@ -300,7 +318,7 @@
     "versions.switch": "Chuyển sang {version}",
     "versions.then_dmg": "Sau đó thoát SolidCraft và kéo phiên bản đó vào Applications để thay bản này.",
     "versions.then_msi": "Sau đó SolidCraft đóng (hỏi về thiết kế chưa lưu) và trình cài đặt chạy.",
-    "versions.then_msi_older": "Sau đó SolidCraft đóng (hỏi về thiết kế chưa lưu), {current} được gỡ và {version} được cài vào cùng thư mục. Thiết kế và cài đặt của bạn vẫn giữ nguyên.",
+    "versions.then_msi_older": "Sau đó SolidCraft đóng (hỏi về thiết kế chưa lưu), {current} được gỡ và {version} được cài vào cùng thư mục. SolidCraft cũng tải và kiểm tra trước trình cài đặt của {current}: nếu {version} không cài được, {current} sẽ được cài lại. Thiết kế và cài đặt của bạn vẫn giữ nguyên.",
     "versions.then_restart": "Sau đó khởi động lại SolidCraft để dùng.",
     "versions.title": "Phiên bản",
     "versions.unavailable": "Bản này không thể liệt kê bản phát hành (kiểm tra cập nhật đã tắt hoặc không có ở đây).",
@@ -312,7 +330,10 @@
     "versions.web_edge": "Edge (dựng từ thay đổi mới nhất)",
     "versions.web_rc": "Bản ứng viên phát hành",
     "versions.web_stable": "Ổn định",
-    "versions.you_have": "Bạn đang dùng {version} ({kind})."
+    "versions.you_have": "Bạn đang dùng {version} ({kind}).",
+    "versions.restored": "Chưa chuyển xong sang {version} (lỗi Windows Installer {code}) nên SolidCraft {current} đã được cài lại. Không có gì khác thay đổi.",
+    "versions.restore_failed": "Chưa chuyển xong sang {version} (lỗi Windows Installer {code}) và không thể cài lại SolidCraft {current}. Trình cài đặt của nó vẫn nằm trong thư mục cập nhật SolidCraft trong tệp tạm: hãy chạy nó để cài lại.",
+    "versions.uninstall_failed": "Chưa thể bắt đầu chuyển sang {version}: Windows Installer không gỡ được phiên bản này (lỗi {code}). Không có gì bị thay đổi."
   },
   "zh": {
     "ui.agent_tool.app_versions": "SolidCraft 版本",
@@ -345,7 +366,7 @@
     "versions.switch": "切换到 {version}",
     "versions.then_dmg": "然后退出 SolidCraft,把该版本拖到“应用程序”中替换当前版本。",
     "versions.then_msi": "然后 SolidCraft 会关闭(询问未保存的设计)并运行安装程序。",
-    "versions.then_msi_older": "然后 SolidCraft 会关闭(询问未保存的设计),移除 {current},并把 {version} 安装到同一文件夹。你的设计和设置都会保留。",
+    "versions.then_msi_older": "然后 SolidCraft 会关闭(询问未保存的设计),移除 {current},并把 {version} 安装到同一文件夹。SolidCraft 也会先下载并核对 {current} 的安装程序:如果 {version} 安装失败,会恢复 {current}。你的设计和设置都会保留。",
     "versions.then_restart": "然后重新启动 SolidCraft 即可使用。",
     "versions.title": "版本",
     "versions.unavailable": "此副本无法列出发布版本(更新检查已关闭或不可用)。",
@@ -357,6 +378,9 @@
     "versions.web_edge": "Edge(基于最新更改构建)",
     "versions.web_rc": "候选发布版",
     "versions.web_stable": "稳定版",
-    "versions.you_have": "你使用的是 {version}({kind})。"
+    "versions.you_have": "你使用的是 {version}({kind})。",
+    "versions.restored": "切换到 {version} 未完成(Windows Installer 错误 {code}),因此已恢复 SolidCraft {current}。其他内容没有变化。",
+    "versions.restore_failed": "切换到 {version} 未完成(Windows Installer 错误 {code}),且无法恢复 SolidCraft {current}。其安装程序保存在临时文件中的 SolidCraft 更新文件夹里:运行它即可重新安装。",
+    "versions.uninstall_failed": "未能开始切换到 {version}:Windows Installer 无法移除当前版本(错误 {code})。没有任何更改。"
   }
 }

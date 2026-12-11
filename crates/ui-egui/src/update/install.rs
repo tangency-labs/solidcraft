@@ -137,39 +137,120 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
 /// install, whatever its version, is a product related to it.
 pub const MSI_UPGRADE_CODE: &str = "{6A145FD6-D285-428D-AE84-A69570CDF4DB}";
 
-/// Install an older `.msi` (Help ▸ Versions). Windows Installer refuses one over a newer
-/// SolidCraft (the package's `DowngradeErrorMessage`), so this removes the installed SolidCraft
-/// first (every product of [`MSI_UPGRADE_CODE`], found through Windows Installer itself), then
-/// installs the verified package into the same `folder`, in the same context (`per_user`), and
-/// starts `exe` again. Run as SolidCraft exits, like [`relaunch_after`]. Designs, settings and
-/// recovery copies live outside the install folder and are not touched.
-pub fn msi_downgrade(msi: &Path, per_user: bool, folder: &Path, exe: &Path) -> (PathBuf, Vec<String>) {
+/// The file the [`msi_downgrade`] script leaves in the staging folder when a switch did not go
+/// as planned; the next start reads it ([`read_switch_result`]) and says what happened.
+pub const SWITCH_RESULT: &str = "switch-result.txt";
+
+/// What [`msi_downgrade`] works with. Both packages are already downloaded and verified.
+pub struct MsiSwitch<'a> {
+    /// The verified `.msi` of the older version to install.
+    pub target: &'a Path,
+    /// The verified `.msi` of the installed version: the way back if the target fails to install.
+    pub wayback: &'a Path,
+    pub target_version: &'a str,
+    pub current_version: &'a str,
+    /// A "just for me" install.
+    pub per_user: bool,
+    /// Where SolidCraft is installed (the target goes to the same folder).
+    pub folder: &'a Path,
+    /// The program started at the end (the installed SolidCraft, whichever version it is).
+    pub exe: &'a Path,
+    /// Where a failure is written ([`SWITCH_RESULT`]).
+    pub result: &'a Path,
+}
+
+/// Install an older `.msi` (Help ▸ Versions), run as SolidCraft exits like [`relaunch_after`].
+/// Windows Installer refuses an older package over a newer SolidCraft (the package's
+/// `DowngradeErrorMessage`), so the installed SolidCraft (every product of
+/// [`MSI_UPGRADE_CODE`], found through Windows Installer itself) is removed first and the target
+/// installed into the same folder, in the same context. Never left without SolidCraft: when the
+/// target does not install (or SolidCraft is missing afterwards), the installed version's own
+/// verified package puts it back, and [`SWITCH_RESULT`] says so for the next start. The way-back
+/// package is deleted only after a switch that worked. A removal that fails changes nothing more.
+/// Designs, settings and recovery copies live outside the install folder and are not touched.
+pub fn msi_downgrade(s: &MsiSwitch<'_>) -> (PathBuf, Vec<String>) {
     // PowerShell single-quoted string: only `'` needs doubling.
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
-    let folder = folder.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
+    let folder = s.folder.to_string_lossy().trim_end_matches(['\\', '/']).to_string();
     // msiexec splits its own command line: a path with spaces is quoted, a property as NAME="value".
-    let mut install = vec![
-        q("/i"),
-        q(&format!("\"{}\"", msi.to_string_lossy())),
-        q("/passive"),
-        q("REBOOT=ReallySuppress"),
-        q(&format!("INSTALLFOLDER=\"{folder}\"")),
-    ];
-    if per_user {
-        install.extend([q("ALLUSERS=2"), q("MSIINSTALLPERUSER=1")]);
-    }
-    let script = format!(
-        "$i = New-Object -ComObject WindowsInstaller.Installer; \
-         foreach ($c in @($i.RelatedProducts({}))) {{ Start-Process -FilePath msiexec -ArgumentList '/x',$c,'/passive','REBOOT=ReallySuppress' -Wait }}; \
-         Start-Process -FilePath msiexec -ArgumentList {} -Wait; Start-Process -FilePath {}",
-        q(MSI_UPGRADE_CODE),
-        install.join(","),
-        q(&exe.to_string_lossy())
-    );
+    let install = |msi: &Path| {
+        let mut args = vec![
+            q("/i"),
+            q(&format!("\"{}\"", msi.to_string_lossy())),
+            q("/passive"),
+            q("REBOOT=ReallySuppress"),
+            q(&format!("INSTALLFOLDER=\"{folder}\"")),
+        ];
+        if s.per_user {
+            args.extend([q("ALLUSERS=2"), q("MSIINSTALLPERUSER=1")]);
+        }
+        args.join(",")
+    };
+    let exe = q(&s.exe.to_string_lossy());
+    let result = q(&s.result.to_string_lossy());
+    let script = [
+        // 1641 and 3010: installed, a restart finishes it.
+        "$ok = @(0, 1641, 3010)".to_string(),
+        "function Msi($a) { (Start-Process -FilePath msiexec -ArgumentList $a -Wait -PassThru).ExitCode }".into(),
+        "$i = New-Object -ComObject WindowsInstaller.Installer".into(),
+        "$state = 'switched'; $code = 0; $restore = ''".into(),
+        format!(
+            "foreach ($c in @($i.RelatedProducts({}))) {{ $x = Msi @('/x',$c,'/passive','REBOOT=ReallySuppress'); if ($ok -notcontains $x) {{ $state = 'uninstall_failed'; $code = $x }} }}",
+            q(MSI_UPGRADE_CODE)
+        ),
+        format!("if ($state -eq 'switched') {{ $code = Msi @({}); if ($ok -notcontains $code) {{ $state = 'install_failed' }} }}", install(s.target)),
+        format!("if ($state -eq 'install_failed' -or -not (Test-Path -LiteralPath {exe})) {{ $restore = Msi @({}) }}", install(s.wayback)),
+        "if ($restore -ne '' -and $state -eq 'switched') { $state = 'missing' }".into(),
+        format!(
+            "if ($state -eq 'switched') {{ Remove-Item -LiteralPath {} -Force -ErrorAction SilentlyContinue }} else {{ Set-Content -LiteralPath {result} -Value @({},{},\"state=$state\",\"code=$code\",\"restore=$restore\") }}",
+            q(&s.wayback.to_string_lossy()),
+            q(&format!("target={}", s.target_version)),
+            q(&format!("current={}", s.current_version)),
+        ),
+        format!("Start-Process -FilePath {exe}"),
+    ]
+    .join("; ");
     (
         PathBuf::from("powershell"),
         vec!["-NoProfile".into(), "-NonInteractive".into(), "-WindowStyle".into(), "Hidden".into(), "-Command".into(), script],
     )
+}
+
+/// A [`SWITCH_RESULT`] file's facts: the version tried, the one that was installed, how it ended
+/// (`install_failed`, `uninstall_failed`, `missing`), Windows Installer's code and the way back's
+/// (empty when it did not run).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SwitchResult {
+    pub target: String,
+    pub current: String,
+    pub state: String,
+    pub code: String,
+    pub restore: String,
+}
+
+/// Read a [`SWITCH_RESULT`] file's `key=value` lines; anything else is ignored.
+pub fn read_switch_result(text: &str) -> Option<SwitchResult> {
+    let mut r = SwitchResult::default();
+    for line in text.lines().take(16) {
+        let Some((key, value)) = line.trim().split_once('=') else { continue };
+        let value: String = value.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+')).take(64).collect();
+        match key {
+            "target" => r.target = value,
+            "current" => r.current = value,
+            "state" => r.state = value,
+            "code" => r.code = value,
+            "restore" => r.restore = value,
+            _ => {}
+        }
+    }
+    (!r.state.is_empty()).then_some(r)
+}
+
+impl SwitchResult {
+    /// The way back installed the version that was there before.
+    pub fn restored(&self) -> bool {
+        matches!(self.restore.as_str(), "0" | "1641" | "3010")
+    }
 }
 
 /// Start Finder only after the running process has fully exited. The native host spawns

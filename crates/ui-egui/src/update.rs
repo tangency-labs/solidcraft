@@ -826,6 +826,14 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         {
             install::clean_up_after_update(std::env::current_exe().ok().as_deref());
             // A release list given by `SOLIDCRAFT_VERSIONS_FEED` (a file), for screenshots.
+            // A Windows switch that had to put this version back says so (install::msi_downgrade).
+            if let Some(notice) = versions::take_switch_result(&std::env::temp_dir().join("solidcraft-update")) {
+                app.updater.versions.notice = Some(notice);
+                app.updater.versions.open = true;
+                // The switch didn't happen: nothing is pinned or skipped for it.
+                app.preferences.update.pinned.clear();
+                app.preferences.update.skipped.clear();
+            }
             if let Some(list) = std::env::var_os("SOLIDCRAFT_VERSIONS_FEED").and_then(|path| versions::read_feed(Path::new(&path))) {
                 app.updater.versions.feed = Some(list);
             }

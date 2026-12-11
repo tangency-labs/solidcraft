@@ -1776,12 +1776,14 @@ fn every_other_build_keeps_the_updater() {
 fn listed(tag: &str, prerelease: bool, notes: &str) -> Value {
     let base = format!("https://github.com/tangency-labs/solidcraft/releases/download/{tag}/");
     let image = asset_name(&InstallKind::AppImage("/x.AppImage".into()), std::env::consts::ARCH, tag).unwrap_or_default();
+    let msi = asset_name(&InstallKind::WindowsMsi, std::env::consts::ARCH, tag).unwrap_or_default();
     json!({
         "tag_name": tag, "name": format!("SolidCraft {tag}"), "body": notes, "prerelease": prerelease, "draft": false,
         "published_at": "2026-12-08T22:41:01Z",
         "html_url": format!("https://github.com/tangency-labs/solidcraft/releases/tag/{tag}"),
         "assets": [
             {"name": image, "size": 7, "browser_download_url": format!("{base}{image}")},
+            {"name": msi, "size": 7, "browser_download_url": format!("{base}{msi}")},
             {"name": install::SUMS, "size": 1, "browser_download_url": format!("{base}{}", install::SUMS)},
         ],
     })
@@ -1809,7 +1811,7 @@ fn the_release_list_keeps_prereleases_marked_and_drops_drafts_and_foreign_assets
     let releases = Release::parse_list(list.to_string().as_bytes()).unwrap();
     assert_eq!(releases.iter().map(|r| r.tag.as_str()).collect::<Vec<_>>(), ["v2.0.0-rc.1", "v0.9.0"], "drafts and non-versions are left out");
     assert!(releases[0].prerelease && !releases[1].prerelease);
-    assert_eq!(releases[1].assets.len(), 1, "an asset off the repository's release URLs is dropped, as for releases/latest");
+    assert_eq!(releases[1].assets.len(), 2, "an asset off the repository's release URLs is dropped, as for releases/latest");
     assert_eq!(releases[0].date(), "2026-12-08");
     assert!(Release::parse_list(b"{}").is_err(), "not a list");
     // releases/latest still refuses a pre-release.
@@ -1921,7 +1923,7 @@ fn each_installation_gets_its_own_way_to_switch() {
     assert_eq!(command(&InstallKind::Snap { store: false }, &older), ["sudo snap install --dangerous ./solidcraft-linux-x86_64.snap"]);
     assert_eq!(
         command(&InstallKind::Flatpak(APP_ID.into()), &older),
-        [format!("flatpak install --reinstall ./solidcraft-linux-x86_64.flatpak"), format!("flatpak mask {APP_ID}")]
+        ["flatpak install --reinstall ./solidcraft-linux-x86_64.flatpak".to_string(), format!("flatpak mask {APP_ID}")]
     );
     let mut newest = older.clone();
     newest.tag = "v0.60.2".into();
@@ -1947,21 +1949,119 @@ fn each_installation_gets_its_own_way_to_switch() {
 }
 
 #[test]
-fn msi_downgrades_remove_the_installed_product_then_install_into_its_folder() {
-    let (program, args) = install::msi_downgrade(
-        Path::new(r"C:\Temp\solidcraft-update\solidcraft-windows-x64.msi"),
-        true,
-        Path::new(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\"),
-        Path::new(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe"),
-    );
+fn msi_downgrades_keep_a_way_back_and_use_it_when_the_older_version_fails() {
+    let folder = Path::new(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\");
+    let exe = Path::new(r"C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe");
+    let (program, args) = install::msi_downgrade(&install::MsiSwitch {
+        target: Path::new(r"C:\Temp\solidcraft-update\v0.59.0\solidcraft-windows-x64.msi"),
+        wayback: Path::new(r"C:\Temp\solidcraft-update\wayback-v0.60.2\solidcraft-windows-x64.msi"),
+        target_version: "0.59.0",
+        current_version: "0.60.2",
+        per_user: true,
+        folder,
+        exe,
+        result: Path::new(r"C:\Temp\solidcraft-update\switch-result.txt"),
+    });
     assert_eq!(program, PathBuf::from("powershell"));
     let script = args.last().unwrap();
     assert!(script.contains(&format!("RelatedProducts('{}')", install::MSI_UPGRADE_CODE)));
-    let (remove, add) = (script.find("'/x'").unwrap(), script.find("'/i'").unwrap());
-    assert!(remove < add, "removed first, then installed");
+    let at = |needle: &str| script.find(needle).unwrap_or_else(|| panic!("{needle} missing from {script}"));
+    // Remove, install the older one, and only on failure (or a missing program) the way back.
+    let (remove, target, back) =
+        (at("'/x'"), at(r#"v0.59.0\solidcraft-windows-x64.msi"#), at(r#"$restore = Msi @('/i','"C:\Temp\solidcraft-update\wayback-v0.60.2"#));
+    assert!(remove < target && target < back, "{script}");
+    assert!(script.contains("if ($state -eq 'install_failed' -or -not (Test-Path -LiteralPath"));
+    assert!(script.contains("$ok -notcontains $code"), "a failed install is told by its exit code");
+    // The way back is deleted only after a switch that worked; otherwise the result is written.
+    assert!(
+        script.contains(
+            r"if ($state -eq 'switched') { Remove-Item -LiteralPath 'C:\Temp\solidcraft-update\wayback-v0.60.2\solidcraft-windows-x64.msi'"
+        )
+    );
+    assert!(script.contains(r"Set-Content -LiteralPath 'C:\Temp\solidcraft-update\switch-result.txt'"));
     assert!(script.contains(r#"'INSTALLFOLDER="C:\Users\a b\AppData\Local\Programs\SolidCraft"'"#), "the same folder, quoted: {script}");
-    assert!(script.contains("'ALLUSERS=2','MSIINSTALLPERUSER=1'") && script.contains("REBOOT=ReallySuppress"));
+    assert_eq!(script.matches("'ALLUSERS=2','MSIINSTALLPERUSER=1'").count(), 2, "both installs in the user's own context");
     assert!(script.ends_with(r"Start-Process -FilePath 'C:\Users\a b\AppData\Local\Programs\SolidCraft\solidcraft.exe'"));
+}
+
+#[test]
+fn a_switch_that_was_put_back_says_so_at_the_next_start() {
+    assert_eq!(install::read_switch_result("garbage"), None);
+    let dir = scratch();
+    let file = dir.0.join(install::SWITCH_RESULT);
+    std::fs::write(&file, "target=0.59.0\r\ncurrent=0.60.2\r\nstate=install_failed\r\ncode=1603\r\nrestore=0\r\n").unwrap();
+    let notice = versions::take_switch_result(&dir.0).unwrap();
+    assert!(notice.contains("0.59.0") && notice.contains("1603") && notice.contains("0.60.2 was put back"), "{notice}");
+    assert!(!file.exists(), "read once");
+    assert_eq!(versions::take_switch_result(&dir.0), None);
+    std::fs::write(&file, "target=0.59.0\ncurrent=0.60.2\nstate=install_failed\ncode=1603\nrestore=1603\n").unwrap();
+    assert!(versions::take_switch_result(&dir.0).unwrap().contains("could not be put back"));
+    std::fs::write(&file, "target=0.59.0\ncurrent=0.60.2\nstate=uninstall_failed\ncode=1602\nrestore=\n").unwrap();
+    assert!(versions::take_switch_result(&dir.0).unwrap().contains("Nothing was changed"));
+}
+
+/// Versions on a Windows installer install whose host serves every package as `payload`.
+fn msi_versions_window() -> (crate::scenario::Harness, Scratch, Arc<std::sync::Mutex<Vec<String>>>) {
+    let dir = scratch();
+    let mut h = crate::scenario::Harness::new();
+    h.app.preferences.check_updates = false;
+    h.app.updater.kind = Some(InstallKind::WindowsMsi);
+    h.app.updater.managed = Some(None);
+    h.app.updater.versions.feed = Some(release_list());
+    let msi = asset_name(&InstallKind::WindowsMsi, std::env::consts::ARCH, "").unwrap();
+    let sums = format!("{}  {msi}\n", install_hex(b"msi"));
+    h.app.services.http_get = Some(Arc::new(move |_| Ok(sums.clone().into_bytes())));
+    let fetched = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = fetched.clone();
+    h.app.services.http_download = Some(Arc::new(move |url, to, _| {
+        seen.lock().unwrap().push(url.to_string());
+        std::fs::write(to, b"msi").map_err(|e| FetchError::Failed(e.to_string()))
+    }));
+    (h, dir, fetched)
+}
+
+fn wait_for_switch(h: &mut crate::scenario::Harness) -> Result<install::Outcome, String> {
+    for _ in 0..500 {
+        versions::poll(&mut h.app);
+        if let Some((_, result)) = h.app.updater.versions.installed.clone() {
+            return result;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    panic!("the switch didn't finish");
+}
+
+#[test]
+fn going_back_on_windows_downloads_and_verifies_this_versions_installer_first() {
+    let (mut h, _dir, fetched) = msi_versions_window();
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    let plan = h.call("app.switch_version", json!({"version": "0.59.0"}))["result"].clone();
+    assert_eq!(plan["how"]["removes_first"], true);
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    let Ok(install::Outcome::Installer(program, args)) = wait_for_switch(&mut h) else { panic!("no installer") };
+    assert_eq!(program, PathBuf::from("powershell"));
+    let urls = fetched.lock().unwrap().clone();
+    assert_eq!(urls.len(), 2, "the older package and this version's: {urls:?}");
+    assert!(urls[0].contains("/v0.59.0/") && urls[1].contains(&format!("/v{}/", current_version())));
+    let script = args.last().unwrap();
+    assert!(script.contains("v0.59.0") && script.contains(&format!("wayback-v{}", current_version())), "{script}");
+}
+
+#[test]
+fn going_back_on_windows_changes_nothing_without_a_way_back() {
+    let (mut h, _dir, fetched) = msi_versions_window();
+    // This version is not among the releases (a nightly, a release deleted since).
+    h.app.updater.versions.feed = Some(release_list().into_iter().filter(|r| !super::same_version(r.version(), current_version())).collect());
+    h.call("ui.help", json!({"item": "versions"}));
+    h.frames(2);
+    h.call("app.switch_version", json!({"version": "0.59.0"}));
+    let ctx = h.ctx.clone();
+    versions::switch(&mut h.app, &ctx);
+    assert!(wait_for_switch(&mut h).unwrap_err().contains("way back"));
+    assert!(fetched.lock().unwrap().is_empty(), "nothing downloaded, nothing changed");
+    assert!(h.app.preferences.update.pinned.is_empty());
 }
 
 #[test]
