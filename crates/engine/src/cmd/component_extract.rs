@@ -2507,8 +2507,8 @@ mod tests {
         let r = run(&mut s, "component.break_link", json!({"component": comp}));
         assert_eq!(r["history"], json!(true), "{r}");
         assert_eq!(shapes(&s), linked);
-        let d = s.doc.parameters.iter().find(|p| p.name == "diameter").unwrap();
-        assert_eq!(d.expression, "50 mm");
+        let d = s.doc.params.iter().find(|p| p.name == "diameter").unwrap();
+        assert_eq!(d.expr, "50 mm");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
