@@ -1,0 +1,1 @@
+blend: setback fit uses tighter certified lengths on rational quadratic edges (tangency-labs/solidcore#3684)

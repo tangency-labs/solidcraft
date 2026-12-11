@@ -673,7 +673,15 @@ pub fn map_point_expr(m: &Mat, p: &mut crate::PointExpr) {
 /// dropped only when it is that small next to the numbers it came from: an axis whose only
 /// number is 1e-20 keeps it (#18822).
 fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
-    let num = |e: &crate::Expr| e.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    // A stored coordinate that is one number (`4`, `=4`, `2,5`, `2 1/2`) is millimetres however
+    // it is written. Left inside a larger expression it would take the design's unit.
+    let num = |e: &crate::Expr| {
+        let written = || {
+            let none = |n: &str| Err(crate::DocError::Expr(format!("unknown parameter `{n}`")));
+            crate::expr::is_bare_number(e).then(|| crate::expr::eval_with(e, &none).ok()).flatten().map(|v| v.v)
+        };
+        e.trim().parse::<f64>().ok().or_else(written).filter(|v| v.is_finite())
+    };
     if let [Some(x), Some(y), Some(z)] = [num(&p[0]), num(&p[1]), num(&p[2])] {
         *p = crate::point_expr(apply_point(m, Vec3::new(x, y, z)));
         return;

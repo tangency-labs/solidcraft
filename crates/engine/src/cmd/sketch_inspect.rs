@@ -132,7 +132,8 @@ fn pick_teeth(s: &Session, pick: &CombPick, density: usize) -> Result<Vec<(Strin
     let cmd = "inspect.curvature_comb";
     match pick {
         CombPick::Curve { sketch, curve } => {
-            let st = s.model.state();
+            // The sketch as it is shown: a placed component's where its occurrence puts it.
+            let st = s.world_state()?;
             let ss = st.sketch(*sketch).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| bad(cmd, format!("unknown curve `{curve}`")))?;
             let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
@@ -344,15 +345,14 @@ fn face_min_radius(m: &solidcraft_geom::Mesh, first: u32, count: u32) -> Vec<Opt
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
-    let st = s.model.state();
-    // Edges and faces are picked, and every face listed, on the bodies as they are shown: a placed
-    // component's where its occurrence puts it, each placement once.
+    // Curves, edges and faces are read, and every face listed, as they are shown: a placed
+    // component's where its occurrence puts it, each body placement once.
     let world = s.world_state()?;
     let mut items: Vec<(String, Option<(f64, Vec3)>)> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
     if !curves.is_empty() {
         let id = super::sketch_store::target(s, p, cmd)?;
-        let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+        let ss = world.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
         for c in curves.iter().take(1000) {
             let ci = ss.sketch.curve_index(c).ok_or_else(|| bad(cmd, format!("unknown curve `{c}`")))?;
             let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
@@ -483,6 +483,7 @@ impl Session {
 fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.center_of_mass";
     let names = string_list(cmd, p, "bodies")?;
+    let definitions = s.model.state();
     // The world state, as Measure reads: placed occurrences where they are, each placement once.
     let st = s.world_state()?;
     let mut out = Vec::new();
@@ -498,10 +499,14 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
-        let measured = if b.has_cached_measure() {
-            b.measure().map(|m| (m.volume, m.centroid))
+        // A perforated sheet's holes are not in its B-rep: as Measure, take them off what it measures.
+        let perforated = definitions.surface_sheets.iter().any(|sheet| sheet.body == b.definition_name() && !sheet.perforations.is_empty());
+        let measured = if perforated {
+            super::inspect::measure_body(b, Some(&definitions)).map(|m| (m.volume, m.centroid))
+        } else if b.has_cached_measure() {
+            b.measure().map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         } else {
-            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid))
+            solidcraft_kernel::measure_mass(&b.body).map(|m| (m.volume, m.centroid)).map_err(EngineError::from)
         };
         let (volume, centroid) = match measured {
             Ok((v, c)) if v.is_finite() && c.is_finite() => (v, c),
@@ -723,6 +728,27 @@ mod tests {
             assert!(!at.is_empty() && at.iter().all(|x| (95.0..=105.0).contains(x)), "found on the moved cylinder: {r}");
             assert!((r["min_radius"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{r}");
         }
+    }
+
+    /// A placed component's sketch curves are combed and measured where the sketch is shown, as
+    /// its edges and faces are.
+    #[test]
+    fn a_moved_components_sketch_curves_are_inspected_where_they_are_shown() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let c = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap()["curves"][0].clone();
+        let sketch = s.active_sketch.unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "Part:1", "translate": [100, 0, 0], "move_grounded": true})).unwrap();
+        let comb = s.execute("inspect.curvature_comb", &json!({"sketch": sketch, "curves": [c], "density": 8})).unwrap();
+        for (foot, k) in &tooth_curvatures(&comb, 0) {
+            assert!(((foot[0] - 100.0).det_hypot(foot[1]) - 5.0).abs() < 1e-9, "on the moved circle: {foot:?}");
+            assert!((k - 0.2).abs() < 1e-9, "{k}");
+        }
+        let r = s.execute("inspect.minimum_radius", &json!({"sketch": sketch, "curves": [c]})).unwrap();
+        assert!((95.0 - 1e-6..=105.0 + 1e-6).contains(&r["at"][0].as_f64().unwrap()), "{r}");
     }
 
     /// A face comb follows the surface: on a cylinder's side the iso curves round it read 1/R at

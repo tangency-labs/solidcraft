@@ -1886,6 +1886,21 @@ fn document_units(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A sum or a parameter with no unit typed straight into a feature (`10/2`, `w+1`) keeps the
+    // old unit too.
+    let values = s.doc.param_values().0;
+    let rewritten: Vec<(u64, solidcraft_doc::FeatureKind)> = s
+        .doc
+        .features
+        .iter()
+        .filter_map(|f| {
+            let mut kind = f.kind.clone();
+            super::clipboard_foreign::keep_length_units(&mut kind, &old, &values).then_some((f.id, kind))
+        })
+        .collect();
+    for (id, kind) in rewritten {
+        s.doc_mut().feature_mut(id).ok_or_else(|| bad(cmd, "missing feature"))?.kind = kind;
+    }
     s.doc_mut().preserve_configuration_units(&old, &kept);
     if let Some(row) = matched_configuration {
         s.doc_mut().apply_configuration(row.as_str())?;
@@ -5109,6 +5124,56 @@ mod tests {
         assert!(s.doc.param("n").is_some_and(|p| p.expr == "3"), "the count stays bare");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.doc.units, "mm");
+    }
+
+    /// A sum or a parameter with no unit typed straight into a feature is a length in the
+    /// design's units: sizes, positions and a sketch text's height stay when the units change.
+    #[test]
+    fn a_sum_typed_without_a_unit_keeps_its_size_when_the_design_units_change() {
+        for (from, to) in [("mm", "in"), ("in", "mm")] {
+            let mut s = Session::default();
+            run(&mut s, "document.units", json!({"units": from}));
+            run(&mut s, "parameters.add", json!({"name": "w", "expression": "5", "unit": ""}));
+            run(&mut s, "solid.box", json!({"length": "10/2", "width": "w+1", "height": "=2*3", "corner": ["w", 0, 0]}));
+            // A sketch text's height and a point's place; typed in a millimetre design, where
+            // the command and a later rebuild read them alike.
+            if from == "mm" {
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.text", json!({"text": "A", "at": [0, 0], "height": "w"}));
+                run(&mut s, "sketch.point", json!({"point": ["w", "w"]}));
+                run(&mut s, "sketch.finish", json!({}));
+            }
+            let shape = |s: &mut Session| {
+                let bbox = run(s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+                let top = s
+                    .doc
+                    .features
+                    .iter()
+                    .filter_map(|f| match &f.kind {
+                        solidcraft_doc::FeatureKind::Sketch { sketch, .. } => Some(sketch.points.iter().map(|p| p.pos.y).fold(0.0, f64::max)),
+                        _ => None,
+                    })
+                    .sum::<f64>();
+                format!("{bbox} {top:.6}")
+            };
+            let before = shape(&mut s);
+            run(&mut s, "document.units", json!({"units": to}));
+            assert_eq!(shape(&mut s), before, "{from} to {to}");
+        }
+    }
+
+    /// A direction's components have no unit: one typed as a sum or a parameter is not given
+    /// the design's old one.
+    #[test]
+    fn a_direction_typed_as_a_sum_stays_unitless_when_the_design_units_change() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "n", "expression": "1", "unit": ""}));
+        run(&mut s, "solid.cylinder", json!({"diameter": "4 mm", "height": "5 mm", "axis": ["n", 0, "1+0"]}));
+        let before = run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"].clone();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        assert_eq!(run(&mut s, "inspect.measure", json!({}))["bodies"][0]["bbox"], before);
+        let axis = s.doc.features.last().unwrap().kind.placement_exprs();
+        assert!(axis.contains(&"n") && axis.contains(&"1+0"), "{axis:?}");
     }
 
     #[test]

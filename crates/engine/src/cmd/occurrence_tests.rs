@@ -2662,6 +2662,29 @@ fn occurrence_align_keeps_every_pick_and_reports_shared_definitions() {
     assert!(r.get("shared").is_none(), "{r}");
 }
 
+/// A length typed without a unit as a sum or a parameter (`1+1`, `w`) is read in its design's
+/// units. A component pasted into a design with other units keeps its size and its place.
+#[test]
+fn a_component_pasted_from_another_design_keeps_lengths_typed_without_a_unit() {
+    for (from, to, length) in [("in", "mm", "w"), ("in", "mm", "1+1"), ("mm", "in", "w"), ("mm", "in", "=w"), ("in", "cm", "w*2")] {
+        let mut source = Session::default();
+        run(&mut source, "document.units", json!({"units": from}));
+        run(&mut source, "parameters.add", json!({"name": "w", "expression": "2", "unit": ""}));
+        let (part, occurrence) = created(&mut source, "Part");
+        run(&mut source, "component.activate", json!({"component": part}));
+        run(&mut source, "solid.box", json!({"length": length, "width": 1, "height": 1, "corner": ["w", 0, 0], "body_name": "Cube"}));
+        let was = source.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+        let copy = crate::ForeignCopy::of(&source, Vec::new(), vec![vec![occurrence]]).unwrap();
+
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": to}));
+        s.foreign_copy = Some(std::sync::Arc::new(copy));
+        run(&mut s, "component.paste_from_design", json!({}));
+        let is = s.world_state().unwrap().body("Cube").unwrap().mesh().bounds();
+        assert!(was.min.dist(is.min) < 1e-6 && was.max.dist(is.max) < 1e-6, "{from} to {to}, {length}: {was:?} vs {is:?}");
+    }
+}
+
 /// A body copied in another design pastes here as an imported body: at the world coordinates it
 /// had there, into the component asked for (placed elsewhere), named as it was or numbered when
 /// that name is taken, from one Import feature named as any import is, as one step to undo.

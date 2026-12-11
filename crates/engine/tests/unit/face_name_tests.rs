@@ -1144,6 +1144,98 @@ fn model_faces_reuses_exact_areas_until_a_blind_hole_changes_the_body() {
     assert_eq!(faces(&mut s, "Plate"), after);
 }
 
+/// A solid loft along four rails through closed fit-point splines (three sections) had one wall
+/// for each span of a spline when main built it before #25084 (`F8:side:s1#1`, `#2`, …, with an
+/// edge between each two, `F8:side:s1#1|F8:side:s1#2`); it has one wall per spline now. A design
+/// saved before keeps its picks on the wall they lie on: a face split saved on a piece splits the
+/// wall, and a sketch that projected an edge between two pieces keeps the curve it had (the
+/// edge lies inside the wall now) and names the wall. A piece picked off the wall still asks to
+/// be picked again.
+#[test]
+fn picks_saved_on_the_spans_of_a_railed_loft_wall_build_on_the_one_wall() {
+    let mut s = Session::default();
+    let script: Vec<Value> = serde_json::from_str(SPLINE_FUSELAGE).unwrap();
+    for c in &script {
+        run(&mut s, c["command"].as_str().unwrap(), c["params"].clone());
+    }
+    let loft = s.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Loft { .. })).unwrap().id;
+    let wall = format!("F{loft}:side:s1");
+    // Where main's build had the wall's piece `#8`, and the edge between pieces `#1` and `#2`: the
+    // points a design it saved keeps with those names.
+    let piece = Vec3::new(91.1, 20.11, 38.73);
+    let between = Vec3::new(204.21, -34.36, 3.49);
+    // The sketch projects an edge of the wall; the saved design below gives the link the old
+    // edge's name and point.
+    let edges = run(&mut s, "model.edges", json!({"body": "Fuselage"}));
+    let rim = format!("F{loft}:end|{wall}");
+    let rim = edges["edges"].as_array().unwrap().iter().find(|e| e["name"] == rim.as_str()).map(|e| e["mid"].clone()).expect("the wall's end edge");
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Trace"}));
+    run(&mut s, "sketch.project", json!({"refs": [{"edge": rim, "body": "Fuselage"}]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let trace = s.doc.find_feature("Trace").unwrap().id;
+    let curves = s.doc.sketch(trace).unwrap().curves.len();
+    assert!(curves > 0);
+    run(
+        &mut s,
+        "solid.split_face",
+        json!({"faces": [[piece.x, piece.y, piece.z]], "body": "Fuselage", "plane": {"origin": [100, 0, 0], "normal": [1, 0, 0]}, "name": "Split"}),
+    );
+    let split = s.doc.features.iter().position(|f| f.name == "Split").unwrap();
+    assert_eq!(s.doc.features[split].face_names, vec![wall.clone()]);
+    let split_faces = faces(&mut s, "Fuselage").len();
+
+    let mut saved = (*s.doc).clone();
+    saved.features[split].face_names = vec![format!("{wall}#8")];
+    let link = &mut saved.sketch_mut(trace).unwrap().links[0];
+    link.edge_name = Some(format!("{wall}#1|{wall}#2"));
+    link.source = solidcraft_sketch::LinkSource::Edge { body: "Fuselage".into(), at: between };
+    let mut reopened = Session::opened_at(saved.clone(), None, None);
+    let result = reopened.model.result(saved.features[split].id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(faces(&mut reopened, "Fuselage").len(), split_faces);
+    let sketch = reopened.model.result(trace).unwrap();
+    assert!(sketch.error.is_none(), "{:?}", sketch.error);
+    let note = format!("projected edge `{wall}#1|{wall}#2` now lies inside face `{wall}`");
+    assert!(sketch.warning.as_deref().is_some_and(|w| w.contains(&note)), "{:?}", sketch.warning);
+    assert_eq!(reopened.model.state().sketch(trace).unwrap().sketch.curves.len(), curves);
+
+    let mut off = saved;
+    for p in off.features[split].kind.face_points_mut() {
+        *p = Vec3::new(91.1, 20.11, 80.0);
+    }
+    let reopened = Session::opened_at(off.clone(), None, None);
+    let result = reopened.model.result(off.features[split].id).unwrap();
+    assert!(result.error.as_deref().is_some_and(|e| e.contains("reselect")), "{:?}", result.error);
+}
+
+/// The fuselage of [`picks_saved_on_the_spans_of_a_railed_loft_wall_build_on_the_one_wall`]:
+/// periodic fit-point splines at x = 30, 150 and 380 (8, 12 and 16 points, each rail's crossing
+/// a fit point), and fit-point rails along its top, bottom and both sides, lofted as `Fuselage`.
+const SPLINE_FUSELAGE: &str = r#"[
+{"command":"sketch.create","params":{"name":"S0","plane":{"origin":[30,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[22.0,0.0],[15.556349186,14.142135624],[0.0,20.0],[-15.556349186,14.142135624],[-22.0,0.0],[-15.556349186,-14.142135624],[-0.0,-20.0],[15.556349186,-14.142135624]],"periodic":true}},
+{"command":"sketch.finish","params":{}},
+{"command":"sketch.create","params":{"name":"S1","plane":{"origin":[150,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[39.686269666,0.0],[36.189267628,22.039275469],[21.429290483,38.775516419],[0.0,45.0],[-21.429290483,38.775516419],[-36.189267628,22.039275469],[-39.686269666,0.0],[-32.851079233,-17.821187376],[-18.535810003,-30.446068153],[-0.0,-35.0],[18.535810003,-30.446068153],[32.851079233,-17.821187376]],"periodic":true}},
+{"command":"sketch.finish","params":{}},
+{"command":"sketch.create","params":{"name":"S2","plane":{"origin":[380,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[8.660254038,0.0],[10.0,5.0],[8.660254038,10.0],[5.0,13.660254038],[0.0,15.0],[-5.0,13.660254038],[-8.660254038,10.0],[-10.0,5.0],[-8.660254038,-0.0],[-7.071067812,-2.071067812],[-5.0,-3.660254038],[-2.588190451,-4.659258263],[-0.0,-5.0],[2.588190451,-4.659258263],[5.0,-3.660254038],[7.071067812,-2.071067812]],"periodic":true}},
+{"command":"sketch.finish","params":{}},
+{"command":"sketch.create","params":{"name":"RT","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[30,20],[80,42],[150,45],[260,35],[380,15]],"ids":["r"]}},
+{"command":"sketch.finish","params":{}},
+{"command":"sketch.create","params":{"name":"RB","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[30,-20],[90,-38],[150,-35],[270,-15],[380,-5]],"ids":["r"]}},
+{"command":"sketch.finish","params":{}},
+{"command":"sketch.create","params":{"name":"RS","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[30,22.0],[90,40],[150,39.68626966596886],[260,26],[380,8.660254037844386]],"ids":["r"]}},
+{"command":"sketch.finish","params":{}},
+{"command":"sketch.create","params":{"name":"RS2","plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,1,0]}}},
+{"command":"sketch.spline.fit_point","params":{"points":[[30,-22.0],[90,-40],[150,-39.68626966596886],[260,-26],[380,-8.660254037844386]],"ids":["r"]}},
+{"command":"sketch.finish","params":{}},
+{"command":"solid.loft","params":{"sections":[{"sketch":"S0"},{"sketch":"S1"},{"sketch":"S2"}],"body_name":"Fuselage","rails":[{"sketch":"RT","curves":["s1"]},{"sketch":"RB","curves":["s1"]},{"sketch":"RS","curves":["s1"]},{"sketch":"RS2","curves":["s1"]}]}}
+]"#;
+
 /// A design whose only feature imports one triangle as the one mesh body `Mesh`.
 fn mesh_session() -> Session {
     let mut doc = solidcraft_doc::Document::default();

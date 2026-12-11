@@ -14,7 +14,9 @@ mod smlib {
 
     use crate::body::Body;
     use crate::history::History;
-    use crate::native::{body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_shared_operand_ordered};
+    use crate::native::{
+        body_from_smlib_ordered, smlib_operand_ordered, smlib_operand_to_consume, smlib_screw_cut_operand, smlib_shared_operand_ordered,
+    };
     use crate::ops::BoolOp;
     use crate::validation::Step;
     use crate::{KernelError, Result, record};
@@ -37,11 +39,18 @@ mod smlib {
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         a.require_brep("a boolean")?;
         b.require_brep("a boolean")?;
+        let shaft = if op == BoolOp::Cut
+            && b.kernel_record().faces.iter().any(|face| matches!(face.surface, solidcore_record::brep::Surface::Sweep { .. }))
+        {
+            smlib_screw_cut_operand(a)?
+        } else {
+            None
+        };
         // Solids an operand keeps apart where they touch along an edge go in sharing it (#14419);
         // where that fails, the operands go in as the record keeps them, as before.
         let (shared_a, shared_b) = (smlib_shared_operand_ordered(a)?.map(made), smlib_shared_operand_ordered(b)?.map(made));
         if shared_a.is_some() || shared_b.is_some() {
-            let sa = match shared_a {
+            let sa = match shared_a.or_else(|| shaft.clone()) {
                 Some(s) => s,
                 None => smlib_operand_ordered(a)?,
             };
@@ -54,7 +63,11 @@ mod smlib {
                 Err(e) => log::debug!(target: "smlib", "boolean with touching solids shared: {e}"),
             }
         }
-        combine(a, b, smlib_operand_to_consume(a)?, smlib_operand_to_consume(b)?, op)
+        let sa = match shaft {
+            Some(sa) => sa,
+            None => smlib_operand_to_consume(a)?,
+        };
+        combine(a, b, sa, smlib_operand_to_consume(b)?, op)
     }
 
     /// [`boolean`] of `a` and `b` as SMLib's `sa` and `sb`, each with its numbering.

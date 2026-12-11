@@ -23,6 +23,7 @@ pub mod p6;
 pub mod p7;
 pub mod p8;
 pub mod p9;
+pub(crate) mod trim_row_gap;
 
 pub use p1::StepSurface;
 pub use p2::{Surface, SurfaceIntersection, SurfaceKind, TrimCacheSlot, TsectCurveType};

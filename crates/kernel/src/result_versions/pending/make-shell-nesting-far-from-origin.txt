@@ -1,0 +1,1 @@
+make: nesting closed shells as cavities far from the origin keeps the cavity inside its enclosing solid (#30822)

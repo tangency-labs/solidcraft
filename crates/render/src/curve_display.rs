@@ -8,6 +8,8 @@ use solidcraft_viewport::Mat4;
 const MAX_VERTICES: usize = 4096;
 const MAX_DEPTH: u8 = 24;
 const PIXEL_ERROR: f64 = 0.5;
+/// The coarsest bound [`sample_segment_unclipped_within`] accepts.
+const MAX_PIXEL_ERROR: f64 = 64.0;
 /// The vertices a new part has room for before it grows.
 const PART_CAPACITY: usize = 8;
 
@@ -182,16 +184,30 @@ pub fn dash_phase(segment: &Seg2, plane: &Plane, piece: &[Vec3]) -> f64 {
 /// bound. Clipped gaps remain separate parts. Budget-limited paths may omit unresolved
 /// portions; callers must not treat their quality as an accuracy certificate.
 pub fn sample_segment(segment: &Seg2, plane: &Plane, view: &PixelCurveView, budget: &mut SamplingBudget) -> SampledPath {
-    sample(segment, plane, view, budget, true)
+    sample(segment, plane, view, budget, true, PIXEL_ERROR)
 }
 
 /// Retains offscreen XY boundaries for display-only fill triangulation. Eye/near/far
 /// clipping and budgets still apply; only a complete closed path can form a fill.
 pub fn sample_segment_unclipped(segment: &Seg2, plane: &Plane, view: &PixelCurveView, budget: &mut SamplingBudget) -> SampledPath {
-    sample(segment, plane, view, budget, false)
+    sample(segment, plane, view, budget, false, PIXEL_ERROR)
 }
 
-fn sample(segment: &Seg2, plane: &Plane, view: &PixelCurveView, budget: &mut SamplingBudget, clip_xy: bool) -> SampledPath {
+/// [`sample_segment_unclipped`] to a coarser bound of `pixel_error` physical pixels, held
+/// between the usual 0.5 and 64 (a value that is not finite means 0.5): a fill too large for
+/// its budget at the usual bound is sampled again at a coarser one rather than dropped.
+pub fn sample_segment_unclipped_within(
+    segment: &Seg2,
+    plane: &Plane,
+    view: &PixelCurveView,
+    budget: &mut SamplingBudget,
+    pixel_error: f64,
+) -> SampledPath {
+    let pixel_error = if pixel_error.is_finite() { pixel_error.clamp(PIXEL_ERROR, MAX_PIXEL_ERROR) } else { PIXEL_ERROR };
+    sample(segment, plane, view, budget, false, pixel_error)
+}
+
+fn sample(segment: &Seg2, plane: &Plane, view: &PixelCurveView, budget: &mut SamplingBudget, clip_xy: bool, pixel_error: f64) -> SampledPath {
     let mut out = SampledPath { parts: Vec::new(), quality: SamplingQuality::Complete, vertex_count: 0 };
     if !view.width_px.is_finite()
         || !view.height_px.is_finite()
@@ -275,7 +291,7 @@ fn sample(segment: &Seg2, plane: &Plane, view: &PixelCurveView, budget: &mut Sam
                 // The allowance below is never negative (nor NaN), so a point already more than
                 // the bound off the chord fails the test whatever it is: most nodes the sampler
                 // visits are split, and this skips their roundoff estimate.
-                if off_chord.iter().any(|d| *d > PIXEL_ERROR) {
+                if off_chord.iter().any(|d| *d > pixel_error) {
                     return false;
                 }
                 let magnitude = on_screen.iter().map(|s| s.len()).fold(1.0, f64::max);
@@ -301,13 +317,13 @@ fn sample(segment: &Seg2, plane: &Plane, view: &PixelCurveView, budget: &mut Sam
                 // costly `hypot`s are only needed for nodes near the bound.
                 if roundoff.iter().all(|(x, y)| x.is_finite() && y.is_finite()) {
                     let upper = roundoff.iter().map(|(x, y)| (x.abs() + y.abs()) * 2.0).fold(0.0, f64::max) + margin;
-                    if upper.is_finite() && upper < PIXEL_ERROR && off_chord.iter().all(|d| d + upper <= PIXEL_ERROR) {
+                    if upper.is_finite() && upper < pixel_error && off_chord.iter().all(|d| d + upper <= pixel_error) {
                         return true;
                     }
                 }
                 let projection_error = roundoff.iter().map(|(x, y)| x.hypot(*y)).fold(0.0, f64::max);
                 let allowance = projection_error + margin;
-                allowance < PIXEL_ERROR && off_chord.iter().all(|d| d + allowance <= PIXEL_ERROR)
+                allowance < pixel_error && off_chord.iter().all(|d| d + allowance <= pixel_error)
             });
         if !flat || !depth_safe {
             if depth == MAX_DEPTH || out.vertex_count >= MAX_VERTICES {

@@ -1563,16 +1563,18 @@ fn rounded_square_path() -> Vec<Curve> {
     ]
 }
 
-/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path.
+/// A 41.5 x 41.5 x 35 box cut by the foot profile swept round its rounded square path by the
+/// curve sweep (`sweep_placed` takes the exact sweep piece by piece round a closed path of lines
+/// and arcs; this is the curve sweep's joining of the profile's lines).
 fn box_cut_by_the_foot(split: bool) -> Body {
-    let (tool, _, route) = sweep_placed(
+    let (tool, _) = curve_sweep(
         &foot_profile(split),
         &rounded_square_path(),
         SweepFrame::Follow,
         true,
+        Contract::Proved,
     )
     .unwrap();
-    assert_eq!(route, SweepRoute::Curve(SweepFrame::Follow));
     let bin = make_box([0.0; 3], [41.5, 41.5, 35.0]).unwrap();
     solidcore_ops::boolean::boolean(bin, tool, solidcore_ops::boolean::BooleanOp::Subtract)
         .unwrap()

@@ -966,6 +966,7 @@ pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
 
@@ -989,6 +990,8 @@ impl ApiBackend {
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let live_note = Arc::new(std::sync::Mutex::new(None));
+        let worker_live_note = live_note.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let conversation = crate::worker::spawn("agent conversation", move || {
             let mut w = Worker {
@@ -999,6 +1002,7 @@ impl ApiBackend {
                 tool_names: Vec::new(),
                 history: Vec::new(),
                 note: super::acp::SYSTEM_NOTE.to_string(),
+                live_note: worker_live_note,
                 session_id,
                 gemini_sigs: Default::default(),
                 events: ev_tx,
@@ -1014,7 +1018,7 @@ impl ApiBackend {
         // No thread for the conversation (#26214): the start fails with the system's reason. The
         // refused work is dropped with the MCP server it was given, which ends that server.
         conversation.map_err(|e| e.to_string())?;
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
     }
 }
 
@@ -1052,6 +1056,9 @@ impl ChatBackend for ApiBackend {
         }
     }
     fn set_instructions(&mut self, text: &str) {
+        if let Ok(mut slot) = self.live_note.lock() {
+            *slot = Some(super::acp::system_note(text));
+        }
         if let Some(c) = &self.cmds {
             let _ = c.send(Cmd::SetInstructions(text.to_string()));
         }
@@ -1101,6 +1108,8 @@ struct Worker {
     history: Vec<Value>,
     /// The system note every request carries ([`super::acp::system_note`]).
     note: String,
+    /// Pending system-note edit applied immediately between turns and between tool rounds (#30782).
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     /// OpenCode Go's stable session ID for this chat (one per chat, not per request).
     session_id: String,
     /// Thought signatures of Gemini function-call parts, by kept call id, for the
@@ -1171,7 +1180,12 @@ impl Worker {
                         self.service_tier = tier;
                     }
                 }
-                Cmd::SetInstructions(text) => self.note = super::acp::system_note(&text),
+                Cmd::SetInstructions(text) => {
+                    self.note = super::acp::system_note(&text);
+                    if let Ok(mut slot) = self.live_note.lock() {
+                        *slot = None;
+                    }
+                }
                 Cmd::NewChat => {
                     self.history.clear();
                     // A new conversation gets a fresh Go session ID for routing and caching.
@@ -1292,6 +1306,11 @@ impl Worker {
             if self.cancel.load(Ordering::Relaxed) {
                 self.emit(Event::TurnEnded { reason: "cancelled".into() });
                 return;
+            }
+            if let Ok(mut slot) = self.live_note.lock()
+                && let Some(note) = slot.take()
+            {
+                self.note = note;
             }
             let reply = match self.request() {
                 Ok(_) if self.cancel.load(Ordering::Relaxed) => {
@@ -4656,6 +4675,7 @@ mod tests {
             tool_names: vec!["measure".into()],
             history: vec![json!({"role": "user", "content": "hi"})],
             note: super::super::acp::SYSTEM_NOTE.to_string(),
+            live_note: Default::default(),
             session_id: "test-session".to_string(),
             gemini_sigs: Default::default(),
             events,

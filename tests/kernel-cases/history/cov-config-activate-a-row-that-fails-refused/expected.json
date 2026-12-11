@@ -1,6 +1,6 @@
 {
  "sources": [],
- "what": "config.activate of a row with a block 0 long",
+ "what": "config.activate of a row with a block 0 long, asking for the strict switch (refuse_failures)",
  "source": "invariants",
  "method": "a 0 mm block cannot be built: the activation is refused and the design kept",
  "outcome": "refused",

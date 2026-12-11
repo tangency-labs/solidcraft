@@ -1742,6 +1742,37 @@ fn rectangle_snap_to_an_inactive_line_marks_the_actual_reference_point() {
     }
 }
 
+/// A moving camera keeps the thin-edge mask until it has rested: a body crossing the thin-edge
+/// size mid-orbit would otherwise change the scene key, and the whole model scene would be built
+/// again on every frame of the orbit.
+#[test]
+fn a_moving_camera_keeps_the_thin_edge_mask_until_it_rests() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    app.set_origin_shown(false);
+    app.ui.ground_shadow = false;
+    app.run("solid.box", json!({"length": 55, "width": 25, "height": 1.6, "body_name": "Board", "operation": "new"})).unwrap();
+    app.run("solid.box", json!({"length": 20, "width": 0.1, "height": 0.01, "corner": [15,12,1.6], "body_name": "Ink", "operation": "new"})).unwrap();
+    app.viewport.rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0)));
+    app.cam.target = Vec3::new(25.0, 12.05, 1.61);
+    app.cam.pitch = std::f64::consts::FRAC_PI_2;
+    app.cam.roll = std::f64::consts::FRAC_PI_4;
+    app.cam.distance = 75.0;
+    let world = crate::open_meshing::shown_world(&app);
+    let (far, masked) = super::thin_edges(&app, &world);
+    assert!(masked.contains("Ink"), "far off, the stroke is too thin for edges");
+    // The camera comes close while it moves (as the refinement notes each frame's camera).
+    app.viewport.lod_rest.moved_at = crate::now_ms();
+    app.cam.distance = 7.5;
+    let (moving, masked) = super::thin_edges(&app, &world);
+    assert_eq!(moving, far, "the mask, and with it the scene key, stays while the camera moves");
+    assert!(masked.contains("Ink"));
+    // It has stood still long enough: the mask follows the view.
+    app.viewport.lod_rest.moved_at -= super::REFINE_STILL_MS + 1.0;
+    let (rested, masked) = super::thin_edges(&app, &world);
+    assert_ne!(rested, far, "the rested view has its own mask");
+    assert!(!masked.contains("Ink"), "up close the stroke has its edges");
+}
+
 /// The edge overlay leaves a 1.2-pixel white stroke shaded at board scale.
 /// The same stroke still draws lines up close and in explicit wireframe.
 #[test]

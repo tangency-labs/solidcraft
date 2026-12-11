@@ -166,6 +166,10 @@ fn measure(d: &Dynamic, cap: usize, limits: &Limits, totals: &mut Totals) -> Res
         if totals.maps > limits.map_entries {
             return Err((Limit::MapSize, limits.map_entries as u64));
         }
+        totals.strings = m.keys().fold(totals.strings, |total, key| total.saturating_add(key.len()));
+        if totals.strings > limits.string_bytes {
+            return Err((Limit::StringSize, limits.string_bytes as u64));
+        }
         return m.values().try_for_each(|x| measure(x, cap - 1, limits, totals));
     }
     if let Some(f) = d.read_lock::<FnPtr>() {

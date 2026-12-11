@@ -1630,7 +1630,8 @@ impl SolidError {
     /// up never becomes a different geometric result; or is a Boolean merge refused for a
     /// tolerance past the kernel's own check
     /// ([`crate::error::boolean::BooleanFailure::EdgeMergeOverreaches`]), which no fallback
-    /// may turn into a body the check refuses.
+    /// may turn into a body the check refuses; or is a curve drop that gave up
+    /// ([`SolidError::is_drop_work_limit`]).
     #[must_use]
     pub fn is_unported_or_cancelled(&self) -> bool {
         matches!(
@@ -1641,6 +1642,15 @@ impl SolidError {
                 | Self::FaceTrimsUnavailable { .. }
         ) || self.is_not_certified()
             || self.is_edge_merge_overreach()
+            || self.is_drop_work_limit()
+    }
+
+    /// True for a curve drop that gave up on spans too short for its accuracy test
+    /// ([`OP_DROP_SHORT_SPANS`], #30139): work given up, like a cancellation, so no fallback
+    /// may go on without the curve and build a different result.
+    #[must_use]
+    pub fn is_drop_work_limit(&self) -> bool {
+        matches!(self, Self::NotConverged { operation, .. } if *operation == OP_DROP_SHORT_SPANS)
     }
 
     /// True for a blend certificate that spent its work budget
@@ -1997,6 +2007,12 @@ impl SolidError {
 pub fn upstream_status(error: &SolidError) -> Option<i32> {
     error.upstream_status()
 }
+
+/// The operation of [`SolidError::NotConverged`] when a curve drop's trace stops after more
+/// spans shorter than its accuracy test's floor than would cover the curve at that length
+/// (not upstream, #30139). [`SolidError::is_drop_work_limit`] reads it.
+pub const OP_DROP_SHORT_SPANS: &str =
+    "intersect::surface_drop_lib::Surface::drop_curve_base::short_spans";
 
 #[cfg(test)]
 mod tests {

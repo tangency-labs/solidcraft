@@ -189,6 +189,18 @@ pub struct PreviewResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Ask for the last failed run of the plugin whose run is under way (`plugin.last_failure`).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LastFailureParams {}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct LastFailureResult {
+    /// The calling plugin's last failed run, until a run of it succeeds; null when there is none
+    /// or when no plugin run is under way.
+    pub failure: Option<crate::plugin::run_failures::RunFailure>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
 /// List the installed, enabled plugins' entries as tools for agents (`plugin.tools`).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

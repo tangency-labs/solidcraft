@@ -1,0 +1,178 @@
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+use solidcraft_derive::json;
+
+use crate::Session;
+
+fn folder(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("solidcraft-also-export-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{e}"));
+    dir
+}
+
+fn plate() -> Session {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"})).unwrap_or_else(|e| panic!("{e}"));
+    s
+}
+
+fn save(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// What is in `dir`, by name, sorted: no staging folder or temporary file may be left.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    names
+}
+
+/// Each format asked for is written beside the design with its base name, as File › Export
+/// writes it; none asked for writes nothing but the design.
+#[test]
+fn a_save_also_writes_each_format_asked_for_beside_the_design() {
+    let dir = folder("each");
+    let design = dir.join("part.sc");
+    let design_path = design.to_string_lossy().into_owned();
+    let mut s = plate();
+    let plain = save(&mut s, "file.save_as", json!({"path": design_path}));
+    assert!(plain.get("also_exported").is_none(), "{plain}");
+    assert_eq!(names(&dir), ["part.sc"]);
+    for format in ["stl", "3mf", "step"] {
+        let reply = save(&mut s, "file.save", json!({"also_export": [format]}));
+        let sibling = dir.join(format!("part.{format}"));
+        assert_eq!(reply["also_exported"], json!([{"format": format, "path": sibling.to_string_lossy()}]), "{reply}");
+        // The same bytes File › Export writes for the whole design.
+        let exported = dir.join(format!("exported.{format}"));
+        save(&mut s, "file.export", json!({"path": exported.to_string_lossy()}));
+        let (beside, by_export) = (std::fs::read(&sibling).unwrap_or_default(), std::fs::read(&exported).unwrap_or_default());
+        assert!(!beside.is_empty(), "{format}");
+        // Binary STL's 80-byte header carries the file's name; the triangles are the same.
+        if format == "stl" {
+            assert_eq!(beside.get(80..), by_export.get(80..), "{format}: as file.export writes it");
+        }
+        std::fs::remove_file(&exported).unwrap_or_else(|e| panic!("{e}"));
+    }
+    assert_eq!(names(&dir), ["part.3mf", "part.sc", "part.sc.bak", "part.step", "part.stl"]);
+    // All three at once, in a fixed order, through Save As to a new name.
+    let other = dir.join("other.sc");
+    let reply = save(&mut s, "file.save_as", json!({"path": other.to_string_lossy(), "also_export": ["STEP", "stl", "3mf", "stl"]}));
+    let formats: Vec<&str> = reply["also_exported"].as_array().into_iter().flatten().filter_map(|e| e["format"].as_str()).collect();
+    assert_eq!(formats, ["stl", "3mf", "step"], "{reply}");
+    assert!(reply["also_exported"].as_array().into_iter().flatten().all(|e| e.get("error").is_none()), "{reply}");
+    for format in ["stl", "3mf", "step"] {
+        assert!(dir.join(format!("other.{format}")).is_file(), "{format}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An export that can't be written is listed with why, the others are written, and the save
+/// itself succeeds with the design file written.
+#[test]
+fn an_export_that_fails_does_not_fail_the_save() {
+    let dir = folder("fails");
+    let design = dir.join("part.sc");
+    // A folder where the STL file would go.
+    std::fs::create_dir(dir.join("part.stl")).unwrap_or_else(|e| panic!("{e}"));
+    let mut s = plate();
+    let reply = save(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "also_export": ["stl", "step"]}));
+    assert!(design.is_file());
+    assert!(!s.is_dirty());
+    let listed = reply["also_exported"].as_array().cloned().unwrap_or_default();
+    assert_eq!(listed.len(), 2, "{reply}");
+    assert_eq!(listed[0]["format"], "stl");
+    assert!(listed[0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{reply}");
+    assert_eq!(listed[1]["format"], "step");
+    assert!(listed[1].get("error").is_none(), "{reply}");
+    assert!(dir.join("part.step").is_file());
+    assert!(dir.join("part.stl").is_dir(), "the folder is left as it was");
+    assert_eq!(names(&dir), ["part.sc", "part.step", "part.stl"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A failed export leaves the file already there as it was, and no staging folder behind; a
+/// successful one replaces it whole.
+#[test]
+fn each_export_replaces_the_file_atomically() {
+    let dir = folder("atomic");
+    let design = dir.join("part.sc").to_string_lossy().into_owned();
+    let step = dir.join("part.step");
+    std::fs::write(&step, b"a good STEP file from before").unwrap_or_else(|e| panic!("{e}"));
+    let mut s = plate();
+    save(&mut s, "file.save_as", json!({"path": design}));
+    // A writer `file.export` refuses: the export fails before anything replaces the file.
+    let failed = super::export_beside(&mut s, &design, &["step"], Some("no-such-writer"));
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0].error.is_some(), "{failed:?}");
+    assert_eq!(std::fs::read(&step).unwrap_or_default(), b"a good STEP file from before");
+    assert_eq!(names(&dir), ["part.sc", "part.step"]);
+    let written = super::export_beside(&mut s, &design, &["step"], None);
+    assert_eq!(written[0].error, None);
+    let text = std::fs::read_to_string(&step).unwrap_or_default();
+    assert!(text.starts_with("ISO-10303-21;") && text.trim_end().ends_with("END-ISO-10303-21;"), "{text}");
+    assert_eq!(names(&dir), ["part.sc", "part.step"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A design with no bodies has nothing to export: no files and no errors.
+#[test]
+fn a_design_with_no_bodies_writes_no_exports() {
+    let dir = folder("empty");
+    let design = dir.join("empty.sc");
+    let mut s = Session::default();
+    let reply = save(&mut s, "file.save_as", json!({"path": design.to_string_lossy(), "also_export": ["stl", "3mf", "step"]}));
+    assert_eq!(reply["also_exported"], json!([]), "{reply}");
+    assert_eq!(names(&dir), ["empty.sc"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A format it doesn't write is refused before the design is written.
+#[test]
+fn also_export_takes_only_stl_3mf_and_step() {
+    let dir = folder("refused");
+    let design = dir.join("part.sc");
+    let mut s = plate();
+    for bad in [json!(["obj"]), json!("stl"), json!([3])] {
+        let e = s.execute("file.save_as", &json!({"path": design.to_string_lossy(), "also_export": bad})).unwrap_err().to_string();
+        assert!(e.contains("also_export"), "{e}");
+    }
+    assert_eq!(names(&dir), Vec::<String>::new());
+    assert_eq!(super::sibling_path("/a/b/part.sc", "step"), Path::new("/a/b/part.step").to_string_lossy());
+    assert_eq!(super::sibling_path("/a/b/part.v2.sc", "stl"), Path::new("/a/b/part.v2.stl").to_string_lossy());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The choice is the design's own: saved in it, followed by every save that names none, and
+/// kept through a reopen; a save's own list (empty for none) wins.
+#[test]
+fn a_save_follows_the_designs_own_choice() {
+    let dir = folder("per-design");
+    let design = dir.join("part.sc");
+    let design_path = design.to_string_lossy().into_owned();
+    let mut s = plate();
+    save(&mut s, "document.metadata.set", json!({"key": "also_export", "value": ["step", "stl"]}));
+    let reply = save(&mut s, "file.save_as", json!({"path": design_path}));
+    let formats: Vec<&str> = reply["also_exported"].as_array().into_iter().flatten().filter_map(|e| e["format"].as_str()).collect();
+    assert_eq!(formats, ["stl", "step"], "{reply}");
+    assert_eq!(names(&dir), ["part.sc", "part.step", "part.stl"]);
+    // Reopened, the design still has it.
+    let mut reopened = Session::default();
+    save(&mut reopened, "doc.open", json!({"path": design_path}));
+    assert_eq!(reopened.doc.metadata.also_export(), ["stl", "step"]);
+    std::fs::remove_file(dir.join("part.stl")).unwrap_or_else(|e| panic!("{e}"));
+    let none = save(&mut reopened, "file.save", json!({"also_export": []}));
+    assert!(none.get("also_exported").is_none(), "{none}");
+    assert!(!dir.join("part.stl").exists(), "an empty list writes none");
+    save(&mut reopened, "file.save", json!({}));
+    assert!(dir.join("part.stl").is_file(), "the design's choice again");
+    // Turned off in the design: a save writes only the design.
+    save(&mut reopened, "document.metadata.set", json!({"key": "also_export", "value": []}));
+    let off = save(&mut reopened, "file.save", json!({}));
+    assert!(off.get("also_exported").is_none(), "{off}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

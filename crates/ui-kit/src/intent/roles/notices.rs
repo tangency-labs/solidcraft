@@ -1,0 +1,209 @@
+//! Classic notice placements. The returned-views card has its own window anchor.
+use super::super::text::resolve;
+use crate::{Container, Surface, toast};
+use egui::{Context, Rect, Ui};
+use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::{Act, Action, Described, Emphasis, Intent, IntentSink, Lifetime, Node, NodeId, NodeKind, Phase, Severity};
+use std::time::Duration;
+
+pub fn source(id: &NodeId) -> &str {
+    id.as_str().split('/').nth(1).unwrap_or_default().split(':').next().unwrap_or_default()
+}
+
+fn leaf(id: &NodeId) -> &str {
+    id.as_str().rsplit('/').next().unwrap_or_default()
+}
+
+fn post(sink: &IntentSink, module: &Described, id: &NodeId) {
+    if let Err(error) = sink.post(Intent { node: id.clone(), instance: module.instance.clone(), act: Act::Activate, phase: Phase::Commit }) {
+        log::warn!("Notice input for {id}: {error}");
+    }
+}
+
+fn action(n: &Node) -> Option<&Action> {
+    if let NodeKind::Action(a) = &n.kind { Some(a) } else { None }
+}
+
+pub const STATUS_MS: u64 = 6000;
+pub const STAND_UP_SECONDS: f64 = 10.0;
+pub const OFFER_SECONDS: f64 = 30.0;
+pub const RETURNED_SECONDS: f64 = 8.0;
+
+/// A background gap restarts device offers when the user returns.
+pub fn device_offer_start(previous: Option<f64>, last_seen: f64, now: f64) -> f64 {
+    previous.filter(|_| now - last_seen <= 2.0).unwrap_or(now)
+}
+
+pub fn expired(start: f64, now: f64, seconds: f64) -> bool {
+    let elapsed = now - start;
+    !elapsed.is_finite() || elapsed >= seconds
+}
+
+/// Hovering keeps timed offers visible for their full lifetime.
+pub fn hover_time(ctx: &Context, rect: Rect) -> Option<f64> {
+    ctx.input(|i| i.pointer.hover_pos().filter(|pos| rect.contains(*pos)).map(|_| i.time))
+}
+
+/// The status clock is in milliseconds. One wake, just after expiry, is enough.
+pub fn status_remaining(ctx: &Context, elapsed: f64) -> Option<f32> {
+    let ms = STATUS_MS as f64;
+    if elapsed.is_nan() || elapsed >= ms {
+        return None;
+    }
+    let left = ms - elapsed;
+    let left = if (0.0..=ms).contains(&left) { left } else { ms };
+    ctx.request_repaint_after(Duration::from_secs_f64(left / 1000.0 + 0.01));
+    Some(toast::countdown_left(0.0, elapsed / 1000.0, ms / 1000.0))
+}
+
+pub struct Painted<'a> {
+    pub id: &'a NodeId,
+    pub toast: toast::Shown,
+}
+
+pub fn stack<'a>(
+    ui: &Ui,
+    mut free: Rect,
+    place: toast::Place,
+    module: &'a Described,
+    sink: &IntentSink,
+    only: Option<&str>,
+    remaining: impl Fn(&str) -> Option<f32>,
+) -> (Vec<Painted<'a>>, bool) {
+    let NodeKind::Feed { entries } = &module.root.kind else { return (Vec::new(), false) };
+    let mut shown = Vec::new();
+    let mut activated = false;
+    for name in ["safe_graphics", "stand_up", "usage_stats", "space_mouse_offer", "pen_offer", "wheel_hint", "placement", "status", "computing"] {
+        if only.is_some_and(|one| one != name) {
+            continue;
+        }
+        let Some(node) = entries.iter().find(|node| source(&node.id) == name) else { continue };
+        let NodeKind::Notice { actions, text, severity, lifetime } = &node.kind else { continue };
+        let close = actions.iter().find(|a| leaf(&a.id) == "dismiss" && !matches!(name, "placement" | "computing"));
+        let card = actions.iter().find(|a| leaf(&a.id) == "messages");
+        let card_hint = card.and_then(action).map(|a| resolve(&a.label));
+        let close_handle = close.map(|_| format!("toast:{name}:close"));
+        let buttons: Vec<_> =
+            actions.iter().filter(|n| !matches!(leaf(&n.id), "dismiss" | "messages")).filter_map(|n| Some((n, action(n)?))).collect();
+        let labels: Vec<_> = buttons
+            .iter()
+            .map(|(n, a)| {
+                let kind = if n.hints.emphasis == Some(Emphasis::Accent) {
+                    toast::Action::Primary
+                } else if matches!(name, "space_mouse_offer" | "wheel_hint") && leaf(&n.id) == "never" {
+                    toast::Action::Dismiss
+                } else {
+                    toast::Action::Secondary
+                };
+                (resolve(&a.label), kind)
+            })
+            .collect();
+        let labels: Vec<_> = labels.iter().map(|(s, k)| (s.as_str(), *k)).collect();
+        let tips: Vec<_> = buttons.iter().map(|(_, a)| a.help.as_ref().map(resolve).unwrap_or_default()).collect();
+        let tips: Vec<_> = tips.iter().map(String::as_str).collect();
+        let countdown = match lifetime {
+            Lifetime::Timed { ms } => remaining(name).map(|left| (left, *ms as f64 / 1000.0)),
+            Lifetime::Persistent => None,
+        };
+        let lead = if name == "computing" { toast::Lead::Spinner } else { toast::Lead::Dot(*severity == Severity::Error) };
+        let extras = toast::Extras { close: close_handle.as_deref(), card_hint: card_hint.as_deref(), countdown, tips: &tips };
+        let painted = toast::show(ui, free, place, resolve(text), lead, &labels, extras);
+        match name {
+            "computing" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
+            "stand_up" => ui.ctx().request_repaint_after(Duration::from_millis(500)),
+            "space_mouse_offer" | "pen_offer" | "wheel_hint" if painted.is_some() => ui.ctx().request_repaint_after(Duration::from_millis(500)),
+            _ => {}
+        }
+        let Some(toast) = painted else { continue };
+        let clicked = if toast.closed {
+            close
+        } else if toast.card_clicked {
+            card
+        } else {
+            toast.clicked.and_then(|i| buttons.get(i).map(|b| b.0))
+        };
+        if let Some(target) = clicked {
+            post(sink, module, &target.id);
+            activated = true;
+        }
+        free.max.y = toast.rect.top() - Tokens::get().space_8;
+        shown.push(Painted { id: &node.id, toast });
+    }
+    (shown, activated)
+}
+
+pub fn returned(ctx: &Context, module: &Described, sink: &IntentSink, seconds_left: f64) -> bool {
+    let NodeKind::Feed { entries } = &module.root.kind else { return false };
+    let Some(node) = entries.iter().find(|n| source(&n.id) == "returned") else { return false };
+    let NodeKind::Notice { text, actions, .. } = &node.kind else { return false };
+    let Some(button) = actions.first() else { return false };
+    let Some(undo) = action(button) else { return false };
+    let edge = Container::new(ctx, Surface::ViewportStatus)
+        .area(egui::Id::unique("returned_design_views"))
+        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0));
+    let clicked = edge
+        .show(ctx, |ui| {
+            Container::new(ui.ctx(), Surface::ViewportStatus)
+                .show_frame(ui, Container::menu_frame(), ui.max_rect(), |ui| {
+                    ui.set_width(280.0);
+                    ui.horizontal(|ui| {
+                        ui.label(resolve(text));
+                        crate::button(ui, resolve(&undo.label), crate::Button::Normal).clicked()
+                    })
+                    .inner
+                })
+                .inner
+        })
+        .inner;
+    if clicked {
+        post(sink, module, &button.id);
+    }
+    if seconds_left.is_finite() {
+        ctx.request_repaint_after(Duration::from_secs_f64(seconds_left.clamp(0.0, RETURNED_SECONDS)));
+    }
+    clicked
+}
+
+/// The compact sketch completion link and its hover/focus-paused clock.
+pub fn sketch_finished(
+    ui: &Ui,
+    node: &Node,
+    widget: egui::Id,
+    width: f32,
+    fit: impl FnOnce(egui::Vec2) -> Rect,
+    lifetime: &mut toast::NoticeLifetime,
+) -> Option<(toast::InlineNoticeShown, bool)> {
+    let NodeKind::Notice { text, actions, .. } = &node.kind else { return None };
+    let edit = actions.iter().find(|a| leaf(&a.id) == "edit").and_then(action)?;
+    let (text, label) = (resolve(text), resolve(&edit.label));
+    let free = fit(crate::measure_inline_notice(ui, &text, &label, width));
+    let shown = toast::inline_notice(ui, free, widget, &text, &label)?;
+    let expired = lifetime.advance(ui.input(|input| input.time), shown.held);
+    if expired {
+        ui.ctx().request_repaint();
+    } else if !shown.held {
+        ui.ctx().request_repaint_after(Duration::from_secs_f64(lifetime.remaining().clamp(0.01, STATUS_MS as f64 / 1000.0)));
+    }
+    Some((shown, expired))
+}
+
+pub fn loading_parts(ctx: &Context, view: Rect, node: &Node) {
+    let NodeKind::Notice { text, .. } = &node.kind else { return };
+    let t = Tokens::get();
+    let at = egui::pos2(view.left() + 12.0, view.bottom() - 12.0);
+    Container::new(ctx, Surface::Toast)
+        .area(egui::Id::unique("open_meshing"))
+        .order(egui::Order::Foreground)
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(at)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let frame = Container::popup_frame(ui.style()).fill(t.panel);
+            Container::show_backing(ui, frame, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(egui::RichText::new(resolve(text)).color(t.text));
+                });
+            });
+        });
+}

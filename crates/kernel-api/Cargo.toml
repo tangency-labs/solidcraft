@@ -19,6 +19,9 @@ cad-mesh = { workspace = true }
 # The typed refusals of a datum construction or a dome, with their words: neutral, a kernel's
 # refusal the application error carries (KernelError::Datum, KernelError::Dome).
 cad-refusals = { workspace = true }
+# A failed call's code and the class of its error, as every kernel gives them (RFC 0024 §14.2):
+# plain data with no kernel in it, the one definition solidcore-ops gives too.
+solidcore-failure = { workspace = true }
 # The record's data types only (points, planes, regions, the body record and its history): the body format.
 solidcore-record = { workspace = true }
 serde = { workspace = true }

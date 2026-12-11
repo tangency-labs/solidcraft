@@ -1003,22 +1003,23 @@ fn axis_side(s: &Session, name: &str, occurrence: u64, cmd: &str) -> Result<soli
 /// The occurrence a string side sits on when none is given, in the order every resolver shares:
 /// the named construction feature's component, then its datum key's own placement, the root for
 /// a bare origin name, else where the pick is.
-fn side_occurrence(s: &Session, name: &str, world_pick: Option<Vec3>) -> u64 {
+fn side_occurrence(s: &Session, name: &str, world_pick: Option<Vec3>, cmd: &str) -> Result<u64> {
     let trimmed = name.trim();
     let st = s.model.state();
-    // A name several components share is refused where the side's plane or axis is read.
-    if let Ok(Some(c)) = construct_named(s, &st, trimmed, s.active_component, "") {
+    // A name several components share is refused here: an occurrence settled on for it would
+    // pick the root's own plane or axis.
+    if let Some(c) = construct_named(s, &st, trimmed, s.active_component, cmd)? {
         let comp = s.doc.feature(c.feature).map(|f| f.component).unwrap_or(0);
-        return if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) };
+        return Ok(if comp == 0 { 0 } else { s.doc.occurrence_of(comp).map(|o| o.id).unwrap_or(0) });
     }
     if let Some(datum) = solidcraft_doc::construct::DatumRef::parse_key(trimmed) {
-        return datum.path.last().copied().unwrap_or(0);
+        return Ok(datum.path.last().copied().unwrap_or(0));
     }
     let upper = trimmed.to_ascii_uppercase();
     if matches!(upper.as_str(), "XY" | "XZ" | "YZ" | "X" | "Y" | "Z") {
-        return 0;
+        return Ok(0);
     }
-    world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))
+    Ok(world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0)))
 }
 
 /// Resolve an origin from a name, in the order every resolver shares: a construction plane or
@@ -1071,8 +1072,8 @@ fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => p_val
             .as_str()
-            .map(|name| side_occurrence(s, name, world_pick))
-            .unwrap_or_else(|| world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))),
+            .map(|name| side_occurrence(s, name, world_pick, cmd))
+            .unwrap_or_else(|| Ok(world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))))?,
     };
     let key = p_val.as_str().and_then(|name| solidcraft_doc::construct::DatumRef::parse_key(name.trim())).map(|datum| datum.path);
     let (placement, t) = datum_placement(s, v, occurrence, key, cmd)?;
@@ -1159,8 +1160,8 @@ fn axis_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
         Some(o) => occurrence_id(s, Some(o), cmd)?,
         None => a_val
             .as_str()
-            .map(|name| side_occurrence(s, name, world_pick))
-            .unwrap_or_else(|| world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))),
+            .map(|name| side_occurrence(s, name, world_pick, cmd))
+            .unwrap_or_else(|| Ok(world_pick.map_or(0, |w| occurrence_at(s, w).unwrap_or(0))))?,
     };
     let key = a_val.as_str().and_then(|name| solidcraft_doc::construct::DatumRef::parse_key(name.trim())).map(|datum| datum.path);
     let (placement, t) = datum_placement(s, v, occurrence, key, cmd)?;

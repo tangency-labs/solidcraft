@@ -671,8 +671,8 @@ fn xsect_tol_of<O: ClassObject>(
 /// distance from `vertex` together with the curve's start and end points.
 ///
 /// Decided on an enclosure, never on samples: the curve over `interval` lies in the convex
-/// hull of the points `Curve::hull_points_over` gives (a line's ends, a B-spline's control
-/// points of the knot spans that meet `interval`), and the distance from `vertex` is convex,
+/// hull of the points `Curve::piece_hull_points` gives (a line's ends, the trimmed piece's
+/// control points of a B-spline or conic), and the distance from `vertex` is convex,
 /// so its largest value over those points is its largest value over the curve. Every hull
 /// point must be within `tol` (the tolerance comparison itself, like every capture of an end
 /// by its vertex, is on the computed distance: the ends of a speck between two corners
@@ -685,14 +685,14 @@ fn xsect_tol_of<O: ClassObject>(
 /// # Errors
 ///
 /// Those of the end evaluations.
-fn speck_on_vertex(
+pub(super) fn speck_on_vertex(
     k: &Kernel,
     curve: &Curve,
     interval: Extent1d,
     vertex: Point3,
     tol: f64,
 ) -> Result<Option<(f64, Point3, Point3)>> {
-    let Some(hull) = curve.hull_points_over(&interval) else {
+    let Some(hull) = curve.piece_hull_points(&interval) else {
         return Ok(None);
     };
     let mut max_gap = 0.0_f64;
@@ -1119,14 +1119,45 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             {
                 continue;
             }
-            if self.can_combine_vertex_definitions_within(k, brep, vd, other, factor)? == 0 {
+            let [on1, on2] = on;
+            // Not upstream (#30355): `other` is already imprinted at `(v1, v2)`, so its
+            // original `src_topo` may be the pre-split edge half while `vd` (created by
+            // `edge_definition_split` at `v1`/`v2`) classified onto `v1`/`v2` itself or the
+            // sibling split edge half meeting `other`'s edge at `v1`/`v2`. `are_connected`
+            // does not connect two distinct edges sharing a vertex, and `can_combine`'s
+            // dimension order rejects `(Face, Vertex)` against pre-imprint `(Edge, Edge)`
+            // even though `other`'s imprinted vertex `v1`/`v2` already lies on `vd`'s
+            // topology in both B-reps.
+            let side_related = |a: Option<O>, b: Option<O>, v: O| -> Result<bool> {
+                if are_connected(brep, a, b)? {
+                    return Ok(true);
+                }
+                let both_edges = a.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)
+                    && b.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge);
+                Ok(both_edges
+                    && are_connected(brep, a, Some(v))?
+                    && are_connected(brep, b, Some(v))?)
+            };
+            let split_sibling_match = dist <= pair_tol
+                && (on1 == Some(v1)
+                    || on2 == Some(v2)
+                    || (on1.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)
+                        && o.src_topo(1)
+                            .is_some_and(|x| x.class_kind() == ClassObjectKind::Edge))
+                    || (on2.is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)
+                        && o.src_topo(2)
+                            .is_some_and(|x| x.class_kind() == ClassObjectKind::Edge)))
+                && side_related(on1, o.src_topo(1), v1)?
+                && side_related(on2, o.src_topo(2), v2)?;
+            if !split_sibling_match
+                && self.can_combine_vertex_definitions_within(k, brep, vd, other, factor)? == 0
+            {
                 continue;
             }
             // the edge definitions split at `vd` find their end vertex among the proto
             // vertex's final vertices by its connection to their own topology
             // (`proto_vertex_final_vertex`), so the vertices taken over must lie on the
             // topology `vd` is on; otherwise `vd` is imprinted
-            let [on1, on2] = on;
             if are_connected(brep, on1, Some(v1))? && are_connected(brep, on2, Some(v2))? {
                 nearest = Some((dist, [v1, v2]));
             }
@@ -4465,6 +4496,10 @@ mod tests {
         classify_fails: bool,
         /// `(vertex, face)` index pairs: the faces each vertex handle is used in
         vertex_faces: Vec<(usize, usize)>,
+        /// `(edge, face)` index pairs: the faces each edge handle is used in
+        edge_faces: Vec<(usize, usize)>,
+        /// `(edge, start_vertex, end_vertex)` index triples for edges
+        edge_verts: Vec<(usize, usize, usize)>,
     }
 
     impl ClassGeometry<H> for Geo {
@@ -4516,13 +4551,40 @@ mod tests {
                 .map(|&(_, f)| Some(H(f, ClassObjectKind::Face)))
                 .collect())
         }
-        fn edge_use_faces(&self, _edge: H) -> Result<Vec<Option<H>>> {
-            Ok(Vec::new())
+        fn edge_use_faces(&self, edge: H) -> Result<Vec<Option<H>>> {
+            Ok(self
+                .edge_faces
+                .iter()
+                .filter(|&&(e, _)| edge.1 == ClassObjectKind::Edge && e == edge.0)
+                .map(|&(_, f)| Some(H(f, ClassObjectKind::Face)))
+                .collect())
         }
-        fn edge_start_vertex(&self, _edge: H) -> Result<Option<H>> {
+        fn edge_start_vertex(&self, edge: H) -> Result<Option<H>> {
+            if let Some(&(_, s, _)) = self
+                .edge_verts
+                .iter()
+                .find(|&&(e, _, _)| edge.1 == ClassObjectKind::Edge && e == edge.0)
+            {
+                return Ok(Some(H(s, ClassObjectKind::Vertex)));
+            }
             Err(SolidError::invalid_input("test", "no primary edge use"))
         }
-        fn edge_other_vertex(&self, _edge: H, _vertex: Option<H>) -> Result<Option<H>> {
+        fn edge_other_vertex(&self, edge: H, vertex: Option<H>) -> Result<Option<H>> {
+            if let Some(&(_, s, e)) = self
+                .edge_verts
+                .iter()
+                .find(|&&(id, _, _)| edge.1 == ClassObjectKind::Edge && id == edge.0)
+            {
+                return Ok(match vertex {
+                    Some(v) if v == H(s, ClassObjectKind::Vertex) => {
+                        Some(H(e, ClassObjectKind::Vertex))
+                    }
+                    Some(v) if v == H(e, ClassObjectKind::Vertex) => {
+                        Some(H(s, ClassObjectKind::Vertex))
+                    }
+                    _ => None,
+                });
+            }
             Ok(None)
         }
         fn vertex_point(&self, _vertex: H) -> Result<Point3> {
@@ -7625,6 +7687,102 @@ mod tests {
         for i in 0..=64 {
             let pt = curve.evaluate_point(&k, f64::from(i) / 64.0).unwrap();
             assert!(pt.distance(vertex) <= gap);
+        }
+    }
+
+    /// #30355: a short sub-interval of a long B-spline (whose outer span control points sit
+    /// millimetres away) is still proved a speck via `Curve::piece_hull_points`.
+    #[test]
+    fn a_speck_on_a_short_subinterval_of_a_long_bspline_is_proved() {
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        let k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(3.0, 1.0, 0.0),
+            Point3::new(6.0, -1.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+        ];
+        let curve = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &pts,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        let ivl = Extent1d::from_min_max(0.5 - 5e-7, 0.5 + 5e-7);
+        let mid = curve.evaluate_point(&k, 0.5).unwrap();
+        let tol = 1.5e-5;
+        let (gap, p0, p1) = speck_on_vertex(&k, &curve, ivl, mid, tol)
+            .unwrap()
+            .expect("trimmed sub-curve hull must stay within tol");
+        assert!(gap <= tol, "gap {gap}");
+        assert!(p0.distance(mid) <= tol && p1.distance(mid) <= tol);
+    }
+
+    /// #30355: when an already-imprinted sibling on `(E1, E2_old)` split `E2_old` at `v2`
+    /// into `E2_old` and `E2_new`, a late vertex definition on `(F1, E2_new)` (or `(F1, v2)`)
+    /// within the combine tolerance takes the sibling's `(v1, v2)` instead of imprinting a
+    /// duplicate vertex in `F1`.
+    #[test]
+    fn a_late_definition_on_a_split_edge_half_takes_its_imprinted_siblings_vertices() {
+        let k = Kernel::default();
+        let e1 = H(30, ClassObjectKind::Edge);
+        let e2_old = H(31, ClassObjectKind::Edge);
+        let e2_new = H(32, ClassObjectKind::Edge);
+        let v1 = vertex(0);
+        let v2 = vertex(1);
+        let geo = Geo {
+            vertex_faces: vec![(0, 20), (1, 21)],
+            edge_faces: vec![(30, 20), (31, 21), (32, 21)],
+            edge_verts: vec![(30, 0, 10), (31, 11, 1), (32, 1, 12)],
+            ..Geo::default()
+        };
+        let make_pc = |obj: H| {
+            let mut pc = PointClassification::new(1e-5);
+            let class = match obj.1 {
+                ClassObjectKind::Vertex => PointClassType::Vertex,
+                ClassObjectKind::Edge => PointClassType::Edge,
+                ClassObjectKind::Face => PointClassType::Face,
+                _ => PointClassType::Region,
+            };
+            pc.set_class_object(class, Some(obj));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        for late_b2 in [e2_new, v2] {
+            let mut m = manager();
+            let pv = m.new_proto_vertex(P, 1e-5).unwrap();
+            m.add_proto_vertex(pv);
+            let p1 = make_pc(e1);
+            let p2 = make_pc(e2_old);
+            let mut sib_vd =
+                VertexDefinition::new(&k, &geo, &p1, &p2, P, 1e-5, 1e-6, None).unwrap();
+            sib_vd.set_final_vertex(1, Some(v1));
+            sib_vd.set_final_vertex(2, Some(v2));
+            let sib = m.insert_vertex_definition(sib_vd).unwrap();
+            m.add_vertex_definition(pv, sib).unwrap();
+
+            let q = P + Vec3::new(1e-5, 0.0, 0.0);
+            let q1 = make_pc(F0);
+            let q2 = make_pc(late_b2);
+            let late_vd = VertexDefinition::new(&k, &geo, &q1, &q2, q, 1e-5, 1e-6, None).unwrap();
+            let late = m.insert_vertex_definition(late_vd).unwrap();
+            m.add_vertex_definition(pv, late).unwrap();
+
+            assert!(
+                m.combine_with_imprinted(&k, &geo, late).unwrap(),
+                "late_b2={late_b2:?}"
+            );
+            assert_eq!(finals(&m, late), [Some(v1), Some(v2)]);
         }
     }
 }

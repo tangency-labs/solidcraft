@@ -69,6 +69,7 @@ pub use curve_display::SamplingQuality;
 pub use curve_display::dash_phase;
 pub use curve_display::sample_segment;
 pub use curve_display::sample_segment_unclipped;
+pub use curve_display::sample_segment_unclipped_within;
 pub use gif::GifEncoder;
 pub use gif::GifPalette;
 pub use gif::GifPaletteBuilder;

@@ -3512,12 +3512,13 @@ impl Surface {
                             // each only passing once too short to prove anything: a grazing
                             // sphere's drop moved 4e-9 of its interval a span, hours of spans.
                             // More spans under the floor than the floor's own count in one trace
-                            // cannot cover the interval in reasonable time, so the trace stops
+                            // cannot cover the interval in reasonable time, so the trace stops,
+                            // with an error no fallback may skip (`is_drop_work_limit`)
                             if (end.t - start.t).abs() < s_interval.length() / SHORT_SPAN_DIVISOR {
                                 short_spans += 1;
                                 if short_spans > MAX_SHORT_SPANS {
                                     return Err(SolidError::NotConverged {
-                                        operation: OP,
+                                        operation: crate::error::OP_DROP_SHORT_SPANS,
                                         iterations: u32::try_from(short_spans).unwrap_or(u32::MAX),
                                     });
                                 }

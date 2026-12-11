@@ -1,10 +1,12 @@
 //! Edit View's list of the bodies a drawing view draws (#22107): each component and each body of
 //! the view's source with a tick, and the `hide` and `hide_bodies` lists the ticks make.
 //!
-//! A component every body of which is unticked is left out whole (its path in `hide`); otherwise
-//! each unticked body of it is left out on its own (`hide_bodies`). So ticking one body inside a
-//! component that was left out whole leaves out its siblings one by one, and the sub-components
-//! whose bodies are all unticked whole.
+//! A component every body of which is unticked is left out whole (its path in `hide`) when the
+//! view's `hide` already left it out whole, or when a body under it that was drawn is now unticked.
+//! Otherwise each unticked body of it is left out on its own (`hide_bodies`). So the lists keep
+//! the form the view saved them in, and Apply with no change sends nothing (#30849). Ticking one
+//! body inside a component that was left out whole leaves out its siblings one by one, and the
+//! sub-components whose bodies are all unticked whole.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -17,6 +19,8 @@ pub(super) struct Body {
     pub path: Vec<u64>,
     pub body: String,
     pub drawn: bool,
+    /// Whether the body was drawn when the list was read.
+    read: bool,
 }
 
 /// A row of the list, in the order it is shown: a component, then what it holds, indented by depth.
@@ -38,6 +42,8 @@ pub(super) struct Bodies {
     /// `hide_bodies` entries that name no body of the list (renamed or deleted since): kept as they
     /// are, and shown under the list.
     pub unmatched: Vec<HiddenBody>,
+    /// The lists as the view saved them, given to [`Bodies::new`]: `hide` and `hide_bodies`.
+    saved: Lists,
     initial: Lists,
 }
 
@@ -51,7 +57,7 @@ impl Bodies {
             .into_iter()
             .map(|(path, body)| {
                 let drawn = !hide.iter().any(|p| !p.is_empty() && path.starts_with(p)) && !hidden_bodies.contains(&(path.as_slice(), body.as_str()));
-                Body { path, body, drawn }
+                Body { path, body, drawn, read: drawn }
             })
             .collect();
         // Group each component's bodies together, components in the order they first appear and
@@ -80,7 +86,8 @@ impl Bodies {
         }
         let kept_hide = hide.iter().filter(|p| !bodies.iter().any(|b| b.path.starts_with(p))).cloned().collect();
         let unmatched = hide_bodies.iter().filter(|h| !bodies.iter().any(|b| b.path == h.path && b.body == h.body)).cloned().collect();
-        let mut list = Bodies { bodies, rows, kept_hide, unmatched, initial: (Vec::new(), Vec::new()) };
+        let saved = (hide.to_vec(), hide_bodies.to_vec());
+        let mut list = Bodies { bodies, rows, kept_hide, unmatched, saved, initial: (Vec::new(), Vec::new()) };
         list.initial = list.lists();
         list
     }
@@ -107,10 +114,16 @@ impl Bodies {
         }
     }
 
-    /// The lists the ticks make, each in the list's order: a component left out whole when every
-    /// body under it is unticked (not inside another left out whole), else each unticked body.
+    /// The lists the ticks make, each in the list's order: a component left out whole as the module
+    /// comment says (not inside another left out whole), else each unticked body.
     pub fn lists(&self) -> Lists {
-        let whole = |path: &[u64]| !path.is_empty() && self.under(path).all(|b| !b.drawn);
+        // A component every body of which is unticked is left out whole only when the view's `hide`
+        // left it out whole as read (it or a component it is in), or a body under it that was drawn
+        // is now unticked. Bodies left out on their own stay so, also when they are every body of
+        // their component (#30849).
+        let left_out_whole = |path: &[u64]| self.saved.0.iter().any(|p| !p.is_empty() && path.starts_with(p));
+        let whole =
+            |path: &[u64]| !path.is_empty() && self.under(path).all(|b| !b.drawn) && (left_out_whole(path) || self.under(path).any(|b| b.read));
         let covered = |path: &[u64]| (1..=path.len()).any(|k| whole(&path[..k]));
         let mut hide: Vec<Vec<u64>> = Vec::new();
         for row in &self.rows {
@@ -128,14 +141,19 @@ impl Bodies {
         (hide, hide_bodies)
     }
 
-    /// What the ticks change from the lists the view had: `hide` and `hide_bodies` each when it
-    /// changed.
+    /// What the ticks change from the lists the view had: nothing when the ticks make the lists as
+    /// read, else each of `hide` and `hide_bodies` that differs from the list as saved. A saved list
+    /// can hold more than the ticks show, for example a body left out on its own inside a component
+    /// left out whole, so once a tick changed, the compare is with the saved lists (#30849).
     pub fn changes(&self) -> (Option<Vec<Vec<u64>>>, Option<Vec<HiddenBody>>) {
         let (hide, hide_bodies) = self.lists();
         let same_paths = |a: &[Vec<u64>], b: &[Vec<u64>]| a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>();
         let same_bodies = |a: &[HiddenBody], b: &[HiddenBody]| a.iter().collect::<BTreeSet<_>>() == b.iter().collect::<BTreeSet<_>>();
-        let hide = (!same_paths(&hide, &self.initial.0)).then_some(hide);
-        let hide_bodies = (!same_bodies(&hide_bodies, &self.initial.1)).then_some(hide_bodies);
+        if same_paths(&hide, &self.initial.0) && same_bodies(&hide_bodies, &self.initial.1) {
+            return (None, None);
+        }
+        let hide = (!same_paths(&hide, &self.saved.0)).then_some(hide);
+        let hide_bodies = (!same_bodies(&hide_bodies, &self.saved.1)).then_some(hide_bodies);
         (hide, hide_bodies)
     }
 
@@ -245,6 +263,61 @@ mod tests {
         assert_eq!(list.changes(), (None, None));
         tick(&mut list, "Top", false);
         assert_eq!(list.lists(), (vec![vec![9]], vec![hidden(&[], "Top"), gone]));
+    }
+
+    /// Every saved form of the cabinet's lists reads back as saved: with no tick changed nothing is
+    /// sent, and after any one change the lists Apply sends over the saved ones draw what the ticks
+    /// say. A body left out on its own stays out when it is every body of its component.
+    #[test]
+    fn every_saved_form_keeps_what_it_leaves_out_when_one_tick_changes() {
+        const BODIES: [(&[u64], &str); 5] = [(&[1], "Front"), (&[1, 2], "Slide L"), (&[], "Top"), (&[1, 2], "Slide R"), (&[1], "Box")];
+        for form in 0..128u32 {
+            // Bits 0 to 4: the body at that place in BODIES is saved on its own.
+            let mut saved_bodies: Vec<HiddenBody> = Vec::new();
+            for (i, &(path, name)) in BODIES.iter().enumerate() {
+                if form & (1 << i) != 0 {
+                    saved_bodies.push(hidden(path, name));
+                }
+            }
+            // Bit 5: [1] is saved as a whole component. Bit 6: [1, 2] is saved as a whole component.
+            let mut saved_hide: Vec<Vec<u64>> = Vec::new();
+            if form & (1 << 5) != 0 {
+                saved_hide.push(vec![1]);
+            }
+            if form & (1 << 6) != 0 {
+                saved_hide.push(vec![1, 2]);
+            }
+
+            let read = cabinet(&saved_hide, &saved_bodies);
+            assert_eq!(read.changes(), (None, None), "form {form}: nothing changed, nothing to send");
+
+            let mut changes: Vec<String> = BODIES.iter().map(|(_, name)| format!("flip {name}")).collect();
+            changes.extend(["set [1] true", "set [1] false", "set [1, 2] true", "set [1, 2] false"].map(str::to_owned));
+            for (c, change) in changes.iter().enumerate() {
+                let mut list = cabinet(&saved_hide, &saved_bodies);
+                if c < BODIES.len() {
+                    let name = BODIES[c].1;
+                    let now = list.bodies.iter().find(|b| b.body == name).unwrap().drawn;
+                    tick(&mut list, name, !now);
+                } else {
+                    let (path, drawn): (&[u64], bool) = match c - BODIES.len() {
+                        0 => (&[1], true),
+                        1 => (&[1], false),
+                        2 => (&[1, 2], true),
+                        _ => (&[1, 2], false),
+                    };
+                    list.set_component(path, drawn);
+                }
+
+                let want: Vec<(String, bool)> = list.bodies.iter().map(|b| (b.body.clone(), b.drawn)).collect();
+                let (hide, hide_bodies) = list.changes();
+                let hide = hide.unwrap_or_else(|| saved_hide.clone());
+                let hide_bodies = hide_bodies.unwrap_or_else(|| saved_bodies.clone());
+                let after = cabinet(&hide, &hide_bodies);
+                let got: Vec<(String, bool)> = after.bodies.iter().map(|b| (b.body.clone(), b.drawn)).collect();
+                assert_eq!(got, want, "form {form}, {change}: saved {saved_hide:?} {saved_bodies:?}, sent {hide:?} {hide_bodies:?}");
+            }
+        }
     }
 
     #[test]

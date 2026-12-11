@@ -963,6 +963,12 @@ pub fn place(app: &mut SolveApp, p: (Vec2, Option<String>)) {
                     // The chain needs only its current endpoint, even after many segments.
                     tool.pts = vec![tool.pts[last].clone()];
                     tool.chain.placed(id, a.clone());
+                    // The chain closed on its first point: the outline is done, and the tool waits
+                    // for a new chain.
+                    if crate::sketch_line_arc::closed(app, &tool) {
+                        tool.pts.clear();
+                        tool.chain = Default::default();
+                    }
                 }
                 crate::sketch_dims::reset(&mut tool);
             } else {

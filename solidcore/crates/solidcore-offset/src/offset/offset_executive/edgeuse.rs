@@ -25,6 +25,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::attribute::AttributeStore;
+use crate::geom::content::ContentId;
 use crate::geom::context::{Context, MarkType};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -39,6 +40,8 @@ use crate::offset::offset_geometry_creation::{
     OffsetGeometryCreation,
 };
 use crate::query::edge::ClosestPoint;
+use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::p2::SurfaceIntersection;
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::face_context::{FaceQueries, PreparedFaceQueries};
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
@@ -732,6 +735,10 @@ impl EdgeBrep<'_> {
 }
 
 impl OffsetBrep<Handle> for EdgeBrep<'_> {
+    fn is_new_support(&self, handle: Handle) -> bool {
+        matches!(handle.object, Object::NewSurface(_))
+    }
+
     fn prepare_surface_solve_cache(
         &mut self,
         k: &Kernel,
@@ -1252,6 +1259,24 @@ impl OffsetBrep<Handle> for EdgeBrep<'_> {
     }
 }
 
+#[derive(Debug, PartialEq)]
+struct ThreadCylinderSectionKey {
+    screw: u64,
+    cylinder_form: ContentId,
+    cylinder_support: AnalyticSupport,
+    domains: [u64; 8],
+    tolerance: u64,
+    wall_first: bool,
+}
+
+/// A recently proved screw section, including both trims. Its owner is the offset
+/// executive that owns the immutable extensions used as intersection operands.
+#[derive(Debug)]
+pub(super) struct ThreadCylinderSectionCache {
+    key: ThreadCylinderSectionKey,
+    section: SurfaceIntersection,
+}
+
 /// What `EdgeuseOffset` reads of the executive, over the adapter's handles.
 struct Executive<'a> {
     inner: &'a mut OffsetExecutive,
@@ -1259,11 +1284,106 @@ struct Executive<'a> {
     /// face pass keys it), per arena.
     original_key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
     offset_key_of: &'a dyn Fn(EntityRef) -> ObjectRef,
-    /// The handles of extensions copied into the adapter's store, by cache key.
-    made: BTreeMap<u64, Handle>,
+    /// The stored extension handles and their UV domains, by source identity.
+    made: BTreeMap<u64, (Handle, Extent2d)>,
+}
+
+impl Executive<'_> {
+    fn thread_cylinder_section_key(
+        &self,
+        (wall_id, wall, wall_domain): (Handle, &Surface, &Extent2d),
+        (source, extension, cylinder_domain): (&Surface, &Surface, &Extent2d),
+        tolerance: f64,
+        wall_first: bool,
+    ) -> Option<ThreadCylinderSectionKey> {
+        if wall.owner().is_some() || extension.owner().is_some() || wall.kept_sweep().is_none() {
+            return None;
+        }
+        let Object::FaceSurface(arena, face) = wall_id.object else {
+            return None;
+        };
+        let key_of = match arena {
+            Arena::Original => self.original_key_of,
+            Arena::Offset => self.offset_key_of,
+        };
+        let screw = key_of(EntityRef::Face(face)).key.0;
+        // The extension cache is immutable for a face's identity within this
+        // executive. The cylinder can be shared by different faces, so its
+        // exact form and analytic support both belong to the key.
+        let cylinder_support @ AnalyticSupport::Cylinder { .. } = AnalyticSupport::of(source)?
+        else {
+            return None;
+        };
+        let domains = [
+            wall_domain.min().x,
+            wall_domain.min().y,
+            wall_domain.max().x,
+            wall_domain.max().y,
+            cylinder_domain.min().x,
+            cylinder_domain.min().y,
+            cylinder_domain.max().x,
+            cylinder_domain.max().y,
+        ]
+        .map(f64::to_bits);
+        Some(ThreadCylinderSectionKey {
+            screw,
+            cylinder_form: extension.content_id()?,
+            cylinder_support,
+            domains,
+            tolerance: tolerance.to_bits(),
+            wall_first,
+        })
+    }
 }
 
 impl CreatorExecutive<Handle> for Executive<'_> {
+    fn thread_cylinder_section(
+        &mut self,
+        k: &Kernel,
+        (wall_id, wall, wall_domain): (Handle, &Surface, &Extent2d),
+        (source, extension, cylinder_domain): (&Surface, &Surface, &Extent2d),
+        tolerance: f64,
+        wall_first: bool,
+    ) -> Result<Option<SurfaceIntersection>> {
+        let key = self.thread_cylinder_section_key(
+            (wall_id, wall, wall_domain),
+            (source, extension, cylinder_domain),
+            tolerance,
+            wall_first,
+        );
+        if let Some(key) = &key {
+            if let Some(cached) = self
+                .inner
+                .thread_cylinder_sections
+                .iter()
+                .flatten()
+                .find(|cached| cached.key == *key)
+            {
+                k.check_cancelled(OP)?;
+                return Ok(Some(cached.section.clone()));
+            }
+        }
+        let section = wall.offset_screw_cylinder_section(
+            k,
+            wall_domain,
+            source,
+            extension,
+            cylinder_domain,
+            tolerance,
+            wall_first,
+        )?;
+        if let (Some(key), Some(section)) = (key, &section) {
+            // Consecutive edge uses can alternate between two proved sections.
+            let recent = &mut self.inner.thread_cylinder_sections;
+            recent[1] = recent[0].take();
+            recent[0] = Some(ThreadCylinderSectionCache {
+                key,
+                section: section.clone(),
+            });
+        }
+        Ok(section)
+    }
+
     fn has_mated_edgeuse(&self, original: Handle) -> bool {
         match original.object {
             Object::Topology(Arena::Original, EntityRef::Edgeuse(u)) => {
@@ -1339,6 +1459,10 @@ impl CreatorExecutive<Handle> for Executive<'_> {
 
     fn refines_thread_corners(&self) -> bool {
         self.inner.has_thread_reach()
+    }
+
+    fn refines_rounded_thread_corners(&self) -> bool {
+        self.inner.refined_rounded_thread_corners()
     }
 
     fn keeps_edge(&self, original: Handle) -> bool {
@@ -1517,16 +1641,19 @@ impl CreatorExecutive<Handle> for Executive<'_> {
                 "GetCreateExtendedSurface of a surface no face owns",
             ));
         };
-        let surface = ClassGeometry::surface(brep, base)
-            .ok_or_else(|| {
-                SolidError::invalid_input(OP, "GetCreateExtendedSurface of a null surface")
-            })?
-            .clone();
         let key_of = match arena {
             Arena::Original => self.original_key_of,
             Arena::Offset => self.offset_key_of,
         };
         let key = key_of(EntityRef::Face(f)).key.0;
+        if let Some(&known) = self.made.get(&key) {
+            return Ok(known);
+        }
+        let surface = ClassGeometry::surface(brep, base)
+            .ok_or_else(|| {
+                SolidError::invalid_input(OP, "GetCreateExtendedSurface of a null surface")
+            })?
+            .clone();
         let margin = match arena {
             Arena::Original => self.inner.original_extension_margin(f),
             Arena::Offset => self.inner.offset_extension_margin(f),
@@ -1534,15 +1661,12 @@ impl CreatorExecutive<Handle> for Executive<'_> {
         let extension = self
             .inner
             .get_create_extended_surface(k, key, &surface, margin)?
-            .clone();
+            .copy_for_extension_intersection();
         let domain = extension.natural_uv_domain_with_nurb(k)?;
-        if let Some(&handle) = self.made.get(&key) {
-            return Ok((handle, domain));
-        }
         let handle = brep
             .insert_surface(extension)
             .ok_or_else(|| SolidError::invalid_input(OP, "surface store is full"))?;
-        self.made.insert(key, handle);
+        self.made.insert(key, (handle, domain));
         Ok((handle, domain))
     }
 }

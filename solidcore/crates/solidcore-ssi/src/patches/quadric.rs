@@ -23,6 +23,7 @@
 //! Points of a curve are placed on each patch by inversion (`invert::Side`),
 //! and each patch's domain clips it by parameters, never by distance.
 
+use solidcore::geom::expansion::{dot2, two_sum};
 use std::f64::consts::TAU;
 
 use crate::patches::algebraic::{Algebraic, Fitter};
@@ -260,26 +261,6 @@ fn plane_quadric(plane: &Frame, form: &Algebraic, contact: f64) -> Option<Meet> 
 
 fn arr(v: Exact3) -> V3 {
     [v.x, v.y, v.z]
-}
-
-/// a + b and its rounding error (Knuth's two-sum).
-fn two_sum(a: f64, b: f64) -> (f64, f64) {
-    let s = a + b;
-    let z = s - a;
-    (s, (a - (s - z)) + (b - z))
-}
-
-/// Σ `x_i` `y_i` as if in twice the precision, rounded once (Ogita, Rump and
-/// Oishi's Dot2, with fused products).
-fn dot2(x: &[f64], y: &[f64]) -> f64 {
-    let (mut p, mut s) = (0.0_f64, 0.0_f64);
-    for (&a, &b) in x.iter().zip(y) {
-        let h = a * b;
-        let (q, e) = two_sum(p, h);
-        p = q;
-        s += e + a.mul_add(b, -h);
-    }
-    p + s
 }
 
 /// p's parameters on both patches, and the smaller of their margins inside the

@@ -400,15 +400,51 @@ and explain the limitation instead of drawing an imitation. Keep answers short."
 /// file is cut here.
 pub const INSTRUCTIONS_LIMIT: usize = 8_000;
 
+/// Trimmed custom instructions capped at [`INSTRUCTIONS_LIMIT`].
+pub fn normalized_instructions(instructions: &str) -> String {
+    let text: String = instructions.trim().chars().take(INSTRUCTIONS_LIMIT).collect();
+    text.trim_end().to_owned()
+}
+
 /// [`SYSTEM_NOTE`] with the user's custom instructions (#8220) after it. Blank instructions leave
 /// the note as it is.
 pub fn system_note(instructions: &str) -> String {
-    let text: String = instructions.trim().chars().take(INSTRUCTIONS_LIMIT).collect();
-    let text = text.trim_end();
+    let text = normalized_instructions(instructions);
     if text.is_empty() {
         return SYSTEM_NOTE.to_string();
     }
     format!("{SYSTEM_NOTE}\n\nThe user's custom instructions, set in SolidCraft's preferences:\n{text}")
+}
+
+/// Note prepended to the next prompt of a running ACP session when the user edits or clears
+/// custom instructions in SolidCraft's preferences (#30782).
+pub fn instructions_update_note(instructions: &str) -> String {
+    let text = normalized_instructions(instructions);
+    if text.is_empty() {
+        "[SolidCraft preferences update] The user cleared their custom instructions in SolidCraft's preferences. Disregard any earlier custom instructions for the rest of this conversation.".to_string()
+    } else {
+        format!(
+            "[SolidCraft preferences update] The user updated their custom instructions in SolidCraft's preferences. Follow these updated custom instructions for the rest of this conversation (replacing any earlier custom instructions):\n{text}"
+        )
+    }
+}
+
+/// Prepend an [`instructions_update_note`] to `parts` without mutating the visible transcript.
+pub fn prepend_instructions_update(parts: &[super::backend::PromptPart], instructions: &str) -> Vec<super::backend::PromptPart> {
+    use super::backend::PromptPart;
+    let note = instructions_update_note(instructions);
+    let mut out = Vec::with_capacity(parts.len() + 1);
+    match parts.split_first() {
+        Some((PromptPart::Text(first), rest)) => {
+            out.push(PromptPart::Text(format!("{note}\n\n{first}")));
+            out.extend(rest.iter().cloned());
+        }
+        _ => {
+            out.push(PromptPart::Text(note));
+            out.extend(parts.iter().cloned());
+        }
+    }
+    out
 }
 
 /// The Claude Code adapter's own tools that reach the computer rather than the design: turned off

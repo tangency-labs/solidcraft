@@ -1359,7 +1359,8 @@ impl<'a> BrepQuery<'a> {
     }
 
     /// Mutable ray solve used by region nesting after stitching. Keeps lazy trim
-    /// preparation in the original solve order.
+    /// preparation in the original solve order. A distance limit only clips the ray;
+    /// inside it the query still returns the nearest geometric hit.
     pub(crate) fn ray_fire_live(
         &self,
         k: &Kernel,
@@ -1367,6 +1368,7 @@ impl<'a> BrepQuery<'a> {
         start: Point3,
         direction: Vec3,
         tolerance: f64,
+        limit: Option<f64>,
     ) -> Result<crate::topology::brep::p2::RayFireResult> {
         let identity = self.effective_identity();
         let cache = self.cache(k, b)?;
@@ -1378,7 +1380,7 @@ impl<'a> BrepQuery<'a> {
             start,
             direction,
             tolerance,
-            None,
+            limit,
             |b, point, options| {
                 solve_mutable_brep_point_kept(
                     k,
@@ -2470,7 +2472,7 @@ mod tests {
         let start = Point3::new(-30.0, 30.001, 50.0);
         let direction = Vec3::new(1.0, -1.0, 0.0).unitize().unwrap();
         let hit = query
-            .ray_fire_live(&k, &mut b, start, direction, 1e-6)
+            .ray_fire_live(&k, &mut b, start, direction, 1e-6, None)
             .unwrap();
         assert_eq!(hit.region, outside, "the ray starts outside the cube");
         assert_eq!(

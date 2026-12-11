@@ -1501,11 +1501,18 @@ impl Surface {
         let tol3 = face_tol(surface3)?;
         let new_tol = 10.0 * (tol1 + tol2 + tol3);
 
-        // when surfaces are trimmmed - turn off GlobalPointSolve PointTesting
         let kernel = k;
-        get_surface_cache(kernel, self, None::<NoObject>)?;
-        get_surface_cache(kernel, surface2, None::<NoObject>)?;
-        get_surface_cache(kernel, surface3, None::<NoObject>)?;
+        for surface in [self, surface2, surface3] {
+            // The corner solver only drops points onto these clear, unowned screw
+            // offsets. It does not read the standalone subdivision tree. Check
+            // the same surface evaluations used to set up that tree and let the
+            // global point solver build the search data it actually uses.
+            if surface.is_unowned_normal_offset_screw() {
+                super::p1::cache_tolerances(kernel, surface)?;
+            } else {
+                get_surface_cache(kernel, surface, None::<NoObject>)?;
+            }
+        }
 
         // nearest point of each surface (statuses ignored upstream; passed on as the
         // fork does, WR-663, tangency-labs/smlib 21dcf69)

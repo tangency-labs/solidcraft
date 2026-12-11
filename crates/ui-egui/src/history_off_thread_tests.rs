@@ -1026,7 +1026,7 @@ fn an_agent_batch_computes_off_the_window_thread() {
 #[test]
 fn an_agent_export_runs_on_a_copy() {
     let (mut h, tx) = agent_harness();
-    let dir = std::env::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-export-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("part.stl").to_string_lossy().to_string();
     let export = ask(&tx, "engine.execute", json!({"command": "file.export", "params": {"path": path}}));
@@ -1661,7 +1661,7 @@ fn a_batch_the_cursor_acts_out_computes_nothing_on_the_window_thread() {
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn plugin_package_for_worker_test(tag: &str) -> std::path::PathBuf {
-    let root = std::env::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
+    let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-worker-{}-{tag}", std::process::id()));
     let dir = root.join("sample");
     std::fs::create_dir_all(&dir).unwrap();
     let (package, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
@@ -2188,6 +2188,33 @@ fn a_plugin_result_is_discarded_after_design_or_selection_changes() {
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         let _ = std::fs::remove_dir_all(root);
     }
+}
+
+/// #30451: a run that the worker refuses because the design moved on before it started answers
+/// `stale_revision` and leaves the plugin's last recorded failure as it was.
+#[test]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn a_plugin_run_the_worker_refuses_as_stale_keeps_the_last_failure() {
+    let (mut h, tx) = agent_harness();
+    let root = plugin_package_for_worker_test("stale-at-worker");
+    let manifest_path = root.join("sample/plugin.json");
+    let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+    manifest["capabilities"] = json!(["commands@0.1", "design@0.1"]);
+    std::fs::write(manifest_path, manifest.to_string()).unwrap();
+    let path = root.join("sample").to_string_lossy().into_owned();
+    let inspected = h.app.run("plugin.inspect", json!({"path":path})).unwrap();
+    let expected = h.app.session.design_token();
+    // The design moves on before the run is asked for: the worker's copy refuses it.
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2,"corner":[100,100,100]})).unwrap();
+    h.app.session.plugin_state.run_failures.record("sample", "make", "an earlier trap");
+    let earlier = h.app.session.plugin_state.run_failures.get("sample").cloned();
+    let params = json!({"path":path,"approval":inspected["approval"],"entry":"make","expected_design":expected});
+    let reply = reply_to(&mut h, &ask(&tx, "engine.execute", json!({"command":"plugin.run","params":params})));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["kind"], "stale_revision", "{reply}");
+    assert_eq!(reply["expected"], json!(expected), "{reply}");
+    assert_eq!(h.app.session.plugin_state.run_failures.get("sample").cloned(), earlier, "a stale refusal is not a failed run");
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[test]

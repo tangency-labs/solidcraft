@@ -1,0 +1,1 @@
+blend: a lone round bigger than a side face keeps that face's far edge (the ball touches the edge and stays tangent to the face it keeps), where it was built on the face continued past the edge and swallowed it (#30466)

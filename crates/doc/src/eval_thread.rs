@@ -319,6 +319,10 @@ impl FaceEnds<'_> {
     }
 }
 
+/// The refusal of a thread where no cylindrical face is: [`thread_on`]'s, which a tapped hole
+/// whose bore left no wall words for itself (#3130).
+pub(super) const NO_CYLINDER: &str = "no cylindrical face there to thread";
+
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     thread_on_in(st, feature, None, p, ask)
@@ -354,7 +358,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
             dist(&a.1).total_cmp(&dist(&b.1))
         })
-        .ok_or_else(|| DocError::Invalid("no cylindrical face there to thread".into()))?;
+        .ok_or_else(|| DocError::Invalid(NO_CYLINDER.into()))?;
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any

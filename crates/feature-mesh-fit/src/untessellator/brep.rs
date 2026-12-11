@@ -235,13 +235,22 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
         }
         match lay_out(&verts, &tv, &twin, &body, tri_face, surfaces, tol)? {
             Ok(l) => break l,
-            Err(faces) => {
-                let weakest = |&c: &usize| (!cands[c].doubtful, cands[c].tris.len());
-                let mut out: Vec<usize> = faces.iter().map(|&f| cand_of[f]).filter(|&c| c != NONE).collect();
-                out.sort_by_key(weakest);
-                match out.first() {
-                    Some(&c) => keep[c] = false,
-                    None => return Err(String::from("a facet's corner is off its own plane").into()),
+            // each set's weakest face, all in one round (a set one of whose faces already went is settled)
+            Err(sets) => {
+                let mut gone = 0;
+                for faces in &sets {
+                    let mut out: Vec<usize> = faces.iter().map(|&f| cand_of[f]).filter(|&c| c != NONE).collect();
+                    if out.iter().any(|&c| !keep[c]) {
+                        continue;
+                    }
+                    out.sort_by_key(|&c| (!cands[c].doubtful, cands[c].tris.len()));
+                    if let Some(&c) = out.first() {
+                        keep[c] = false;
+                        gone += 1;
+                    }
+                }
+                if gone == 0 {
+                    return Err(String::from("a facet's corner is off its own plane").into());
                 }
             }
         }
@@ -252,7 +261,7 @@ pub fn build_watched(mesh: &Mesh, painted: &Painted, watch: &Watch) -> Result<Br
     Ok(brep)
 }
 
-/// The faces' topology and geometry; Ok(Err(faces)) when some corner or edge cannot lie on all its faces'
+/// The faces' topology and geometry; Ok(Err(sets)) when some corners or edges cannot lie on all their faces'
 /// surfaces near the mesh (the faces concerned, one of which should become facets).
 #[allow(clippy::type_complexity)]
 fn lay_out(
@@ -263,7 +272,7 @@ fn lay_out(
     tri_face: Vec<usize>,
     surfaces: Vec<Option<Surface>>,
     tol: f64,
-) -> Result<Result<Layout, Vec<usize>>, String> {
+) -> Result<Result<Layout, Vec<Vec<usize>>>, String> {
     let he_from = |h: usize| tv[h / 3][h % 3] as usize;
     let he_to = |h: usize| tv[h / 3][(h % 3 + 1) % 3] as usize;
     let face = |h: usize| tri_face[h / 3];
@@ -309,7 +318,7 @@ fn lay_out(
         let on: Vec<Surface> = faces_at[v].iter().filter_map(|&f| surfaces[f]).collect();
         match snap(verts[v], &on, tol, 100.0 * tol) {
             Some(p) => pos[v] = p,
-            None => return Ok(Err(faces_at[v].clone())),
+            None => return Ok(Err(vec![faces_at[v].clone()])),
         }
     }
 
@@ -360,6 +369,47 @@ fn lay_out(
         }
     }
 
+    // an edge whose ends their surfaces have put within the tolerance of each other (or that starts and ends at one
+    // corner) has no extent left when the surfaces pinned two corners together (they are as close as their places
+    // are known: a hundred times what `snap` leaves a corner off its surfaces, and a thousandth of their distance in
+    // the mesh or less), or when the surfaces made it run out and back (the loop it makes, closed across its gap, is
+    // narrower than the tolerance, twice its area over its length, and is not the loop the mesh had: it is over twice
+    // as long, or under half as wide for its length; a spike of its face pressed flat onto the other). Its face is a
+    // sliver of the mesh (a needle, a spike, or a loop round nothing), often on a surface that nearly repeats a
+    // neighbour's, so the surfaces at each corner meet in one point, and a loop round nothing would be taken for a
+    // whole circle. One of its two faces becomes facets, whose corners then follow the other surfaces apart. A short
+    // edge the surfaces only shorten keeps its faces, and so does a loop the surfaces left as the mesh had it, however
+    // small: the rim of a hole no wider than the tolerance
+    let pinned: Vec<Vec<usize>> = chains
+        .iter()
+        .zip(&sides)
+        .filter(|&(c, &(fa, fb))| {
+            let (va, vb) = (c[0], c[c.len() - 1]);
+            let gap = norm(sub(pos[va], pos[vb]));
+            let surfaced = surfaces[fa].is_some() || surfaces[fb].is_some();
+            if !(surfaced && gap <= tol) {
+                return false;
+            }
+            if va != vb && gap <= 1e-4 * tol && gap < 1e-3 * norm(sub(verts[va], verts[vb])) {
+                return true;
+            }
+            let along: f64 = c.windows(2).map(|w| norm(sub(pos[w[1]], pos[w[0]]))).sum();
+            let o = pos[va];
+            let twice_area = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(pos[w[0]], o), sub(pos[w[1]], o)))));
+            if !(along > tol && twice_area < tol * along) {
+                return false;
+            }
+            let along_mesh: f64 = c.windows(2).map(|w| norm(sub(verts[w[1]], verts[w[0]]))).sum();
+            let o = verts[va];
+            let twice_area_mesh = norm(c.windows(2).fold([0.0; 3], |s, w| add(s, cross(sub(verts[w[0]], o), sub(verts[w[1]], o)))));
+            along > 2.0 * along_mesh || twice_area * along_mesh * along_mesh < 0.5 * twice_area_mesh * along * along
+        })
+        .map(|(_, &(fa, fb))| vec![fa, fb])
+        .collect();
+    if !pinned.is_empty() {
+        return Ok(Err(pinned));
+    }
+
     // the edges whose surfaces meet in a known line or circle (a tangent one too: a fillet's) through both its ends:
     // corners stay where their surfaces put them, and a tangent curve, which is only known to the band where the two
     // surfaces are within the tolerance of each other, is moved through them; a loop's own vertex moves onto it
@@ -391,7 +441,7 @@ fn lay_out(
             }
             (Some(a), Some(b), None) => match refine(&p, &[a, b], tol) {
                 Some(q) => edges.push(q),
-                None => return Ok(Err(vec![fa, fb])),
+                None => return Ok(Err(vec![vec![fa, fb]])),
             },
             _ => edges.push(p),
         }

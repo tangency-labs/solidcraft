@@ -1,0 +1,1 @@
+blend: a round between two rounds of the ball's radius whose spines cross (a cylinder's axis and a torus's circle, or two circles) is the ball's piece about the crossing, where it was refused (solidcore #3650)
