@@ -34,7 +34,7 @@ use crate::query::distance_bound::measurable;
 use crate::query::distance_bound::{face_distance_lower_bound, BezierPatches};
 use crate::query::distance_bound::{plane_distance_lower_bound, sphere_distance_lower_bound};
 use crate::surface::implicit::AnalyticSupport;
-use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::is_outward_solid;
 use crate::topology::brep::p1 as brep_p1;
 use crate::topology::brep::p2::is_manifold_solid;
@@ -393,10 +393,11 @@ pub fn face_offset_room_of_proved(
         .filter(|f| !picked.contains(f))
         .collect();
     let planar_face_offset = match picked {
-        [face] => matches!(
-            b.face(*face)?.surface.as_ref().map(Surface::kind),
-            Some(SurfaceKind::Plane(_))
-        ),
+        [face] => b
+            .face(*face)?
+            .surface
+            .as_ref()
+            .is_some_and(|surface| matches!(surface.kind(), SurfaceKind::Plane(_))),
         _ => false,
     };
     wall_room(
