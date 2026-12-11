@@ -68,6 +68,11 @@ def test_connect_passes_the_allowed_folders_on(monkeypatch):
     assert seen == [["--connect", "127.0.0.1:1", "--allow-path", "/a", "--allow-path", "/b", "--compact"]]
 
 
+def test_describe_gives_a_commands_schemas(d):
+    about = d.describe("solid.hole")
+    assert about["id"] == "solid.hole" and "input" in about, about
+
+
 def test_changes_are_relative_to_the_mark(d):
     d.cmd.solid.box(length=10, width=10, height=10, body_name="A")
     d.mark()
