@@ -1766,6 +1766,7 @@ fn locate_face_with(st: &ModelState, name: &str, p: Vec3, round: bool) -> Option
             .or_else(|| replaced_side_line(st, name, p))
             .or_else(|| numbered_sheet_face(st, name, p))
             .or_else(|| numbered_rib_face(st, name, p))
+            .or_else(|| only_face_of_numbered_feature(st, name, p))
             .or_else(|| recover_positional_face(st, name, p)),
         Err(Miss::Several) => None,
     }
@@ -1795,7 +1796,6 @@ fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> 
     if !p.is_finite() {
         return None;
     }
-    let made = |own: &str| own.split_once(':').is_some_and(|(s, _)| s == stem);
     let sheet = |b: &ModelBody| st.surface_sheets.iter().any(|s| s.body == b.name);
     let mut found: Option<FaceHit> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && sheet(b) && b.body.face_count() <= MAX_PROJECTION_RECOVERY_FACES)
@@ -1805,7 +1805,7 @@ fn numbered_sheet_face(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> 
             continue;
         }
         for (face, own) in names.faces.iter().enumerate() {
-            if !made(own.as_str()) {
+            if !made_by(own, stem) {
                 continue;
             }
             let Some((_, point)) = on_face(b, face, p) else { continue };
@@ -1980,6 +1980,50 @@ fn edge_at_saved_pick(b: &ModelBody, sa: &[usize], sb: &[usize], near: Vec3, rea
     });
     let edge = on.next().filter(|_| on.next().is_none())?;
     Some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
+/// Whether face name `own` is of a face feature `stem` (`F2`) made.
+fn made_by(own: &str, stem: &str) -> bool {
+    own.split_once(':').is_some_and(|(s, _)| s == stem)
+}
+
+/// A face saved as face 0 (`F3:face:0`) of a feature that numbers no face now, as a tangent-end
+/// Surface Loft's one wall before #22436 (#22855): the only face that feature made, if the point
+/// lies on it. Another number meant several faces then, so it asks again.
+///
+/// The one wall can come in pieces now (`F3:side:c1#1` to `#4` round a circle): they are still
+/// the one face that feature made, and the piece the point lies on is the hit. On a seam between
+/// two pieces it is the one with the lower piece name, so the same piece every time.
+fn only_face_of_numbered_feature(st: &ModelState, name: &str, p: Vec3) -> Option<FaceHit> {
+    let stem = numbered_face_name(name)?;
+    if !name.ends_with(":face:0") || !p.is_finite() {
+        return None;
+    }
+    // The wall's name without a piece number, and its pieces: (piece name, body, face).
+    let mut wall: Option<String> = None;
+    let mut pieces: Vec<(String, usize, usize)> = Vec::new();
+    for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh()) {
+        let names = naming::names(b);
+        for (face, own) in names.faces.iter().enumerate() {
+            if numbered_face_name(own) == Some(stem) {
+                return None;
+            }
+            if made_by(own, stem) {
+                let whole = own.split_once('#').map_or(own.as_str(), |(whole, _)| whole);
+                if wall.as_deref().is_some_and(|wall| wall != whole) {
+                    return None;
+                }
+                wall = Some(whole.to_string());
+                pieces.push((own.clone(), bi, face));
+            }
+        }
+    }
+    pieces.sort();
+    pieces.into_iter().find_map(|(_, bi, face)| {
+        let b = st.bodies.get(bi)?;
+        let (_, point) = on_face(b, face, p)?;
+        Some(FaceHit { body: bi, face, point, verified: naming::names(b).verified(face), on_point: true })
+    })
 }
 
 /// The `F2` and the number of a side face named after a sketch line (`F2:side:l1`): `None` for any

@@ -2671,3 +2671,43 @@ fn the_centre_of_a_spline_edge_is_refused_not_fitted() {
     assert!(error.contains("the edge is not circular"), "{error}");
     assert!(construction_points(&s).iter().all(|p| p.1 != "C"));
 }
+
+/// A sheet lofted with a tangent start: circles make one wall, squares four.
+fn tangent_start_loft(circles: bool) -> Session {
+    let mut s = Session::default();
+    for (name, z, size) in [("A", 0, 4), ("B", 12, 8)] {
+        run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+        if circles {
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": size}));
+        } else {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-size, -size], "p1": [size, size]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = ["A", "B"].map(|sketch| json!({"sketch": sketch, "profiles": [0]}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet", "continuity": ["g1", "g0"]}));
+    s
+}
+
+/// #22855: before #22436 this loft numbered its one wall (`F3:face:0`). Another number, or several
+/// walls now, ask for the face again.
+#[test]
+fn plane_tangent_keeps_a_tangent_loft_wall_saved_by_number() {
+    let saved = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:0"}, "name": "T"});
+    let mut s = tangent_start_loft(true);
+    run(&mut s, "construct.plane.tangent", saved.clone());
+    let t = plane(&s, "T");
+    assert!(on_plane(&t, Vec3::new(4.0, 0.0, 0.0)) && parallel(t.normal(), Vec3::X), "{t:?}");
+    // The wall comes in pieces round the circle: a pick on another piece finds that piece.
+    let across = json!({"face": {"type": "face", "at": [0, -4, 0], "name": "F3:face:0"}, "name": "V"});
+    run(&mut s, "construct.plane.tangent", across);
+    let v = plane(&s, "V");
+    assert!(on_plane(&v, Vec3::new(0.0, -4.0, 0.0)) && parallel(v.normal(), Vec3::Y), "{v:?}");
+    let other = json!({"face": {"type": "face", "at": [4, 0, 0], "name": "F3:face:1"}, "name": "U"});
+    let refused = s.execute("construct.plane.tangent", &other).unwrap_err().to_string();
+    assert!(refused.contains("`F3:face:1` no longer exists as it was picked; reselect it"), "{refused}");
+
+    let mut s = tangent_start_loft(false);
+    let refused = s.execute("construct.plane.tangent", &saved).unwrap_err().to_string();
+    assert!(refused.contains("`F3:face:0` no longer exists as it was picked; reselect it"), "{refused}");
+}
