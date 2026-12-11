@@ -856,6 +856,23 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
+    /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
+    /// a rounded corner's two end arcs. The length that face's outline shows runs between their
+    /// centres. None unless the face has exactly two.
+    pub fn face_round_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[usize; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (body, face) = picker.face(pick).ok()?;
+        let edges = solidcraft_kernel::face_edge_indices(&picker.state.bodies.get(body)?.body, face);
+        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
+        round.sort_unstable();
+        round.dedup();
+        match round.as_slice() {
+            [a, b] => Some([*a, *b]),
+            _ => None,
+        }
+    }
+
     /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
     /// exactly off the body's face (never its mesh): a cylinder, a cone or a sphere, which a
     /// dimension measures off its outline, or another surface (a torus, a spline, a flat face).

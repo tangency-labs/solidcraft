@@ -10908,6 +10908,35 @@ fn a_kept_import_reuses_exact_mass_properties_bounds_and_step_reading_across_val
     assert_eq!(recovered.warnings, want_warnings);
 }
 
+/// A program about to end keeps an import without measuring its bodies: the entry comes back the
+/// same, and the bodies are measured when asked for.
+#[test]
+fn an_import_kept_as_the_program_ends_leaves_its_bodies_to_be_measured_later() {
+    struct Ended;
+    impl crate::watch::Watch for Ended {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let blocks: Vec<crate::Body> =
+        (0..6).map(|i| box_solid(Vec3::new(30.0 * f64::from(i), 0.0, 0.0), Vec3::new(20.0, 10.0, 5.0 + f64::from(i))).unwrap()).collect();
+    let text = step_export(&blocks.iter().collect::<Vec<_>>(), "ending").unwrap();
+    let want = step_import(&text).unwrap();
+    want.report.checks.wait();
+
+    let back = super::store::decode(&super::store::encode_until(&want, Arc::new(Ended)).unwrap()).unwrap();
+    assert_eq!(import_fingerprint(&back), import_fingerprint(&want));
+    assert!(back.bodies.iter().all(|b| !b.body.has_cached_mass()), "no body is measured as the program ends");
+    for (b, w) in back.bodies.iter().zip(&want.bodies) {
+        let (b, w) = (crate::measure_mass(&b.body).unwrap(), crate::measure_mass(&w.body).unwrap());
+        assert_eq!((b.volume.to_bits(), b.area.to_bits()), (w.volume.to_bits(), w.area.to_bits()));
+    }
+    // With time left, they are measured first.
+    let measured = super::store::decode(&super::store::encode(&want).unwrap()).unwrap();
+    assert!(measured.bodies.iter().all(|b| b.body.has_cached_mass()));
+}
+
 /// A unit cube whose product definition carries a part number, description, revision and
 /// properties (`drawing_number`, `material`).
 fn product_with_metadata() -> String {
@@ -11267,4 +11296,113 @@ mod kept_decode_on_threads {
             assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
         }
     }
+}
+
+/// A ruled face of a near-circular elliptic cylinder (radii 1 and 0.99, height 0.5), its
+/// rational spline surface closed along u with a knot half way round, the face lying across the
+/// u seam and its two elliptic arcs written without pcurves. The seam moved off the face goes to
+/// the middle of the gap, which came out a rounding off that knot: raised beside it, SMLib held
+/// the two as one knot repeated past degree + 1 and the face was refused ("knot multiplicity").
+/// The arcs run from -40 to 40 degrees of the ellipse, and from -45 to 45, where the face could
+/// not be made at all.
+#[test]
+fn a_face_across_a_seam_moved_beside_a_knot_is_kept() {
+    // The ends' x and y, and the exact area: 0.5 ∫ sqrt(sin²t + 0.99² cos²t) dt over the arc.
+    let cases = [
+        ("-0.09170093752437841,-0.9916495033150252", "-0.9916495033150252,-0.09170093752437858", 0.6921828811322728),
+        ("-0.004999999999999949,-0.9950000000000001", "-0.9950000000000001,-0.005000000000000171", 0.7789761165154028),
+    ];
+    for (p0, p1, want) in cases {
+        let imp = step_import(&elliptic_patch_across_the_seam(p0, p1)).unwrap();
+        assert!(!imp.warnings.iter().any(|w| w.contains("knot multiplicity") || w.contains("imported as surfaces")), "{:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let sheet = &imp.bodies[0];
+        assert!(!sheet.body.is_mesh() && sheet.refused.is_none(), "{:?}", imp.warnings);
+        assert_eq!(sheet.body.face_count(), 1, "{:?}", imp.warnings);
+        let area = measure(&sheet.body).unwrap().area;
+        assert!(rel(area, want) < 1e-6, "{area} vs {want}");
+    }
+}
+
+/// The STEP of [`a_face_across_a_seam_moved_beside_a_knot_is_kept`]: made-up round numbers, the
+/// ends of its arcs at `p0` and `p1` (x and y).
+fn elliptic_patch_across_the_seam(p0: &str, p1: &str) -> String {
+    format!(
+        r#"ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('synthetic seam-crossing patch'),'2;1');
+FILE_NAME('knot-multiplicity','2026-01-01T00:00:00',(''),(''),'','','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN {{ 1 0 10303 214 1 1 1 1 }}'));
+ENDSEC;
+DATA;
+#1 = DIRECTION('',(0,0,1));
+#2 = DIRECTION('',(1,0,0));
+#3 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,-0.0005));
+#4 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,0.5005));
+#5 = CARTESIAN_POINT('',(-1.4071424945612296,-0.007071067811865284,-0.0005));
+#6 = CARTESIAN_POINT('',(-1.4071424945612296,-0.007071067811865284,0.5005));
+#7 = CARTESIAN_POINT('',(-0.700035713374682,0.7000357133746822,-0.0005));
+#8 = CARTESIAN_POINT('',(-0.700035713374682,0.7000357133746822,0.5005));
+#9 = CARTESIAN_POINT('',(0.007071067811865728,1.4071424945612296,-0.0005));
+#10 = CARTESIAN_POINT('',(0.007071067811865728,1.4071424945612296,0.5005));
+#11 = CARTESIAN_POINT('',(0.7071067811865477,0.7071067811865475,-0.0005));
+#12 = CARTESIAN_POINT('',(0.7071067811865477,0.7071067811865475,0.5005));
+#13 = CARTESIAN_POINT('',(1.4071424945612296,0.007071067811865284,-0.0005));
+#14 = CARTESIAN_POINT('',(1.4071424945612296,0.007071067811865284,0.5005));
+#15 = CARTESIAN_POINT('',(0.700035713374682,-0.7000357133746822,-0.0005));
+#16 = CARTESIAN_POINT('',(0.700035713374682,-0.7000357133746822,0.5005));
+#17 = CARTESIAN_POINT('',(-0.007071067811865728,-1.4071424945612296,-0.0005));
+#18 = CARTESIAN_POINT('',(-0.007071067811865728,-1.4071424945612296,0.5005));
+#19 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,-0.0005));
+#20 = CARTESIAN_POINT('',(-0.7071067811865477,-0.7071067811865475,0.5005));
+#21 = ( BOUNDED_SURFACE() B_SPLINE_SURFACE(2,1,((#3,#4),(#5,#6),(#7,#8),(#9,#10),(#11,#12),(#13,#14),(#15,#16),(#17,#18),(#19,#20)),.UNSPECIFIED.,.T.,.F.,.U.) B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(2,2),(0.,1.5707963267948966,3.141592653589793,4.71238898038469,6.283185307179586),(-0.0005,0.5005),.UNSPECIFIED.) GEOMETRIC_REPRESENTATION_ITEM() RATIONAL_B_SPLINE_SURFACE(((1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0),(0.7071067811865476,0.7071067811865476),(1.0,1.0))) REPRESENTATION_ITEM('') SURFACE() );
+#22 = CARTESIAN_POINT('',({p0},0));
+#23 = VERTEX_POINT('',#22);
+#24 = CARTESIAN_POINT('',({p1},0));
+#25 = VERTEX_POINT('',#24);
+#26 = CARTESIAN_POINT('',({p1},0.5));
+#27 = VERTEX_POINT('',#26);
+#28 = CARTESIAN_POINT('',({p0},0.5));
+#29 = VERTEX_POINT('',#28);
+#30 = CARTESIAN_POINT('',(0,0,0));
+#31 = DIRECTION('',(-0.7071067811865477,-0.7071067811865475,0.));
+#32 = AXIS2_PLACEMENT_3D('',#30,#1,#31);
+#33 = ELLIPSE('',#32,1.0,0.99);
+#34 = EDGE_CURVE('',#25,#23,#33,.T.);
+#35 = CARTESIAN_POINT('',({p1},0));
+#36 = DIRECTION('',(0,0,1));
+#37 = VECTOR('',#36,1.);
+#38 = LINE('',#35,#37);
+#39 = EDGE_CURVE('',#25,#27,#38,.T.);
+#40 = CARTESIAN_POINT('',(0,0,0.5));
+#41 = DIRECTION('',(-0.7071067811865477,-0.7071067811865475,0.));
+#42 = AXIS2_PLACEMENT_3D('',#40,#1,#41);
+#43 = ELLIPSE('',#42,1.0,0.99);
+#44 = EDGE_CURVE('',#27,#29,#43,.T.);
+#45 = CARTESIAN_POINT('',({p0},0));
+#46 = DIRECTION('',(0,0,1));
+#47 = VECTOR('',#46,1.);
+#48 = LINE('',#45,#47);
+#49 = EDGE_CURVE('',#23,#29,#48,.T.);
+#50 = ORIENTED_EDGE('',*,*,#34,.F.);
+#51 = ORIENTED_EDGE('',*,*,#39,.T.);
+#52 = ORIENTED_EDGE('',*,*,#44,.T.);
+#53 = ORIENTED_EDGE('',*,*,#49,.F.);
+#54 = EDGE_LOOP('',(#50,#51,#52,#53));
+#55 = FACE_OUTER_BOUND('',#54,.T.);
+#56 = ADVANCED_FACE('',(#55),#21,.T.);
+#57 = OPEN_SHELL('',(#56));
+#58 = ( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) );
+#59 = ( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) );
+#60 = ( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() );
+#61 = UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.00001),#58,'distance_accuracy_value','maximum model space distance');
+#62 = ( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#61)) GLOBAL_UNIT_ASSIGNED_CONTEXT((#58,#59,#60)) REPRESENTATION_CONTEXT('Context','3D') );
+#63 = SHELL_BASED_SURFACE_MODEL('',(#57));
+#64 = CARTESIAN_POINT('',(0,0,0));
+#65 = AXIS2_PLACEMENT_3D('',#64,#1,#2);
+#66 = ADVANCED_BREP_SHAPE_REPRESENTATION('synthetic',(#63,#65),#62);
+ENDSEC;
+END-ISO-10303-21;
+"#
+    )
 }

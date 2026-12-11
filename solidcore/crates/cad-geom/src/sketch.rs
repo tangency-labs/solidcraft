@@ -479,6 +479,26 @@ pub fn along(v: Vec2, d: Vec2) -> f64 {
     crate::vec_geom::Vec2Geom::dot(v, d)
 }
 
+/// The end of the segment from `a` to `b` that `p` lies clearly past along the segment, or `None`
+/// when `p` lies beside it: between the perpendiculars through its ends, and a tenth of its length
+/// past them, so it takes a clear pull past an end to leave. A dimension's text placed beside a
+/// line measures the line itself; pulled past an end it measures something else (the sketch
+/// Dimension tool's horizontal or vertical distance, a drawing cylinder's diameter). `None` too
+/// where `a` and `b` coincide or `p` can't be read along the segment.
+pub fn end_passed(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
+    let d = b - a;
+    let len = crate::vec_geom::Vec2Geom::len(d);
+    let along = crate::vec_geom::Vec2Geom::dot(p - a, d) / len;
+    let margin = len / 10.0;
+    if !along.is_finite() || (-margin..=len + margin).contains(&along) {
+        None
+    } else if along < 0.0 {
+        Some(a)
+    } else {
+        Some(b)
+    }
+}
+
 /// `p` slid along the line from `a` to `b` by half the gap between them: a step on the scale of
 /// the line's own points, so that what reads a point's slide only to second order changes by a
 /// measurable amount. `None` where `a` and `b` coincide.
@@ -540,6 +560,24 @@ pub fn far_half_from_circle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Along the 10 long segment from (0, 0) to (0, 10), a point is beside it from y = -1 to
+    /// y = 11 (a tenth of its length past each end), whatever its x; past that it is past the end
+    /// it is nearer. Coinciding ends have no beside and no past.
+    #[test]
+    fn a_point_beside_a_segment_or_past_one_of_its_ends() {
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(0.0, 10.0));
+        for y in [-1.0, 0.0, 5.0, 10.0, 11.0] {
+            assert_eq!(
+                end_passed(a, b, Vec2::new(-30.0, y)),
+                None,
+                "beside at y = {y}"
+            );
+        }
+        assert_eq!(end_passed(a, b, Vec2::new(3.0, -1.5)), Some(a));
+        assert_eq!(end_passed(a, b, Vec2::new(-3.0, 11.5)), Some(b));
+        assert_eq!(end_passed(a, a, Vec2::new(0.0, 50.0)), None);
+    }
 
     /// From a line along y = -10, the far half of the circle of radius 5 at the origin is its
     /// upper half; a click on its side, or a hair past it, is on the near half, and a line

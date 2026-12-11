@@ -2855,6 +2855,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             None,
         )
@@ -2940,6 +2941,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: true,
+                blend_copies_together: false,
             },
             None,
         )
@@ -3037,6 +3039,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
                 body_name_template: None,
                 body_name_start: None,
             },
@@ -3252,6 +3255,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         components: Vec::new(),
         occurrences: Vec::new(),
         join: false,
+        blend_copies_together: false,
     };
     let apart = "the joined piece doesn't touch `Body1`, so `Body1` is now in 2 separate pieces";
     let hint = " (New Body makes it a body of its own)";
@@ -7109,6 +7113,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 components: Vec::new(),
                 occurrences: Vec::new(),
                 join: false,
+                blend_copies_together: false,
             },
             Some("PatternPre"),
         )
@@ -8675,6 +8680,7 @@ pub(crate) mod copy_lineage {
             components,
             occurrences: Vec::new(),
             join,
+            blend_copies_together: false,
         }
     }
 

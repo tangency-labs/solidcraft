@@ -7703,3 +7703,50 @@ fn a_joints_marker_moved_earlier_or_later_moves_where_it_holds_from() {
     let (_, x) = volume_and_x(&mut s, "CubeB");
     assert!((x - 20.0).abs() < 1e-6, "rolled forward: {x}");
 }
+
+/// A part a rigid joint ties to a grounded part, dragged and captured, is built where the session
+/// shows it: on its joint, not where it was dragged. Opened from its file, read without a joint
+/// solve after it, and inserted into another design (#29883).
+#[test]
+fn captured_drag_of_a_part_a_rigid_joint_holds_reopens_on_the_joint() {
+    // The lowest corner of the body named `boxB`, wherever a placement puts it.
+    let box_b_min = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = m["bodies"].as_array().unwrap().iter().find(|b| b["name"].as_str().is_some_and(|n| n.ends_with("boxB"))).unwrap();
+        [0, 1, 2].map(|i| b["bbox"]["min"][i].as_f64().unwrap())
+    };
+    let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    for grounded in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "A", "grounded": grounded}));
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5], "body_name": "boxA"}));
+        run(&mut s, "component.create", json!({"name": "B", "parent": 0}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 4, "center": [0, 0, 2], "body_name": "boxB"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({"type": "rigid", "a": {"occurrence": "B:1", "face": [0, 0, 4]}, "b": {"occurrence": "A:1", "face": [0, 0, 10]}, "capture": true}),
+        );
+        let identity = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]];
+        run(&mut s, "occurrence.move", json!({"occurrence": "B:1", "base_transform": identity, "translate": [24, 14, -48], "capture": false}));
+        run(&mut s, "component.capture_position", json!({}));
+        let shown = box_b_min(&mut s);
+        if grounded {
+            assert!(near(shown, [-5.0, -5.0, 10.0]), "the joint holds B on A: {shown:?}");
+        }
+        let mut read = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let at = box_b_min(&mut read);
+        assert!(near(at, shown), "grounded A: {grounded}: read again at {at:?}, the session shows {shown:?}");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pair.sc");
+        run(&mut s, "file.save", json!({"path": path, "cache": false}));
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path, "reuse_import": false}));
+        let at = box_b_min(&mut opened);
+        assert!(near(at, shown), "grounded A: {grounded}: opened at {at:?}, the session shows {shown:?}");
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": path, "name": "Pair"}));
+        let at = box_b_min(&mut host);
+        assert!(near(at, shown), "grounded A: {grounded}: inserted at {at:?}, the session shows {shown:?}");
+    }
+}
