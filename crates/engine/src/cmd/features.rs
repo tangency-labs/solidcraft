@@ -3414,8 +3414,23 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         if chains > 1 && !(chained && in_one_chain()) {
             return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
         }
-        found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
-        out.push(hit.q);
+        // Store the accepted edge point, not the nearby cursor position. In particular a
+        // cursor outside the body's box must not make its freshly captured name untrusted.
+        // Only a single, verified named edge may move the pick; ambiguity was checked above.
+        let point = st
+            .bodies
+            .get(row.body)
+            .and_then(|b| {
+                let edge = hit.edge.filter(|_| chains == 1)?;
+                let (_, foot) = edge_foot(&b.body, edge, hit.q)?;
+                let names = solidcraft_doc::naming::edge_names(b);
+                let name = names.get(edge)?;
+                let resolved = solidcraft_doc::naming::locate_edge(b, name, foot).ok()?;
+                (resolved.edge == edge && resolved.verified && resolved.on_point).then_some(foot)
+            })
+            .unwrap_or(hit.q);
+        found.push((row.body, row.name.clone(), point, shown, hit.d));
+        out.push(point);
     }
     if given.is_some() {
         return Ok(EdgePicks { points: out, body: given.map(str::to_string) });

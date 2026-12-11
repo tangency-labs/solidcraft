@@ -1092,3 +1092,43 @@ fn bench_fillet_edge_index_counts() {
         println!("| {what}: bodies' edges listed | {before} | {after} | {:.1}x |", before as f64 / after.max(1) as f64);
     }
 }
+
+#[test]
+fn issue3180_redefine_captures_verified_edge_points_outside_body_box() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-50,-25],"p1":[50,25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":50,"body_name":"Block"}));
+    run(&mut s, "solid.chamfer", json!({"edges":[[0,-25,50],[50,0,50],[0,25,50],[-50,0,50]],"distance":10}));
+    let made = run(&mut s, "solid.fillet", json!({"edges":[[-50,0,40],[0,25,40],[50,0,40]],"radius":2}));
+    let id = made["feature"].as_u64().unwrap();
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":id,"command":"solid.fillet","params":{
+            "edges":[[0,-30,40],[50,0,40],[0,30,40],[-50,0,40]],"radius":"10"
+        }}),
+    );
+    let f = s.doc.feature(id).unwrap();
+    let FeatureKind::Fillet { edges, .. } = &f.kind else { panic!("fillet") };
+    assert_eq!(edges.len(), 4);
+    for (point, reference) in edges.iter().zip(&f.edge_refs) {
+        assert!(point.0.y.abs() <= 25.0 + 1e-6);
+        assert!(point.0.y >= reference.min.y - 1e-6 && point.0.y <= reference.max.y + 1e-6);
+    }
+    // Horizontal sections have area (100-2u)(50-2u). For the r10 round,
+    // zc=40-r*tan(pi/8), u=r-sqrt(r²-(z-zc)²) over a pi/4 arc,
+    // then u=z-40 up to u=10. Integrate u and u² analytically.
+    let r = 10.0_f64;
+    let h = r / 2.0_f64.sqrt();
+    let end = r - h;
+    let sector = h * h + r * r * std::f64::consts::FRAC_PI_4;
+    let i1 = r * h - sector / 2.0 + (100.0 - end * end) / 2.0;
+    let i2 = 2.0 * r * r * h - cad_geom::det::powi(h, 3) / 3.0 - r * sector + (1000.0 - cad_geom::det::powi(end, 3)) / 3.0;
+    let expected = 100.0 * 50.0 * 50.0 - 300.0 * i1 + 4.0 * i2;
+    assert!((volume(&mut s) - expected).abs() < 1e-3);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    assert!((volume(&mut reopened) - expected).abs() < 1e-3);
+}
