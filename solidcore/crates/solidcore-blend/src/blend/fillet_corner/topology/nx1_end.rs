@@ -146,8 +146,7 @@ fn opposite_end_has_own_plane(
     ) else {
         return Ok(false);
     };
-    let Some(cap) = face_by_two_edgeuses(target, eu1::radial(target, a)?, eu1::radial(target, b)?)?
-    else {
+    let Some(cap) = face_by_two_edgeuses(target, Some(a), Some(b), None)? else {
         return Ok(false);
     };
     if eu1::face(target, filleted)? == Some(cap)
@@ -1721,10 +1720,6 @@ impl FilletCorner {
         let mut new_extend_face = None;
         if do_extend {
             let face = need(end_face, "extended end face is null")?;
-            let surface = need(
-                target.face(face)?.surface.as_ref(),
-                "end face without surface",
-            )?;
             // create an extended surface large enough to fill in the endCap requirements
             // At a tangent end the end face is continued as itself: the end rib's shape
             // there depends on how its curvature differs from the rail's face across the
@@ -1735,7 +1730,7 @@ impl FilletCorner {
             } else {
                 crate::surface::extend::Continuity::Tangent
             };
-            let extension_sides = match extend_edge {
+            let tangent_seam = match extend_edge {
                 Some(edge)
                     if tangent_end
                         && tangent_side[0] != tangent_side[1]
@@ -1745,8 +1740,8 @@ impl FilletCorner {
                         && total == 3
                         && pseudo.geoms().len() == 1
                         && matches!(solver, SolverObject::ConstantRadius(_))
-                        && matches!(surface.procedural_blend(), Some(BlendRef::Exact { round, .. })
-                            if round.class == ExactClass::Circle) =>
+                        && matches!(target.face(face)?.surface.as_ref().and_then(Surface::procedural_blend),
+                            Some(BlendRef::Exact { round, .. }) if round.class == ExactClass::Circle) =>
                 {
                     // The other rail ends on a trim of the circular round, inside
                     // its original section. Carry that section along the spine to
@@ -1757,14 +1752,18 @@ impl FilletCorner {
                         None => false,
                     };
                     let angle = crate::math::rad_to_deg(self.tangency_tol_radians);
-                    if other_on_end
-                        && opposite_end_has_own_plane(k, target, filleted, vertex, angle)?
-                    {
-                        tangent_end_extension_sides(k, target, surface, face, edge)?
-                    } else {
-                        &BoxSide::ALL
-                    }
+                    (other_on_end
+                        && opposite_end_has_own_plane(k, target, filleted, vertex, angle)?)
+                    .then_some(edge)
                 }
+                _ => None,
+            };
+            let surface = need(
+                target.face(face)?.surface.as_ref(),
+                "end face without surface",
+            )?;
+            let extension_sides = match tangent_seam {
+                Some(edge) => tangent_end_extension_sides(k, target, surface, face, edge)?,
                 _ => &BoxSide::ALL,
             };
             let new_surface = surface
