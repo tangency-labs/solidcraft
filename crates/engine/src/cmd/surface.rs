@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
-use super::features::{add_feature, axis_param, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
+use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
 use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
@@ -707,7 +707,7 @@ fn midsurface_input(s: &Session, p: &Value, cmd: &str) -> Result<MidsurfaceInput
         match optional_expr(p, key, cmd)? {
             None => Ok(None),
             Some(e) => {
-                let v = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+                let v = built_length(s, &e).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
                 Ok(Some((e, v)))
             }
         }
@@ -1139,7 +1139,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         let refined: Vec<_> =
             forms.iter().zip(&planar).map(|(form, planar)| form.and_then(|(body, refined)| (refined && !planar).then_some(body))).collect();
         if refined.iter().any(Option::is_some) {
-            let length = s.doc.eval(&s.doc.with_design_unit(&thickness, Kind::Length), Kind::Length)?;
+            let length = built_length(s, &s.doc.with_design_unit(&thickness, Kind::Length))?;
             Some(
                 refined
                     .into_iter()

@@ -603,7 +603,7 @@ pub fn extrude_reach(s: &Session, p: &Value) -> Option<f64> {
         };
         return Some(h).filter(|h| h.is_finite());
     }
-    let d = s.doc.eval(&expr(p, "distance")?, Kind::Length).ok()?;
+    let d = built_length(s, &expr(p, "distance")?).ok()?;
     let dir = str_(p, "direction").map(str::to_ascii_lowercase);
     Some(if matches!(dir.as_deref(), Some("negative" | "reverse" | "flip")) { -d } else { d })
 }
@@ -674,7 +674,7 @@ fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, fr
     let start = match p.get("from").and_then(|from| object_target(s, from, base, n, frame)) {
         Some(ObjectTarget::Point(from)) if grouped.is_none() => (from - base).dot(n),
         Some(ObjectTarget::Level(h)) if grouped.is_none() => h,
-        _ => expr(p, "start_offset").and_then(|e| s.doc.eval(&e, Kind::Length).ok()).unwrap_or(0.0),
+        _ => expr(p, "start_offset").and_then(|e| built_length(s, &e).ok()).unwrap_or(0.0),
     };
     let start = if start.is_finite() { start } else { 0.0 };
     let base = base + n * start;
@@ -1203,6 +1203,18 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
             Ok(ProfileSel::Curves { loops, sides: Vec::new() })
         }
         _ => Err(bad(cmd, "`profiles` must be \"all\" or a list")),
+    }
+}
+
+/// The length `e` comes to as the feature reads it when it is rebuilt: a bare number beside a
+/// parameter is in the design's units (`1 - w` in an inch design is 1 in less `w`, #9015), where
+/// [`solidcraft_doc::Document::eval`] reads it as mm.
+pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> {
+    // Only an expression naming a parameter reads differently; the rest need no parameter values.
+    if solidcraft_doc::expr::references(e).is_empty() {
+        s.doc.eval(e, Kind::Length)
+    } else {
+        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), e, Kind::Length)
     }
 }
 
@@ -2415,7 +2427,7 @@ fn thin_regions(
     thin: &ThinWall,
     profiles: &ProfileSel,
 ) -> std::result::Result<Vec<cad_values::Region2>, String> {
-    let length = |e: &str| s.doc.eval(&s.doc.with_design_unit(e, Kind::Length), Kind::Length).map_err(|e| e.to_string());
+    let length = |e: &str| built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| e.to_string());
     let t = length(&thin.thickness)?;
     let (inside, outside) = match thin.side {
         ThinSide::Center => (t / 2.0, t / 2.0),
@@ -3595,7 +3607,7 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         return fillet(s, &q);
     }
     let face = p.get("face").ok_or_else(|| bad(cmd, "needs `face` or `edges`"))?;
-    let d = s.doc.eval(&distance, Kind::Length).map_err(|e| bad(cmd, format!("distance: {e}")))?;
+    let d = built_length(s, &distance).map_err(|e| bad(cmd, format!("distance: {e}")))?;
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
@@ -4052,7 +4064,7 @@ fn combine(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`offset_radius` needs `offset_edges: round`"));
         }
         check_expr(s, r, Kind::Length, cmd, "offset_radius")?;
-        if !s.doc.eval(r, Kind::Length).is_ok_and(|v| v > 0.0) {
+        if !built_length(s, r).is_ok_and(|v| v > 0.0) {
             return Err(bad(cmd, "`offset_radius` must be positive"));
         }
     }
@@ -4163,7 +4175,7 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
     };
     for (key, length) in std::iter::once(("clearance", &clearance)).chain(edge_offset.as_ref().map(|length| ("edge_offset", length))) {
         check_expr(s, length, Kind::Length, cmd, key)?;
-        let value = s.doc.eval(length, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+        let value = built_length(s, length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
         if !value.is_finite() || value < 0.0 {
             return Err(bad(cmd, format!("{key} must be a non-negative length")));
         }
@@ -5502,7 +5514,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
         target.name_picks(&*s.world_state()?);
     }
     let distance = if p.get(&offset).is_some() { req_expr(cmd, p, &offset)? } else { "0 mm".into() };
-    let amount = s.doc.eval(&distance, Kind::Length).map_err(|err| bad(cmd, format!("{offset}: {err}")))?;
+    let amount = built_length(s, &distance).map_err(|err| bad(cmd, format!("{offset}: {err}")))?;
     if !amount.is_finite() || amount < 0.0 {
         return Err(bad(cmd, format!("`{offset}` must be a finite distance of zero or more")));
     }
@@ -6831,7 +6843,7 @@ fn head_recess(s: &Session, cmd: &str, p: &Value) -> Result<Option<HeadRecess>> 
         (None, None | Some(Value::Null)) => Expr::new(format!("{HEAD_GAP_MM} mm")),
         (None, v) => return Err(bad(cmd, format!("`head_gap` {}", expr_problem(v)))),
     };
-    let g = s.doc.eval(gap.as_str(), Kind::Length).map_err(|e| bad(cmd, format!("head_gap: {e}")))?;
+    let g = built_length(s, gap.as_str()).map_err(|e| bad(cmd, format!("head_gap: {e}")))?;
     if !(0.0..=dk).contains(&g) {
         return Err(bad(cmd, format!("`head_gap` must be 0 to {dk} mm (the head's diameter), not {g}")));
     }
@@ -6952,7 +6964,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         if thread.is_none() {
             return Err(bad(cmd, "`thread_depth` requires `thread` (a tapped hole)"));
         }
-        let depth = s.doc.eval(d, Kind::Length).map_err(|e| bad(cmd, format!("`thread_depth`: {e}")))?;
+        let depth = built_length(s, d).map_err(|e| bad(cmd, format!("`thread_depth`: {e}")))?;
         if !depth.is_finite() || depth <= 0.0 {
             return Err(bad(cmd, "`thread_depth` must be finite and positive"));
         }
@@ -7128,7 +7140,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if let Some(tapped) = &tapped
         && (expr(p, "diameter").is_some() || str_(p, "clearance").is_some())
     {
-        let given = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
+        let given = built_length(s, &diameter).map_err(|e| bad(cmd, format!("`diameter`: {e}")))?;
         tapped.check_drill(given, thread_class.as_deref()).map_err(|e| bad(cmd, e))?;
     }
     if let Some(d) = &depth {
@@ -7217,7 +7229,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     }
     match (&kind, &head_clearance) {
         (solidcraft_doc::HoleKind::Countersink { .. }, Some(hc)) => {
-            let v = s.doc.eval(hc, Kind::Length).map_err(|err| bad(cmd, format!("head_clearance: {err}")))?;
+            let v = built_length(s, hc).map_err(|err| bad(cmd, format!("head_clearance: {err}")))?;
             if !(v >= 0.0 && v.is_finite()) {
                 return Err(bad(cmd, "`head_clearance` must be non-negative"));
             }
@@ -7467,14 +7479,14 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     {
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
-            *v = s.doc.eval(e, Kind::Length).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
+            *v = built_length(s, e).map_err(|e| bad(cmd, format!("`references`: {e}")))?;
         }
         let frame = solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true).map_err(|e| bad(cmd, e.to_string()))?;
         return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
-        distances.push(s.doc.eval(&r.distance, Kind::Length).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
+        distances.push(built_length(s, &r.distance).map_err(|e| bad(cmd, format!("`references`: {e}")))?);
     }
     let edges: Vec<(Vec3, Option<&str>)> = references.iter().map(|r| (r.edge.0, None)).collect();
     let frame = solidcraft_doc::hole_reference::reference_frame(&st, at, dir, &edges, true).map_err(|e| bad(cmd, e.to_string()))?;
@@ -8603,7 +8615,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let offset = optional_expr(p, "offset", cmd)?;
     if let Some(o) = &offset {
         check_expr(s, o, Kind::Length, cmd, "offset")?;
-        let value = s.doc.eval(o, Kind::Length).map_err(|err| bad(cmd, format!("offset: {err}")))?;
+        let value = built_length(s, o).map_err(|err| bad(cmd, format!("offset: {err}")))?;
         if !(value >= 0.0 && value.is_finite()) {
             return Err(bad(cmd, solidcraft_doc::THREAD_OFFSET_NEGATIVE));
         }

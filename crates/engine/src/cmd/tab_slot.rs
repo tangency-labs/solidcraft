@@ -9,7 +9,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{Expr, FeatureKind, ModelState, TabSlotRelief};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr};
+use super::features::{add_feature, built_length, check_expr};
 use crate::params::{bad, bool_, expr, expr_problem, str_, vec3};
 use crate::schema::tab_slot::{TabSlotParams, TabSlotResult};
 use crate::schema::{TypedContract, output_schema_for};
@@ -179,7 +179,7 @@ fn relief_args(cmd: &str, p: &Value, o: &mut Map<String, Value>) -> Result<()> {
 fn length_now(s: &Session, e: &Expr, key: &str, cmd: &str) -> Result<f64> {
     check_expr(s, e, Kind::Length, cmd, key)?;
     let typed: Expr = s.doc.with_design_unit(e, Kind::Length).into();
-    let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+    let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
     if !v.is_finite() {
         return Err(bad(cmd, format!("`{key}` must be a finite length")));
     }

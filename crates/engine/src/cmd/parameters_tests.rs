@@ -2262,3 +2262,32 @@ mod param_lookup {
         }
     }
 }
+
+/// #9015: a feature command checks a size as the rebuild reads it. In an inch design with `w`
+/// at 0.2 in, `1 - w` is 0.8 in, not 1 mm less 5.08 mm.
+#[test]
+fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
+    let boxed = || {
+        let mut s = Session::default();
+        run(&mut s, "document.units", json!({"units": "in"}));
+        run(&mut s, "parameters.add", json!({"name": "w", "expression": "0.2"}));
+        run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 1, "corner": [0, 0, 0]}));
+        s
+    };
+    // Press Pull outward by 0.8 in: it read the distance as negative and cut.
+    let mut s = boxed();
+    run(&mut s, "solid.press_pull", json!({"face": [50, 50, 25.4], "distance": "1 - w"}));
+    let top = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(0.0);
+    assert!((top - 101.6 * 101.6 * (25.4 + 20.32)).abs() < 1.0, "{top}");
+
+    for (command, params) in [
+        ("solid.vertex_chamfer", json!({"vertices": [[101.6, 101.6, 25.4]], "distance": "1 - w"})),
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "thread_depth": "1 - w"})),
+        // A 0.1965 in (4.99 mm) drill for an M6 thread.
+        ("solid.hole", json!({"position": [50, 50, 25.4], "thread": "M6", "depth": 22, "diameter": "w - 0.0035"})),
+    ] {
+        let mut s = boxed();
+        run(&mut s, command, params.clone());
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} {params}");
+    }
+}
