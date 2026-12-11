@@ -634,8 +634,9 @@ fn made_face(roles: &[Vec<String>], face: usize, fid: u64) -> Option<Named> {
 /// - the body that face is on is an operand, and exactly one of its faces has that very name
 ///   (an extrude's cap by the end it closes, see [`cap_end_name`]);
 /// - exactly one face of the result is that far cap alone (not merged into a face beside it, not
-///   in pieces), and no other face of the result has one of the names, is a piece of a face that
-///   has, or answers to one as a synonym or an alias: the pushed face itself is gone.
+///   in pieces), and no other face of the result has one of the names, is a piece of the same
+///   face (the pushed face was one piece of a split face), or answers to one as a synonym or an
+///   alias: the pushed face is gone, and nothing else could be taken for it.
 ///
 /// Where any part fails nothing is added and the names are as they were.
 fn pushed_faces(mut named: Vec<Named>, o: &NamingOrigin, h: &History, operands: &[OperandNames]) -> Vec<Named> {
@@ -668,7 +669,10 @@ fn pushed_faces(mut named: Vec<Named>, o: &NamingOrigin, h: &History, operands: 
             });
         let (Some((at, _)), None) = (left.next(), left.next()) else { continue };
         let names: Vec<String> = std::iter::once(pushed.name).chain(pushed.synonyms).collect();
-        let held = |n: &Named| names.iter().any(|name| descends(&n.name, name) || n.synonyms.contains(name) || n.aliases.contains(name));
+        // Another face with a name's stem is the face itself or another piece of it: a piece's
+        // name can find such a face too (the face whole again, `matches_read`), so it stays theirs.
+        let stem = crate::naming::strip_piece;
+        let held = |n: &Named| names.iter().any(|name| stem(&n.name) == stem(name) || n.synonyms.contains(name) || n.aliases.contains(name));
         if named.iter().enumerate().any(|(i, n)| i != at && held(n)) {
             continue;
         }

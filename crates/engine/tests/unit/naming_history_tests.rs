@@ -2571,3 +2571,24 @@ fn an_extrude_that_does_not_start_on_its_face_or_makes_a_new_body_pushes_no_face
         assert!(s.execute("solid.offset_face", &json!({"faces": ["F1:+x"], "body": "Box", "distance": 5})).is_err(), "{params}");
     }
 }
+
+/// One piece of a split face pushed: the name its sketch found it by finds the other piece too,
+/// so no one face of the body before is the pushed one, and the other piece still has the face's
+/// name afterwards. The face the push left answers only to its own name, as on main: by the
+/// pushed piece's name nothing moves it.
+#[test]
+fn a_pushed_piece_of_a_split_face_takes_no_name_while_another_piece_has_the_face_s() {
+    let mut s = Session::default();
+    block(&mut s);
+    slot(&mut s, 5.0);
+    let body = s.model.state().bodies[0].name.clone();
+    let before = listed(&mut s, &body);
+    let (pushed, other) = (named_at(&before, [7.5, 15.0, 10.0]), named_at(&before, [32.5, 15.0, 10.0]));
+    assert_ne!(pushed, other, "{before:?}");
+    let push = run(&mut s, "solid.press_pull", json!({"face": [7.5, 15, 10], "face_body": body, "distance": 5}))["feature"].as_u64().unwrap();
+    let after = listed(&mut s, &body);
+    assert_eq!(named_at(&after, [7.5, 15.0, 15.0]), format!("F{push}:top"), "{after:?}");
+    let _ = s.execute("solid.offset_face", &json!({"faces": [pushed], "body": body, "distance": 1}));
+    let moved = listed(&mut s, &body);
+    assert_eq!(named_at(&moved, [7.5, 15.0, 15.0]), format!("F{push}:top"), "{moved:?}");
+}
