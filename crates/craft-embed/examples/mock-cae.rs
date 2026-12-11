@@ -8,9 +8,11 @@
 
 #[path = "common/logger.rs"]
 mod logger;
+#[path = "common/partner.rs"]
+mod partner;
 
 use craft_embed::ToolSet;
-use craft_embed::app::{AppEnv, EmbeddableApp, Partner};
+use craft_embed::app::{AppEnv, EmbeddableApp};
 
 struct MockCae {
     load: f32,
@@ -125,9 +127,8 @@ impl EmbeddableApp for MockCae {
 fn main() {
     logger::install();
     let app = MockCae { load: 400.0, solved: false, phase: 0.0 };
-    // `--open`: open MockCAD inside as soon as the window is up.
-    let partner =
-        Partner::sibling("MockCAD", "mock-cad").map(|partner| Partner { open_at_start: std::env::args().any(|arg| arg == "--open"), ..partner });
+    // `--open` opens the partner at once; `--partner PATH` opens another app instead of MockCAD.
+    let partner = partner::from_args("MockCAD", "mock-cad");
     if let Err(e) = craft_embed::app::run(app, partner) {
         eprintln!("mock-cae: {e}");
         std::process::exit(1);
