@@ -531,7 +531,9 @@ thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` mak
 R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
 flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
 option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
-`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern.
+`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
+`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
+`new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}
