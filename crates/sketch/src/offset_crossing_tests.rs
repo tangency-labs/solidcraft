@@ -4,6 +4,7 @@
 //! one visits on a 1000-piece outline.
 use super::*;
 use crate::tests::Lcg;
+use cad_geom::det::DetMath;
 use std::cell::Cell;
 
 thread_local! {
@@ -81,7 +82,7 @@ fn line(a: Vec2, b: Vec2) -> Outline {
 }
 
 fn arc(c: Vec2, r: f64, start: f64, sweep: f64) -> Outline {
-    let at = |t: f64| Vec2::new(c.x + r * t.cos(), c.y + r * t.sin());
+    let at = |t: f64| Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin());
     (Shape::Round { c, r, start, sweep }, at(start), at(start + sweep), Some(sweep >= 0.0))
 }
 
@@ -139,7 +140,8 @@ fn random_polygons_and_arcs_agree() {
 #[test]
 fn simple_rings_agree_and_are_not_crossing() {
     for n in [3usize, 4, 7, 50, 999, 1000] {
-        let ring: Vec<Vec2> = (0..n).map(|i| Vec2::new(50.0 * (i as f64 / n as f64 * TAU).cos(), 50.0 * (i as f64 / n as f64 * TAU).sin())).collect();
+        let ring: Vec<Vec2> =
+            (0..n).map(|i| Vec2::new(50.0 * (i as f64 / n as f64 * TAU).det_cos(), 50.0 * (i as f64 / n as f64 * TAU).det_sin())).collect();
         let outline = polygon(&ring);
         assert!(!crosses_itself(&outline, true));
         both(&outline);
@@ -216,8 +218,8 @@ fn wavy(n: usize) -> Vec<Outline> {
         &(0..n)
             .map(|i| {
                 let t = i as f64 / n as f64 * TAU;
-                let r = 40.0 + 6.0 * (12.0 * t).sin();
-                Vec2::new(r * t.cos(), r * t.sin())
+                let r = 40.0 + 6.0 * (12.0 * t).det_sin();
+                Vec2::new(r * t.det_cos(), r * t.det_sin())
             })
             .collect::<Vec<_>>(),
     )

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use crate::Session;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -40,8 +41,8 @@ fn check_centered(s: &Session, opposed: bool) {
             .unwrap()
             .body;
         assert_eq!(body.classify_point(Vec3::new(0.0, 5.0, 3.0)).unwrap(), solidcraft_kernel::PointClass::Outside);
-        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).cos(), 5.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
-        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).cos(), 5.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).det_cos(), 5.0, 1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        assert_eq!(body.classify_point(Vec3::new(sign * 3.0 * (PI / 6.0).det_cos(), 5.0, -1.5)).unwrap(), solidcraft_kernel::PointClass::Inside);
         let bounds = body.mesh(&solidcraft_kernel::MeshTolerance::chord(1e-4)).unwrap().bounds();
         assert!((bounds.min.z + 2.0 * SQRT_2).abs() < 1e-6, "{bounds:?}");
         assert!((bounds.max.z - 2.0 * SQRT_2).abs() < 1e-6, "{bounds:?}");
@@ -49,7 +50,7 @@ fn check_centered(s: &Session, opposed: bool) {
         assert!((inner_x - SQRT_2).abs() < 1e-6, "{bounds:?}");
         let centroid = solidcraft_kernel::measure(body).unwrap().centroid;
         let radial = (2.0 / 3.0) * (64.0 - 8.0) / (16.0 - 4.0);
-        let want_x = radial * (PI / 4.0).sin() / (PI / 4.0);
+        let want_x = radial * (PI / 4.0).det_sin() / (PI / 4.0);
         assert!((centroid.x - sign * want_x).abs() < 0.005, "{centroid:?}");
         assert!((centroid.y - 5.0).abs() < 1e-6);
         assert!(centroid.z.abs() < 1e-6);
@@ -60,7 +61,7 @@ fn check_centered(s: &Session, opposed: bool) {
 fn new_symmetric_revolves_center_material_for_both_axis_signs_and_negative_angles() {
     for sign in [-1.0, 1.0] {
         for angle in ["90 deg", "-90 deg"] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             profile(&mut s, false);
             turn(&mut s, sign, json!({"angle":angle}));
             assert!(matches!(s.doc.find_feature("Turn").unwrap().kind, FeatureKind::Revolve { convention: RevolveConvention::SketchNormal, .. }));
@@ -72,7 +73,7 @@ fn new_symmetric_revolves_center_material_for_both_axis_signs_and_negative_angle
 #[test]
 fn opposed_profiles_use_independent_sweep_axes() {
     for sign in [-1.0, 1.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         profile(&mut s, true);
         turn(&mut s, sign, json!({}));
         check_centered(&s, true);
@@ -82,7 +83,7 @@ fn opposed_profiles_use_independent_sweep_axes() {
 #[test]
 fn two_sided_revolves_use_the_canonical_negative_and_positive_limits() {
     for sign in [-1.0, 1.0] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         profile(&mut s, false);
         turn(&mut s, sign, json!({"direction":"positive","angle":"60 deg","angle2":"30 deg"}));
         let state = s.model.state();
@@ -100,7 +101,7 @@ fn two_sided_revolves_use_the_canonical_negative_and_positive_limits() {
 
 #[test]
 fn legacy_missing_convention_keeps_geometry_through_edit_redefine_undo_and_reopen() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     profile(&mut s, false);
     turn(&mut s, -1.0, json!({"convention":"legacy_axis_start"}));
     let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
@@ -108,7 +109,7 @@ fn legacy_missing_convention_keeps_geometry_through_edit_redefine_undo_and_reope
     for f in saved["features"].as_array_mut().unwrap() {
         f.as_object_mut().unwrap().remove("convention");
     }
-    let mut s = Session::new(Document::from_json(&saved.to_string()).unwrap());
+    let mut s = crate::session_new(Document::from_json(&saved.to_string()).unwrap());
     let original = s.doc.find_feature("Turn").unwrap().kind.clone();
     let check = |s: &Session| {
         assert_eq!(s.doc.find_feature("Turn").unwrap().kind, original);
@@ -141,7 +142,7 @@ fn legacy_missing_convention_keeps_geometry_through_edit_redefine_undo_and_reope
     check_centered(&s, false);
     run(&mut s, "edit.undo", json!({}));
     check(&s);
-    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
     check(&reopened);
     // A newly authored feature in this migrated document uses current semantics.
     turn(&mut s, -1.0, json!({"name":"NewTurn","body_name":"NewTurned"}));
@@ -150,7 +151,7 @@ fn legacy_missing_convention_keeps_geometry_through_edit_redefine_undo_and_reope
 
 #[test]
 fn extent_handle_angles_match_new_and_legacy_material() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     profile(&mut s, false);
     let state = s.model.state();
     let ss = &state.sketches[0];
@@ -175,7 +176,7 @@ fn extent_handle_angles_match_new_and_legacy_material() {
 
 #[test]
 fn symmetric_revolve_preserves_a_translated_rotated_sketch_frame() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"name":"Profile","plane":{"origin":[10,20,30],"x_dir":[0,0,1],"y_dir":[1,0,0]}}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0":[2,0],"p1":[4,10]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -193,7 +194,7 @@ fn symmetric_revolve_preserves_a_translated_rotated_sketch_frame() {
 #[test]
 fn copied_revolves_keep_their_convention_and_angular_material() {
     for convention in ["sketch_normal", "legacy_axis_start"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         profile(&mut s, false);
         turn(&mut s, -1.0, json!({"convention":convention}));
         run(&mut s, "timeline.copy", json!({"features":["Profile","Turn"]}));
@@ -209,14 +210,14 @@ fn copied_revolves_keep_their_convention_and_angular_material() {
             .collect();
         assert_eq!(modes.len(), 2);
         assert_eq!(modes[0], modes[1]);
-        let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        let reopened = crate::session_new(Document::from_json(&s.doc.to_json()).unwrap());
         assert!(reopened.model.state().bodies.iter().any(|mb| mb.body.classify_point(probe).unwrap() == solidcraft_kernel::PointClass::Inside));
     }
 }
 
 #[test]
 fn centered_coplanar_cut_uses_the_actual_angular_interval() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"corner":[2,0,-4],"length":2,"width":10,"height":8,"body_name":"Stock"}));
     profile(&mut s, false);
     turn(&mut s, -1.0, json!({"operation":"cut","targets":["Stock"]}));
@@ -240,7 +241,7 @@ fn one_sided_and_full_revolves_keep_the_existing_material() {
     for angle in ["90 deg", "360 deg"] {
         for sign in [-1.0, 1.0] {
             for convention in ["legacy_axis_start", "sketch_normal"] {
-                let mut s = Session::default();
+                let mut s = crate::session();
                 profile(&mut s, false);
                 turn(&mut s, sign, json!({"angle":angle,"direction":"positive","convention":convention}));
                 let state = s.model.state();
@@ -261,7 +262,7 @@ fn one_sided_and_full_revolves_keep_the_existing_material() {
 fn point_targets_use_each_profiles_canonical_axis_for_both_axis_signs() {
     for sign in [-1.0, 1.0] {
         for opposed in [false, true] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             profile(&mut s, opposed);
             turn(&mut s, sign, json!({"to":[0,5,3]}));
             let state = s.model.state();
@@ -299,7 +300,7 @@ fn point_targets_use_each_profiles_canonical_axis_for_both_axis_signs() {
 
 #[test]
 fn an_axis_target_is_an_actionable_atomic_error_for_new_convention() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     profile(&mut s, false);
     let before = s.doc.to_json();
     let e = s.execute("solid.revolve", &json!({"sketch":"Profile","axis":"Y","to":[0,5,0]})).unwrap_err().to_string();
@@ -311,7 +312,7 @@ fn an_axis_target_is_an_actionable_atomic_error_for_new_convention() {
 fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
     for sign in [-1.0, 1.0] {
         for opposed in [false, true] {
-            let mut s = Session::default();
+            let mut s = crate::session();
             run(&mut s, "solid.cylinder", json!({"base":[0,14,-5],"radius":4,"height":15,"body_name":"Post"}));
             run(&mut s, "sketch.create", json!({"name":"Profile","plane":"XZ"}));
             run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[15,5]}));
@@ -325,14 +326,14 @@ fn curved_targets_keep_only_the_material_before_the_post_for_both_axis_signs() {
             let arcs: Vec<_> = state.bodies.iter().filter(|mb| mb.name != "Post").collect();
             assert_eq!(arcs.len(), if opposed { 2 } else { 1 });
             for side in if opposed { vec![1.0, -1.0] } else { vec![1.0] } {
-                let probe = Vec3::new(side * 12.0 * (PI / 6.0).cos(), 6.0, -2.5);
+                let probe = Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5);
                 let arc = &arcs.iter().find(|mb| mb.body.classify_point(probe).unwrap() == solidcraft_kernel::PointClass::Inside).unwrap().body;
                 assert_eq!(
-                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).cos(), 6.0, -2.5)).unwrap(),
+                    arc.classify_point(Vec3::new(-side * 12.0 * (PI / 6.0).det_cos(), 6.0, -2.5)).unwrap(),
                     solidcraft_kernel::PointClass::Outside
                 );
                 assert_eq!(
-                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).cos(), -6.0, -2.5)).unwrap(),
+                    arc.classify_point(Vec3::new(side * 12.0 * (PI / 6.0).det_cos(), -6.0, -2.5)).unwrap(),
                     solidcraft_kernel::PointClass::Outside
                 );
                 let full = PI * (225.0 - 100.0) * 5.0;
@@ -359,17 +360,19 @@ fn shift_points(v: &mut Value, dx: f64) {
 /// saving and opening, and the revolve follows the axis when it is edited.
 #[test]
 fn construction_axis_revolve_follows_the_axis() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,30,0]},"name":"Axis1"}));
     profile(&mut s, false);
     run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0],"name":"Turn"}));
     let turn = s.doc.find_feature("Turn").unwrap();
-    assert!(matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { name }, .. } if name == "Axis1"));
+    assert!(
+        matches!(&turn.kind, FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } if *feature == s.doc.find_feature("Axis1").unwrap().id)
+    );
     let reopened = Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(reopened.find_feature("Turn").unwrap().kind, turn.kind);
     let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
     assert!((volume(&s) - 60.0 * PI).abs() < 0.05);
-    assert!((volume(&Session::new(reopened)) - 60.0 * PI).abs() < 0.05);
+    assert!((volume(&crate::session_new(reopened)) - 60.0 * PI).abs() < 0.05);
     // Moving the axis 1 mm away from the profile widens the ring: radii 3 to 5 instead of 2 to 4.
     let mut axis = serde_json::to_value(s.doc.find_feature("Axis1").unwrap()).unwrap();
     let def = if axis.get("def").is_some() { axis.get_mut("def") } else { axis.pointer_mut("/kind/def") }.unwrap();
@@ -383,7 +386,7 @@ fn construction_axis_revolve_follows_the_axis() {
 /// behind the revolve breaks it, and moving it back mends it, at once (#9544).
 #[test]
 fn construction_axis_moved_behind_its_revolve_and_back() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,30,0]},"name":"Axis1"}));
     profile(&mut s, false);
     run(&mut s, "solid.revolve", json!({"sketch":"Profile","axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0],"name":"Turn"}));
@@ -402,13 +405,89 @@ fn construction_axis_moved_behind_its_revolve_and_back() {
     assert!((solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume - 60.0 * PI).abs() < 0.05);
 }
 
+/// In the active component: a point `P` at `x`, an axis `Axis1` through it along y, and a half
+/// turn about the axis of the rectangle 2 to 4 mm beside it (60π mm³ when it turns about its own
+/// axis). The revolve's id.
+fn turn_about_own_axis(s: &mut Session, x: f64) -> u64 {
+    run(s, "construct.point.vertex", json!({"point":{"point":[x,0,0]},"name":"P"}));
+    run(s, "construct.axis.two_points", json!({"a":{"construct_point":"P"},"b":{"point":[x,30,0]},"name":"Axis1"}));
+    let sketch = run(s, "sketch.create", json!({"name":"Profile","plane":"XY"}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.rectangle.two_point", json!({"p0":[x + 2.0,0],"p1":[x + 4.0,10]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.revolve", json!({"sketch":sketch,"axis":"Axis1","angle":"180 deg","operation":"new","profiles":[0]}))["feature"].as_u64().unwrap()
+}
+
+/// The volume of each component's bodies, by component.
+fn volumes(s: &Session) -> std::collections::BTreeMap<u64, f64> {
+    let mut out = std::collections::BTreeMap::new();
+    for b in &s.model.state().bodies {
+        *out.entry(b.component).or_insert(0.0) += solidcraft_kernel::measure(&b.body).unwrap().volume;
+    }
+    out
+}
+
+/// Each component holds a point and an axis of the same name, at different places (#11258).
+/// Each revolve turns about the axis of its own component, built on the point of its own
+/// component: after a rebuild, and after saving and opening.
+#[test]
+fn each_component_turns_about_its_own_axis_of_a_shared_name() {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name":"A"}))["component"].as_u64().unwrap();
+    turn_about_own_axis(&mut s, 0.0);
+    // B is a child of A: a component and its parent may hold the same names too.
+    let b = run(&mut s, "component.create", json!({"name":"B","parent":a}))["component"].as_u64().unwrap();
+    turn_about_own_axis(&mut s, 50.0);
+    let check = |s: &Session| {
+        let v = volumes(s);
+        assert_eq!(v.len(), 2, "{v:?}");
+        for c in [a, b] {
+            assert!((v[&c] - 60.0 * PI).abs() < 0.05, "component {c}: {v:?}");
+        }
+    };
+    check(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&s);
+    check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+/// Renaming one component's axis leaves each revolve on its own component's axis: the revolve
+/// keeps the axis by its id (#11258, #28953).
+#[test]
+fn renaming_one_components_axis_leaves_the_other_components_revolve_on_its_own() {
+    let mut s = Session::default();
+    let a = run(&mut s, "component.create", json!({"name":"A"}))["component"].as_u64().unwrap();
+    let turn_a = turn_about_own_axis(&mut s, 0.0);
+    let axis_a = s.doc.features.iter().find(|f| f.component == a && f.name == "Axis1").unwrap().id;
+    let b = run(&mut s, "component.create", json!({"name":"B","parent":0}))["component"].as_u64().unwrap();
+    let turn_b = turn_about_own_axis(&mut s, 50.0);
+    run(&mut s, "timeline.rename", json!({"feature":axis_a,"name":"AxisA"}));
+    let axis_of = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+        FeatureKind::Revolve { axis: solidcraft_doc::AxisRef::Construction { feature }, .. } => s.doc.feature_label(feature.0),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(axis_of(&s, turn_a), "AxisA");
+    assert_eq!(axis_of(&s, turn_b), "Axis1");
+    let check = |s: &Session| {
+        let v = volumes(s);
+        for c in [a, b] {
+            assert!((v[&c] - 60.0 * PI).abs() < 0.05, "component {c}: {v:?}");
+        }
+    };
+    check(&s);
+    run(&mut s, "timeline.compute_all", json!({}));
+    check(&s);
+    let reopened = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(axis_of(&reopened, turn_a), "AxisA");
+    check(&reopened);
+}
+
 /// The two vertical sides of one rectangle are different axes. A two-point rectangle numbers
 /// the max-x side and the min-x side separately; a 120° revolve about each must contain a point
 /// swept about that side and not the point swept about the other (#7452).
 #[test]
 fn rectangle_revolve_about_its_right_edge_differs_from_its_left() {
     for (axis_x, sample_x) in [(30.0, 10.5), (10.0, 29.5)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XY"}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [30, 10]}));
         let id = vertical_line(&s, axis_x);
@@ -441,7 +520,7 @@ fn vertical_line(s: &Session, x: f64) -> String {
 fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
     let dx = point_x - axis_x;
     let t = 80.0_f64.to_radians();
-    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+    Vec3::new(axis_x + dx * t.det_cos(), 5.0, dx.abs() * t.det_sin())
 }
 
 #[test]
@@ -451,7 +530,7 @@ fn construction_axis_revolve_rejects_invalid_axes_atomically() {
         ([0, 0, 1], [0, 30, 1], "does not lie in the sketch plane"),
         ([3, 0, 0], [3, 30, 0], "profile crosses the revolve axis"),
     ] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "construct.axis.two_points", json!({"a":{"point":a},"b":{"point":b},"name":"Axis1"}));
         profile(&mut s, false);
         let before = s.doc.to_json();
@@ -466,7 +545,7 @@ fn construction_axis_revolve_rejects_invalid_axes_atomically() {
 #[test]
 fn world_axis_from_timeline_inspect_round_trips() {
     for (axis, radial, axial) in [("X", Vec3::Y, Vec3::X), ("Y", Vec3::X, Vec3::Y), ("Z", Vec3::X, Vec3::Z)] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"name":"Profile","plane":{"origin":[0,0,0],"x_dir":radial,"y_dir":axial}}));
         run(&mut s, "sketch.rectangle.two_point", json!({"p0":[2,0],"p1":[4,10]}));
         run(&mut s, "sketch.finish", json!({}));
@@ -493,7 +572,7 @@ fn world_axis_from_timeline_inspect_round_trips() {
 
 #[test]
 fn invalid_world_axis_objects_are_rejected_atomically() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     profile(&mut s, false);
     let before = s.doc.to_json();
     for axis in [
@@ -519,7 +598,7 @@ fn invalid_world_axis_objects_are_rejected_atomically() {
 
 #[test]
 fn explicit_axis_origin_takes_expressions_and_follows_parameters() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     profile(&mut s, false);
     let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
@@ -540,7 +619,7 @@ fn explicit_axis_origin_takes_expressions_and_follows_parameters() {
 
 #[test]
 fn explicit_axis_refuses_an_origin_or_dir_it_cannot_read() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     profile(&mut s, false);
     let before = s.doc.to_json();
     for axis in [
@@ -559,7 +638,7 @@ fn explicit_axis_refuses_an_origin_or_dir_it_cannot_read() {
 
 #[test]
 fn surface_revolve_axis_origin_follows_a_parameter() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
     profile(&mut s, false);
     let axis = json!({"origin": ["W / 2 - 20", 0, 0], "dir": [0, 1, 0]});
@@ -577,7 +656,7 @@ fn surface_revolve_axis_origin_follows_a_parameter() {
 #[test]
 fn a_parameter_driven_axis_origin_names_revolve_faces_as_the_numeric_origin_does() {
     let names = |origin: Value| {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "parameters.add", json!({"name": "W", "expression": "40 mm"}));
         profile(&mut s, false);
         run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": {"origin": origin, "dir": [0, 1, 0]}, "operation": "new"}));
@@ -590,7 +669,7 @@ fn a_parameter_driven_axis_origin_names_revolve_faces_as_the_numeric_origin_does
 
 #[test]
 fn symmetric_revolve_of_arc_about_tilted_offset_axis_is_valid() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "diagnostics.validation", json!({"mode":"each_feature"}));
     run(&mut s, "sketch.create", json!({"name":"Profile","plane":"XY"}));
     run(&mut s, "sketch.arc.center_point", json!({"center":[-2,-5],"start":[-1.5,-5],"sweep":180}));
@@ -608,7 +687,7 @@ fn symmetric_revolve_of_arc_about_tilted_offset_axis_is_valid() {
 /// and its diameter lies on a translated revolution axis.
 #[test]
 fn a_translated_split_half_disc_revolves_to_a_sphere() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     let h = 7.0 / SQRT_2;
     run(&mut s, "sketch.create", json!({"name":"Profile","plane":{"origin":[5,8,11],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
     run(&mut s, "sketch.line", json!({"points":[[0,-7],[0,7]]}));
@@ -624,7 +703,7 @@ fn a_translated_split_half_disc_revolves_to_a_sphere() {
     assert_eq!(result["body_count"], 1, "{result}");
     let b = &result["bodies"][0];
     assert_eq!(b["closed"], true, "{b}");
-    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.powi(3) / 3.0).abs() < 1e-6, "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap() - 4.0 * PI * 7.0_f64.det_powi(3) / 3.0).abs() < 1e-6, "{b}");
     assert!((b["area_mm2"].as_f64().unwrap() - 4.0 * PI * 49.0).abs() < 1e-6, "{b}");
     for (i, (lo, hi, c)) in [(-2.0, 12.0, 5.0), (1.0, 15.0, 8.0), (4.0, 18.0, 11.0)].into_iter().enumerate() {
         assert!((b["bbox"]["min"][i].as_f64().unwrap() - lo).abs() < 1e-6, "{b}");
@@ -644,7 +723,7 @@ fn exact_volume(s: &Session, body: &str) -> f64 {
 /// face and two whole flat discs, 3 faces in all, volume π 3² 2 = 18π.
 #[test]
 fn a_rectangle_revolved_about_its_own_edge_has_whole_flat_ends() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"name": "Profile", "plane": "XY"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [3, 2]}));
     run(&mut s, "sketch.finish", json!({}));
@@ -682,7 +761,7 @@ fn a_spline_profile_revolves_30_degrees_either_way() {
     ]);
     let mut volumes = Vec::new();
     for angle in ["30", "-30"] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY"}));
         run(&mut s, "sketch.spline.control_point", json!({"points": points}));
         run(&mut s, "sketch.line", json!({"points": [[46.113582154, 14.461190922], [55, 14.461190922], [55, 3.209898], [35.46267, 3.209898]]}));
@@ -725,7 +804,7 @@ fn a_fit_spline_profile_with_an_out_of_line_point_revolves() {
     for second in [11.3852, 33.8079] {
         let mut points = vec![json!([100.0, 0.0]), json!([98.9821, second])];
         points.extend(tail.as_array().unwrap().iter().cloned());
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
         run(&mut s, "sketch.line", json!({"points": [[0.0, 80.0], [0, 0], [100.0, 0.0]]}));

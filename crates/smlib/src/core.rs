@@ -264,7 +264,7 @@ fn call_on<T: dump::Answer>(
     let r = match caught {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => {
-            code = Some(crate::failure::FailureCode::of_kernel(call, &e));
+            code = Some(e.failure_code(call));
             Err(Error::Solidcore(format!("{call}: {e}")))
         }
         Err(p) => {

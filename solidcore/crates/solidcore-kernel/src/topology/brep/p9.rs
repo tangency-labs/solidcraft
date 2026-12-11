@@ -1500,6 +1500,7 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
         let tolerance = b.edge(edge_id)?.tolerance;
         ignore_status(edge::set_tolerance(b, new_edge, tolerance, true, true))?;
         ignore_status(vertex::set_tolerance(b, new_vertex, tolerance, true, true))?;
+        carry_trim_cover_raise(b, edge_id, new_edge, new_vertex)?;
         insert_brep_entity(b, EntityRef::Edge(new_edge))?;
         insert_brep_entity(b, EntityRef::Vertex(new_vertex))?;
         state.with_env(k, |env| {
@@ -1542,6 +1543,31 @@ pub(crate) fn make_vertex_split_edge_with_curve_identity_state(
             vertex: Some(new_vertex),
         })
     })
+}
+
+/// (not upstream) The split `edge`'s cover raise ([`crate::topology::TrimCoverRaises`]) goes to
+/// its new piece and vertex while each holds the raised tolerance, so fits along them match.
+fn carry_trim_cover_raise(
+    b: &mut Brep,
+    edge: EdgeId,
+    new_edge: EdgeId,
+    new_vertex: VertexId,
+) -> Result<()> {
+    let Some(&(before, after)) = b.trim_cover_raises().edges.get(&edge) else {
+        return Ok(());
+    };
+    if b.edge(edge)?.tolerance.to_bits() != after.to_bits() {
+        return Ok(());
+    }
+    let mut record = b.trim_cover_raises().clone();
+    if b.edge(new_edge)?.tolerance.to_bits() == after.to_bits() {
+        record.edges.insert(new_edge, (before, after));
+    }
+    if b.vertex(new_vertex)?.tolerance.to_bits() == after.to_bits() {
+        record.vertices.insert(new_vertex, (before, after));
+    }
+    b.set_trim_cover_raises(record);
+    Ok(())
 }
 
 /// Inputs for `MakeEdgeInFaceWithVU`. Optional geometry is owned, as the native
@@ -1846,9 +1872,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         b.edgeuse_mut(bottom)?.drop_curve_fail = fail_copy;
         original_trim_owner = Some(top);
     }
-    let distance = (max_dist * max_dist + deviation * deviation).sqrt();
-    b.edge_mut(edge_id)?.tolerance =
-        crate::math::max3(distance, input.curve_zone_tol_3d, b.tolerance());
+    b.edge_mut(edge_id)?.tolerance = crate::math::max3(
+        (max_dist * max_dist + deviation * deviation).sqrt(),
+        input.curve_zone_tol_3d,
+        b.tolerance(),
+    );
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     insert_brep_entity(b, EntityRef::Edge(edge_id))?;
     let mut output = EdgeInFaceOutput {
@@ -3299,6 +3327,58 @@ mod tests {
     use super::*;
     use crate::math::det;
 
+    /// A split edge's kept-trim cover raise goes to the new edge and vertex (#22002), so the
+    /// new piece fits at `before` as the edge did, not at the raised tolerance it was given.
+    #[test]
+    fn a_split_cover_raised_edge_gives_its_raise_to_the_new_edge_and_vertex() {
+        use crate::topology::edgeuse::p3::fit_tolerance;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        b.set_editing_enabled(true);
+        let e = b.edge_list()[0];
+        let before = b.edge(e).unwrap().tolerance;
+        let after = 1e-3;
+        assert!(before < after, "{before:e}");
+        edge::set_tolerance(&mut b, e, after, true, true).unwrap();
+        let mut raises = crate::topology::TrimCoverRaises::default();
+        raises.edges.insert(e, (before, after));
+        b.set_trim_cover_raises(raises);
+        let fit = fit_tolerance(&k, &mut b, e).unwrap();
+        assert_eq!(fit, before);
+
+        let interval = b.edge(e).unwrap().interval;
+        let (first, second, vertex) = crate::heal::stitch::p1::make_vertex_split_edge(
+            &mut k,
+            &mut b,
+            e,
+            (interval.min() + interval.max()) * 0.5,
+        )
+        .unwrap();
+        let new_edge = [first, second]
+            .into_iter()
+            .flatten()
+            .find(|&c| c != e)
+            .unwrap();
+        let vertex = vertex.unwrap();
+        assert_eq!(b.edge(new_edge).unwrap().tolerance, after);
+
+        let raises = b.trim_cover_raises();
+        assert_eq!(raises.edges.get(&e), Some(&(before, after)));
+        assert_eq!(
+            raises.edges.get(&new_edge),
+            Some(&(before, after)),
+            "{raises:?}"
+        );
+        assert_eq!(
+            raises.vertices.get(&vertex),
+            Some(&(before, after)),
+            "{raises:?}"
+        );
+        assert_eq!(fit_tolerance(&k, &mut b, new_edge).unwrap(), fit);
+    }
+
     /// A UV trim curve that cannot be split does not leave the edge split half done
     /// (review of #16956): the split of a box edge whose uses carry trim curves on a
     /// face without surface (the trim split's `NER` on the surface) completes, with the new
@@ -4039,6 +4119,108 @@ mod tests {
             grown >= 2.0 * gap * (1.0 - 1e-12),
             "tolerance {grown} for an end gap {gap}"
         );
+    }
+
+    /// An off-face line drop on a box face: the line lies twice the summed certificates
+    /// above the face (within the drop's own tolerance), so the drop grows the edge to
+    /// cover its measured distance. Returns the output, the bound the two inputs certify
+    /// and the edge's tolerance after the drop.
+    fn off_face_drop() -> Result<(EdgeInFaceOutput, f64, f64)> {
+        use crate::topology::edgeuse::p1 as eu1;
+        let k = &mut Kernel::default();
+        let mut b = crate::primitive::api_primitives::create_box(k, Point3::ZERO, 10.0, 10.0, 10.0)
+            .unwrap();
+        b.set_editing_enabled(true);
+        let eu = b
+            .edgeuses()
+            .ids()
+            .find(|&e| eu1::face(&b, e).is_ok_and(|f| f.is_some()))
+            .unwrap();
+        let Some(face) = eu1::face(&b, eu).unwrap() else {
+            return Err(SolidError::invalid_input(OP, "box edgeuse without a face"));
+        };
+        let Some(opposite) =
+            eu1::cw_edgeuse(&b, eu1::cw_edgeuse(&b, eu).unwrap().unwrap()).unwrap()
+        else {
+            return Err(SolidError::invalid_input(
+                OP,
+                "box edgeuse without an opposite",
+            ));
+        };
+        let (near, far) = (
+            eu1::vertexuse(&b, eu).unwrap().unwrap(),
+            eu1::vertexuse(&b, opposite).unwrap().unwrap(),
+        );
+        let vertex_of = |b: &Brep, vu: VertexuseId| b.vertexuse(vu).unwrap().vertex.unwrap();
+        let (p, q) = (
+            vertex::point(&b, vertex_of(&b, near)).unwrap(),
+            vertex::point(&b, vertex_of(&b, far)).unwrap(),
+        );
+        let crate::surface::surface::SurfaceKind::Plane(plane) =
+            b.face(face).unwrap().surface.as_ref().unwrap().kind()
+        else {
+            return Err(SolidError::invalid_input(OP, "box face is not a plane"));
+        };
+        // The bound the drop certifies is the curve's and the face's tolerances summed;
+        // lift the line twice that, still within the drop's largest tolerance (300 times
+        // the face's), so the drop measures it rather than giving up.
+        let curve_zone_tol_3d = crate::geom::tol::zone_tol3d(k, 1e-7);
+        let bound = crate::geom::tol::constructed_gap_bound(
+            k,
+            curve_zone_tol_3d,
+            b.face(face).unwrap().tolerance,
+        );
+        let lift = plane.evaluate_normal() * (2.0 * bound);
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let key_of = |e: EntityRef| crate::topology::loopuse::notify_ref(e);
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &key_of,
+        };
+        let curve_ref = |e: EdgeId, type_code: i64| crate::geom::object::ObjectRef {
+            key: crate::geom::attribute::ObjectKey(1000 + u64::from(e.index())),
+            type_code,
+        };
+        // no UV trim: the insertion drops the curve onto the face
+        let made = make_edge_in_face_with_vu(
+            k,
+            &mut b,
+            EdgeInFaceInput {
+                face: Some(face),
+                vertices: [Some(near), Some(far)],
+                curve: Some(Curve::from(crate::curve::line::Line::from_points(
+                    p + lift,
+                    q + lift,
+                    3,
+                ))),
+                uv_trim: None,
+                drop_fail: None,
+                interval: Extent1d::from_min_max(0.0, 1.0),
+                orientation: OrientType::Same,
+                curve_zone_tol_3d,
+            },
+            &mut env,
+            &curve_ref,
+        );
+        let made = made?;
+        let tolerance = b.edge(made.edge)?.tolerance;
+        Ok((made, bound, tolerance))
+    }
+
+    #[test]
+    fn an_off_face_curve_grows_the_edge_to_cover_the_drop() {
+        match off_face_drop() {
+            Ok((_, bound, tolerance)) => assert!(
+                tolerance >= 2.0 * bound * (1.0 - 1e-9),
+                "edge tolerance {tolerance} does not cover the {:.3e} gap",
+                2.0 * bound
+            ),
+            Err(e) if e.is_unported_or_cancelled() => {}
+            Err(e) => panic!("a drop was refused: {e:?}"),
+        }
     }
 
     #[test]

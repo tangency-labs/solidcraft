@@ -11,6 +11,7 @@
 
 use super::geom::*;
 use super::mesh::{Mesh, exact_key};
+use cad_geom::det::DetMath;
 use std::collections::HashMap;
 
 /// The boundary between the groups `owner` paints (facets < 0 belong to none, and border nothing): its vertices'
@@ -55,7 +56,7 @@ pub fn turning_at(v: V3, a: V3, b: V3) -> f64 {
     if !(nx > 0.0 && ny > 0.0) {
         return 0.0;
     }
-    std::f64::consts::PI - (dot(x, y) / (nx * ny)).clamp(-1.0, 1.0).acos()
+    std::f64::consts::PI - (dot(x, y) / (nx * ny)).clamp(-1.0, 1.0).det_acos()
 }
 
 /// The groups' outlines: their total turning (in turns) and length.

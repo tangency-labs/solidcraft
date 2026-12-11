@@ -22,15 +22,16 @@
 //! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
 //! the sheet's outline, and walls whose shapes in the flat overlap.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::{Bent, Fold, Query, Rigid2, Rigid3, Surface, curve_through};
+use solidcraft_kernel::api::eval::{CurveEval as _, RecordEval as _, SurfaceEval as _};
 use solidcraft_kernel::api::record::brep::{Face as RecordFace, Loop as Bounds, Shell};
-use solidcraft_kernel::services::brep::eval::{CurveEval, SurfaceEval};
-use solidcraft_kernel::{Body, FaceSurface, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, RecordCurve, RecordEvaluator, RecordSurface, face_surface};
 
 use crate::Result as DocResult;
 use crate::sheet_surface::entry;
@@ -65,9 +66,9 @@ pub(crate) struct Slab<'a> {
 /// from (a roll's angle within half a turn of 0).
 #[derive(Clone, Copy)]
 pub(crate) struct Depth {
-    w: f64,
+    pub(crate) w: f64,
     deeper: Vec3,
-    at: Vec2,
+    pub(crate) at: Vec2,
 }
 
 /// The sheet's material as a shadow is read in it: for a point of space, how deep it lies into
@@ -97,22 +98,22 @@ impl Fibers for Slab<'_> {
     fn depth(&self, p: Vec3) -> Option<Depth> {
         let q = self.from.point(p);
         let side = |inward: bool| if inward { -1.0 } else { 1.0 };
-        let rho = q.x.hypot(q.y);
+        let rho = q.x.det_hypot(q.y);
         let radial = Vec3::new(q.x / rho, q.y / rho, 0.0);
         let (w, deeper, at) = match *self.surface {
             Surface::Plane => (q.z, Vec3::Z, Vec2::new(q.x, q.y)),
             Surface::Cylinder { radius, material_inward } => {
                 let s = side(material_inward);
-                ((rho - radius) * s, radial * s, Vec2::new(q.z, turned(q.y.atan2(q.x), material_inward)))
+                ((rho - radius) * s, radial * s, Vec2::new(q.z, turned(q.y.det_atan2(q.x), material_inward)))
             }
             Surface::Cone { half_angle, material_inward } => {
                 // In the half plane through the axis: along the ruling, and off it.
-                let (sin, cos) = half_angle.sin_cos();
+                let (sin, cos) = half_angle.det_sin_cos();
                 let s = side(material_inward);
                 (
                     (rho * cos - q.z * sin) * s,
                     (radial * cos - Vec3::Z * sin) * s,
-                    Vec2::new(rho * sin + q.z * cos, turned(q.y.atan2(q.x), material_inward)),
+                    Vec2::new(rho * sin + q.z * cos, turned(q.y.det_atan2(q.x), material_inward)),
                 )
             }
         };
@@ -213,7 +214,7 @@ const ON_FORM: f64 = 1e-9;
 /// The flat segments of an edge's piece from its parameter `a` to `b`, where it lies in the plane
 /// of `frame`, which the chart takes rigidly by `place`: a line or a circular arc where the piece
 /// is one (its points within [`ON_FORM`] of it, whatever form its record holds it in), else none.
-fn exact(curve: &CurveEval, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) -> Vec<Seg2> {
+fn exact(curve: &RecordCurve, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) -> Vec<Seg2> {
     const N: usize = 16;
     let from = frame.inverse();
     let pts: Option<Vec<Vec2>> = (0..=N)
@@ -246,7 +247,7 @@ fn exact(curve: &CurveEval, a: f64, b: f64, frame: &Rigid3, place: &Rigid2) -> V
     if !pts.iter().all(|x| (x.dist(center) - radius).abs() <= on) {
         return Vec::new();
     }
-    let angle = |x: Vec2| (x - center).y.atan2((x - center).x);
+    let angle = |x: Vec2| (x - center).y.det_atan2((x - center).x);
     let sweep: f64 = pts.iter().zip(pts.iter().skip(1)).map(|(a, b)| (angle(*b) - angle(*a) + PI).rem_euclid(TAU) - PI).sum();
     // Past a half turn, in halves: an arc's ends stay well apart.
     let n = if sweep.abs() > PI { 2 } else { 1 };
@@ -322,7 +323,12 @@ pub(crate) fn reached(q: &Query, folded: &Folded, walls: &[usize], sag: f64) -> 
 /// [`solidcraft_kernel::same_face_record_surface`] for spline and blend surfaces): a cut leaves
 /// the faces it didn't make on the surfaces they had, even when a boolean shifts operands far from
 /// the origin and back to the last few units of floating-point rounding.
-fn same_surface(a: (Option<FaceSurface>, &RecordFace), b: (Option<FaceSurface>, &RecordFace), tol: f64, region: &solidcraft_geom::Aabb3) -> bool {
+pub(crate) fn same_surface(
+    a: (Option<FaceSurface>, &RecordFace),
+    b: (Option<FaceSurface>, &RecordFace),
+    tol: f64,
+    region: &solidcraft_geom::Aabb3,
+) -> bool {
     match (a.0, b.0) {
         (Some(x), Some(y)) => solidcraft_kernel::same_surface(&x, &y, tol, region),
         (None, None) => solidcraft_kernel::same_face_record_surface(a.1, b.1, tol),
@@ -417,7 +423,7 @@ impl Kind {
 struct Edge {
     e: usize,
     kind: Kind,
-    curve: CurveEval,
+    curve: RecordCurve,
     span: [f64; 2],
     corners: Vec<(f64, usize)>,
 }
@@ -434,7 +440,7 @@ enum End {
 /// form, whose pole a projection can't settle near), and whether its natural normal turns
 /// against the wall's out of the material.
 struct Wall {
-    surface: SurfaceEval,
+    surface: RecordSurface,
     sign: f64,
 }
 
@@ -499,7 +505,7 @@ impl Reader<'_> {
 
     /// Where wall `f`'s leaning changes along `curve` between parameters `a`, where it widens
     /// the hole as `wa` says, and `b`.
-    fn corner(&self, curve: &CurveEval, f: usize, (mut a, wa): (f64, bool), mut b: f64) -> Result<f64, String> {
+    fn corner(&self, curve: &RecordCurve, f: usize, (mut a, wa): (f64, bool), mut b: f64) -> Result<f64, String> {
         for _ in 0..64 {
             let m = 0.5 * (a + b);
             let p = curve.point(m).ok_or_else(|| format!("an edge of the cut on {} can't be read", self.name))?;
@@ -634,7 +640,7 @@ impl Reader<'_> {
             }
             let next = self.onto(f, p + dir * step, step * 4.0).and_then(|(g, _)| self.settle(f, g));
             let turned = next.and_then(|x| way(x, Some(dir)).map(|w| (x, w)));
-            let Some((x, w)) = turned.filter(|(_, w)| w.dot(dir) >= (TAU / 40.0).cos()) else {
+            let Some((x, w)) = turned.filter(|(_, w)| w.dot(dir) >= (TAU / 40.0).det_cos()) else {
                 if step <= self.tol * 10.0 {
                     return Err(lost());
                 }
@@ -659,7 +665,7 @@ impl Reader<'_> {
                 }
             }
             path.push(x);
-            if w.dot(dir) > (TAU / 160.0).cos() {
+            if w.dot(dir) > (TAU / 160.0).det_cos() {
                 step = (step * 1.5).min(self.step);
             }
             (p, dir) = (x, w);
@@ -738,7 +744,7 @@ pub(crate) fn shadow(
     let rec = q.record();
     let mine: BTreeSet<usize> = walls.iter().copied().collect();
     let wall = |f: usize, face: &solidcraft_kernel::api::record::brep::Face| -> Option<Wall> {
-        let surface = SurfaceEval::new(&face.surface).ok()?;
+        let surface = RecordEvaluator::default().surface(&face.surface).ok()?;
         // Its side from a point of its edges where the record's own normal is had.
         let sign = face.loops.iter().find_map(|l| {
             let Bounds::Edges { edges } = l else { return None };
@@ -784,7 +790,7 @@ pub(crate) fn shadow(
                 };
                 if seen.insert(e) {
                     let edge = nth(&rec.edges, e, "edge")?;
-                    let curve = CurveEval::new(edge.parameters()).map_err(|_| unread())?;
+                    let curve = RecordEvaluator::default().curve(edge.parameters()).map_err(|_| unread())?;
                     edges.push(Edge { e, kind, curve, span: edge.interval, corners: Vec::new() });
                 }
             }
@@ -1203,6 +1209,7 @@ fn nest(loops: Vec<Loop2>) -> Result<Vec<Region2>, String> {
 mod tests {
     use cad_values::{Loop2, Region2, Vec2, Vec3};
     use solidcraft_feature_sheet_metal::{Query, Rigid3, Surface};
+    use solidcraft_kernel::api::eval::RecordEval as _;
 
     use super::{Edge, Folded, Kind, Reader, Slab, components, reached, shadow, within};
     use crate::DocError;
@@ -1247,7 +1254,7 @@ mod tests {
         let slab = Slab::new(&surface, Rigid3::IDENTITY, 2.0);
         let rec = body.record();
         let first = rec.edges.first().expect("a box has edges");
-        let curve = solidcraft_kernel::services::brep::eval::CurveEval::new(first.parameters()).expect("a box's edge");
+        let curve = solidcraft_kernel::RecordEvaluator::default().curve(first.parameters()).expect("a box's edge");
         let r = Reader { q: &q, slab: &slab, surfaces: Vec::new(), tol: 1e-6, sag: 1e-3, step: 0.1, name: "the panel" };
         let stale = Edge { e: rec.edges.len() + 3, kind: Kind::Rim { far: false, wall: 0 }, curve, span: first.interval, corners: Vec::new() };
         assert_eq!(r.crossing(&stale, 0, Vec3::ZERO), Err("an edge of the cut on the panel can't be read".to_string()));

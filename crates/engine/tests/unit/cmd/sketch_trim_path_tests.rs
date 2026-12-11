@@ -26,7 +26,7 @@ fn sketch(s: &Session) -> solidcraft_sketch::Sketch {
 }
 
 fn new_sketch() -> Session {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     s
 }
@@ -189,6 +189,22 @@ fn hostile_paths_fail_cleanly() {
         assert_eq!(sketch(&s), before, "{p}");
     }
     // Outside a sketch.
-    let mut none = Session::default();
+    let mut none = crate::session();
     assert!(none.execute("sketch.trim.path", &json!({"points": [[0, -1], [0, 1]]})).is_err());
+}
+
+/// A path across a projected edge trims it live (#8979), as a click with `sketch.trim` does: the
+/// kept piece is the sketch's own and the edge stays whole in its link, hidden.
+#[test]
+fn a_path_across_a_projected_edge_cuts_a_live_piece() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 10]], "ids": ["cut"]}));
+    let r = run(&mut s, "sketch.trim.path", json!({"points": [[5, -3], [5, 3]]}));
+    assert_eq!(r["trimmed"].as_array().map(Vec::len), Some(1), "{r}");
+    let sk = sketch(&s);
+    let sources: Vec<&str> = sk.curves.iter().enumerate().filter(|(i, _)| sk.cut_source_of(*i)).map(|(_, c)| c.id.as_str()).collect();
+    assert_eq!(sources.len(), 1, "one projected edge was cut: {sources:?}");
+    assert!(sk.curves.iter().any(|c| c.cut_from.as_deref() == Some(sources[0]) && c.link.is_none()));
 }
