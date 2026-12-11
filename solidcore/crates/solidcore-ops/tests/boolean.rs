@@ -8940,8 +8940,12 @@ fn a_ball_beside_a_half_torus_s_seam_is_cut_as_clear_of_it() {
 
 /// A ball of radius 10 revolved about z (its seam meridian in the xz plane on +x) less a box
 /// whose face lies in the plane `gap` beside the seam meridian's plane, on either side of it,
-/// the seam on the side kept: cut as the same box turned 40 degrees about z (the same faces and
-/// volume). The face meets the sphere in a circle, which has no UV curve.
+/// the seam on the side kept: one valid solid of the closed-form volume
+/// 2/3 π 10³ + π (10² gap − gap³ / 3), as the same box turned 40 degrees about z cuts it. The face
+/// meets the sphere in a circle, which has no UV curve, so the seam keeps the tolerant rule;
+/// dropping its contact on the surface proof alone left the face with partially coincident edges.
+/// The poles lie `gap` from the face as well, so the face count is not compared with the turned
+/// box's.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's operands, not ops computing geometry
 fn a_box_face_beside_a_sphere_s_seam_meridian_cuts_as_one_clear_of_it() {
@@ -8970,14 +8974,15 @@ fn a_box_face_beside_a_sphere_s_seam_meridian_cuts_as_one_clear_of_it() {
     for gap in [1e-7, 1e-6] {
         for side in [1.0, -1.0] {
             let what = format!("gap {gap} side {side}");
+            let want = 2.0 / 3.0 * PI * 1e3 + PI * (1e2 * gap - gap * gap * gap / 3.0);
             let control = format!("control, {what}");
-            let (faces, want) = cut_counted(
+            let (_, turned_v) = cut_counted(
                 ball(),
                 round_tripped(&turned(slab(gap, side), 40f64.to_radians())),
                 &control,
             );
-            let (f, v) = cut_counted(ball(), round_tripped(&slab(gap, side)), &what);
-            assert_eq!(f, faces, "{what}");
+            assert!((turned_v - want).abs() <= 1e-8 * want, "{control}: {turned_v} vs {want}");
+            let (_, v) = cut_counted(ball(), round_tripped(&slab(gap, side)), &what);
             assert!((v - want).abs() <= 1e-8 * want, "{what}: {v} vs {want}");
         }
     }
