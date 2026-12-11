@@ -173,7 +173,7 @@ fn grazes_multiple_sides(point: &TsectPnt) -> bool {
     // Starting a trace clears its seed's deviation. Only promote a seed
     // whose residual is within rounding of the position comparison.
     let rounding = gamma(16) * a.max_dimension().max(b.max_dimension());
-    if !rounding.is_finite() || !(point.deviation <= rounding && a.distance(b) <= rounding) {
+    if !(rounding.is_finite() && point.deviation <= rounding && a.distance(b) <= rounding) {
         return false;
     }
     let Ok(tangent) = point.crv_deriv().unitize() else {
