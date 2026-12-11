@@ -2716,7 +2716,8 @@ fn an_entry_with_host_ui_false_stays_out_of_the_plugins_group_and_menu() {
         serde_json::from_value(value).unwrap()
     };
     let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
-    let mut plugin = listed("agent", vec![declared("design", json!({"host_ui": false})), declared("form", json!({})), declared("run", json!({"host_ui": false}))]);
+    let mut plugin =
+        listed("agent", vec![declared("design", json!({"host_ui": false})), declared("form", json!({})), declared("run", json!({"host_ui": false}))]);
     plugin.panel_entries = ["design".to_owned()].into();
     app.plugin_menu.listed = vec![plugin];
     assert_eq!(
