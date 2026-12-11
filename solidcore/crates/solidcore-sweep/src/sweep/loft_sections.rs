@@ -5009,8 +5009,7 @@ mod tests {
         let shift = 1e6;
         let c = centroid(&conic_capped_rectangle(999.0, (shift, shift)));
         assert!(
-            (c.x - (shift + 10.0)).abs() < 1e-6
-                && (c.y - (shift + 0.833_273_297_235)).abs() < 1e-6,
+            (c.x - (shift + 10.0)).abs() < 1e-6 && (c.y - (shift + 0.833_273_297_235)).abs() < 1e-6,
             "centre {c:?}"
         );
     }
