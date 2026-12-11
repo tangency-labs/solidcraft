@@ -789,7 +789,10 @@ fn drive_with_contact_within(
         }
         // A drive moves nothing in a joined group nothing fixed reaches (#26373): the solve places
         // the group's parts, but the trial keeps them where the design has them.
-        place_grounded(s, &held)
+        let sol = place_grounded(s, &held);
+        // A part kept at the mirror image of a moved one follows it, as a refresh places it.
+        super::component::mirror::follow_in_drive(s);
+        sol
     };
     // With contact sets enabled, place at t = 0 before building contact geometry. Otherwise skip
     // the t = 0 solve unless the target pose has conflicts and needs to distinguish pre-existing
@@ -1837,6 +1840,9 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
     let mut points = Vec::new();
     let mut stop = (None, Value::Null, Value::Null);
     for k in 0..n {
+        if s.stop.is_stopped() {
+            return Err(EngineError::Other("the motion trace was stopped".into()));
+        }
         let want = plan(&mut t, k, n)?;
         let (r, _) = drive_with_contact(&mut t, &want, &given)?;
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));

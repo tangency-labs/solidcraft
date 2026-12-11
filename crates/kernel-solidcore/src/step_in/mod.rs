@@ -30,7 +30,7 @@ pub use checks::ImportChecks;
 pub use checks::ImportHeals;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
-pub use store::{ImportStore, set_import_store, wait_for_kept_imports, with_import_store};
+pub use store::{ImportStore, finish_kept_imports, set_import_store, wait_for_kept_imports, with_import_store};
 
 /// The representation the file's unlisted topology is read as, under an id the reader keeps for
 /// it (it is used only when the file's representations hold nothing to read).
@@ -40,6 +40,23 @@ const UNLISTED: u64 = u64::MAX;
 /// unlisted topology ([`UNLISTED`]) a shell or face on its own too.
 fn body_item(rep: u64, name: &str) -> bool {
     solidcore_step::topology::is_solid_item(name) || tessellated::is_name(name) || (rep == UNLISTED && solidcore_step::topology::is_body_item(name))
+}
+
+/// Whether the file declares `item` a surface: a surface model read as its open shells (a model
+/// with closed shells beside open ones is read as one item per shell, and its open part is the
+/// model item), an open shell, or a face on its own. Such an item is open by definition, so its
+/// open body is no defect. A solid, a closed shell, and a model of closed shells only are
+/// declared closed, and an open body made of one is.
+fn declared_open(ex: &Exchange, item: u64) -> bool {
+    let open_shell = |id: u64| ex.get(id).is_some_and(|e| matches!(e.name(), "OPEN_SHELL" | "ORIENTED_OPEN_SHELL"));
+    let Some(e) = ex.get(item) else { return false };
+    match e.name() {
+        "SHELL_BASED_SURFACE_MODEL" => {
+            e.params().get(1).and_then(Param::as_list).is_some_and(|shells| shells.iter().filter_map(Param::as_ref_id).any(open_shell))
+        }
+        "OPEN_SHELL" | "ORIENTED_OPEN_SHELL" | "ADVANCED_FACE" | "FACE_SURFACE" | "FACE" | "ORIENTED_FACE" => true,
+        _ => false,
+    }
 }
 
 /// Deepest assembly nesting followed.
@@ -74,7 +91,8 @@ pub struct ImportedBody {
     /// name; empty for a solid outside any product).
     pub path: Vec<String>,
     /// The name of the assembly occurrence (instance) that holds the body: the usage's name in
-    /// the file, else its id. `None` for a body of a root product or outside any product.
+    /// the file, else its id, as [`StepNode::occurrence`]. `None` for a body of a root product or
+    /// outside any product, and when the usage's name and id are both placeholders.
     pub instance: Option<String>,
     /// The body is a closed solid (false: faces were left out, or the file had a surface model).
     pub closed: bool,
@@ -148,6 +166,11 @@ impl StepMetadata {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StepNode {
     pub name: String,
+    /// The name of the usage that places this product in its parent: the file's name for the
+    /// occurrence (a board tool's reference designator, `R1`), else its id, whichever says
+    /// something ([`placeholder_occurrence`]). `None` for a root, and when neither does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<String>,
     /// Placement in the parent (column-major 4×4, millimetres).
     pub transform: [[f64; 4]; 4],
     /// Product metadata the file gives this product (part number, description, revision, free
@@ -1419,7 +1442,9 @@ impl Reader {
                             };
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
-                        if !part.closed && part.refused.is_none() {
+                        // A declared surface is open by definition; the note is for a solid or a
+                        // closed shell whose faces do not close.
+                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) {
                             self.note(IssueKind::OpenBody, Some(item), 0, format!("{label}: imported as an open body (the shell is not closed)"));
                         }
                     }
@@ -1585,11 +1610,11 @@ impl Reader {
         }
     }
 
-    /// The name of an assembly occurrence: the usage's name, else its id.
+    /// The name of an assembly occurrence: the usage's name, else its id, the first that is no
+    /// placeholder ([`placeholder_occurrence`]).
     fn occurrence_name(&self, nauo: u64) -> Option<String> {
         let p = self.ex.get(nauo)?.params();
-        let name = p.get(1).and_then(Param::as_str).filter(|s| !s.trim().is_empty()).or_else(|| p.first().and_then(Param::as_str))?;
-        Some(name.trim().to_string()).filter(|n| !n.is_empty())
+        [p.get(1), p.first()].into_iter().flatten().filter_map(Param::as_str).map(str::trim).find(|n| !placeholder_occurrence(n)).map(str::to_string)
     }
 
     fn product_name(&self, pd: u64) -> String {
@@ -1879,6 +1904,7 @@ impl Reader {
         let name = self.product_name(pd);
         let mut node = StepNode {
             name: name.clone(),
+            occurrence: instance.map(str::to_string),
             transform: local,
             metadata: StepMetadata::default(),
             bodies: Vec::new(),
@@ -1984,6 +2010,21 @@ fn generic_name(n: &str) -> bool {
                 && n.get(prefix.len()..)
                     .is_some_and(|s| s.chars().all(|c| c.is_ascii_digit() || c.is_ascii_whitespace() || matches!(c, '_' | '-' | '(' | ')')))
         })
+}
+
+/// An occurrence name that says nothing about the occurrence: a [`placeholder_name`], or a label a
+/// writer makes from the place of the occurrence in its own document (`=>[0:1:1:9]`, which board
+/// tools' exports give inner occurrences).
+fn placeholder_occurrence(n: &str) -> bool {
+    placeholder_name(n) || writer_label(n)
+}
+
+/// `=>[` and `]` around numbers joined by `:`.
+fn writer_label(n: &str) -> bool {
+    n.trim()
+        .strip_prefix("=>[")
+        .and_then(|s| s.strip_suffix(']'))
+        .is_some_and(|tag| tag.split(':').all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
 }
 
 fn usable(text: &str) -> bool {
@@ -2499,6 +2540,7 @@ impl LiveReading {
             }
             tree.push(StepNode {
                 name: "Import".into(),
+                occurrence: None,
                 transform: identity,
                 metadata: StepMetadata::default(),
                 bodies,
@@ -2525,6 +2567,7 @@ impl LiveReading {
                 rd.rep_bodies(UNLISTED, &identity, &[], "Import", None, &mut bodies, 0);
                 tree.push(StepNode {
                     name: "Import".into(),
+                    occurrence: None,
                     transform: identity,
                     metadata: StepMetadata::default(),
                     bodies,
@@ -2671,7 +2714,18 @@ impl LiveReading {
             checks::ImportChecks::start(jobs, heals, rd.workers, over)
         };
         if rd.bodies.is_empty() {
-            let why = warnings.first().cloned().unwrap_or_else(|| "the file has no solids".into());
+            // Warnings are sorted by text, so a property note can precede every failed solid.
+            let failures: Vec<_> = report
+                .issues
+                .iter()
+                .filter(|issue| matches!(issue.kind, IssueKind::NotImported | IssueKind::Refused))
+                .map(|issue| issue.detail.as_str())
+                .collect();
+            let why = if failures.is_empty() {
+                warnings.into_iter().next().unwrap_or_else(|| "the file has no solids".into())
+            } else {
+                failures.join("; ")
+            };
             return Err(KernelError::Failed(match self.body_index {
                 Some(index) => format!("STEP body_index {index} could not be imported ({why})"),
                 None => format!("STEP import: no bodies ({why})"),

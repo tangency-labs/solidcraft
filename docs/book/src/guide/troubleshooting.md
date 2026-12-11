@@ -70,6 +70,12 @@ window gets: in safe mode, with the software renderer chosen, with OpenGL chosen
 when `WGPU_BACKEND` names the API (that API is used as it is). `SOLIDCRAFT_GPU_PROBE=off` skips
 it and `SOLIDCRAFT_GPU_PROBE=always` runs it every launch.
 
+The test has 6 seconds. Some drivers, often a laptop's discrete GPU waking up, are slower than that
+to start but work: the log then says the driver "did not finish its start-up test in 6 s". Give it
+longer with `SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS`, in milliseconds from 500 to 60000 (on Windows,
+`setx SOLIDCRAFT_GPU_PROBE_TIMEOUT_MS 20000`, then start SolidCraft again), and press **Try again**
+so the kept result is tested again.
+
 ## A design won't open or hangs while opening
 
 - **A design that stopped the app while it was being reopened is skipped once.** If SolidCraft

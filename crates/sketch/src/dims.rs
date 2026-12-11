@@ -104,6 +104,29 @@ fn line_ends(sk: &Sketch, l: usize) -> Option<(Vec2, Vec2)> {
     }
 }
 
+/// Whether a click at `at` on circle or arc `c` lies on its far side from `other`, a line or
+/// another circle or arc: clearly in the half of the circle that faces away from it (#26202). A
+/// dimension between them then goes to the far edge of `c`. False for any other pair, when the
+/// side cannot be told (`other` passes through the centre of `c`, or the centres coincide) and
+/// when one circle lies inside the other. The maths is `cad_geom::sketch`'s.
+pub fn picked_far_side(sk: &Sketch, c: usize, other: usize, at: Vec2) -> bool {
+    let round = |i: usize| matches!(sk.curves.get(i).map(|x| &x.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    if c == other || !round(c) {
+        return false;
+    }
+    let (Some(centre), Some(radius)) = (sk.center(c), sk.radius(c)) else { return false };
+    if let Some((a, b)) = line_ends(sk, other) {
+        cad_geom::sketch::far_half_from_line(centre, radius, a, b, at)
+    } else if round(other) {
+        match (sk.center(other), sk.radius(other)) {
+            (Some(o), Some(r)) => cad_geom::sketch::far_half_from_circle(centre, radius, o, r, at),
+            _ => false,
+        }
+    } else {
+        false
+    }
+}
+
 /// The frame of a dimension constraint (None for geometric constraints).
 pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
     use ConstraintKind::*;
@@ -153,14 +176,14 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
             let p0 = if matches!(k, LinearDiameter { .. }) { foot * 2.0 - q } else { foot };
             DimFrame::Linear { p0, p1: q, dir: unit(q - foot, d.perp()) }
         }
-        LineCircleDistance { l, c, .. } => {
+        LineCircleDistance { l, c, far, .. } => {
             // From the line to the circle's edge point nearest it (beyond it when the line cuts
-            // the circle), along the line's normal.
+            // the circle), or with `far` the one farthest from it, along the line's normal.
             let (a, b) = line_ends(sk, l)?;
             let (centre, r) = (sk.center(c)?, sk.radius(c)?);
             let d = unit(b - a, Vec2::X);
             let normal = unit(centre - (a + d * (centre - a).dot(d)), d.perp());
-            let p1 = centre - normal * r;
+            let p1 = if far { centre + normal * r } else { centre - normal * r };
             let p0 = a + d * (p1 - a).dot(d);
             DimFrame::Linear { p0, p1, dir: unit(p1 - p0, normal) }
         }
@@ -174,13 +197,17 @@ pub fn dim_frame(sk: &Sketch, k: &ConstraintKind) -> Option<DimFrame> {
         }
         CircleCircleDistance { a, b, circles, .. } => {
             // Along the line through the centres, between the edge points that face each other:
-            // for nested circles, where the inner one comes nearest the outer one.
+            // for nested circles, where the inner one comes nearest the outer one. A far edge is
+            // the edge point that faces away from the other circle.
             let ((ca, ra), (cb, rb)) = ((sk.center(a)?, sk.radius(a)?), (sk.center(b)?, sk.radius(b)?));
             let u = unit(cb - ca, Vec2::X);
             let (p0, p1) = match circles {
                 TwoCircles::Nested if ra >= rb => (cb + u * rb, ca + u * ra),
                 TwoCircles::Nested => (ca - u * ra, cb - u * rb),
                 TwoCircles::Apart | TwoCircles::Crossing => (ca + u * ra, cb - u * rb),
+                TwoCircles::Overall => (ca - u * ra, cb + u * rb),
+                TwoCircles::FarA => (ca - u * ra, cb - u * rb),
+                TwoCircles::FarB => (ca + u * ra, cb + u * rb),
             };
             DimFrame::Linear { p0, p1, dir: u }
         }
@@ -267,12 +294,11 @@ pub enum LinearAxis {
 pub fn linear_axis(a: Vec2, b: Vec2, text_at: Vec2) -> LinearAxis {
     let d = b - a;
     let len = d.len();
-    let along = (text_at - a).dot(d) / len;
-    let margin = len / 10.0;
-    if d.x.abs() <= 1e-9 * len || d.y.abs() <= 1e-9 * len || !along.is_finite() || (-margin..=len + margin).contains(&along) {
+    if d.x.abs() <= 1e-9 * len || d.y.abs() <= 1e-9 * len {
         return LinearAxis::Aligned;
     }
-    let pull = text_at - if along < 0.0 { a } else { b };
+    let Some(end) = cad_geom::sketch::end_passed(a, b, text_at) else { return LinearAxis::Aligned };
+    let pull = text_at - end;
     if pull.y.abs() >= pull.x.abs() { LinearAxis::Horizontal } else { LinearAxis::Vertical }
 }
 

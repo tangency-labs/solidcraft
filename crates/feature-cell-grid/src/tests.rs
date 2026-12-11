@@ -3222,6 +3222,34 @@ fn hostile_sketched_cells_are_refused_and_never_panic() {
     assert!(matches!(plan_sketch(&open, &sk_square(), &spec), Err(CellGridError::Field(_))));
 }
 
+/// A regular polygon of `n` sides round the origin, its corners `r` from it.
+fn sk_ngon(n: u32, r: f64) -> Loop2 {
+    let pts: Vec<(f64, f64)> = (0..n)
+        .map(|k| {
+            let a = f64::from(k) / f64::from(n) * 2.0 * PI;
+            (r * a.det_cos(), r * a.det_sin())
+        })
+        .collect();
+    polygon(&pts)
+}
+
+#[test]
+fn a_sketched_cell_of_many_pieces_reaches_fewer_cells() {
+    // A cell of 256 pieces, 10 mm apart, over a field that reaches 30,276 of them: 7.8
+    // million pieces, 1.3 GB of segments, more than the largest built-in grid holds (100,000
+    // polygons of 64 sides). It gets a quarter of the cells a cell of 64 pieces gets.
+    let field = [rect(0.0, 0.0, 1740.0, 1740.0)];
+    let spec = sk_spec(Clip::Whole);
+    let many = sk_cell(sk_ngon(256, 3.9), None, 10.0, 10.0, 0.0);
+    match plan_sketch(&field, &many, &spec) {
+        Err(CellGridError::TooManyCells { max, .. }) => assert_eq!(max, 25_000),
+        other => panic!("{:?}", other.map(|p| p.cells.len())),
+    }
+    // On a field it can fill, it plans as before.
+    let plan = plan_sketch(&[rect(0.0, 0.0, 100.0, 100.0)], &many, &spec).unwrap();
+    assert_eq!(plan.whole, 100);
+}
+
 #[test]
 fn a_voronoi_keep_out_too_near_the_outline_keeps_its_cells_whole_and_the_rest_filled() {
     // 1.5 from the left edge, between one and two webs: moved out it would cross the outline

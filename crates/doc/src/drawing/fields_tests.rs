@@ -68,6 +68,42 @@ fn the_drawings_fields() {
     assert_eq!(shown(&d, 0, None, number()), "");
 }
 
+/// Without its own, a drawing takes the project, number, author and organisation of the component
+/// its sheet documents (the design's Design Properties, for the design itself): its part number
+/// before its name. Its own properties come first.
+#[test]
+fn the_drawing_takes_the_documented_components_properties_without_its_own() {
+    let mut d = drawing();
+    let mut metadata = Metadata::default();
+    for (key, value) in [("project", "Manjimup Substation"), ("part_number", "1766-02-0011"), ("author", "RB"), ("organization", "Elite")] {
+        metadata.set(Owner::Design, key, json!(value)).unwrap();
+    }
+    let design =
+        Component { name: "Stringer", metadata: &metadata, properties: None, name_split: None, material: None, mass: None, sheet_metal: None };
+    let keys = ["project", "number", "author", "organization"];
+    let read = |d: &Drawing, component| keys.map(|key| shown(d, 0, component, vec![field(Source::Drawing, key)]));
+    assert_eq!(read(&d, Some(design)), ["Manjimup Substation", "1766-02-0011", "RB", "Elite"]);
+    assert_eq!(read(&d, None), ["", "", "", ""]);
+    Arc::make_mut(&mut d.properties).set(Owner::Design, "author", json!("Sam Rivera")).unwrap();
+    assert_eq!(read(&d, Some(design))[2], "Sam Rivera", "its own author first");
+}
+
+/// The design's own finish and material, from its Design Properties, read as the component's
+/// `properties.finish` and `material` when nothing else gives them.
+#[test]
+fn a_part_property_answers_a_free_property_field_of_its_name() {
+    let d = drawing();
+    let mut metadata = Metadata::default();
+    metadata.set(Owner::Design, "finish", json!("Mill finish")).unwrap();
+    metadata.set(Owner::Design, "material", json!("AS/NZS 3678 Gr 250")).unwrap();
+    let design =
+        Component { name: "Stringer", metadata: &metadata, properties: None, name_split: None, material: None, mass: None, sheet_metal: None };
+    let read = |key: &str, component| shown(&d, 0, component, vec![field(Source::Component, key)]);
+    assert_eq!(read("properties.finish", Some(design)), "Mill finish");
+    assert_eq!(read("material", Some(design)), "AS/NZS 3678 Gr 250");
+    assert_eq!(read("material", Some(Component { material: Some("Steel"), ..design })), "Steel", "what the bodies are made of first");
+}
+
 /// The drawing's language is a field for the ISO 7200 language cell (#20121): its code in capitals,
 /// whatever case or region it was saved with.
 #[test]
