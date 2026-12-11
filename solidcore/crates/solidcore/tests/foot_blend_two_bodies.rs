@@ -267,16 +267,17 @@ fn a_rod_standing_on_a_plate_gets_its_bead_round_its_foot() {
     );
 }
 
-/// A notch cut through the base behind the web (x from 20 to 30, y from 40 to 60): a leg of
-/// 20 along the base puts the toes in it, off the base's top but on its plane. Refused,
-/// naming no face (two bodies), with the largest leg whose toes stay on it, 15 (to the
-/// notch's side at x = 30), which passes; both bodies unchanged.
+/// A notch cut into the base from its edge to behind the web (x from -1 to 30, y from 40 to 60):
+/// a leg of 20 along the base puts the toes in it, off the base's top but on its plane. The notch
+/// is part of the top's outer boundary, not a hole the bead could be built over (#24180 W19 item
+/// 2). Refused, naming no face (two bodies), with the largest leg whose toes stay on it, 15 (to
+/// the notch's side at x = 30), which passes; both bodies unchanged.
 #[test]
 fn a_toe_in_a_notch_of_the_other_body_s_face_is_refused_with_the_leg_that_fits() {
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
     let (web, side, base, _) = tee(&mut k);
-    let notch = block(&mut k, [20.0, 40.0, -1.0], [10.0, 20.0, 12.0]);
+    let notch = block(&mut k, [-1.0, 40.0, -1.0], [31.0, 20.0, 12.0]);
     let base = boolean_difference(&mut k, base, notch).unwrap();
     let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
     let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
@@ -375,12 +376,12 @@ fn a_plate_standing_on_a_pocket_floor_gets_its_bead_in_the_corner() {
 }
 
 /// A hole through the base (x from 40 to 44, y from 41 to 49) under the bead's strip on it,
-/// between the stations (every 10 along the joint) where the toes and the sides are read:
-/// the toes at x = 39 are on the base's top and the root beside it, but the strip runs over
-/// the hole. Refused by the strip's proof, naming no face (two bodies), with the largest leg
-/// whose strip stays on the top: 1, to the hole's side at x = 44; that leg passes.
+/// between the stations (every 10 along the joint) where the toes and the sides are read: the
+/// toes at x = 39 are on the base's top and the root beside it, and the strip runs over the hole.
+/// The hole doesn't cross the joint, so the root and the throat are whole: the bead is built over
+/// it (#24180 W19 item 2), the triangle of legs 6 along the 100 (1800), and neither part changes.
 #[test]
-fn a_hole_under_the_strip_between_the_stations_is_refused_with_the_leg_that_fits() {
+fn a_hole_under_the_strip_is_built_over() {
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
     let (web, side, base, _) = tee(&mut k);
@@ -389,27 +390,209 @@ fn a_hole_under_the_strip_between_the_stations_is_refused_with_the_leg_that_fits
     let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
     let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
     let before = state(&k, &web, &base);
+    let (v, inside) = bead(
+        &mut k,
+        (&web, side),
+        (&base, top),
+        &joint,
+        |p| {
+            (39.0 - SLACK..=45.0 + SLACK).contains(&p.x)
+                && (10.0 - SLACK..=16.0 + SLACK).contains(&p.z)
+        },
+        ACCURACY,
+    );
+    assert!(inside, "the bead left the corner");
+    assert!((v - 1800.0).abs() <= ACCURACY * 1800.0, "{v}");
+    assert!(state(&k, &web, &base) == before, "a part changed");
+}
+
+/// Which toe lies over a hole (#24180 W19 item 2): the hole under the strip of the test above is
+/// under the base's toe (the second side), not the web's; a whole tee has none, so the bead built
+/// there tells of no hole.
+#[test]
+fn the_hole_under_the_strip_is_found_on_its_side() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, top) = tee(&mut k);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let whole = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    assert_eq!(
+        whole
+            .strips_over_holes(&k, [&web, &base], [LEG, LEG], &[])
+            .unwrap(),
+        [false, false]
+    );
+    let hole = block(&mut k, [40.0, 41.0, -1.0], [4.0, 8.0, 12.0]);
+    let base = boolean_difference(&mut k, base, hole).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let before = state(&k, &web, &base);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    assert_eq!(
+        blend
+            .strips_over_holes(&k, [&web, &base], [LEG, LEG], &[])
+            .unwrap(),
+        [false, true]
+    );
+    assert!(state(&k, &web, &base) == before, "a part changed");
+}
+
+/// A round hole through the base on the joint (radius 5 about x = 45, y = 50) cuts it: the web's
+/// foot lies on the base from y = 0 to 45 and from 55 to 100, two stretches. A hole that cuts the
+/// joint is a gap, not a hole under the toe (one hole, one notice: the ruling on #29090): each
+/// stretch's bead is built, and no toe is told to lie over a hole. (A hole cutting the joint line
+/// at a slant gives no stretch at all, as before: `of_faces` reads no step beside the root at the
+/// cut, so such a weld is refused before any toe is asked.)
+#[test]
+fn a_hole_cutting_the_joint_is_a_gap_not_a_hole_under_the_toe() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, _) = tee(&mut k);
+    let hole = create_cylinder(&mut k, Point3::new(45.0, 50.0, -1.0), 5.0, 12.0).unwrap();
+    let base = boolean_difference(&mut k, base, hole).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let found = joints_found_between(&k, &web, side, &base, top).unwrap();
+    assert_eq!(found.len(), 2, "{found:?}");
+    for joint in &found {
+        let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint.curve).unwrap();
+        blend
+            .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
+            .unwrap();
+        assert_eq!(
+            blend
+                .strips_over_holes(&k, [&web, &base], [LEG, LEG], &[])
+                .unwrap(),
+            [false, false]
+        );
+    }
+}
+
+/// A hole through the base (x from 38 to 44, y from 44 to 56) that a station's toe, at x = 39,
+/// lands in: the toe is over the hole, on the face once its holes are ignored, and the bead is
+/// built over it.
+#[test]
+fn a_toe_inside_a_hole_at_a_station_is_built_over() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let (web, side, base, _) = tee(&mut k);
+    let hole = block(&mut k, [38.0, 44.0, -1.0], [6.0, 12.0, 12.0]);
+    let base = boolean_difference(&mut k, base, hole).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
+    let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
+    blend
+        .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
+        .unwrap();
+}
+
+/// A boss standing on the base on the strip (x from 40 to 44, y from 41 to 49, 5 high): its rim
+/// on the base's top is concave, so it is no hole, and the bead, which would run into it, is
+/// still refused with the leg that fits.
+#[test]
+fn a_boss_on_the_strip_is_still_refused() {
+    use solidcore::boolean::api_brep::boolean_union;
+    let mut k = kernel();
+    let (web, side, base, _) = tee(&mut k);
+    let boss = block(&mut k, [40.0, 41.0, 10.0], [4.0, 8.0, 5.0]);
+    let base = boolean_union(&mut k, base, boss).unwrap();
+    let top = face_at(&k, &base, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = line([45.0, 0.0, 10.0], [45.0, 100.0, 10.0]);
     let blend = FootBlend::of_faces(&k, &web, side, &base, top, &joint).unwrap();
     let err = blend
         .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
         .unwrap_err();
     assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
-    let debug = format!("{err:?}");
+}
+
+/// A rod only 3 high standing on the plate, legs 6: the toe up the rod runs past its top. The
+/// rod's side has its top circle as a loop too, but that loop runs round the cylinder (it is not
+/// measured as a hole), so the toe past it is still off the face and the bead is refused, with a
+/// leg no longer than the rod.
+#[test]
+fn a_toe_past_a_short_rod_s_end_is_still_refused() {
+    let mut k = kernel();
+    let plate = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 3.0).unwrap();
+    let side = face_at(&k, &rod, [65.0, 50.0, 10.0], [65.0, 50.0, 13.0]);
+    let top = face_at(&k, &plate, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let joint = Curve::from(create_circle(Point3::new(50.0, 50.0, 10.0), 15.0).unwrap());
+    let blend = FootBlend::of_faces(&k, &rod, side, &plate, top, &joint).unwrap();
+    let err = blend
+        .toes_on_bodies(&k, [&rod, &plate], [LEG, LEG], &[])
+        .unwrap_err();
+    let fit = err.fit().unwrap_or_else(|| panic!("no fit: {err:?}"));
+    assert!(fit.size <= 3.0 + ZONE + SLACK, "{}", fit.size);
+}
+
+/// Which loops of a face are holes (#24180 W19 item 2): a hole through the base and a pocket in it
+/// are (inner loops, clockwise, every rim edge convex); a boss standing on the base is not (its
+/// rim is concave), nor is anything on a rod's side face. A toe over the hole is on the face once
+/// the face's holes are ignored, and not before; away from the hole the answer is the same.
+#[test]
+fn faces_tell_their_holes_from_bosses_and_ends() {
+    use solidcore::blend::foot_blend::bead_end::{
+        dropped, face_holds, face_holds_over_holes, hole_loops,
+    };
+    use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
+    use solidcore::topology::face::p2::surface;
+    let mut k = kernel();
+    let top_of = |k: &Kernel, b: &Brep| face_at(k, b, [50.0, 0.0, 10.0], [0.0, 50.0, 10.0]);
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let hole = block(&mut k, [40.0, 41.0, -1.0], [4.0, 8.0, 12.0]);
+    let mut holed = boolean_difference(&mut k, base, hole).unwrap();
+    let top = top_of(&k, &holed);
+    assert_eq!(hole_loops(&k, &mut holed, top).unwrap().len(), 1, "a hole");
+    let uv = |k: &Kernel, b: &Brep, p: [f64; 3]| {
+        let s = surface(b, top).unwrap().unwrap().clone();
+        let domain = s.natural_uv_domain_with_nurb(k).unwrap();
+        dropped(k, &s, &domain, Point3::new(p[0], p[1], p[2]), None)
+            .unwrap()
+            .unwrap()
+    };
+    let over = uv(&k, &holed, [42.0, 45.0, 10.0]);
     assert!(
-        debug.contains("LegPastFace") && debug.contains("face: None"),
-        "{debug}"
+        !face_holds(&k, &mut holed, top, over).unwrap(),
+        "in the hole"
     );
-    let fit = err.fit().unwrap();
-    assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
     assert!(
-        fit.size >= 1.0 - bracket(1.0) - ZONE && fit.size <= 1.0 + ZONE + SLACK,
-        "{}",
-        fit.size
+        face_holds_over_holes(&k, &mut holed, top, over).unwrap(),
+        "holes ignored"
     );
-    blend
-        .toes_on_bodies(&k, [&web, &base], [LEG, fit.size], &[])
-        .unwrap();
-    assert!(state(&k, &web, &base) == before, "a part changed");
+    // away from the hole, ignoring holes changes nothing
+    for p in [[20.0, 20.0, 10.0], [150.0, 50.0, 10.0]] {
+        let at = uv(&k, &holed, p);
+        assert_eq!(
+            face_holds_over_holes(&k, &mut holed, top, at).unwrap(),
+            face_holds(&k, &mut holed, top, at).unwrap(),
+            "{p:?}"
+        );
+    }
+
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let pocket = block(&mut k, [40.0, 41.0, 5.0], [4.0, 8.0, 6.0]);
+    let mut pocketed = boolean_difference(&mut k, base, pocket).unwrap();
+    let top = top_of(&k, &pocketed);
+    assert_eq!(
+        hole_loops(&k, &mut pocketed, top).unwrap().len(),
+        1,
+        "a pocket"
+    );
+
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let boss = block(&mut k, [40.0, 41.0, 10.0], [4.0, 8.0, 5.0]);
+    let mut bossed = boolean_union(&mut k, base, boss).unwrap();
+    let top = top_of(&k, &bossed);
+    assert!(
+        hole_loops(&k, &mut bossed, top).unwrap().is_empty(),
+        "a boss is no hole"
+    );
+
+    let mut rod = create_cylinder(&mut k, Point3::new(50.0, 50.0, 10.0), 15.0, 50.0).unwrap();
+    let side = face_at(&k, &rod, [65.0, 50.0, 10.0], [65.0, 50.0, 60.0]);
+    assert!(
+        hole_loops(&k, &mut rod, side).unwrap().is_empty(),
+        "a rod's side has none"
+    );
 }
 
 /// The hole under the web's foot (x from 40 to 50, y from 40 to 60): the joint crosses it,
@@ -592,31 +775,24 @@ fn an_edge_of_a_curved_face_beyond_the_root_is_not_on_the_strip() {
 }
 
 /// A pocket cut into the rod's face on the strip (x from 48 to 52, y from 62 to 68, z from 11 to
-/// 14): its edges on the rod's face, fitted where the pocket's walls meet the cylinder, lie on the
-/// strip between 1 and 4 from the root. On a curved support the strip's enclosure clears only an
-/// edge outside it, so these stay on it and the strip is refused, naming no face (two bodies), with
-/// a leg that fits: at most 1 past the margins, to the pocket's lower edge, and at least 1 less
-/// twice the strip's margin (the fit tolerance): where the proof on that fitted edge, an arc beside
-/// the joint's arc, stops deciding, the search for the fit goes on below it down to the margin;
-/// that leg passes.
+/// 14): its rim on the rod's face is convex, a hole in the face that doesn't cross the joint, so
+/// the bead is built over it (#24180 W19 item 2): a hole under the toe on a curved support.
 #[test]
-fn a_pocket_in_a_curved_face_on_the_strip_is_refused_with_the_leg_that_fits() {
-    pocket_refused_with_the_leg_that_fits(11.0);
+fn a_pocket_in_a_curved_face_on_the_strip_is_built_over() {
+    pocket_built_over(11.0);
 }
 
-/// The same pocket with its lower edge 2.99 from the root: the first leg the search for the fit
-/// tries, half the leg asked (3), reaches it within the strip's margin, where the proof does not
-/// finish. That leg is taken as not holding and the search goes on below it, so the strip is
-/// refused with the leg that fits (about 2.99), not as not proved.
+/// The same pocket with its lower edge 2.99 from the root, where the strip's proof once stopped
+/// deciding at the first leg the fit's search tried: built over too.
 #[test]
-fn a_pocket_at_the_first_leg_tried_is_refused_with_the_leg_that_fits() {
-    pocket_refused_with_the_leg_that_fits(12.99);
+fn a_pocket_at_the_first_leg_tried_is_built_over() {
+    pocket_built_over(12.99);
 }
 
 /// The rod of the tests above with a pocket cut into its face from `bottom` to 14 (x from 48 to
-/// 52, y from 62 to 68), legs 6: refused as off the face, naming no face, with a leg within the
-/// margins of `bottom - 10` (the pocket's lower edge's distance from the root) that passes.
-fn pocket_refused_with_the_leg_that_fits(bottom: f64) {
+/// 52, y from 62 to 68), legs 6: the toes hold, the pocket ignored as a hole; both bodies
+/// unchanged.
+fn pocket_built_over(bottom: f64) {
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
     let plate = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
@@ -628,25 +804,8 @@ fn pocket_refused_with_the_leg_that_fits(bottom: f64) {
     let joint = Curve::from(create_circle(Point3::new(50.0, 50.0, 10.0), 15.0).unwrap());
     let before = state(&k, &rod, &plate);
     let blend = FootBlend::of_faces(&k, &rod, side, &plate, top, &joint).unwrap();
-    let err = blend
-        .toes_on_bodies(&k, [&rod, &plate], [LEG, LEG], &[])
-        .unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{err}");
-    let debug = format!("{err:?}");
-    assert!(
-        debug.contains("LegPastFace") && debug.contains("face: None"),
-        "{debug}"
-    );
-    let fit = err.fit().unwrap();
-    assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
-    let edge = bottom - 10.0;
-    assert!(
-        fit.size >= edge - 2.0 * SLACK - ZONE && fit.size <= edge + ZONE + SLACK,
-        "{}",
-        fit.size
-    );
     blend
-        .toes_on_bodies(&k, [&rod, &plate], [fit.size, LEG], &[])
+        .toes_on_bodies(&k, [&rod, &plate], [LEG, LEG], &[])
         .unwrap();
     assert!(state(&k, &rod, &plate) == before, "a part changed");
 }
@@ -765,8 +924,9 @@ fn a_fault_trimming_a_face_s_edge_is_the_joints_error_in_either_order() {
 
 /// A web only 3 high with a hole through it from 1 to 2 above the base (y from 41 to 49),
 /// legs 6: no toe up the web at 6, and the leg its feet are found at, 3, puts the web's strip
-/// over the hole. Refused as a station with no toe, with a leg a retry passes: the strip's, 1
-/// (to the hole's lower side), not the feet's; both bodies unchanged.
+/// over the hole. The hole doesn't cross the joint, so the strip is built over it (#24180 W19
+/// item 2): refused as a station with no toe, with the leg the web's height allows, 3, which a
+/// retry passes; both bodies unchanged.
 #[test]
 fn a_station_with_no_toe_names_a_leg_the_faces_hold() {
     use solidcore::boolean::api_brep::boolean_difference;
@@ -787,7 +947,7 @@ fn a_station_with_no_toe_names_a_leg_the_faces_hold() {
     let fit = err.fit().unwrap_or_else(|| panic!("no fit: {err:?}"));
     assert_eq!(fit.measure, FitMeasure::Leg, "{err}");
     assert!(
-        fit.size >= 1.0 - bracket(1.0) - ZONE && fit.size <= 1.0 + ZONE + SLACK,
+        fit.size >= 3.0 - bracket(3.0) - ZONE && fit.size <= 3.0 + ZONE + SLACK,
         "{}",
         fit.size
     );
@@ -800,7 +960,7 @@ fn a_station_with_no_toe_names_a_leg_the_faces_hold() {
 /// A hole through the base under the strip's middle (x from 40 to 44, y from 45 to 55) and a
 /// weld over the first 30 of the joint only: the strip is proved over that span, its point on
 /// the face at the span's middle, so the hole past the span refuses nothing. Over the whole
-/// joint the hole is under the strip: refused.
+/// joint the hole is under the strip, and the bead is built over it (#24180 W19 item 2).
 #[test]
 fn a_hole_past_the_weld_s_span_does_not_refuse_it() {
     use solidcore::boolean::api_brep::boolean_difference;
@@ -817,10 +977,9 @@ fn a_hole_past_the_weld_s_span_does_not_refuse_it() {
     blend
         .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[span])
         .unwrap();
-    let err = blend
+    blend
         .toes_on_bodies(&k, [&web, &base], [LEG, LEG], &[])
-        .unwrap_err();
-    assert!(format!("{err:?}").contains("LegPastFace"), "{err:?}");
+        .unwrap();
     assert!(state(&k, &web, &base) == before, "a part changed");
 }
 
@@ -996,6 +1155,49 @@ fn a_joint_found_from_both_faces_or_at_one_station_is_found_once() {
             (cut.length - 2.0).abs() <= 6.0 * ZONE && (cut.edge_length - 140.0).abs() <= 1e-9,
             "{cut:?}"
         );
+    }
+}
+
+/// A gap in a joint is told from a part's end (#24180 W19). A web from y = 0 to 140 on a base from
+/// y = 0 to 100 with a slot through it under the web's foot (y from 30 to 50): the web's foot lies
+/// on the base from y = 0 to 30 and from 50 to 100, two joints cut short. The ends at the slot, at
+/// y = 30 and 50, face another stretch of the same edge: a gap. The end at y = 100 is where the
+/// base ends, and y = 0 is the web's own end, neither a gap.
+#[test]
+fn a_joint_cut_at_a_slot_tells_the_gap_from_the_part_s_end() {
+    use solidcore::blend::weld_bead::joints_found_between;
+    use solidcore::boolean::api_brep::boolean_difference;
+    let mut k = kernel();
+    let base = block(&mut k, [0.0; 3], [100.0, 100.0, 10.0]);
+    let slot = block(&mut k, [40.0, 30.0, -1.0], [20.0, 20.0, 12.0]);
+    let base = boolean_difference(&mut k, base, slot).unwrap();
+    let top = face_at(&k, &base, [20.0, 10.0, 10.0], [0.0, 10.0, 10.0]);
+    let web = block(&mut k, [45.0, 0.0, 10.0], [10.0, 140.0, 50.0]);
+    let side = face_at(&k, &web, [45.0, 70.0, 10.0], [45.0, 0.0, 35.0]);
+    for (name, found) in [
+        (
+            "web first",
+            joints_found_between(&k, &web, side, &base, top).unwrap(),
+        ),
+        (
+            "base first",
+            joints_found_between(&k, &base, top, &web, side).unwrap(),
+        ),
+    ] {
+        assert_eq!(found.len(), 2, "{name}: {found:?}");
+        for joint in &found {
+            let Some(cut) = joint.cut_short else {
+                panic!("{name}: cut short: {joint:?}");
+            };
+            let interval = joint.curve.natural_interval();
+            let ys = [interval.min(), interval.max()]
+                .map(|t| joint.curve.evaluate_point(&k, t).unwrap().y);
+            let at_slot = ys.map(|y| (y - 30.0).abs() < 1.0 || (y - 50.0).abs() < 1.0);
+            let at_base_end = ys.map(|y| (y - 100.0).abs() < 1.0);
+            assert_eq!(cut.gaps, at_slot, "{name}: {ys:?} {cut:?}");
+            let part_ends = [0, 1].map(|i| cut.ends[i] && !cut.gaps[i]);
+            assert_eq!(part_ends, at_base_end, "{name}: {ys:?} {cut:?}");
+        }
     }
 }
 
