@@ -927,8 +927,8 @@ pub fn arc_length(curve: &Curve, interval: Option<[f64; 2]>) -> Result<f64> {
 }
 
 /// Exact length of the whole ellipse about `center` that lies in the plane of unit `normal`, its
-/// major axis running to `major_end` and its minor radius `minor_radius`: the frame is the
-/// major direction and `normal` × it, the radii the distance to `major_end` and `minor_radius`,
+/// major axis running to `major_end` and its minor radius `minor_radius`: the frame is
+/// [`cad_geom::frame::ellipse_axes`]'s and the radii its major radius and `minor_radius`,
 /// measured as [`arc_length`] measures an ellipse record over a full turn.
 ///
 /// # Errors
@@ -940,21 +940,15 @@ pub fn ellipse_length_in_plane(
     normal: [f64; 3],
     minor_radius: f64,
 ) -> Result<f64> {
-    let point = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
-    let major = point(major_end) - point(center);
-    let x = major.unitize().map_err(|_| Error::Argument)?;
-    let y = point(normal)
-        .unitize()
-        .map_err(|_| Error::Argument)?
-        .cross(x);
-    let frame = solidcore_record::brep::Frame {
-        origin: center,
-        x_axis: x.to_array(),
-        y_axis: y.to_array(),
-    };
+    let (x_axis, y_axis, major) = cad_geom::frame::ellipse_axes(center, major_end, normal)
+        .ok_or(Error::Argument)?;
     let ellipse = Curve::Ellipse {
-        frame,
-        radii: [major.length(), minor_radius],
+        frame: solidcore_record::brep::Frame {
+            origin: center,
+            x_axis,
+            y_axis,
+        },
+        radii: [major, minor_radius],
     };
     arc_length(&ellipse, Some([0.0, std::f64::consts::TAU]))
 }
