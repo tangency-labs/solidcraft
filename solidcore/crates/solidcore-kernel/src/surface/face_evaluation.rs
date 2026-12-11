@@ -11,7 +11,9 @@
 //! rounding no longer halves the one before (Newton's quadratic steps have reached the noise of
 //! the evaluations, which dither (u, v) in their last bits), and is refused (`NotConverged`) past
 //! the cap.
-//! Nothing is sampled, and the steps are a function of the inputs alone.
+//! A stalled step with negative coordinate curvature tries the ends of that parameter interval
+//! and resumes from a strictly closer point. All evaluations use the exact surface, and the
+//! steps are a function of the inputs alone.
 //!
 //! Not upstream. Deviations: none (no upstream counterpart). No recursion.
 
@@ -167,6 +169,8 @@ pub fn nearest(k: &Kernel, f: &FaceSurface, p: Point3, guess: [f64; 2]) -> Resul
         let (fu, fv) = (r.dot(su), r.dot(sv));
         let (guu, guv, gvv) = (su.dot(su), su.dot(sv), sv.dot(sv));
         let (a, b, c) = (guu + r.dot(suu), guv + r.dot(suv), gvv + r.dot(svv));
+        let negative_u = a < 0.0;
+        let negative_v = c < 0.0;
         let det = a * c - b * b;
         // Newton where the Hessian is positive, else Gauss-Newton (the first fundamental form)
         let (a, b, c, det) = if det > 0.0 && a > 0.0 && det.is_finite() {
@@ -189,6 +193,33 @@ pub fn nearest(k: &Kernel, f: &FaceSurface, p: Point3, guess: [f64; 2]) -> Resul
         let settled =
             size <= 4.0 * f64::EPSILON || (size <= f64::EPSILON.sqrt() && size >= 0.5 * last);
         last = size;
+        // A small Gauss-Newton step can also mean a stationary maximum. Before
+        // accepting it, escape along a coordinate with negative distance curvature.
+        // The box ends give bounded steps without a parameter-dependent tolerance.
+        if settled && (negative_u || negative_v) {
+            let mut best = uv;
+            let mut distance = r.length();
+            let ends = [
+                (negative_u, Point2::new(f.uv_domain.u_min(), uv.y)),
+                (negative_u, Point2::new(f.uv_domain.u_max(), uv.y)),
+                (negative_v, Point2::new(uv.x, f.uv_domain.v_min())),
+                (negative_v, Point2::new(uv.x, f.uv_domain.v_max())),
+            ];
+            for (negative, candidate) in ends {
+                if negative {
+                    let trial = (f.surface.evaluate_point(k, candidate)? - p).length();
+                    if trial < distance {
+                        best = candidate;
+                        distance = trial;
+                    }
+                }
+            }
+            if best != uv {
+                uv = best;
+                last = f64::INFINITY;
+                continue;
+            }
+        }
         uv = next;
         if settled {
             let point = f.surface.evaluate_point(k, uv)?;
