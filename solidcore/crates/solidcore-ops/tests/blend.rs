@@ -14559,24 +14559,45 @@ fn tab_side_round_reaches_the_curved_seam_of_an_earlier_round() {
     .unwrap();
     assert_eq!(result.dropped, [false]);
     assert_eq!(body.solid_count().unwrap(), 1);
-    // Each end gains the rail vertices, and the original end seam keeps its
-    // corner. Two rails and two ribs replace the original side edge.
-    assert_eq!(topology(), [15, 22, 9, 1]);
+    // Each end vertex is replaced by two rail vertices. Two rails and two
+    // ribs replace the original side edge and bound one new face.
+    assert_eq!(topology(), [14, 21, 9, 1]);
     let check = body.check(CheckLevel::All).unwrap();
     assert!(check.is_valid(), "{check}");
-    assert!(volume(&body) > before, "a concave side round adds material");
+    // The added area per full section is the integral of the bore arc less
+    // the R1 arc over x in [2.5, 3.625]. The first 10 mm of the tab have the
+    // full section, and the rib closes before 10 + 10.2 mm along the bore.
+    let area = 0.277_481_721_81;
+    let added = volume(&body) - before;
+    assert!((10.0 * area..=20.2 * area).contains(&added), "{added}");
 
     let (_, brep) = kernel_copy(&body);
-    let round_faces = brep
+    let round_faces: Vec<_> = brep
         .face_list()
         .iter()
-        .filter(|&&f| {
+        .copied()
+        .filter(|&f| {
             let surface = face::surface(&brep, f).unwrap().unwrap();
             matches!(surface.kind(), SurfaceKind::Cone(cone)
                 if cone.is_cylinder() && cone.radius(0.0) == 1.0)
         })
-        .count();
-    assert_eq!(round_faces, 1, "one cylindrical R1 round along the side");
+        .collect();
+    let [round_face] = round_faces.as_slice() else {
+        panic!("expected one cylindrical R1 round along the side: {round_faces:?}");
+    };
+    assert!(
+        brep.edge_list().iter().any(|&e| {
+            let neighbors = edge::faces(&brep, e, None).unwrap();
+            neighbors.contains(round_face)
+                && neighbors.iter().any(|&f| {
+                    matches!(
+                        face::surface(&brep, f).unwrap().unwrap().kind(),
+                        SurfaceKind::BSpline(_)
+                    )
+                })
+        }),
+        "the new round must end on the earlier spline round"
+    );
 }
 
 fn tube_walls(profile: &[Curve]) -> Body {
