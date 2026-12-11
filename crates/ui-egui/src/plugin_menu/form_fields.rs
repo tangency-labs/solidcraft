@@ -46,15 +46,15 @@ pub(super) fn field_row(app: &SolveApp, ui: &mut egui::Ui, plugin: &Listed, fiel
         let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, value, lo, hi);
         return (false, changed);
     }
-    if let (Some((lo, hi)), Input::Typed(text)) = (field.slider, &mut *input) {
-        if text.trim().is_empty() {
-            let mut value = lo;
-            let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, &mut value, lo, hi);
-            if changed {
-                *input = Input::Number(value);
-            }
-            return (false, changed);
+    if let (Some((lo, hi)), Input::Typed(text)) = (field.slider, &mut *input)
+        && text.trim().is_empty()
+    {
+        let mut value = lo;
+        let (_, changed) = number_slider(ui, &field.key, &field.label, &field.kind, &mut value, lo, hi);
+        if changed {
+            *input = Input::Number(value);
         }
+        return (false, changed);
     }
     let images = if matches!(input, Input::Choice(_)) { images(ui, plugin, field) } else { Vec::new() };
     desktop_fields(ui, |host| describe_field(app, host, plugin, field, input, images))
@@ -271,7 +271,7 @@ pub(super) fn describe_field(
 
 /// Retain an uncommitted drag while the entry preview continues to see the old input.
 pub(super) fn number_slider(ui: &mut egui::Ui, key: &str, label: &str, kind: &Kind, value: &mut f64, lo: f64, hi: f64) -> (egui::Response, bool) {
-    let id = ui.id().with(("plugin_slider", key));
+    let id = ui.scope_id().with(("plugin_slider", key));
     let mut draft = ui.ctx().data_mut(|data| data.get_temp::<f64>(id)).unwrap_or(*value);
     ui.label(label);
     let step = match kind {
