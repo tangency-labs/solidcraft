@@ -118,6 +118,13 @@ pub fn unroll_wall_point(wall: &solidcore_record::cell_grid_wall::CylinderWall, 
     crate::guard("unroll wall point", || solidcore_ops::cylinder_wall::unroll_point(wall, p).map_err(KernelError::Invalid))
 }
 
+/// Whether cells can be cut into `wall` to `depth`, asked before any cell is known: the wall and
+/// the depth it must take. A refusal is [`KernelError::Invalid`] in the kernel's words.
+/// solidcore's ([`solidcore_ops::cylinder_wall::check_depth`]).
+pub fn wall_takes_depth(wall: &solidcore_record::cell_grid_wall::CylinderWall, depth: solidcore_record::cell_grid_wall::WallDepth) -> Result<()> {
+    crate::guard("wall depth", || solidcore_ops::cylinder_wall::check_depth(wall, depth).map_err(KernelError::Invalid))
+}
+
 /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares of
 /// side `size`) into the wall to `depth`: masters and their placements; with no cells only the
 /// wall is checked. A refusal is [`KernelError::Invalid`] in the kernel's words. solidcore's

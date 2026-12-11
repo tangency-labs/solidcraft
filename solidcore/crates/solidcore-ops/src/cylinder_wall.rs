@@ -165,6 +165,19 @@ pub fn unroll_point(wall: &CylinderWall, p: [f64; 3]) -> Result<[f64; 2], String
     solidcore::surface::wall_sectors::unroll_point(&kernel_wall(wall), p)
 }
 
+/// Whether cells can be cut into `wall` to `depth`, asked before any cell is known
+/// ([`solidcore::surface::wall_sectors::check_depth`]).
+///
+/// # Errors
+/// In words: a refused wall, or a depth the wall cannot take.
+pub fn check_depth(wall: &CylinderWall, depth: WallDepth) -> Result<(), String> {
+    let depth = match depth {
+        WallDepth::Through => None,
+        WallDepth::Blind(d) => Some(d),
+    };
+    solidcore::surface::wall_sectors::check_depth(&kernel_wall(wall), depth)
+}
+
 /// The integer steps `[a, b]` with `a v1 + b v2 = (circumference, 0)`: how a lattice with the
 /// steps `v1`, `v2` on an unrolled wall goes round it once; `None` when no whole steps do
 /// ([`solidcore::surface::cylinder_wall::closing_steps`]).

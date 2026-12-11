@@ -194,6 +194,8 @@ pub fn plan_wall_cell_grid(wall: &CylinderWall, spec: &CellGridSpec, depth: Wall
     }
     let c = TAU * wall.radius;
     let (a, b) = closing_steps(spec, c).map_err(refused)?;
+    // the depth before any cell: a grid that keeps none still refuses a depth the wall cannot take
+    solidcraft_kernel::wall_takes_depth(wall, depth).map_err(wall_refused)?;
     let (v1, v2) = wall_steps(spec).map_err(refused)?;
     // The run of indices that goes round once: along i when the wall's x follows i, else along j.
     let (along_i, period, step) = match (a, b) {
@@ -240,7 +242,7 @@ pub fn plan_wall_cell_grid(wall: &CylinderWall, spec: &CellGridSpec, depth: Wall
         }
     }
     let mut out = if kept.is_empty() {
-        // no cell: the depth is still the kernel's to refuse, which it does only with cells
+        // no cell: nothing to cut (the depth was checked above)
         WallCellPlan::default()
     } else {
         solidcraft_kernel::wall_sectors(wall, depth, spec.size, &kept).map_err(wall_refused)?
@@ -651,6 +653,35 @@ mod wall_tests {
         assert_eq!(plan.round, 20);
         assert!(!plan.sectors.is_empty() && !plan.masters.is_empty());
         assert!(plan.sectors.iter().all(|s| (s.master as usize) < plan.masters.len()));
+    }
+
+    /// A wall 2 mm high keeps no whole cell of side 5.2832, and a depth it cannot take is still
+    /// refused, as the old `plan_wall` did by taking the sectors' radii before it planned the
+    /// strip: the wall is 20 - 17 = 3 mm, so a depth of 5 is "more than the wall's 3 mm", and a
+    /// cut through or to 2 mm gives a plan with no sector that still goes round by 20.
+    #[test]
+    fn a_wall_that_keeps_no_cell_still_refuses_a_depth_it_cannot_take() {
+        let low = CylinderWall { z_lo: 0.0, z_hi: 2.0, ..tube20() };
+        for depth in [WallDepth::Through, WallDepth::Blind(2.0)] {
+            let plan = plan_wall_cell_grid(&low, &spec20(), depth).unwrap();
+            assert!(plan.sectors.is_empty() && plan.masters.is_empty());
+            assert_eq!(plan.round, 20);
+        }
+        assert_eq!(
+            plan_wall_cell_grid(&low, &spec20(), WallDepth::Blind(5.0)),
+            Err(refused(CellGridError::Parameter("depth 5 is more than the wall's 3 mm; leave depth out to cut through".into())))
+        );
+        assert_eq!(
+            plan_wall_cell_grid(&low, &spec20(), WallDepth::Blind(0.0)),
+            Err(refused(CellGridError::Parameter("the depth must be a positive length, not 0".into())))
+        );
+        // The anchor asks about the wall alone: a rod, which no cut goes through, still has one.
+        let rod = CylinderWall { facing_radius: None, ..low };
+        assert!(default_wall_anchor(&rod, &spec20()).is_ok());
+        assert_eq!(
+            plan_wall_cell_grid(&rod, &spec20(), WallDepth::Through),
+            Err(refused(CellGridError::Parameter("the body has no bore under this wall; give a `depth`".into())))
+        );
     }
 
     #[test]

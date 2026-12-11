@@ -50,6 +50,14 @@ impl Regions for Solidcore {
         crate::unroll_wall_point(wall, p)
     }
 
+    fn wall_takes_depth(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+    ) -> Result<()> {
+        crate::wall_takes_depth(wall, depth)
+    }
+
     fn wall_sectors(
         &self,
         wall: &solidcore_record::cell_grid_wall::CylinderWall,

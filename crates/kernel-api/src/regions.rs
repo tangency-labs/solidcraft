@@ -96,6 +96,14 @@ pub trait Regions: Backend {
     /// error, in the kernel's words, when the steps are parallel.
     fn wall_closing_steps(&self, v1: [f64; 2], v2: [f64; 2], circumference: f64) -> Result<Option<[i64; 2]>, Self::Error>;
 
+    /// Whether cells can be cut into `wall` to `depth`, asked before any cell is known. An error,
+    /// in the kernel's words, for a refused wall and a depth the wall cannot take.
+    fn wall_takes_depth(
+        &self,
+        wall: &solidcore_record::cell_grid_wall::CylinderWall,
+        depth: solidcore_record::cell_grid_wall::WallDepth,
+    ) -> Result<(), Self::Error>;
+
     /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
     /// of side `size`) into the wall to `depth`: masters and their placements. The plan's `round`
     /// and `warnings` are the caller's; with no cells only the wall is checked. An error, in the

@@ -201,6 +201,17 @@ fn radii(wall: &CylinderWall, depth: Option<f64>) -> Result<(f64, f64, f64), Str
     Ok((r_in, r_out, ov))
 }
 
+/// Whether cells can be cut into `wall` to `depth` (`None` cuts through), asked before any cell
+/// is known: the wall is checked, then the radii the sectors would take.
+///
+/// # Errors
+/// In words: a refused wall, or a depth the wall cannot take (not a positive length, more than
+/// the wall, through a wall with nothing behind it, or down to the axis).
+pub fn check_depth(wall: &CylinderWall, depth: Option<f64>) -> Result<(), String> {
+    check_wall(wall)?;
+    radii(wall, depth).map(|_| ())
+}
+
 /// The annular sectors that cut `cells` (rectangles of the unrolled `wall`, whole cells squares
 /// of side `size`) into the wall to `depth` (`None` cuts through): one sector per cell, each a master shape placed by
 /// a rotation about the axis and a shift along it. Whole cells take their numbers from `size`
@@ -451,5 +462,42 @@ mod tests {
         );
         let bad = CylinderWall { tol: 0.0, ..tube() };
         assert!(wall_sectors(&bad, None, 4.0, &[]).is_err());
+    }
+
+    /// The depth is refused before any cell is known, in the words the sectors would give. The
+    /// tube's wall is 20 - 17 = 3 mm: a depth of 5 is more than it, a depth of 3 or less and a
+    /// cut through are taken. A rod has nothing behind its wall, so a cut through it is refused
+    /// and a depth of 20, its radius, reaches the axis (inner radius 20 - 20 = 0).
+    #[test]
+    fn a_depth_the_wall_cannot_take_is_refused_without_cells() {
+        assert_eq!(
+            check_depth(&tube(), Some(5.0)).unwrap_err(),
+            "depth 5 is more than the wall's 3 mm; leave depth out to cut through"
+        );
+        for d in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(
+                check_depth(&tube(), Some(d))
+                    .unwrap_err()
+                    .starts_with("the depth must be a positive length, not "),
+                "{d}"
+            );
+        }
+        assert_eq!(check_depth(&tube(), None), Ok(()));
+        assert_eq!(check_depth(&tube(), Some(3.0)), Ok(()));
+        assert_eq!(check_depth(&tube(), Some(1.0)), Ok(()));
+        let rod = CylinderWall {
+            facing_radius: None,
+            ..tube()
+        };
+        assert_eq!(
+            check_depth(&rod, None).unwrap_err(),
+            "the body has no bore under this wall; give a `depth`"
+        );
+        assert!(check_depth(&rod, Some(20.0))
+            .unwrap_err()
+            .starts_with("the cells would reach the wall's axis (inner radius 0)"));
+        assert_eq!(check_depth(&rod, Some(2.0)), Ok(()));
+        let bad = CylinderWall { tol: 0.0, ..tube() };
+        assert!(check_depth(&bad, None).is_err());
     }
 }

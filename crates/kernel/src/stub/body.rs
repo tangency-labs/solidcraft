@@ -925,6 +925,17 @@ pub fn wall_closing_steps(_v1: [f64; 2], _v2: [f64; 2], _circumference: f64) -> 
     refused("wall closing steps")
 }
 
+/// Whether cells can be cut into `wall` to `depth`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn wall_takes_depth(
+    _wall: &solidcraft_kernel_api::record::cell_grid_wall::CylinderWall,
+    _depth: solidcraft_kernel_api::record::cell_grid_wall::WallDepth,
+) -> Result<()> {
+    refused("wall depth")
+}
+
 /// The annular sectors that cut `cells` into `wall`.
 ///
 /// # Errors
