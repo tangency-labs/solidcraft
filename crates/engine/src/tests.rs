@@ -2056,6 +2056,7 @@ fn hostile_params_never_panic() {
         "curves",
         "damping",
         "datum",
+        "definition",
         "delete",
         "density",
         "depth",
@@ -2075,6 +2076,7 @@ fn hostile_params_never_panic() {
         "end",
         "entities",
         "entity",
+        "entry",
         "expression",
         "extend",
         "face",
@@ -2105,6 +2107,7 @@ fn hostile_params_never_panic() {
         "keep_with",
         "kind",
         "length",
+        "library",
         "line",
         "line_group",
         "lines",
@@ -2137,6 +2140,7 @@ fn hostile_params_never_panic() {
         "pairs",
         "parallel_to",
         "path",
+        "place",
         "plane",
         "point",
         "points",
@@ -2148,7 +2152,9 @@ fn hostile_params_never_panic() {
         "profile",
         "profiles",
         "project_edges",
+        "provenance",
         "radius",
+        "read_only",
         "reference_hides_model",
         "reference_shown_percent",
         "reference_style",
@@ -2156,6 +2162,7 @@ fn hostile_params_never_panic() {
         "refs",
         "remove",
         "reverse",
+        "revision",
         "rho",
         "scale",
         "seam",
@@ -2230,6 +2237,10 @@ fn hostile_params_never_panic() {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
                 scope.spawn(|| {
+                    // `file.gpg_keys` must not run this computer's GnuPG on the user's keys for every
+                    // hostile value: GnuPG can leave a background process holding the test's output
+                    // open (#25939). The switch holds for this thread only.
+                    crate::gpg::tests_without_gpg::set(true);
                     let mut internal = Vec::new();
                     while let Some((id, own_keys)) = commands.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                         let id = *id;
@@ -3701,6 +3712,21 @@ fn section_distance_is_positive_into_the_part() {
     assert!((only_cut(&s).0.z - 4.0).abs() < 1e-12 && r["section"]["at"] == 4.0, "{r}");
 }
 
+/// In an inch design a section's bare `offset`, `at` and `slice` are inches, as a typed length
+/// is everywhere else; a unit written out keeps its own.
+#[test]
+fn section_lengths_are_in_the_design_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let r = run(&mut s, "inspect.section", json!({"plane": "XY", "at": 1}));
+    assert!((only_cut(&s).0.z - 25.4).abs() < 1e-9 && r["section"]["at"] == 25.4, "{r}");
+    run(&mut s, "inspect.section", json!({"plane": "XY", "offset": "2", "slice": 0.5}));
+    assert!((only_cut(&s).0.z + 50.8).abs() < 1e-9, "{:?}", only_cut(&s));
+    assert!((s.section_slices[&1] - 12.7).abs() < 1e-9, "{:?}", s.section_slices);
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": "5 mm"}));
+    assert!((only_cut(&s).0.z - 5.0).abs() < 1e-9, "{:?}", only_cut(&s));
+}
+
 /// Each plane of a section has its own flip: flipping one leaves the others as they are, and a
 /// plane added at a face's outward plane cuts nothing more until it moves in, then cuts the
 /// corner both planes hide.
@@ -4308,6 +4334,35 @@ fn press_pull_pushes_in_by_a_formula() {
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 16.0) < 1e-6);
     run(&mut s, "solid.press_pull", json!({"face": [20, 15, 16], "distance": "= w / 2"}));
     assert!(rel(volume(&mut s), 40.0 * 30.0 * 18.0) < 1e-6);
+}
+
+/// Press Pull picks cut or join from the distance as the extrude reads it. In an inch design
+/// `=1-w` with `w` = 10 mm is 15.4 mm out; it was read as 9 mm in and cut.
+#[test]
+fn press_pull_reads_a_formula_in_the_designs_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "40 mm", "width": "30 mm", "height": "20 mm"}));
+    run(&mut s, "solid.press_pull", json!({"face": [20, 15, 20], "distance": "=1-w"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 35.4) < 1e-6);
+}
+
+/// Press Pull on a blend keeps the stored radius in millimetres when the distance is a formula
+/// without a unit. After a switch to inches a stored `4` became 4 in.
+#[test]
+fn press_pull_on_a_blend_keeps_its_stored_radius_in_millimetres() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "1", "unit": ""}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 300, "height": 200}));
+    let id = run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 100]], "radius": 4}))["feature"].as_u64().unwrap();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let off = 4.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let out = run(&mut s, "solid.press_pull", json!({"face": [off, off, 100], "distance": "=w"}));
+    let radius = out["radius"].as_str().unwrap();
+    let mm = Document::eval_as_features(&s.doc.evaluation_values(), radius, solidcraft_doc::expr::Kind::Length).unwrap();
+    assert!((mm - 29.4).abs() < 1e-9, "{radius} = {mm}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None);
 }
 
 /// Extruding a planar body face (press-pull style): the face boundary becomes a sketch profile.
@@ -5257,8 +5312,7 @@ fn material_and_appearance_colours_export_to_step() {
     run(&mut s, "appearance.assign", json!({"bodies": ["RedAbs"], "color": "#d01c1c"}));
     assert!(s.execute("appearance.assign", &json!({"bodies": ["RedAbs"], "color": "#12"})).is_err());
     let rgb = |c: [u8; 3]| c.map(|x| x as f32 / 255.0);
-    let want =
-        [("BrassBox", Some(rgb(solidcraft_doc::material_color("Brass").unwrap()))), ("RedAbs", Some(rgb([0xd0, 0x1c, 0x1c]))), ("Plain", None)];
+    let want = [("BrassBox", Some(rgb([208, 172, 88]))), ("RedAbs", Some(rgb([0xd0, 0x1c, 0x1c]))), ("Plain", None)];
     let same = |a: Option<[f32; 3]>, b: Option<[f32; 3]>| match (a, b) {
         (Some(a), Some(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3),
         (None, None) => true,
@@ -5384,6 +5438,35 @@ fn split_body_by_a_face() {
     let core = PI * 16.0 * 30.0;
     assert!(v.len() == 2 && rel(v[0], core) < 1e-3 && rel(v[1], 6000.0 - core) < 1e-3, "{v:?}");
     assert!(s.execute("solid.split_body", &json!({"body": "Block", "tool": {"body": "Tool", "point": [100, 0, 0]}})).is_err());
+}
+
+#[test]
+fn split_body_by_a_face_keeps_the_name_at_the_selected_point() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 40, "base": [5, 10, -5], "body_name": "Tool"}));
+    let input = |point: [i32; 3]| json!({"body": "Block", "tool": {"body": "Tool", "point": [9, 10, 10]}, "keep_name_at": point});
+    let before = s.doc.to_json();
+    for (point, message) in [([100, 0, 0], "outside every split piece"), ([9, 10, 10], "more than one split piece")] {
+        let error = s.execute("solid.split_body", &input(point)).unwrap_err();
+        assert!(error.to_string().contains(message), "{error}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+
+    // The cylinder's core is πr²h, the rest is the box's volume minus that core.
+    let core = PI * 16.0 * 30.0;
+    for (point, volume) in [([5, 10, 10], core), ([1, 1, 10], 6000.0 - core)] {
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&before).unwrap());
+        run(&mut s, "solid.split_body", input(point));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [s, reopened] {
+            let state = session.model.state();
+            let named = solidcraft_kernel::measure(&state.body("Block").unwrap().body).unwrap().volume;
+            let other = solidcraft_kernel::measure(&state.body("Block (1)").unwrap().body).unwrap().volume;
+            assert!(rel(named, volume) < 1e-3 && rel(other, 6000.0 - volume) < 1e-3, "{named}, {other}");
+            assert_eq!(state.bodies.len(), 3);
+        }
+    }
 }
 
 /// Split Body by a face follows the face when a parameter moves it (#11674): the tool face is
@@ -5739,6 +5822,39 @@ fn split_body_pieces_are_shown_where_the_body_was() {
         assert!(p.min.x >= before.min.x - 1e-6 && p.max.x <= before.max.x + 1e-6, "{p:?} outside {before:?}");
     }
     assert!((a.min.x.min(b.min.x) - before.min.x).abs() < 1e-6 && (a.max.x.max(b.max.x) - before.max.x).abs() < 1e-6);
+}
+
+#[test]
+fn split_body_keep_name_at_uses_the_placed_bodys_frame() {
+    let mut s = Session::default();
+    let (_, occurrence) = block_in_component(&mut s);
+    run(&mut s, "occurrence.ground", json!({"occurrence": occurrence, "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occurrence, "translate": [30, 0, 0], "capture": true}));
+    run(&mut s, "solid.split_body", json!({"body": "Block", "plane": {"origin": [34, 0, 0], "normal": [1, 0, 0]}, "keep_name_at": [31, 5, 5]}));
+    let world = s.world_state().unwrap();
+    let named = world.body("Block").unwrap().body.exact_bounds().unwrap();
+    let other = world.body("Block (1)").unwrap().body.exact_bounds().unwrap();
+    assert!((named.min.x - 30.0).abs() < 1e-6 && (named.max.x - 34.0).abs() < 1e-6, "{named:?}");
+    assert!((other.min.x - 34.0).abs() < 1e-6 && (other.max.x - 40.0).abs() < 1e-6, "{other:?}");
+}
+
+#[test]
+fn split_body_redefine_resolves_the_active_components_split_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Earlier"}));
+    let cut = |x| json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
+    let earlier = run(&mut s, "solid.split_body", json!({"body": "Earlier", "plane": cut(4)}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.rename", json!({"feature": earlier, "name": "NamedCut"}));
+    let part = run(&mut s, "component.create", json!({"name": "Placed"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 0, 0], "capture": true, "move_grounded": true}));
+    let f = run(&mut s, "solid.split_body", json!({"body": "Block", "plane": cut(34), "keep_name_at": [31, 5, 5]}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.rename", json!({"feature": f, "name": "NamedCut"}));
+    let edit = json!({"body": "Block", "plane": cut(34), "keep_name_at": [38, 5, 5]});
+    let result = run(&mut s, "timeline.redefine", json!({"feature": "NamedCut", "command": "solid.split_body", "params": edit}));
+    assert_eq!(result["feature"], f);
+    let named = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((named.min.x - 34.0).abs() < 1e-6 && (named.max.x - 40.0).abs() < 1e-6, "{named:?}");
 }
 
 /// #29393: a cut made in the root that keeps what it takes from a body of a placed part, in two
@@ -9293,6 +9409,37 @@ fn a_hole_whose_two_points_merge_keeps_the_face_names_of_the_surviving_point() {
     let names: Vec<&str> = faces["faces"].as_array().unwrap().iter().filter_map(|f| f["name"].as_str()).collect();
     assert!(names.iter().any(|n| n.contains(":point:l1.end:")), "{names:?}");
     assert!(!names.iter().any(|n| n.contains("c1.center")), "{names:?}");
+}
+
+/// Refs #1865: a quarter annulus shares both cylindrical walls with a tube.
+/// The union keeps 20 mm of the full annulus and 10 mm of the quarter:
+/// V = π (20² − 15²) (20 + 10/4), with no faceted approximation.
+#[test]
+fn combine_tube_and_overlapping_quarter_sector() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 15}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "T", "profiles": [{"point": [17.5, 0]}], "distance": 20, "body_name": "Tube"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [20, 0]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [20, 0], "end": [0, 20]}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 15]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [15, 0], "end": [0, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"sketch": "S", "profiles": [{"point": [12.374, 12.374]}], "distance": 20, "operation": "new_body", "body_name": "Sector"}),
+    );
+    run(&mut s, "solid.combine", json!({"target": "Tube", "tools": ["Sector"], "operation": "join"}));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    let want = PI * (20.0 * 20.0 - 15.0 * 15.0) * (20.0 + 10.0 / 4.0);
+    let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+    assert!(rel(volume, want) < 1e-9, "{volume} vs {want}");
 }
 
 /// Combine keeps its tools on request and can put its result in a new component.

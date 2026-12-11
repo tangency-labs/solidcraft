@@ -600,6 +600,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             turn: _,
             tangent_chain: _,
             edge_radii: _,
+            overflow: _,
         }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
@@ -681,6 +682,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             starts: _,
             ease_out: _,
             to_bottom: _,
+            clearance: _,
             tip: _,
             chamfer_angle: _,
             chamfer_depth: _,
@@ -753,6 +755,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Split {
             body,
             plane,
+            keep_name_at: _,
             tool,
             tool_plane: _,
             tool_sheet: _,

@@ -151,6 +151,12 @@ weldment: `weld.execution_class` with `class` (`EXC1` to `EXC4`) sets it,
 `clear: true` removes it, and without either it is read. Only the class name is
 saved; the app derives no requirements from it.
 
+`weld.edit` sets or clears these fields (`process`, `position`, `quality`,
+`wps`, `filler`, `tail_text`, `ndt`) on several welds at once: `ids`, then `set`
+(a null removes a field) and `clear` (field names). Every weld is checked as
+`weld.create` checks it, and they all change or none does, in one undo step. A
+symbol built from a weld's settings follows them; one given its own stays.
+
 Welds are numbered W1, W2, … in creation order. A weld may carry a `label`
 (at most 16 bytes, unique, never `W<number>`) shown in place of its number;
 renumbering gives W1…Wn in creation order and keeps labels.

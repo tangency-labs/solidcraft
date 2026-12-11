@@ -434,8 +434,12 @@ ball). See the roadmap's [known limitations](https://github.com/tangency-labs/so
 
 **Continuity** in the Fillet dialog chooses how a constant round meets its faces: **Tangent (G1)**,
 the circular round (the default), or **Curvature (G2)**, which blends straight edges between two
-planar faces with an exact quintic section. The tangent plane and curvature match each side
-face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. Each end
+planar faces with a G2 section instead of a circular arc. The tangent plane and curvature match
+each side face: curvature goes to zero at both contact rails, unlike a circular G1 fillet. The
+section's fullness gives it the same area as the circular section, so with perpendicular ends a
+G2 round changes the volume as much as a G1 round of that radius (removing material on a convex
+edge, adding it on a concave one) although its shape differs. With sloped ends the two volumes
+can differ. Each end
 must meet one planar face; perpendicular and sloped planar ends are supported. Curved
 edges/faces, multi-face ends, and intersecting corner blends are not supported; they return
 an error, not a G1 fallback.
@@ -481,6 +485,26 @@ and 0.5 places the plane halfway along its length. The plane is perpendicular to
 local segment. Preview does not change the design; OK creates one editable timeline feature.
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
+
+## Splitting a body with a surface
+
+**Split Body** (Model › Modify, or Surface › Edit) can cut a body with an open surface body of any
+shape. You don't pick the surface body as a whole at first: you pick one of its faces, then say
+that all of it cuts.
+
+1. Start **Split Body**.
+2. For **Body to split**, pick the body you want to cut.
+3. For **Splitting tool**, click a face of the surface body.
+4. A **Cut with** choice appears. Pick **Whole surface body**.
+5. Press OK.
+
+The surface cuts as it is, without being extended, so it must reach all the way through the body.
+To cut with several surface bodies at once, add the rest under **Other surface bodies**; each of
+them must cut something.
+
+The other two choices under **Cut with** are **Face, extended** (the default: the one face you
+clicked, carried on past its edges) and **Picked faces** (that face and any you add under
+**Other tool faces**, as they are).
 
 ## Plane at an angle
 
