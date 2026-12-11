@@ -2068,20 +2068,6 @@ fn held_pick(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, plane: &cad
     }
 }
 
-/// Where an axis pick's number goes: on the axis, a quarter of the view along it from its point
-/// nearest the middle of the view. That is in view wherever the axis crosses the middle of the
-/// view, and off the origin point, a pick of its own, when the view is centred there.
-fn axis_anchor(proj: &Proj, origin: cad_values::Vec3, dir: cad_values::Vec3) -> Option<Pos2> {
-    let (a, b) = (proj.to_screen(origin)?, proj.to_screen(origin + dir)?);
-    // Seen end on, the axis is a point: the number goes under it.
-    if (b - a).length() < 1e-3 {
-        return Some(a);
-    }
-    let along = (b - a).normalized();
-    let nearest = a + along * (proj.rect.center() - a).dot(along);
-    Some(nearest + along * (proj.rect.width().min(proj.rect.height()) * 0.25))
-}
-
 /// Number the picks a constraint tool is holding, in the order they were made (#28169): the
 /// highlight says what is picked, the number says which pick it is. Each is the chip the Measure
 /// tool numbers its items with. Called after the constraint glyphs are painted, which would
@@ -2108,7 +2094,9 @@ pub(crate) fn number_picks(app: &SolveApp, t: &Tool, painter: &egui::Painter, pr
         let at = match held_pick(app, &ss.sketch, &ss.plane, proj, id)? {
             HeldPick::Curve(ci) => proj.to_screen(ss.plane.to_world(crate::sketch_tools::curve_middle(&ss.sketch, ci)?)),
             HeldPick::At(sp) => Some(sp),
-            HeldPick::Axis { origin, dir } => axis_anchor(proj, origin, dir),
+            // On the axis, a quarter of the view's height along it from its origin: clear of the
+            // origin point, which is a pick of its own.
+            HeldPick::Axis { origin, dir } => proj.to_screen(origin + dir * (app.cam.half_height() * 0.5)),
         };
         at.map(chip).filter(|c| proj.rect.contains(*c))
     };
