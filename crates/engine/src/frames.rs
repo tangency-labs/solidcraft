@@ -1292,15 +1292,15 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     if id == TRANSFORM_FACE {
         return transform_face_local(s, params, None).map(Some);
     }
+    // Resolve the edit target with the same name/id precedence as timeline.redefine.
+    let edit_target = || match params.get("feature") {
+        Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
+        Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
+        None => None,
+    };
     if id == "timeline.redefine" && params.get("command").and_then(Value::as_str).is_some_and(|c| c.trim().eq_ignore_ascii_case(TRANSFORM_FACE)) {
-        // Use the same name/id precedence as timeline.redefine, not the final model:
-        // the existing transform or a later feature can have moved or removed this face.
-        let feature = match params.get("feature") {
-            Some(Value::String(name)) => s.doc.resolve_feature_name_in(name, s.active_component).ok(),
-            Some(value) => value.as_u64().and_then(|id| s.doc.feature(id)),
-            None => None,
-        };
-        let (Some(feature), Some(inner)) = (feature, params.get("params")) else { return Ok(None) };
+        // The existing transform or a later feature can have moved or removed this face.
+        let (Some(feature), Some(inner)) = (edit_target(), params.get("params")) else { return Ok(None) };
         let mut out = params.clone();
         out["params"] = transform_face_local(s, inner, Some(s.model.state_before(feature.id)))?;
         return Ok(Some(out));
@@ -1340,11 +1340,7 @@ fn to_local_unchecked(s: &Session, id: &str, params: &Value) -> crate::Result<Op
     let split_name_edit = params.get("command").and_then(Value::as_str) == Some("solid.split_body")
         && params.pointer("/params/keep_name_at").is_some_and(|point| !point.is_null());
     let pick_input = if id == "timeline.redefine" && (grouped_thread.is_some() || split_name_edit) {
-        params
-            .get("feature")
-            .and_then(|value| value.as_str().map(str::to_string).or_else(|| value.as_u64().map(|id| id.to_string())))
-            .and_then(|key| s.doc.find_feature(&key))
-            .map(|feature| s.model.state_before(feature.id))
+        edit_target().map(|feature| s.model.state_before(feature.id))
     } else {
         None
     };

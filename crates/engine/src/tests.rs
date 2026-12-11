@@ -5784,6 +5784,25 @@ fn split_body_keep_name_at_uses_the_placed_bodys_frame() {
     assert!((other.min.x - 34.0).abs() < 1e-6 && (other.max.x - 40.0).abs() < 1e-6, "{other:?}");
 }
 
+#[test]
+fn split_body_redefine_resolves_the_active_components_split_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Earlier"}));
+    let cut = |x| json!({"origin": [x, 0, 0], "normal": [1, 0, 0]});
+    let earlier = run(&mut s, "solid.split_body", json!({"body": "Earlier", "plane": cut(4)}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.rename", json!({"feature": earlier, "name": "NamedCut"}));
+    let part = run(&mut s, "component.create", json!({"name": "Placed"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [30, 0, 0], "capture": true, "move_grounded": true}));
+    let f = run(&mut s, "solid.split_body", json!({"body": "Block", "plane": cut(34), "keep_name_at": [31, 5, 5]}))["feature"].as_u64().unwrap();
+    run(&mut s, "timeline.rename", json!({"feature": f, "name": "NamedCut"}));
+    let edit = json!({"body": "Block", "plane": cut(34), "keep_name_at": [38, 5, 5]});
+    let result = run(&mut s, "timeline.redefine", json!({"feature": "NamedCut", "command": "solid.split_body", "params": edit}));
+    assert_eq!(result["feature"], f);
+    let named = s.world_state().unwrap().body("Block").unwrap().body.exact_bounds().unwrap();
+    assert!((named.min.x - 34.0).abs() < 1e-6 && (named.max.x - 40.0).abs() < 1e-6, "{named:?}");
+}
+
 /// #29393: a cut made in the root that keeps what it takes from a body of a placed part, in two
 /// pieces: each piece is a body of the part, shown where the material was. The 10 mm block is
 /// shown at x 30..40; two 2 × 2 holes through it, at x 31..33 and 36..38, keep 2 × 2 × 10 = 40 mm³
