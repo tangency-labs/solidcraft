@@ -1,0 +1,1 @@
+boolean: drop grazing edge spurs, drop vertex-ball specks, and combine late split-edge vertex definitions (#30355)
