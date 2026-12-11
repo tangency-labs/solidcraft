@@ -1,0 +1,8 @@
+{
+  "en": {
+    "thread.nearer_end": "Start from the nearer end",
+    "thread.resize_hole": "Resize the hole to {size}",
+    "thread.resize_shaft": "Resize the shaft to {size}",
+    "thread.resize_tip": "Run this thread again with the face set to the thread's size, or starting from the nearer end; the change is made in your design."
+  }
+}

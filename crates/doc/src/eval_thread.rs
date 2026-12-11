@@ -106,6 +106,50 @@ pub fn suggested_thread_in(st: &ModelState, p: Vec3, series: ThreadItem) -> Resu
     thread_on(st, 0, p, &ThreadAsk { series: Some(series), ..Default::default() }).map(|t| t.info.designation)
 }
 
+/// What a refusal of a modelled thread for its face's size says before the size `fit_face` would
+/// set the face to: "...; `fit_face: true` resizes the shaft to 21.336 mm".
+const FIT_FACE_SAYS: &str = "; `fit_face: true` resizes the ";
+
+/// What the refusal of a thread picked between two alike ends of its face says `fit_face: true` does.
+const START_NEARER_SAYS: &str = "; `fit_face: true` starts from the nearer end";
+
+/// The one-click fix a Thread's refusal offers ([`thread_fix`]): the Thread run again with
+/// `fit_face: true`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ThreadFix {
+    /// Sets the face to the thread's size: `to_mm`, the diameter, of a hole's face or a shaft's.
+    Resize { hole: bool, to_mm: f64 },
+    /// Starts from the end of the face the pick is nearer.
+    NearerEnd,
+}
+
+/// The fix a Thread's refusal carries, if it does: what `fit_face: true` would do about it. The
+/// words are this module's own ([`FIT_FACE_SAYS`], [`START_NEARER_SAYS`]), so the dialog never
+/// reads the refusal's English: it asks here.
+pub fn thread_fix(error: &str) -> Option<ThreadFix> {
+    if error.ends_with(START_NEARER_SAYS) {
+        return Some(ThreadFix::NearerEnd);
+    }
+    let (_, rest) = error.rsplit_once(FIT_FACE_SAYS)?;
+    let (place, rest) = rest.split_once(" to ")?;
+    let to_mm = rest.strip_suffix(" mm")?.parse().ok()?;
+    match place {
+        "shaft" => Some(ThreadFix::Resize { hole: false, to_mm }),
+        "hole" => Some(ThreadFix::Resize { hole: true, to_mm }),
+        _ => None,
+    }
+}
+
+/// The diameter a modelled thread sets its face to ([`sized_face`]), for a face that is refused:
+/// a shaft's thread's major, a hole's its minor, a taper thread's shaft its pipe and its hole its
+/// tap drill.
+fn fit_diameter(thread: &ScrewThread, internal: bool, class: Option<&str>, shift: f64, major: f64) -> Option<f64> {
+    if thread.taper.is_none() {
+        return thread.modelled_crest_diameter(internal, class).ok().map(|d| d + 2.0 * shift);
+    }
+    if internal { thread.tap_drill().ok() } else { Some(major) }
+}
+
 /// Why a Thread's `offset` below zero is refused, by the command (a typed value) and by evaluation
 /// (an expression whose parameters made it negative) alike.
 pub const THREAD_OFFSET_NEGATIVE: &str = "a thread's offset must be 0 or more: it is how far from the end it starts at (`from`) the thread starts";
@@ -505,9 +549,9 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // size of its series that fits the face, the thread itself among them, is one of its size. A
     // modelled thread with a designation that fits its face ([`ThreadAsk::fit_face`]) takes any
     // other face too (`forced`): it is set to the thread's size below.
-    let fit = ask.fit_face && ask.modeled && !ask.face_as_drawn && !ask.tapped && ask.designation.is_some();
+    let fit = ask.modeled && !ask.face_as_drawn && !ask.tapped && ask.designation.is_some();
     let fits = thread.fits(cyl.internal, dia).map_err(DocError::Invalid)?;
-    let forced = fit && !fits;
+    let forced = fit && ask.fit_face && !fits;
     if !fits && !forced {
         let other = forms::fit(thread.series, dia, cyl.internal, forms::FitRule::Nominal).map(|t| t.designation).filter(|a| *a != thread.designation);
         // A hole's acceptance runs from the thread's minor diameter less a pitch to its major plus
@@ -519,14 +563,19 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         let (m, shown) = (&thread.designation, show_mm(dia));
         let basic = groove.map_or(r_hi - r_lo, |g| g.basic_depth);
         let thin = (r_lo - basic..r_hi).contains(&(dia / 2.0));
-        let why = if ask.modeled && !cyl.internal && thin {
+        let mut why = if ask.modeled && !cyl.internal && thin {
             let cut = format!("it would cut {:.2} mm of the thread's {basic:.2} mm depth", (dia / 2.0 - r_lo).max(0.0));
             let alt = other.map(|a| format!(", or thread this shaft {a}")).unwrap_or_default();
             format!("this {shown} mm shaft is too thin for a modelled {m} thread: {cut}; make the shaft {} mm for {m}{alt}", show_mm(major))
         } else {
             let takes = other.map(|a| format!("; this {place} takes {a}")).unwrap_or_default();
-            format!("{} {text} thread does not fit a {dia:.2} mm {place}{takes}", article(&text))
+            format!("an {text} thread does not fit a {dia:.2} mm {place}{takes}")
         };
+        // The one-click fix: the size `fit_face` would set the face to, in words a script can use
+        // and the dialog reads back ([`thread_fix`]).
+        if fit && let Some(to) = fit_diameter(&thread, cyl.internal, class.as_deref(), shift, major) {
+            why.push_str(&format!("{FIT_FACE_SAYS}{place} to {} mm", show_mm(to)));
+        }
         return Err(DocError::Invalid(why));
     }
     let taper = thread.taper.is_some();
@@ -904,7 +953,7 @@ fn start_side(ends: &mut FaceEnds, from: Option<f64>, at: f64, nearest: bool) ->
         Ok(usize::from(hi - at <= at - lo))
     } else {
         let alike = if ends.free(0)? { "both ends of the face are free" } else { "material goes on past both ends of the face" };
-        Err(DocError::Invalid(format!("{alike}: say which end the thread starts from (`from`, a point near that end)")))
+        Err(DocError::Invalid(format!("{alike}: say which end the thread starts from (`from`, a point near that end){START_NEARER_SAYS}")))
     }
 }
 
@@ -1688,24 +1737,6 @@ fn narrower_shoulder(body: &Body, t: &ThreadInfo, cyl: &kernel::CylinderFace, si
     })
 }
 
-/// The article a thread's designation takes, read out: "an M8", "an R 1/2", "an 8-32 UNC", but "a
-/// 1/2-14 NPT", "a G 1/2", "a Tr20x4", "a #10-32 UNF", "a Custom 10x1.5x60". A symbol is read letter
-/// by letter, a longer word by its first vowel, a number as said.
-fn article(text: &str) -> &'static str {
-    let text = text.trim_start();
-    let lead = |keep: fn(&char) -> bool| text.chars().take_while(keep).count();
-    let an = match text.chars().next() {
-        Some('8') => true,
-        Some('1') => lead(char::is_ascii_digit) == 2 && (text.starts_with("11") || text.starts_with("18")),
-        Some(c) if c.is_ascii_alphabetic() => {
-            let c = c.to_ascii_uppercase();
-            if lead(char::is_ascii_alphabetic) > 3 { "AEIOU".contains(c) } else { "AEFHILMNORSX".contains(c) }
-        }
-        _ => false,
-    };
-    if an { "an" } else { "a" }
-}
-
 /// How far [`sized_face`] moves the face along its outward normal, out of the material: away from
 /// the axis on a shaft, towards it in a hole. `None` for a face within [`AT_SIZE`] of the size.
 fn size_move(cyl: &kernel::CylinderFace, size: FaceSize) -> Option<f64> {
@@ -2232,6 +2263,19 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The dialog's button reads the refusal back through [`thread_fix`]: the size and the side of a
+    /// resize, the nearer end, and nothing from a refusal that says neither.
+    #[test]
+    fn a_threads_refusal_gives_its_fix_back() {
+        let resize = |place: &str, to: &str| format!("an M8 thread does not fit a 10.00 mm {place}{FIT_FACE_SAYS}{place} to {to} mm");
+        assert_eq!(thread_fix(&resize("shaft", "8")), Some(ThreadFix::Resize { hole: false, to_mm: 8.0 }));
+        assert_eq!(thread_fix(&resize("hole", "6.646584")), Some(ThreadFix::Resize { hole: true, to_mm: 6.646584 }));
+        let ends = format!("both ends of the face are free: say which end the thread starts from (`from`){START_NEARER_SAYS}");
+        assert_eq!(thread_fix(&ends), Some(ThreadFix::NearerEnd));
+        assert_eq!(thread_fix("an M8 thread does not fit a 10.00 mm shaft"), None);
+        assert_eq!(thread_fix(&format!("x{FIT_FACE_SAYS}tube to 8 mm")), None);
+    }
 
     /// #28937 review: the box that tells two taps' groove tools apart, before they are joined
     /// without a check, reaches past the groove's root once a clearance moved it out (#4087). A

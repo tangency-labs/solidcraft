@@ -156,13 +156,16 @@ takes; a shaft more than a pitch thinner than a modelled thread's major, but no 
 thread's depth below its root, is told what to make it (a 17.2 mm shaft for M20: make the shaft
 20 mm, or thread it M18).
 
-A modelled thread with a designation takes any face instead (its `fit_face`, which a Thread made
-now has): it sets the face to the thread's size however far off it is, as [Grooves](#grooves)
-says, a 10 mm shaft threaded M8 turned down to 8 mm and a 14 mm shaft threaded 1/2-14 NPT grown to
-its 21.336 mm pipe, and `solid.thread`'s reply gives the face's diameter before and after
-(`resized`). A Thread saved without it, as every design made before it is, keeps the rule above,
-edits included; `fit_face: false` asks for it. A shaft that would grow past a narrower shoulder is
-refused, naming the shoulder.
+A thread never resizes the face you drew on its own: the refusal stays. For a modelled thread with
+a designation the refusal also says what would make it, and the Thread window offers that as a
+button on the message, "Resize the shaft to 8 mm" (a hole's: "Resize the hole to 6.65 mm"), so you
+see the change and choose it. The button runs the same Thread again with `fit_face` on (`fit_face:
+true` for a script, which the refusal's last words name): the face is set to the thread's size
+however far off it is, as [Grooves](#grooves) says, a 10 mm shaft threaded M8 turned down to 8 mm
+and a 14 mm shaft threaded 1/2-14 NPT grown to its 21.336 mm pipe, and `solid.thread`'s reply gives
+the face's diameter before and after (`resized`). `fit_face` is off unless the fix is chosen, edits
+included, and a design keeps it only for the threads it was chosen for. A shaft that would grow
+past a narrower shoulder is refused, naming the shoulder.
 
 A thread is made on the sides its classes are for: an R thread is a shaft's (its hole is Rc), an
 Rp, Rc or STI thread a hole's; a thread whose standard gives no class (Square, BA, the metric
@@ -189,15 +192,15 @@ cuts them, so the pipe it is cut on is at least its major diameter (ASME B1.20.1
 D, 0.840 in for 1/2 NPT; ISO 7-1's gauge diameter, 20.955 mm for R 1/2): a thinner shaft, whose
 crests the cone would never reach, is set to that first, and a thicker pipe (ISO 65's 21.3 mm for
 R 1/2) stays as it is, its crests complete further along (one too thick for the thread to take
-without `fit_face` is turned down to the pipe's diameter). Past where the cone meets the pipe the
+is turned down to the pipe's diameter when `fit_face` is chosen). Past where the cone meets the pipe the
 crests are the pipe's surface, both standards' incomplete threads (1/2 NPT on its 0.840 in pipe:
 from 9.93 mm in). Inside, the tap's minor cone cuts the crests wherever it lies outside the hole,
 so a hole the thread is not drilled for, wider than the thread's tap drill, is set to that drill
 first: the minor diameter at the small end of its standard length (1/2 NPT: 17.473 mm, L2 in; Rc
 1/2: 17.806 mm, 13.2 mm in), as the Hole command drills a tapped hole, so the bore follows the
 cone. A narrower hole stays as it is (one too narrow for the thread to take
-without `fit_face` is opened out to the drill), and a tapped
-hole keeps the drill it was made with. A face
+is opened out to the drill when `fit_face` is chosen), and a tapped hole keeps the drill it was made
+with. A face
 the kernel cannot move to the size (something next to it in the way) is refused, saying why. A
 modelled Thread on more than one face sets each body's faces to size before it cuts that body's
 grooves, those moving the same distance in one face move: holes whose grooves lie apart, and shafts
@@ -332,8 +335,9 @@ whose corners reach past the root, a blind hole's bottom are not.
 
 A thread of some length starts at the end nearest `from`; without it, at the face's only free end;
 without one, at the end the `face` point lies within a third of the face of. A pick in the middle
-of a face whose ends are alike starts from the nearer end (the end the face's axis points to on a
-tie) for a Thread made now (`fit_face`); one saved without it refuses it, naming `from`. A length as long as the face runs the
+of a face whose ends are alike is refused, naming `from`; the refusal's button, "Start from the
+nearer end", runs it again with `fit_face`, which starts from the nearer end (the end the face's
+axis points to on a tie). A length as long as the face runs the
 whole face.
 
 **Offset** (`offset`, a length, default 0) starts the thread that far in from the end it starts at,

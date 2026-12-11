@@ -6261,10 +6261,22 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 Some(FilletRefusal::InField) => None,
                 None => Some(detail.clone()),
             };
-            let (mut apply_fit, mut copy, mut repair, mut report) = (false, false, false, false);
+            let (mut apply_fit, mut copy, mut repair, mut report, mut resize) = (false, false, false, false, false);
             let mut fields = Vec::new();
             if let Some(message) = &msg {
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
+            }
+            // A thread refused for its face's size, or for a pick between two alike ends: the one
+            // click that runs it again with `fit_face`, the change named on the button.
+            let resize_label = crate::dialogs_thread::refusal_fix(d, &error).map(|fix| match fix {
+                solidcraft_engine::doc::ThreadFix::Resize { hole, to_mm } => {
+                    let size = crate::length_input::shown(&app.session.doc, to_mm);
+                    if hole { tr!("thread.resize_hole", size = &size).to_string() } else { tr!("thread.resize_shaft", size = &size).to_string() }
+                }
+                solidcraft_engine::doc::ThreadFix::NearerEnd => tr!("thread.nearer_end").to_string(),
+            });
+            if let Some(label) = &resize_label {
+                fields.push(Field::action("fit_face", label, true, &mut resize).target("dialog:fit_face").with_help(tr!("thread.resize_tip")));
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
@@ -6294,6 +6306,14 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             if report {
                 crate::issue_report::begin(app, ctx, Some(d), Some(&error));
+            }
+            if resize {
+                d.extra.insert("fit_face".into(), json!(true));
+                d.error = None;
+                d.refused = None;
+                app.preview.error = None;
+                ctx.request_repaint();
+                return;
             }
             let apply_fit = fit.filter(|_| apply_fit);
             let run_repair = repair_operand.filter(|_| repair);

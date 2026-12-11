@@ -1824,7 +1824,16 @@ fn every_series_builds_from_the_window_on_a_free_shaft_a_shaft_on_a_block_and_a_
             let made = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).map_err(|e| format!("{e:?}")).and_then(|mut commands| {
                 let (cmd, p) = commands.remove(0);
                 assert_eq!(p.get("modeled").and_then(serde_json::Value::as_bool).unwrap_or(false), modeled, "{key} {size}: {p}");
-                h.app.session.execute(&cmd, &p).map_err(|e| format!("{e} ({p})"))
+                // A face off the size is refused with the fix the window's button makes: taken here as clicked.
+                let first = h.app.session.execute(&cmd, &p);
+                match first {
+                    Err(e) if solidcraft_engine::doc::thread_fix(&e.to_string()).is_some() => {
+                        let mut again = p.clone();
+                        again["fit_face"] = json!(true);
+                        h.app.session.execute(&cmd, &again).map_err(|e| format!("{e} ({again})"))
+                    }
+                    other => other.map_err(|e| format!("{e} ({p})")),
+                }
             });
             match made {
                 Ok(_) => built += 1,

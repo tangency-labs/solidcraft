@@ -1289,8 +1289,7 @@ fn a_refused_threads_fix_names_the_size_fit_face_sets() {
 fn a_modelled_threads_record_has_its_new_radius_and_old_designs_rebuild_unchanged() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 4.5, "height": 10, "body_name": "Shaft"}));
-    let made =
-        run(&mut s, "solid.thread", json!({"face": [4.5, 0, 5], "designation": "M8", "modeled": true, "from": [4.5, 0, 10]}));
+    let made = run(&mut s, "solid.thread", json!({"face": [4.5, 0, 5], "designation": "M8", "modeled": true, "from": [4.5, 0, 10]}));
     let record = s.model.state().modelled_threads.values().flatten().next().map(|t| t.radius).unwrap_or(0.0);
     assert!((record - 4.0).abs() < 1e-9, "{record}");
     let saved = s.doc.to_json();
@@ -2272,6 +2271,8 @@ fn a_mid_face_pick_between_two_free_ends_needs_from() {
     let e = s.execute("solid.thread", &json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "modeled": true}));
     let e = e.err().map(|e| e.to_string()).unwrap_or_default();
     assert!(e.contains("both ends of the face are free") && e.contains("`from`"), "{e}");
+    assert!(e.ends_with("`fit_face: true` starts from the nearer end"), "{e}");
+    assert_eq!(solidcraft_doc::thread_fix(&e), Some(solidcraft_doc::ThreadFix::NearerEnd));
     run(&mut s, "solid.thread", json!({"face": [5, 0, 15], "designation": "M10", "length": 15, "from": [0, 0, 30], "modeled": true}));
     let want = PI * 25.0 * 30.0 - 10.0 * ext_turn(10.0, 1.5, 5.0);
     let got = exact_volume(&s, "Part");
@@ -3821,8 +3822,7 @@ fn a_hole_with_wall_for_the_groove_is_set_to_the_minor_diameter_with_no_warning(
     assert!(s.model.result(made["feature"].as_u64().unwrap()).and_then(|r| r.warning.clone()).is_none());
     assert!((across_crests(&s, "Blk") - (12.0 - 1.082532 * 1.75)).abs() < 1e-6, "{}", across_crests(&s, "Blk"));
     let mut s = block_with_bore(20.0);
-    let e =
-        s.execute("solid.thread", &json!({"face": [10, 0, 10], "designation": "M12", "modeled": true})).unwrap_err().to_string();
+    let e = s.execute("solid.thread", &json!({"face": [10, 0, 10], "designation": "M12", "modeled": true})).unwrap_err().to_string();
     assert!(e.contains("does not fit a 20.00 mm hole") && e.contains("takes M20"), "{e}");
 }
 

@@ -1626,6 +1626,15 @@ pub(crate) fn suggested(s: &Session, picks: &[Sel], o: &Options) -> Option<Strin
     })
 }
 
+/// The fix a refusal of the Thread dialog carries, if it does ([`solidcraft_engine::doc::thread_fix`]),
+/// and the dialog doesn't already send.
+pub(crate) fn refusal_fix(d: &Dialog, error: &str) -> Option<solidcraft_engine::doc::ThreadFix> {
+    if !matches!(d.kind, Kind::Thread { .. }) || d.extra.get("fit_face") == Some(&json!(true)) {
+        return None;
+    }
+    solidcraft_engine::doc::thread_fix(error)
+}
+
 /// A saved thread's dialog: every option as saved, with its picks.
 pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
     let kind = &feature.kind;
@@ -1666,9 +1675,9 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
         return;
     };
     d.extra.insert("continuous_flanks".into(), json!(continuous_flanks));
-    if !*fit_face {
-        // An older design's thread keeps refusing a face off its size when it is edited.
-        d.extra.insert("fit_face".into(), json!(false));
+    if *fit_face {
+        // A thread made with the refusal's fix keeps its face set to the thread's size when edited.
+        d.extra.insert("fit_face".into(), json!(true));
     }
     if *modeled {
         d.extra.insert("modeled".into(), json!(true));
