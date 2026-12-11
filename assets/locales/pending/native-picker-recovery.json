@@ -1,6 +1,26 @@
 {
+  "ar": {
+    "file.picker_recovery_failed": "تعذّر حفظ نسخة الاسترداد. لا يزال تصميمك مفتوحًا.",
+    "file.picker_recovery_saved": "حُفظت نسخة استرداد في {path}. لا يزال تصميمك مفتوحًا."
+  },
   "en": {
     "file.picker_recovery_failed": "The recovery copy could not be saved. Your design is still open.",
     "file.picker_recovery_saved": "A recovery copy is saved in {path}. Your design is still open."
+  },
+  "he": {
+    "file.picker_recovery_failed": "לא ניתן היה לשמור עותק שחזור. העיצוב שלך עדיין פתוח.",
+    "file.picker_recovery_saved": "עותק שחזור נשמר ב־{path}. העיצוב שלך עדיין פתוח."
+  },
+  "ja": {
+    "file.picker_recovery_failed": "復元用のコピーを保存できませんでした。デザインは開いたままです。",
+    "file.picker_recovery_saved": "復元用のコピーを {path} に保存しました。デザインは開いたままです。"
+  },
+  "vi": {
+    "file.picker_recovery_failed": "Không thể lưu bản sao khôi phục. Thiết kế của bạn vẫn đang mở.",
+    "file.picker_recovery_saved": "Đã lưu bản sao khôi phục vào {path}. Thiết kế của bạn vẫn đang mở."
+  },
+  "zh": {
+    "file.picker_recovery_failed": "无法保存恢复副本。你的设计仍然打开着。",
+    "file.picker_recovery_saved": "恢复副本已保存到 {path}。你的设计仍然打开着。"
   }
 }
