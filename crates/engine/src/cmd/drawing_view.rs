@@ -54,15 +54,15 @@ use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
 use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
-use solidcraft_doc::drawing::fold::{FoldFor, FoldRefusal, FoldSide, auxiliary_side};
+use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
 use solidcraft_doc::drawing::gdt::Controls;
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
 use solidcraft_doc::drawing::thread_lines::{ThreadPiece, ThreadStroke};
 use solidcraft_doc::drawing::view::{
-    Beside, DetailBoundary, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies, check_occurrence_paths,
-    check_overlays, check_pose, kept_turn, turn_sin_cos,
+    Beside, DetailBoundary, Diagonal, ResolvedView, SetBy, Setting, View, ViewKind, ViewLabel, ViewPlace, check_hidden_bodies,
+    check_occurrence_paths, check_overlays, check_pose, kept_turn, turn_sin_cos,
 };
 use solidcraft_doc::drawing::{Owner, SheetSketch};
 use solidcraft_doc::drawing_view::{
@@ -358,7 +358,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "view?: the main view's direction, as drawing.view.base takes it (front by default); ",
             "scale?: \"paper:model\" for all of them (default: the largest preset scale at which they keep gap_mm to the sheet's border and title block and twice it between them); ",
             "gap_mm?: the least paper gap from each view to the border and the title block, 0 to 1000 (default: the room one row of dimensions takes, at the largest preset at which the main view is at most a third of the sheet's width, down to two thirds of the scale at which they fit 20 mm apart; else 20 mm apart, centred, with no room round them); views keep twice it between them, and spare room is shared out evenly; ",
-            "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric base view in the corner between them, laid out together. One undo step; ",
+            "iso?: an isometric view in the fourth corner (default true) → {view, top, right, iso?, sheet, scale: {text, factor, fitted}, outside?: [those that leave the sheet's drawing space or lie over its title block at a given scale]}. The main view as a base view, its top and right views projected from it and lined up with it on the sides the drawing's projection puts them (above and right in third angle, below and left in first), and an isometric view projected from the main view in the corner between them, so it follows the main view's orientation. Laid out together. One undo step; ",
             "no model is evaluated.",
         )),
 ];
@@ -2085,6 +2085,12 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         Projection::Third => (ProjectedSide::Above, ProjectedSide::Right),
         Projection::First => (ProjectedSide::Below, ProjectedSide::Left),
     };
+    // The corner the top and right views share. Of a front view this is iso front-right in either
+    // projection: above right in third angle, below left in first.
+    let iso_diagonal = match record.projection {
+        Projection::Third => Diagonal::AboveRight,
+        Projection::First => Diagonal::BelowLeft,
+    };
     // Four ids the drawing doesn't have, each new: each staged as a stand-in while the next is found.
     let mut taken = record.clone();
     let mut ids = [0u64; 4];
@@ -2134,7 +2140,20 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         };
         let mut views = vec![base(main, direction, at[0]), projected(top, top_side, at[1]), projected(right, right_side, at[2])];
         if with_iso {
-            views.push(base(iso, ViewDirection::Named(NamedView::IsoFrontRight), at[3]));
+            // A pictorial child of the main view, not a second base locked to iso front-right, so a
+            // later change to the main view's orientation redraws it.
+            views.push(View {
+                id: iso,
+                sheet,
+                kind: ViewKind::Pictorial { parent: main, diagonal: iso_diagonal, axonometry: Axonometry::Isometric },
+                place: ViewPlace::At([at[3].x, at[3].y]),
+                settings: ViewOverrides::default(),
+                reference_shown_percent: 0.0,
+                label: None,
+                centre_marks: None,
+                rotation: 0.0,
+                breaks: None,
+            });
         }
         views
     };

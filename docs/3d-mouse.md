@@ -16,6 +16,9 @@ versions. Two preferences opt into holding the model:
   when the turn begins, and over empty space the middle of the bodies in view. A faint ball marks
   a point until the cap is back at rest. Device apps use the same choice, and keep the point until
   rest as the cap does.
+  The view's centre also has a depth, which pans and zooms in a parallel view don't change. When
+  earlier turns left it far in front of the model or behind it, the next turn first brings it back to
+  the model in view, which moves nothing on screen (#20257).
 - Turn on **Use a different Orbit around for the 3D mouse** (`space_mouse_orbit_differs`) to give
   the 3D mouse its own choice (`space_mouse_orbit_around`, Traced until you pick another) while the
   mouse keeps Navigation's. Preferences saved with the 3D mouse page's old **Traced** orbit open
