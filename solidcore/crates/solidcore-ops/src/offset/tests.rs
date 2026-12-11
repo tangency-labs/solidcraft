@@ -2635,6 +2635,24 @@ fn a_wall_with_no_room_is_refused_before_the_kernel() {
     );
 }
 
+/// A plate is narrower across its thickness than the requested end-face move. Its width limits
+/// a ball around the end of the inward step, but the end can move along the plate's length.
+#[test]
+fn a_thin_plate_end_moves_inward_along_its_length() {
+    all_fixes();
+    let b = make_box([0.0; 3], [30.0, 0.008, 20.0]).unwrap();
+    let o = order(&b);
+    let end = through(&b, &o, [30.0, 0.004, 10.0]);
+    offset_faces(&b, &o, &[end], -0.02).unwrap();
+
+    let (record, o) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    assert!(b.is_manifold_solid().unwrap());
+    assert!(rel(volume(&b), 29.98 * 0.008 * 20.0) < 1e-9);
+    through(&b, &o, [29.98, 0.004, 10.0]);
+}
+
 /// `b` shelled closed by `wall`, checked: one valid body of two shells, the inner one round a
 /// void region, of `whole - cavity` (to 1e-9 of the whole and 1e-3 of the cavity, so a cavity
 /// left out fails; but never below 1e-12 of the whole, the volume's own rounding, where the
