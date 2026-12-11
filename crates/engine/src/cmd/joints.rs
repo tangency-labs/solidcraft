@@ -267,21 +267,38 @@ pub fn place(s: &mut Session) -> joints::Solution {
 /// the values they had, it would put the part back by the whole move.
 pub(crate) fn hold_after_body_move(s: &mut Session, components: &BTreeSet<u64>) {
     let st = s.model.state();
-    let moved = |occ: u64| s.doc.occurrences.iter().any(|o| o.id == occ && components.contains(&o.component));
+    // Looked up once: a search of the design for each joint end, and for where each side's part
+    // is, made a body move in a large design take seconds.
+    let moved_occurrences: std::collections::HashSet<u64> =
+        s.doc.occurrences.iter().filter(|o| components.contains(&o.component)).map(|o| o.id).collect();
+    let moved = |occ: u64| moved_occurrences.contains(&occ);
+    let worlds = std::cell::LazyCell::new(|| {
+        // The first occurrence of an id is the one `occurrence_world` finds.
+        let mut at = std::collections::HashMap::new();
+        for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
+            at.entry(o.id).or_insert(world);
+        }
+        at
+    });
+    let placed = |occ: u64| worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY);
     let updates: Vec<(u64, Vec<f64>)> = s
         .doc
         .assembly
         .joints
         .iter()
         .filter(|j| !j.suppressed && (moved(j.a.part()) || moved(j.b.part())))
-        .filter_map(|j| joints::values_holding_poses(&s.doc, &st, j).filter(|q| *q != j.values).map(|q| (j.id, q)))
+        .filter_map(|j| joints::values_holding_poses_at(&s.doc, &st, j, &placed).filter(|q| *q != j.values).map(|q| (j.id, q)))
         .collect();
     if updates.is_empty() {
         return;
     }
     let doc = s.doc_mut();
+    let mut at = std::collections::HashMap::new();
+    for (i, j) in doc.assembly.joints.iter().enumerate() {
+        at.entry(j.id).or_insert(i);
+    }
     for (id, q) in updates {
-        if let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) {
+        if let Some(j) = at.get(&id).and_then(|&i| doc.assembly.joints.get_mut(i)) {
             j.values = q;
         }
     }
