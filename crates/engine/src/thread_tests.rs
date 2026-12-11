@@ -5875,3 +5875,28 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
         assert_eq!(st.threads[0].series, ThreadItem::CameraFilter);
     }
 }
+
+/// Refs #4693: threading one hole must leave the other cylindrical and pickable.
+/// The comment's 60 × 30 × 20 plate has M12 and M10 through holes, 30 mm apart.
+#[test]
+fn modelling_one_hole_thread_preserves_the_next_hole_for_threading() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 20, "center": [0, 0, 10]}));
+    run(&mut s, "solid.hole", json!({"position": [-15, 0, 20], "diameter": 12}));
+    run(&mut s, "solid.hole", json!({"position": [15, 0, 20], "diameter": 10}));
+    run(&mut s, "solid.thread", json!({"face": [-9, 0, 10], "designation": "M12", "modeled": true}));
+    // A faceted replacement of the whole body used to destroy this exact cylinder.
+    assert!(cylinder_radii(&s, "Body1").iter().any(|r| (*r - 5.0).abs() < 1e-6));
+    run(&mut s, "solid.thread", json!({"face": [20, 0, 10], "designation": "M10", "modeled": true}));
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    assert!(state.body("Body1").unwrap().body.validity().is_empty());
+    // Each internal ISO groove lies between its basic minor and major cylinders.
+    // D1 = D - 5 sqrt(3) P / 8; the pitches are 1.75 and 1.5 mm.
+    let minor12 = 6.0 - 5.0 * cad_geom::det::sqrt(3.0) * 1.75 / 16.0;
+    let minor10 = 5.0 - 5.0 * cad_geom::det::sqrt(3.0) * 1.5 / 16.0;
+    let lower = 60.0 * 30.0 * 20.0 - PI * (36.0 + 25.0) * 20.0;
+    let upper = 60.0 * 30.0 * 20.0 - PI * (minor12 * minor12 + minor10 * minor10) * 20.0;
+    let actual = exact_volume(&s, "Body1");
+    assert!(actual > lower && actual < upper, "{actual} outside {lower}..{upper} mm3");
+}
