@@ -13186,54 +13186,65 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
     use crate::OffsetRefusal;
 
     all_fixes();
-    // Extrude the section between a straight top and the R5 notch that touches it.
-    // The top and the notch meet at (y, z) = (0, 5), with opposite outward normals.
-    let profile = [
-        Curve::Line {
-            start: [0.0, 0.0, 5.0],
-            end: [0.0, 8.0, 5.0],
-        },
-        Curve::Line {
-            start: [0.0, 8.0, 5.0],
-            end: [0.0, 8.0, 3.0],
-        },
-        Curve::Line {
-            start: [0.0, 8.0, 3.0],
-            end: [0.0, 4.0, 3.0],
-        },
-        Curve::Arc {
-            center: [0.0; 3],
-            axis: [1.0, 0.0, 0.0],
-            reference: [0.0, 1.0, 0.0],
-            radius: 5.0,
-            start: det::atan2(3.0, 4.0),
-            end: PI / 2.0,
-        },
-    ];
-    let tool = extrude(
-        &profile,
-        [1.0, 0.0, 0.0],
-        8.0,
-        0.0,
-        DraftCorner::default(),
-        true,
-    )
-    .unwrap();
-    let rotated = tool.copy().unwrap();
-    let (sin, cos) = det::sin_cos(0.35);
-    rotated
-        .transform(&[
+    // Extrude the section between a straight top and the R5 notch.
+    let extruded = |top_y, top_z| {
+        let profile = [
+            Curve::Line {
+                start: [0.0, top_y, top_z],
+                end: [0.0, 8.0, top_z],
+            },
+            Curve::Line {
+                start: [0.0, 8.0, top_z],
+                end: [0.0, 8.0, 3.0],
+            },
+            Curve::Line {
+                start: [0.0, 8.0, 3.0],
+                end: [0.0, 4.0, 3.0],
+            },
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [1.0, 0.0, 0.0],
+                reference: [0.0, 1.0, 0.0],
+                radius: 5.0,
+                start: det::atan2(3.0, 4.0),
+                end: det::atan2(top_z, top_y),
+            },
+        ];
+        extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            8.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    // At (y, z) = (0, 5) the top and the notch have opposite outward normals.
+    let tool = extruded(0.0, 5.0);
+    // Eight times the area of the 8 by 2 rectangle less the circular segment above z = 3.
+    let expected_volume = 8.0 * (22.0 - 12.5 * det::acos(0.6));
+    for (angle, [x, y], placement) in [
+        (0.0, [0.0, 0.0], "axis-aligned"),
+        (0.35, [0.0, 0.0], "rotated"),
+        (0.35, [10_000.0, -20_000.0], "rotated and translated"),
+    ] {
+        let tool = tool.copy().unwrap();
+        let (sin, cos) = det::sin_cos(angle);
+        tool.transform(&[
             [cos, -sin, 0.0, 0.0],
             [sin, cos, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
+            [x, y, 0.0, 1.0],
         ])
         .unwrap();
-
-    // Eight times the area of the 8 by 2 rectangle less the circular segment above z = 3.
-    let expected_volume = 8.0 * (22.0 - 12.5 * det::acos(0.6));
-    for (tool, placement) in [(tool, "axis-aligned"), (rotated, "rotated")] {
         assert!(tool.is_manifold_solid().unwrap(), "{placement}");
+        // The middle of the top at x = 4, y = 6, z = 5 is only on the planar face.
+        let point = [x + 4.0 * cos + 6.0 * sin, y - 4.0 * sin + 6.0 * cos, 5.0];
+        let picked = crate::pick::faces(&tool, &[point], 1e-4).unwrap().unwrap();
+        let [planar_face] = picked.as_slice() else {
+            panic!("expected one face at {point:?}");
+        };
         for distance in [0.25, 0.5] {
             // The plane moves to z = 5 + d and the cylinder ends at z = 5 - d.
             // No extension of either support can close the gap of width 2d.
@@ -13242,9 +13253,9 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
                 matches!(
                     error,
                     Error::OffsetRefused {
-                        face: Some(_),
+                        face: Some(face),
                         why: OffsetRefusal::FacesApart,
-                    }
+                    } if face == *planar_face
                 ),
                 "{placement}, {distance}: {error}"
             );
@@ -13253,4 +13264,18 @@ fn a_sharp_outset_names_the_faces_that_separate_at_a_tangent_tip() {
             assert!(rel(volume(&tool), expected_volume) < 1e-8);
         }
     }
+
+    // Clipping the tangent tip brings the moved plane within the smaller cylinder.
+    let trimmed = extruded(3.0, 4.0);
+    offset_solid(&trimmed, 0.25, false).unwrap();
+    assert!(trimmed.is_manifold_solid().unwrap());
+    assert_eq!(trimmed.counts().unwrap(), [6, 12, 8]);
+    assert_eq!(trimmed.to_record().unwrap().0.shells.len(), 1);
+    // Integrate the circular recess from z = 2.75 to z = 4.25 at radius 4.75.
+    let radius = 4.75;
+    let integral = |z: f64| {
+        (z * det::sqrt(radius * radius - z * z) + radius * radius * det::asin(z / radius)) / 2.0
+    };
+    let expected_trimmed = 8.5 * (8.25 * 1.5 - (integral(4.25) - integral(2.75)));
+    assert!(rel(volume(&trimmed), expected_trimmed) < 1e-8);
 }
