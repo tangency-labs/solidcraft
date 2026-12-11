@@ -2426,6 +2426,59 @@ fn fillet_editor_keeps_a_setback_on_a_moved_part() {
     assert!((volume(&mut h) - before).abs() < 1e-6 * before, "the edit changed the fillet");
 }
 
+/// Edit Feature of a fillet with a radius per edge keeps each edge's own radius on OK; a changed
+/// Radius field gives every edge that radius.
+#[test]
+fn fillet_editor_keeps_each_edges_radius() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    let fillet = json!({"edges": [[20, 0, 20], [20, 30, 20]], "radius": 2, "edge_radii": [2, 5], "tangent_chain": false});
+    let id = h.app.run("solid.fillet", fillet).unwrap()["feature"].as_u64().unwrap();
+    let params = |h: &Harness, radius: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Fillet { radius, .. }) = (radius, &mut d.kind) {
+            *radius = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    h.app.edit_feature(id);
+    assert_eq!(params(&h, None)["edge_radii"], json!(["2", "5"]));
+    assert!(params(&h, Some("3 mm")).get("edge_radii").is_none());
+    // A face added in the window: the command finds its edges, so no radius per edge goes.
+    let face = crate::dialogs::face_sel(&h.app.session, Vec3::new(20.0, 15.0, 0.0)).unwrap();
+    let mut d = h.app.dialog.clone().unwrap();
+    d.inputs[0].items.push(face);
+    let sent = apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone();
+    assert!(sent.get("faces").is_some() && sent.get("edge_radii").is_none(), "{sent}");
+}
+
+/// Edit Feature of a bounding solid with a margin for each side keeps them on OK; a changed
+/// Margin field gives every side that margin.
+#[test]
+fn bounding_solid_editor_keeps_each_sides_margin() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    let margins = json!(["1", "2", "3", "4", "5", "6"]);
+    let made = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margins": margins})).unwrap();
+    h.app.edit_feature(made["feature"].as_u64().unwrap());
+    let params = |h: &Harness, typed: Option<&str>| {
+        let mut d = h.app.dialog.clone().unwrap();
+        if let (Some(typed), Kind::Stock { margin }) = (typed, &mut d.kind) {
+            *margin = typed.into();
+        }
+        apply_commands(&h.app, &d).unwrap().remove(0).1["params"].clone()
+    };
+    assert_eq!(params(&h, None)["margins"], margins);
+    assert!(params(&h, Some("2 mm")).get("margins").is_none());
+    // In an inch design OK rewords a field's bare sum; the field itself is unchanged.
+    h.app.dialog = None;
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    let id = h.app.run("solid.bounding_solid", json!({"bodies": ["Block"], "margin": "1 + 1", "margins": margins})).unwrap();
+    h.app.edit_feature(id["feature"].as_u64().unwrap());
+    // The margins were saved with the design's unit.
+    assert_eq!(params(&h, None)["margins"], json!(["1 in", "2 in", "3 in", "4 in", "5 in", "6 in"]));
+}
+
 #[test]
 fn face_editor_refills_named_faces_after_sketch_resize() {
     for (command, params) in
