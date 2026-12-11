@@ -5046,14 +5046,17 @@ fn cosmetic_threads(s: &Session, which: &crate::schema::file::ModelThreads) -> R
         crate::schema::file::ModelThreads::Named(names) => {
             for name in names {
                 // Every feature of that name, so same-named threads in two components both count.
-                let named: Vec<_> = features().filter(|f| f.name == *name).collect();
+                // The name is looked up in the whole timeline: a thread after the history marker
+                // or suppressed exists but is not built, so it is left out, not unknown.
+                let named: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.name == *name).collect();
                 if named.is_empty() {
                     return Err(bad("file.export", format!("`model_threads`: no feature is named {name}")));
                 }
-                for f in named {
+                for (index, f) in named {
+                    let built = index < end && !f.suppressed;
                     match thread(&f.kind) {
-                        Some(false) => add(f.id, &f.name),
-                        Some(true) => {}
+                        Some(false) if built => add(f.id, &f.name),
+                        Some(_) => {}
                         None => return Err(bad("file.export", format!("`model_threads`: {name} is not a thread or a tapped hole"))),
                     }
                 }
@@ -7279,6 +7282,37 @@ Shape { geometry Box { size 2 2 2 } }",
             out.push((node["name"].as_str().unwrap().to_string(), min, max));
         }
         out
+    }
+
+    /// #30145 review: a thread named in `model_threads` that lies after the history marker exists
+    /// but is not built: it is left out of the modelling (none is modelled for it), where before
+    /// the name was looked up among the built features only and the export failed with "no
+    /// feature is named Thread". A built thread named beside it is still modelled.
+    #[test]
+    fn model_threads_leaves_out_a_named_thread_after_the_history_marker() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, c: &str, p: Value| s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
+        run(
+            &mut s,
+            "solid.hole",
+            json!({"position": [10, 15, 12], "direction": [0, 0, -1], "diameter": 5, "depth": 10, "thread": "M6", "thread_depth": 8, "name": "Tap"}),
+        );
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 16, "body_name": "Stud"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Stud"], "translate": [-20, 0, 0]}));
+        run(&mut s, "solid.thread", json!({"face": [-17, 0, 8], "designation": "M6", "length": 10, "from": [-17, 0, 0], "name": "Thread"}));
+        run(&mut s, "timeline.rollback", json!({"position": 4}));
+        let path = std::env::temp_dir().join(format!("solidcraft-model-threads-marker-{}.stl", std::process::id()));
+        let mut export = |names: Value| {
+            let reply = s.execute("file.export", &json!({"path": path, "model_threads": names}));
+            let _ = std::fs::remove_file(&path);
+            reply
+        };
+        let after = export(json!(["Thread"])).expect("a thread after the marker is not an unknown name");
+        assert_eq!(after["modelled_threads"], json!(0), "{after}");
+        let both = export(json!(["Thread", "Tap"])).expect("the built tapped hole is modelled");
+        assert_eq!(both["modelled_threads"], json!(1), "{both}");
+        assert!(export(json!(["Nothing"])).is_err(), "a name no feature has is still refused");
     }
 
     /// #24613: `model_threads` writes cosmetic threads modelled into the exported file only. Each
