@@ -2210,8 +2210,7 @@ impl OffsetSurface {
             };
             let across = match across {
                 Some((bit, across))
-                    if ignored(base_singularities(k, surface))?
-                        .is_some_and(|s| s & bit != 0) =>
+                    if ignored(base_singularities(k, surface))?.is_some_and(|s| s & bit != 0) =>
                 {
                     Some(across)
                 }
