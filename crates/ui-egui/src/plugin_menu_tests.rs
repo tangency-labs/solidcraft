@@ -569,7 +569,8 @@ fn a_command_with_no_settings_can_run_without_its_dialog() {
     poll(&mut h.app);
     assert!(h.app.plugin_menu.dialogs.is_empty());
     assert!(h.app.status.clone().is_some_and(|(_, _, is_error)| !is_error));
-    let refusal = json!({"ok":false,"error":"set the stock first","plugin_error":{"kind":"invalid_input","field":"stock","reason":"set the stock first"}});
+    let refusal =
+        json!({"ok":false,"error":"set the stock first","plugin_error":{"kind":"invalid_input","field":"stock","reason":"set the stock first"}});
     for (reply, said, is_error) in [
         (refusal, "set the stock first".to_owned(), false),
         (json!({"ok":false,"error":"plugin: trapped"}), tr!("ui.plugin_dialog_failed", error = "trapped"), true),
