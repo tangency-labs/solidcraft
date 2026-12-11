@@ -359,6 +359,7 @@ pub(crate) mod quick_menu;
 pub mod recovery_ui;
 pub mod ref_images;
 pub(crate) mod refused_part;
+pub mod relations_view;
 mod render_ui;
 pub mod render_workspace;
 pub mod resume_ui;
@@ -968,6 +969,8 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
+    /// The Parents and Children window, when it is open (#26058).
+    pub relations_view: Option<relations_view::RelationsView>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1453,6 +1456,7 @@ impl SolveApp {
             design_properties: None,
             sketch_report: None,
             design_report: None,
+            relations_view: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -3226,6 +3230,14 @@ impl SolveApp {
                 if let Err(why) = self.run("timeline.dependents", json!({ "feature": feature_id })) {
                     self.set_status(why, true);
                 }
+            }
+            return;
+        }
+        // Parents and Children opens its window on the selected feature (the first, with several).
+        if id == "timeline.relations" {
+            match timeline::selected_feature_ids(self).first() {
+                Some(&feature) => relations_view::open(self, feature),
+                None => self.set_status(tr!(self, "ui.relations_select_first"), false),
             }
             return;
         }
@@ -5919,6 +5931,7 @@ impl SolveApp {
         design_properties::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        relations_view::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

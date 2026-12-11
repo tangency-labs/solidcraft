@@ -1,0 +1,183 @@
+use serde_json::json;
+use solidcraft_engine::Sel;
+
+use super::*;
+use crate::context_menu::{Target, items, run_item};
+use crate::scenario::Harness;
+
+fn node(key: NodeKey, level: i64) -> Node {
+    Node { key, name: String::new(), icon: "feature".into(), level, at: [0.0, 0.0], suppressed: false, rolled_back: false, failed: false }
+}
+
+/// A plate with a fillet on its front top edge and a hole in its top.
+fn plate() -> (Harness, u64, u64, u64) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (cmd, p) in [
+        ("solid.box", json!({"length": 40, "width": 30, "height": 10, "name": "Plate", "body_name": "Plate"})),
+        ("solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "Round"})),
+        ("solid.hole", json!({"position": [10, 15, 10], "diameter": 4, "name": "Bore"})),
+    ] {
+        h.app.run(cmd, p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+    }
+    let id = |h: &Harness, name: &str| h.app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id).unwrap();
+    let (plate, round, bore) = (id(&h, "Plate"), id(&h, "Round"), id(&h, "Bore"));
+    h.frames(2);
+    (h, plate, round, bore)
+}
+
+fn pick(h: &mut Harness, target: &Target, id: &str) {
+    let item = items(&h.app, target).into_iter().find(|i| i.id == id).unwrap_or_else(|| panic!("no {id} in {target:?}"));
+    assert!(item.enabled, "{id} is off: {:?}", item.tip);
+    run_item(&mut h.app, &item, pos2(0.0, 0.0));
+    h.frames(3);
+}
+
+fn graph_of(h: &Harness) -> Graph {
+    h.app.relations_view.as_ref().expect("the window is open").graph.clone().expect("the graph was read")
+}
+
+fn level_of(g: &Graph, id: u64) -> Option<i64> {
+    g.nodes.iter().find(|n| n.key == NodeKey::Feature(id)).map(|n| n.level)
+}
+
+fn at(id: u64) -> Pos2 {
+    solidcraft_ui_registry::handle_at(&format!("relations:node:{id}")).unwrap_or_else(|| panic!("node {id} is not drawn"))
+}
+
+#[test]
+fn parents_go_left_children_right_and_each_column_is_centred() {
+    let mut nodes = vec![node(NodeKey::Feature(1), -1), node(NodeKey::Feature(2), 0), node(NodeKey::Feature(3), 1), node(NodeKey::Feature(4), 1)];
+    layout(&mut nodes);
+    assert_eq!(nodes[0].at, [-COLUMN, 0.0]);
+    assert_eq!(nodes[1].at, [0.0, 0.0]);
+    assert_eq!(nodes[2].at, [COLUMN, ROW / 2.0], "the first child is above the centre's row");
+    assert_eq!(nodes[3].at, [COLUMN, -ROW / 2.0]);
+}
+
+#[test]
+fn a_click_replaces_adds_or_toggles_as_in_the_model_view() {
+    let face = Sel::Feature { id: 9 };
+    let start = vec![face.clone()];
+    assert_eq!(clicked(&start, 5, false, false), vec![Sel::Feature { id: 5 }]);
+    assert_eq!(clicked(&start, 5, true, false), vec![face.clone(), Sel::Feature { id: 5 }]);
+    assert_eq!(clicked(&start, 9, true, false), start, "adding what is selected keeps it");
+    assert!(clicked(&start, 9, true, true).is_empty(), "toggling takes it out");
+    assert_eq!(boxed(&start, &[5, 9], true), vec![face, Sel::Feature { id: 5 }]);
+    assert_eq!(boxed(&start, &[5], false), vec![Sel::Feature { id: 5 }]);
+}
+
+/// From the History's menu of the fillet: the window opens on it, the plate one level up.
+#[test]
+fn the_history_menu_opens_the_window_on_its_feature() {
+    let (mut h, plate, round, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: round }, "ui.relations");
+    let view = h.app.relations_view.as_ref().expect("the window is open");
+    assert_eq!(view.centre, round);
+    let g = graph_of(&h);
+    assert_eq!(level_of(&g, round), Some(0));
+    assert_eq!(level_of(&g, plate), Some(-1));
+    assert!(g.edges.iter().any(|e| e.parent == NodeKey::Feature(plate) && e.child == round && e.kinds.contains(&"edge".to_string())), "{g:?}");
+    assert!(solidcraft_ui_registry::rect_of("relations:canvas").is_some(), "the graph is drawn");
+}
+
+/// Every feature menu has the entry: the Browser's feature, sketch and construction menus too.
+#[test]
+fn every_feature_menu_has_the_entry() {
+    let (mut h, plate, round, _) = plate();
+    h.app.run("construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Shelf"})).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Mark"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [5, 5], "radius": 2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let id = |name: &str| h.app.session.doc.features.iter().find(|f| f.name == name).map(|f| f.id).unwrap();
+    let (shelf, mark) = (id("Shelf"), id("Mark"));
+    for target in [Target::Feature { id: round }, Target::Timeline { feature: plate }, Target::Sketch { id: mark }, Target::Plane { id: shelf }] {
+        let entry = items(&h.app, &target).into_iter().find(|i| i.id == "ui.relations");
+        assert!(entry.is_some_and(|i| i.enabled), "{target:?}");
+    }
+    pick(&mut h, &Target::Sketch { id: mark }, "ui.relations");
+    let g = graph_of(&h);
+    assert!(g.nodes.iter().any(|n| n.key == NodeKey::Origin("XY".into()) && n.level == -1), "the sketch is on XY: {g:?}");
+}
+
+/// Clicks and Ctrl-clicks select in the design; a box over empty space takes the nodes in it.
+#[test]
+fn nodes_select_in_the_design_by_click_ctrl_click_and_box() {
+    let (mut h, plate, round, bore) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(2);
+    let (a, b) = (at(round), at(bore));
+    h.step(&json!({"click": [a.x, a.y]})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![Sel::Feature { id: round }]);
+    h.step(&json!({"click": [b.x, b.y], "ctrl": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![Sel::Feature { id: round }, Sel::Feature { id: bore }]);
+    h.step(&json!({"click": [b.x, b.y], "ctrl": true})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![Sel::Feature { id: round }], "Ctrl toggles");
+
+    // A window box, left to right, round both children; it starts on no node.
+    let (top, bottom) = (a.y.min(b.y) - 40.0, a.y.max(b.y) + 40.0);
+    let (left, right) = (a.x - 120.0, a.x + 120.0);
+    h.step(&json!({"click": [left, top]})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.selection.is_empty(), "a click on empty space clears the selection");
+    h.step(&json!({"drag": [[left, top], [right, bottom]], "steps": 6})).unwrap();
+    h.frames(2);
+    let mut got = h.app.session.selection.clone();
+    got.sort_by_key(|s| if let Sel::Feature { id } = s { *id } else { 0 });
+    assert_eq!(got, vec![Sel::Feature { id: round }, Sel::Feature { id: bore }]);
+}
+
+/// A child's menu re-centres the graph on it; Show/Hide hides the plate's body in the model.
+#[test]
+fn a_node_menu_recentres_and_shows_or_hides() {
+    let (mut h, plate, round, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: round }, "ui.relations");
+    let centre = items(&h.app, &Target::RelationsNode { id: round }).into_iter().find(|i| i.id == "ui.relationsCentre").unwrap();
+    assert!(!centre.enabled, "the centre is already the centre");
+    pick(&mut h, &Target::RelationsNode { id: plate }, "ui.relationsCentre");
+    assert_eq!(h.app.relations_view.as_ref().map(|v| v.centre), Some(plate));
+    assert_eq!(level_of(&graph_of(&h), round), Some(1));
+
+    pick(&mut h, &Target::RelationsNode { id: plate }, "browser.visibility");
+    assert!(h.app.session.visibility.hidden_bodies.contains(&"Plate".to_string()), "{:?}", h.app.session.visibility.hidden_bodies);
+    pick(&mut h, &Target::RelationsNode { id: plate }, "browser.visibility");
+    assert!(h.app.session.visibility.hidden_bodies.is_empty(), "shown again");
+    let fillet = items(&h.app, &Target::RelationsNode { id: round }).into_iter().find(|i| i.id == "browser.visibility").unwrap();
+    assert!(!fillet.enabled, "a fillet made no body of its own");
+}
+
+/// The window follows the design, and says so when its feature is deleted.
+#[test]
+fn the_window_follows_edits_and_a_deleted_centre() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    assert_eq!(graph_of(&h).nodes.len(), 3);
+    h.app.run("solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 1, "name": "Round2"})).unwrap();
+    std::thread::sleep(REFRESH);
+    h.frames(3);
+    assert_eq!(graph_of(&h).nodes.len(), 4, "the new fillet is a child");
+    h.app.run("timeline.delete", json!({"feature": plate})).unwrap();
+    std::thread::sleep(REFRESH);
+    h.frames(3);
+    assert!(h.app.relations_view.is_some(), "the window stays open");
+    assert!(solidcraft_ui_registry::handle_at("relations:canvas").is_none(), "with no graph, only the message");
+}
+
+/// The wheel zooms the graph, not the model view.
+#[test]
+fn the_wheel_zooms_the_graph_and_leaves_the_model_view() {
+    let (mut h, plate, _, _) = plate();
+    pick(&mut h, &Target::Timeline { feature: plate }, "ui.relations");
+    h.frames(2);
+    let before = h.app.relations_view.as_ref().and_then(|v| v.cam).map(|c| c.distance).unwrap();
+    let model = h.app.cam.distance;
+    let c = solidcraft_ui_registry::handle_at("relations:canvas").unwrap();
+    h.step(&json!({"call": "ui.scroll", "params": {"x": c.x, "y": c.y, "delta": 40}})).unwrap();
+    h.frames(3);
+    let after = h.app.relations_view.as_ref().and_then(|v| v.cam).map(|c| c.distance).unwrap();
+    assert!((after - before).abs() > 1e-6, "the graph zoomed: {before} → {after}");
+    assert!((h.app.cam.distance - model).abs() < 1e-9, "the model view kept its zoom");
+}

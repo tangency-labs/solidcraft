@@ -182,6 +182,14 @@ pub enum Target {
         sketch: u64,
         group: String,
     },
+    /// A feature in the Parents and Children window (#26058).
+    RelationsNode {
+        id: u64,
+    },
+    /// An origin plane, axis or point in the Parents and Children window.
+    RelationsOrigin {
+        name: String,
+    },
 }
 
 /// A command entry: label, icon, shortcut and enablement come from the registry.
@@ -744,6 +752,8 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::PointCloud { id } => crate::browser::point_cloud_items(app, *id),
         Target::SketchLink { sketch, link } => sketch_link_items(app, *sketch, link),
         Target::SketchGroup { sketch, group } => sketch_group_row_items(app, *sketch, group),
+        Target::RelationsNode { id } => crate::relations_view::node_items(app, *id),
+        Target::RelationsOrigin { name } => crate::relations_view::origin_items(app, name),
         Target::Origin => crate::browser::origin_items(app),
         Target::NamedViews => vec![act("ui.newView", "New Named View", "perspective")],
         Target::ViewGizmo => view_gizmo_items(app),
@@ -1069,6 +1079,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
+        crate::relations_view::menu_item(app, id),
     ]);
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
@@ -1614,6 +1625,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find),
+        crate::relations_view::menu_item(app, id),
     ];
     items.retain(|item| parts || item.id != "component.move_sketches.to_parts");
     if ink {
@@ -1711,6 +1723,7 @@ fn plane_items(app: &SolveApp, id: u64) -> Vec<Item> {
         Item::sep(),
         zoom_item(vec![Sel::Feature { id }], true),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(json!({ "feature": id })),
+        crate::relations_view::menu_item(app, id),
     ]);
     items
 }
@@ -2716,6 +2729,37 @@ fn ids_of(p: &Value, k: &str) -> Option<Vec<u64>> {
 }
 
 /// Run a menu item (what a click on it does). `at` places a rename box.
+/// Open the folders of the features `others` and `f` in the Browser or the History, `f` last:
+/// the Browser has one reveal slot, and the timeline scrolls to `f`. `body`, a face's or body's,
+/// shows the feature in that body's copy. [`show_revealed`] then scrolls to `f`.
+pub(crate) fn reveal_features(app: &mut SolveApp, f: u64, others: &[u64], body: Option<&str>) {
+    for other in others {
+        if app.preferences.history_in_browser {
+            crate::browser::reveal_in_history(app, *other);
+        } else {
+            crate::timeline_left::reveal_feature(app, *other);
+        }
+    }
+    if app.preferences.history_in_browser {
+        crate::browser::reveal_in_history(app, f);
+    } else {
+        app.ui.show_timeline = true;
+        crate::timeline_left::reveal_feature(app, f);
+        // From a face or body, the Browser shows the feature in that body's copy. From a
+        // sketch, plane or feature row there is no body: that row is the Browser's view.
+        if let Some(body) = body {
+            crate::browser::reveal_feature(app, f, body);
+        }
+    }
+}
+
+/// Scroll the Browser or the History to `f`, which [`reveal_features`] opened.
+pub(crate) fn show_revealed(app: &mut SolveApp, f: u64) {
+    crate::browser::request_timeline_reveal(app, f);
+    let panel = if app.preferences.history_in_browser { "browser" } else { "history" };
+    crate::browser::reveal_shared_panel(app, panel);
+}
+
 pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
     if !item.enabled || item.is_sep() || item.is_heading() {
         return;
@@ -3015,37 +3059,20 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             let f = id_of(&p, "feature").or_else(|| body.and_then(|b| body_feature(app, b)));
             if let Some(f) = f.filter(|f| app.session.doc.feature(*f).is_some()) {
                 // Every selected feature stays selected and has its folders opened. An id that
-                // names no feature is left out. `f`, the row the menu was opened on, is revealed
-                // last: the Browser has one reveal slot, and the timeline scrolls to `f`.
+                // names no feature is left out.
                 let listed = ids_of(&p, "features").unwrap_or_default();
                 let others: Vec<u64> = listed.into_iter().filter(|id| *id != f && app.session.doc.feature(*id).is_some()).collect();
                 let mut all = others.clone();
                 all.push(f);
                 all.sort_by_key(|id| app.session.doc.feature_index(*id));
-                for other in &others {
-                    if app.preferences.history_in_browser {
-                        crate::browser::reveal_in_history(app, *other);
-                    } else {
-                        crate::timeline_left::reveal_feature(app, *other);
-                    }
-                }
-                if app.preferences.history_in_browser {
-                    crate::browser::reveal_in_history(app, f);
-                } else {
-                    app.ui.show_timeline = true;
-                    crate::timeline_left::reveal_feature(app, f);
-                    // From a face or body, the Browser shows the feature in that body's copy. From a
-                    // sketch, plane or feature row there is no body: that row is the Browser's view.
-                    if let Some(body) = body {
-                        crate::browser::reveal_feature(app, f, body);
-                    }
-                }
+                reveal_features(app, f, &others, body);
                 let items: Vec<Value> = all.iter().map(|id| json!({"type": "feature", "id": id})).collect();
                 let _ = app.run("select.set", json!({ "items": items }));
-                crate::browser::request_timeline_reveal(app, f);
-                let panel = if app.preferences.history_in_browser { "browser" } else { "history" };
-                crate::browser::reveal_shared_panel(app, panel);
+                show_revealed(app, f);
             }
+        }
+        "ui.relations" | "ui.relationsCentre" => {
+            crate::relations_view::run(app, &item.id, &p);
         }
         "ui.tangentChain" => tangent_chain(app),
         "ui.origin" => app.set_origin_shown(!app.origin_shown()),
@@ -4158,6 +4185,8 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::SavedSection { name } => doc.saved_sections.iter().any(|s| s.name == *name),
         Target::FrameTubes => matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Frame(m)) if !m.picked_tubes.is_empty()),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
+        Target::RelationsNode { id } => feature(*id) && crate::relations_view::has_node(app, &crate::relations_view::NodeKey::Feature(*id)),
+        Target::RelationsOrigin { name } => crate::relations_view::has_node(app, &crate::relations_view::NodeKey::Origin(name.clone())),
     };
     if found {
         return Ok(());

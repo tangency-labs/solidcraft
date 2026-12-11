@@ -775,6 +775,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
     v.extend([
         Item::action("ui.findBrowser", "Find in Browser", "list").with(find),
+        crate::relations_view::menu_item(app, id),
         Item::sep(),
         Item::action("timeline.copy", "Copy", "copy").with(json!({ "features": targets })),
         Item::action("timeline.paste", "Paste", "paste").with(json!({})).on_if(!app.session.clipboard.is_empty()),
