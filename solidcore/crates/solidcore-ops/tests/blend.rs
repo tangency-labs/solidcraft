@@ -14300,6 +14300,9 @@ fn tube_arc(center: [f64; 2], radius: f64, start: f64, end: f64) -> Curve {
 /// right-hand side into the bore up to that first round.
 #[test]
 fn small_tab_side_round_ends_on_its_earlier_round() {
+    use solidcore::blend::fillet_section::station::as_b_spline;
+    use solidcore::surface::implicit::{lies_on, Implicit};
+    use solidcore::surface::procedural_blend::exact::circle_round_torus;
     use solidcore::topology::face::p2 as face;
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
@@ -14378,6 +14381,16 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
         ]
     };
     assert_eq!(topology(), [14, 21, 9, 1]);
+    let (_, unfilleted_side) = kernel_copy(&body);
+    let (centre, axis, major, minor) = unfilleted_side
+        .face_list()
+        .iter()
+        .find_map(|&face| {
+            let surface = face::surface(&unfilleted_side, face).unwrap().unwrap();
+            circle_round_torus(surface).unwrap()
+        })
+        .expect("an exact circular end round");
+    assert!((minor - end_round).abs() < 1e-10);
 
     let side = edge_at(
         &body,
@@ -14404,7 +14417,7 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
     let area = 0.277_481_721_81;
     assert!((10.0 * area..=13.0 * area).contains(&added), "{added}");
 
-    let (_, brep) = kernel_copy(&body);
+    let (k, brep) = kernel_copy(&body);
     let cylinder_at = |f, expected| {
         let surface = face::surface(&brep, f).unwrap().unwrap();
         matches!(surface.kind(), SurfaceKind::Cone(cone)
@@ -14436,6 +14449,21 @@ fn small_tab_side_round_ends_on_its_earlier_round() {
             neighbors.contains(&sides[0]) && neighbors.contains(&end)
         }),
         "the side round ends directly on the earlier round"
+    );
+    let end_surface = face::surface(&brep, end).unwrap().unwrap();
+    let end_net = as_b_spline(&k, end_surface).unwrap().unwrap();
+    assert!(
+        lies_on(
+            &end_net,
+            &Implicit::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            },
+        )
+        .unwrap(),
+        "the whole extended end face lies on the earlier round's torus"
     );
 }
 
