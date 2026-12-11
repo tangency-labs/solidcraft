@@ -3595,7 +3595,10 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
         return fillet(s, &q);
     }
     let face = p.get("face").ok_or_else(|| bad(cmd, "needs `face` or `edges`"))?;
-    let d = s.doc.eval(&distance, Kind::Length).map_err(|e| bad(cmd, format!("distance: {e}")))?;
+    // Read as the extrude below reads it: a unit-less number in a formula is in the design's
+    // units, so `=1-w` pulls out in an inch design with `w` = 10 mm.
+    let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &distance, Kind::Length)
+        .map_err(|e| bad(cmd, format!("distance: {e}")))?;
     if d.abs() < 1e-9 {
         return Err(bad(cmd, "the distance must not be zero"));
     }
@@ -3621,6 +3624,13 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => return Err(bad(cmd, "that face is not a fillet's or a chamfer's")),
             };
             // A bare number stored in the feature is millimetres; the distance's, the design's units.
+            // The stored one says so here: beside a unit-less formula `length_operands` writes no
+            // unit, and an inch design would read a stored 4 as 4 in.
+            let old = if solidcraft_doc::expr::is_bare_number(&old) && typed_length_unit(s) != "mm" {
+                Expr::new(format!("{} mm", solidcraft_doc::expr::without_formula_marker(&old).trim()))
+            } else {
+                old
+            };
             let [old, more] = length_operands(s, [(&old, "mm"), (&distance, &typed_length_unit(s))]);
             let new = format!("({old}) + ({more})");
             let r = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
