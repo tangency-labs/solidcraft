@@ -5280,6 +5280,179 @@ fn pattern_of_a_draft_follows_its_face_after_an_edit() {
     assert!(rel(volume(&mut s), want) < 1e-6, "30 long: {} vs {want}", volume(&mut s));
 }
 
+/// #31010: a pattern or mirror of a Delete Face deletes the copied faces and heals the gap, as
+/// the Delete Face does, instead of failing with "DeleteFace1 cannot be patterned or mirrored
+/// yet". Holes of radius 3 go through a 100 x 40 x 10 plate at x = 20 and x = 80; deleting the
+/// first one's wall fills it (90π). The copy across x = 50, or 60 along x, fills the second.
+#[test]
+fn pattern_and_mirror_of_a_delete_face_delete_and_heal_the_copied_faces() {
+    let hole = PI * 9.0 * 10.0;
+    for (copy, params) in [
+        ("solid.mirror", json!({"features": ["DeleteFace1"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}})),
+        ("solid.pattern.rectangular", json!({"features": ["DeleteFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+        for x in [20, 80] {
+            run(&mut s, "solid.cylinder", json!({"base": [x, 20, -1], "radius": 3, "height": 12, "operation": "cut"}));
+        }
+        run(&mut s, "face.delete", json!({"faces": [[23, 20, 5]], "name": "DeleteFace1"}));
+        assert!(rel(volume(&mut s), 40000.0 - hole) < 1e-6, "{copy}: the source fills one hole: {}", volume(&mut s));
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null(), "{copy}: {r}");
+        assert!(rel(volume(&mut s), 40000.0) < 1e-6, "{copy}: {} vs 40000", volume(&mut s));
+    }
+}
+
+/// #31010: the copies of a Delete Face delete the faces where it found them when it ran. Widening
+/// both holes from radius 3 to 4 moves the first one's wall off its pick at x = 23; the copy 60
+/// along x deletes the second one's wall where it is now, not at x = 83, inside the bore.
+#[test]
+fn pattern_of_a_delete_face_follows_its_faces_after_an_edit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 20, -1], "radius": 3, "height": 12, "operation": "cut", "name": "Hole1"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+    run(&mut s, "face.delete", json!({"faces": [[23, 20, 5]], "name": "DeleteFace1"}));
+    let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["DeleteFace1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(rel(volume(&mut s), 40000.0) < 1e-6, "radius 3: {}", volume(&mut s));
+    let r = run(&mut s, "timeline.edit", json!({"feature": "Hole1", "set": {"radius": "4 mm"}}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().map(|r| &r.error).collect::<Vec<_>>());
+    assert!(rel(volume(&mut s), 40000.0) < 1e-6, "radius 4: {}", volume(&mut s));
+}
+
+/// A 40 x 40 x 10 box centred on the Z axis, `Block` (made by `BlockBox`), whose +X face is
+/// deleted without healing (`DeleteFace1`) and replaced by a cap standing 2 out of it: the 40 x 10
+/// opening extruded 2 along x with a 45 deg taper inwards, to a 36 x 6 end, its own base deleted
+/// without healing, stitched into the box (`Stitch1`). The cap's volume, by the prismatoid rule,
+/// is 2 / 6 * (400 + 216 + 4 * 38 * 8) = 1832 / 3; no face of it lies in the plane of a face of
+/// the box. Block is a closed solid of 16000 + 1832 / 3.
+fn block_with_a_cap_stitched_on() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block", "name": "BlockBox"}));
+    run(&mut s, "face.delete", json!({"faces": [[20, 0, 5]], "heal": false, "name": "DeleteFace1"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "offset": 20, "name": "Opening"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-20, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Opening", "distance": 2, "taper": -45, "operation": "new", "body_name": "Cap"}));
+    run(&mut s, "face.delete", json!({"faces": [[20, 0, 5]], "body": "Cap", "heal": false}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["Block", "Cap"], "name": "Stitch1"}));
+    s
+}
+
+/// The volume of the cap [`block_with_a_cap_stitched_on`] stitches on.
+const CAP: f64 = 1832.0 / 3.0;
+
+/// The volume of `Block`, and whether it is a closed solid, the only body.
+fn closed_block(s: &mut Session) -> (f64, bool) {
+    let m = run(s, "inspect.measure", json!({}));
+    let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    let closed = m["body_count"] == 1 && s.world_state().unwrap().body("Block").is_some_and(|b| !b.body.is_surface());
+    (v, closed)
+}
+
+/// #31010: a mirror or circular pattern of a Delete Face and the Stitch that closes the gap again
+/// deletes the copied face and sews a copy of the stitched surfaces, as the Stitch found them,
+/// into the body: a cap on the +X face of a box, mirrored across YZ or turned about Z twice, stands
+/// on the -X face too; turned four times, on every side. Each cap adds 1832 / 3, and the box stays
+/// one closed solid. Before, these failed with "DeleteFace1 cannot be patterned or
+/// mirrored yet". Undo and redo, and a reopened design, give the same.
+#[test]
+fn mirror_and_circular_pattern_of_a_delete_face_and_a_stitch_sew_the_copied_surfaces_in() {
+    let features = json!(["DeleteFace1", "Stitch1"]);
+    let about_z = |count: u32| json!({"features": features, "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": count});
+    for (copy, params, caps) in [
+        ("solid.mirror", json!({"features": features, "plane": "YZ"}), 2.0),
+        ("solid.pattern.circular", about_z(2), 2.0),
+        ("solid.pattern.circular", about_z(4), 4.0),
+    ] {
+        let mut s = block_with_a_cap_stitched_on();
+        let (v, closed) = closed_block(&mut s);
+        assert!(closed && rel(v, 16000.0 + CAP) < 1e-6, "{copy}: the source makes {v} (closed: {closed})");
+        let r = run(&mut s, copy, params.clone());
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{copy} {params}: {r}");
+        let want = 16000.0 + caps * CAP;
+        let (v, closed) = closed_block(&mut s);
+        assert!(closed && rel(v, want) < 1e-6, "{copy} {params}: {v} vs {want} (closed: {closed})");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(rel(volume(&mut s), 16000.0 + CAP) < 1e-6, "{copy} {params}: undone: {}", volume(&mut s));
+        run(&mut s, "edit.redo", json!({}));
+        let (v, closed) = closed_block(&mut s);
+        assert!(closed && rel(v, want) < 1e-6, "{copy} {params}: redone: {v} (closed: {closed})");
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let (v, closed) = closed_block(&mut reopened);
+        assert!(closed && rel(v, want) < 1e-6, "{copy} {params}: reopened: {v} (closed: {closed})");
+    }
+}
+
+/// #31010: a pattern of the box, its Delete Face and the Stitch builds the box again 60 along x and
+/// sews the copied cap into that copy, the body the copied Delete Face opened, not into Block.
+#[test]
+fn pattern_of_a_box_with_a_stitched_cap_sews_the_copy_into_the_copied_box() {
+    let mut s = block_with_a_cap_stitched_on();
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features": ["BlockBox", "DeleteFace1", "Stitch1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60}),
+    );
+    assert!(r["error"].is_null() && r["warning"].is_null(), "{r}");
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 2, "{m}");
+    assert!(s.world_state().unwrap().bodies.iter().all(|b| !b.body.is_surface()), "both are closed solids");
+    let want = 2.0 * (16000.0 + CAP);
+    let v = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+    assert!(rel(v, want) < 1e-6, "{v} vs {want}");
+}
+
+/// #31010: the other surface features of the issue are still refused by a mirror and a pattern,
+/// each saying which feature cannot be copied yet: Surface Loft, Split Face, Remove and Boundary
+/// Surface. The features are the issue's flat corner on a 40 x 40 x 10 block.
+#[test]
+fn mirror_and_pattern_still_refuse_the_other_surface_features() {
+    let mut s = Session::default();
+    let script = [
+        ("solid.box", json!({"length": 40, "width": 40, "height": 10, "center": [0, 0, 5], "body_name": "Block"})),
+        ("sketch.create3d", json!({"name": "FenceLines"})),
+        ("sketch.line3d", json!({"points": [[21, -21, 6], [21, 21, 6]]})),
+        ("sketch.line3d", json!({"points": [[16, -21, 11], [16, 21, 11]]})),
+        ("sketch.finish", json!({})),
+        (
+            "surface.loft",
+            json!({"sections": [{"sketch": "FenceLines", "curves": ["w1"]}, {"sketch": "FenceLines", "curves": ["w2"]}], "body_name": "Fence"}),
+        ),
+        (
+            "solid.split_face",
+            json!({"body": "Block", "faces": [[20, 0, 5], [0, 0, 10], [0, 20, 5], [0, -20, 5]], "tool": {"body": "Fence", "point": [18.5, 0, 8.5]}}),
+        ),
+        ("solid.remove", json!({"bodies": ["Fence"]})),
+        ("face.delete", json!({"body": "Block", "faces": [[20, 0, 8.5], [18.5, 0, 10], [19.5, 20, 9.5], [19.5, -20, 9.5]], "heal": false})),
+        ("sketch.create3d", json!({"name": "PatchEdges"})),
+        ("sketch.line3d", json!({"points": [[20, -20, 7], [20, 20, 7]]})),
+        ("sketch.line3d", json!({"points": [[17, -20, 10], [17, 20, 10]]})),
+        ("sketch.finish", json!({})),
+        ("surface.boundary", json!({"sketch": "PatchEdges", "u": ["w1", "w2"], "body_name": "Patch"})),
+        ("surface.stitch", json!({"bodies": ["Block", "Patch"]})),
+    ];
+    for (command, params) in script {
+        run(&mut s, command, params);
+    }
+    let (v, closed) = closed_block(&mut s);
+    assert!(closed && rel(v, 15820.0) < 1e-6, "the flat corner: {v} (closed: {closed})");
+    let features = s.doc.features.len();
+    for name in ["SurfaceLoft1", "SplitFace1", "Remove1", "Boundary1"] {
+        for (copy, params) in [
+            ("solid.mirror", json!({"features": [name], "plane": "YZ"})),
+            ("solid.pattern.circular", json!({"features": [name], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2})),
+        ] {
+            let error = s.execute(copy, &params).map(|_| ()).unwrap_err().to_string();
+            assert!(error.contains(&format!("{name} cannot be patterned or mirrored yet")), "{copy} of {name}: {error}");
+            assert_eq!(s.doc.features.len(), features, "{copy} of {name}: the refused copy is not left in the timeline");
+        }
+    }
+}
+
 /// #13278: a mirror of a Thread repeats it on the mirrored hole, whether the hole was mirrored
 /// earlier or is mirrored together with the thread.
 #[test]

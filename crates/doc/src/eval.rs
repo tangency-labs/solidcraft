@@ -25433,7 +25433,14 @@ fn pattern_tool_positions(
         FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
             Ok(centre(st.blend_edges.get(&src.id).map_or_else(|| crate::plain(edges), Clone::clone).as_slice()))
         }
-        FeatureKind::OffsetFace { faces, .. } | FeatureKind::Draft { faces, .. } => Ok(centre(&crate::plain(faces))),
+        FeatureKind::OffsetFace { faces, .. } | FeatureKind::Draft { faces, .. } | FeatureKind::DeleteFace { faces, .. } => {
+            Ok(centre(&crate::plain(faces)))
+        }
+        // The bodies a Stitch sewed in are part of its first body now: that body's middle.
+        FeatureKind::Stitch { bodies, form_seam: None, .. } => match bodies.first().and_then(|n| st.body(n)) {
+            Some(b) => Ok(vec![(single, [b.body.exact_bounds()?.center(); 2])]),
+            None => Ok(Vec::new()),
+        },
         FeatureKind::Thread { face, .. } | FeatureKind::TransformFace { face, .. } => Ok(vec![(single, [face.0; 2])]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -26080,6 +26087,25 @@ struct ReplayInputs<'a> {
     history: &'a ReplayHistory<'a>,
 }
 
+impl<'a> ReplayInputs<'a> {
+    /// The model as it was before `src` ran: recorded for this pass, or else found in the earlier
+    /// results. Earlier evaluation results also survive saved-model reloads.
+    fn before<'s>(&self, sources: Option<&'s SourceStates>, src: &Feature) -> Result<&'s ModelState>
+    where
+        'a: 's,
+    {
+        if let Some(before) = sources.and_then(|s| s.get(&src.id)) {
+            return Ok(before.as_ref());
+        }
+        let results = self.history.results;
+        let index = results
+            .iter()
+            .position(|r| r.id == src.id)
+            .ok_or_else(|| DocError::Invalid(format!("the pattern source {} has no earlier evaluation state", src.name)))?;
+        Ok(results.get(..index).and_then(|results| results.iter().rev().find(|r| !r.skipped)).map_or(self.history.empty, |r| r.state.as_ref()))
+    }
+}
+
 /// Apply transformed copies of feature tools.
 #[allow(clippy::too_many_arguments)]
 fn replay(
@@ -26364,27 +26390,8 @@ fn replay_planned(
                 // The saved Form is its original tool, not the body after it was
                 // combined. A face used to cap/match it may already be consumed.
                 // A Combine that does not keep its tools has removed them.
-                // Earlier evaluation results also survive saved-model reloads.
-                // The model as it was before the source ran: recorded for this pass, or else
-                // found in the earlier results.
-                let empty = ModelState::default();
-                let before = match sources.and_then(|s| s.get(&src.id)) {
-                    Some(before) => before.as_ref(),
-                    None => {
-                        let index = inputs
-                            .history
-                            .results
-                            .iter()
-                            .position(|r| r.id == src.id)
-                            .ok_or_else(|| DocError::Invalid(format!("the pattern source {} has no earlier evaluation state", src.name)))?;
-                        inputs
-                            .history
-                            .results
-                            .get(..index)
-                            .and_then(|results| results.iter().rev().find(|r| !r.skipped))
-                            .map_or(&empty, |r| r.state.as_ref())
-                    }
-                };
+                // The model as it was before the source ran.
+                let before = inputs.before(sources, src)?;
                 feature_tools_with_constructor(doc, vals, src, before, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
             } else {
                 source_tools(doc, vals, st, inputs, src, sources, separate)?
@@ -26948,6 +26955,116 @@ fn replay_planned(
             }
             continue;
         }
+        // A Delete Face deletes the copied faces of the body they lie on, healing the gap or
+        // leaving it open as the source does (#31010).
+        if matches!(src.kind, FeatureKind::DeleteFace { .. }) {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            // Its picks where it found its named faces when it ran, as a Draft's copies take them.
+            let mut found = (*src).clone();
+            if let Some(points) = st.named_faces.get(&src.id) {
+                for (p, q) in found.kind.face_points_mut().into_iter().zip(points) {
+                    *p = *q;
+                }
+            }
+            if let FeatureKind::DeleteFace { faces, body, heal, grow } = &found.kind {
+                let picked: Vec<Vec3> = crate::plain(faces);
+                let picks = PickFrames::new(doc, st, own, src);
+                let named = |b: &ModelBody, q: Vec3| body.as_ref().is_none_or(|n| *n == b.name).then(|| box_dist(b, q));
+                for placement in mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))) {
+                    let m = &placement.transform;
+                    let (m, on) = match picked.first() {
+                        Some(p) => picks.copy(st, m, *p, named)?,
+                        None => (*m, None),
+                    };
+                    let moved: Vec<Vec3> = picked.iter().map(|p| crate::apply_point(&m, *p)).collect();
+                    let i = match on {
+                        Some(i) => i,
+                        None => body_at(st, body, &moved)?,
+                    };
+                    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+                    let (left, _) = deleted_faces(&mb, &moved, *heal, *grow)?;
+                    if let Some(slot) = st.bodies.get_mut(i) {
+                        *slot = mb.remade(Traced::step(left, &[&mb.traced()]));
+                    }
+                }
+            }
+            continue;
+        }
+        // A Stitch sews copies of its other bodies, moved, into its first body, with its tolerance
+        // (#31010). The bodies are taken as the Stitch found them: it has sewn them into the first.
+        // As a Combine's copies change its target, the copies sew into the same body, or into this
+        // pattern's copy of it for the same instance where the pattern copies that body too. A
+        // refined weld of two Forms is still refused.
+        if let FeatureKind::Stitch { bodies, tolerance, allow_open, form_seam: None } = &src.kind {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            let tol = val(vals, tolerance, Kind::Length)?;
+            let Some((first, others)) = bodies.split_first() else { return Err(DocError::Invalid("pick the surfaces to stitch".into())) };
+            let before = inputs.before(sources, src)?;
+            let sewn_in: Vec<ModelBody> = others
+                .iter()
+                .map(|n| {
+                    let mut b = before.body(n).cloned().ok_or_else(|| DocError::Unknown(format!("body `{n}`, sewn by {}", src.name)))?;
+                    // Each copy's faces are named after the body's, with the instance.
+                    b.made = crate::lineage::Made::Before;
+                    Ok(b)
+                })
+                .collect::<Result<_>>()?;
+            // The body the Stitch sewed them into: its first, or the body it made under a new name.
+            let into = match st.body(first) {
+                Some(_) => first.0.clone(),
+                None => st
+                    .bodies
+                    .iter()
+                    .find(|b| b.feature == src.id)
+                    .map(|b| b.name.clone())
+                    .ok_or_else(|| DocError::Unknown(format!("body `{first}`")))?,
+            };
+            let at = kept_in(doc, st, own, src);
+            let per_instance = instance_targets(st, f.id, std::slice::from_ref(&into), mats);
+            let mut sewn: Vec<String> = Vec::new();
+            for (k, placement) in mats.iter().enumerate() {
+                if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
+                    continue;
+                }
+                let m = match &at {
+                    Some(at) => moved_in(&placement.transform, at)?,
+                    None => placement.transform,
+                };
+                let name = per_instance.as_ref().and_then(|per| per.get(k)).and_then(|names| names.first()).unwrap_or(&into).clone();
+                let i = st.bodies.iter().position(|b| b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+                let copies: Vec<Traced> = sewn_in
+                    .iter()
+                    .map(|b| Ok(moved_copy(b, transform_pattern_copy(&f.kind, &b.body, m)?, placement.instance)))
+                    .collect::<Result<_>>()?;
+                let refs: Vec<&kernel::Body> = std::iter::once(&mb.body).chain(copies.iter().map(|c| &c.body)).collect();
+                let made = kernel::stitch(&refs, tol)?;
+                let onto = mb.traced();
+                let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
+                let mut out = mb.remade(Traced::step(made, &operands));
+                // Sewn closed, a surface body is a solid, as the Stitch's own result is.
+                out.sheet = false;
+                if let Some(slot) = st.bodies.get_mut(i) {
+                    *slot = out;
+                }
+                if !sewn.contains(&name) {
+                    sewn.push(name);
+                }
+            }
+            if !*allow_open {
+                for name in &sewn {
+                    let open = st.body(name).map(|b| b.body.open_edge_count()).transpose()?.unwrap_or(0);
+                    if open > 0 {
+                        append_warning(warning, format!("Stitch result `{name}` remains open (boundary edges: {open})."));
+                    }
+                }
+            }
+            continue;
+        }
         // A sheet-metal Fold repeats on the copy of its bend line against the sheet, keeping its
         // angle, radius, bend position, flip, and the side that stays (mirrored under a mirror,
         // unchanged under a translation or rotation), in pattern order (#25429).
@@ -27422,7 +27539,9 @@ fn picked_body(doc: &Document, st: &ModelState, src: &Feature) -> Option<usize> 
         }
         FeatureKind::OffsetFace { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
         FeatureKind::TransformFace { face, body, .. } => (Some(body.as_ref()), Some(face.0)),
-        FeatureKind::Draft { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
+        FeatureKind::Draft { faces, body, .. } | FeatureKind::DeleteFace { faces, body, .. } => (body.as_deref(), faces.first().map(|q| q.0)),
+        // A Stitch sews into its first body.
+        FeatureKind::Stitch { bodies, .. } => (bodies.first().map(|n| &**n), None),
         FeatureKind::Hole { position, points: None, .. } => (
             match src.participants.as_slice() {
                 [one] if one != "*" => Some(one.as_str()),
@@ -31569,27 +31688,11 @@ fn eval_feature_kind(
         FeatureKind::DeleteFace { faces, body, heal, grow } => {
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let mut picked: Vec<usize> = Vec::new();
-            for p in faces {
-                let fi = crate::appearance::face_index_at(&mb, p.0)
-                    .ok_or_else(|| DocError::Invalid(format!("Delete Face: no face of {} at {}", mb.name, p.0)))?;
-                if !picked.contains(&fi) {
-                    picked.push(fi);
-                }
-            }
-            let all = kernel::with_same_surface(&mb.body, &picked);
+            let (left, grown) = deleted_faces(&mb, &crate::plain(faces), *heal, *grow)?;
             st.grown_pick.remove(&f.id);
-            let left = match (*heal, *grow) {
-                (true, true) => {
-                    let grown = kernel::delete_faces_grown(&mb.body, &all)?;
-                    if let Some(growth) = grown.growth.filter(|_| !grown.added.is_empty()) {
-                        st.grown_pick.insert(f.id, GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
-                    }
-                    grown.body
-                }
-                (true, false) => kernel::delete_faces(&mb.body, &all)?,
-                (false, _) => kernel::remove_faces(&mb.body, &all)?,
-            };
+            if let Some(grown) = grown {
+                st.grown_pick.insert(f.id, grown);
+            }
             let nb = Traced::step(left, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
@@ -32145,6 +32248,31 @@ fn moved_in_place(body: &ModelBody, moved: Body, motion: &Mat) -> ModelBody {
 
 /// `copy`, a moved copy of `source` (instance `instance` of a pattern or mirror): its faces are
 /// named after the source's.
+/// What Delete Face leaves of `mb` once the faces at `at` go, with every face on the same surface
+/// joined to them: the gap healed (by deleting more faces where the picked ones alone do not heal
+/// and `grow` allows it) or, without `heal`, left open. With the faces it deleted beyond the pick,
+/// when it grew any.
+fn deleted_faces(mb: &ModelBody, at: &[Vec3], heal: bool, grow: bool) -> Result<(Body, Option<GrownFaces>)> {
+    let mut picked: Vec<usize> = Vec::new();
+    for p in at {
+        let fi = crate::appearance::face_index_at(mb, *p).ok_or_else(|| DocError::Invalid(format!("Delete Face: no face of {} at {p}", mb.name)))?;
+        if !picked.contains(&fi) {
+            picked.push(fi);
+        }
+    }
+    let all = kernel::with_same_surface(&mb.body, &picked);
+    Ok(match (heal, grow) {
+        (true, true) => {
+            let grown = kernel::delete_faces_grown(&mb.body, &all)?;
+            let beyond =
+                grown.growth.filter(|_| !grown.added.is_empty()).map(|growth| GrownFaces { body: mb.name.clone(), faces: grown.added, growth });
+            (grown.body, beyond)
+        }
+        (true, false) => (kernel::delete_faces(&mb.body, &all)?, None),
+        (false, _) => (kernel::remove_faces(&mb.body, &all)?, None),
+    })
+}
+
 fn moved_copy(source: &ModelBody, copy: Body, instance: usize) -> Traced {
     Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })])
 }
