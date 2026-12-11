@@ -62,8 +62,8 @@ use crate::intersect::point_class::{
 };
 use crate::kernel::Kernel;
 use crate::math::{max2, min2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
-use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
 use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::p1::{map_to_2d, map_to_2d_on_curve};
 use crate::surface::surface::Surface;
 use crate::surface::surface_cache::p1::FaceContainment;
 use crate::surface::trim_srf_cache::TrimSrfCache;
@@ -187,14 +187,8 @@ pub(crate) fn seam_unmet(k: &Kernel, case: &SeamCase<'_>) -> Result<SeamVerdict>
     let Some((trim, line)) = case.trim else {
         return Ok(SeamVerdict::Trim);
     };
-    if !crate::curve::contact::trim_inside(
-        k,
-        trim,
-        &case.interval,
-        line.axis,
-        line.low,
-        line.high,
-    )? {
+    if !crate::curve::contact::trim_inside(k, trim, &case.interval, line.axis, line.low, line.high)?
+    {
         return Ok(SeamVerdict::Trim);
     }
     if !NativeSupport::clear_of_surface(k, case.seam, &case.seam_interval, case.support)? {
@@ -1008,10 +1002,11 @@ impl<O: ClassObject> CurveClassification<O> {
         geometry: &impl ClassGeometry<O>,
         edge: &BoundaryEdge<O>,
     ) -> Result<Option<SeamLine>> {
-        let (Some((brep, EntityRef::Edge(native_edge))), Some((face_brep, EntityRef::Face(face)))) = (
-            geometry.topology_entity(edge.edge),
-            self.face().and_then(|f| geometry.topology_entity(f)),
-        ) else {
+        let Some((brep, EntityRef::Edge(native_edge))) = geometry.topology_entity(edge.edge) else {
+            return Ok(None);
+        };
+        let face = self.face().and_then(|f| geometry.topology_entity(f));
+        let Some((face_brep, EntityRef::Face(face))) = face else {
             return Ok(None);
         };
         if !core::ptr::eq(brep, face_brep) {
@@ -1048,7 +1043,11 @@ impl<O: ClassObject> CurveClassification<O> {
             let ([a0, b0], [a1, b1]) = ([c(a0), c(b0)], [c(a1), c(b1)]);
             let same = |a: f64, b: f64| (a - b).abs() <= 4.0 * f64::EPSILON * a.abs().max(b.abs());
             if [a0, b0, a1, b1].iter().all(|v| v.is_finite()) && same(a0, b0) && same(a1, b1) {
-                let (lower, upper) = if a0 < a1 { ([a0, b0], [a1, b1]) } else { ([a1, b1], [a0, b0]) };
+                let (lower, upper) = if a0 < a1 {
+                    ([a0, b0], [a1, b1])
+                } else {
+                    ([a1, b1], [a0, b0])
+                };
                 let (low, high) = (lower[0].max(lower[1]), upper[0].min(upper[1]));
                 if low < high {
                     return Ok(Some(SeamLine { axis, low, high }));
@@ -1137,7 +1136,8 @@ impl<O: ClassObject> CurveClassification<O> {
         // A seam is not met where the curve that is imprinted has no point on it and the
         // other face's surface misses it (docs/booleans.md, "Seams and poles").
         if ordinary && edge.seam.is_some() {
-            let verdict = self.seam_verdict(k, geometry, working, target, source_zone, edge, tolerance)?;
+            let verdict =
+                self.seam_verdict(k, geometry, working, target, source_zone, edge, tolerance)?;
             if verdict == SeamVerdict::Unmet {
                 return Ok((Vec::new(), tolerance));
             }
@@ -2391,8 +2391,13 @@ mod seam_tests {
                 .map(|(i, &u)| Point3::new(u, 1.0 + i as f64 / 3.0, 0.0))
                 .collect();
             let mut curves = Vec::new();
-            crate::intersect::surface_intersector::p1::flush_crv(2, &ctrl, &[0.0, 1.0], &mut curves)
-                .unwrap();
+            crate::intersect::surface_intersector::p1::flush_crv(
+                2,
+                &ctrl,
+                &[0.0, 1.0],
+                &mut curves,
+            )
+            .unwrap();
             curves.pop().unwrap()
         });
         let line = SeamLine {
@@ -2446,6 +2451,9 @@ mod seam_tests {
     fn a_curve_that_ends_within_the_tolerance_of_the_seam_keeps_the_tolerant_rule() {
         let from = Point3::new(30.0, 0.5, 8.0);
         let to_the_seam = Vec3::new(0.0, 2e-6 - 0.5, 0.0);
-        assert_eq!(verdict(from, to_the_seam, Some(INSIDE)), SeamVerdict::CurveEnd);
+        assert_eq!(
+            verdict(from, to_the_seam, Some(INSIDE)),
+            SeamVerdict::CurveEnd
+        );
     }
 }
