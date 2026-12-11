@@ -3327,8 +3327,8 @@ fn missing_save_cache(
     };
     let reason = if s.active_sketch.is_some() {
         "a sketch is being edited".into()
-    } else if !s.pending_moves.is_empty() {
-        "temporary component placements are active (for example an exploded view)".into()
+    } else if shows_placements_not_saved(s) {
+        "components are shown at placements the design does not hold".into()
     } else if s.model.state().bodies.is_empty() {
         if let Some(reason) = first_error() {
             reason
@@ -4342,10 +4342,19 @@ fn rolled_back_feature_needs_body_names(f: &solidcraft_doc::Feature) -> bool {
 /// window shows at once while it rebuilds the design
 /// ([`solidcraft_doc::Model::saved_unchecked`]).
 fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::SavedModel> {
-    if s.active_sketch.is_some() || !s.pending_moves.is_empty() || s.model.state().bodies.is_empty() {
+    if s.active_sketch.is_some() || shows_placements_not_saved(s) || s.model.state().bodies.is_empty() {
         return None;
     }
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
+}
+
+/// Whether components are shown at placements other than the design's, other than an exploded
+/// view shown as it is: the model is evaluated from the design alone, so a view shown (every
+/// pending move still the view's own entry) leaves the model the design's (#30315). Anything else
+/// pending (a move not captured, or the placements of a view deleted while shown) keeps the cache
+/// out, as before.
+fn shows_placements_not_saved(s: &Session) -> bool {
+    !s.pending_moves.is_empty() && !(s.pending_moves.iter().all(|(id, m)| s.exploded.get(id) == Some(m)) && super::motion::shows_exploded_view(s))
 }
 
 /// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).
@@ -8135,6 +8144,78 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #30315: an exploded view shown only places the components on screen, so Save and Save As
+    /// keep the model cache of the assembled design, the same one a save without the view keeps,
+    /// with no warning. The file opens from that cache with the components in their own places.
+    /// The file's picture is still left out while a view is shown: it is drawn from the placed
+    /// meshes.
+    #[test]
+    fn a_save_with_an_exploded_view_shown_keeps_the_model_cache() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-exploded-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "A", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "A1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "B", "activate": true})).unwrap();
+        s.execute("solid.box", &json!({"corner": [20, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": "B1"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("explode.create", &json!({"name": "Spread"})).unwrap();
+        let assembled = s.execute("file.save_as", &json!({"path": path("assembled.sc")})).unwrap();
+        assert!(assembled.get("cache_not_saved").is_none(), "{assembled}");
+        s.execute("explode.show", &json!({"view": "Spread"})).unwrap();
+        assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "an exploded view shown");
+        let placements = |d: &Document| d.occurrences.iter().map(|o| (o.name.clone(), o.transform)).collect::<Vec<_>>();
+        // Each body by name with its box rounded to 0.1 µm, in the model and placed in the world.
+        let boxes = |bodies: &[solidcraft_doc::ModelBody]| {
+            let r = |x: f64| (x * 1e4).round() / 1e4;
+            let mut out: Vec<_> = bodies
+                .iter()
+                .map(|b| {
+                    let bb = solidcraft_geom::MeshGeom::bounds(&*b.mesh());
+                    (b.name.clone(), [r(bb.min.x), r(bb.min.y), r(bb.min.z), r(bb.max.x), r(bb.max.y), r(bb.max.z)])
+                })
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let opened = |file: &str| {
+            let mut reopened = Session::default();
+            reopened.execute("doc.open", &json!({"path": path(file)})).unwrap();
+            reopened
+        };
+        let reference = opened("assembled.sc");
+        let model_boxes = boxes(&reference.model.state().bodies);
+        let world_boxes = boxes(&reference.world_state().unwrap().bodies);
+        assert_eq!(model_boxes.len(), 2);
+        for (cmd, file) in [("file.save_as", "exploded.sc"), ("file.save", "exploded.sc"), ("file.save_as", "exploded-as.sc")] {
+            let saved = s.execute(cmd, &json!({"path": path(file)})).unwrap();
+            assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{cmd}: {saved}");
+            let bytes = std::fs::read(path(file)).unwrap();
+            let mut reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap();
+            assert!(reader.has_model_cache(), "{cmd}: the assembled model is kept");
+            assert!(reader.thumbnail().is_none(), "{cmd}: the picture would show the view");
+            let reopened = opened(file);
+            assert_eq!(reopened.model.recomputed, 0, "{cmd}: opens from the cache");
+            assert!(reopened.pending_moves.is_empty(), "{cmd}: the view is not shown");
+            assert_eq!(placements(&reopened.doc), placements(&s.doc), "{cmd}: the components in their own places");
+            assert_eq!(boxes(&reopened.model.state().bodies), model_boxes, "{cmd}: the same model as without the view");
+            assert_eq!(boxes(&reopened.world_state().unwrap().bodies), world_boxes, "{cmd}: assembled, not apart");
+        }
+        // Send to App writes its copy the same way.
+        let copy = design_copy_bytes(&s, "app.send", &path("copy.sc")).unwrap();
+        assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&copy)).unwrap().has_model_cache());
+        // A view deleted while shown leaves its placements shown, matching no view: no cache, as before.
+        s.execute("explode.delete", &json!({"view": "Spread"})).unwrap();
+        assert!(!s.pending_moves.is_empty() && !s.moved_uncaptured(), "the deleted view's placements still shown");
+        let saved = s.execute("file.save", &json!({})).unwrap();
+        let notice = saved["cache_not_saved"].as_str().expect("placements of no view keep the cache out");
+        assert!(notice.contains("components are shown at placements the design does not hold"), "{notice}");
+        assert_eq!(saved["warnings"][0], notice);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #9736: a component moved and not captured yet is a change the file doesn't hold. The
     /// design reads as unsaved, and Save and Save As refuse, naming the component, until the move
     /// is captured (then the file has it) or reverted (then the design is as saved).
@@ -8176,10 +8257,8 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("explode.show", &json!({"view": "Apart"})).unwrap();
         assert!(!s.pending_moves.is_empty() && !s.is_dirty(), "an exploded view shown");
         let saved = s.execute("file.save", &json!({})).unwrap();
-        let notice = saved["cache_not_saved"].as_str().expect("temporary placements omit the model cache");
-        assert!(notice.contains("temporary component placements"), "{notice}");
-        assert!(!notice.contains("design file budget"), "do not misdiagnose an eligible-model encoding failure: {notice}");
-        assert_eq!(saved["warnings"][0], notice);
+        // The view is display only: the model the save keeps is the design's (#30315).
+        assert!(saved.get("cache_not_saved").is_none() && saved.get("warnings").is_none(), "{saved}");
         s.execute("occurrence.move", &json!({"occurrence": arm, "translate": [5, 0, 0], "capture": false})).unwrap();
         assert!(s.is_dirty());
         assert!(s.execute("file.save", &json!({})).is_err());

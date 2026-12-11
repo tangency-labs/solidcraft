@@ -977,6 +977,13 @@ fn a_shown_exploded_entry_follows_a_part_a_joint_solve_moves() {
     assert!(shown_entry_at(&m1, &design(&s), Vec3::new(0.0, 0.0, 20.0)), "shown apart after the solve: {m1:?}");
     assert_eq!(s.pending_moves.get(&b), s.exploded.get(&b), "the entry still reads as the view's");
     assert!(!s.moved_uncaptured(), "the view still reads as shown");
+    // Still only the view shown, so a save keeps the design's model (#30315).
+    let path = std::env::temp_dir().join(format!("solidcraft-exploded-drive-{}.sc", std::process::id()));
+    let saved = run(&mut s, "file.save", json!({"path": path}));
+    assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache());
+    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
