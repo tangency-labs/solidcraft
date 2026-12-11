@@ -171,7 +171,10 @@ pub(super) fn keep_length_units(kind: &mut FeatureKind, units: &str, values: &BT
     use solidcraft_doc::expr::{self, Kind};
     let Some((Kind::Length, scale)) = expr::unit_info(units.trim()) else { return false };
     let rewritten = |e: &str| -> Option<String> {
-        if expr::is_literal(e) {
+        // A radius saved from a bare diameter before #779, `(20) / 2`, opens as that diameter in
+        // the design's units, so it follows them as the bare number did.
+        let halved = e.trim().strip_prefix('(').and_then(|rest| rest.strip_suffix(") / 2")).is_some_and(expr::is_bare_number);
+        if halved || expr::is_literal(e) {
             return None;
         }
         let look = |name: &str| values.get(name).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter {name}")));
