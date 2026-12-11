@@ -3178,7 +3178,9 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     }
     let mut bodies: Vec<String> = touched_bodies(app);
     for c in app.tree.picked_components.clone() {
-        bodies.extend(component_bodies(app, c));
+        // The component's world bodies through every placement (#30679), as the row's eye and
+        // the menu's Show/Hide name them, not only the design-state names.
+        bodies.extend(crate::browser::bodies_of_component(app, c));
     }
     // A picked profile stands for its sketch, as a picked face stands for its body (#13026).
     let mut sketches: Vec<u64> = app
