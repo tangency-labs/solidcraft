@@ -2449,11 +2449,12 @@ mod seam_tests {
 
     #[test]
     fn a_curve_that_ends_within_the_tolerance_of_the_seam_keeps_the_tolerant_rule() {
-        let from = Point3::new(30.0, 0.5, 8.0);
-        let to_the_seam = Vec3::new(0.0, 2e-6 - 0.5, 0.0);
+        let from_the_seam = Point3::new(30.0, 2e-6, 8.0);
         assert_eq!(
-            verdict(from, to_the_seam, Some(INSIDE)),
+            verdict(from_the_seam, Vec3::Y, Some(INSIDE)),
             SeamVerdict::CurveEnd
         );
+        let clear = Point3::new(30.0, 1e-3, 8.0);
+        assert_eq!(verdict(clear, Vec3::Y, Some(INSIDE)), SeamVerdict::Unmet);
     }
 }
