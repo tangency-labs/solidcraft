@@ -591,3 +591,50 @@ fn a_canopy_split_by_a_closed_3d_spline_computes_each_polar_box_once() {
     assert!((a[0] - 234_388.724).abs() < 1e-2 && (a[1] - 1_807_848.896).abs() < 1e-2, "{a:?}");
     assert!(boxes <= 173, "the split computed {boxes} polar boxes, 173 are distinct");
 }
+
+/// Refs #12881: the five-point wavy spline surface from the triage reproduction.
+/// Splitting changes only topology: the 60 × 10 × 40 block keeps its volume.
+#[test]
+fn split_a_face_by_an_extruded_wavy_spline_surface() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[60,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"40 mm"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,-5,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points":[[-5,15],[12,25],[30,15],[48,25],[65,15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"distance":"20 mm","direction":"negative","curves":["s1"]}));
+    run(&mut s, "solid.split_face", json!({"body":"Body1","faces":[[30,0,20]],"tool":{"body":"Body2","point":[30,5,15]}}));
+    let measurement = run(&mut s, "inspect.measure", json!({"bodies": ["Body1"]}));
+    let body = &measurement["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["faces"], 7);
+    // No material is removed by Split Face.
+    let expected = 60.0 * 10.0 * 40.0;
+    let volume = body["volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
+}
+
+/// Refs #12881: a line sketched on the face itself splits it, as the report asked.
+/// The line crosses the 60 × 40 face at mid-height, so the face becomes two; Split Face
+/// removes nothing, so the block keeps 60 × 10 × 40 mm³.
+#[test]
+fn split_a_face_by_a_line_sketched_on_it() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[60,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":"40 mm"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":{"face":[30,0,20]}}))["sketch"].clone();
+    run(&mut s, "sketch.line", json!({"points":[[-100,20],[100,20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_face", json!({"body":"Body1","faces":[[30,0,20]],"sketch":sketch}));
+    let measurement = run(&mut s, "inspect.measure", json!({"bodies": ["Body1"]}));
+    let body = &measurement["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["faces"], 7);
+    let expected = 60.0 * 10.0 * 40.0;
+    let volume = body["volume_mm3"].as_f64().unwrap();
+    assert!((volume - expected).abs() < 1e-6 * expected, "{volume}");
+}
