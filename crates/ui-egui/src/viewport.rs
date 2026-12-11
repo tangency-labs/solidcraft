@@ -11474,7 +11474,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.input(|i| i.pointer.any_released()) && egui::DragAndDrop::has_payload_of_type::<solidcraft_engine::doc::appearance::Look>(ui.ctx());
     let freehand = crate::brush_3d::active(app);
     let ink_color_pick = crate::brush_3d::edit_picking(app);
-    let brush_pointer = freehand || ink_color_pick;
+    // The Edit Point Cloud card's brush (#14351) owns the left button: a drag paints samples, so
+    // nothing is picked, clicked or boxed under it.
+    let cloud_brush = crate::cloud_brush::active(app);
+    let brush_pointer = freehand || ink_color_pick || cloud_brush;
     let picking_pivot = crate::snap_wake::pivot_face(app).is_some();
     if picking_pivot {
         // This input knows its face before hover testing and needs no hover to show its handles.
@@ -11509,7 +11512,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // corner drawn from the origin is the fixed origin, which ends no two curves.
     let corner = hover.filter(|_| inside && !navigating).and_then(|p| crate::sketch_modify_ui::corner_hit(app, &proj, p));
     let corner_hovered = corner.is_some();
-    let (cand, profile_behind) = if brush_pointer {
+    let (cand, profile_behind) = if cloud_brush {
+        (None, false)
+    } else if brush_pointer {
         let point = hover.filter(|p| inside && !navigating && !joint_handle_pointer && ui.input(|i| i.focused) && !crate::shell::covered(app, *p));
         let point = if primary_pressed && point.is_some() {
             ui.input(|i| i.pointer.press_origin()).or(point).filter(|p| rect.contains(*p) && !crate::shell::covered(app, *p))
@@ -11585,6 +11590,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         rotating,
         app.tool.is_none()
             && app.dialog.is_none()
+            && !cloud_brush
             && !joint_handle_pointer
             && ui.is_enabled()
             && !held
@@ -11781,7 +11787,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.menu_press = app.viewport.context_menu.is_some() && app.tool.as_ref().and_then(crate::sketch_dims::radial_box).is_some();
     }
     let menu_click = ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) && std::mem::take(&mut app.viewport.menu_press);
-    if brush_pointer {
+    if cloud_brush {
+        crate::cloud_brush::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
+    } else if brush_pointer {
         crate::brush_3d::input(app, ui, &proj, inside, navigating || held || primary_nav.is_some());
     }
     // Pencil mode: a finger double-tap sketches on a planar face or zooms to a curved face.
@@ -12169,6 +12177,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !app.viewport.draw_drag_handled
             && crate::dim_view::accept_outside_click(app);
         if resp.clicked()
+            && !cloud_brush
             && !menu_click
             && !left_chord
             && !finish_tap
@@ -12891,6 +12900,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     if app.viewport.pen_sketch_stroke.is_none()
         && (hold_box || app.tool.is_none() && !ink_drag && !held)
+        && !cloud_brush
         && primary_nav.is_none()
         && mode.is_none()
         && app.viewport.point_drag.is_none()
@@ -12952,6 +12962,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ref_images::show(app, ui, &painter, &proj);
     crate::browser_canvas::paint_marks(app, &painter, &proj);
     crate::point_clouds::show(app, &painter, &proj);
+    crate::cloud_brush::paint(app, &painter, &proj, hover.filter(|_| inside));
     crate::dialogs_assembly::origins(app, &painter, &proj);
     if !crate::joint_handles::visible(app) {
         crate::dialogs_assembly::joint_glyphs(app, &painter, &proj);

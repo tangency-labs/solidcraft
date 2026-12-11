@@ -451,6 +451,8 @@ pub struct TreeState {
     pub canvas_panel: Option<CanvasPanel>,
     /// The Edit Point Cloud panel.
     pub cloud_panel: Option<CloudPanel>,
+    /// The samples of a point cloud its brush selected (#14351): the session's alone.
+    pub cloud_selection: Option<solidcraft_engine::point_cloud_select::SampleSelection>,
     /// What the Section Analysis dialog's OK made, per plane of the section, for Edit to start from.
     pub section_dialog: Vec<crate::dialogs::SectionDraft>,
     /// What waits for the Capture Position question: a command id, or [`SAVE`].

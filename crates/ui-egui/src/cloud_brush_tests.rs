@@ -1,0 +1,166 @@
+use serde_json::{Value, json};
+
+use crate::scenario::Harness;
+
+/// A 21×21 grid a millimetre apart at z = 0 (samples 0..441) over the same grid at z = -20
+/// (samples 441..882), seen from the top with the card's brush on.
+fn scan(name: &str) -> (Harness, u64, std::path::PathBuf) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let dir = std::env::temp_dir().join(format!("solidcraft-cloud-brush-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("two_layers.xyz");
+    let mut text = String::new();
+    for z in [0, -20] {
+        for y in -10..=10 {
+            for x in -10..=10 {
+                text.push_str(&format!("{x} {y} {z}\n"));
+            }
+        }
+    }
+    std::fs::write(&path, text).unwrap();
+    let id = h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(&h.app, id));
+    if let Some(p) = h.app.tree.cloud_panel.as_mut() {
+        p.brush.on = true;
+    }
+    h.settle();
+    (h, id, dir)
+}
+
+fn screen(h: &mut Harness, world: [f64; 3]) -> [f64; 2] {
+    let r = h.call("ui.worldToScreen", json!({"points": [world]}))["result"][0].clone();
+    [r[0].as_f64().unwrap(), r[1].as_f64().unwrap()]
+}
+
+fn selection(h: &mut Harness, params: Value) -> Value {
+    let r = h.call("ui.cloudSelection", params);
+    assert_eq!(r["ok"], json!(true), "{r}");
+    r["result"].clone()
+}
+
+fn all_indices(h: &mut Harness) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut offset = Some(0);
+    while let Some(o) = offset {
+        let page = selection(h, json!({"action": "indices", "offset": o, "limit": 50}));
+        out.extend(page["indices"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()));
+        offset = page["next"].as_u64();
+    }
+    out
+}
+
+#[test]
+fn a_stroke_takes_the_front_layer_and_a_subtract_stroke_and_clear_take_it_back() {
+    let (mut h, id, dir) = scan("stroke");
+    assert_eq!(selection(&mut h, json!({}))["count"], json!(0));
+    let centre = screen(&mut h, [0.0, 0.0, 0.0]);
+    let r = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
+    assert_eq!((r["cloud"].as_u64(), r["sample_count"].as_u64()), (Some(id), Some(882)));
+    let taken = all_indices(&mut h);
+    assert_eq!(taken.len() as u64, r["count"].as_u64().unwrap());
+    assert!(taken.len() > 4, "the brush covers several samples: {taken:?}");
+    assert!(taken.iter().all(|i| *i < 441), "only the front layer, not the one behind it: {taken:?}");
+    assert!(taken.contains(&220), "the sample at the centre (0, 0, 0)");
+    assert!(taken.windows(2).all(|w| w[0] < w[1]), "ascending, without repeats");
+    // The same stroke again adds nothing; taken out, it leaves nothing.
+    let again = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
+    assert_eq!(again["count"], r["count"]);
+    let out = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30, "mode": "subtract"}));
+    assert_eq!(out["count"], json!(0));
+    selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
+    assert_eq!(selection(&mut h, json!({"action": "clear"}))["count"], json!(0));
+    // Nothing of it reaches the design, nor the selection of the view.
+    assert!(h.app.session.selection.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_drag_in_the_view_paints_without_selecting_or_boxing() {
+    let (mut h, _, dir) = scan("drag");
+    let [x0, y0] = screen(&mut h, [-6.0, 0.0, 0.0]);
+    let [x1, y1] = screen(&mut h, [6.0, 0.0, 0.0]);
+    h.call("ui.drag", json!({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "steps": 8}));
+    h.settle();
+    let taken = all_indices(&mut h);
+    assert!(taken.contains(&(10 * 21 + 4)) && taken.contains(&(10 * 21 + 16)), "both ends of the drag: {taken:?}");
+    assert!(taken.iter().all(|i| *i < 441), "{taken:?}");
+    assert!(h.app.session.selection.is_empty() && h.app.viewport.boxsel.is_none(), "the drag painted, it did not select");
+    // With the brush off, the same drag paints nothing more.
+    let count = taken.len();
+    if let Some(p) = h.app.tree.cloud_panel.as_mut() {
+        p.brush.on = false;
+    }
+    let [x2, y2] = screen(&mut h, [0.0, 6.0, 0.0]);
+    h.call("ui.drag", json!({"x0": x2, "y0": y2, "x1": x2 + 1.0, "y1": y2 - 40.0, "steps": 4}));
+    h.settle();
+    assert_eq!(all_indices(&mut h).len(), count);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn samples_under_a_body_are_not_taken() {
+    let (mut h, id, dir) = scan("body");
+    // A plate over the right half of the scan hides it from the top.
+    h.app.run("solid.box", json!({"corner": [0.5, -12, 2], "length": 12, "width": 24, "height": 2})).unwrap();
+    h.settle();
+    let right = screen(&mut h, [5.0, 0.0, 0.0]);
+    let r = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [right], "radius": 20}));
+    assert_eq!(r["count"], json!(0), "{r}");
+    let left = screen(&mut h, [-5.0, 0.0, 0.0]);
+    selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [left], "radius": 20}));
+    let taken = all_indices(&mut h);
+    assert!(!taken.is_empty() && taken.iter().all(|i| *i < 441 && i % 21 <= 10), "only the open left half: {taken:?}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_filter_a_hidden_cloud_and_bad_requests_are_respected() {
+    let (mut h, id, dir) = scan("refuse");
+    // The filter keeps x ≥ 1 only: a stroke over the middle takes none of x < 1.
+    h.app.run("pointcloud.edit", json!({"cloud": id, "filters": [{"property": "x", "range": [1, 20]}]})).unwrap();
+    h.settle();
+    let centre = screen(&mut h, [0.0, 0.0, 0.0]);
+    selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}));
+    let taken = all_indices(&mut h);
+    assert!(!taken.is_empty() && taken.iter().all(|i| i % 21 >= 11), "{taken:?}");
+    // The selection outlives a style edit: the cloud's samples are the same.
+    h.app.run("pointcloud.edit", json!({"cloud": id, "point_size": 5})).unwrap();
+    assert_eq!(all_indices(&mut h), taken);
+    for bad in [
+        json!({"action": "paint"}),
+        json!({"action": "stroke", "pixels": [centre]}),
+        json!({"action": "stroke", "cloud": id}),
+        json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 0}),
+        json!({"action": "stroke", "cloud": id, "pixels": [centre], "mode": "xor"}),
+        json!({"action": "indices", "limit": 0}),
+    ] {
+        assert_eq!(h.call("ui.cloudSelection", bad.clone())["ok"], json!(false), "{bad}");
+    }
+    h.app.run("pointcloud.edit", json!({"cloud": id, "visible": false})).unwrap();
+    let r = h.call("ui.cloudSelection", json!({"action": "stroke", "cloud": id, "pixels": [centre]}));
+    assert_eq!(r["ok"], json!(false), "a hidden cloud is not painted: {r}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn deleting_the_cloud_drops_its_selection_and_undo_finds_it_again() {
+    let (mut h, id, dir) = scan("undo");
+    let centre = screen(&mut h, [0.0, 0.0, 0.0]);
+    let count = selection(&mut h, json!({"action": "stroke", "cloud": id, "pixels": [centre], "radius": 30}))["count"].clone();
+    assert!(count.as_u64().unwrap() > 0);
+    h.app.run("pointcloud.delete", json!({"cloud": id})).unwrap();
+    h.settle();
+    assert_eq!(selection(&mut h, json!({}))["count"], json!(0));
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert_eq!(selection(&mut h, json!({}))["count"], count, "the same samples are back");
+    // Moving the cloud keeps its samples, and so the selection; reloading its file drops it.
+    h.app.run("pointcloud.edit", json!({"cloud": id, "matrix": [1, 0, 0, 5, 0, 1, 0, 0, 0, 0, 1, 0]})).unwrap();
+    assert_eq!(selection(&mut h, json!({}))["count"], count);
+    h.app.run("pointcloud.reload", json!({"cloud": id})).unwrap();
+    h.settle();
+    assert_eq!(selection(&mut h, json!({}))["count"], json!(0), "the reloaded samples are new ones");
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -251,6 +251,34 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// Whether `p`, a point of a plane (a screen, say), lies within `radius` of `centre`.
+#[must_use]
+pub fn within_radius(p: [f64; 2], centre: [f64; 2], radius: f64) -> bool {
+    let (dx, dy) = (p[0] - centre[0], p[1] - centre[1]);
+    radius >= 0.0 && dx * dx + dy * dy <= radius * radius
+}
+
+/// The places along the segment from `from` to `to` (in a plane) evenly at most `spacing` apart,
+/// after `from` and ending at `to`: only `to` when they are closer, and at most `max` of them
+/// (then farther apart). A brush dragged from one place to the next dabs at them.
+#[must_use]
+pub fn steps_along(from: [f64; 2], to: [f64; 2], spacing: f64, max: usize) -> Vec<[f64; 2]> {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    let len = (dx * dx + dy * dy).sqrt();
+    let n = if spacing > 0.0 && len.is_finite() {
+        (len / spacing).ceil() as usize
+    } else {
+        1
+    };
+    let n = n.clamp(1, max.max(1));
+    (1..=n)
+        .map(|k| {
+            let f = k as f64 / n as f64;
+            [from[0] + dx * f, from[1] + dy * f]
+        })
+        .collect()
+}
+
 /// How deep `point` lies along the ray from `origin` along unit `dir`, when it lies inside the
 /// cone around it: ahead of `origin` (`t >= 0`) and no farther from the ray than `a + b·t` at that
 /// depth (`a`, `b` taken as at least 0). `None` when it lies outside, or a number is not finite.
@@ -306,6 +334,38 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A point on the radius is in and one past it out; steps along a stroke are evenly
+    /// spaced, end at its end and are capped at `max`.
+    #[test]
+    fn a_point_is_within_a_radius_and_steps_reach_the_end_evenly() {
+        assert!(within_radius([3.0, 4.0], [0.0, 0.0], 5.0));
+        assert!(!within_radius([3.0, 4.1], [0.0, 0.0], 5.0));
+        assert!(!within_radius([0.0, 0.0], [0.0, 0.0], -1.0));
+        let steps = steps_along([0.0, 0.0], [10.0, 0.0], 4.0, 64);
+        let want = [[10.0 / 3.0, 0.0], [20.0 / 3.0, 0.0], [10.0, 0.0]];
+        assert_eq!(steps.len(), want.len());
+        for (got, want) in steps.iter().zip(want) {
+            assert!(
+                (got[0] - want[0]).abs() < 1e-12 && got[1] == want[1],
+                "{got:?}"
+            );
+        }
+        assert_eq!(
+            steps_along([1.0, 1.0], [1.0, 2.0], 4.0, 64),
+            vec![[1.0, 2.0]],
+            "closer than the spacing: the end alone"
+        );
+        assert_eq!(
+            steps_along([0.0, 0.0], [100.0, 0.0], 1.0, 4).len(),
+            4,
+            "no more than `max`"
+        );
+        assert_eq!(
+            steps_along([0.0, 0.0], [5.0, 0.0], 0.0, 64),
+            vec![[5.0, 0.0]]
+        );
+    }
 
     /// A brush's cone: a point within reach at its depth is in, one beyond it, behind the
     /// origin or not finite is out; the reach widens with depth by `b`.

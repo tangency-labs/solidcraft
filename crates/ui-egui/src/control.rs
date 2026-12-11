@@ -1314,6 +1314,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "ui.editFeature" => with(p, |q| ui_edit_feature(app, q)),
         "ui.editFolder" => ui_edit_folder(app, p),
         "ui.selection" => ui_selection(app),
+        "ui.cloudSelection" => wrap(crate::cloud_brush::control(app, p)),
         "ui.triad" => ui_triad(app),
         "ui.dialogInput" => with(p, |q| ui_dialog_input(app, q)),
         "ui.handles" => with(p, |q: params::Handles| {
