@@ -650,6 +650,78 @@ fn esc_and_right_click_end_a_chain_drawing_arcs_as_they_end_a_line_chain() {
     }
 }
 
+/// A Line chain whose last click lands on its first point has closed its outline: the chain ends
+/// and the Line tool stays on, idle, as after Esc; the next click starts a new chain. An open
+/// chain goes on as before.
+#[test]
+fn a_line_chain_that_closes_on_its_first_point_ends_the_chain_and_keeps_the_tool() {
+    let mut h = harness("sketch.line");
+    for at in [[-20.0, -10.0], [20.0, -10.0], [20.0, 15.0]] {
+        click_at(&mut h, at);
+    }
+    assert_eq!((curves(&h), tool(&h)), (2, Some("sketch.line")), "an open chain goes on");
+    assert_eq!(h.app.tool.as_ref().map(|t| t.pts.len()), Some(1));
+    click_at(&mut h, [-20.0, -10.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert_chain_ended(&h);
+    let sk = sketch(&h);
+    let (Some(a), Some(b)) = (sk.resolve_point(&format!("{}.start", sk.curves[0].id)), sk.resolve_point(&format!("{}.end", sk.curves[2].id))) else {
+        panic!("the ends")
+    };
+    assert_eq!(a, b, "the last line ends on the first point");
+    // The next clicks draw a new chain, not a line from the closed outline.
+    click_at(&mut h, [40.0, 0.0]);
+    assert_eq!((curves(&h), h.app.tool.as_ref().map(|t| t.pts.len())), (3, Some(1)), "the first click only starts a chain");
+    click_at(&mut h, [50.0, 10.0]);
+    assert_eq!(curves(&h), 4);
+    let sk = sketch(&h);
+    let solidcraft_engine::sketch::Shape::Line { a, .. } = sk.shape(3).unwrap() else { panic!("a line") };
+    assert!(a.dist(cad_values::Vec2::new(40.0, 0.0)) < 1e-6, "the new chain starts where clicked: {a:?}");
+}
+
+/// The Line tool is on and idle: no point placed, so nothing follows the pointer.
+fn assert_chain_ended(h: &Harness) {
+    let t = h.app.tool.as_ref().expect("the Line tool stays on");
+    assert_eq!((t.cmd, t.pts.len()), ("sketch.line", 0), "the closed outline ends the chain");
+}
+
+/// A line back onto the chain's start only retraces the first line: the chain goes on.
+#[test]
+fn a_line_back_onto_the_start_of_a_one_line_chain_keeps_the_chain() {
+    let mut h = harness("sketch.line");
+    for at in [[-20.0, -10.0], [20.0, -10.0], [-20.0, -10.0]] {
+        click_at(&mut h, at);
+    }
+    assert_eq!(curves(&h), 2, "{:?}", h.app.status);
+    assert_eq!(h.app.tool.as_ref().map(|t| (t.cmd, t.pts.len())), Some(("sketch.line", 1)));
+}
+
+/// A tangent arc dragged from the chain's last point and let go on its first point closes the
+/// outline too, and ends the chain.
+#[test]
+fn a_dragged_tangent_arc_that_closes_the_chain_ends_the_chain() {
+    let mut h = chain_with_a_line(false);
+    click_at(&mut h, [0.0, 20.0]);
+    assert_eq!(curves(&h), 2);
+    drag_on(&mut h, [0.0, 20.0], [-20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert!(matches!(sketch(&h).curves[2].kind, CurveKind::Arc { .. }));
+    assert_chain_ended(&h);
+}
+
+/// The same when the closing segment is a tangent arc drawn in the Line tool (#9489).
+#[test]
+fn a_line_chain_closed_by_a_tangent_arc_ends_the_chain() {
+    let mut h = chain_with_a_line(true);
+    click_at(&mut h, [0.0, 20.0]);
+    assert_eq!(curves(&h), 2);
+    leave_and_rest(&mut h, [0.0, 20.0], REST);
+    assert_eq!(tool(&h), Some("sketch.arc.tangent"));
+    click_at(&mut h, [-20.0, 0.0]);
+    assert_eq!(curves(&h), 3, "{:?}", h.app.status);
+    assert_chain_ended(&h);
+}
+
 #[test]
 fn undo_takes_back_one_arc_as_it_takes_back_one_segment() {
     let mut h = chain_with_a_line(true);

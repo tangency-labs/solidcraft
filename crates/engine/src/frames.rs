@@ -229,6 +229,12 @@ pub fn placed(s: &Session) -> bool {
         || s.doc.occurrences.iter().any(|o| !is_identity(&o.transform) || !components.insert(o.component))
 }
 
+/// A point written `{x, y, z}` as the array `[x, y, z]`; None for anything else.
+fn xyz_array(v: &Value) -> Option<Value> {
+    let o = v.as_object()?;
+    Some(Value::Array(vec![o.get("x")?.clone(), o.get("y")?.clone(), o.get("z")?.clone()]))
+}
+
 fn vec3(v: &Value) -> Option<Vec3> {
     let a = v.as_array()?;
     if a.len() != 3 {
@@ -426,7 +432,7 @@ impl Mapper<'_> {
         }
         let m = self.f.active;
         // A point written `{x, y, z}` (as `point_param` reads it) maps like `[x, y, z]`.
-        let xyz = v.as_object().and_then(|o| Some(Value::Array(vec![o.get("x")?.clone(), o.get("y")?.clone(), o.get("z")?.clone()])));
+        let xyz = xyz_array(v);
         let v = xyz.as_ref().unwrap_or(v);
         let Some(p) = vec3(v) else { return self.map_expr(&m, v, map_point_expr) };
         self.local_point(&m, p)
@@ -1816,6 +1822,8 @@ fn map_local_with_input(
                 }),
                 Moved => {
                     let frame = m.first.unwrap_or(m.f.active);
+                    let xyz = xyz_array(v);
+                    let v = xyz.as_ref().unwrap_or(v);
                     match vec3(v) {
                         Some(p) => m.local_point(&frame, p),
                         None => m.map_expr(&frame, v, map_point_expr),

@@ -8031,3 +8031,18 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
     assert_eq!(floating.len(), 9_999);
     assert_eq!(floating[0], json!({"occurrences": ["O80001", "O80002"], "joints": ["J9999"]}));
 }
+
+/// A plane object given by a name that the root and a part both hold, neither of them the active
+/// one, is refused as the bare name is. It must not settle on the root's plane.
+#[test]
+fn a_joint_origin_object_refuses_a_plane_name_the_root_and_a_part_share() {
+    let mut s = Session::default();
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 5, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Post", "parent": "root", "activate": true}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20}));
+    run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 10, "name": "Mid"}));
+    run(&mut s, "component.create", json!({"name": "Beam", "parent": "root", "activate": true}));
+    let why = s.execute("joint.origin", &json!({"name": "O", "plane": "Mid"})).unwrap_err().to_string();
+    assert!(why.contains("several planes or axes"), "{why}");
+    assert!(s.doc.assembly.origins.is_empty());
+}
